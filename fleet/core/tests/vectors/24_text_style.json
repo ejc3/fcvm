@@ -234,7 +234,8 @@
     "actions": [
       {
         "args": {
-          "text": "one"
+          "text": "one",
+          "text_style": "lockup"
         },
         "at": 2000,
         "id": "s1",
@@ -285,7 +286,7 @@
         "id": "s5",
         "name": "word",
         "outcome": "refused",
-        "summary": "args.text_style must be one of lockup, skywriting, landmark",
+        "summary": "word refused",
         "viewer": "v5"
       },
       {
@@ -294,7 +295,7 @@
         "id": "s6",
         "name": "word",
         "outcome": "refused",
-        "summary": "args.text_style must be one of lockup, skywriting, landmark",
+        "summary": "word refused",
         "viewer": "v5"
       },
       {
@@ -303,7 +304,7 @@
         "id": "s7",
         "name": "word",
         "outcome": "refused",
-        "summary": "one word per 5 s per client",
+        "summary": "word refused",
         "viewer": "v1"
       }
     ],

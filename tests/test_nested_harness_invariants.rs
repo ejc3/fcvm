@@ -11,6 +11,19 @@ fn nested_test_source() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
+/// The body of `active_fcvm_config_dir` in the shared test helpers.
+fn active_config_dir_helper() -> String {
+    let source = shared_test_helpers_source();
+    let start = source
+        .find("pub fn active_fcvm_config_dir()")
+        .expect("the shared active_fcvm_config_dir helper is missing");
+    let end = source[start..]
+        .find("\n}\n")
+        .map(|offset| start + offset)
+        .expect("active_fcvm_config_dir has no closing brace");
+    source[start..end].to_string()
+}
+
 fn nested_smoke_test_source() -> String {
     let source = nested_test_source();
     let start = source
@@ -197,7 +210,7 @@ fn isolated_config_wraps_the_fc_mock_recipe() {
 
 #[test]
 fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
-    let source = nested_test_source();
+    let source = active_config_dir_helper();
 
     assert!(
         source.contains("var_os(\"FCVM_CONFIG_DIR\")"),
@@ -207,20 +220,31 @@ fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
         source.contains("join(\"fcvm\")"),
         "the mounted host path must be XDG_CONFIG_HOME/fcvm"
     );
+    let nested = nested_test_source();
+    let mounts = nested.matches(":/root/.config/fcvm:ro").count();
+    assert!(mounts >= 2, "the nested launch paths mount no config");
     assert_eq!(
-        source.matches("active_fcvm_config_dir()").count(),
-        3,
-        "the helper definition and both nested launch paths must share the active config resolver"
+        nested.matches("common::active_fcvm_config_dir()").count(),
+        mounts,
+        "every nested launch path must mount the config the active resolver names"
+    );
+    let vsock = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_vsock_integrity.rs"),
+    )
+    .unwrap();
+    assert!(
+        vsock.contains("common::active_fcvm_config_dir()"),
+        "test_vsock_integrity must mount the active config directory too"
     );
     assert!(
-        source.contains("config_dir.display()"),
+        nested_test_source().contains("config_dir.display()"),
         "the resolved XDG fcvm directory must feed the /root/.config/fcvm mount"
     );
 }
 
 #[test]
 fn nested_config_fallback_matches_config_generation_path() {
-    let source = nested_test_source();
+    let source = active_config_dir_helper();
 
     assert!(
         source.contains("/tmp/fcvm-config"),
@@ -284,5 +308,140 @@ fn config_schema_check_reads_the_active_xdg_path() {
     assert!(
         helper.contains("join(\"fcvm/rootfs-config.toml\")"),
         "XDG_CONFIG_HOME must resolve to its fcvm/rootfs-config.toml child"
+    );
+}
+
+/// The counter check compares a vDSO reading with the bracket of two syscall reads, not
+/// with their midpoint: a deschedule between the reads must not fail a healthy clock,
+/// and a real gap (one jump of 2^33 ns, or the 2125 s measured in L2) must still fail.
+/// The script's own `--self-test` holds the cases; it needs no clock and no VM. With
+/// the midpoint comparison the two delayed cases fail.
+#[test]
+fn the_counter_check_passes_a_delayed_reading_and_fails_a_real_gap() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/nested/counter_check.py");
+    let output = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--self-test")
+        .output()
+        .expect("python3 is needed to run counter_check.py --self-test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("counter_check self-test ok: "),
+        "counter_check.py --self-test failed ({}): {stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `test_nested_l2_user_space_reads_the_kernels_counter` runs as root and runs the
+/// counter check on the host. It must hand the script to python3 on stdin: a file named
+/// `counter_check-<pid>.py` in the shared temp directory could be made first, or
+/// replaced before python3 read it, by any local user.
+#[test]
+fn the_host_counter_check_reaches_python_on_stdin_not_through_a_shared_directory() {
+    let source = nested_test_source();
+    let start = source
+        .find("async fn test_nested_l2_user_space_reads_the_kernels_counter()")
+        .expect("the nested counter test is missing");
+    let end = source[start..]
+        .find("\n}\n")
+        .map(|offset| start + offset)
+        .expect("the nested counter test has no end");
+    let body = &source[start..end];
+    for forbidden in ["temp_dir", "fs::write", "File::create", "/tmp"] {
+        assert!(
+            !body.contains(forbidden),
+            "the nested counter test uses `{forbidden}`: the host's check must not be a file \
+             another user could reach"
+        );
+    }
+    assert!(
+        body.contains(r#".args(["-", "0"])"#) && body.contains("Stdio::piped()"),
+        "the nested counter test no longer pipes counter_check.py to `python3 - 0`"
+    );
+}
+
+/// A nested test mounts the config directory the harness isolates (`active_fcvm_config_dir`),
+/// never `$HOME/.config/fcvm`, which `make build` does not write (#2331).
+#[test]
+fn no_test_mounts_a_hardcoded_home_config_directory_into_a_guest() {
+    let needle = format!("{}/fcvm:/root", ".config");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut scanned = 0;
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        scanned += 1;
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (index, line) in text.lines().enumerate() {
+            if line.contains(&needle) {
+                offenders.push(format!(
+                    "{}:{}: {}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    index + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(scanned > 20, "the scan saw {scanned} test files");
+    assert!(
+        offenders.is_empty(),
+        "mount common::active_fcvm_config_dir() instead of a path under $HOME:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+/// The test prints the first 20 lines of the L1 script's stdout, and those have to stay
+/// the exit status and the inner fcvm's log, with L1's dmesg after them. The stall
+/// capture (#2476) is printed by the test on its own, so the script puts it last:
+/// placed before the inner log, it pushed the log out of the 20 lines.
+#[test]
+fn the_nested_smoke_tests_stall_capture_follows_the_inner_log_and_dmesg() {
+    let source = nested_smoke_test_source();
+    let at = |needle: &str| {
+        source
+            .find(needle)
+            .unwrap_or_else(|| panic!("the nested smoke test's script no longer has {needle}"))
+    };
+    let exit_code = at(r#"echo "INNER_FCVM_EXIT_CODE=$rc""#);
+    let inner_log = at(r#""$inner_log" | tail -c 131072"#);
+    let dmesg = at(r#"echo "=== L1 dmesg tail ===""#);
+    let stall = at(r#"echo "=== INNER FCVM STALL STATE ===""#);
+    assert!(
+        exit_code < inner_log && inner_log < dmesg && dmesg < stall,
+        "the L1 script must print the exit status, the inner log and the dmesg tail \
+         before the stall capture (offsets {exit_code}, {inner_log}, {dmesg}, {stall})"
+    );
+}
+
+/// #2476: the smoke test passed whenever the marker appeared, so a run whose inner fcvm
+/// printed it and then hung until `timeout 600` (exit 124, CI job 149648361470) passed in
+/// 612 s. The test has to read the inner fcvm's status and fail on anything but 0.
+///
+/// RED BEFORE THE FIX: the test looked for the marker and never read
+/// `INNER_FCVM_EXIT_CODE`.
+#[test]
+fn the_nested_smoke_test_fails_unless_the_inner_fcvm_exits_zero() {
+    let source = nested_smoke_test_source();
+    let reads = source
+        .find(r#".strip_prefix("INNER_FCVM_EXIT_CODE=")"#)
+        .expect("the nested smoke test must read the inner fcvm's INNER_FCVM_EXIT_CODE line");
+    let requires_zero = source[reads..]
+        .find(r#"if inner_exit.as_deref() != Some("0") {"#)
+        .map(|offset| reads + offset)
+        .expect("the nested smoke test must fail when the inner fcvm's status is not 0");
+    let bails = source[requires_zero..]
+        .find("bail!(")
+        .expect("a nonzero inner status must fail the test");
+    let pass = source
+        .find(r#"println!("\n✅ NESTED TEST PASSED!");"#)
+        .expect("the nested smoke test's pass line is missing");
+    assert!(
+        requires_zero + bails < pass,
+        "the inner fcvm's status must be checked before the test can report a pass"
     );
 }

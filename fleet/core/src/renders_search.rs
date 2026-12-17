@@ -77,6 +77,10 @@ pub struct Render {
     /// started. A side kept below its level by something else (an engine being started
     /// again) still tags its renders with the level.
     pub level: u32,
+    /// The side's dwell epoch ([`LimitSearch::epoch`]) when this one started. A render that
+    /// ends in a later dwell says nothing about that dwell, even at the same level (a 5, 6,
+    /// 5 probe), so it counts toward the rate only.
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,8 @@ pub struct LimitSearch {
     params: SearchParams,
     pages: usize,
     level: u32,
+    /// Moves every time a dwell begins and never goes back, a restart included.
+    epoch: u64,
     phase: Phase,
     baseline: Vec<Option<f64>>,
     /// Render times of the renders that started at the current level, by page.
@@ -117,6 +123,9 @@ pub struct LimitSearch {
     curve: BTreeMap<u32, (f64, f64)>,
     /// The level to go back to once a baseline taken again is done.
     return_to: Option<u32>,
+    /// The side runs nothing on this host (`--max-fcvm 0`): no search, no level, and it
+    /// does not hold the other side's baseline back.
+    off: bool,
 }
 
 /// A render time for a set of renders of several pages: the mean over the pages of each
@@ -151,6 +160,7 @@ impl LimitSearch {
             params,
             pages,
             level: 1,
+            epoch: 0,
             phase: Phase::Baseline,
             baseline: vec![None; pages],
             at_level: vec![Vec::new(); pages],
@@ -163,14 +173,24 @@ impl LimitSearch {
             backed_off: None,
             curve: BTreeMap::new(),
             return_to: None,
+            off: false,
         }
+    }
+
+    /// The side runs nothing here. A restart keeps it.
+    pub fn set_off(&mut self) {
+        self.off = true;
     }
 
     /// The most renders in flight this side may run (its workers, its engines, its memory).
     /// The sides share every other parameter; this one is each side's own, and a restart
-    /// keeps it. A level above the new most comes down at the next decision.
+    /// keeps it. A level above the new most comes down now, and so do the limit and the
+    /// level a baseline taken again goes back to.
     pub fn set_max_in_flight(&mut self, most: u32) {
         self.params.max_in_flight = most.max(1);
+        let most = self.params.max_in_flight;
+        self.limit = self.limit.map(|l| l.min(most));
+        self.return_to = self.return_to.map(|l| l.min(most));
         if self.level > self.params.max_in_flight {
             self.level = self.params.max_in_flight;
             for v in &mut self.at_level {
@@ -178,12 +198,22 @@ impl LimitSearch {
             }
             self.failed_at_level = 0;
             self.completed = 0;
+            self.epoch += 1;
         }
+    }
+
+    /// The dwell the side is in; a render is tagged with it when it starts.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Renders in flight the side should run now.
     pub fn in_flight(&self) -> u32 {
-        self.level
+        if self.off {
+            0
+        } else {
+            self.level
+        }
     }
 
     /// The highest level that held, once the side has stepped back from a spike or reached
@@ -195,7 +225,7 @@ impl LimitSearch {
     /// The side found a limit (it stepped back from a spike, or reached the most it may
     /// run) and holds a level.
     pub fn settled(&self) -> bool {
-        self.limit.is_some() && self.phase == Phase::Holding
+        self.off || self.limit.is_some() && self.phase == Phase::Holding
     }
 
     pub fn taking_baseline(&self) -> bool {
@@ -203,8 +233,8 @@ impl LimitSearch {
     }
 
     /// A render completed. It counts toward the rate of the level the side runs now. Its
-    /// time and its failure say something about the level it started at only, so one that
-    /// started at another level is not kept beyond that.
+    /// time and its failure say something about the dwell it started in only, so one that
+    /// started at another level or in an earlier dwell is not kept beyond that.
     pub fn render(&mut self, r: Render) {
         if r.page >= self.pages {
             return;
@@ -212,7 +242,7 @@ impl LimitSearch {
         if r.ok {
             self.completed += 1;
         }
-        if r.level != self.level {
+        if r.level != self.level || r.epoch != self.epoch {
             return;
         }
         if !r.ok {
@@ -223,6 +253,7 @@ impl LimitSearch {
     }
 
     fn begin(&mut self, now_ms: u64, pressure_usec: Option<u64>) {
+        self.epoch += 1;
         for v in &mut self.at_level {
             v.clear();
         }
@@ -315,6 +346,9 @@ impl LimitSearch {
     /// cumulative `some` time from `cpu.pressure`, when it can be read. Returns the renders
     /// in flight the side should run from now.
     pub fn step(&mut self, now_ms: u64, pressure_usec: Option<u64>) -> u32 {
+        if self.off {
+            return 0;
+        }
         if self.since_ms.is_none() {
             self.begin(now_ms, pressure_usec);
             return self.level;
@@ -388,7 +422,7 @@ impl LimitSearch {
 
     /// Take the baseline again at one in flight, then go back to the level held now.
     pub fn rebaseline(&mut self, now_ms: u64, pressure_usec: Option<u64>) {
-        if self.phase == Phase::Baseline {
+        if self.off || self.phase == Phase::Baseline {
             return;
         }
         self.return_to = Some(self.limit.unwrap_or(self.level));
@@ -400,11 +434,17 @@ impl LimitSearch {
     /// The work changed (an overlay, a transform, a new snapshot or engine build): what was
     /// measured no longer describes it. From one in flight, with nothing known.
     pub fn restart(&mut self) {
+        let (off, epoch) = (self.off, self.epoch);
         *self = LimitSearch::new(self.params.clone(), self.pages);
+        self.off = off;
+        self.epoch = epoch + 1;
     }
 
     /// The search as the page shows it.
     pub fn view(&self) -> Search {
+        if self.off {
+            return Search::default();
+        }
         Search {
             in_flight: self.level,
             phase: match self.phase {
@@ -450,7 +490,7 @@ impl Pair {
     /// baseline again with the other at its limit, one side at a time.
     pub fn step(&mut self, now_ms: u64, pressure_usec: [Option<u64>; 2]) -> [u32; 2] {
         if self.sides.iter().all(|s| s.settled()) {
-            if let Some(i) = (0..2).find(|i| !self.rebased[*i]) {
+            if let Some(i) = (0..2).find(|i| !self.rebased[*i] && !self.sides[*i].off) {
                 self.sides[i].rebaseline(now_ms, pressure_usec[i]);
                 self.rebased[i] = true;
             }
@@ -475,6 +515,23 @@ mod tests {
     use super::*;
 
     /// Each side has its own most renders in flight, and starting again keeps it.
+    /// A cap lowered while a baseline is taken again holds: the level the search goes back
+    /// to and the limit it shows come down to the new most (#2148).
+    #[test]
+    fn a_lower_cap_during_a_rebaseline_holds_after_it() {
+        let mut s = LimitSearch::new(params(), 1);
+        s.set_max_in_flight(8);
+        s.step(0, None);
+        s.level = 6;
+        s.limit = Some(6);
+        s.phase = Phase::Holding;
+        s.rebaseline(1_000, None);
+        assert_eq!(s.in_flight(), 1);
+        s.set_max_in_flight(3);
+        assert_eq!(s.limit(), Some(3));
+        assert_eq!(s.return_to, Some(3));
+    }
+
     #[test]
     fn a_sides_own_most_survives_a_restart_and_caps_its_level() {
         let mut pair = Pair::new(SearchParams::default(), 2);
@@ -484,15 +541,17 @@ mod tests {
         let mut now = 0;
         pair.step(now, [Some(0), Some(0)]);
         for _ in 0..200 {
-            for side in 0..2 {
-                let level = pair.sides[side].in_flight();
+            for side in &mut pair.sides {
+                let level = side.in_flight();
                 for page in 0..2 {
                     for _ in 0..3 {
-                        pair.sides[side].render(Render {
+                        let epoch = side.epoch();
+                        side.render(Render {
                             page,
                             ms: 100.0,
                             ok: true,
                             level,
+                            epoch,
                         });
                     }
                 }
@@ -525,6 +584,7 @@ mod tests {
                     ms,
                     ok: true,
                     level,
+                    epoch: s.epoch(),
                 });
             }
         }
@@ -553,6 +613,40 @@ mod tests {
         panic!("no back-off in 200 steps");
     }
 
+    /// A render counts for the dwell it started in. One started at level 5 in the first
+    /// dwell at 5 and ending after a 5, 6, 5 probe is the earlier dwell's: its failure is not
+    /// the new dwell's, and does not back the side off again.
+    #[test]
+    fn a_render_that_started_in_an_earlier_dwell_at_the_same_level_is_not_this_dwells() {
+        let mut s = LimitSearch::new(params(), 2);
+        let (mut now, mut psi) = (0u64, 0u64);
+        s.step(now, Some(psi));
+        let mut old = None;
+        while s.view().backed_off.is_none() {
+            let level = s.in_flight();
+            if level == 5 {
+                old = Some((level, s.epoch()));
+            }
+            feed(&mut s, 2, 3, if level <= 5 { 100.0 } else { 1000.0 });
+            now += 1000;
+            s.step(now, Some(psi));
+            assert!(now < 200_000, "no back-off");
+        }
+        assert_eq!(s.in_flight(), 5, "back at 5 after the probe of 6");
+        let (level, epoch) = old.unwrap();
+        assert_ne!(epoch, s.epoch());
+        s.render(Render {
+            page: 0,
+            ms: 5.0,
+            ok: false,
+            level,
+            epoch,
+        });
+        psi += 1;
+        assert_eq!(s.step(now + 1, Some(psi)), 5);
+        assert_eq!(s.view().backed_off.unwrap().cause, SpikeCause::RenderTime);
+    }
+
     /// A level's rate is every render the side completed while it ran the level. Renders
     /// that were in flight when the level began complete in its first second or so; left
     /// out, a short dwell reads low by the mean render time over the dwell (on a host, a
@@ -573,6 +667,7 @@ mod tests {
                 ms: 1000.0,
                 ok: true,
                 level: 1,
+                epoch: s.epoch(),
             });
         }
         assert_eq!(s.step(7_000, Some(0)), 2, "no render of this level yet");
@@ -631,6 +726,7 @@ mod tests {
                 ms: 100.0,
                 ok: true,
                 level: 1,
+                epoch: s.epoch(),
             });
         }
         for _ in 0..2 {
@@ -639,6 +735,7 @@ mod tests {
                 ms: 900.0,
                 ok: true,
                 level: 1,
+                epoch: s.epoch(),
             });
         }
         assert_eq!(s.step(1000, Some(0)), 1);
@@ -648,6 +745,7 @@ mod tests {
             ms: 900.0,
             ok: true,
             level: 1,
+            epoch: s.epoch(),
         });
         assert_eq!(s.step(2000, Some(0)), 2);
         assert_eq!(s.view().phase, SearchPhase::Adding);
@@ -711,6 +809,7 @@ mod tests {
                         ms: *ms,
                         ok: true,
                         level,
+                        epoch: s.epoch(),
                     });
                 }
             }
@@ -735,6 +834,7 @@ mod tests {
             ms: 5.0,
             ok: false,
             level: 8,
+            epoch: s.epoch(),
         });
         psi += 1;
         assert_eq!(s.step(now + 1, Some(psi)), 4);
@@ -748,6 +848,7 @@ mod tests {
             ms: 1.0,
             ok: false,
             level: 1,
+            epoch: one.epoch(),
         });
         assert_eq!(one.step(1000, None), 1);
     }
@@ -929,6 +1030,30 @@ mod tests {
         }
         assert_eq!(baselines, [1, 1]);
         assert_eq!([p.sides[0].limit(), p.sides[1].limit()], [Some(4), Some(9)]);
+    }
+
+    #[test]
+    fn a_side_that_is_off_runs_nothing_and_does_not_hold_the_other_back() {
+        let mut pair = Pair::new(params(), 2);
+        pair.sides[0].set_off();
+        pair.sides[1].set_max_in_flight(1);
+        assert_eq!(pair.step(0, [Some(0), Some(0)]), [0, 1]);
+        // the other side's baseline, then its one level at its cap: it has its limit
+        feed(&mut pair.sides[1], 2, 3, 1000.0);
+        assert_eq!(pair.step(6_000, [Some(0), Some(0)])[0], 0);
+        feed(&mut pair.sides[1], 2, 3, 1000.0);
+        pair.step(12_000, [Some(0), Some(0)]);
+        assert!(pair.sides[1].settled());
+        // both settled, so the other side takes its baseline again; the off side would
+        // otherwise never be settled and it would never be asked to
+        pair.step(13_000, [Some(0), Some(0)]);
+        assert!(pair.sides[1].taking_baseline());
+        assert_eq!(pair.sides[0].view(), Search::default());
+        assert_eq!(pair.sides[0].in_flight(), 0);
+        // a restart (a new overlay) keeps it off
+        pair.restart();
+        assert_eq!(pair.step(14_000, [Some(0), Some(0)])[0], 0);
+        assert_eq!(pair.sides[0].view().in_flight, 0);
     }
 
     #[test]

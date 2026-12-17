@@ -275,23 +275,12 @@
         "viewer": "v1"
       },
       {
-        "args": {
-          "color": [
-            0.1,
-            0.1,
-            0.1
-          ],
-          "pos": [
-            5,
-            2,
-            3
-          ]
-        },
+        "args": {},
         "at": 4100,
         "id": "l6",
         "name": "light",
         "outcome": "refused",
-        "summary": "one light per 1 s per client",
+        "summary": "light refused",
         "viewer": "v1"
       }
     ],

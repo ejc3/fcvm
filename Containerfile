@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.83-bookworm
+FROM docker.io/library/rust:1.100.1-bookworm
 
 # Install Rust toolchain from rust-toolchain.toml
 COPY rust-toolchain.toml /tmp/rust-toolchain.toml
@@ -8,8 +8,9 @@ RUN RUST_VERSION=$(grep 'channel' /tmp/rust-toolchain.toml | cut -d'"' -f2) && \
     rustup component add rustfmt clippy && \
     rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
 
-# Install cargo tools
-RUN cargo install cargo-nextest cargo-audit cargo-deny --locked
+# Install cargo tools, at the versions the workflows install
+# (tests/test_ci_workflow_coverage.rs holds the two together).
+RUN cargo install cargo-nextest@0.9.152 cargo-audit@0.23.0 cargo-deny@0.22.3 --locked
 
 # Install system dependencies (including kernel build tools: flex, bison, bc, libelf-dev, libssl-dev)
 RUN apt-get update && apt-get install -y \
@@ -17,20 +18,12 @@ RUN apt-get update && apt-get install -y \
     musl-tools iproute2 iptables passt dnsmasq qemu-utils e2fsprogs btrfs-progs \
     parted fdisk podman skopeo git curl sudo procps zstd busybox-static cpio uidmap iputils-ping patch \
     flex bison bc libelf-dev libssl-dev libseccomp-dev \
-    jq \
+    jq strace \
     && rm -rf /var/lib/apt/lists/*
 
 # Build passt from source for consistent version across environments
-COPY scripts/build-passt.sh scripts/passt-*.patch /tmp/
-RUN /tmp/build-passt.sh && rm -rf /tmp/passt-build* /tmp/build-passt.sh /tmp/passt-*.patch
-
-# Install Firecracker
-ARG ARCH=aarch64
-RUN curl -fsSL -o /tmp/fc.tgz \
-    https://github.com/firecracker-microvm/firecracker/releases/download/v1.14.0/firecracker-v1.14.0-${ARCH}.tgz \
-    && tar --no-same-owner -xzf /tmp/fc.tgz -C /tmp \
-    && mv /tmp/release-v1.14.0-${ARCH}/firecracker-v1.14.0-${ARCH} /usr/local/bin/firecracker \
-    && rm -rf /tmp/fc.tgz /tmp/release-v1.14.0-${ARCH}
+COPY scripts/build-passt.sh /tmp/
+RUN /tmp/build-passt.sh && rm -rf /tmp/passt-build* /tmp/build-passt.sh
 
 # Setup testuser with sudo and namespace support
 RUN echo "user_allow_other" >> /etc/fuse.conf \

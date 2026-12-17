@@ -610,6 +610,38 @@ export interface PotatoRound {
   flight: PotatoFlight | null;
   /** The shortest hold of a lap this round completed. */
   best_lap_hold_ms: number | null;
+  /**
+   * What the coordinator and the host agent measure for the density page. Every one is null or
+   * empty when the coordinator or the agent does not send it, and the page then draws nothing for
+   * it (fleet POTATO-FIELDS): catches per second over the last lap, the best of the round,
+   * the completed laps, and the agent's CPU counts.
+   */
+  pace: number | null;
+  best_pace: number | null;
+  laps: PotatoLap[];
+  cpus_in_use: number | null;
+  cpus_peak: number | null;
+  asleep: number | null;
+  lead: number | null;
+  slowest_wake_ms: number | null;
+  cpus_busy: number | null;
+  /** Which machine holds each CPU, as of the latest catch. */
+  cpu_slots: PotatoSlot[] | null;
+}
+
+export interface PotatoLap {
+  lap: number;
+  /** Null when the lap's stamps put it faster than its holds allow: no point is drawn. */
+  pace: number | null;
+  hold_ms: number | null;
+  cpus_peak: number | null;
+  cpus_busy: number | null;
+}
+
+export interface PotatoSlot {
+  player: number;
+  /** `ball`, `ready`, `waking`, `saving` or `booting`. */
+  phase: string;
 }
 
 export interface PotatoPlayer {
@@ -622,6 +654,9 @@ export interface PotatoPlayer {
   since: number;
   last_sleep_ms: number | null;
   last_wake_ms: number | null;
+  /** How long its latest wake waited for a free CPU, and how long before its catch it was ready; null when not sent. */
+  cpu_wait_ms: number | null;
+  ready_margin_ms: number | null;
 }
 
 export interface PotatoDrop {
@@ -643,13 +678,23 @@ export interface PotatoDrop {
   sleep_stages: Record<string, number>;
   wake_stages: Record<string, number>;
   detail: string;
+  /** What was measured: `waking`, `cpu_wait`, `saving` or `proof`; null when none of these. */
+  cause: string | null;
+  /** The cause's measurement, ms (for `waking`, how long after the drop the catcher accepted). */
+  cause_ms: number | null;
+  /** How long the catcher's wake had waited for a CPU, ms, when sent. */
+  cpu_wait_ms: number | null;
+  /** The pace of the last completed lap when the ball dropped. */
+  pace: number | null;
 }
 
 export interface PotatoRung {
   size: number;
-  /** The shortest hold of a lap a round of this size completed, ever. */
-  record_hold_ms: number | null;
-  record_at: number | null;
+  /** The fastest pace, in catches per second, a round of this size held for one full lap. */
+  record_pace: number | null;
+  record_pace_at: number | null;
+  /** The record that stood before this one; null until a record of this size has been beaten. */
+  record_prev_pace: number | null;
   /** What ended its latest round. */
   broke: PotatoDrop | null;
   rounds: number;
@@ -675,6 +720,23 @@ export interface Potato {
   colours: number;
   /** The players the potato host runs; 0 while none is connected. */
   capacity: number;
+  /**
+   * What the host does for the snapshot every player starts from (`boot`: a machine is
+   * starting, `save`: it is being saved, `retry`: that failed and is tried again), since `at`.
+   * Null once the snapshot is there; no player runs before.
+   */
+  snapshot: { step: string; at: number } | null;
+  /** The CPU allotment the ladder was played under; null when the agent reports none. */
+  cpus: number | null;
+  /** True: a cpuset of exactly `cpus` host CPUs. False: only a cap on machines not asleep. */
+  confined: boolean | null;
+}
+
+/** Dual-stack viewer endpoints for Starts mode (`/starts/v1`), when a host serves it. */
+export interface StartsEndpoint {
+  host: string | null;
+  url: string | null;
+  v4_url: string | null;
 }
 
 export interface FleetState {
@@ -708,6 +770,8 @@ export interface FleetState {
   windows: Windows | null;
   /** Null when the fleet runs no Minecraft servers. */
   minecraft: Minecraft | null;
+  /** Null when no fleet host serves Starts mode. */
+  starts?: StartsEndpoint | null;
 }
 
 export interface SnapshotMsg {
@@ -784,6 +848,8 @@ export interface Admission {
   broadcast: Token | null;
   /** A late viewer: a new connection would get a seat now. */
   seat_free: boolean;
+  /** A late viewer: another tab of this browser holds a seat, which `take_seat` moves here. */
+  movable: boolean;
   capacity: number | null;
   /**
    * The connection must pass Turnstile before it is seated: until then it has no seat and no
@@ -816,7 +882,12 @@ export interface ErrorMsg {
   reason: string;
 }
 
-export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | MinecraftStatusMsg;
+/** To a hidden page whose seat another tab of its browser now holds: close the direct streams. */
+export interface PauseMsg {
+  type: "pause";
+}
+
+export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg;
 
 export const DEFAULT_IMAGE_ASPECT = 16 / 9;
 
@@ -856,6 +927,15 @@ export interface SeatMsg {
   type: "seat";
   ticket: string | null;
   returning: boolean;
+  /** A random id every tab of this browser shares: a seat moves only between tabs with the same one. */
+  browser: string | null;
+  /** This page has no broadcast to show instead, so it is seated as soon as there is room. */
+  waits: boolean;
+}
+
+/** The viewer asked for the live video in this tab: a free seat, or its other tab's. */
+export interface TakeSeatMsg {
+  type: "take_seat";
 }
 
 /**
@@ -866,7 +946,7 @@ export interface PlaybackMsg {
   type: "playback";
 }
 
-export type ClientMsg = IntentMsg | PingMsg | VerifyMsg | VisibilityMsg | SeatMsg | PlaybackMsg;
+export type ClientMsg = IntentMsg | PingMsg | VerifyMsg | VisibilityMsg | SeatMsg | TakeSeatMsg | PlaybackMsg;
 
 export function playbackMessage(): string {
   const m: PlaybackMsg = { type: "playback" };
@@ -877,8 +957,13 @@ export function playbackMessage(): string {
  * The first message on /live, with the seat ticket this tab holds, if any. A URL would carry
  * the ticket into proxy and access logs.
  */
-export function seatMessage(seat: string | null, returning: boolean): string {
-  const m: SeatMsg = { type: "seat", ticket: seat, returning };
+export function seatMessage(seat: string | null, returning: boolean, browser: string | null, waits: boolean): string {
+  const m: SeatMsg = { type: "seat", ticket: seat, returning, browser, waits };
+  return JSON.stringify(m);
+}
+
+export function takeSeatMessage(): string {
+  const m: TakeSeatMsg = { type: "take_seat" };
   return JSON.stringify(m);
 }
 
@@ -1241,6 +1326,10 @@ function parsePotatoDrop(v: unknown, where: string): PotatoDrop | null {
     sleep_stages: msMap(v["sleep_stages"], `${where}.sleep_stages`),
     wake_stages: msMap(v["wake_stages"], `${where}.wake_stages`),
     detail: strOrNull(v, "detail", where) ?? "",
+    cause: strOrNull(v, "cause", where),
+    cause_ms: numOrNull(v, "cause_ms", where),
+    cpu_wait_ms: numOrNull(v, "cpu_wait_ms", where),
+    pace: numOrNull(v, "pace", where),
   };
 }
 
@@ -1255,6 +1344,13 @@ function players(o: Obj, k: string, where: string): number[] {
     if (typeof x !== "number" || !Number.isInteger(x) || x < 0) throw new ProtocolError(`${where}.${k}[${i}] is not a player number`);
     return x;
   });
+}
+
+function parsePotatoSnapshot(v: unknown): Potato["snapshot"] {
+  if (v === null || v === undefined) return null;
+  const w = "potato.snapshot";
+  if (!isObj(v)) throw new ProtocolError(`${w} is not an object`);
+  return { step: str(v, "step", w), at: num(v, "at", w) };
 }
 
 function parsePotatoRound(v: unknown): PotatoRound | null {
@@ -1286,6 +1382,27 @@ function parsePotatoRound(v: unknown): PotatoRound | null {
     last_catch_at: numOrNull(v, "last_catch_at", w),
     flight,
     best_lap_hold_ms: numOrNull(v, "best_lap_hold_ms", w),
+    pace: numOrNull(v, "pace", w),
+    best_pace: numOrNull(v, "best_pace", w),
+    laps: v["laps"] === undefined || v["laps"] === null ? [] : arr(v, "laps", w).map((l, i) => {
+      const at = `${w}.laps[${i}]`;
+      if (!isObj(l)) throw new ProtocolError(`${at} is not an object`);
+      return { lap: num(l, "lap", at), pace: numOrNull(l, "pace", at), hold_ms: numOrNull(l, "hold_ms", at), cpus_peak: numOrNull(l, "cpus_peak", at), cpus_busy: numOrNull(l, "cpus_busy", at) };
+    }),
+    cpus_in_use: numOrNull(v, "cpus_in_use", w),
+    cpus_peak: numOrNull(v, "cpus_peak", w),
+    asleep: numOrNull(v, "asleep", w),
+    lead: numOrNull(v, "lead", w),
+    slowest_wake_ms: numOrNull(v, "slowest_wake_ms", w),
+    cpus_busy: numOrNull(v, "cpus_busy", w),
+    cpu_slots:
+      v["cpu_slots"] === undefined || v["cpu_slots"] === null
+        ? null
+        : arr(v, "cpu_slots", w).map((x, i) => {
+            const at = `${w}.cpu_slots[${i}]`;
+            if (!isObj(x)) throw new ProtocolError(`${at} is not an object`);
+            return { player: num(x, "player", at), phase: str(x, "phase", at) };
+          }),
   };
 }
 
@@ -1300,8 +1417,9 @@ function parsePotato(v: unknown): Potato | null {
     if (!isObj(r)) throw new ProtocolError(`${at} is not an object`);
     return {
       size: num(r, "size", at),
-      record_hold_ms: numOrNull(r, "record_hold_ms", at),
-      record_at: numOrNull(r, "record_at", at),
+      record_pace: numOrNull(r, "record_pace", at),
+      record_pace_at: numOrNull(r, "record_pace_at", at),
+      record_prev_pace: numOrNull(r, "record_prev_pace", at),
       broke: parsePotatoDrop(r["broke"], `${at}.broke`),
       rounds: numOrNull(r, "rounds", at) ?? 0,
     };
@@ -1317,6 +1435,8 @@ function parsePotato(v: unknown): Potato | null {
       since: num(p, "since", at),
       last_sleep_ms: numOrNull(p, "last_sleep_ms", at),
       last_wake_ms: numOrNull(p, "last_wake_ms", at),
+      cpu_wait_ms: numOrNull(p, "cpu_wait_ms", at),
+      ready_margin_ms: numOrNull(p, "ready_margin_ms", at),
     };
   });
   const rec = isObj(v["records"]) ? v["records"] : {};
@@ -1330,9 +1450,12 @@ function parsePotato(v: unknown): Potato | null {
       longest_round: parsePotatoRecord(rec["longest_round"], `${w}.records.longest_round`),
     },
     last_drop: parsePotatoDrop(v["last_drop"], `${w}.last_drop`),
+    snapshot: parsePotatoSnapshot(v["snapshot"]),
     next_round_at: numOrNull(v, "next_round_at", w),
     colours,
     capacity: numOrNull(v, "capacity", w) ?? 0,
+    cpus: numOrNull(v, "cpus", w),
+    confined: v["confined"] === true ? true : v["confined"] === false ? false : null,
   };
 }
 
@@ -1550,6 +1673,13 @@ function parseState(o: Obj): FleetState {
     potato: parsePotato(o["potato"]),
     windows: parseWindows(o["windows"]),
     minecraft: parseMinecraft(o["minecraft"]),
+    starts: isObj(o["starts"])
+      ? {
+          host: strOrNull(o["starts"], "host", "starts"),
+          url: strOrNull(o["starts"], "url", "starts"),
+          v4_url: strOrNull(o["starts"], "v4_url", "starts"),
+        }
+      : null,
   };
 }
 
@@ -1596,6 +1726,7 @@ function parseAdmission(v: Obj): AdmissionMsg {
     direct: parseToken(v, "direct", w),
     broadcast: parseToken(v, "broadcast", w),
     seat_free: v["seat_free"] === true,
+    movable: v["movable"] === true,
     capacity: typeof capacity === "number" ? capacity : null,
     verify: v["verify"] === true,
   };
@@ -1621,6 +1752,8 @@ export function parseServerMsg(text: string): ServerMsg {
       return { type: "claim", claim: parseClaim(obj(v, "claim", "claim")) };
     case "admission":
       return parseAdmission(v);
+    case "pause":
+      return { type: "pause" };
     case "receipt": {
       const r: ReceiptMsg = {
         type: "receipt",

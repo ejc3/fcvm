@@ -509,6 +509,19 @@ const QUIESCE_PHASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static CONSOLE: OnceLock<Arc<ConsoleShared>> = OnceLock::new();
 
+/// An agent warning about `error`, `[fc-agent] WARNING: <what>: <the error and its causes>`,
+/// on one line.
+///
+/// fcvm keeps a guest console line above DEBUG only when it carries the `[fc-agent]` marker
+/// (`console_line_is_important` in src/utils.rs). `{:?}` prints an anyhow error's causes
+/// under "Caused by:", each on a line of its own without the marker, so a job log had the
+/// warning and never its cause: in L3, `clock sync failed: connecting to host boot-plan
+/// vsock port` arrived in 5 of 6 runs of `test_nested_l3`, with nothing to say why (#2250).
+/// `{:#}` joins the causes with ": " on the warning's own line.
+pub fn warning(what: &str, error: &anyhow::Error) -> String {
+    format!("[fc-agent] WARNING: {what}: {error:#}")
+}
+
 /// fc-agent's `eprintln!`: the line in one write. Panics if the write fails, as std's does.
 pub fn eprint_line(args: std::fmt::Arguments<'_>) {
     if let Err(e) = write_line(&mut std::io::stderr().lock(), args) {
@@ -549,6 +562,9 @@ pub struct ConsoleShared {
     pipe_wr: OwnedFd,
     /// Bytes the writer thread has taken out of the pipe (responsibility taken).
     enqueued: AtomicU64,
+    /// Held by the writer from its read of the pipe until the bytes it read are in
+    /// `enqueued`, so [`ConsoleShared::unsent`] never looks while bytes are in neither.
+    counting: Mutex<()>,
     /// Bytes written to the console, handed to the host as restore progress, or
     /// deliberately dropped.
     /// Invariant: `enqueued - disposed` is what the writer still holds: its pending
@@ -614,10 +630,10 @@ impl std::error::Error for QuiesceError {}
 
 /// Redirect fd 1/2 to the console pipe and start the writer thread.
 ///
-/// Replaces the old direct dup2-to-/dev/console: systemd's `journal+console`
-/// path dies when journald crashes after a snapshot restore (journal corrupted
-/// mid-write), so fc-agent owns its console output directly — but through the
-/// pipe + writer thread so a dead console can never block a logging thread.
+/// Replaces the old direct dup2-to-/dev/console: fc-agent owns its console output
+/// directly rather than through systemd's `journal+console` path, so it does not
+/// depend on journald, and through the pipe + writer thread so a dead console can
+/// never block a logging thread.
 ///
 /// If `/dev/console` cannot be opened, fd 1/2 are left untouched.
 pub fn init() {
@@ -688,6 +704,7 @@ fn setup(console_fd: OwnedFd) -> nix::Result<Arc<ConsoleShared>> {
         pipe_rd,
         pipe_wr,
         enqueued: AtomicU64::new(0),
+        counting: Mutex::new(()),
         disposed: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         gate: AtomicUsize::new(0),
@@ -748,6 +765,7 @@ fn writer_loop(state: Arc<ConsoleShared>) {
         // 1) Drain the pipe (non-blocking) so producers can never wedge on it.
         fresh.clear();
         loop {
+            let counting = state.counting.lock().unwrap_or_else(|e| e.into_inner());
             match read(&state.pipe_rd, &mut buf) {
                 Ok(0) => break, // all write ends closed (cannot happen: we hold one)
                 Ok(n) => {
@@ -756,6 +774,7 @@ fn writer_loop(state: Arc<ConsoleShared>) {
                         state.stall_after_read_ms.load(Ordering::SeqCst),
                     ));
                     state.enqueued.fetch_add(n as u64, Ordering::SeqCst);
+                    drop(counting);
                     fresh.extend_from_slice(&buf[..n]);
                     // Route what was read before reading on, so a flood is bounded by
                     // the caps the routing applies and not held here.
@@ -934,6 +953,22 @@ impl ConsoleShared {
         }
     }
 
+    /// See [`unsent`]. A line counts from the moment its write to the pipe returns: it
+    /// is in the pipe, or the writer has it. The writer reads the pipe and counts what it
+    /// read under `counting`, which this takes, so no byte is between the two when the
+    /// sum is made. Without that a line the writer had read and not yet counted read as
+    /// sent, and `vitals::PileupOut` took a slow console's line to have cost nothing.
+    fn unsent(&self) -> Option<u64> {
+        let _counting = self.counting.lock().unwrap_or_else(|e| e.into_inner());
+        let piped = u64::try_from(self.pipe_backlog()).ok()?;
+        let held = self
+            .enqueued
+            .load(Ordering::SeqCst)
+            .saturating_sub(self.disposed.load(Ordering::SeqCst));
+        let queued = u64::try_from(self.uart_backlog()).ok()?;
+        Some(piped + held + queued)
+    }
+
     /// Everything logged before this call has been handed to the console (or
     /// dropped): the pipe is empty and the writer holds no pending bytes.
     fn flushed(&self) -> bool {
@@ -1051,6 +1086,34 @@ pub fn set_progress_sink(sink: Arc<dyn ProgressSink>) {
     if let Some(state) = CONSOLE.get() {
         state.ctl().sink = Some(sink);
     }
+}
+
+/// Hand one line of the agent's own to the host on the output connection, stamped now.
+/// False when no connection takes it (none registered, not established, its queue full):
+/// the caller still has the line. For output whose bulk must stay off the serial console
+/// outside a restore log window too (`vitals::PileupOut`).
+pub fn send_to_host(line: &str) -> bool {
+    let Some(state) = CONSOLE.get() else {
+        return false;
+    };
+    let sink = state.ctl().sink.clone();
+    let Some(sink) = sink else {
+        return false;
+    };
+    sink.connected()
+        && sink
+            .send(&[ProgressLine {
+                logged: Instant::now(),
+                bytes: line.as_bytes().to_vec(),
+            }])
+            .is_ok()
+}
+
+/// Bytes of this guest's console output that have not left for the UART: what is still in
+/// the pipe, what the writer thread holds, and what the tty has queued. None when there
+/// is no console of this module's, or the pipe or the tty will not say what it holds.
+pub fn unsent() -> Option<u64> {
+    CONSOLE.get()?.unsent()
 }
 
 /// A snapshot boundary is behind this guest and a restore of it may be under way: from
@@ -2028,6 +2091,39 @@ mod tests {
         );
     }
 
+    /// A line is unsent from the moment it is in the pipe. The writer reads the pipe and
+    /// counts what it read a moment later; a look in between saw the line in neither
+    /// place and called the console drained, so a pile-up line a slow console had not
+    /// begun to send was taken to have cost nothing.
+    ///
+    /// RED BEFORE `counting`: the first assertion read Some(0).
+    #[test]
+    fn a_line_the_writer_has_read_and_not_counted_is_unsent() {
+        let (console_wr, _console_rd) = fake_console();
+        let state = setup(console_wr).unwrap();
+        // The console is held, so the line stays with the writer once it is counted.
+        let _held = state
+            .quiesce()
+            .expect("quiesce on a pipe-backed console must report drained");
+        state.stall_after_read_ms.store(300, Ordering::SeqCst);
+        let line = b"[fcvm-vitals] pileup r=12 b=0\n";
+        write_pipe(&state, line);
+        assert_eq!(
+            state.unsent(),
+            Some(line.len() as u64),
+            "a line just written to the pipe read as sent"
+        );
+        assert!(
+            wait_until(|| state.pipe_backlog() == 0, Duration::from_secs(120)),
+            "the writer did not read the pipe"
+        );
+        assert_eq!(
+            state.unsent(),
+            Some(line.len() as u64),
+            "a line the writer had read read as sent"
+        );
+    }
+
     /// `console` without the ` held_ms=<n>` each held line ends in on the console, and how
     /// many lines had one.
     fn without_held(console: &str) -> (String, usize) {
@@ -2824,5 +2920,65 @@ mod tests {
         // A guest the handshake finds is not a restored clone ends the window.
         assert!(container
             .contains("ifresult!=CacheResult::WarmStart{crate::console::end_restore_log();}"));
+    }
+
+    /// An agent warning carries the error's causes on its own line. With `{:?}` they were
+    /// lines of their own under "Caused by:", which fcvm logs at DEBUG because they lack
+    /// the `[fc-agent]` marker, so a nested guest's warning reached the host without its
+    /// cause (#2250).
+    #[test]
+    fn a_warning_carries_the_whole_error_chain_on_one_line() {
+        let error = anyhow::anyhow!("Connection timed out (os error 110)")
+            .context("connecting vsock")
+            .context("connecting to host boot-plan vsock port");
+        let line = warning("clock sync failed", &error);
+        assert_eq!(
+            line,
+            "[fc-agent] WARNING: clock sync failed: connecting to host boot-plan vsock port: \
+             connecting vsock: Connection timed out (os error 110)"
+        );
+        assert!(!line.contains('\n'), "{line:?}");
+    }
+
+    /// No agent line prints an error with `{:?}`, whose causes land on lines without the
+    /// `[fc-agent]` marker. Only the code above each file's test module is searched, and
+    /// comment lines are skipped.
+    #[test]
+    fn no_agent_line_prints_an_error_with_debug() {
+        let sources = [
+            ("agent.rs", include_str!("agent.rs")),
+            ("bootplan.rs", include_str!("bootplan.rs")),
+            ("container.rs", include_str!("container.rs")),
+            ("mmds.rs", include_str!("mmds.rs")),
+            ("mounts.rs", include_str!("mounts.rs")),
+            ("network.rs", include_str!("network.rs")),
+            ("restore.rs", include_str!("restore.rs")),
+            ("snapshot_network.rs", include_str!("snapshot_network.rs")),
+            ("system.rs", include_str!("system.rs")),
+            ("vsock.rs", include_str!("vsock.rs")),
+        ];
+        for (name, source) in sources {
+            let code = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .map_or(source, |end| &source[..end]);
+            let squeezed: String = code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| line.split_whitespace())
+                .collect();
+            for pattern in [
+                "{e:?}",
+                "{err:?}",
+                "{error:?}",
+                "{:?}\",e)",
+                "{:?}\",err)",
+                "{:?}\",error)",
+            ] {
+                assert!(
+                    !squeezed.contains(pattern),
+                    "{name} prints an error with {pattern}; use console::warning or {{:#}}"
+                );
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { frameCtx, expectedRgb, type PatternScene } from "../mock/pattern.ts";
 import { SEAM_STOP, seamPoints, smoothAt } from "../mock/seam-pairs.ts";
 import { cameraAt } from "../core/scene.ts";
@@ -306,4 +306,68 @@ export async function wholeWithin(page: Page, id: string, within: string): Promi
     },
     [id, within] as const,
   );
+}
+
+/**
+ * The landing line and its "What is this?" control, on the page as it stands: the line is visible
+ * in the caption, beside or below its title, and clear of the stage, the control opens and closes by keyboard and by a click
+ * outside, focus returns to it, and on a phone the line is at most two lines high.
+ */
+export async function expectLanding(page: Page, o: { stage?: string | null; phone: boolean }): Promise<void> {
+  const opts = { ...o, phone: (page.viewportSize()?.width ?? 1024) <= 700 };
+  const line = page.getByTestId("landing-line");
+  await expect(line).toBeVisible();
+  const h1 = await page.locator("h1").first().boundingBox();
+  const l = (await line.boundingBox())!;
+  if (h1) expect(l.y >= h1.y + h1.height - 1 || l.x >= h1.x + h1.width - 1, "the line is beside its title or below it").toBe(true);
+  if (opts.stage) {
+    const s = await page.getByTestId(opts.stage).boundingBox();
+    const apart = l.y + l.height <= s!.y + 1 || s!.y + s!.height <= l.y + 1 || l.x + l.width <= s!.x + 1 || s!.x + s!.width <= l.x + 1;
+    expect(apart, "the line does not overlap the stage").toBe(true);
+  }
+  // The words are never cut: no clamp, so all of it is visible; two lines on a desktop, up to four at 360 px.
+  const m = await line.evaluate((el) => ({ lines: (el.getBoundingClientRect().height - parseFloat(getComputedStyle(el).paddingTop) - parseFloat(getComputedStyle(el).paddingBottom)) / parseFloat(getComputedStyle(el).lineHeight), clamp: getComputedStyle(el).webkitLineClamp, overflow: getComputedStyle(el).overflow }));
+  expect(m.clamp, "no line clamp").toBe("none");
+  expect(m.overflow).toBe("visible");
+  expect(m.lines, opts.phone ? "at most four lines on a 360 px phone" : "at most two lines on a desktop").toBeLessThanOrEqual(opts.phone ? 4.25 : 2.15);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), "no sideways scroll").toBeLessThanOrEqual(0);
+  const btn = page.getByTestId("landing-button");
+  await btn.focus();
+  await expect(btn).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Enter");
+  await expect(btn).toHaveAttribute("aria-expanded", "true");
+  const panel = page.getByTestId("landing-panel");
+  await expect(panel).toContainText("fcvm starts virtual machines from saved snapshots instead of booting them.");
+  await expect(panel).toHaveAttribute("aria-label", "What this page shows");
+  await expect(panel.getByTestId("landing-close")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(btn).toBeFocused();
+  await btn.click();
+  await expect(panel).toBeVisible();
+  await panel.getByTestId("landing-close").click();
+  await expect(panel).toHaveCount(0);
+  await expect(btn).toBeFocused();
+  await btn.click();
+  await expect(panel).toBeVisible();
+  const pb = (await panel.boundingBox())!;
+  const vp = page.viewportSize()!;
+  // a point outside the panel, on the page
+  await page.mouse.click(pb.y + pb.height / 2 > vp.height / 2 ? 2 : vp.width - 2, pb.y + pb.height / 2 > vp.height / 2 ? 2 : vp.height - 2);
+  await expect(panel).toHaveCount(0);
+}
+
+export type Box = { x: number; y: number; width: number; height: number };
+
+/**
+ * The element's box once it is visible. `Locator.boundingBox()` returns null for an element that
+ * is not laid out yet, so a bare `boundingBox()!` turns a page that has not drawn it into a
+ * TypeError. This waits for the element itself, then reads the rectangle in one task of the page.
+ */
+export async function visibleBox(locator: Locator): Promise<Box> {
+  await expect(locator).toBeVisible();
+  return locator.evaluate((e) => {
+    const r = e.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  });
 }

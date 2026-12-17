@@ -3,9 +3,10 @@
 //! the tile is down so it is drawn black.
 
 use super::codec::{Codec, DecoderIo};
+use super::compose::height_to_ask;
 use super::frame::{slot, Frame, Header};
 use super::TileEvent;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,13 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 /// `keys`: the layout's admission keys; each attempt subscribes with a token made for it (its
 /// first message, fleet/PROTOCOL.md "Access"), so a tile that drops after the first token
-/// expired is not refused.
+/// expired is not refused. `full_height`: the region's whole image, which each stream's own is
+/// brought to ([`height_to_ask`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read(
     tile: usize,
     base: String,
     keys: Vec<String>,
     codec: Arc<dyn Codec>,
     fps: u32,
+    full_height: u32,
     events: mpsc::Sender<TileEvent>,
     cancel: CancellationToken,
 ) {
@@ -31,7 +35,7 @@ pub(crate) async fn read(
         let admit = super::own_token(&keys, &name);
         tokio::select! {
             _ = cancel.cancelled() => return,
-            r = stream(tile, &base, admit.as_deref(), codec.as_ref(), fps, &events) => {
+            r = stream(tile, &base, admit.as_deref(), codec.as_ref(), fps, full_height, &events) => {
                 if let Err(e) = r {
                     tracing::debug!(url = %base, error = %format!("{e:#}"), "tile stream ended");
                 }
@@ -53,11 +57,11 @@ async fn stream(
     admit: Option<&str>,
     codec: &dyn Codec,
     fps: u32,
+    full_height: u32,
     events: &mpsc::Sender<TileEvent>,
 ) -> anyhow::Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let (mut ws, _) = crate::tls_provider::ws_connect(url).await?;
     if let Some(token) = admit {
-        use futures_util::SinkExt;
         ws.send(Message::Text(super::admit_first_message(token).into()))
             .await?;
     }
@@ -71,6 +75,9 @@ async fn stream(
     let mut unfed: Option<(f64, Vec<u8>)> = None;
     let mut arrivals: HashMap<i64, (Instant, f64)> = HashMap::new();
     let mut want_key = true;
+    // The last height asked for: a renderer that cannot give it (its encoder's smallest
+    // picture is larger) is not asked again.
+    let mut asked: Option<u32> = None;
     loop {
         tokio::select! {
             msg = ws.next(), if unfed.is_none() => {
@@ -78,6 +85,13 @@ async fn stream(
                 match msg? {
                     Message::Text(t) => {
                         let h: Header = serde_json::from_str(&t)?;
+                        if let Some(want) = height_to_ask(&h, full_height) {
+                            if asked != Some(want) {
+                                asked = Some(want);
+                                let m = serde_json::json!({ "h": want }).to_string();
+                                ws.send(Message::Text(m.into())).await?;
+                            }
+                        }
                         let (tx, rx): DecoderIo = codec.decoder(h.width, h.height)?;
                         dec_in = Some(tx);
                         dec_out = Some(rx);
@@ -195,7 +209,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(256);
         tokio::spawn(async move {
             let codec = Narrow::new(vec![]);
-            stream(0, &url, None, &codec, 30, &tx).await
+            stream(0, &url, None, &codec, 30, 2, &tx).await
         });
         let mut frames = 0;
         tokio::time::timeout(Duration::from_secs(10), async {

@@ -236,6 +236,71 @@ class Join(unittest.TestCase):
         self.assertAlmostEqual(restore_timeline.wall_of(anchors, 8_999_999_000), 14.0005, places=9)
 
 
+def restore_log(*guest_lines):
+    """A clone log: the VMM pid, the resume at 10.100, then fc-agent's lines 5 ms apart."""
+    head = [
+        "   100.00 2026-01-01T00:00:10.000000Z  INFO fcvm::firecracker::vm: Firecracker Child.id() returned: Some(4242)",
+        "   200.00 2026-01-01T00:00:10.100000Z  INFO fcvm::commands::common: VM resume completed duration_ms=0 total_snapshot_ms=6",
+    ]
+    body = [f"   {205 + 5 * i:.2f} 2026-01-01T00:00:10.{105 + 5 * i:03d}000Z  INFO fcvm::agent: [fc-agent] {text}"
+            for i, text in enumerate(guest_lines)]
+    return "\n".join(head + body) + "\n"
+
+
+RESET = "vsock transport reset observed; reading the restore document"
+NUDGE = "restore nudge received from the host; reading the restore document"
+
+
+def read_after(epoch):
+    return f'restore document read after the transport reset (restore_epoch=Some("{epoch}"))'
+
+
+class Wake(unittest.TestCase):
+    def parse(self, text):
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "c.log"
+            path.write_text(text)
+            return restore_timeline.parse_clone(str(path))
+
+    def test_a_guest_restored_before_gets_an_epoch_mark_too(self):
+        c = self.parse(restore_log(RESET, read_after("b"), "restore-epoch changed: a -> b",
+                                   "handling restore (epoch=b)"))
+        self.assertAlmostEqual(c["t"]["epoch"] - c["t"]["resume"], 15.0)
+        self.assertEqual(c["wake"], "reset")
+
+    def test_the_wake_whose_fetch_read_the_epoch_dispatched_it(self):
+        self.assertEqual(self.parse(restore_log(RESET, read_after("e"), "detected restore-epoch: e"))["wake"], "reset")
+        self.assertEqual(self.parse(restore_log(NUDGE, read_after("e"), "detected restore-epoch: e"))["wake"], "nudge")
+
+    def test_an_epoch_read_by_a_poll_is_a_poll_even_with_a_reset_read_later(self):
+        # The guest ran late: its poll and the reset were both ready, and the poll was taken.
+        c = self.parse(restore_log("output vsock EPOLLERR (transport reset)", "detected restore-epoch: e",
+                                   "handling restore (epoch=e)", RESET, read_after("e")))
+        self.assertEqual(c["wake"], "poll")
+
+    def test_a_reset_whose_fetch_found_no_new_epoch_does_not_claim_the_poll_after_it(self):
+        c = self.parse(restore_log(RESET, read_after("old"), "detected restore-epoch: e"))
+        self.assertEqual(c["wake"], "poll")
+
+    def test_a_log_without_an_epoch_line_has_no_wake(self):
+        self.assertIsNone(self.parse(restore_log("handling restore (epoch=e)"))["wake"])
+
+    def test_the_report_counts_restores_by_wake(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "run" / "clones"
+            d.mkdir(parents=True)
+            ready = "exec server ready vm_id=v"
+            (d / "a.log").write_text(restore_log(RESET, read_after("e"), "detected restore-epoch: e")
+                                     + "   300.00 2026-01-01T00:00:10.200000Z  INFO fcvm::commands::snapshot: fc-agent output connected, " + ready + "\n")
+            (d / "b.log").write_text(restore_log("detected restore-epoch: e")
+                                     + "   300.00 2026-01-01T00:00:10.200000Z  INFO fcvm::commands::snapshot: fc-agent output connected, " + ready + "\n")
+            text = Report().run_main(Path(t), [str(Path(t) / "run")])
+        self.assertIn("restores dispatched by: ", text)
+        self.assertIn("poll 1", text)
+        self.assertIn("reset 1", text)
+        self.assertIn("resume -> epoch, by the wake that dispatched the restore", text)
+        self.assertNotIn("after the restore finished", text)
+
 class Report(unittest.TestCase):
     def run_main(self, d, argv):
         import contextlib

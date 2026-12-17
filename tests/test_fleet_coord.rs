@@ -26,6 +26,11 @@ use tokio_tungstenite::tungstenite::Message;
 #[path = "../src/fleet/coord/access_jwt_testing.rs"]
 mod access_testing;
 
+// The library's `cfg(test)` module, by path: an address that refuses while the test holds
+// it, and a port for a program that binds it itself.
+#[path = "../src/test_ports.rs"]
+mod test_ports;
+
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -84,6 +89,21 @@ impl Default for Opts {
 struct Coord {
     url: String,
     handle: Handle,
+}
+
+/// Takes one from `n` unless it is zero, and says whether it did. A compare-exchange loop, because
+/// `fetch_update` is deprecated in Rust 1.100 and its replacement `try_update` is newer than the crate's
+/// rust-version.
+fn take_one(n: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = n.load(SeqCst);
+    while cur > 0 {
+        match n.compare_exchange_weak(cur, cur - 1, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+    false
 }
 
 async fn coordinator_with(o: Opts) -> Coord {
@@ -219,6 +239,20 @@ impl Viewer {
         v
     }
 
+    /// A tab of `browser` (the id its storage holds) behind the address `ip`. `waits`: a page of a
+    /// mode with no broadcast.
+    async fn connect_tab(url: &str, ip: &str, browser: &str, waits: bool) -> Viewer {
+        let mut v = Viewer::connect_raw(url, Some(ip)).await;
+        v.send(json!({"type": "seat", "ticket": null, "browser": browser, "waits": waits}))
+            .await;
+        v
+    }
+
+    async fn visible(&mut self, visible: bool) {
+        self.send(json!({"type": "visibility", "visible": visible}))
+            .await;
+    }
+
     async fn connect_raw(url: &str, ip: Option<&str>) -> Viewer {
         let headers: Vec<(&str, &str)> =
             ip.map(|ip| ("cf-connecting-ip", ip)).into_iter().collect();
@@ -240,7 +274,7 @@ impl Viewer {
                     .unwrap();
             req.headers_mut().insert(name, value.parse().unwrap());
         }
-        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (ws, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
         Viewer {
             ws,
             snapshots: BTreeMap::new(),
@@ -316,6 +350,25 @@ impl Viewer {
             }
             self.recv().await;
         }
+    }
+
+    /// The next admission `f` accepts that arrives from here on, within 10 s.
+    async fn next_admission(&mut self, f: impl Fn(&Value) -> bool) -> Value {
+        let read = self.other.len();
+        let next = async {
+            loop {
+                let new = self.other[read..]
+                    .iter()
+                    .find(|m| m["type"] == "admission" && f(m));
+                if let Some(m) = new {
+                    return m.clone();
+                }
+                self.recv().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the admission within 10 s")
     }
 
     /// Read until a snapshot at or past `version` arrives; returns its state.
@@ -695,7 +748,7 @@ async fn try_live(url: &str, ip: &str) -> Result<Ws, (u16, Option<String>)> {
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert("cf-connecting-ip", ip.parse().unwrap());
-    match tokio_tungstenite::connect_async(req).await {
+    match fcvm::tls_provider::ws_connect(req).await {
         Ok((ws, _)) => Ok(ws),
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err((
             r.status().as_u16(),
@@ -1309,7 +1362,7 @@ async fn agent_status(url: &str, headers: &[(&str, &str)]) -> u16 {
             tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
         req.headers_mut().insert(name, value.parse().unwrap());
     }
-    match tokio_tungstenite::connect_async(req).await {
+    match fcvm::tls_provider::ws_connect(req).await {
         Ok(_) => 101,
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => r.status().as_u16(),
         Err(e) => panic!("{e}"),
@@ -1397,11 +1450,13 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
                 class: fcvm::fleet::coord::hosts::HostClass::Gpu,
                 driver: fake.clone(),
                 regions: vec!["us-east-1".into()],
+                failures: None,
             },
             agents::FleetGroup {
                 class: fcvm::fleet::coord::hosts::HostClass::Renders,
                 driver: renders.clone(),
                 regions: vec!["us-east-2".into()],
+                failures: None,
             },
         ],
         fleet: "prod".into(),
@@ -1416,7 +1471,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     let dial = |host: &'static str| {
         let url = url.clone();
         async move {
-            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let (mut ws, _) = fcvm::tls_provider::ws_connect(url).await.unwrap();
             ws.send(Message::Text(
                 serde_json::to_string(&bare_hello(host)).unwrap().into(),
             ))
@@ -1445,7 +1500,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
         let mut req = url.as_str().into_client_request().unwrap();
         req.headers_mut()
             .insert("cf-connecting-ip", elsewhere.parse().unwrap());
-        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
         ws.send(Message::Text(
             serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
                 .unwrap()
@@ -1463,7 +1518,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     let dial_msg = |msg: AgentMsg| {
         let url = url.clone();
         async move {
-            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let (mut ws, _) = fcvm::tls_provider::ws_connect(url).await.unwrap();
             ws.send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
                 .await
                 .unwrap();
@@ -1489,7 +1544,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     let mut req = url.as_str().into_client_request().unwrap();
     req.headers_mut()
         .insert("cf-connecting-ip", "2001:db8:7:7::42".parse().unwrap());
-    let (mut ok6, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (mut ok6, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
     ok6.send(Message::Text(
         serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
             .unwrap()
@@ -1524,6 +1579,98 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     );
 }
 
+/// Each source a host may register from is checked on a coordinator that knows only that
+/// source: the IPv4 address, and the IPv6 prefix. With both on one coordinator, a refused
+/// source the other one covers would still show the host registered (#1968).
+#[tokio::test]
+async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
+    use fcvm::fleet::coord::hosts::{FakeHosts, Host, Market};
+    for (source, via_header, refused) in [
+        ("127.0.0.1", None, "2001:db8:7:7::42"),
+        (
+            "2001:db8:7:7::/80",
+            Some("2001:db8:7:7::42"),
+            "2001:db8:7:8::1",
+        ),
+    ] {
+        let fake = Arc::new(FakeHosts::default());
+        fake.hosts.lock().unwrap().insert(
+            "us-east-1".into(),
+            vec![Host {
+                id: "i-0aaaaaaaaaaaaaaa1".into(),
+                state: "running".into(),
+                market: Market::Spot,
+                sources: vec![source.into()],
+                zone: None,
+            }],
+        );
+        let identity = agents::FleetHosts {
+            groups: vec![agents::FleetGroup {
+                class: fcvm::fleet::coord::hosts::HostClass::Gpu,
+                driver: fake.clone(),
+                regions: vec!["us-east-1".into()],
+                failures: None,
+            }],
+            fleet: "prod".into(),
+        };
+        let c = coordinator_with(Opts {
+            agent_identity: Some(Arc::new(identity)),
+            ..Opts::default()
+        })
+        .await;
+        let url = c.url.replace("/live", "/agent");
+        let dial = |from: Option<&str>| {
+            let url = url.clone();
+            let from = from.map(str::to_string);
+            async move {
+                let mut req = url.as_str().into_client_request().unwrap();
+                if let Some(ip) = from {
+                    req.headers_mut()
+                        .insert("cf-connecting-ip", ip.parse().unwrap());
+                }
+                let (mut ws, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
+                ws.send(Message::Text(
+                    serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
+                        .unwrap()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws
+            }
+        };
+        // A source of another family or prefix is refused: its socket closes.
+        let mut ws = dial(Some(refused)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{refused} is refused on a coordinator that knows {source}"));
+        let _ok = dial(via_header).await;
+        let mut v = Viewer::connect(&c.url).await;
+        let s = tokio::time::timeout(
+            Duration::from_secs(10),
+            v.until(|s| {
+                s["fleet"]["agents"]["hosts"]
+                    .as_array()
+                    .is_some_and(|h| h.len() == 1)
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the host registers from {source} alone"));
+        assert_eq!(
+            s["fleet"]["agents"]["hosts"][0]["name"], "i-0aaaaaaaaaaaaaaa1",
+            "{}",
+            s["fleet"]["agents"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn pings_get_the_server_clock_and_garbage_gets_an_error() {
     let (url, _h) = coordinator(allow_all()).await;
@@ -1547,7 +1694,7 @@ async fn pings_get_the_server_clock_and_garbage_gets_an_error() {
 async fn the_agent_socket_answers_pings() {
     let c = coordinator_with(Opts::default()).await;
     let url = c.url.replace("/live", "/agent");
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(url).await.unwrap();
     let hello = AgentMsg::Hello {
         host: "gpu-a".into(),
         arch: "x86_64".into(),
@@ -2483,7 +2630,9 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
         .unwrap();
     agent.report("slot-1", "running", 1);
 
-    let http = reqwest::Client::new();
+    let http = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
     let r = http.get(format!("{base}/poster.jpg")).send().await.unwrap();
     assert_eq!(r.status(), 404, "no poster before the first hold converged");
     assert_eq!(r.headers()["cache-control"], "no-store");
@@ -2529,6 +2678,258 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
     drop(agent);
 }
 
+/// A tile's renderer, read directly: a raw stream whose header places the tile at `x0` in
+/// an 8 x 2 whole image. Records each request's path and query, and sends frames only while
+/// `sending` is set (the header at once).
+async fn fake_renderer(
+    epoch: u64,
+    x0: u32,
+    yuv: [u8; 3],
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+    sending: Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/frames", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = l.accept().await else {
+                return;
+            };
+            let asked = asked.clone();
+            let sending = sending.clone();
+            tokio::spawn(async move {
+                let record = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                              resp| {
+                    asked.lock().unwrap().push(req.uri().to_string());
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, record).await else {
+                    return;
+                };
+                let h = json!({"codec": "raw", "width": 4, "height": 2, "full_width": 8,
+                    "full_height": 2, "x0": x0, "y0": 0, "fps": 30});
+                if ws.send(Message::Text(h.to_string().into())).await.is_err() {
+                    return;
+                }
+                let mut au = Vec::new();
+                for v in yuv {
+                    au.extend(std::iter::repeat_n(v, 8));
+                }
+                for number in 0u32.. {
+                    tokio::time::sleep(Duration::from_millis(33)).await;
+                    if !sending.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
+                    let t = (now_ms() - epoch) as f64 / 1000.0;
+                    let f = Frame {
+                        key: true,
+                        width: 4,
+                        height: 2,
+                        t,
+                        number,
+                        au: au.clone(),
+                    };
+                    if ws.send(Message::Binary(f.encode().into())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Without region aggregators (the deployed fleets run direct streams only: no host
+/// aggregator and no EC2 aggregator) the poster reads every placed tile's renderer and
+/// places each at its spot. Before this it had no source at all, skipped every stop without
+/// a word, and `/poster.jpg` answered "no poster yet" for as long as the fleet ran (#2449).
+#[tokio::test]
+async fn the_poster_reads_the_tiles_when_no_aggregator_runs() {
+    let epoch = now_ms();
+    let red = [63, 102, 240];
+    let blue = [32, 240, 118];
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let left = fake_renderer(epoch, 0, red, asked.clone(), on.clone()).await;
+    let right = fake_renderer(epoch, 4, blue, asked.clone(), on).await;
+    let config = Config {
+        max_tiles: 2,
+        fcvm_tiles: 2,
+        ..Config::default()
+    };
+    let (handle, _actor) = start(State::new(config, epoch), None, None, None, None, None);
+    let poster = Arc::new(poster::Poster::default());
+    tokio::spawn(poster::run(
+        handle.clone(),
+        poster.clone(),
+        Arc::new(Raw),
+        poster::StillEncoder::Ppm,
+    ));
+    let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
+    agent.assign().await;
+    // No AgentMsg::Aggregate: this host runs no aggregator.
+    for (id, url) in [("slot-1", &left), ("slot-2", &right)] {
+        agent
+            .to_coord
+            .send(AgentMsg::Slot(SlotReport {
+                id: id.into(),
+                phase: "running".into(),
+                generation: 1,
+                vm: Some(format!("fleet-{id}")),
+                frame_url: Some(url.clone()),
+                timings: BTreeMap::new(),
+                error: None,
+                retry_in_ms: None,
+                ipv6: None,
+                ipv4: None,
+                v4_port: None,
+                place: None,
+                desktop_at: None,
+                first_chunk_at: None,
+            }))
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let still = loop {
+        if let Some(s) = poster.latest() {
+            break s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no poster after 20 s with every tile running and no aggregator"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let header = b"P6\n8 2\n255\n";
+    let body = &still.bytes;
+    assert!(
+        body.starts_with(header),
+        "{:?}",
+        &body[..12.min(body.len())]
+    );
+    let px = |x: usize, y: usize| {
+        let i = header.len() + (y * 8 + x) * 3;
+        [body[i], body[i + 1], body[i + 2]]
+    };
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3);
+    let (l, r) = (px(0, 0), px(7, 1));
+    let colors = [l, r];
+    assert!(
+        colors.iter().any(|c| near(*c, [255, 0, 0]))
+            && colors.iter().any(|c| near(*c, [0, 0, 255])),
+        "both tiles are in the poster: left {l:?}, right {r:?}"
+    );
+    // Each tile is asked for its height in the poster's image and the standard stream.
+    let asked = asked.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    for q in &asked {
+        assert!(q.contains("h=") && q.contains("q=std"), "{q}");
+    }
+    drop(agent);
+}
+
+/// A tile lent to a visitor during a capture draws that visitor's private camera, which
+/// must not reach the public poster: the capture is thrown away and the next stop's is
+/// published. The renderers hold their frames until the claim has committed, so the claim
+/// lands between the poster's subscription and its frame.
+#[tokio::test]
+async fn a_tile_lent_during_the_capture_keeps_its_frames_out_of_the_poster() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let epoch = now_ms();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sending = Arc::new(AtomicBool::new(false));
+    let left = fake_renderer(epoch, 0, [63, 102, 240], asked.clone(), sending.clone()).await;
+    let right = fake_renderer(epoch, 4, [32, 240, 118], asked.clone(), sending.clone()).await;
+    let config = Config {
+        max_tiles: 2,
+        fcvm_tiles: 2,
+        ..Config::default()
+    };
+    let (handle, _actor) = start(State::new(config, epoch), None, None, None, None, None);
+    let poster = Arc::new(poster::Poster::default());
+    tokio::spawn(poster::run(
+        handle.clone(),
+        poster.clone(),
+        Arc::new(Raw),
+        poster::StillEncoder::Ppm,
+    ));
+    let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
+    agent.assign().await;
+    for (id, url) in [("slot-1", &left), ("slot-2", &right)] {
+        agent
+            .to_coord
+            .send(AgentMsg::Slot(SlotReport {
+                id: id.into(),
+                phase: "running".into(),
+                generation: 1,
+                vm: Some(format!("fleet-{id}")),
+                frame_url: Some(url.clone()),
+                timings: BTreeMap::new(),
+                error: None,
+                retry_in_ms: None,
+                ipv6: None,
+                ipv4: None,
+                v4_port: None,
+                place: None,
+                desktop_at: None,
+                first_chunk_at: None,
+            }))
+            .unwrap();
+    }
+    // The poster has subscribed to both tiles for the first stop's capture.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while asked.lock().unwrap().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the poster never subscribed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first = handle
+        .poster_plan()
+        .await
+        .expect("a plan at the first stop");
+    let first_at = first.arrive_t + poster::CONVERGE_SECS;
+    handle
+        .apply(Event::ViewerJoined {
+            at: now_ms(),
+            viewer: "v-1".into(),
+            client: Some("198.51.100.7".into()),
+            returning: false,
+        })
+        .await;
+    let r = handle
+        .apply(Event::Intent {
+            at: now_ms(),
+            viewer: "v-1".into(),
+            client: Some("198.51.100.7".into()),
+            id: "c1".into(),
+            name: "claim_gpu".into(),
+            args: claim_args(),
+            check: None,
+            secret: Some("session-token".into()),
+        })
+        .await
+        .expect("a receipt");
+    assert_eq!(r.outcome, fleet_core::state::Outcome::Committed, "{r:?}");
+    sending.store(true, Ordering::SeqCst);
+    // A later stop's poster is the definite event; the first stop's must never appear.
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let still = loop {
+        if let Some(s) = poster.latest() {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "no poster after 90 s");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        still.t > first_at,
+        "the stop whose capture a tile was lent during was published (t={}, that stop's capture time {first_at})",
+        still.t
+    );
+    drop(agent);
+}
+
 /// A cross-origin browser is refused unless its origin is configured; same-origin pages
 /// and clients that send no Origin (not browsers) are served.
 #[tokio::test]
@@ -2543,7 +2944,7 @@ async fn live_refuses_origins_it_was_not_given() {
         r.headers_mut().insert("origin", o.parse().unwrap());
         r
     };
-    match tokio_tungstenite::connect_async(with_origin("https://evil.example")).await {
+    match fcvm::tls_provider::ws_connect(with_origin("https://evil.example")).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             assert_eq!(resp.status(), 403)
         }
@@ -2551,18 +2952,16 @@ async fn live_refuses_origins_it_was_not_given() {
         Ok(_) => panic!("a foreign origin must get 403, got a socket"),
     }
     let tricky =
-        tokio_tungstenite::connect_async(with_origin(&format!("http://{host}.evil.example"))).await;
+        fcvm::tls_provider::ws_connect(with_origin(&format!("http://{host}.evil.example"))).await;
     assert!(tricky.is_err(), "a look-alike origin must be refused");
     for ok in ["https://wall.example".to_string(), format!("http://{host}")] {
-        let (mut ws, _) = tokio_tungstenite::connect_async(with_origin(&ok))
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(with_origin(&ok))
             .await
             .unwrap_or_else(|e| panic!("{ok} must be allowed: {e}"));
         let first = ws.next().await.unwrap().unwrap();
         assert!(first.to_text().unwrap().contains("hello"));
     }
-    let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str())
-        .await
-        .unwrap();
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(url.as_str()).await.unwrap();
     assert!(ws.next().await.unwrap().is_ok());
 }
 
@@ -3775,6 +4174,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
         broadcast_layout: tokio::sync::watch::channel(None).0,
         power: tokio::sync::watch::channel(String::new()).0,
         draining: Default::default(),
+        hellos: Default::default(),
         scene: tokio::sync::watch::channel(None).0,
         budget: tokio::sync::watch::channel(None).0,
         zone: None,
@@ -4184,7 +4584,9 @@ async fn a_quarantined_gpu_returns_only_by_the_operator() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(snap(&handle)["counters"]["restores"], 1);
-    let r = reqwest::Client::new()
+    let r = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client")
         .post(format!("{admin_url}/quarantine/release"))
         .json(&json!({"host": "gpu-a", "sbdf": "0000:01:00.0"}))
         .send()
@@ -4286,6 +4688,8 @@ fn host_config(
         liveness: Duration::from_millis(100),
         capacity_retry: Duration::from_millis(300),
         lost_launch_ttl: Duration::from_secs(60),
+        agent_deadline: Some(Duration::from_secs(300)),
+        hello_failures: Default::default(),
     }
 }
 
@@ -4297,6 +4701,7 @@ fn renders_config(
 ) -> fcvm::fleet::coord::hosts::HostConfig {
     fcvm::fleet::coord::hosts::HostConfig {
         class: fcvm::fleet::coord::hosts::HostClass::Renders,
+        agent_deadline: None,
         ..host_config(fake, &[region], 1, 1)
     }
 }
@@ -4654,8 +5059,9 @@ async fn a_quota_refused_launch_stays_degraded_between_attempts() {
 }
 
 /// The fleet never runs more on-demand hosts than the cap, all regions together: with
-/// spot refused in two regions and a cap of 1, one region gets an on-demand host and the
-/// other waits for capacity (asking spot again, never on demand).
+/// spot refused in two regions, two hosts wanted and a cap of 1, the first region gets one
+/// on-demand host and the other host waits for capacity (spot asked again in both regions,
+/// never on demand).
 #[tokio::test]
 async fn on_demand_hosts_stay_within_the_cap_across_regions() {
     use fcvm::fleet::coord::hosts::{FakeHosts, Market};
@@ -4671,7 +5077,7 @@ async fn on_demand_hosts_stay_within_the_cap_across_regions() {
         None,
         None,
         None,
-        Some(host_config(&fake, &["us-east-1", "us-east-2"], 1, 1)),
+        Some(host_config(&fake, &["us-east-1", "us-east-2"], 2, 1)),
         None,
     );
     until_hosts(&fake, "one on-demand host", |f| {
@@ -4684,20 +5090,20 @@ async fn on_demand_hosts_stay_within_the_cap_across_regions() {
         .into_iter()
         .filter(|c| c.contains("on-demand"))
         .collect();
-    assert_eq!(od.len(), 1, "{:?}", fake.calls());
-    assert_eq!(
-        fake.present("us-east-1").len() + fake.present("us-east-2").len(),
-        1
-    );
-    assert!(
-        launches(&fake)
-            .iter()
-            .filter(|c| c.starts_with("launch us-east-2 spot"))
-            .count()
-            >= 2,
-        "the short region did not ask spot again: {:?}",
-        fake.calls()
-    );
+    assert_eq!(od, ["launch us-east-1 on-demand 1"], "{:?}", fake.calls());
+    assert_eq!(fake.present("us-east-1").len(), 1);
+    assert!(fake.present("us-east-2").is_empty());
+    for r in ["us-east-1", "us-east-2"] {
+        assert!(
+            launches(&fake)
+                .iter()
+                .filter(|c| c.starts_with(&format!("launch {r} spot")))
+                .count()
+                >= 2,
+            "{r} was not asked for spot again: {:?}",
+            fake.calls()
+        );
+    }
 }
 
 /// A region that cannot be listed leaves the fleet's on-demand hosts uncounted, so no region
@@ -4706,10 +5112,12 @@ async fn on_demand_hosts_stay_within_the_cap_across_regions() {
 async fn an_uncounted_region_holds_back_the_on_demand_fallback() {
     use fcvm::fleet::coord::hosts::{FakeHosts, Market};
     let fake = Arc::new(FakeHosts::default());
-    fake.capacity
-        .lock()
-        .unwrap()
-        .insert(("us-east-1".into(), Market::Spot), 0);
+    for r in ["us-east-1", "us-east-2"] {
+        fake.capacity
+            .lock()
+            .unwrap()
+            .insert((r.into(), Market::Spot), 0);
+    }
     fake.fail_lists
         .lock()
         .unwrap()
@@ -4722,8 +5130,8 @@ async fn an_uncounted_region_holds_back_the_on_demand_fallback() {
         Some(host_config(&fake, &["us-east-1", "us-east-2"], 1, 8)),
         None,
     );
-    until_hosts(&fake, "us-east-2 listed", |f| {
-        f.fail_lists.lock().unwrap()["us-east-2"] == 0 && !f.present("us-east-2").is_empty()
+    until_hosts(&fake, "the on-demand host", |f| {
+        f.fail_lists.lock().unwrap()["us-east-2"] == 0 && !f.present("us-east-1").is_empty()
     })
     .await;
     let calls = fake.calls();
@@ -5004,38 +5412,51 @@ async fn a_lost_launch_whose_host_is_listed_stays_protected_from_later_omissions
     assert_eq!(launched, 1, "{:?}", fake.calls());
 }
 
-/// A lost on-demand launch whose host the next list shows releases its reservation: the
-/// region is full, its token is dropped, and the host is counted once. With a cap of 2, the
-/// other region still gets an on-demand host when its spot host is reclaimed and spot is
-/// refused.
+/// A lost on-demand launch whose host the next list shows releases its reservation: its
+/// token is dropped, and the host is counted once. With a cap of 2, a second on-demand host
+/// still launches when the spot host is reclaimed and spot is refused.
 #[tokio::test]
 async fn a_lost_launch_whose_host_is_listed_releases_its_reservation() {
-    use fcvm::fleet::coord::hosts::{FakeHosts, Market};
+    use fcvm::fleet::coord::hosts::{FakeHosts, Host, Market};
     let fake = Arc::new(FakeHosts::default());
     fake.capacity.lock().unwrap().extend([
         (("us-east-1".to_string(), Market::Spot), 0),
-        (("us-east-2".to_string(), Market::Spot), 1),
+        (("us-east-2".to_string(), Market::Spot), 0),
     ]);
+    // A spot host from before: the shortfall is one host, which falls back to on demand.
+    fake.hosts.lock().unwrap().insert(
+        "us-east-2".into(),
+        vec![Host {
+            id: "i-0123456789abcdef0".into(),
+            state: "running".into(),
+            market: Market::Spot,
+            sources: Vec::new(),
+            zone: None,
+        }],
+    );
     *fake.ambiguous.lock().unwrap() = 1;
     let (_handle, _actor) = start(
         State::new(Config::default(), now_ms()),
         None,
         None,
         None,
-        Some(host_config(&fake, &["us-east-1", "us-east-2"], 1, 2)),
+        Some(host_config(&fake, &["us-east-1", "us-east-2"], 2, 2)),
         None,
     );
-    until_hosts(&fake, "a host in each region", |f| {
-        f.present("us-east-1").len() == 1 && f.present("us-east-2").len() == 1
+    until_hosts(&fake, "the lost launch's on-demand host", |f| {
+        f.present("us-east-1").len() == 1
     })
     .await;
     // Past the pass that lists the lost launch's host.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    fake.set_state("us-east-2", "pending", "terminated");
-    until_hosts(&fake, "an on-demand host in us-east-2", |f| {
-        f.present("us-east-2")
+    fake.set_state("us-east-2", "running", "terminated");
+    until_hosts(&fake, "a second on-demand host", |f| {
+        ["us-east-1", "us-east-2"]
             .iter()
-            .any(|h| h.market == Market::OnDemand)
+            .flat_map(|r| f.present(r))
+            .filter(|h| h.market == Market::OnDemand)
+            .count()
+            == 2
     })
     .await;
 }
@@ -5276,10 +5697,13 @@ async fn a_renders_group_reports_no_gpu_hosts() {
     let (handle, _reports, events) = recorder();
     let (power_tx, power_rx) = tokio::sync::watch::channel("waking".to_string());
     let (_drain_tx, drain_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_hello_tx, hello_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run(
         renders_config(&renders, "us-east-1"),
         power_rx,
         drain_rx,
+        hello_rx,
+        tokio::sync::watch::channel(true).1,
         handle,
     ));
     until_hosts(&renders, "the renders host", |f| {
@@ -5383,7 +5807,7 @@ async fn a_notice_reaches_only_the_launcher_of_its_instance() {
     let renders_id = renders.present("us-east-1")[0].id.clone();
     let gpu_id = gpu.present("us-east-1")[0].id.clone();
     let mut pages = dial_pages_agent_on(&url, &renders_id).await;
-    let (mut wall, _) = tokio_tungstenite::connect_async(url.replace("/live", "/agent").as_str())
+    let (mut wall, _) = fcvm::tls_provider::ws_connect(url.replace("/live", "/agent").as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": gpu_id, "arch": "x86_64", "capacity": 1,
@@ -6152,7 +6576,7 @@ async fn a_poster_plan_names_only_placed_aggregators() {
 async fn an_agent_can_dial_the_agent_websocket() {
     let c = coordinator_with(Opts::default()).await;
     let agent_url = c.url.replace("/live", "/agent");
-    let (mut ws, _) = tokio_tungstenite::connect_async(agent_url.as_str())
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(agent_url.as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": "gpu-dial", "arch": "x86_64",
@@ -7041,7 +7465,7 @@ async fn coord_process(state: &std::path::Path) -> CoordProcess {
 /// An agent on the coordinator's `/agent` socket with two GPUs: with one tile on the wall, the
 /// second is the standby GPU a claim takes.
 async fn dial_agent(live: &str) -> Ws {
-    let (mut ws, _) = tokio_tungstenite::connect_async(live.replace("/live", "/agent").as_str())
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(live.replace("/live", "/agent").as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": "gpu-a", "arch": "x86_64", "capacity": 2,
@@ -7145,7 +7569,7 @@ async fn dial_pages_agent(live: &str) -> Ws {
 
 /// [`dial_pages_agent`] for the host named `host`.
 async fn dial_pages_agent_on(live: &str, host: &str) -> Ws {
-    let (mut ws, _) = tokio_tungstenite::connect_async(live.replace("/live", "/agent").as_str())
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(live.replace("/live", "/agent").as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": host, "arch": "aarch64", "capacity": 0,
@@ -7401,10 +7825,7 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
                 match action {
                     "RunInstances" => {
                         tokio::time::sleep(api.run_delay).await;
-                        let throttled = api
-                            .throttle_runs
-                            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
-                            .is_ok();
+                        let throttled = take_one(&api.throttle_runs);
                         if throttled {
                             return (
                                 StatusCode::SERVICE_UNAVAILABLE,
@@ -7438,6 +7859,7 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
                     "DescribeInstances" if api.gone.contains(&params["InstanceId.1"]) => (StatusCode::OK, format!("<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><code>48</code><name>terminated</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>", params["InstanceId.1"])),
                     "DescribeInstances" => (StatusCode::OK, "<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>i-0123456789abcdef0</instanceId><instanceState><code>16</code><name>running</name></instanceState><ipAddress>127.0.0.1</ipAddress><ipv6Address>2001:db8::5</ipv6Address></item></instancesSet></item></reservationSet></DescribeInstancesResponse>".into()),
                     "TerminateInstances" => (StatusCode::OK, "<TerminateInstancesResponse/>".into()),
+                    "GetConsoleOutput" => (StatusCode::OK, format!("<GetConsoleOutputResponse><instanceId>{}</instanceId><timestamp>2026-12-09T01:40:00.000Z</timestamp><output>WyAgICAwLjAwMDAwMF0gTGludXggdmVyc2lvbgpmYy1hZ2VudDogbm8gcm91dGUgdG8gdGhlIGNvb3JkaW5hdG9yCg==</output></GetConsoleOutputResponse>", params["InstanceId"])),
                     // An instant EC2 Fleet: spot is refused per pool where the region has no spot
                     // capacity (a 200 with an errorSet, as EC2 answers it); on demand launches.
                     "DescribeLaunchTemplateVersions" => {
@@ -7475,10 +7897,7 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
                                 }
                             }
                         }
-                        let lost = api
-                            .lose_fleet_answers
-                            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
-                            .is_ok();
+                        let lost = take_one(&api.lose_fleet_answers);
                         if lost {
                             return (
                                 StatusCode::SERVICE_UNAVAILABLE,
@@ -7514,6 +7933,37 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
     let base = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     base
+}
+
+/// The host driver reads an instance's latest console with one GetConsoleOutput, signed like
+/// its other EC2 calls, and decodes its base64 output.
+#[tokio::test]
+async fn the_aws_host_driver_reads_the_latest_console() {
+    use fcvm::fleet::coord::hosts::{AwsHosts, HostDriver};
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDFORTESTS");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-for-tests");
+    let api = FakeEc2Api::default();
+    let base = fake_ec2_api(api.clone()).await;
+    let mut d = AwsHosts::new(
+        &["us-east-1:fcvm-fleet-host-x86_64".parse().unwrap()],
+        &["us-east-1:subnet-0000000000000000a".parse().unwrap()],
+        "prod".into(),
+    )
+    .unwrap();
+    d.endpoints.insert("us-east-1".into(), base);
+    let text = d.console("us-east-1", "i-0123456789abcdef0").await.unwrap();
+    assert_eq!(
+        text,
+        "[    0.000000] Linux version\nfc-agent: no route to the coordinator\n"
+    );
+    let calls = api.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (region, params) = &calls[0];
+    assert_eq!(region, "us-east-1");
+    assert_eq!(params["Action"], "GetConsoleOutput");
+    assert_eq!(params["InstanceId"], "i-0123456789abcdef0");
+    assert_eq!(params["Latest"], "true");
+    assert_eq!(params["Version"], "2016-11-15");
 }
 
 /// A spread launch reads the region's subnets' zones once (DescribeSubnets), names only the
@@ -7888,12 +8338,13 @@ async fn the_aws_tile_driver_sees_a_reclaimed_instance_and_a_stopped_renderer() 
         Liveness::Dead(why) => assert!(why.contains("CUDA error 999"), "{why}"),
         other => panic!("a failed renderer is {other:?}"),
     }
-    // Nothing listens on a port that was bound and released.
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    match driver(closed).alive("ec2-1", &running).await.unwrap() {
+    // Nothing listens on this address, and nothing else can while the socket is held.
+    let (_held, closed) = test_ports::refused_address();
+    match driver(closed.port())
+        .alive("ec2-1", &running)
+        .await
+        .unwrap()
+    {
         Liveness::Silent(_) => {}
         other => panic!("a renderer that does not answer is {other:?}"),
     }
@@ -8392,11 +8843,22 @@ async fn the_aws_tile_driver_launches_waits_and_terminates() {
         Some("wss://ec2-1.fcvm.example/frames")
     );
     {
-        let calls = api.calls.lock().unwrap();
+        // The launches; the template-type reads before each are not counted.
+        let calls: Vec<_> = api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p["Action"] == "RunInstances")
+            .cloned()
+            .collect();
         assert_eq!(calls[0].0, "us-east-1", "the first region is tried first");
         let (region, p) = &calls[1];
         assert_eq!(region, "us-west-2");
         assert_eq!(p["LaunchTemplate.Version"], "$Default");
+        // The type the rate check passed is the type launched, not whatever the default
+        // version names by the time the launch is sent.
+        assert_eq!(p["InstanceType"], "g4dn.metal");
         assert_eq!(p["TagSpecification.1.Tag.1.Key"], "Purpose");
         assert_eq!(p["TagSpecification.1.Tag.1.Value"], "fcvm-fleet-tile");
         assert_eq!(p["TagSpecification.1.Tag.2.Value"], "ec2-1");
@@ -9156,7 +9618,7 @@ async fn pool_ec2_api(api: Arc<std::sync::Mutex<PoolEc2>>) -> String {
                     ok(format!("<DescribeInstancesResponse><reservationSet>{items}</reservationSet></DescribeInstancesResponse>"))
                 }
                 "DescribeLaunchTemplateVersions" => ok(format!(
-                    "<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateData><imageId>{}</imageId></launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>",
+                    "<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateData><imageId>{}</imageId><instanceType>g4dn.metal</instanceType></launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>",
                     if p["LaunchTemplateVersion.1"] == "$Default" { &a.image } else { a.candidate_image.as_ref().unwrap_or(&a.image) }
                 )),
                 "StartInstances" => {
@@ -9889,7 +10351,7 @@ async fn a_viewer_past_the_direct_capacity_gets_the_broadcast_and_no_direct_toke
         Value::Null,
         "a late viewer holds no direct token"
     );
-    assert_eq!(a["reason"], admission::LATE_REASON);
+    assert_eq!(a["reason"], "All 2 places for live video are taken.");
     assert_eq!(
         a["broadcast"]["value"],
         "https://playback.example/channel.m3u8"
@@ -9985,6 +10447,140 @@ async fn a_closed_seat_is_kept_for_its_ticket_then_freed_without_promoting_anyon
     // A reload is a new connection, admitted afresh.
     let mut reload = Viewer::connect(&c.url).await;
     assert_eq!(reload.message("admission").await["locked"], false);
+}
+
+const OFFICE: &str = "198.51.100.7";
+const ANN: &str = "ann-0123456789abcdef";
+const BOB: &str = "bob-0123456789abcdef";
+
+/// A coordinator with `seats` seats: its `/live` URL and its gate.
+async fn with_seats(seats: usize, grace: Duration) -> (String, Arc<admission::Gate>) {
+    let gate = test_gate(seats, grace);
+    let c = coordinator_with(Opts {
+        gate: Some(gate.clone()),
+        trust_cf: true,
+        ..Opts::default()
+    })
+    .await;
+    (c.url, gate)
+}
+
+/// The people of one office share an address. With the default 500 seats, 50 of their pages are
+/// seated, and the next is told why it is not.
+#[tokio::test]
+async fn an_office_behind_one_address_is_seated_up_to_a_tenth_of_the_seats() {
+    let (url, _) = with_seats(500, Duration::from_secs(60)).await;
+    let mut pages = Vec::new();
+    for i in 1..=50 {
+        let mut v = Viewer::connect_from(&url, Some(OFFICE)).await;
+        let a = v.message("admission").await;
+        assert_eq!(a["locked"], false, "page {i} of the office: {a}");
+        pages.push(v);
+    }
+    let mut next = Viewer::connect_from(&url, Some(OFFICE)).await;
+    let a = next.message("admission").await;
+    assert_eq!(a["locked"], true, "one address took more than its share");
+    assert_eq!(
+        a["reason"],
+        "50 pages on your network are showing live video, the most one network may have."
+    );
+    let mut elsewhere = Viewer::connect_from(&url, Some("198.51.100.8")).await;
+    assert_eq!(elsewhere.message("admission").await["locked"], false);
+}
+
+/// A hidden page gives its seat back after the grace though its socket stays open, and takes a
+/// seat again when it is shown. Hidden for less than the grace, it keeps the one it had.
+#[tokio::test]
+async fn a_hidden_page_gives_its_seat_back_and_takes_one_when_it_is_shown() {
+    let (url, gate) = with_seats(1, Duration::from_millis(400)).await;
+    let mut ann = Viewer::connect_tab(&url, OFFICE, ANN, false).await;
+    let first = ann.message("admission").await;
+    assert_eq!(first["locked"], false);
+    let mut bob = Viewer::connect_tab(&url, OFFICE, BOB, true).await;
+    assert_eq!(bob.message("admission").await["locked"], true);
+    // A quick look at another tab: hers when she is back, and bob is not seated.
+    ann.visible(false).await;
+    ann.visible(true).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(gate.seats.held(Instant::now()), 1);
+    assert!(gate
+        .seats
+        .holds(first["seat"].as_str().unwrap(), Instant::now()));
+    // Hidden past the grace: bob, whose page waits, is seated without a reload.
+    ann.visible(false).await;
+    let a = bob.next_admission(|m| m["locked"] == false).await;
+    assert!(a["direct"]["value"].is_string());
+    // Shown again while bob watches: she is told why, and is seated once he is gone.
+    ann.visible(true).await;
+    let a = ann.next_admission(|m| m["locked"] == true).await;
+    assert_eq!(a["reason"], "All 1 places for live video are taken.");
+    assert_eq!(a["movable"], false, "bob's seat is not hers to move");
+}
+
+/// "Watch here instead": with every place held, a page takes the seat of its own browser's other
+/// tab, which is told at once; another person behind the same address keeps theirs, and one who
+/// holds none gets nothing.
+#[tokio::test]
+async fn take_seat_moves_a_seat_between_tabs_of_one_browser_only() {
+    let (url, gate) = with_seats(2, Duration::from_secs(60)).await;
+    let mut bob = Viewer::connect_tab(&url, OFFICE, BOB, false).await;
+    let bobs = bob.message("admission").await["seat"].clone();
+    let mut old = Viewer::connect_tab(&url, OFFICE, ANN, false).await;
+    assert_eq!(old.message("admission").await["locked"], false);
+
+    let mut eve = Viewer::connect_tab(&url, OFFICE, "eve-0123456789abcdef", true).await;
+    let a = eve.message("admission").await;
+    assert_eq!((&a["locked"], &a["movable"]), (&json!(true), &json!(false)));
+    eve.send(json!({"type": "take_seat"})).await;
+    assert_eq!(
+        eve.message("admission").await["locked"],
+        true,
+        "a stranger took a seat"
+    );
+
+    let mut new = Viewer::connect_tab(&url, OFFICE, ANN, true).await;
+    let a = new.message("admission").await;
+    assert_eq!((&a["locked"], &a["movable"]), (&json!(true), &json!(true)));
+    assert_eq!(
+        a["reason"],
+        "2 pages on your network are showing live video, the most one network may have. \
+         One of them is another tab of yours."
+    );
+    new.send(json!({"type": "take_seat"})).await;
+    let a = new.next_admission(|m| m["locked"] == false).await;
+    assert!(a["direct"]["value"].is_string());
+    let told = old.next_admission(|m| m["locked"] == true).await;
+    assert_eq!(told["reason"], admission::MOVED_REASON);
+    assert_eq!(told["direct"], Value::Null);
+    assert_eq!(told["movable"], true, "and it can be moved back");
+    assert!(
+        gate.seats.holds(bobs.as_str().unwrap(), Instant::now()),
+        "another person's seat was taken"
+    );
+    assert_eq!(gate.seats.held(Instant::now()), 2);
+}
+
+/// Switching between two tabs of one browser with every place held: the tab on screen has the
+/// live video, whichever of the two messages (one shown, one hidden) comes first, and the hidden
+/// one is told at once to close its streams, which its seat no longer covers.
+#[tokio::test]
+async fn the_live_video_follows_the_visible_tab_of_a_browser() {
+    let (url, gate) = with_seats(1, Duration::from_secs(60)).await;
+    let mut a = Viewer::connect_tab(&url, OFFICE, ANN, true).await;
+    assert_eq!(a.message("admission").await["locked"], false);
+    let mut b = Viewer::connect_tab(&url, OFFICE, ANN, true).await;
+    assert_eq!(b.message("admission").await["locked"], true);
+    a.visible(false).await;
+    b.next_admission(|m| m["locked"] == false).await;
+    tokio::time::timeout(Duration::from_secs(10), a.message("pause"))
+        .await
+        .expect("the hidden tab is told to close its streams within 10 s");
+    // Back to the first tab, and its message is the first to arrive.
+    a.visible(true).await;
+    a.next_admission(|m| m["locked"] == true).await;
+    b.visible(false).await;
+    a.next_admission(|m| m["locked"] == false).await;
+    assert_eq!(gate.seats.held(Instant::now()), 1);
 }
 
 /// A client whose first message is not a seat message is admitted without a ticket at once,
@@ -10247,7 +10843,7 @@ async fn the_coordinator_reports_the_commit_it_was_built_from() {
             .url
             .replace("ws://", "http://")
             .replace("/live", "/version");
-        let r = reqwest::get(&url).await.unwrap();
+        let r = fcvm::tls_provider::get(&url).await.unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body, json!({"commit": commit}));

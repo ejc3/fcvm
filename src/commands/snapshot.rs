@@ -23,7 +23,7 @@ use crate::state::{
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
 use crate::uffd::{
     record_window_from_env, FaultAround, Prefetch, ReplayLimit, ReplayThreads, ServeShape,
-    UffdBacking, UffdServer, DEFAULT_PREFETCH_RECORD_WINDOW,
+    UffdBacking, UffdServer, WorkingSetKey, DEFAULT_PREFETCH_RECORD_WINDOW,
 };
 use crate::volume::{SpawnedVolumes, VolumeConfig};
 
@@ -65,7 +65,10 @@ fn record_snapshot_lineage_retry(retries: &mut usize) -> Result<()> {
 /// partially-created network while deleting the state/data that identifies it.
 struct CloneSetupResources {
     vm_id: String,
+    /// The clone's runtime directory (sockets).
     data_dir: PathBuf,
+    /// The clone's disk directory (disks, log).
+    disk_dir: PathBuf,
     volume_servers: Option<SpawnedVolumes>,
     tty_cancel: tokio_util::sync::CancellationToken,
     tty_handle: Option<std::thread::JoinHandle<Result<i32>>>,
@@ -81,10 +84,11 @@ struct CloneSetupResources {
 }
 
 impl CloneSetupResources {
-    fn new(vm_id: String, data_dir: PathBuf) -> Self {
+    fn new(vm_id: String, data_dir: PathBuf, disk_dir: PathBuf) -> Self {
         Self {
             vm_id,
             data_dir,
+            disk_dir,
             volume_servers: None,
             tty_cancel: tokio_util::sync::CancellationToken::new(),
             tty_handle: None,
@@ -206,16 +210,13 @@ impl CloneSetupResources {
             ));
         }
         let mut data_removed = true;
-        match tokio::fs::remove_dir_all(&self.data_dir).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                data_removed = false;
-                errors.push(format!(
-                    "removing runtime directory after failed clone setup {}: {error:#}",
-                    self.data_dir.display()
-                ));
-            }
+        if let Err(error) =
+            crate::commands::common::remove_vm_dirs(&self.data_dir, &self.disk_dir).await
+        {
+            data_removed = false;
+            errors.push(format!(
+                "removing the VM's directories after failed clone setup: {error:#}"
+            ));
         }
         if data_removed {
             if let Err(error) = state_manager.delete_state(&self.vm_id).await {
@@ -254,6 +255,9 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         }
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
+        }
+        SnapshotCommands::SourceGuard(guard_args) => {
+            super::snapshot_guard::cmd_snapshot_source_guard(guard_args).await
         }
     }
 }
@@ -412,11 +416,28 @@ enum ImplicitUffdReason {
     Nv2,
     /// `FCVM_FORCE_UFFD`, for debugging and tests.
     Forced,
+    /// `snapshot create`'s probe (`--write-set-probe`): its server records the snapshot's
+    /// working set and tracks which pages the clone writes (`uffd::WriteTracker`), so one
+    /// restore gives the snapshot both its working set and its write set.
+    WriteSetProbe,
     /// The snapshot's guest reports free pages, and on the File backend each reported
     /// block can become a mapping of its own, more than `vm.max_map_count` allows. Copy
     /// mode's guest memory is anonymous, so Firecracker discards a reported block with
     /// `MADV_DONTNEED` and the mapping stays whole.
     MapCount(MapCountShortfall),
+}
+
+impl ImplicitUffdReason {
+    /// Whether this restore's server first drops idle snapshots' memory files from the page
+    /// cache (#1066, `uffd::release`). Not for `snapshot create`'s probe: it restores a
+    /// snapshot whose memory file the create has just written, so there is nothing of its own
+    /// to protect, and every create would otherwise drop the cache of every other idle
+    /// snapshot. A File-backend restore of one of those then reads its memory file from disk:
+    /// 2000 File restores at 512 at once ran 531 to 537 clones/s at 0.30 CPU-s a start with
+    /// the memory file dropped, against 932 to 953 clones/s at 0.15 to 0.16 with it cached.
+    fn releases_idle_snapshots(&self) -> bool {
+        !matches!(self, Self::WriteSetProbe)
+    }
 }
 
 impl std::fmt::Display for ImplicitUffdReason {
@@ -425,6 +446,7 @@ impl std::fmt::Display for ImplicitUffdReason {
             Self::Hugepages => f.write_str("hugepages require UFFD"),
             Self::Nv2 => f.write_str("NV2 guests avoid the File backend's copy-on-write"),
             Self::Forced => f.write_str("FCVM_FORCE_UFFD"),
+            Self::WriteSetProbe => f.write_str("the write-set probe tracks its clone's writes"),
             Self::MapCount(shortfall) => write!(f, "{shortfall}"),
         }
     }
@@ -693,10 +715,9 @@ fn restore_vmm_accepts_prefilled(
         // Loud: the restore still works, seconds slower for a GPU guest, and nothing else
         // says why.
         let profile = kernel_profile.unwrap_or("default");
-        let configured = crate::setup::get_kernel_profile(profile)
+        let configured = crate::setup::configured_profile_firecracker_commit(profile)
             .ok()
-            .flatten()
-            .and_then(|p| p.firecracker_commit);
+            .flatten();
         let built = crate::setup::embedded_profile_firecracker_commit(profile);
         let (backend, transport) = fallback_transport(fallback);
         warn!(
@@ -1081,6 +1102,174 @@ fn spawn_refill(refill: &PrefillRefill) {
     }
 }
 
+/// How long `snapshot create`'s write-set probe may run: a hang guard, not a budget. The
+/// probe publishes its write set [`crate::storage::write_set::RECORD_AFTER`] after its output
+/// connects and stops itself once that is done and it is healthy.
+const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
+
+/// Whether `snapshot create` records the new snapshot's write set with a probe before it
+/// returns: only for a Firecracker memory image that got no set from its parent. Never for a
+/// TTY snapshot (its restores make no output handshake, and a clone records only after
+/// one), hugepage memory (its restores page in through UFFD and take no write set, which covers GPU
+/// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed. `--no-probe`
+/// (`no_probe`) turns it off.
+/// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
+/// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
+/// never record one: the probe costs the create a restore, which on the cache's miss path is
+/// the first run's own wait.
+fn create_records_write_set(
+    memory_published: bool,
+    inherited: bool,
+    hugepages: bool,
+    tty: bool,
+    gpu_warm: bool,
+    gpu_recovery_failed: bool,
+    no_probe: bool,
+) -> bool {
+    memory_published
+        && !inherited
+        && !hugepages
+        && !tty
+        && !gpu_warm
+        && !gpu_recovery_failed
+        && !no_probe
+}
+
+/// `snapshot create`'s write-set probe: `snapshot run --snapshot <tag> --write-set-probe` of
+/// the binary `exe`. It publishes no host port, because the source still holds its listeners,
+/// and it is confined when the source is (`confine`).
+fn write_set_probe_command(
+    exe: &Path,
+    snapshot_name: &str,
+    name: &str,
+    confine: bool,
+) -> tokio::process::Command {
+    let mut command = super::podman::restore_probe_command(exe, snapshot_name, name);
+    command
+        .args(["--write-set-probe", "--publish", PUBLISH_NONE])
+        .args(confine.then_some("--confine"));
+    command
+}
+
+/// Refuses `snapshot run --write-set-probe` for a snapshot the probe cannot record: a
+/// disk-only snapshot cold-boots, and a raw guest restores on a path with no recording.
+fn refuse_write_set_probe(
+    write_set_probe: bool,
+    kind: crate::storage::SnapshotKind,
+    runs_fc_agent: bool,
+    snapshot_name: &str,
+) -> Result<()> {
+    if write_set_probe && (kind == crate::storage::SnapshotKind::DiskOnly || !runs_fc_agent) {
+        bail!(
+            "a write-set probe has nothing to record: '{snapshot_name}' is a disk-only \
+             snapshot or a raw guest's, which restore on no File backend"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a write-set probe whose restore would not run on a write-tracking server: hugepage
+/// memory (hugetlb refuses the zero copies the tracking installs, and its restores take no
+/// write set) and NV2 guests (copy mode's write-protect faults are untried under nested
+/// virtualization).
+fn refuse_write_set_probe_memory(
+    write_set_probe: bool,
+    direct: DirectRestoreMemory,
+    snapshot_name: &str,
+) -> Result<()> {
+    if write_set_probe
+        && direct != DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::WriteSetProbe)
+    {
+        bail!(
+            "a write-set probe has nothing to record: '{snapshot_name}' restores into hugepage \
+             or NV2 memory ({direct:?}), which the probe's write tracking does not serve"
+        );
+    }
+    Ok(())
+}
+
+/// Restore the snapshot just created once, with a probe clone (`snapshot run
+/// --write-set-probe`) on a write-tracking memory server, and stop it once it is healthy and
+/// its write set is published, which is [`crate::storage::write_set::RECORD_AFTER`] after its
+/// output connects. Holding the probe up longer after healthy did not help the first burst:
+/// with holds of 0, 1, 2, 3 and 5 s (two creates each; 2000 clones of a 256 MiB nginx guest,
+/// 512 at once, UFFD, c9gd.metal-48xl) the creates took 2.39, 2.40, 2.40, 3.40 and 5.41 s,
+/// and the first bursts on them ran 950.1 and 935.5, 856.9 and 952.3, 879.9 and 874.4, 862.9
+/// and 896.0, and 917.7 and 902.9 clones/s, at 0.149 to 0.164 CPU-s a start.
+///
+/// Its server records the snapshot's UFFD working set, and the pages it wrote are published
+/// as a provisional write set (`storage::write_set`), so the snapshot's first
+/// clones replay a working set and its first File-backend clones populate a write set. The
+/// first File-backend clone after it records the generation's own write set, which replaces
+/// the probe's. A probe that records nothing is logged and the snapshot stands: both sets are
+/// hints.
+async fn record_write_set_by_probe(
+    snapshot_name: &str,
+    snapshot_dir: &Path,
+    memory: &Path,
+    confine: bool,
+) {
+    let started = std::time::Instant::now();
+    let probe = async {
+        let exe = std::env::current_exe().context("locating the fcvm binary")?;
+        let mut command = write_set_probe_command(
+            &exe,
+            snapshot_name,
+            &format!("write-set-{}", std::process::id()),
+            confine,
+        );
+        // The probe stops itself; an error here names a probe that exited unrecorded or ran
+        // past the guard, and the sidecar below is what decides.
+        let ran = super::podman::run_recording(
+            &mut command,
+            WRITE_SET_PROBE_GUARD,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let target = crate::storage::write_set::Target::at_restore(
+            snapshot_dir,
+            memory,
+            &snapshot_dir.join("config.json"),
+        )?;
+        let provisional = target.provisional();
+        if !provisional.is_file() {
+            return Err(ran
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("the probe exited"))
+                .context("the probe recorded no write set"));
+        }
+        if let Err(error) = &ran {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "the write-set probe recorded the set but did not stop cleanly"
+            );
+        }
+        let working_set_pages = open_snapshot_working_set(snapshot_dir)
+            .map(|(store, _)| store.to_prefetch().len())
+            .unwrap_or(0);
+        Ok((
+            std::fs::read_to_string(&provisional)?.lines().count(),
+            working_set_pages,
+        ))
+    };
+    match probe.await {
+        Ok((ranges, working_set_pages)) => info!(
+            snapshot = %snapshot_name,
+            ranges,
+            working_set_pages,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "recorded a provisional write set and the working set; the snapshot's first \
+             File-backend clone records its own write set"
+        ),
+        Err(error) => warn!(
+            snapshot = %snapshot_name,
+            error = %format!("{error:#}"),
+            "the write-set probe recorded nothing; the snapshot's first clone will record its set"
+        ),
+    }
+}
+
 /// Choose the memory transport for a restore with no serve process.
 ///
 /// `nv2` says whether this restore launches Firecracker with `--enable-nv2`
@@ -1091,16 +1280,23 @@ fn spawn_refill(refill: &PrefillRefill) {
 /// `map_count` is set when the File backend could take more mappings than `vm.max_map_count`
 /// allows (`restore_map_count_shortfall`). Such a restore runs on a copy-mode server instead
 /// of failing, so a cache hit restores wherever the cold boot that made the snapshot ran.
+///
+/// `probe` says this restore is `snapshot create`'s probe (`--write-set-probe`), which
+/// restores through a server that tracks its writes. A hugepage or NV2 probe keeps that reason
+/// and is refused ([`refuse_write_set_probe_memory`]).
 fn direct_restore_memory(
     hugepages: bool,
     nv2: bool,
     forced: bool,
+    probe: bool,
     map_count: Option<MapCountShortfall>,
 ) -> DirectRestoreMemory {
     if hugepages {
         DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Hugepages)
     } else if nv2 {
         DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
+    } else if probe {
+        DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::WriteSetProbe)
     } else if forced {
         DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Forced)
     } else if let Some(shortfall) = map_count {
@@ -1417,6 +1613,7 @@ pub(crate) fn open_snapshot_working_set(
         mem_len,
         &snapshot_dir.join("config.json"),
         &super::common::snapshot_sibling(snapshot_dir, "lock"),
+        &crate::uffd::WorkingSetKey::UNKEYED,
     )?;
     Ok((store, mem_len))
 }
@@ -1453,6 +1650,103 @@ fn inherit_working_set(
         &inherited,
     )?;
     Ok((inherited.len(), inherited.bytes()))
+}
+
+/// A parent generation's write set (`storage::write_set`): its own set, else its provisional
+/// one, with the length of its memory image.
+pub(crate) struct ParentWriteSet {
+    text: String,
+    image_len: u64,
+}
+
+/// Reads the write set of the parent generation in `parent_dir`, for
+/// [`give_parent_write_set`]. Called by a create while it holds the parent's generation lock
+/// and before the new generation is published: a create into the tag its VM was restored
+/// from replaces its parent, and the parent's set goes with the replaced generation. None
+/// when the parent has no set or it cannot be read; the new generation then starts without
+/// one.
+pub(crate) fn read_parent_write_set(
+    parent_dir: &Path,
+    snapshot_name: &str,
+) -> Option<ParentWriteSet> {
+    let read = (|| -> Result<Option<ParentWriteSet>> {
+        let config_path = parent_dir.join("config.json");
+        let config: crate::storage::snapshot::SnapshotConfig = serde_json::from_slice(
+            &std::fs::read(&config_path)
+                .with_context(|| format!("reading {}", config_path.display()))?,
+        )
+        .with_context(|| format!("parsing {}", config_path.display()))?;
+        let parent = crate::storage::write_set::Target::at_restore(
+            parent_dir,
+            &config.memory_path,
+            &config_path,
+        )?;
+        let Some(text) = crate::storage::write_set::parent_set(&parent)? else {
+            return Ok(None);
+        };
+        Ok(Some(ParentWriteSet {
+            text,
+            image_len: crate::storage::write_set::image_len(&parent)?,
+        }))
+    })();
+    match read {
+        Ok(Some(set)) => Some(set),
+        Ok(None) => {
+            debug!(snapshot = %snapshot_name, "the parent snapshot has no write set");
+            None
+        }
+        Err(error) => {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "could not read the parent snapshot's write set; the new snapshot starts without one"
+            );
+            None
+        }
+    }
+}
+
+/// Gives the new generation in `snapshot_dir`, whose memory image is `memory`, its parent
+/// generation's write set (`parent`, read by [`read_parent_write_set`]) as a provisional set.
+/// Called by a create while it still holds the new generation's lock exclusively, so the new
+/// generation's first restore finds it. Not a flag: a set is a hint whose cost is bounded,
+/// and the new generation's first clone records its own in its place. Any failure leaves the
+/// new generation without a set, as before. Returns whether it gave one.
+pub(crate) fn give_parent_write_set(
+    parent: Option<&ParentWriteSet>,
+    snapshot_dir: &Path,
+    memory: &Path,
+    snapshot_name: &str,
+) -> bool {
+    let Some(parent) = parent else {
+        return false;
+    };
+    let given = (|| -> Result<usize> {
+        let child = crate::storage::write_set::Target::at_restore(
+            snapshot_dir,
+            memory,
+            &snapshot_dir.join("config.json"),
+        )?;
+        crate::storage::write_set::inherit(&parent.text, parent.image_len, &child)
+    })();
+    match given {
+        Ok(ranges) => {
+            info!(
+                snapshot = %snapshot_name,
+                ranges,
+                "gave the snapshot its parent's write set until its first clone records its own"
+            );
+            true
+        }
+        Err(error) => {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "the new snapshot starts without a write set"
+            );
+            false
+        }
+    }
 }
 
 /// How long `snapshot create --stop` waits for the VM's fcvm to exit after SIGTERM before
@@ -1629,7 +1923,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     crate::storage::validate_new_snapshot_name(&snapshot_name)?;
 
     // Connect to running VM
-    let socket_path = paths::vm_runtime_dir(&vm_state.vm_id).join("firecracker.sock");
+    let socket_path = vm_state.vm_runtime_dir().join("firecracker.sock");
 
     // Check if socket exists
     if !socket_path.exists() {
@@ -1640,7 +1934,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     }
 
     // Check VM disk exists
-    let vm_disk_path = paths::vm_runtime_dir(&vm_state.vm_id).join("disks/rootfs.raw");
+    let vm_disk_path = vm_state.vm_disk_dir().join("disks/rootfs.raw");
     if !vm_disk_path.exists() {
         anyhow::bail!("VM disk not found at {}", vm_disk_path.display());
     }
@@ -1702,7 +1996,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     // exclusive through its atomic replacement, and a distinct diff parent is held shared
     // through the base copy/merge. Both locks are acquired in canonical path order so two
     // creates with inverse target/parent relationships cannot deadlock.
-    tokio::fs::create_dir_all(paths::snapshot_dir())
+    crate::paths::ensure_dir_async(paths::snapshot_dir())
         .await
         .context("creating snapshot directory")?;
     let mut expected_parent_name = vm_state.config.snapshot_name.clone();
@@ -1726,7 +2020,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         // the VM lock first may have advanced snapshot_name while we acquired generation
         // locks. Neither stale observation is safe to use.
         let vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
-            &vm_disk_path,
+            &vm_state.vm_runtime_dir(),
             &state_manager,
             &vm_state.vm_id,
             super::common::RESTORE_PUBLICATION_LIMIT,
@@ -1772,6 +2066,13 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         );
     };
 
+    // The parent generation's write set, read now, while this create pins that generation:
+    // a create into the tag its VM was restored from replaces its parent when it publishes.
+    let parent_write_set = parent_dir
+        .as_deref()
+        .filter(|_| !args.disk_only)
+        .and_then(|parent| read_parent_write_set(parent, &snapshot_name));
+
     // A warm GPU snapshot that was published although the source did not get its GPUs
     // back. Returned only after the snapshot is recorded as the VM's diff parent: the VMM
     // reset its dirty pages against this snapshot, so a later diff on the older parent
@@ -1810,6 +2111,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             snapshot_config.clone(),
             &vm_disk_path,
             fc_agent_vsock(&vsock_socket_path)?,
+            &socket_path,
+            vm_state.config.hypervisor.into(),
+            &_vm_lock,
         )
         .await?;
         None
@@ -1849,7 +2153,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 use crate::firecracker::FirecrackerClient;
                 let vsock_socket_path = fc_agent_vsock(&vsock_socket_path)?;
                 let client = FirecrackerClient::new(socket_path.clone())?;
-                let core = || {
+                let core = |lent_guard: Option<super::snapshot_guard::SourceGuard>| {
                     super::common::create_snapshot_core(
                         &client,
                         snapshot_config.clone(),
@@ -1865,20 +2169,83 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             super::common::SnapshotSourceDisposition::Resume
                         },
                         args.memory_dir.as_deref(),
+                        &_vm_lock,
+                        lent_guard,
                     )
                 };
                 if args.gpu_warm {
                     let devices =
                         crate::firecracker::api::DevicePassthrough::for_gpus(&vm_state.config.gpus)
                             .unwrap_or_default();
+                    anyhow::ensure!(
+                        devices.len() <= super::snapshot_guard::MAX_GUARDED_GPUS,
+                        "--gpu-warm guards at most {} GPUs; the VM has {}",
+                        super::snapshot_guard::MAX_GUARDED_GPUS,
+                        devices.len()
+                    );
+                    // One guard for the whole create, before the park: if this process is
+                    // killed with the GPUs parked or detached, its undo gives them back
+                    // after the resume and reopen (#1939). A source left paused has
+                    // nothing to resume into, so it gets none.
+                    // Names this create's park to the guest, so the guard's unpark can
+                    // cancel a park that has yet to begin (#2330).
+                    let create_token = uuid::Uuid::new_v4().simple().to_string();
+                    let guard = if args.stop {
+                        None
+                    } else {
+                        Some(super::snapshot_guard::SourceGuard::spawn(
+                            &super::snapshot_guard::GuardTarget {
+                                hypervisor: crate::cli::Hypervisor::Firecracker,
+                                api_socket: client.socket_path(),
+                                vsock_socket: Some(vsock_socket_path),
+                                vm_id: &vm_state.vm_id,
+                                snapshot: &snapshot_config.name,
+                                resume_timeout: std::time::Duration::from_secs(
+                                    super::common::snapshot_timeout_secs(
+                                        snapshot_config.metadata.memory_mib,
+                                    ),
+                                ),
+                                create_token: Some(&create_token),
+                            },
+                            &_vm_lock,
+                        )?)
+                    };
                     let mut steps = FirecrackerWarmGpu {
                         client: &client,
                         vsock_socket: vsock_socket_path,
                         vm_id: &vm_state.vm_id,
                         core: Some(core),
+                        guard,
+                        create_token: &create_token,
                         timings: Vec::new(),
                     };
                     let warm = crate::gpu::warm_gpu_snapshot(&mut steps, &devices).await;
+                    // Every GPU step has run or been given up on: the guard stands down.
+                    // The lent guard's core only reported its reopen, so this is the one
+                    // check that the guard started: a create it did not guard fails.
+                    let guard_result = match steps.guard.take() {
+                        Some(guard) => guard.disarm().await,
+                        None => Ok(()),
+                    };
+                    let warm = match (warm, guard_result) {
+                        (warm, Ok(())) => warm,
+                        // Published and Firecracker's dirty bitmap is reset: keep the
+                        // snapshot, so it is recorded as the VM's diff parent, and report
+                        // the guard beside the recovery failure afterwards.
+                        (Ok(mut warm), Err(guard_error)) => {
+                            let guard_failure = format!(
+                                "the warm snapshot's source guard did not stand down: {guard_error:#}"
+                            );
+                            warm.recovery = Some(match warm.recovery.take() {
+                                Some(recovery) => recovery.context(guard_failure),
+                                None => anyhow::anyhow!(guard_failure),
+                            });
+                            Ok(warm)
+                        }
+                        (Err(error), Err(guard_error)) => Err(error.context(format!(
+                            "and the warm snapshot's source guard did not stand down: {guard_error:#}"
+                        ))),
+                    };
                     info!(
                         snapshot = %snapshot_name,
                         gpus = devices.len(),
@@ -1891,7 +2258,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     gpu_recovery_failure = warm.recovery;
                     Some(warm.snapshot)
                 } else {
-                    Some(core().await?)
+                    Some(core(None).await?)
                 }
             }
             crate::hypervisor::Backend::CloudHypervisor => {
@@ -1908,6 +2275,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     } else {
                         super::common::SnapshotSourceDisposition::Resume
                     },
+                    &_vm_lock,
                 )
                 .await?;
                 None
@@ -2004,6 +2372,14 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         }
     }
 
+    let inherited = published_memory.is_some()
+        && give_parent_write_set(
+            parent_write_set.as_ref(),
+            &snapshot_dir,
+            &snapshot_config.memory_path,
+            &snapshot_name,
+        );
+
     // Give the generation lock back before the memory file is measured, so no clone, create
     // or balloon change waits on the walk.
     drop(_generation_locks);
@@ -2058,8 +2434,28 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         }
     }
 
+    let memory_published = published_memory.is_some();
     if let Some(published_memory) = published_memory {
         published_memory.log_data_runs().await;
+    }
+
+    // After the generation lock is back: the probe is a restore of this generation.
+    if create_records_write_set(
+        memory_published,
+        inherited,
+        snapshot_config.metadata.hugepages,
+        snapshot_config.metadata.tty,
+        args.gpu_warm,
+        gpu_recovery_failure.is_some(),
+        args.no_probe,
+    ) {
+        record_write_set_by_probe(
+            &snapshot_name,
+            &snapshot_dir,
+            &snapshot_config.memory_path,
+            vm_state.confinement.is_some(),
+        )
+        .await;
     }
 
     match gpu_recovery_failure {
@@ -2213,7 +2609,8 @@ fn ensure_gpu_snapshot_mode(gpus: &[String], disk_only: bool, gpu_warm: bool) ->
 /// map: the guest mounted every mapping when it booted, the restore keeps those mounts, and
 /// a clone cannot add or drop one. The vsock port stays the snapshot's. A volume's inode
 /// table names files by their path under the mount, so the guest's open files are found
-/// again in the new directory when it holds the same tree.
+/// again in the new directory when it holds the same tree; a restore refuses a directory
+/// that lacks one (`moved_volumes_missing_paths`).
 fn clone_volumes(
     snapshot: &[crate::storage::snapshot::SnapshotVolumeConfig],
     requested: &[String],
@@ -2260,6 +2657,47 @@ fn clone_volumes(
     Ok(volumes)
 }
 
+/// The files a moved read-only volume's guest holds that its new host directory lacks, as
+/// (guest path, path under the mount). `requested` are `--map HOST:GUEST:ro` specs that
+/// `clone_volumes` accepted; `snap_dir` holds the snapshot's inode tables
+/// (`volume::inode_table_file_name`). A restore looks each table path up in the directory it
+/// serves, and one it cannot find leaves an inode the guest holds answering EIO.
+pub(crate) fn moved_volumes_missing_paths(
+    snapshot: &[crate::storage::snapshot::SnapshotVolumeConfig],
+    requested: &[String],
+    snap_dir: &Path,
+) -> Vec<(String, String)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut missing = Vec::new();
+    for spec in requested {
+        let Ok(mapping) = super::podman::VolumeMapping::parse(spec) else {
+            continue;
+        };
+        let Some(volume) = snapshot.iter().find(|v| v.guest_path == mapping.guest_path) else {
+            continue;
+        };
+        // Served from the directory the snapshot recorded, the volume is not moved.
+        if volume.host_path == mapping.host_path {
+            continue;
+        }
+        let table = snap_dir.join(crate::volume::inode_table_file_name(volume.vsock_port));
+        // Without a table the guest's inodes answer an error in any clone, moved or not.
+        let Ok(json) = std::fs::read_to_string(&table) else {
+            continue;
+        };
+        for path in fuse_pipe::inode_table_paths(&json) {
+            let on_host = mapping.host_path.join(std::ffi::OsStr::from_bytes(&path));
+            if std::fs::symlink_metadata(&on_host).is_err() {
+                missing.push((
+                    volume.guest_path.clone(),
+                    String::from_utf8_lossy(&path).into_owned(),
+                ));
+            }
+        }
+    }
+    missing
+}
+
 /// A warm GPU snapshot's CUDA processes wait, checkpointed, for as many GPUs as the
 /// source parked; a restore with another count would leave them stuck, so it is refused
 /// before any side effect.
@@ -2283,21 +2721,61 @@ struct FirecrackerWarmGpu<'a, F> {
     vsock_socket: &'a Path,
     vm_id: &'a str,
     core: Option<F>,
+    /// The create's source guard, told each GPU step (None for a source left paused).
+    guard: Option<super::snapshot_guard::SourceGuard>,
+    /// Passed to `--gpu-park` and `--gpu-unpark`, as the guard passes it to its unpark.
+    create_token: &'a str,
     /// `step=ms` for each step taken, for the log line.
     timings: Vec<String>,
 }
 
+impl<F> FirecrackerWarmGpu<'_, F> {
+    /// Tell the create's source guard one GPU step. A guard that cannot be told is gone.
+    async fn tell_guard(&self, byte: u8) -> Result<()> {
+        match &self.guard {
+            Some(guard) => guard.mark(byte).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The guard's index for a device id made by `DevicePassthrough::for_gpus`.
+    fn index_of(id: &str) -> Result<u8> {
+        id.strip_prefix("gpu")
+            .and_then(|i| i.parse::<u8>().ok())
+            .filter(|i| (*i as usize) < super::snapshot_guard::MAX_GUARDED_GPUS)
+            .with_context(|| format!("device id {id} is not one the source guard tracks"))
+    }
+}
+
 impl<F, Fut> crate::gpu::WarmGpuSteps for FirecrackerWarmGpu<'_, F>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(Option<super::snapshot_guard::SourceGuard>) -> Fut,
     Fut: std::future::Future<Output = Result<super::common::PublishedMemoryFile>>,
 {
     type Snapshot = super::common::PublishedMemoryFile;
 
     async fn park(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let result =
-            super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-park").await;
+        // Before the exec, so a create killed while it runs has its guest unparked. A guard
+        // that cannot be told is gone: nothing would undo a park, so none is started.
+        self.tell_guard(super::snapshot_guard::GPU_PARKING)
+            .await
+            .context("the snapshot source guard is gone; the GPUs were not parked")?;
+        let mut result = super::common::run_fc_agent_one_shot(
+            self.vsock_socket,
+            self.vm_id,
+            &["--gpu-park", self.create_token],
+        )
+        .await;
+        if result.is_ok() {
+            if let Err(error) = self.tell_guard(super::snapshot_guard::GPU_PARKED).await {
+                // Nothing would give the GPUs back if this create died now: do not go on.
+                let unparked = crate::gpu::GpuRecoverySteps::unpark(self).await;
+                result = Err(error.context(format!(
+                    "the snapshot source guard is gone; unparked the GPUs again: {unparked:?}"
+                )));
+            }
+        }
         self.timings
             .push(format!("park_ms={}", started.elapsed().as_millis()));
         result
@@ -2305,7 +2783,18 @@ where
 
     async fn detach(&mut self, id: &str) -> Result<()> {
         let started = std::time::Instant::now();
+        let index = Self::index_of(id)?;
+        // Told before the call: the VMM carries a request out whether or not this process
+        // is still there to hear the answer.
+        self.tell_guard(super::snapshot_guard::GPU_DETACHING | index)
+            .await?;
         let result = self.client.detach_passthrough(id).await;
+        if result.is_err() {
+            // Still attached as far as this create knows: the guard has nothing to attach.
+            let _ = self
+                .tell_guard(super::snapshot_guard::GPU_ATTACHED | index)
+                .await;
+        }
         self.timings
             .push(format!("detach_{id}_ms={}", started.elapsed().as_millis()));
         result
@@ -2314,15 +2803,30 @@ where
     async fn snapshot(&mut self) -> Result<super::common::PublishedMemoryFile> {
         let core = self.core.take().context("the snapshot step runs once")?;
         let started = std::time::Instant::now();
-        let result = core().await;
+        let result = core(self.guard.as_ref().map(|guard| guard.lend())).await;
         self.timings
             .push(format!("snapshot_ms={}", started.elapsed().as_millis()));
         result
     }
+}
 
+impl<F, Fut> crate::gpu::GpuRecoverySteps for FirecrackerWarmGpu<'_, F>
+where
+    F: FnOnce(Option<super::snapshot_guard::SourceGuard>) -> Fut,
+    Fut: std::future::Future<Output = Result<super::common::PublishedMemoryFile>>,
+{
     async fn attach(&mut self, device: &crate::firecracker::api::DevicePassthrough) -> Result<()> {
         let started = std::time::Instant::now();
         let result = self.client.attach_passthrough(device).await;
+        if result.is_ok() {
+            // A guard that is gone sees this create as stopped and has its own record.
+            if let Err(error) = self
+                .tell_guard(super::snapshot_guard::GPU_ATTACHED | Self::index_of(&device.id)?)
+                .await
+            {
+                warn!(error = %format!("{error:#}"), device = %device.id, "telling the source guard of the attach");
+            }
+        }
         self.timings.push(format!(
             "attach_{}_ms={}",
             device.id,
@@ -2333,9 +2837,17 @@ where
 
     async fn unpark(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let result =
-            super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-unpark")
-                .await;
+        let result = super::common::run_fc_agent_one_shot(
+            self.vsock_socket,
+            self.vm_id,
+            &["--gpu-unpark", self.create_token],
+        )
+        .await;
+        if result.is_ok() {
+            if let Err(error) = self.tell_guard(super::snapshot_guard::GPU_UNPARKED).await {
+                warn!(error = %format!("{error:#}"), "telling the source guard of the unpark");
+            }
+        }
         self.timings
             .push(format!("unpark_ms={}", started.elapsed().as_millis()));
         result
@@ -2398,7 +2910,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     // serving the memory inode it opened at startup; allowing the tag to be
     // deleted/recreated underneath it would make its public snapshot name point
     // at a different disk/memory generation than the bytes it actually serves.
-    tokio::fs::create_dir_all(paths::snapshot_dir())
+    crate::paths::ensure_dir_async(paths::snapshot_dir())
         .await
         .context("creating snapshot directory")?;
     let _snapshot_generation_lock = super::common::acquire_snapshot_dir_lock(
@@ -2476,13 +2988,16 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     let fault_around = FaultAround::new(args.uffd_fault_around.unwrap_or(0))?;
     let replay_threads = match args.uffd_replay_threads {
         Some(count) => ReplayThreads::new(count)?,
-        None => ReplayThreads::default(),
+        None => ReplayThreads::serve_default(),
     };
     // The most of the recorded set one clone replays (--uffd-prefetch-max-mib /
     // FCVM_UFFD_PREFETCH_MAX_MIB). Unbounded unless asked for.
     let replay_limit = args
         .uffd_prefetch_max_mib
         .map_or(ReplayLimit::NONE, ReplayLimit::mib);
+    // Which workload's working set this serve's clones record and replay
+    // (--working-set-key / FCVM_UFFD_WORKING_SET_KEY). The shared set unless asked for.
+    let working_set_key = WorkingSetKey::from_arg(args.working_set_key.as_deref())?;
 
     release_idle_snapshot_memory(&args.snapshot_name);
 
@@ -2496,7 +3011,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             .join(&args.snapshot_name)
             .join("config.json"),
         &super::common::snapshot_sibling(&paths::snapshot_dir().join(&args.snapshot_name), "lock"),
-        &paths::data_dir(),
+        crate::uffd::SocketAt::Shared(&paths::data_dir()),
         ServeShape {
             backing,
             prefetch,
@@ -2504,12 +3019,19 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             fault_around,
             replay_threads,
             replay_limit,
+            working_set_key,
             nv2,
+            track_writes: None,
         },
     )
     .await
     .context("creating UFFD server")?;
     let socket_path = server.socket_path().to_path_buf();
+    // Registered before the bind so a signal that arrives once the socket exists is caught.
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    // Bind before anything names the socket: the ready record below promises it exists.
+    server.bind().context("binding the memory server socket")?;
 
     // Save serve state for tracking
     let serve_id = generate_vm_id();
@@ -2573,10 +3095,6 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
         // A caller that waits for this line would otherwise wait with nothing saying why.
         warn!(%error, "could not write the serve ready record to stdout");
     }
-
-    // Setup signal handlers
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
 
     // Run server in background task with cancellation token
     let server_cancel = tokio_util::sync::CancellationToken::new();
@@ -2772,14 +3290,14 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     }
 
     // Clean up socket file
-    if let Err(e) = std::fs::remove_file(&socket_path) {
+    if let Err(e) = remove_serve_socket(&socket_path) {
         warn!(
             "failed to remove socket file {}: {}",
             socket_path.display(),
             e
         );
     } else {
-        info!("removed socket file: {}", socket_path.display());
+        info!("socket file gone: {}", socket_path.display());
     }
 
     // Delete serve state
@@ -3041,6 +3559,14 @@ fn restore_ipv6_prefix(network_mode: FcNetworkMode, given: Option<&String>) -> O
     }
 }
 
+/// Whether a clone takes the claim to record its generation's write set. One that cannot
+/// record must not: the claimer is restored without a set, and a clone that never records
+/// would leave every later restore of the generation on the provisional set. An `--exec`
+/// clone returns before the recording, and under FCVM_STRACE_FC the VMM's PID is strace's.
+fn clone_records_write_set(exec: bool, strace_fc: bool) -> bool {
+    !exec && !strace_fc
+}
+
 /// The write set of the snapshot generation in `snapshot_dir`, whose memory image is
 /// `memory`, for a File-backend restore on a Firecracker of version `firecracker`: None when
 /// that build does not take `write_set_path` (or its version cannot be read), so the clone
@@ -3139,7 +3665,7 @@ async fn cmd_snapshot_run_inner(
     // while atomically replacing the directory, so a concurrent re-create of this tag
     // can never swap generations under us mid-restore (mixed disk/memory) or remove
     // the directory between our reads.
-    tokio::fs::create_dir_all(paths::snapshot_dir())
+    crate::paths::ensure_dir_async(paths::snapshot_dir())
         .await
         .context("creating snapshot directory")?;
     let snapshot_shared_lock = super::common::acquire_snapshot_dir_lock(
@@ -3178,7 +3704,25 @@ async fn cmd_snapshot_run_inner(
             &snapshot_name,
         )?;
     }
-    snapshot_config.metadata.volumes = clone_volumes(&snapshot_config.metadata.volumes, &args.map)?;
+    let recorded_volumes = snapshot_config.metadata.volumes.clone();
+    snapshot_config.metadata.volumes = clone_volumes(&recorded_volumes, &args.map)?;
+    // A moved directory must hold every file the snapshot's guest holds in that volume: a
+    // restore answers EIO for one it cannot find (#2239).
+    if let Some(generation) = snapshot_config.memory_path.parent() {
+        let missing = moved_volumes_missing_paths(&recorded_volumes, &args.map, generation);
+        if !missing.is_empty() {
+            let named: Vec<String> = missing
+                .iter()
+                .map(|(volume, path)| format!("{volume}/{path}"))
+                .collect();
+            bail!(
+                "--map: the snapshot's guest holds {}, which the directory given for {} lacks. \
+                 A moved read-only map must hold every file the guest held at the snapshot",
+                named.join(", "),
+                missing[0].0
+            );
+        }
+    }
 
     // Where this clone publishes its ports, settled before anything is allocated: a
     // --publish the snapshot cannot serve fails here with nothing to clean up.
@@ -3216,6 +3760,12 @@ async fn cmd_snapshot_run_inner(
         info!(snapshot = %snapshot_name, "shutdown requested before the restore began");
         bail!("interrupted by signal before snapshot restore");
     }
+    refuse_write_set_probe(
+        args.write_set_probe,
+        snapshot_config.kind,
+        snapshot_config.metadata.guest.runs_fc_agent(),
+        &snapshot_name,
+    )?;
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
@@ -3271,6 +3821,7 @@ async fn cmd_snapshot_run_inner(
         firecracker_args: runtime_config.effective_firecracker_args().as_deref(),
         unsupported: None,
         kernel_profile: snapshot_config.metadata.kernel_profile.as_deref(),
+        passthrough_devices: args.gpu.len(),
     })?;
     crate::commands::common::require_confined_filter(&decision, &runtime_config)?;
 
@@ -3282,12 +3833,16 @@ async fn cmd_snapshot_run_inner(
     //
     // What VMs of processes killed without teardown left on the host goes first. The
     // clone's data directory is recorded before anything creates it, so a SIGKILLed
-    // clone leaves it to the next launch to reclaim (crate::reclaim).
-    crate::reclaim::reclaim_abandoned().await;
+    // clone leaves it to the next sweep to reclaim (crate::reclaim).
+    crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
+    let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;
+    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
     reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: paths::vm_runtime_dir(&vm_id),
+        path: vm_dirs.runtime.clone(),
+    })?;
+    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
+        path: vm_dirs.disk.clone(),
     })?;
     // A GPU restore's hugepage prefill starts here, as soon as the restore's Firecracker is
     // known, beside the checks and the clone's setup (its state, volume servers and network);
@@ -3310,6 +3865,7 @@ async fn cmd_snapshot_run_inner(
                     .as_deref()
                     .is_some_and(crate::setup::firecracker_args_enable_nv2),
                 std::env::var("FCVM_FORCE_UFFD").is_ok(),
+                args.write_set_probe,
                 map_count,
             );
             if prefill_gpu_memory(
@@ -3386,6 +3942,7 @@ async fn cmd_snapshot_run_inner(
     // with, is right for the only clone that keeps this copy.
     vm_state.config.balloon_mib = snapshot_config.metadata.balloon_mib;
     vm_state.config.kernel_profile = snapshot_config.metadata.kernel_profile.clone();
+    vm_state.config.drive_queues = snapshot_config.metadata.drive_queues;
     vm_state.config.image_mode = snapshot_config.metadata.image_mode.clone();
     vm_state.config.image_disk_path = snapshot_config.metadata.image_disk_path.clone();
     vm_state.config.image_disk_identity = snapshot_config.metadata.image_disk_identity.clone();
@@ -3491,9 +4048,12 @@ async fn cmd_snapshot_run_inner(
         }
     }
 
-    // Setup paths
-    let data_dir = paths::vm_runtime_dir(&vm_id);
-    let mut setup = CloneSetupResources::new(vm_id.clone(), data_dir.clone());
+    // Setup paths: sockets in the runtime directory, disks and logs in the disk directory.
+    let paths::VmDirs {
+        runtime: data_dir,
+        disk: disk_dir,
+    } = vm_dirs;
+    let mut setup = CloneSetupResources::new(vm_id.clone(), data_dir.clone(), disk_dir.clone());
 
     // Every fallible operation after setup ownership begins must use this
     // funnel.  It waits for the complete teardown transaction before returning
@@ -3524,14 +4084,38 @@ async fn cmd_snapshot_run_inner(
         };
     }
 
+    // A clone that publishes ports on a loopback address of its own leases the address
+    // before its first state is written, so that state carries it: the published port
+    // listens before the restore writes the state again (`restore.post_network_pre_resume`
+    // holds there), and whoever lists the clone in between must find where it listens.
+    let leases_loopback_ip = match snapshot_config.metadata.network_mode {
+        FcNetworkMode::Rootless => true,
+        FcNetworkMode::Routed => RoutedNetwork::mappings_need_loopback_ip(&port_mappings),
+        FcNetworkMode::Bridged => false,
+    };
+    let loopback_lease = if leases_loopback_ip {
+        Some(setup_try!(state_manager
+            .lease_loopback_ip_for_claim(&mut vm_state)
+            .context("allocating loopback IP")))
+    } else {
+        None
+    };
+
     // The clone's first state is written here, under its name, and refused when a
-    // live VM already has that name.
+    // live VM already has that name. It records the clone's runtime directory from the
+    // start: the memory server writes why it refused or killed this clone's VMM there.
+    vm_state.config.vm_runtime_dir = Some(data_dir.clone());
+    vm_state.config.vm_disk_dir = Some(disk_dir.clone());
     setup_try!(state_manager
         .claim_name(&mut vm_state)
         .await
         .context("claiming the VM name"));
+    // The state holds the address now, and gives it back when it is deleted.
+    if let Some(lease) = loopback_lease {
+        lease.keep();
+    }
 
-    setup_try!(tokio::fs::create_dir_all(&data_dir)
+    setup_try!(paths::create_vm_runtime_dir(&vm_id)
         .await
         .context("creating VM data directory"));
 
@@ -3684,7 +4268,7 @@ async fn cmd_snapshot_run_inner(
     // the VM's directory and teardown copies it out, as on a cold prepare.
     let (log_tx, container_log) = if args.prepare.is_some() && !tty_mode {
         let (tx, _) = tokio::sync::broadcast::channel::<super::podman::LogLine>(1000);
-        let writer = super::podman::ContainerLogWriter::spawn(tx.subscribe(), &data_dir);
+        let writer = super::podman::ContainerLogWriter::spawn(tx.subscribe(), &disk_dir);
         (Some(tx), Some(writer))
     } else {
         (None, None)
@@ -3770,7 +4354,8 @@ async fn cmd_snapshot_run_inner(
         )
         .for_launch(network_mode, &[]),
     );
-    // Handed-over listeners are routed's only; another mode closes them below.
+    // Handed-over listeners serve routed mode and the rootless TUN stack; bridged mode
+    // and pasta close them.
     let mut port_listeners = Some(port_listeners);
     // Setup networking based on mode - reuse guest_ip from snapshot if available
     let network: Box<dyn NetworkManager> = match network_mode {
@@ -3805,21 +4390,20 @@ async fn cmd_snapshot_run_inner(
                 .preflight_check()
                 .context("routed mode preflight check failed"));
             if net.needs_loopback_ip() {
-                let loopback_ip = setup_try!(state_manager
-                    .allocate_loopback_ip(&mut vm_state)
-                    .await
-                    .context("allocating loopback IP for routed clone"));
+                let loopback_ip = setup_try!(vm_state.config.network.loopback_ip.clone().context(
+                    "a routed clone with a port on its loopback address has no address \
+                     leased before its name claim"
+                ));
                 net = net.with_loopback_ip(loopback_ip);
             }
             Box::new(net)
         }
         FcNetworkMode::Rootless => {
-            // For rootless mode, allocate loopback IP atomically with state persistence
-            // This prevents race conditions when starting multiple clones concurrently
-            let loopback_ip = setup_try!(state_manager
-                .allocate_loopback_ip(&mut vm_state)
-                .await
-                .context("allocating loopback IP"));
+            // Leased before the name claim, whose state write carries it.
+            let loopback_ip =
+                setup_try!(vm_state.config.network.loopback_ip.clone().context(
+                    "a rootless clone has no loopback address leased before its name claim"
+                ));
 
             // With bridge mode, guest IP is always 10.0.2.100 on pasta network
             // Each clone runs in its own namespace, so no IP conflict.
@@ -3843,10 +4427,17 @@ async fn cmd_snapshot_run_inner(
                 .with_loopback_ip(loopback_ip)
                 .with_dns_server(resolvers.mode_server.clone())
                 .with_restore_mode()
+                .with_publish_limit_per_source(args.publish_limit_per_source.map(|n| n as usize))
+                .with_port_listeners(port_listeners.take().unwrap_or_default())
                 .with_pooling(clone_may_pool(
                     vmm_takes_a_tap_queue,
                     vm_state.confinement.is_some(),
+                    args.write_set_probe,
                 ));
+            let net = match args.rootless_stack {
+                crate::cli::RootlessStack::Pasta => net,
+                crate::cli::RootlessStack::Tun => net.with_tun_stack(),
+            };
             Box::new(net)
         }
     };
@@ -4012,10 +4603,12 @@ async fn cmd_snapshot_run_inner(
     // `--restore`, so the Firecracker MemoryBackend below is unused for it.
     let is_ch = snapshot_config.metadata.hypervisor == crate::hypervisor::Backend::CloudHypervisor;
 
-    // The generation's write set (storage::write_set), for a File-backend restore on a
-    // Firecracker that takes one: earlier builds refuse `write_set_path`, so a clone on one
-    // neither records a set nor sends one.
-    let mut write_set_target: Option<crate::storage::write_set::Target> = None;
+    // The recording's claim, taken before the restore by the one clone that records the
+    // generation's set: that clone is restored without a set, provisional or recorded.
+    let mut write_set_claim: Option<crate::storage::write_set::Claim> = None;
+    // `snapshot create`'s probe: the writes its implicit server tracks, which it publishes as
+    // the write set.
+    let mut write_tracker: Option<Arc<crate::uffd::WriteTracker>> = None;
     let memory_backend = if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
@@ -4073,8 +4666,14 @@ async fn cmd_snapshot_run_inner(
             hugepages,
             nv2,
             std::env::var("FCVM_FORCE_UFFD").is_ok(),
+            args.write_set_probe,
             map_count,
         );
+        setup_try!(refuse_write_set_probe_memory(
+            args.write_set_probe,
+            direct_memory,
+            &snapshot_name
+        ));
         // The prefill started beside the setup, on the same inputs as this choice.
         let prefilled = match early_prefill.take() {
             Some(early) => {
@@ -4127,33 +4726,66 @@ async fn cmd_snapshot_run_inner(
                 );
             }
             let backing = within;
+            // The probe's server tracks the clone's writes (`uffd::WriteTracker`), which only
+            // copy mode with no fault-around serves; FCVM_UFFD_MODE and the fault-around
+            // setting are for clones. The probe also claims the generation's write-set
+            // recording, which it publishes from the tracker.
+            let probe = reason == ImplicitUffdReason::WriteSetProbe;
+            let backing = if probe { UffdBacking::Copy } else { backing };
+            if probe {
+                write_set_claim = write_set_for_restore(
+                    super::common::find_firecracker_with_version(&runtime_config)
+                        .ok()
+                        .map(|(_, version)| version),
+                    &paths::snapshot_dir().join(&snapshot_name),
+                    &snapshot_config.memory_path,
+                )
+                .and_then(|target| {
+                    target
+                        .reserve()
+                        .map_err(|error| {
+                            debug!(error = %format!("{error:#}"), "not recording the write set")
+                        })
+                        .ok()
+                        .flatten()
+                });
+                let image_len = setup_try!(std::fs::metadata(&snapshot_config.memory_path)
+                    .with_context(|| format!(
+                        "reading the size of {}",
+                        snapshot_config.memory_path.display()
+                    )))
+                .len();
+                write_tracker = Some(crate::uffd::WriteTracker::new(image_len));
+            }
             let prefetch = setup_try!(Prefetch::from_env());
             let record_window = setup_try!(record_window_from_env());
-            let fault_around = setup_try!(FaultAround::from_env());
+            let fault_around = if probe {
+                FaultAround::OFF
+            } else {
+                setup_try!(FaultAround::from_env())
+            };
             let replay_threads = setup_try!(ReplayThreads::from_env());
             let replay_limit = setup_try!(ReplayLimit::from_env());
+            let working_set_key = setup_try!(WorkingSetKey::from_env());
             info!(
                 reason = %reason,
                 mode = backing.name(),
                 prefetch = ?prefetch,
                 fault_around_bytes = fault_around.bytes(),
                 replay_threads = replay_threads.count(),
+                working_set_key = %working_set_key,
                 "starting implicit UFFD server for snapshot restore"
             );
 
-            release_idle_snapshot_memory(&snapshot_name);
+            if reason.releases_idle_snapshots() {
+                release_idle_snapshot_memory(&snapshot_name);
+            }
 
-            // Just "implicit" — NOT the vm_id. This socket is created inside `data_dir`,
-            // which IS this VM's own directory (`vm-disks/<vm_id>/`), so repeating the id in
-            // the filename buys no uniqueness and costs 9 bytes of a 107-byte budget.
-            // `UffdServer::new` appends `-{pid}-{pid_start_time}`, which is what actually
-            // makes the name unique, and that identity is unaffected by this.
-            //
-            // Those 9 bytes were not spare. The full path under a root-owned data dir is
-            //   /mnt/fcvm-btrfs/root/vm-disks/vm-<32 hex>/uffd-implicit-vm-<8>-<pid>-<start>.sock
-            // which measured 109 bytes in CI against `sun_path`'s 107 — every hugepage test
-            // failed on BOTH arches, because hugepages force UFFD and so are the only tests
-            // that build this path at all.
+            // The socket goes in `data_dir`, this VM's own runtime directory
+            // (`<runtime>/vm/<v>/`), which no other server uses, under the short private name
+            // (`SocketAt::Private`, `uffd.sock`). The shared name's pid and start time made
+            // the path 110 bytes under the container lane's runtime base, over sun_path's
+            // 107, and every restore through an implicit server failed there.
             let server = setup_try!(UffdServer::new(
                 "implicit".to_string(),
                 &snapshot_config.memory_path,
@@ -4164,7 +4796,7 @@ async fn cmd_snapshot_run_inner(
                     &paths::snapshot_dir().join(&snapshot_name),
                     "lock",
                 ),
-                &data_dir,
+                crate::uffd::SocketAt::Private(&data_dir),
                 ServeShape {
                     backing,
                     prefetch,
@@ -4172,7 +4804,9 @@ async fn cmd_snapshot_run_inner(
                     fault_around,
                     replay_threads,
                     replay_limit,
+                    working_set_key,
                     nv2,
+                    track_writes: write_tracker.clone(),
                 },
             )
             .await
@@ -4224,28 +4858,48 @@ async fn cmd_snapshot_run_inner(
                 },
             }
         } else {
-            // Taken now, while the generation this clone restores is the one on disk.
-            write_set_target = write_set_for_restore(
+            // The generation's write set (storage::write_set), for a File-backend restore on a
+            // Firecracker that takes one: earlier builds refuse `write_set_path`, so a clone
+            // on one neither records a set nor sends one. Taken now, while the generation this
+            // clone restores is the one on disk.
+            let write_set_target = write_set_for_restore(
                 super::common::find_firecracker_with_version(&runtime_config)
                     .ok()
                     .map(|(_, version)| version),
                 &paths::snapshot_dir().join(&snapshot_name),
                 &snapshot_config.memory_path,
             );
+            let records = clone_records_write_set(
+                args.exec.is_some(),
+                std::env::var_os("FCVM_STRACE_FC").is_some(),
+            );
+            let (claim, write_set) = match &write_set_target {
+                Some(target) if records => target.plan_restore(),
+                Some(target) => (None, target.for_restore()),
+                None => (None, None),
+            };
+            write_set_claim = claim;
             MemoryBackend::File {
                 memory_path: snapshot_config.memory_path.clone(),
-                write_set: write_set_target
-                    .as_ref()
-                    .and_then(|target| target.recorded().map(Path::to_path_buf)),
+                write_set,
             }
         }
     };
+    if args.write_set_probe && (write_set_claim.is_none() || write_tracker.is_none()) {
+        setup_try!(Err(anyhow::anyhow!(
+            "a write-set probe has nothing to record: this restore of '{snapshot_name}' is not \
+             on a write-tracking server of a Firecracker that takes a write set, or its \
+             generation already has a set, is marked unrecordable, or is being recorded by \
+             another clone"
+        )));
+    }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         memory_backend,
         source_disk_path: snapshot_config.disk_path.clone(),
+        disk_extents: snapshot_config.disk_extents,
         original_vm_id,
         source_vsock_socket_path: snapshot_config.source_vsock_socket_path.clone(),
         vsock_target_dir: clone_vsock_base.parent().map(std::path::Path::to_path_buf),
@@ -4253,6 +4907,7 @@ async fn cmd_snapshot_run_inner(
         hugepages,
         extra_disks: snapshot_config.metadata.extra_disks.clone(),
         snapshot_dir: Some(snapshot_dir),
+        cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
     };
 
     // Run clone setup using shared restore function
@@ -4347,6 +5002,12 @@ async fn cmd_snapshot_run_inner(
     if let Some(mtu) = network_config.guest_mtu {
         restore_latest["guest-mtu"] = serde_json::json!(mtu);
     }
+    // Whether guest TCP to the gateway goes through the egress proxy: this namespace's
+    // stack's answer, so a snapshot made under one rootless stack restores under the
+    // other (fc-agent `proxy::route_gateway`).
+    if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
+        restore_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
+    }
     // The command the guest runs in the container before this clone is published
     // (`--on-restore`, recorded in the snapshot's metadata). Carried here, per
     // restore, so it is no part of the snapshot's cache key.
@@ -4377,6 +5038,8 @@ async fn cmd_snapshot_run_inner(
         proxy: super::podman::guest_proxy(&network_config, network_mode, |name| {
             std::env::var(name).ok()
         }),
+        // This namespace's IPv6 mode, not the one the snapshot's guest booted with.
+        ipv6_default_route: super::common::ipv6_default_route(&network_config),
     };
     restore_identity.write_into(&mut restore_latest);
     let bootplan_socket = format!(
@@ -4407,6 +5070,7 @@ async fn cmd_snapshot_run_inner(
         vm_id: &vm_id,
         vm_name: &vm_name,
         data_dir: &data_dir,
+        disk_dir: &disk_dir,
         socket_path: &socket_path,
         runtime_config: &runtime_config,
         restore_config: &restore_config,
@@ -4576,9 +5240,8 @@ async fn cmd_snapshot_run_inner(
     let mut publication_lock: Option<std::fs::File> = None;
     let restore_completion_result = match restore_completion_result {
         Ok(RestoreAck::Acked { guest_phases }) if args.prepare.is_none() => {
-            let vm_disk = data_dir.join("disks/rootfs.raw");
             let locked = tokio::select! {
-                lock = super::common::acquire_vm_snapshot_lock(&vm_disk) => lock.map(Some),
+                lock = super::common::acquire_vm_snapshot_lock(&data_dir) => lock.map(Some),
                 _ = cancel.cancelled() => Ok(None),
             };
             match locked {
@@ -4778,6 +5441,7 @@ async fn cmd_snapshot_run_inner(
                 volume_server_handles: volume_servers.handles,
                 volume_tables: volume_servers.tables,
                 data_dir: data_dir.clone(),
+                disk_dir: disk_dir.clone(),
                 health_cancel_token: None, // no health monitor in exec path
                 health_monitor_handle: None,
                 output_listener_handle: output_handle, // abort output listener task
@@ -4831,8 +5495,19 @@ async fn cmd_snapshot_run_inner(
     let (startup_tx, mut startup_rx): (
         Option<tokio::sync::oneshot::Sender<crate::health::StartupSnapshotAck>>,
         Option<tokio::sync::oneshot::Receiver<crate::health::StartupSnapshotAck>>,
-    ) = if args.startup_snapshot_base_key.is_some() || args.prepare.is_some() {
+    ) = if args.startup_snapshot_base_key.is_some()
+        || args.prepare.is_some()
+        || args.write_set_probe
+    {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    // `snapshot create`'s probe stops once its write set is published and it is healthy: the
+    // first is sent when the publication is over, the second is the startup trigger above.
+    let (mut probe_write_set_done, mut probe_write_set_published) = if args.write_set_probe {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         (Some(tx), Some(rx))
     } else {
         (None, None)
@@ -4900,35 +5575,77 @@ async fn cmd_snapshot_run_inner(
     // mystery test failures. The mid-TX-UART diagnosis is Firecracker-only
     // (8250 on ttyS0); Cloud Hypervisor restores use the hvc0 virtio
     // console, so they get a backend-neutral missing-console error.
+    // A clone whose output never connected gives the recording's claim up here, so another
+    // clone of the generation records.
+    let write_set_claim = write_set_claim.take().filter(|_| output_connected);
+    let write_set_probe = args.write_set_probe;
+    if write_set_probe && write_set_claim.is_none() {
+        warn!("the write-set probe's output never connected; stopping it unrecorded");
+        super::common::request_process_shutdown();
+    }
     if output_connected {
-        // One clone per generation records its write set: it claims the recording and opens
-        // its VMM's maps and pagemap now, then reads them RECORD_AFTER later. Under
-        // FCVM_STRACE_FC the VMM's PID is strace's, so nothing is recorded.
-        let claimed = match (&write_set_target, vm_manager.pid()) {
-            (Some(target), Ok(vmm_pid)) if std::env::var_os("FCVM_STRACE_FC").is_none() => {
-                target.claim(vmm_pid).unwrap_or_else(|error| {
-                    debug!(error = %format!("{error:#}"), "not recording the write set");
-                    None
-                })
+        if write_set_probe {
+            // The probe's server tracked its writes; RECORD_AFTER after the restore completed,
+            // they are published as the generation's provisional write set. The probe then
+            // stops once it is also healthy (the startup arm below); its server has recorded
+            // the working set by then.
+            if let (Some(claim), Some(tracker), Some(done)) = (
+                write_set_claim,
+                write_tracker.clone(),
+                probe_write_set_done.take(),
+            ) {
+                let cancel = health_cancel_token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
+                    }
+                    let runs = tracker.runs();
+                    match tokio::task::spawn_blocking(move || claim.publish_provisional(runs)).await
+                    {
+                        Ok(Ok(ranges)) => {
+                            info!(ranges, "recorded a provisional write set for this snapshot")
+                        }
+                        Ok(Err(error)) => warn!(
+                            error = %format!("{error:#}"),
+                            "recorded no write set for this snapshot generation"
+                        ),
+                        Err(error) => warn!(%error, "the write-set recording task failed"),
+                    }
+                    let _ = done.send(());
+                });
             }
-            _ => None,
-        };
-        if let Some(recording) = claimed {
-            let cancel = health_cancel_token.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
-                }
-                match tokio::task::spawn_blocking(move || recording.record()).await {
-                    Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
-                    Ok(Err(error)) => warn!(
-                        error = %format!("{error:#}"),
-                        "recorded no write set for this snapshot generation"
-                    ),
-                    Err(error) => warn!(%error, "the write-set recording task failed"),
-                }
-            });
+        } else {
+            // One clone per generation records its write set: the one that claimed the
+            // recording before its restore opens its VMM's maps and pagemap now, then reads
+            // them RECORD_AFTER later.
+            let claimed = match (write_set_claim, vm_manager.pid()) {
+                (Some(claim), Ok(vmm_pid)) => claim.open(vmm_pid).map_or_else(
+                    |error| {
+                        debug!(error = %format!("{error:#}"), "not recording the write set");
+                        None
+                    },
+                    Some,
+                ),
+                _ => None,
+            };
+            if let Some(recording) = claimed {
+                let cancel = health_cancel_token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
+                    }
+                    match tokio::task::spawn_blocking(move || recording.record()).await {
+                        Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
+                        Ok(Err(error)) => warn!(
+                            error = %format!("{error:#}"),
+                            "recorded no write set for this snapshot generation"
+                        ),
+                        Err(error) => warn!(%error, "the write-set recording task failed"),
+                    }
+                });
+            }
         }
         let console_lines = vm_manager.console_line_counter();
         let backend = vm_manager.backend();
@@ -5058,7 +5775,7 @@ async fn cmd_snapshot_run_inner(
         ));
 
         // Get disk path for startup snapshot creation
-        let disk_path = data_dir.join("disks/rootfs.raw");
+        let disk_path = disk_dir.join("disks/rootfs.raw");
 
         // Watch the memory server for as long as this clone runs on restored memory,
         // not just at connect time. A guest reboot ends that, and the relaunch drops
@@ -5163,7 +5880,7 @@ async fn cmd_snapshot_run_inner(
                 _ = watchdog.expired() => {
                     warn!(
                         deadline_s = super::podman::GUEST_POWEROFF_DEADLINE.as_secs(),
-                        log = %data_dir.join("firecracker.log").display(),
+                        log = ?vm_manager.vmm_log_path(),
                         "the guest did not power off after the container exited; killing the VMM"
                     );
                     if let Err(error) = watchdog.fire(vm_manager.as_mut()) {
@@ -5290,7 +6007,7 @@ async fn cmd_snapshot_run_inner(
                                 args.host_ipv6,
                                 &network_config,
                                 &runtime_config,
-                                &data_dir.join("disks/rootfs.raw"),
+                                &disk_dir.join("disks/rootfs.raw"),
                                 &clone_vsock_base,
                                 // The clone's own mode, which may be its run's override.
                                 vm_state.config.guest_thp.clone(),
@@ -5390,7 +6107,7 @@ async fn cmd_snapshot_run_inner(
                                     synth_args,
                                     &network_config,
                                     &mut vm_state,
-                                    &data_dir,
+                                    &disk_dir,
                                     &vm_id,
                                     volume_mappings,
                                     None,
@@ -5565,6 +6282,13 @@ async fn cmd_snapshot_run_inner(
                     // resumed — let the health monitor publish Healthy. The break/abort
                     // paths above drop `startup_ack`, which unblocks it the same way.
                     let _ = startup_ack.send(());
+                    // The probe is healthy now; it stops once its write set is published too.
+                    if let Some(published) = probe_write_set_published.take() {
+                        tokio::spawn(async move {
+                            let _ = published.await;
+                            super::common::request_process_shutdown();
+                        });
+                    }
                     // Continue waiting for VM exit or signals
                 }
             }
@@ -5618,6 +6342,7 @@ async fn cmd_snapshot_run_inner(
         volume_server_handles: volume_servers.handles,
         volume_tables: volume_servers.tables,
         data_dir: data_dir.clone(),
+        disk_dir: disk_dir.clone(),
         health_cancel_token: Some(health_cancel_token),
         health_monitor_handle,
         output_listener_handle: output_handle, // abort output listener task
@@ -6065,7 +6790,7 @@ fn run_args_from_snapshot_metadata(
         dns: meta.source_dns_override().map(str::to_string),
         name,
         cpu,
-        mem,
+        mem: Some(mem),
         rootfs_size: "10G".to_string(),
         map,
         disk: vec![],
@@ -6090,7 +6815,10 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
+        // The source's count, or fewer when this boot has fewer vCPUs.
+        drive_queues: meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1),
         network,
+        rootless_stack: crate::cli::RootlessStack::Pasta,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
         // a CH disk-only/reboot clone must not be launched under Firecracker (and would
         // fail outright on a CH-only host). meta.hypervisor is recorded at snapshot create.
@@ -6155,7 +6883,7 @@ async fn clone_vsock_base(vsock_dir: Option<&str>, data_dir: &Path) -> Result<Pa
     let parent = socket_path
         .parent()
         .expect("a custom vsock socket path always has a parent");
-    tokio::fs::create_dir_all(parent)
+    crate::paths::ensure_dir_async(parent)
         .await
         .with_context(|| format!("creating vsock dir: {:?}", parent))?;
     // A caller-owned directory can hold a stale socket from a previous
@@ -6284,6 +7012,7 @@ async fn cmd_snapshot_run_raw(
         firecracker_args: args.firecracker_args.as_deref(),
         unsupported: Some("clones of raw VM snapshots do not support confinement yet"),
         kernel_profile: None,
+        passthrough_devices: args.gpu.len(),
     })?;
     anyhow::ensure!(
         port_mappings.is_empty(),
@@ -6297,11 +7026,15 @@ async fn cmd_snapshot_run_raw(
         "restoring a raw VM"
     );
 
-    crate::reclaim::reclaim_abandoned().await;
+    crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
+    let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;
+    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
     reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: paths::vm_runtime_dir(&vm_id),
+        path: vm_dirs.runtime.clone(),
+    })?;
+    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
+        path: vm_dirs.disk.clone(),
     })?;
     let vm_name = args
         .name
@@ -6335,20 +7068,26 @@ async fn cmd_snapshot_run_raw(
     vm_state.config.firmware = meta.firmware.clone();
     let ch_bin = super::common::find_cloud_hypervisor()?;
 
-    let data_dir = paths::vm_runtime_dir(&vm_id);
+    let paths::VmDirs {
+        runtime: data_dir,
+        disk: disk_dir,
+    } = vm_dirs;
+    vm_state.config.vm_runtime_dir = Some(data_dir.clone());
+    vm_state.config.vm_disk_dir = Some(disk_dir.clone());
     vm_state.config.rdp_socket = Some(super::vm::rdp_socket_path(&data_dir));
     if let Err(e) = async {
         state_manager
             .claim_name(&mut vm_state)
             .await
             .context("claiming the VM name")?;
-        tokio::fs::create_dir_all(&data_dir)
+        paths::create_vm_runtime_dir(&vm_id)
             .await
             .context("creating VM data directory")
+            .map(|_| ())
     }
     .await
     {
-        super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+        super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
         return Err(e);
     }
 
@@ -6360,7 +7099,8 @@ async fn cmd_snapshot_run_raw(
             if let Err(error) = network.cleanup().await {
                 warn!(%error, "failed to clean up the network after a setup error");
             }
-            super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+            super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir)
+                .await;
             return Err(e);
         }
     };
@@ -6373,7 +7113,7 @@ async fn cmd_snapshot_run_raw(
         firmware: meta.firmware.clone(),
         vcpus: meta.vcpu,
         mem_mib: meta.memory_mib,
-        disk: data_dir.join("disks/rootfs.raw"),
+        disk: disk_dir.join("disks/rootfs.raw"),
         tap_device: network_config.tap_device.clone(),
         guest_mac: network_config.guest_mac.clone(),
         balloon_mib: args.balloon.or(meta.balloon_mib),
@@ -6387,6 +7127,7 @@ async fn cmd_snapshot_run_raw(
             write_set: None,
         },
         source_disk_path: snapshot_config.disk_path.clone(),
+        disk_extents: snapshot_config.disk_extents,
         original_vm_id: snapshot_config
             .original_vsock_vm_id
             .clone()
@@ -6400,13 +7141,14 @@ async fn cmd_snapshot_run_raw(
         hugepages: false,
         extra_disks: meta.extra_disks.clone(),
         snapshot_dir: Some(paths::snapshot_dir().join(&snapshot_name)),
+        cloud_hypervisor_version: meta.cloud_hypervisor_version.clone(),
     };
     // The clone's first boot is generation 0 of its own id, served from before it resumes.
     if let Err(e) = super::vm::write_generation(&data_dir, &vm_id, 0) {
         if let Err(error) = network.cleanup().await {
             warn!(%error, "failed to clean up the network after a setup error");
         }
-        super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+        super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
         return Err(e);
     }
     let mut ns_helper = None;
@@ -6417,6 +7159,7 @@ async fn cmd_snapshot_run_raw(
             vm_id: &vm_id,
             vm_name: &vm_name,
             data_dir: &data_dir,
+            disk_dir: &disk_dir,
             socket_path: &data_dir.join("firecracker.sock"),
             runtime_config: &RuntimeConfig::default(),
             restore_config: &restore_config,
@@ -6446,7 +7189,8 @@ async fn cmd_snapshot_run_raw(
             if let Err(error) = network.cleanup().await {
                 warn!(%error, "failed to clean up the network after a restore error");
             }
-            super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+            super::podman::cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir)
+                .await;
             return Err(e);
         }
     };
@@ -6461,6 +7205,7 @@ async fn cmd_snapshot_run_raw(
         super::vm::RawVm {
             vm_id,
             data_dir,
+            disk_dir,
             vm_manager: Box::new(vm_manager),
             holder_child,
             network: Box::new(network),
@@ -6545,6 +7290,9 @@ async fn cmd_snapshot_run_disk_only(
         // these arguments.
         confine: args.confine,
         publish_limit_per_source: args.publish_limit_per_source,
+        // The request's stack: a snapshot's metadata does not name one, and either
+        // restores it.
+        rootless_stack: args.rootless_stack,
         ..run_args
     };
 
@@ -6722,24 +7470,59 @@ async fn record_diff_parent(
 /// take the slot's TAP queue (`vmm_takes_a_tap_queue`), and it must not be confined. A
 /// confined VMM on a pooled slot would use that inherited queue too, which needs no attach
 /// and so no CAP_NET_ADMIN, but no test runs a confined clone on a pool yet, so a confined
-/// clone builds its own namespace until one does.
-fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool) -> bool {
-    vmm_takes_a_tap_queue && !confined
+/// clone builds its own namespace until one does. `snapshot create`'s write-set probe
+/// (`write_set_probe`) never pools: the pool is for clones.
+fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool, write_set_probe: bool) -> bool {
+    vmm_takes_a_tap_queue && !confined && !write_set_probe
+}
+
+/// Removes a stopped memory server's socket. The server's own `Drop` unlinks it when the
+/// server task ends, so on a normal stop the file is already gone and that is not an error.
+fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
+    crate::state::manager::remove_if_exists(socket_path)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_serve_socket_the_server_already_removed_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("uffd-gone.sock");
+        remove_serve_socket(&gone).expect("a socket the server removed first is the normal stop");
+        let present = dir.path().join("uffd-present.sock");
+        std::fs::write(&present, b"").unwrap();
+        remove_serve_socket(&present).unwrap();
+        assert!(!present.exists());
+
+        // The serve's cleanup removes its socket through this function, not a bare unlink.
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let serve = &code[code.find("async fn cmd_snapshot_serve(").unwrap()..];
+        let serve = &serve[..serve.find("\n}\n").unwrap()];
+        assert!(serve.contains("remove_serve_socket(&socket_path)"));
+        assert!(!serve.contains("remove_file("));
+    }
+
+    #[test]
     fn a_confined_clone_builds_its_own_namespace() {
-        assert!(super::clone_may_pool(true, false));
-        assert!(!super::clone_may_pool(true, true));
-        assert!(!super::clone_may_pool(false, false));
+        assert!(super::clone_may_pool(true, false, false));
+        assert!(!super::clone_may_pool(true, true, false));
+        assert!(!super::clone_may_pool(false, false, false));
+    }
+
+    /// `snapshot create`'s write-set probe never takes a pooled namespace: the pool is for
+    /// clones, and a create must leave it as it found it (`tests/test_netpool.rs`).
+    #[test]
+    fn the_write_set_probe_takes_no_pooled_namespace() {
+        assert!(!super::clone_may_pool(true, false, true));
     }
 
     /// Only the File backend carries a write set: its sidecar is named in the branch that
     /// chooses the File backend, after the implicit UFFD server that hugepage and NV2
     /// snapshots restore through (direct_restore_memory, pinned by the tests of that
-    /// function), and the restore passes it to Firecracker in the File arm alone.
+    /// function), and the restore passes it to Firecracker in the File arm alone. The one
+    /// other lookup is `snapshot create`'s probe, in the implicit server's branch, which
+    /// takes the recording's claim and gives Firecracker no set.
     #[test]
     fn only_a_file_backend_restore_takes_the_write_set() {
         let source = include_str!("snapshot.rs");
@@ -6751,12 +7534,27 @@ mod tests {
         let implicit = inner
             .find("UffdBacking::Minor { .. } => MemoryBackend::UffdMinor")
             .unwrap();
-        let file = inner.find("MemoryBackend::File {\n                memory_path: snapshot_config.memory_path.clone(),\n                write_set: write_set_target").unwrap();
+        let file = inner
+            .find("MemoryBackend::File {\n                memory_path: snapshot_config.memory_path.clone(),\n                write_set,\n")
+            .unwrap();
         assert!(
             implicit < named && named < file,
             "the write set is taken outside the File branch"
         );
-        assert_eq!(inner.matches("write_set_for_restore(").count(), 1);
+        assert_eq!(inner.matches("write_set_for_restore(").count(), 2);
+        let probe = inner
+            .find("write_set_claim = write_set_for_restore(")
+            .expect("the probe's claim");
+        let gate = inner
+            .find("let probe = reason == ImplicitUffdReason::WriteSetProbe;")
+            .expect("the probe's gate");
+        let server = inner
+            .find(".context(\"creating implicit UFFD server\")")
+            .expect("the implicit server");
+        assert!(
+            gate < probe && probe < server && server < named,
+            "the probe's write-set claim is outside the implicit server's branch"
+        );
         let common = include_str!("common.rs");
         assert_eq!(common.matches("write_set_path: write_set.map(").count(), 1);
         let file_arm = common
@@ -6768,6 +7566,30 @@ mod tests {
                 .unwrap()
                 < 1200
         );
+    }
+
+    /// Only a clone that reaches the recording claims it: an `--exec` clone returns before the
+    /// recording, so a claim it took would restore it without a set and leave the generation's
+    /// own set unrecorded for as long as only `--exec` clones run.
+    #[test]
+    fn an_exec_clone_does_not_claim_the_recording() {
+        assert!(clone_records_write_set(false, false));
+        assert!(
+            !clone_records_write_set(true, false),
+            "an --exec clone claims the recording"
+        );
+        assert!(!clone_records_write_set(false, true));
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let inner = &code[code.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let records = inner
+            .find("let records = clone_records_write_set(\n                args.exec.is_some(),")
+            .expect("the claim is decided by clone_records_write_set with the clone's --exec");
+        let claim = inner
+            .find("Some(target) if records => target.plan_restore(),")
+            .expect("the claim is taken only when the clone records");
+        assert!(records < claim && claim - records < 400);
+        assert_eq!(inner.matches("plan_restore()").count(), 1);
     }
 
     /// A restore on a Firecracker without `write-set` in its version, or whose version cannot
@@ -7151,6 +7973,26 @@ mod tests {
     }
 
     #[test]
+    fn the_serve_binds_its_socket_before_it_writes_the_ready_record() {
+        let code = include_str!("snapshot.rs");
+        let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let bind = code
+            .find("server.bind().context(\"binding the memory server socket\")")
+            .expect("cmd_snapshot_serve never binds the socket before the record");
+        let record = code.find("&serve_ready_record(").expect("no ready record");
+        let spawn = code
+            .find("server.run(server_cancel_clone)")
+            .expect("no run spawn");
+        let state = code
+            .find(".save_state(&serve_state)")
+            .expect("no serve state save");
+        assert!(
+            bind < state && bind < record && record < spawn,
+            "the socket must be bound before the serve state and the ready record name it"
+        );
+    }
+
+    #[test]
     fn a_restore_takes_every_clean_token() {
         let code = include_str!("snapshot.rs");
         let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
@@ -7467,6 +8309,234 @@ mod tests {
         dir
     }
 
+    /// `snapshot create` records a write set with a probe only for a memory image that got no
+    /// set from its parent: no parent set means record, a parent set means inherit. Never for a
+    /// disk-only or Cloud Hypervisor snapshot (no memory image published), hugepage memory, a
+    /// GPU-warm snapshot, or a create whose GPU recovery failed.
+    #[test]
+    fn the_create_records_a_write_set_only_without_a_parent_set() {
+        assert!(create_records_write_set(
+            true, false, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, true, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            false, false, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, true, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, false, false, true, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, false, false, false, true, false
+        ));
+    }
+
+    /// One generation of the snapshot `tag` in `dir`: a 16-page memory image and a config
+    /// naming it, with a generation id of its own.
+    fn write_set_generation(dir: &Path, tag: &str, fill: u8) {
+        std::fs::create_dir_all(dir).unwrap();
+        let memory = dir.join("memory.bin");
+        std::fs::write(&memory, vec![fill; 16 * 4096]).unwrap();
+        let config: crate::storage::snapshot::SnapshotConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": tag,
+                "vm_id": "vm",
+                "generation_id": uuid::Uuid::new_v4(),
+                "network_boundary_version": crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "memory_path": memory,
+                "vmstate_path": dir.join("vmstate.bin"),
+                "disk_path": dir.join("disk.raw"),
+                "created_at": "2026-12-11T00:00:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "alpine",
+                    "vcpu": 1,
+                    "memory_mib": 256,
+                    "network_config": {"tap_device": "tap", "guest_mac": "00:00:00:00:00:00"}
+                }
+            }))
+            .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A create into the tag its VM was restored from (a potato player's sleep) replaces the
+    /// generation it reads its parent's write set from. The create reads that set before it
+    /// publishes and gives it to the new generation after, so the new generation starts with
+    /// it and the create runs no write-set probe (#2482). A parent with no set still leaves the
+    /// create to probe.
+    #[test]
+    fn a_create_into_the_tag_it_was_restored_from_gives_the_parents_write_set() {
+        use crate::storage::write_set::Target;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tag = tmp.path().join("potato-0");
+        let target = |dir: &Path| {
+            Target::at_restore(dir, &dir.join("memory.bin"), &dir.join("config.json")).unwrap()
+        };
+
+        for parent_has_a_set in [true, false] {
+            let _ = std::fs::remove_dir_all(&tag);
+            write_set_generation(&tag, "potato-0", 1);
+            let text = format!("0 {}\n{} {}\n", 2 * 4096, 9 * 4096, 4096);
+            if parent_has_a_set {
+                std::fs::write(target(&tag).sidecar(), &text).unwrap();
+            }
+
+            // The create: the parent's set is read while the parent generation is the one at
+            // the tag, then the new generation replaces it as `atomic_replace_dir` does.
+            let parent = read_parent_write_set(&tag, "potato-0");
+            let creating = crate::commands::common::snapshot_sibling(&tag, "creating");
+            write_set_generation(&creating, "potato-0", 2);
+            let old = crate::commands::common::snapshot_sibling(&tag, "old");
+            std::fs::rename(&tag, &old).unwrap();
+            std::fs::rename(&creating, &tag).unwrap();
+            std::fs::remove_dir_all(&old).unwrap();
+            let inherited =
+                give_parent_write_set(parent.as_ref(), &tag, &tag.join("memory.bin"), "potato-0");
+
+            let child = target(&tag);
+            assert_eq!(inherited, parent_has_a_set);
+            assert_eq!(
+                create_records_write_set(true, inherited, false, false, false, false, false),
+                !parent_has_a_set,
+                "parent_has_a_set={parent_has_a_set}"
+            );
+            assert_eq!(child.recorded(), None);
+            assert_eq!(
+                std::fs::read_to_string(child.provisional()).ok(),
+                parent_has_a_set.then(|| text.clone()),
+                "parent_has_a_set={parent_has_a_set}"
+            );
+        }
+
+        // Both creates read the parent's set before the core that publishes the new generation
+        // and give it after; a read after the publish reads the generation it replaced.
+        let create = include_str!("snapshot.rs");
+        let create = &create[create.find("async fn cmd_snapshot_create(").unwrap()..];
+        let cache = include_str!("podman/snapshot.rs");
+        for (name, body, core) in [
+            (
+                "snapshot create",
+                create,
+                "super::common::create_snapshot_core(",
+            ),
+            (
+                "the podman cache",
+                cache,
+                "crate::commands::common::create_snapshot_core(",
+            ),
+        ] {
+            let read = body.find("read_parent_write_set(").unwrap_or(usize::MAX);
+            let core = body.find(core).unwrap();
+            let give = body.find("give_parent_write_set(").unwrap();
+            assert!(
+                read < core && core < give,
+                "{name} reads the parent's write set after the new generation is published"
+            );
+        }
+    }
+
+    /// A TTY snapshot's restore never makes the output handshake, and a clone whose output
+    /// never connected records nothing, so a probe of one would restore a VM for nothing.
+    #[test]
+    fn the_create_runs_no_write_set_probe_for_a_tty_snapshot() {
+        assert!(!create_records_write_set(
+            true, false, false, true, false, false, false
+        ));
+    }
+
+    /// `--no-probe`: the create of a snapshot that would get a probe runs none.
+    #[test]
+    fn the_create_runs_no_write_set_probe_when_told_not_to() {
+        let probes =
+            |no_probe| create_records_write_set(true, false, false, false, false, false, no_probe);
+        assert!(probes(false));
+        assert!(!probes(true));
+    }
+
+    /// The probe keeps the source's confinement and publishes no host port: the source still
+    /// holds its listeners, and a probe that inherited them would fail to bind.
+    #[test]
+    fn the_write_set_probe_is_confined_like_its_source_and_publishes_nothing() {
+        for confine in [false, true] {
+            let command = write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_string())
+                .collect();
+            assert!(args.contains(&"--write-set-probe".to_string()), "{args:?}");
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--publish", PUBLISH_NONE]),
+                "the probe inherits the source's host ports: {args:?}"
+            );
+            assert_eq!(
+                args.contains(&"--confine".to_string()),
+                confine,
+                "confine={confine}: {args:?}"
+            );
+        }
+    }
+
+    /// A disk-only or raw snapshot cannot be recorded by the probe; `snapshot run` refuses the
+    /// flag for them before either dispatch, so neither runs an ordinary workload.
+    #[test]
+    fn the_write_set_probe_is_refused_before_the_disk_only_and_raw_dispatches() {
+        use crate::storage::SnapshotKind;
+        assert!(refuse_write_set_probe(true, SnapshotKind::DiskOnly, true, "t").is_err());
+        assert!(refuse_write_set_probe(true, SnapshotKind::Full, false, "t").is_err());
+        assert!(refuse_write_set_probe(true, SnapshotKind::Full, true, "t").is_ok());
+        assert!(refuse_write_set_probe(false, SnapshotKind::DiskOnly, false, "t").is_ok());
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let inner = &code[code.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let refused = inner
+            .find("refuse_write_set_probe(")
+            .expect("cmd_snapshot_run_inner does not refuse the probe");
+        for dispatch in ["cmd_snapshot_run_disk_only(", "cmd_snapshot_run_raw("] {
+            assert!(
+                refused < inner.find(dispatch).unwrap(),
+                "the probe is refused after {dispatch}"
+            );
+        }
+    }
+
+    /// The podman snapshot cache's creates never run the write-set probe: its 2 s would land on
+    /// the miss path, which a first `podman run` waits on. They give a parent's set and nothing
+    /// else.
+    #[test]
+    fn the_podman_miss_path_never_records_a_write_set() {
+        let flat = |source: &str| source.split_whitespace().collect::<String>();
+        let cache = flat(include_str!("podman/snapshot.rs"));
+        let podman = flat(include_str!("podman/mod.rs"));
+        for probe in [
+            "record_write_set_by_probe",
+            "--write-set-probe",
+            "write_set_probe:true",
+        ] {
+            assert!(
+                !cache.contains(probe) && !podman.contains(probe),
+                "the podman snapshot cache runs the write-set probe ({probe})"
+            );
+        }
+        assert!(
+            cache.contains("give_parent_write_set("),
+            "the podman snapshot cache no longer gives a parent's set, so this check reads the \
+             wrong file"
+        );
+    }
+
     #[test]
     fn inherit_working_set_gives_the_child_the_parents_recorded_set() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -7510,7 +8580,7 @@ mod tests {
             &child_dir, "lock",
         ))
         .unwrap();
-        fs2::FileExt::try_lock_exclusive(&held).unwrap();
+        held.try_lock().unwrap();
 
         let (done, finished) = std::sync::mpsc::channel();
         let child = child_dir.clone();
@@ -7523,7 +8593,7 @@ mod tests {
             .expect("inherit_working_set did not finish within 30 s while the create held the generation lock");
         assert_eq!(inherited.unwrap(), (5, 5 * 4096));
 
-        fs2::FileExt::unlock(&held).unwrap();
+        held.unlock().unwrap();
         let (served, _) = open_snapshot_working_set(&child_dir).unwrap();
         assert_eq!(served.to_prefetch(), observed);
     }
@@ -7544,7 +8614,10 @@ mod tests {
             format!("{error:#}").contains("do not name the same guest pages"),
             "{error:#}"
         );
-        let sidecar = crate::uffd::WorkingSetStore::path_for(&child_dir.join("memory.bin"));
+        let sidecar = crate::uffd::WorkingSetStore::path_for(
+            &child_dir.join("memory.bin"),
+            &crate::uffd::WorkingSetKey::UNKEYED,
+        );
         assert!(
             !sidecar.exists(),
             "a refused inherit wrote {}",
@@ -7574,6 +8647,32 @@ mod tests {
         }
     }
 
+    /// The implicit memory server of a restore binds its socket in the VM's own runtime
+    /// directory under the short private name, not the shared one with the server's pid and
+    /// start time, which the runtime directory's socket budget does not cover.
+    ///
+    /// RED ON THE PREVIOUS TREE: the implicit server bound
+    /// `uffd-implicit-<pid>-<start>.sock` there, 110 bytes under the container lane's runtime
+    /// base, and the prepare's recording restore failed on it (no working set recorded).
+    #[test]
+    fn the_implicit_memory_server_binds_the_private_name_in_the_vm_runtime_directory() {
+        let source = include_str!("snapshot.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let start = code
+            .find("\"starting implicit UFFD server for snapshot restore\"")
+            .expect("the implicit server's start");
+        let call = &code[start..];
+        let call = &call[call.find("UffdServer::new(").expect("its UffdServer::new")..];
+        let call = &call[..call
+            .find(".context(\"creating implicit UFFD server\")")
+            .unwrap()];
+        assert!(
+            call.contains("SocketAt::Private(&data_dir)"),
+            "the implicit memory server does not bind the private name in the VM's runtime \
+             directory:\n{call}"
+        );
+    }
+
     /// Both places that build a memory server release idle snapshots first (#1066): the
     /// `snapshot serve` command and the implicit server inside `snapshot run`.
     #[test]
@@ -7601,6 +8700,47 @@ mod tests {
             from = at;
         }
     }
+    /// `snapshot create`'s probe does not drop other snapshots' memory files from the page
+    /// cache; every other implicit server does, as `snapshot serve` does.
+    #[test]
+    fn only_the_create_probe_leaves_idle_snapshots_cached() {
+        assert!(!ImplicitUffdReason::WriteSetProbe.releases_idle_snapshots());
+        for reason in [
+            ImplicitUffdReason::Hugepages,
+            ImplicitUffdReason::Nv2,
+            ImplicitUffdReason::Forced,
+        ] {
+            assert!(reason.releases_idle_snapshots(), "{reason}");
+        }
+    }
+
+    /// The implicit server's release pass is gated on the restore's reason, so the create's
+    /// probe skips it.
+    ///
+    /// RED ON THE PREVIOUS TREE: the probe's implicit server ran the pass, so each create
+    /// dropped every other idle snapshot's memory file, and the next File-backend burst of one
+    /// of them read it from disk (0.30 against 0.15 CPU-s a start).
+    #[test]
+    fn the_implicit_servers_release_pass_is_gated_on_its_reason() {
+        let source = include_str!("snapshot.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let start = code
+            .find("\"starting implicit UFFD server for snapshot restore\"")
+            .expect("the implicit server's start");
+        let rest = &code[start..];
+        let call = rest
+            .find("release_idle_snapshot_memory(&snapshot_name);")
+            .expect("the implicit server's release pass");
+        let gate = rest[..call]
+            .rfind("if reason.releases_idle_snapshots() {")
+            .expect("the implicit server releases idle snapshots without asking its reason");
+        assert!(
+            !rest[gate..call].contains('}'),
+            "the release pass is not inside the reason's gate:\n{}",
+            &rest[gate..call]
+        );
+    }
+
     use crate::storage::snapshot::SnapshotVolumeConfig;
     use crate::storage::SnapshotKind;
 
@@ -7793,8 +8933,10 @@ mod tests {
             image_disk_identity: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
+            cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             page_reporting_order: None,
             parked_gpus: 0,
             guest: Default::default(),
@@ -7835,6 +8977,32 @@ mod tests {
         );
         assert_eq!(args.env, vec!["USER=ubuntu".to_string()]);
         assert_eq!(args.user.as_deref(), Some("1000:1000"));
+
+        // The drives get the source's queues, no more than the boot has vCPUs, and one where
+        // the snapshot records none, as every snapshot from before the option.
+        let queues = |recorded, cpu| {
+            let mut meta = meta.clone();
+            meta.drive_queues = recorded;
+            run_args_from_snapshot_metadata(
+                &meta,
+                &[],
+                "clone".to_string(),
+                cpu,
+                1024,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .drive_queues
+        };
+        assert_eq!(queues(Some(8), 8), 8);
+        assert_eq!(queues(Some(8), 2), 2);
+        assert_eq!(queues(None, 8), 1);
 
         // Without a recorded user there must be no USER env.
         let mut meta2 = meta.clone();
@@ -8084,6 +9252,71 @@ mod tests {
             vsock_port: port,
             portable: true,
         }
+    }
+
+    /// A moved read-only volume whose new directory lacks a file the snapshot's guest holds
+    /// (a path in the volume's inode table) is found before anything starts: a restore
+    /// would serve EIO for that inode. A volume that is not moved, or a directory that holds
+    /// the whole tree, finds nothing (#2239).
+    #[test]
+    fn a_moved_volume_whose_directory_lacks_a_held_path_is_found() {
+        let snap = tempfile::tempdir().unwrap();
+        let recorded = tempfile::tempdir().unwrap();
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(
+            snap.path().join(crate::volume::inode_table_file_name(5000)),
+            r#"{"handle_base":3,"paths":{"1":"","77":"sub/held","78":"kept"},"gone":{"79":"old"}}"#,
+        )
+        .unwrap();
+        std::fs::write(here.path().join("kept"), "").unwrap();
+        let snapshot = vec![
+            volume(recorded.path(), "/var/creds", true, 5000),
+            volume(recorded.path(), "/data", false, 5001),
+        ];
+        let moved = format!("{}:/var/creds:ro", here.path().display());
+        assert_eq!(
+            moved_volumes_missing_paths(&snapshot, &requested(&[moved.as_str()]), snap.path()),
+            [("/var/creds".to_string(), "sub/held".to_string())]
+        );
+        assert!(moved_volumes_missing_paths(&snapshot, &[], snap.path()).is_empty());
+        let unmoved = format!("{}:/var/creds:ro", recorded.path().display());
+        assert!(
+            moved_volumes_missing_paths(&snapshot, &requested(&[unmoved.as_str()]), snap.path())
+                .is_empty(),
+            "a volume served from the directory the snapshot recorded is not moved"
+        );
+        std::fs::create_dir(here.path().join("sub")).unwrap();
+        std::fs::write(here.path().join("sub/held"), "").unwrap();
+        assert!(
+            moved_volumes_missing_paths(&snapshot, &requested(&[moved.as_str()]), snap.path())
+                .is_empty()
+        );
+    }
+
+    /// The two restores that move a read-only volume check its directory before they start
+    /// anything: `snapshot run --map` refuses, between choosing the volumes and choosing the
+    /// ports, and a pre-start cache hit checks before it restores, so it can boot cold
+    /// instead (#2239).
+    #[test]
+    fn moved_volumes_are_checked_before_anything_starts() {
+        let source = include_str!("snapshot.rs");
+        let body = &source[source.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let check = body
+            .find("moved_volumes_missing_paths(")
+            .expect("snapshot run does not check a moved volume's directory");
+        assert!(body.find("clone_volumes(").unwrap() < check);
+        assert!(check < body.find("clone_port_mappings(").unwrap());
+
+        let podman = include_str!("podman/mod.rs");
+        let hit = podman
+            .find("\"Pre-start snapshot hit! Restoring from cached snapshot\"")
+            .unwrap();
+        let branch = &podman[..hit];
+        let branch = &branch[branch.rfind("if restores_pre_start(").unwrap()..];
+        assert!(
+            branch.contains("moved_volumes_missing_paths("),
+            "a pre-start hit does not check its moved volumes before it restores"
+        );
     }
 
     /// Without --map a clone serves the snapshot's host directories. With it, a requested
@@ -8603,6 +9836,7 @@ mod tests {
             pid: None,
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
+            rootless_stack: crate::cli::RootlessStack::Pasta,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -8615,6 +9849,7 @@ mod tests {
             non_blocking_output: false,
             on_restore: None,
             inherit_recorded_hook: true,
+            write_set_probe: false,
             guest_thp: None,
             health_check: None,
             prepare: None,
@@ -8808,7 +10043,7 @@ mod tests {
         // Taken before the acknowledgement is recorded, and held across the test hold, the
         // output handshake and the port check, to the publication.
         let steps = [
-            at("super::common::acquire_vm_snapshot_lock(&vm_disk)"),
+            at("super::common::acquire_vm_snapshot_lock(&data_dir)"),
             at("publish_restore_acknowledged(&state_manager,&mutvm_state)"),
             at("failpoint::hit_async(\"restore.acked_pre_verify\")"),
             at("wait_for_restored_output("),
@@ -8942,6 +10177,31 @@ mod tests {
         let mirrored = common
             .find("mmds_latest[\"guest-mtu\"] = serde_json::json!(mtu);")
             .expect("the MMDS mirror no longer carries the guest MTU");
+        assert!(common[mirrored..]
+            .contains(".put_mmds(serde_json::json!({ \"latest\": mmds_latest }))"));
+    }
+
+    /// Both restore transports carry the gateway route under the key fc-agent's
+    /// `LatestMetadata` reads, so a restore under either rootless stack routes gateway TCP
+    /// as its namespace needs.
+    #[test]
+    fn both_restore_documents_carry_the_gateway_route_under_the_agents_key() {
+        let agent = include_str!("../../fc-agent/src/types.rs");
+        assert!(agent.contains("#[serde(rename = \"gateway-through-egress-proxy\", default)]"));
+        let snapshot = include_str!("snapshot.rs");
+        let written = snapshot
+            .find("restore_latest[\"gateway-through-egress-proxy\"] = serde_json::json!(through_proxy);")
+            .expect("the vsock restore document no longer carries the gateway route");
+        let served = snapshot
+            .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
+            .expect("the restore boot-plan listener is no longer spawned");
+        assert!(written < served, "written={written} served={served}");
+        let common = include_str!("common.rs");
+        let mirrored = common
+            .find(
+                "mmds_latest[\"gateway-through-egress-proxy\"] = serde_json::json!(through_proxy);",
+            )
+            .expect("the MMDS mirror no longer carries the gateway route");
         assert!(common[mirrored..]
             .contains(".put_mmds(serde_json::json!({ \"latest\": mmds_latest }))"));
     }
@@ -9265,6 +10525,7 @@ mod tests {
             tag: Some("wtest".to_string()),
             disk_only: false,
             inherit_working_set: false,
+            no_probe: false,
             gpu_warm: false,
             stop: false,
             expect_vm_id: None,
@@ -9307,6 +10568,7 @@ mod tests {
             pid: None,
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
+            rootless_stack: crate::cli::RootlessStack::Pasta,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -9319,6 +10581,7 @@ mod tests {
             non_blocking_output: false,
             on_restore: None,
             inherit_recorded_hook: true,
+            write_set_probe: false,
             guest_thp: None,
             health_check: None,
             prepare: None,
@@ -9467,6 +10730,77 @@ mod tests {
         );
     }
 
+    /// Only `snapshot create`'s probe restores through a write-tracking server: every other
+    /// restore keeps its memory backend, and a hugepage or NV2 probe keeps its own reason and is
+    /// refused rather than served untracked.
+    #[test]
+    fn only_the_write_set_probe_restores_on_a_write_tracking_server() {
+        let probe = DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::WriteSetProbe);
+        for (hugepages, nv2, forced) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            assert_ne!(
+                direct_restore_memory(hugepages, nv2, forced, false, None),
+                probe,
+                "a restore that is not the probe chose the probe's server"
+            );
+        }
+        assert_eq!(direct_restore_memory(false, false, true, true, None), probe);
+        assert!(refuse_write_set_probe_memory(true, probe, "tag").is_ok());
+        for (hugepages, nv2) in [(true, false), (false, true)] {
+            let memory = direct_restore_memory(hugepages, nv2, false, true, None);
+            assert_ne!(memory, probe);
+            assert!(refuse_write_set_probe_memory(true, memory, "tag").is_err());
+        }
+        assert!(refuse_write_set_probe_memory(false, DirectRestoreMemory::File, "tag").is_ok());
+    }
+
+    /// Write-protection stays in the probe. `ServeShape::track_writes` is the one way a server
+    /// registers it (`uffd::server`'s `register_write_tracking`), and in this file it is set
+    /// in one place only: the implicit server's, from `write_tracker`, which is assigned only
+    /// for the probe's reason. `snapshot serve` and every other restore pass None.
+    #[test]
+    fn write_tracking_is_set_only_for_the_write_set_probe() {
+        let code = include_str!("snapshot.rs");
+        let code = &code[..code.find("\n#[cfg(test)]").expect("the test module")];
+        let set: Vec<&str> = code
+            .lines()
+            .filter(|line| line.trim_start().starts_with("track_writes:"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            set,
+            [
+                "track_writes: None,",
+                "track_writes: write_tracker.clone(),"
+            ],
+            "a server outside the probe may track writes"
+        );
+        let serve = &code[code.find("async fn cmd_snapshot_serve(").unwrap()..];
+        let serve = &serve[..serve.find("\n}\n").unwrap()];
+        assert!(serve.contains("track_writes: None,"));
+        let assigned: Vec<usize> = code
+            .match_indices("write_tracker = Some(")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            assigned.len(),
+            1,
+            "write_tracker is assigned outside the probe"
+        );
+        let before = &code[..assigned[0]];
+        let gate = before.rfind("if probe {").expect("the probe's gate");
+        assert!(
+            before[..gate]
+                .rfind("let probe = reason == ImplicitUffdReason::WriteSetProbe;")
+                .is_some_and(|at| gate - at < 400),
+            "write_tracker is not gated on the probe's reason"
+        );
+    }
+
     #[tokio::test]
     async fn restore_resolves_the_profile_binary_when_the_recorded_one_is_gone() {
         let gone = PathBuf::from("/nonexistent/firecracker-default-older.bin");
@@ -9593,7 +10927,7 @@ mod tests {
             .as_deref()
             .is_some_and(crate::setup::firecracker_args_enable_nv2);
         assert_eq!(
-            direct_restore_memory(false, nv2, false, None),
+            direct_restore_memory(false, nv2, false, false, None),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
         );
     }
@@ -9623,7 +10957,7 @@ mod tests {
             .as_deref()
             .is_some_and(crate::setup::firecracker_args_enable_nv2);
         assert_eq!(
-            direct_restore_memory(false, nv2, false, None),
+            direct_restore_memory(false, nv2, false, false, None),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
         );
     }
@@ -9631,18 +10965,18 @@ mod tests {
     #[test]
     fn restores_that_are_not_nv2_keep_their_memory_transport() {
         assert_eq!(
-            direct_restore_memory(false, false, false, None),
+            direct_restore_memory(false, false, false, false, None),
             DirectRestoreMemory::File
         );
         assert_eq!(
-            direct_restore_memory(false, false, true, None),
+            direct_restore_memory(false, false, true, false, None),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Forced)
         );
         // An NV2 hugepage snapshot reports the hugepage reason; uffd_backing_for still
         // pins it to copy mode.
         for nv2 in [false, true] {
             assert_eq!(
-                direct_restore_memory(true, nv2, false, None),
+                direct_restore_memory(true, nv2, false, false, None),
                 DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Hugepages)
             );
         }
@@ -9718,20 +11052,20 @@ mod tests {
             order: 9,
         };
         assert_eq!(
-            direct_restore_memory(false, false, false, Some(shortfall)),
+            direct_restore_memory(false, false, false, false, Some(shortfall)),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::MapCount(shortfall))
         );
         assert_eq!(
-            direct_restore_memory(false, false, false, None),
+            direct_restore_memory(false, false, false, false, None),
             DirectRestoreMemory::File
         );
         // Restores that already page in through UFFD keep their reason.
         assert_eq!(
-            direct_restore_memory(false, true, false, Some(shortfall)),
+            direct_restore_memory(false, true, false, false, Some(shortfall)),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
         );
         assert_eq!(
-            direct_restore_memory(false, false, true, Some(shortfall)),
+            direct_restore_memory(false, false, true, false, Some(shortfall)),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Forced)
         );
 
@@ -10418,6 +11752,32 @@ mod watchdog_exit_classification_tests {
                 "{name} repeated within 2000 clones"
             );
         }
+    }
+
+    /// A clone leases its loopback address before it claims its name, so its first state
+    /// carries the address: the restore's published port listens on it before the state
+    /// is written again, and `test_lifecycle_interleave_early_connection_cannot_poison_restored_ingress`
+    /// reads the address from the state at that point. Nothing after the claim leases one.
+    #[test]
+    fn a_clone_leases_its_loopback_address_before_its_name_claim() {
+        let source = include_str!("snapshot.rs");
+        let body = &source[source.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let lease = body
+            .find(".lease_loopback_ip_for_claim(&mut vm_state)")
+            .expect("snapshot run leases the clone's loopback address");
+        let claim = body
+            .find(".claim_name(&mut vm_state)")
+            .expect("snapshot run claims the clone's name");
+        let kept = body.find("lease.keep();").expect("the lease is kept");
+        assert!(lease < claim && claim < kept);
+        let end = claim
+            + body[claim..]
+                .find("\nasync fn ")
+                .unwrap_or(body.len() - claim);
+        assert!(
+            !body[claim..end].contains("allocate_loopback_ip("),
+            "an address leased after the name claim is in no state until the next write"
+        );
     }
 
     /// Every error after the clone claims its name must go through `setup_try!`, which

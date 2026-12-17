@@ -27,12 +27,14 @@ Failure output carries no URL, host name or token: tile ids, the mode, the famil
 import ast
 import base64
 import errno
+import functools
 import hashlib
 import http.client
 import ipaddress
 import json
 import os
 import re
+import selectors
 import shutil
 import socket
 import ssl
@@ -115,6 +117,20 @@ def public(host, port, family):
     raise RuntimeError("no reachable public endpoint in this family")
 
 
+def no_broadcast_answer(answered, errors):
+    """What /live said to a playback request that brought no broadcast URL: "error" (it
+    answered with an error, whose text is the coordinator's and is not printed), "silent" (no
+    admission came back), "no token" (an admission without a broadcast token) or "empty" (a
+    token without a value)."""
+    if errors:
+        return "error"
+    if answered is None:
+        return "silent"
+    if not answered.get("broadcast"):
+        return "no token"
+    return "empty"
+
+
 class WebSocketClosed(RuntimeError):
     """The peer closed the connection, distinct from a malformed WebSocket message."""
 
@@ -153,7 +169,12 @@ class Socket:
             f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n").encode())
         head = b""
         while not head.endswith(b"\r\n\r\n"):
-            chunk = self.s.recv(1)
+            # The socket's timeout is the connect's: a timeout here is a server that took the
+            # connection and did not answer, which must not read as a TCP connect timeout.
+            try:
+                chunk = self.s.recv(1)
+            except TimeoutError:
+                raise TimeoutError("the WebSocket upgrade got no answer in time") from None
             if not chunk or len(head) > 16384:
                 raise RuntimeError("invalid WebSocket upgrade")
             head += chunk
@@ -251,8 +272,8 @@ def published_ports():
 # The range of fleet/published-ports.json each mode's GPU-host IPv4 port is in, and the path of
 # its viewer socket.
 RANGE_OF = {"wall": "slot", "phones": "slot", "windows": "windows", "minecraft": "minecraft",
-            "aggregate": "aggregate"}
-PATH_OF = {"minecraft": "/view"}
+            "aggregate": "aggregate", "starts": "starts"}
+PATH_OF = {"minecraft": "/view", "starts": "/starts/v1"}
 
 
 def declared_ports(mode, family, half="fcvm"):
@@ -264,10 +285,18 @@ def declared_ports(mode, family, half="fcvm"):
         return {ports["ec2_tile_ipv4_port"]}
     host = ports["gpu_host_ipv4"]
     # The front's port, routed by server name, and while hosts on images from before the front
-    # remain (fleet/PROTOCOL.md, "The IPv4 front"), the place's own port in its mode's range.
+    # remain (fleet/PROTOCOL.md, "The IPv4 front"), the place's own port when its mode's range
+    # is published, or in a retired range of its mode (an agent from before the range moved).
+    # A range that is not published (Minecraft's) is the front's backends only.
+    def span(x):
+        first = host["base"] + x["offset"]
+        return set(range(first, first + x["count"]))
     r = {x["mode"]: x for x in host["ranges"]}[RANGE_OF[mode]]
-    first = host["base"] + r["offset"]
-    return {host["sni_port"]} | set(range(first, first + r["count"]))
+    ports = {host["sni_port"]} | (span(r) if r["published"] else set())
+    for x in host["retired"]:
+        if x["mode"] == RANGE_OF[mode]:
+            ports |= span(x)
+    return ports
 
 
 def checked(url, path, ports):
@@ -357,13 +386,17 @@ def fresh(old, new):
 # itself and publishes one only once it answers.
 PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 RESOLVE_WITHIN = 2.0
+# How long each query of a failure's attribution (attribute_lookup) may take; its own bound, so
+# a shorter RESOLVE_WITHIN does not shorten it.
+ATTRIBUTE_WITHIN = 2.0
 DNS_PORT = 53
 
 
-def dns_query(name, qtype):
-    """A recursive query for name (RD set, EDNS0 with a 1232-byte payload); returns (id, packet)."""
+def dns_query(name, qtype, recursive=True):
+    """A query for name (RD set unless `recursive` is false, EDNS0 with a 1232-byte payload);
+    returns (id, packet)."""
     ident = os.urandom(2)
-    packet = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01"
+    packet = ident + (b"\x01" if recursive else b"\x00") + b"\x00\x00\x01\x00\x00\x00\x00\x00\x01"
     for label in name.rstrip(".").split("."):
         if not 0 < len(label) < 64:
             raise ValueError("invalid DNS name")
@@ -432,35 +465,148 @@ class ResolveTimeout(TimeoutError):
     """A resolver that did not answer in time; `sends` is how many datagrams it was sent."""
 
 
-def resolve(resolver, name, qtype, timeout):
-    """One lookup at a resolver: (addresses, datagrams sent). The identical query (same id) is
-    resent every RETRANSMIT_EVERY seconds until the answer or timeout, as a stub resolver does,
-    because UDP does not promise delivery. An empty or NXDOMAIN answer still ends the lookup."""
-    ident, query = dns_query(name, qtype)
+def exchange(resolver, query, timeout):
+    """Send a DNS query to a resolver and return (its reply, datagrams sent). The identical
+    query (same id) is resent every RETRANSMIT_EVERY seconds until a reply or the timeout, as
+    a stub resolver does, because UDP does not promise delivery. Each send goes from a socket
+    of its own, so from a source port of its own, and a reply on any of them is taken: a stub
+    that picks a random port per attempt (systemd-resolved, Chromium's resolver) does the same.
+    On GitHub-hosted runners a UDP flow can go silent as a whole, every retransmit and reply of
+    it lost, while a new flow to the same server is answered at once (ejc3/fcvm#2377:
+    Cloudflare, Google, Quad9 and the subzone's own nameservers alike), so retransmitting from
+    one socket only repeats the loss. A send that fails raises its error at once; a timeout
+    raises ResolveTimeout, whose `sends` is the datagram count."""
+    ident = query[:2]
     start = time.monotonic()
     deadline = start + timeout
     family, ip, port = resolver_address(resolver)
-    sends = 0
-    with socket.socket(family, socket.SOCK_DGRAM) as s:
-        s.connect((ip, port))
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                lost = ResolveTimeout(
-                    f"resolver {resolver} did not answer a {'AAAA' if qtype == 28 else 'A'} query "
-                    f"within {timeout:g}s after {sends} datagrams")
-                lost.sends = sends
-                raise lost
-            if now >= start + sends * RETRANSMIT_EVERY:
-                s.send(query)
-                sends += 1
-            s.settimeout(max(min(deadline, start + sends * RETRANSMIT_EVERY) - time.monotonic(), 0.001))
+    socks = []
+    with selectors.DefaultSelector() as waiting:
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    lost = ResolveTimeout(
+                        f"resolver {resolver} did not answer a query within {timeout:g}s after {len(socks)} datagrams")
+                    lost.sends = len(socks)
+                    raise lost
+                if now >= start + len(socks) * RETRANSMIT_EVERY:
+                    s = socket.socket(family, socket.SOCK_DGRAM)
+                    socks.append(s)
+                    s.setblocking(False)
+                    s.connect((ip, port))
+                    s.send(query)
+                    waiting.register(s, selectors.EVENT_READ)
+                wait = max(min(deadline, start + len(socks) * RETRANSMIT_EVERY) - time.monotonic(), 0.001)
+                for key, _ in waiting.select(wait):
+                    try:
+                        reply = key.fileobj.recv(4096)
+                    except OSError:
+                        # An ICMP refusal for this flow; the next send tries another.
+                        waiting.unregister(key.fileobj)
+                        continue
+                    if reply[:2] == ident:
+                        return reply, len(socks)
+        finally:
+            for s in socks:
+                s.close()
+
+
+def resolve(resolver, name, qtype, timeout, recursive=True):
+    """One lookup at a resolver (`exchange`): (addresses, datagrams sent). An empty or
+    NXDOMAIN answer still ends the lookup."""
+    ident, query = dns_query(name, qtype, recursive)
+    try:
+        reply, sends = exchange(resolver, query, timeout)
+    except ResolveTimeout as lost:
+        named = ResolveTimeout(str(lost).replace(" a query ", f" a {'AAAA' if qtype == 28 else 'A'} query ", 1))
+        named.sends = lost.sends
+        raise named from None
+    return addresses(reply, ident, query, qtype), sends
+
+
+def read_name(m, i):
+    """A name in a DNS message from offset i, following compression pointers (at most 16):
+    the name and the offset after it where it is written."""
+    labels, end, hops = [], None, 0
+    while True:
+        if i >= len(m):
+            raise ValueError("short DNS reply")
+        n = m[i]
+        if n & 0xC0 == 0xC0:
+            if i + 1 >= len(m) or hops == 16:
+                raise ValueError("invalid DNS name")
+            end = i + 2 if end is None else end
+            i, hops = ((n & 0x3F) << 8) | m[i + 1], hops + 1
+            continue
+        if n > 63:
+            raise ValueError("invalid DNS name")
+        if n == 0:
+            return ".".join(labels), (i + 1 if end is None else end)
+        labels.append(m[i + 1:i + 1 + n].decode("ascii", "replace"))
+        i += 1 + n
+
+
+def ns_names(reply):
+    """The NS targets in the answer section of a reply to an NS query."""
+    if len(reply) < 12 or not reply[2] & 0x80 or reply[2] & 0x02 or reply[3] & 0x0F:
+        raise ValueError("not an answer to the NS query")
+    qd, an = struct.unpack(">HH", reply[4:8])
+    i = 12
+    for _ in range(qd):
+        i = skip_name(reply, i) + 4
+    names = []
+    for _ in range(an):
+        i = skip_name(reply, i)
+        if i + 10 > len(reply):
+            raise ValueError("short DNS reply")
+        kind, _, _, n = struct.unpack(">HHIH", reply[i:i + 10])
+        if kind == 2:
+            names.append(read_name(reply, i + 10)[0])
+        i += 10 + n
+    return names
+
+
+def zone_nameservers(host):
+    """The IPv4 addresses of the nameservers of the zone that holds a launch name (its parent),
+    read through the public resolvers; None when none says."""
+    zone = host.split(".", 1)[-1]
+    for resolver in PUBLIC_RESOLVERS:
+        try:
+            _, query = dns_query(zone, 2)
+            reply, _ = exchange(resolver, query, ATTRIBUTE_WITHIN)
+            servers = []
+            for name in ns_names(reply):
+                found, _ = resolve(resolver, name, 1, ATTRIBUTE_WITHIN)
+                servers += [str(a) for a in found]
+            if servers:
+                return sorted(set(servers))
+        except (OSError, ValueError, AssertionError, struct.error):
+            continue
+    return None
+
+
+def attribute_lookup(host, qtype):
+    """How fast each of the zone's own nameservers, asked directly over IPv4 from this viewer,
+    answers a fresh name with an address: ms (retransmits included, every RETRANSMIT_EVERY),
+    or None when it does not within ATTRIBUTE_WITHIN. None for the whole list when the
+    nameservers cannot be found or the attribution itself fails: it only explains a failure
+    already decided, so it never replaces it. Never the nameservers' addresses or the name."""
+    try:
+        servers = zone_nameservers(host)
+        if servers is None:
+            return None
+        found = []
+        for server in servers:
+            start = time.monotonic()
             try:
-                reply = s.recv(4096)
-            except (socket.timeout, ConnectionRefusedError):
-                continue
-            if reply[:2] == ident:
-                return addresses(reply, ident, query, qtype), sends
+                got, _ = resolve(server, host, qtype, ATTRIBUTE_WITHIN, recursive=False)
+                found.append(round((time.monotonic() - start) * 1000) if got else None)
+            except (OSError, ValueError, AssertionError, struct.error):
+                found.append(None)
+        return found
+    except Exception:
+        return None
 
 
 def prove_resolves(tile):
@@ -474,9 +620,11 @@ def prove_resolves(tile):
             try:
                 found, sends = resolve(resolver, host, qtype, RESOLVE_WITHIN)
             except ResolveTimeout as error:
-                # Which resolver, record and datagram count; never the tile's host name.
+                # Which resolver, record and datagram count, and how fast the zone's own
+                # nameservers answer this viewer; never the tile's host name.
                 print(json.dumps({"resolve": "no answer", "record": key, "type": "AAAA" if qtype == 28 else "A",
-                                  "resolver": resolver, "sends": error.sends, "within_s": RESOLVE_WITHIN}), flush=True)
+                                  "resolver": resolver, "sends": error.sends, "within_s": RESOLVE_WITHIN,
+                                  "nameserversMs": attribute_lookup(host, qtype)}), flush=True)
                 raise TimeoutError("a public resolver did not answer a fresh launch name in time") from None
             took = time.monotonic() - start
             if not found or took > RESOLVE_WITHIN:
@@ -488,7 +636,7 @@ def prove_resolves(tile):
 # ---- The viewer path: every mode, every tile, one address family ---------------------------
 
 # The modes a viewer can open, and where the coordinator's state lists their tiles.
-MODES = ("wall", "phones", "windows", "minecraft", "potato")
+MODES = ("wall", "phones", "windows", "minecraft", "potato", "starts")
 # A picture whose luma spread (brightest less darkest, of 255) is below this is flat. A tile is
 # blank when every picture it sends within PROBE_SECONDS is flat. One flat picture is not enough:
 # the wall's scene fills tiles with one tone for seconds at a time. Measured on staging
@@ -502,6 +650,16 @@ PROBE_SECONDS = 40
 # How long the viewer path waits for every mode's tiles to run before it probes what it has. A
 # tile still not running then fails its probe as "the tile is not running".
 SETTLE_SECONDS = 600
+# How much longer than the settle wait the viewer path waits while the coordinator reports that
+# EC2 refused a GPU host launch for the account's G vCPU quota (`fleet_cause`). Staging and prod
+# share the on-demand quota in us-east-1 (384 vCPU, ejc3/aws#1036), and a terminated g4dn.metal
+# keeps counting against it while it shuts down, so a wake within about 21 minutes of a sleep is
+# refused its host. From the coordinators' logs, 2026-11-22 to 2026-12-15: refusals lasted 8 to
+# 22.5 minutes after a wake and cleared 20 to 21 minutes after the hosts holding the quota were
+# terminated; the tiles then ran within 2.5 minutes. While refusals are reported the wait runs
+# to `settle_seconds` after the last one, and no further than this past its own end. The tiles
+# still have to run and send pixels: the hold moves when the probes start, not what they need.
+QUOTA_HOLD_SECONDS = 1500
 HOLD_SECONDS = 1800
 CONNECT_SECONDS = 10
 # Control endpoints that say whether this viewer has a family at all: Cloudflare's resolver,
@@ -537,6 +695,18 @@ def tiles_of(state, mode):
         return [(t.get("half"), t) for t in state.get("tiles") or []] or None
     if mode == "aggregate":
         return [(a.get("half"), a) for a in state.get("aggregates") or []]
+    if mode == "starts":
+        view = state.get("starts")
+        if not isinstance(view, dict) or not (view.get("url") or view.get("v4_url")):
+            return None
+        return [("fcvm", {
+            "id": "starts",
+            "half": "fcvm",
+            "phase": "running",
+            "host": view.get("host"),
+            "frame_url": view.get("url"),
+            "frame_url_v4": view.get("v4_url"),
+        })]
     view = state.get(mode)
     if not isinstance(view, dict) or not view.get("tiles"):
         return None
@@ -627,6 +797,8 @@ class Probe:
         # The host and tile instance ids /live reported serving it; only digests are printed,
         # and only in the summary line (`attributed`).
         self.hosts, self.instances = list(attribution[0]), list(attribution[1])
+        # Why the fleet runs no such tile, when its snapshot says (`fleet_cause`), fixed text.
+        self.cause = None
 
     def attributed(self):
         verdict = "pass" if self.ok else "image_failure" if self.image_failure else "inconclusive"
@@ -642,6 +814,8 @@ class Probe:
             out.update(step=self.step, errorType=self.error[0], error=self.error[1])
             if self.seen is not None:
                 out["seen"] = self.seen
+            if self.cause is not None:
+                out["cause"] = self.cause
         return out
 
 
@@ -865,6 +1039,60 @@ def drive_round_trip(connection, deadline, probe):
     raise TimeoutError("the server never acknowledged the driver")
 
 
+def prove_starts(connection, deadline, probe):
+    """A Starts split-flap socket (/starts/v1): its FSTR v1 keyframe, a sync round trip, and at
+    least one verified microVM receipt in a tick frame."""
+    probe.step = "starts keyframe"
+    saw_keyframe = False
+    saw_sync = False
+    verified = 0
+    while time.monotonic() < deadline:
+        opcode, payload = connection.message(deadline)
+        if opcode == 1:
+            try:
+                message = json.loads(payload)
+            except ValueError:
+                raise InvalidViewerPayload("a starts text message is not JSON")
+            if isinstance(message, dict) and message.get("type") == "sync_reply" and message.get("id") == 1:
+                saw_sync = True
+                if saw_keyframe and verified > 0:
+                    return {"verifiedRecords": verified}
+            continue
+        if opcode != 2:
+            continue
+        if len(payload) < 24 or payload[:4] != b"FSTR" or payload[4] != 1:
+            raise InvalidViewerPayload("the starts stream sent an invalid FSTR frame")
+        frame_type = payload[5]
+        if frame_type == 1:  # FRAME_KEYFRAME
+            if len(payload) < 32:
+                raise InvalidViewerPayload("the starts stream sent a truncated keyframe")
+            cols, rows, lcount, _scene = struct.unpack_from("<HHHH", payload, 24)
+            expected = 32 + cols * rows * 4 + lcount * 32
+            if cols == 0 or rows == 0 or len(payload) != expected:
+                raise InvalidViewerPayload("the starts stream keyframe does not match its board size")
+            if not saw_keyframe:
+                saw_keyframe = True
+                connection.send({"type": "sync", "id": 1, "t_client_ms": 0})
+                probe.step = "starts verified tick"
+        elif frame_type == 0:  # FRAME_TICK
+            if len(payload) < 26:
+                raise InvalidViewerPayload("the starts stream sent a truncated tick")
+            count = struct.unpack_from("<H", payload, 24)[0]
+            if len(payload) != 26 + count * 44:
+                raise InvalidViewerPayload("the starts stream tick record length is invalid")
+            for i in range(count):
+                flags = payload[26 + i * 44 + 7]
+                if (flags & 1) and not (flags & 16):
+                    verified += 1
+            if saw_keyframe and saw_sync and verified > 0:
+                return {"verifiedRecords": verified}
+    if not saw_keyframe:
+        raise TimeoutError("the starts stream sent no keyframe in time")
+    if not saw_sync:
+        raise TimeoutError("the starts stream did not answer sync in time")
+    raise TimeoutError("the starts stream sent no verified VM receipt in time")
+
+
 def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
     viewer has borrowed."""
@@ -876,7 +1104,7 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
             raise AssertionError("the coordinator publishes no URL for this tile in this family")
         endpoint(url, mode, family, half)
         probe.step = "connect"
-        socket_url = url if mode == "minecraft" else url + "?h=180"
+        socket_url = url if mode in ("minecraft", "starts") else url + "?h=180"
         connection = Socket(socket_url, opener=opener(family, resolvers))
         try:
             deadline = time.monotonic() + PROBE_SECONDS
@@ -884,7 +1112,9 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
                 connection.send({"admit": admit})
             elif mode == "minecraft":
                 connection.send({"viewer": viewer})
-            if mode == "minecraft":
+            if mode == "starts":
+                probe.detail = prove_starts(connection, deadline, probe)
+            elif mode == "minecraft":
                 probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)
                 if takeover:
                     probe.detail.update(drive_round_trip(connection, deadline + 20, probe))
@@ -916,17 +1146,68 @@ def probe_all(jobs):
     return out
 
 
+# What a snapshot says keeps the fleet from running tiles, as fixed text: the spend ceiling's
+# rest (`fleet.power.reason`), or the `scale` component degraded for a refused GPU host launch
+# (`failures`, fleet/PROTOCOL.md). Seven of the eight staging and prod smoke failures of
+# 2026-11-21 to 11-24 were one of these, and each line said only "the tile is not running" or
+# "the coordinator reports no tiles of this mode"; the cause was in the coordinator's log.
+@functools.lru_cache(maxsize=None)
+def quota_codes():
+    # The coordinator's own list (src/fleet/coord/hosts.rs QUOTA_CODES), from the same commit.
+    source = (Path(__file__).resolve().parent.parent.parent / "src/fleet/coord/hosts.rs").read_text()
+    value = re.search(r"pub const QUOTA_CODES: &\[&str\] = &\[([^\]]*)\];", source)
+    if value is None:
+        raise ValueError("coordinator quota codes unavailable")
+    return tuple(re.findall(r'"([A-Za-z]+)"', value[1]))
+
+
+QUOTA_CAUSE = "EC2 refused a GPU host launch for the account's quota"
+
+
+def fleet_cause(state, half=None):
+    """The cause for a tile of `half` (None: a whole mode). The GPU hosts' scaling is no
+    cause for an EC2 tile."""
+    power = ((state.get("fleet") or {}).get("power") or {})
+    if power.get("reason") == "budget":
+        return "the day's spend ceiling holds the fleet asleep"
+    if half == "ec2":
+        return None
+    for failure in state.get("failures") or []:
+        if not isinstance(failure, dict) or failure.get("kind") != "coordinator_degraded" \
+                or failure.get("component") != "scale":
+            continue
+        # Each refusal in the reason starts "<region> <market>: <code>: ..." (hosts.rs).
+        codes = {part.split(":", 1)[0].strip() for part in str(failure.get("reason") or "").split(": ")[1:]}
+        if codes & set(quota_codes()):
+            return QUOTA_CAUSE
+        return "the coordinator's GPU host scaling is degraded"
+    return None
+
+
+def tile_not_running(tile):
+    """What /live says of a tile that is not running, in fixed words only: its phase and its
+    failure's kind (`TileFailure.kind`). The failure's message and the tile's error can name a
+    host, so they are not printed."""
+    failure = tile.get("failure") if isinstance(tile.get("failure"), dict) else {}
+    word = lambda v: v if isinstance(v, str) and re.fullmatch(r"[a-z_-]{1,40}", v) else None
+    return {"phase": word(tile.get("phase")), "failure": word(failure.get("kind")),
+            "error": tile.get("error") is not None}
+
+
 def sweep_jobs(state, modes, family, admit, viewer, resolvers):
-    """A probe per tile of every mode (and per serving aggregate), and a Probe failed already
-    for each tile the coordinator has no running stream of and each mode it reports nothing of."""
+    """A probe per tile of every mode (and per serving aggregate or Starts service), and a Probe
+    failed already for each tile the coordinator has no running stream of and each mode it reports
+    nothing of."""
     jobs, failed = [], []
-    for mode in modes + ("aggregate",):
+    extra = ("aggregate",) + (("starts",) if "starts" not in modes and tiles_of(state, "starts") else ())
+    for mode in tuple(modes) + extra:
         if mode == "potato":
             continue
         tiles = tiles_of(state, mode)
         if tiles is None:
             p = Probe(mode, None, family)
             p.step, p.error = "coordinator state", ("AssertionError", "the coordinator reports no tiles of this mode")
+            p.cause = fleet_cause(state)
             failed.append(p)
             continue
         for half, t in tiles:
@@ -942,6 +1223,8 @@ def sweep_jobs(state, modes, family, admit, viewer, resolvers):
             if t.get("phase", "running") not in ("running", "borrowed"):
                 p = Probe(mode, t.get("id"), family, tile_attribution(t))
                 p.step, p.error = "coordinator state", ("AssertionError", "the tile is not running")
+                p.cause = fleet_cause(state, t.get("half"))
+                p.seen = tile_not_running(t)
                 failed.append(p)
                 continue
             jobs.append((mode, half, t, family, admit, viewer, resolvers))
@@ -1026,6 +1309,16 @@ def relaunch_interval_seconds():
     return int(value[1].replace("_", "")) / 1000
 
 
+def minecraft_claim_cooldown_seconds():
+    # As above: how long a client waits after giving a Minecraft server back to borrow again.
+    source = (Path(__file__).resolve().parent.parent / "core/src/state.rs").read_text()
+    defaults = source.split("impl Default for Config", 1)[1]
+    value = re.search(r"minecraft_claim_cooldown_secs:\s*([0-9_]+)", defaults)
+    if value is None:
+        raise ValueError("coordinator Minecraft borrow cooldown unavailable")
+    return int(value[1].replace("_", ""))
+
+
 def ec2_relaunch_cooldown_seconds():
     # As above: the coordinator's own constant, from the same commit as the image.
     source = (Path(__file__).resolve().parent.parent / "core/src/apply.rs").read_text()
@@ -1075,6 +1368,25 @@ def refused_relaunch_messages():
     """Every message a refused relaunch can raise (the relaunch step's `raise`, same
     template): fixed text `describe` may print."""
     return {f"staging refused the relaunch: {why}" for why in {w for _, w in REFUSALS} | {UNLISTED_REFUSAL}}
+
+
+# A Minecraft borrow refusal's reason, as fixed text (fleet/core/src/apply.rs claim_minecraft).
+# The per-client cooldown counts by client key, an IPv6 viewer's /64, so the smoke's previous run
+# from another runner in the same subnet holds it: on 2026-11-23 (45149219637) the IPv6 viewer
+# claimed 49 s after the previous run's IPv6 viewer gave its server back, and was refused.
+CLAIM_COOLDOWN = "this client's borrow cooldown"
+CLAIM_REFUSALS = (
+    ("borrow again in", CLAIM_COOLDOWN),
+    ("one server per client", "this client holds a server already"),
+    ("servers are already lent", "every server that may be lent is lent"),
+    ("none is running and free", "no server is running and free"),
+    ("GPUs are asleep", "the GPUs are asleep"),
+    ("budget is spent", "the day's GPU budget is spent"),
+)
+
+
+def claim_refusal(reason):
+    return next((why for text, why in CLAIM_REFUSALS if text in (reason or "")), UNLISTED_REFUSAL)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1207,11 +1519,15 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
     try:
         # The first message on /live: a page's seat ticket (none here).
         connection.send({"type": "seat", "ticket": None})
-        deadline = time.monotonic() + 720 + (900 if modes else 0) + (hold_seconds + 900 if hold_seconds else 0)
+        # Each viewer path may wait out a quota hold (QUOTA_HOLD_SECONDS) besides its settle wait.
+        path = 900 + QUOTA_HOLD_SECONDS
+        deadline = time.monotonic() + 720 + (path if modes else 0) + (hold_seconds + path if hold_seconds else 0)
         interval, next_relaunch = relaunch_interval_seconds(), 0.0
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
         seat, reconnects, viewer = None, 0, None
+        # Each `error` /live sent this connection, oldest first: what a refused request was told.
+        errors = []
         def take(message):
             nonlocal state, admission, seat, viewer
             if message.get("type") == "snapshot":
@@ -1221,6 +1537,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 seat = message.get("seat")
             elif message.get("type") == "hello":
                 viewer = message.get("viewer")
+            elif message.get("type") == "error":
+                errors.append(message.get("reason"))
         def reopen(limit):
             """Replace a /live connection that closed or dropped with a new one that sends the
             seat ticket first, at most three times in the run and only before `limit`; False
@@ -1309,6 +1627,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 if message.get("type") == "receipt" and message.get("id") == intent["id"]:
                     refusal["reason"] = message.get("reason")
                     return message.get("outcome") == "committed"
+        # The take-over reads why a claim was refused (`claim_refusal`).
+        commit.refusal = refusal
         if agents:
             step("/live: registered agents")
             until(lambda s: agents_line(s, 0) is not None)
@@ -1327,13 +1647,22 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                                         lambda: (state, admission, viewer), settle_seconds)
         if broadcast:
             step("broadcast: a fresh playback token")
-            before = admission
+            before, errors_before = admission, len(errors)
             connection.send({"type": "playback"})
             until(lambda s: admission is not before and (admission.get("broadcast") or {}).get("value"),
                   by=time.monotonic() + 30)
-            url = (admission.get("broadcast") or {}).get("value") if admission is not before else None
+            answered = admission if admission is not before else None
+            url = ((answered or {}).get("broadcast") or {}).get("value")
             if not url:
-                raise AssertionError("the coordinator gave this viewer no broadcast to play")
+                # One literal message per answer: only literal messages reach the log.
+                why = no_broadcast_answer(answered, errors[errors_before:])
+                if why == "error":
+                    raise AssertionError("no broadcast to play: /live answered the playback request with an error")
+                if why == "silent":
+                    raise AssertionError("no broadcast to play: /live sent no admission within 30 s of the playback request")
+                if why == "no token":
+                    raise AssertionError("no broadcast to play: the coordinator's admission carried no broadcast token")
+                raise AssertionError("no broadcast to play: the coordinator's broadcast token had no value")
             prove_broadcast(url, family)
             print(json.dumps({"broadcast": True, "family": family}), flush=True)
         if not relaunch:
@@ -1492,8 +1821,32 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     """Every tile of every mode over `family`, as a viewer's browser reaches it; prints a line per
     tile and returns how many failed. `until`, `commit` and `now` are main's /live helpers."""
     step("/live: wait for every mode's tiles to run")
-    settle_by = time.monotonic() + settle_seconds
-    until(lambda s: settled(s, modes, now()[2]), by=settle_by)
+    started = time.monotonic()
+    settle_by = started + settle_seconds
+    bound = settle_by + QUOTA_HOLD_SECONDS
+    # When a snapshot first and last said EC2 refused a GPU host for the quota. Each wait
+    # returns the snapshot it holds at its end, so a refusal counts once per snapshot /live sent.
+    refused = {}
+    seen = [None]
+    def ready(s):
+        if s is not seen[0]:
+            seen[0] = s
+            if fleet_cause(s) == QUOTA_CAUSE:
+                refused.setdefault("first", time.monotonic())
+                refused["last"] = time.monotonic()
+        return settled(s, modes, now()[2])
+    while True:
+        until(ready, by=settle_by)
+        if settled(now()[0], modes, now()[2]) or not refused:
+            break
+        later = min(refused["last"] + settle_seconds, bound)
+        if later <= settle_by:
+            break
+        settle_by = later
+    if refused:
+        print(json.dumps({"family": family, "quotaHold": True,
+                          "refusedSeconds": round(refused["last"] - refused["first"]),
+                          "waitedSeconds": round(time.monotonic() - started)}), flush=True)
     state, admission, viewer = now()
     token = (admission.get("direct") or {}).get("value")
     catches = ((state.get("potato") or {}).get("round") or {}).get("seq")
@@ -1534,8 +1887,21 @@ def minecraft_takeover(family, token, viewer, resolvers, until, commit, now):
         new viewer with its own token, and a claim sent again on it is that viewer's."""
         _, admission, viewer_now = now()
         return viewer_now or viewer, ((admission or {}).get("direct") or {}).get("value") or token
-    if not commit("claim_minecraft", {}):
-        p.error = ("AssertionError", "the coordinator refused the take-over")
+    claimed = commit("claim_minecraft", {})
+    reason = None if claimed else getattr(commit, "refusal", {}).get("reason")
+    why = None if claimed else claim_refusal(reason)
+    waited = None
+    if why == CLAIM_COOLDOWN:
+        # Read /live while the cooldown runs out (what the receipt says is left, at most the
+        # core's cooldown), then claim once more.
+        cooldown = minecraft_claim_cooldown_seconds()
+        left = re.search(r"borrow again in ([0-9]+) s", reason or "")
+        waited = min(int(left[1]) if left else cooldown, cooldown) + CLOCK_SKEW_SECONDS
+        until(lambda s: False, by=time.monotonic() + waited)
+        claimed = commit("claim_minecraft", {})
+        why = None if claimed else claim_refusal(getattr(commit, "refusal", {}).get("reason"))
+    if not claimed:
+        p.error = ("AssertionError", f"the coordinator refused the take-over: {why}")
         return p
     try:
         held_by = time.monotonic() + 30
@@ -1549,6 +1915,8 @@ def minecraft_takeover(family, token, viewer, resolvers, until, commit, now):
             return p
         p = probe_tile("minecraft", "fcvm", tile, family, admit, holder, resolvers, takeover=True)
         p.tile = (p.tile or "") + " take-over"
+        if waited is not None:
+            p.detail["claimWaitedS"] = waited
         return p
     finally:
         # Bounded, so a silent /live cannot replace the probe being returned with a TimeoutError.

@@ -10,7 +10,6 @@ use crate::hypervisor::{
 };
 use crate::network::{BridgedNetwork, NetworkManager, PastaNetwork};
 use crate::state::{StateManager, VmState};
-use crate::storage::DiskManager;
 
 use super::namespace::setup_rootless_namespace;
 use super::types::VolumeMapping;
@@ -405,7 +404,8 @@ pub(super) async fn attach_pmem_devices(
 pub(super) async fn attach_extra_disks(
     args: &RunArgs,
     hv: &mut dyn crate::hypervisor::Hypervisor,
-    data_dir: &std::path::Path,
+    // The VM's disk directory (`paths::vm_disk_dir`), whose `disks/` holds the images.
+    disk_dir: &std::path::Path,
     image_disk_path: Option<&std::path::Path>,
     image_disk_identity: Option<&str>,
     image_disk_read_only: bool,
@@ -516,12 +516,12 @@ pub(super) async fn attach_extra_disks(
             );
         }
 
-        // Create disk image in VM's data directory. On an in-place reboot relaunch
+        // Create disk image in VM's disk directory. On an in-place reboot relaunch
         // the image already exists and holds the guest's writes — rebuilding it from
         // the host directory would silently destroy them, so the relaunch re-attaches
         // the existing image instead.
         let disk_idx = disk_offset + i;
-        let image_path = data_dir
+        let image_path = disk_dir
             .join("disks")
             .join(format!("disk-dir-{}.raw", disk_idx));
         if rebuild_disk_dir_images || !image_path.exists() {
@@ -658,6 +658,11 @@ const DEFAULT_NTP_POOL: &str = "pool.ntp.org";
 /// addresses and chronyd needs only a handful to discipline a clock.
 const NTP_SERVER_LIMIT: usize = 4;
 
+/// How long a launch waits for the names of the host's NTP servers. A lookup that works
+/// takes milliseconds (see [`host_ntp_servers`]); in a container whose resolver has no
+/// answer for [`DEFAULT_NTP_POOL`] it took 30 s, all of it on the launch path.
+const NTP_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Extract the `server`/`pool` hostnames from a chrony configuration.
 ///
 /// Both directives are collected: some distributions (Ubuntu included) ship only
@@ -748,7 +753,8 @@ fn pick_ntp_addresses(resolved: impl IntoIterator<Item = std::net::IpAddr>) -> V
 /// whose host chronyd keeps these names in the local resolver cache. That is in line
 /// with the launch path's existing millisecond-scale steps. Every configured name is
 /// resolved (Ubuntu's config names one pool), so that both families are known before
-/// `pick_ntp_addresses` chooses.
+/// `pick_ntp_addresses` chooses. A name with no answer within [`NTP_LOOKUP_LIMIT`] is left
+/// out: a guest without NTP servers still gets the host's time.
 fn host_ntp_servers() -> Vec<String> {
     let names = HOST_CHRONY_CONFS
         .iter()
@@ -760,18 +766,53 @@ fn host_ntp_servers() -> Vec<String> {
             vec![DEFAULT_NTP_POOL.to_string()]
         });
 
-    let mut resolved: Vec<std::net::IpAddr> = Vec::new();
-    for name in names {
-        match std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 123u16)) {
-            Ok(addrs) => resolved.extend(addrs.map(|a| a.ip())),
-            Err(e) => warn!(server = %name, error = %e, "failed to resolve host NTP server"),
-        }
-    }
-    let addrs = pick_ntp_addresses(resolved);
+    let addrs = pick_ntp_addresses(resolve_within(NTP_LOOKUP_LIMIT, names, |name| {
+        let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(name, 123u16))?;
+        Ok(addrs.map(|a| a.ip()).collect())
+    }));
     if addrs.is_empty() {
         warn!("no host NTP servers resolved; guest clock will rely on host-time sync only");
     }
     addrs
+}
+
+/// The addresses of `names`, in their order, that `resolve` has within `limit` for all of
+/// them. The system resolver cannot be interrupted, so each name is resolved on a thread of
+/// its own, and one still at it when the time is up is left behind to end by itself.
+fn resolve_within(
+    limit: std::time::Duration,
+    names: Vec<String>,
+    resolve: impl Fn(&str) -> std::io::Result<Vec<std::net::IpAddr>> + Clone + Send + 'static,
+) -> Vec<std::net::IpAddr> {
+    let deadline = std::time::Instant::now() + limit;
+    let lookups: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let (done, answer) = std::sync::mpsc::channel();
+            let (resolve, asked) = (resolve.clone(), name.clone());
+            let started = std::thread::Builder::new()
+                .name("fcvm-ntp-lookup".to_string())
+                .spawn(move || {
+                    // The launch stops listening at its deadline.
+                    let _ = done.send(resolve(&asked));
+                });
+            (name, started.map(|_| answer))
+        })
+        .collect();
+    let mut resolved = Vec::new();
+    for (name, answer) in lookups {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let addrs = answer.and_then(|answer| {
+            answer
+                .recv_timeout(left)
+                .map_err(|_| std::io::Error::other(format!("no answer within {limit:?}")))?
+        });
+        match addrs {
+            Ok(addrs) => resolved.extend(addrs),
+            Err(e) => warn!(server = %name, error = %e, "failed to resolve host NTP server"),
+        }
+    }
+    resolved
 }
 
 /// The proxies a guest is given, at boot and at every restore: [`guest_proxies`] and the
@@ -974,6 +1015,7 @@ pub(super) fn build_boot_plan_json(
         ntp_servers: host_ntp_servers(),
         transparent_hugepage: vm_state.config.guest_thp.clone(),
         guest_mtu: network_config.guest_mtu,
+        gateway_through_egress_proxy: network_config.gateway_through_egress_proxy.unwrap_or(false),
     };
 
     launch_config.to_mmds_json(runtime)
@@ -990,7 +1032,7 @@ const NFS_EXPORTS_LOCK: &str = "/run/lock/fcvm-nfs-exports.lock";
 /// that (#1009).
 async fn lock_nfs_exports() -> Result<nix::fcntl::Flock<std::fs::File>> {
     tokio::task::spawn_blocking(|| {
-        std::fs::create_dir_all("/run/lock").ok();
+        crate::paths::ensure_dir("/run/lock").ok();
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1039,7 +1081,7 @@ pub(crate) async fn setup_nfs_exports(
     }
 
     // Create exports directory if needed
-    tokio::fs::create_dir_all("/etc/exports.d").await.ok();
+    crate::paths::ensure_dir_async("/etc/exports.d").await.ok();
     let _exports = lock_nfs_exports().await?;
 
     // Self-heal: drop fcvm export files whose exported directories no longer
@@ -1157,7 +1199,12 @@ pub(super) struct VmSetupParams<'a> {
     pub decision: crate::confine::Decision,
     pub args: &'a RunArgs,
     pub vm_id: &'a str,
-    pub data_dir: &'a std::path::Path,
+    /// The VM's disk directory (`paths::vm_disk_dir`): its disks, and its VMM log when
+    /// [`crate::firecracker::firecracker_log`] puts it there.
+    pub disk_dir: &'a std::path::Path,
+    /// The VM's runtime directory (`paths::vm_runtime_dir`): its sockets, its snapshot lock,
+    /// and its VMM log when [`crate::firecracker::firecracker_log`] puts it there.
+    pub runtime_dir: &'a std::path::Path,
     pub base_rootfs: &'a std::path::Path,
     pub socket_path: &'a std::path::Path,
     pub kernel_path: &'a std::path::Path,
@@ -1250,19 +1297,48 @@ pub(super) async fn run_vm_setup(
     Ok((vm_manager, holder_slot, reboot_spec, bootplan_handle_slot))
 }
 
+use crate::utils::SLOW_CONSOLE_BOOT_ARGS;
+
 /// The extra kernel boot args a launch will actually append.
 ///
-/// Resolves the kernel profile's `boot_args`, falling back to FCVM_BOOT_ARGS.
+/// Resolves the kernel profile's `boot_args`, falling back to FCVM_BOOT_ARGS, after
+/// [`SLOW_CONSOLE_BOOT_ARGS`] when this fcvm itself runs in a virtual machine: its
+/// guest's console is then an exit to a VMM that is a guest's process. The profile's
+/// own arguments come last, so one that sets `loglevel` keeps its value.
 /// Resolved once at FirecrackerConfig construction (hashed);
 /// build_runtime_boot_args emits the config's value, so the hashed value and
 /// the applied value cannot drift.
 pub(crate) fn effective_extra_boot_args(
     runtime_config: &crate::commands::common::RuntimeConfig,
 ) -> Option<String> {
-    runtime_config
-        .boot_args
-        .clone()
-        .or_else(|| std::env::var("FCVM_BOOT_ARGS").ok())
+    let in_a_virtual_machine = crate::utils::runs_in_a_virtual_machine();
+    if in_a_virtual_machine {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                boot_args = SLOW_CONSOLE_BOOT_ARGS,
+                "this fcvm runs in a virtual machine, so its guests boot with a quiet serial console"
+            );
+        });
+    }
+    extra_boot_args_for(
+        runtime_config
+            .boot_args
+            .clone()
+            .or_else(|| std::env::var("FCVM_BOOT_ARGS").ok()),
+        in_a_virtual_machine,
+    )
+}
+
+/// [`effective_extra_boot_args`] for a launcher that runs in a virtual machine or not.
+fn extra_boot_args_for(extra: Option<String>, in_a_virtual_machine: bool) -> Option<String> {
+    if !in_a_virtual_machine {
+        return extra;
+    }
+    Some(match extra {
+        Some(extra) => format!("{SLOW_CONSOLE_BOOT_ARGS} {extra}"),
+        None => SLOW_CONSOLE_BOOT_ARGS.to_string(),
+    })
 }
 
 /// Guest-visible boot inputs read from the host, resolved once per
@@ -1499,7 +1575,7 @@ pub(crate) fn build_launch_config(
         },
         machine_config: MachineConfig {
             vcpu_count: args.cpu,
-            mem_size_mib: args.mem,
+            mem_size_mib: args.mem_mib(),
             huge_pages: if args.hugepages {
                 Some("2M".to_string())
             } else {
@@ -1550,6 +1626,7 @@ pub(crate) fn build_launch_config(
                 target_mib,
                 free_page_reporting: args.free_page_reporting,
             }),
+        drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args: effective_extra_boot_args(runtime_config),
         // Launch-only config: never hashed into a snapshot key, so the image
@@ -1594,7 +1671,8 @@ pub(crate) async fn configure_and_boot_vm(
     args: &RunArgs,
     network_config: &crate::network::NetworkConfig,
     vm_state: &mut VmState,
-    data_dir: &std::path::Path,
+    // The VM's disk directory (`paths::vm_disk_dir`).
+    disk_dir: &std::path::Path,
     vm_id: &str,
     volume_mappings: &[VolumeMapping],
     network: Option<&mut dyn NetworkManager>,
@@ -1613,7 +1691,7 @@ pub(crate) async fn configure_and_boot_vm(
     let (extra_disks, image_device) = attach_extra_disks(
         args,
         hv,
-        data_dir,
+        disk_dir,
         plan.image_disk_path.as_deref(),
         // Expected build identity from the snapshot-key config; None when
         // snapshots are disabled (no key was computed, nothing to pin).
@@ -1849,7 +1927,8 @@ async fn run_vm_setup_inner(
         decision,
         args,
         vm_id,
-        data_dir,
+        disk_dir,
+        runtime_dir,
         base_rootfs,
         socket_path,
         kernel_path,
@@ -1864,14 +1943,12 @@ async fn run_vm_setup_inner(
         boot_inputs,
     } = params;
     // Setup storage - just need CoW copy (fc-agent is injected via initrd at boot)
-    let vm_dir = data_dir.join("disks");
-    let disk_manager =
-        DiskManager::new(vm_id.to_string(), base_rootfs.to_path_buf(), vm_dir.clone());
-
-    let rootfs_path = disk_manager
-        .create_cow_disk()
+    let disk = crate::commands::common::disk_store_of(disk_dir, vm_id)?
+        .take(vm_id, base_rootfs)
         .await
         .context("creating CoW disk")?;
+    info!(rootfs = %disk.rootfs.display(), origin = disk.origin.name(), "VM disks ready");
+    let rootfs_path = disk.rootfs;
 
     // Estimate space needed for container image extraction inside VM.
     // Overlay mode uses a separate block device — no rootfs impact.
@@ -1904,12 +1981,19 @@ async fn run_vm_setup_inner(
 
     let vm_name = args.name.clone();
     info!(vm_name = %vm_name, vm_id = %vm_id, "creating VM manager");
-    // VMM debug log (named firecracker.log for both backends for tooling compatibility).
-    let vmm_log_path = data_dir.join("firecracker.log");
-    let _ = std::fs::File::create(&vmm_log_path);
-
     // Select the VMM backend (#632) and its binary.
     let backend: Backend = args.hypervisor.into();
+    // The VMM's log, named firecracker.log for both backends. Firecracker's goes where
+    // `firecracker_log` puts it for the level; Cloud Hypervisor's stays on the store, beside
+    // the console log it is named after.
+    let vmm_log = match backend {
+        Backend::Firecracker => crate::firecracker::firecracker_log(runtime_dir, disk_dir)?,
+        Backend::CloudHypervisor => crate::firecracker::FirecrackerLog {
+            path: disk_dir.join(crate::firecracker::FIRECRACKER_LOG),
+            cap: None,
+        },
+    };
+    let _ = std::fs::File::create(&vmm_log.path);
     let vmm_bin = select_vmm_binary(backend, runtime_config, vm_state)?;
 
     // Firecracker extra args (e.g. --enable-nv2 from the kernel profile, or
@@ -1958,13 +2042,13 @@ async fn run_vm_setup_inner(
         Backend::Firecracker => Box::new(FirecrackerBackend::new(
             vm_id.to_string(),
             socket_path.to_path_buf(),
-            Some(vmm_log_path),
+            vmm_log,
             decision.clone(),
         )) as Box<dyn Hypervisor>,
         Backend::CloudHypervisor => Box::new(CloudHypervisorBackend::new(
             vm_id.to_string(),
             socket_path.to_path_buf(),
-            Some(vmm_log_path),
+            Some(vmm_log.path),
             decision.clone(),
         )) as Box<dyn Hypervisor>,
     });
@@ -2037,7 +2121,7 @@ async fn run_vm_setup_inner(
         args,
         network_config,
         vm_state,
-        data_dir,
+        disk_dir,
         vm_id,
         volume_mappings,
         Some(network),
@@ -2251,6 +2335,41 @@ mod tests {
         let launched = select_vmm_binary(Backend::Firecracker, &runtime, &mut state).unwrap();
         assert_eq!(launched, firecracker);
         assert_eq!(state.config.firecracker_bin, Some(firecracker));
+    }
+
+    /// A guest of a bare-metal host boots with the profile's own arguments and nothing
+    /// more, so its snapshot key is what it was. A guest of a guest boots with the slow
+    /// console arguments first and the profile's after them, where a `loglevel` of the
+    /// profile's wins.
+    #[test]
+    fn a_guest_of_a_guest_boots_with_a_quiet_console() {
+        assert_eq!(extra_boot_args_for(None, false), None);
+        assert_eq!(
+            extra_boot_args_for(Some("arm64.nv2".to_string()), false).as_deref(),
+            Some("arm64.nv2")
+        );
+        assert_eq!(
+            extra_boot_args_for(None, true).as_deref(),
+            Some("loglevel=5 systemd.show_status=false")
+        );
+        assert_eq!(
+            extra_boot_args_for(Some("arm64.nv2 loglevel=7".to_string()), true).as_deref(),
+            Some("loglevel=5 systemd.show_status=false arm64.nv2 loglevel=7")
+        );
+    }
+
+    /// Warnings and worse stay on a slow console: the kernel prints a message when its
+    /// level is below the console's, and a WARN, an Oops, a BUG, a panic, a stall and an
+    /// OOM kill are at warning (4) or above it.
+    #[test]
+    fn the_slow_console_keeps_kernel_warnings() {
+        let level: u32 = SLOW_CONSOLE_BOOT_ARGS
+            .split_whitespace()
+            .find_map(|arg| arg.strip_prefix("loglevel="))
+            .expect("the slow console arguments set loglevel")
+            .parse()
+            .unwrap();
+        assert!(level > 4, "loglevel={level} would drop kernel warnings");
     }
 
     /// Fail-closed inventory of the runtime kernel-cmdline tokens. Everything
@@ -3025,6 +3144,28 @@ driftfile /var/lib/chrony/drift
             ["2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4"]
         );
         assert!(pick_ntp_addresses(ips(&["fe80::1", "127.0.0.1"])).is_empty());
+    }
+
+    /// A resolver that never answers must not hold up the launch. The first call returns
+    /// only because of its limit: nothing ever answers `silent`.
+    #[test]
+    fn a_name_without_an_answer_is_left_out_at_the_limit() {
+        let (_never, silent) = std::sync::mpsc::channel::<()>();
+        let silent = std::sync::Arc::new(std::sync::Mutex::new(silent));
+        let resolve = move |name: &str| {
+            if name == "silent" {
+                let _ = silent.lock().unwrap().recv();
+            }
+            Ok(vec![name.parse().unwrap()])
+        };
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let limit = std::time::Duration::from_millis(1);
+        assert!(resolve_within(limit, names(&["silent"]), resolve.clone()).is_empty());
+        let long = std::time::Duration::from_secs(60);
+        assert_eq!(
+            resolve_within(long, names(&["10.0.0.2", "fd00::1"]), resolve),
+            ["10.0.0.2", "fd00::1"].map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
     }
 
     /// A guest with no NTP source silently drifts, so the plan must never be empty

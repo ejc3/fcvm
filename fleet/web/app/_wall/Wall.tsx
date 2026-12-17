@@ -2,10 +2,11 @@
 
 // The wall page: the render is the page. The image fills the screen (contain-fit,
 // centred); a row of controls sits over its top and a strip over its bottom, both on
-// scrims, and the controls fade when the pointer rests. Everything else is in the
+// scrims, and both rows fade when the pointer rests. Everything else is in the
 // drawer. The page measures the screen, forwards input as actions, and draws the
 // view model core/ computes. It computes nothing itself.
 
+import { Landing, PageCaption } from "./Landing.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   CLICK_SLOP_PX,
@@ -42,7 +43,7 @@ import {
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { canDecodeH264, newClaimToken, WallClient } from "./wall-client.ts";
-import { boxOf, sameBox, useMedia } from "./hooks.ts";
+import { boxOf, budgetParam, sameBox, saveData, useMedia } from "./hooks.ts";
 import { FocusPanel } from "./FocusPanel.tsx";
 import { OwnGpu } from "./OwnGpu.tsx";
 import { HalfClockView, Overlays, WakeCard } from "./Overlays.tsx";
@@ -54,19 +55,12 @@ import type { DrawSettings } from "./worker-msgs.ts";
 const localNow = () => performance.timeOrigin + performance.now();
 const MODE_KEY = "fleet-wall.mode";
 const HINT_KEY = "fleet-wall.hint-seen";
-/** The controls fade after this long with no pointer, key or touch. */
+/** The rows over the image fade after this long with no pointer, key or touch. */
 const IDLE_MS = 3000;
 /** How long the one-time hint stays. */
 const HINT_MS = 4000;
 /** Pointer moves are passed on at most this often (they only refresh the seams' hold). */
 const MOVE_EVERY_MS = 250;
-
-/** A bandwidth budget from ?budget=<Mbit/s>, for trying the q=lo rule on a fast link. */
-function budgetParam(): number | undefined {
-  if (typeof window === "undefined") return undefined;
-  const v = Number(new URLSearchParams(window.location.search).get("budget"));
-  return Number.isFinite(v) && v > 0 ? v * 1e6 : undefined;
-}
 
 /** The hidden-tab limit; tests shorten it with ?debug=1&hidden_ms=<ms>. */
 function hiddenLimitMs(): number {
@@ -74,13 +68,6 @@ function hiddenLimitMs(): number {
   const q = new URLSearchParams(window.location.search);
   const v = Number(q.get("hidden_ms"));
   return q.get("debug") === "1" && Number.isFinite(v) && v > 0 ? v : HIDDEN_PAUSE_MS;
-}
-
-/** The browser asks to save data (Chrome's Data Saver, a low-data mode). */
-function saveData(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const c = (navigator as unknown as { connection?: { saveData?: unknown } }).connection;
-  return c?.saveData === true;
 }
 
 /** The browser's downlink estimate in Mbit/s, where it gives one (Chrome). */
@@ -145,11 +132,11 @@ function PauseIcon({ paused }: { paused: boolean }) {
   );
 }
 
-function InfoIcon() {
+/** A camera, for "Direct the scene" where the row has no room for the words. */
+function DirectIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="9" />
-      <path d="M12 11v6M12 7.5v.5" />
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 7h12v10H3zM15 11l6-3.5v9L15 13" />
     </svg>
   );
 }
@@ -192,7 +179,7 @@ function RestartIcon() {
   );
 }
 
-export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; directUrl: string | null; mediaUrl: string }) {
+export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; mediaUrl: string; showStarts?: boolean }) {
   // The poster stays on coordUrl: a fetch from the frame worker to the coordinator's own host
   // carries no Access cookie.
   const client = useMemo(() => new WallClient(coordUrl, undefined, directUrl), [coordUrl, directUrl]);
@@ -240,23 +227,45 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
   const [idle, setIdle] = useState(false);
   const [hint, setHint] = useState<"unseen" | "showing" | "seen">("seen");
 
-  // The controls fade when nothing moves for IDLE_MS, and come back on any pointer move,
-  // key or touch; never while one of them has focus.
+  // The rows over the image fade when nothing moves for IDLE_MS, and come back on any pointer
+  // move, key or touch. They stay while the keyboard is on one of their controls or one has its
+  // panel open. A mouse click leaves focus on its button too, without :focus-visible, and does
+  // not hold them.
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const wake = () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let resting = false;
+    // A touch that lands while the rows are hidden brings them back; it does not also press the
+    // control under it, which the viewer could not see. A mouse shows them by moving first.
+    let wakingTouch = false;
+    const rest = () => {
+      if (document.querySelector('[data-hud] :focus-visible, [data-hud] [aria-expanded="true"]')) {
+        timer = setTimeout(rest, IDLE_MS);
+        return;
+      }
+      resting = true;
+      setIdle(true);
+    };
+    const wake = (e?: Event) => {
+      if (e?.type === "pointerdown" || e?.type === "keydown") wakingTouch = resting && (e as PointerEvent).pointerType === "touch";
+      resting = false;
       setIdle(false);
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (document.activeElement?.closest("[data-hud]")) return;
-        setIdle(true);
-      }, IDLE_MS);
+      clearTimeout(timer);
+      timer = setTimeout(rest, IDLE_MS);
+    };
+    const click = (e: Event) => {
+      if (wakingTouch && (e.target as Element).closest("[data-hud]")) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      wakingTouch = false;
     };
     wake();
+    window.addEventListener("click", click, true);
     const events = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart", "focusin"] as const;
     for (const e of events) window.addEventListener(e, wake, { passive: true });
     return () => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      window.removeEventListener("click", click, true);
       for (const e of events) window.removeEventListener(e, wake);
     };
   }, []);
@@ -438,7 +447,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
 
   // After each draw of the page, measure what the next view model places around.
   useLayoutEffect(() => {
-    const boxes = [...document.querySelectorAll("[data-avoid]")].map((el) => boxOf(el)).filter((b): b is Box => b !== null);
+    const boxes = [...document.querySelectorAll("[data-avoid], [data-hud-box]")].map((el) => boxOf(el)).filter((b): b is Box => b !== null);
     if (JSON.stringify(boxes) !== JSON.stringify(avoid)) setAvoid(boxes);
     const controls = [...document.querySelectorAll("[data-hud-box]")].map((el) => boxOf(el)).filter((b): b is Box => b !== null);
     if (JSON.stringify(controls) !== JSON.stringify(hud)) setHud(controls);
@@ -836,21 +845,11 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
 
   const needsVerifyPrompt = view.play?.verify.prompt && !state.ui.drawer;
 
-  const brand = (
-    <div className="masthead">
-      <div className="brand" data-hud-box="">
-        <span className="site">{view.site}</span>
-        <h1>{view.title}</h1>
-        {view.live ? (
-          <span className="live-badge" data-testid="live">
-            <span className="dot" aria-hidden="true" />
-            LIVE
-          </span>
-        ) : null}
-      </div>
-      {phone ? null : <ModeSwitch current="wall" stream={view.streamMode} onStream={view.play ? (el) => openDrawer("play", el) : undefined} />}
-    </div>
-  );
+  const live = view.live ? (
+    <span className="live" data-testid="live">
+      Live
+    </span>
+  ) : null;
 
   const next = score?.countdown.show ? (
     <span className={`next${score.countdown.racing ? " racing" : ""}`} data-testid="countdown">
@@ -905,8 +904,10 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
       {phone ? (
         <div className="phone" data-version={view.version} style={covered ? { visibility: "hidden" } : undefined}>
           <header>
-            {brand}
-            <div className="header-icons">
+            <span className="site">{view.site}</span>
+            <h1>{view.title}</h1>
+            {live}
+            <div className="actions">
               <GithubLink href={view.isolation.link.href} label={GITHUB_LABEL} />
               <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" onClick={(e) => openDrawer("about", e.currentTarget)}>
                 <MenuIcon />
@@ -928,8 +929,9 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
             </p>
           ) : null}
           {info}
+          <Landing landing={view.landing} colour="" sheet="top" />
           {/* The title's line has no room on a phone and the image stays at the top, so the switch sits under the image. */}
-          <ModeSwitch current="wall" stream={view.streamMode} onStream={view.play ? (el) => openDrawer("play", el) : undefined} />
+          <ModeSwitch current="wall" showStarts={showStarts} />
           <p className="rotate-hint" data-testid="rotate-hint">
             {view.rotateHint}
           </p>
@@ -944,9 +946,12 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
         <main className={`wall${state.ui.returning ? " arrive" : ""}${idle ? " idle" : ""}`} data-version={view.version} style={covered ? { visibility: "hidden" } : undefined}>
           {stage}
           <header className="hud-top" data-hud="">
-            {brand}
-            <div className="actions fades" data-hud-box="">
-              {view.viewers ? <span className="viewers" data-testid="viewers">{view.viewers}</span> : null}
+            <ModeSwitch current="wall" showStarts={showStarts} />
+            <div className="actions" data-hud-box="">
+              <span className="status">
+                {live}
+                {view.viewers ? <span className="viewers" data-testid="viewers">{view.viewers}</span> : null}
+              </span>
               <button
                 type="button"
                 className="icon-btn"
@@ -958,38 +963,39 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
               >
                 <PauseIcon paused={view.pause.on} />
               </button>
-              {view.play ? (
-                <button
-                  ref={playButtonRef}
-                  type="button"
-                  className="btn"
-                  aria-expanded={playOpen}
-                  onClick={(e) => openDrawer("play", e.currentTarget)}
-                  data-testid="play"
-                >
-                  {view.playButton.label}
-                </button>
-              ) : null}
-              {view.ownButton ? (
-                <span className="own-btn">
-                  <button type="button" className="btn accent" disabled={view.ownButton.disabled} onClick={(e) => getOwnGpu(e.currentTarget)} data-testid="own-gpu" title={view.ownButton.note}>
-                    {view.ownButton.label}
-                  </button>
-                  {view.ownButton.disabled ? <span className="note" data-testid="own-note">{view.ownButton.note}</span> : null}
-                </span>
-              ) : null}
-              <button type="button" className="icon-btn" aria-label={view.isolation.open} title={view.isolation.open} aria-expanded={drawerOn && drawerPanel === "isolation"} onClick={(e) => openDrawer("isolation", e.currentTarget)} data-testid="isolation-link">
-                <InfoIcon />
-              </button>
               <GithubLink href={view.isolation.link.href} label={GITHUB_LABEL} />
               <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} onClick={(e) => openDrawer("about", e.currentTarget)} data-testid="menu">
                 <MenuIcon />
               </button>
+              {view.play ? (
+                <button
+                  ref={playButtonRef}
+                  type="button"
+                  className="btn quiet play"
+                  aria-label={view.playButton.label}
+                  title={view.playButton.label}
+                  aria-expanded={playOpen}
+                  onClick={(e) => openDrawer("play", e.currentTarget)}
+                  data-testid="play"
+                >
+                  <DirectIcon />
+                  <span className="word">{view.playButton.label}</span>
+                </button>
+              ) : null}
+              {view.ownButton ? (
+                <span className="noted">
+                  {view.ownButton.disabled ? <span className="note" data-testid="own-note">{view.ownButton.note}</span> : null}
+                  <button type="button" className="btn accent" disabled={view.ownButton.disabled} onClick={(e) => getOwnGpu(e.currentTarget)} data-testid="own-gpu" title={view.ownButton.note}>
+                    {view.ownButton.label}
+                  </button>
+                </span>
+              ) : null}
             </div>
           </header>
           <footer className="hud-bottom" data-hud="">
-            <div className="strip" data-hud-box="">
-              <div className="fades">{restart}</div>
+            {restart ? <div className="restart-box" data-hud-box="">{restart}</div> : null}
+            <div className="words">
+              <PageCaption title={view.title} landing={view.landing} />
               {info}
             </div>
           </footer>
@@ -1007,7 +1013,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
       ) : null}
       <Overlays view={view} phone={phone} onWake={wake} />
       {keyGrid}
-      {state.ui.drawer && view.play && !covered ? <PlayDrawer client={client} view={view} onClose={closeDrawer} panel={drawerPanel} isolationInAbout={phone} word={wordDraft} setWord={setWordDraft} /> : null}
+      {state.ui.drawer && view.play && !covered ? <PlayDrawer client={client} view={view} onClose={closeDrawer} panel={drawerPanel} word={wordDraft} setWord={setWordDraft} /> : null}
       {needsVerifyPrompt ? (
         <div className="verify-pop" role="dialog" aria-label={view.play!.verify.title}>
           <VerifyBox client={client} view={view} />

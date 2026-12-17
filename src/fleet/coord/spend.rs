@@ -134,8 +134,9 @@ pub fn lambda_burn(
 /// meter. Past it the list may be missing launches, so the fleet is charged at its launch cap.
 pub const STALE_AFTER: Duration = Duration::from_secs(300);
 
-/// The most the fleet can be running: in each host region its awake hosts and the
-/// replacement a spot interruption notice launches, pages mode's host and a replacement
+/// The most the fleet can be running: for each host region the awake hosts and the
+/// replacement a spot interruption notice launches (the awake hosts are a total across the
+/// regions, so this bounds them from above), pages mode's host and a replacement
 /// beside one still shutting down, and with EC2 tiles each tile plus a relaunch in flight,
 /// all at the highest on-demand rate known.
 pub fn launch_cap_usd_per_hour(
@@ -284,12 +285,7 @@ pub fn burn_rates(
             let od = on_demand.get(&b.instance_type).copied();
             let price = if b.spot {
                 spot.get(&(region.clone(), b.instance_type.clone()))
-                    .and_then(|zones| {
-                        zones
-                            .get(&b.zone)
-                            .copied()
-                            .or_else(|| zones.values().copied().reduce(f64::max))
-                    })
+                    .and_then(|zones| zones.get(&b.zone).copied())
             } else {
                 od
             };
@@ -565,7 +561,7 @@ fn drill_day(marker: Option<&[u8]>) -> Result<Option<u64>> {
     let date: jiff::civil::Date = text.parse().context("expected a UTC date or off")?;
     anyhow::ensure!(date.to_string() == text, "expected a UTC date or off");
     let seconds = date
-        .to_zoned(jiff::tz::TimeZone::UTC)?
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)?
         .timestamp()
         .as_second();
     Ok(u64::try_from(seconds).ok().map(|s| s / 86_400))
@@ -624,7 +620,7 @@ impl AwsMeter {
             fleet,
             endpoints: BTreeMap::new(),
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })
@@ -872,7 +868,7 @@ mod tests {
             vec![
                 // No spot price known: its on-demand rate.
                 host("i-1", "g4dn.metal", true, "us-east-2a"),
-                // A spot price known for another zone only: the highest zone's.
+                // A spot price known for other zones only: unpriced, its on-demand rate.
                 host("i-2", "g5g.metal", true, "us-east-2c"),
                 // No rate for its type: the highest rate known.
                 host("i-3", "p5.48xlarge", false, "us-east-2a"),
@@ -886,11 +882,12 @@ mod tests {
             ]),
         )]);
         let (rate, why) = burn_rate(&instances, &spot, &on_demand);
-        assert!((rate - (8.0 + 0.6 + 8.0)).abs() < 1e-9, "{rate}");
+        assert!((rate - (8.0 + 2.744 + 8.0)).abs() < 1e-9, "{rate}");
         assert_eq!(
             why.as_deref(),
             Some(
-                "no price for g4dn.metal spot in us-east-2, p5.48xlarge on-demand in us-east-2; \
+                "no price for g4dn.metal spot in us-east-2, g5g.metal spot in us-east-2, \
+                 p5.48xlarge on-demand in us-east-2; \
                  charged at the on-demand or highest rate"
             )
         );

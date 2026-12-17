@@ -677,7 +677,7 @@
         "id": "c0",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "no server can be lent now: none is running and free",
+        "summary": "claim_minecraft refused",
         "viewer": "v1"
       },
       {
@@ -686,18 +686,16 @@
         "id": "c0b",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "args must be an object",
+        "summary": "claim_minecraft refused",
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-1"
-        },
+        "args": {},
         "at": 2600,
         "id": "f0",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "no server on mc-1's host can take a copy",
+        "summary": "minecraft_fork refused",
         "viewer": "v4"
       },
       {
@@ -723,14 +721,12 @@
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-1"
-        },
+        "args": {},
         "at": 3200,
         "id": "c2",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "mc-1 is not running",
+        "summary": "claim_minecraft refused",
         "viewer": "v3"
       },
       {
@@ -756,25 +752,21 @@
         "viewer": "v3"
       },
       {
-        "args": {
-          "all": true
-        },
+        "args": {},
         "at": 4200,
         "id": "r1",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "no server can be reset now",
+        "summary": "minecraft_reset refused",
         "viewer": "v4"
       },
       {
-        "args": {
-          "claim": "minecraft-claim-1"
-        },
+        "args": {},
         "at": 33000,
         "id": "x1",
         "name": "release_minecraft",
         "outcome": "refused",
-        "summary": "this viewer holds no server",
+        "summary": "release_minecraft refused",
         "viewer": "v1"
       },
       {
@@ -794,18 +786,16 @@
         "id": "c5",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "your last server was returned 2 s ago; borrow again in 58 s",
+        "summary": "claim_minecraft refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-2"
-        },
+        "args": {},
         "at": 40100,
         "id": "c6",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "mc-2 is not running",
+        "summary": "claim_minecraft refused",
         "viewer": "v4"
       },
       {
@@ -820,47 +810,39 @@
         "viewer": "v4"
       },
       {
-        "args": {
-          "slot": "mc-1"
-        },
+        "args": {},
         "at": 45100,
         "id": "f2",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "no server on mc-1's host can take a copy",
+        "summary": "minecraft_fork refused",
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-1"
-        },
+        "args": {},
         "at": 200100,
         "id": "s1",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "the hosts are asleep",
+        "summary": "minecraft_reset refused",
         "viewer": "v1"
       },
       {
-        "args": {
-          "all": true
-        },
+        "args": {},
         "at": 200200,
         "id": "s2",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "the hosts are asleep",
+        "summary": "minecraft_reset refused",
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-1"
-        },
+        "args": {},
         "at": 200300,
         "id": "s3",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "the hosts are asleep",
+        "summary": "minecraft_fork refused",
         "viewer": "v1"
       },
       {
@@ -869,7 +851,7 @@
         "id": "s4",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "the GPUs are asleep",
+        "summary": "claim_minecraft refused",
         "viewer": "v1"
       }
     ],

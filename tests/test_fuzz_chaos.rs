@@ -36,7 +36,7 @@ mod common;
 
 use anyhow::{bail, ensure, Context, Result};
 use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -331,6 +331,7 @@ async fn read_vm_state(pid: u32) -> Result<Vec<VmDisplay>> {
 fn state_files_for_vm(vm_name: &str) -> Vec<PathBuf> {
     fcvm::state::StateManager::new(fcvm::paths::state_dir())
         .state_files()
+        .expect("listing the state files")
         .into_iter()
         .filter(|p| {
             std::fs::read_to_string(p)
@@ -898,11 +899,14 @@ enum Companion {
 
 impl Companion {
     /// The start of its `comm` under fcvm: pasta runs as `pasta-<sha>.bin`, and
-    /// the holder is `unshare ... -- sleep infinity`.
+    /// the holder is `fcvm __netns-agent`, which names itself
+    /// `fcvm::network::netns_agent::COMM`.
     fn comm(self) -> &'static str {
         match self {
             Companion::Pasta => "pasta",
-            Companion::NamespaceHolder => "sleep",
+            Companion::NamespaceHolder => fcvm::network::netns_agent::COMM
+                .to_str()
+                .expect("the holder's comm is UTF-8"),
         }
     }
 
@@ -942,16 +946,10 @@ async fn kill_companion_and_check_attribution(
     log_path: &std::path::Path,
 ) -> Result<()> {
     let mut targets = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{pid}/task"))?.flatten() {
-        let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        for c in children
-            .split_whitespace()
-            .filter_map(|c| c.parse::<u32>().ok())
-        {
-            let comm = std::fs::read_to_string(format!("/proc/{c}/comm")).unwrap_or_default();
-            if comm.trim().starts_with(companion.comm()) {
-                targets.push(c);
-            }
+    for c in common::children_of(pid) {
+        let comm = std::fs::read_to_string(format!("/proc/{c}/comm")).unwrap_or_default();
+        if comm.trim().starts_with(companion.comm()) {
+            targets.push(c);
         }
     }
     ensure!(
@@ -1138,7 +1136,7 @@ async fn run_seed(seed: u64, total_ops: usize) -> Result<()> {
     let host_dir = scratch.join("host");
     std::fs::create_dir_all(&host_dir).context("creating scratch dir")?;
 
-    let host_port = common::find_available_high_port()?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let map_arg = format!("{}:/mnt/fuzz", host_dir.display());
     let publish_arg = format!("{}:80", host_port);
 

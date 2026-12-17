@@ -993,7 +993,7 @@ mod tests {
         assert_eq!(parse_proxy(&[22, 3, 1, 0, 200]), Proxy::None);
         assert_eq!(parse_proxy(b"GET / HTTP/1.1"), Proxy::None);
         // random tails behind the signature, and random bytes
-        use rand::Rng;
+        use rand::RngExt;
         let mut r = rand::rng();
         for _ in 0..20_000 {
             let mut b = if r.random_bool(0.8) {

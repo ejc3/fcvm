@@ -425,6 +425,20 @@ else
   echo "WARNING: No NVMe found, using EBS for builds"
 fi
 
+# Apply the security pocket (unattended-upgrade's default origins) before anything is
+# built on the base image. No reboot: the image boots the host kernel installed below, and
+# the upgraded userspace takes effect at its first boot. The apt timers are stopped, and the
+# run is retried for 5 minutes because a run the boot already started, or Ubuntu Pro's
+# esm-cache, can still hold a lock (unattended-upgrade exits at once when it finds one).
+systemctl stop apt-daily.timer apt-daily-upgrade.timer
+apt_get install -y unattended-upgrades
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  unattended-upgrade -v && break
+  [ "$attempt" = 10 ] && tag_failed "${LINENO}" "unattended-upgrade"
+  echo "unattended-upgrade failed (attempt $attempt of 10)"
+  sleep 30
+done
+
 # Install deps (xz-utils needed for kernel kheaders tarball)
 apt_get install -y build-essential bc bison flex libssl-dev \
   libelf-dev libncurses-dev libdw-dev debhelper-compat rsync kmod cpio curl jq wget git \
@@ -461,7 +475,7 @@ sudo -u ubuntu env HOME=/home/ubuntu bash -c \
 cd /tmp/fcvm
 
 # Build pasta/passt from the repo's pinned source so the AMI matches CI
-# (scripts/build-passt.sh owns the pin and the local patch).
+# (scripts/build-passt.sh owns the pin).
 ./scripts/build-passt.sh
 
 # Use repo's config which has nested profile defined
@@ -486,16 +500,6 @@ BOOT_KERNEL=$(./scripts/grub-boot-kernel.sh)
 aws ec2 create-tags --resources $INSTANCE_ID --tags "Key=KernelVersion,Value=$BOOT_KERNEL" --region us-west-1
 # The boot test runs the same check on the kernel that booted.
 install -m 0755 scripts/check-bridge-teardown-kernel.sh /usr/local/sbin/check-bridge-teardown-kernel.sh
-
-# Firecracker
-FIRECRACKER_VERSION="v1.14.0"
-curl --fail -L -o /tmp/firecracker.tgz \
-  "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-${MACHINE}.tgz"
-tar -xzf /tmp/firecracker.tgz -C /usr/local/bin --strip-components=1 \
-  "release-${FIRECRACKER_VERSION}-${MACHINE}/firecracker-${FIRECRACKER_VERSION}-${MACHINE}" \
-  "release-${FIRECRACKER_VERSION}-${MACHINE}/jailer-${FIRECRACKER_VERSION}-${MACHINE}"
-mv "/usr/local/bin/firecracker-${FIRECRACKER_VERSION}-${MACHINE}" /usr/local/bin/firecracker
-mv "/usr/local/bin/jailer-${FIRECRACKER_VERSION}-${MACHINE}" /usr/local/bin/jailer
 
 # Podman rootless
 echo "ubuntu:100000:65536" >> /etc/subuid

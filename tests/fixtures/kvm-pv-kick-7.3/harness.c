@@ -11,8 +11,8 @@
  * kernels that pin its release:
  *
  *   kvm-pv-kick-7.3   kernel/patches-x86-host/0003-... (the x86_64 host kernel;
- *                     phone.amd64 links to it from kernel/patches-phone-7.3)
- *   kvm-pv-kick-6.18  kernel/patches-x86/0008-... (nested.amd64)
+ *                     nested.amd64 links to it from kernel/patches-x86 and
+ *                     phone.amd64 from kernel/patches-phone-7.3)
  *   kvm-pv-kick-6.16  kernel/patches-mountinfo/0004-... (the mountinfo pair;
  *                     the control links to it from kernel/patches-mountinfo-base)
  *

@@ -15,6 +15,9 @@ mod bootplan;
 mod console;
 mod container;
 mod exec;
+mod exec_record;
+mod fdstore;
+mod flock;
 mod fuse;
 mod gpu;
 mod gpu_park;
@@ -29,7 +32,10 @@ mod payload_freeze;
 mod proxy;
 mod relay_socket;
 mod restore;
+mod restore_nudge;
+mod restore_warmup;
 mod retired_address;
+mod snapshot_flush;
 mod snapshot_network;
 mod system;
 mod thp;
@@ -143,6 +149,18 @@ async fn main() {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
+    // `fc-agent --sync-filesystems <mount point>...`: the snapshot prepare's page cache
+    // write-back, run as a child the prepare can leave behind past its budget
+    // (snapshot_flush). Prints what it did and exits.
+    if std::env::args().nth(1).as_deref() == Some(snapshot_flush::SYNC_FILESYSTEMS_ARG) {
+        let points: Vec<String> = std::env::args().skip(2).collect();
+        let report = snapshot_flush::print_flushed(&snapshot_flush::sync_filesystems(&points));
+        let mut stdout = std::io::stdout().lock();
+        let written = std::io::Write::write_all(&mut stdout, report.as_bytes())
+            .and_then(|()| std::io::Write::flush(&mut stdout));
+        std::process::exit(if written.is_ok() { 0 } else { 1 });
+    }
+
     // Snapshot network boundary one-shots are invoked by the host immediately
     // around the VMM pause/save/resume transaction. They must not start the
     // long-running agent a second time, and any failure must be visible in the
@@ -161,7 +179,26 @@ async fn main() {
             let args: Vec<String> = std::env::args().collect();
             Some(match snapshot_network::boundary_token(&args) {
                 Err(error) => Err(error),
+                // Refused before anything changes: this guest's agent took its container
+                // over and lacks the boot's state a restore needs (#2158).
+                Ok(_)
+                    if container::taken_over(std::path::Path::new(container::TAKEN_OVER_MARK)) =>
+                {
+                    Err(anyhow::anyhow!(
+                        "this guest's agent took its container over after the agent that \
+                         launched it died, and a snapshot of it would not restore correctly; \
+                         restart the VM to snapshot it"
+                    ))
+                }
                 Ok(token) => {
+                    // Read the files a restored clone execs into the page cache first, and
+                    // to the end, so the snapshot holds them and the gated period is not
+                    // longer for it (restore_warmup). It cannot fail the prepare.
+                    if let Err(error) =
+                        tokio::task::spawn_blocking(restore_warmup::warm_restore_files).await
+                    {
+                        eprintln!("[fc-agent] restore warm-up did not finish: {error}");
+                    }
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {
@@ -218,12 +255,15 @@ async fn main() {
     // They run podman (the container's GPU hook) as the container's user, whose
     // context the agent set up and recorded.
     let gpu_result = match one_shot.as_deref() {
+        // The host passes its create's token as the next argument.
         Some("--gpu-park") => Some(match container::restore_podman_cmd_prefix() {
-            Ok(()) => gpu_park::park().await.map(|_| ()),
+            Ok(()) => gpu_park::park(std::env::args().nth(2).as_deref())
+                .await
+                .map(|_| ()),
             Err(e) => Err(e),
         }),
         Some("--gpu-unpark") => Some(match container::restore_podman_cmd_prefix() {
-            Ok(()) => gpu_park::unpark_source().await,
+            Ok(()) => gpu_park::unpark_source(std::env::args().nth(2).as_deref()).await,
             Err(e) => Err(e),
         }),
         _ => None,
@@ -238,6 +278,10 @@ async fn main() {
         }
         return;
     }
+
+    // What systemd passed this agent (its descriptor store, where to notify it), taken out
+    // of the environment before anything starts a process that would inherit it (#2305).
+    fdstore::init();
 
     // Use a non-blocking writer for stderr so that log writes never block the
     // tokio runtime. Without this, heavy FUSE traffic generates thousands of
@@ -325,6 +369,30 @@ mod tests {
     /// restore is under way froze nothing: the freeze it would undo is the restore's
     /// (#2138). A resume that could not open the gate leaves the container frozen for the
     /// resume that does (#2142).
+    /// The prepare reads the restore's files through, and waits for that, before it calls the
+    /// network prepare: before the freeze, the gate and the cookie dump, and so before the
+    /// host pauses the VM, which it does only once the prepare has returned.
+    #[test]
+    fn the_restore_warm_up_finishes_before_the_prepare_closes_the_gate() {
+        let main = include_str!("main.rs");
+        let main = &main[..main.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let squeezed: String = main.split_whitespace().collect();
+        let prepare = squeezed
+            .find("Some(\"--prepare-snapshot-network\")=>{")
+            .expect("no prepare one-shot");
+        let arm = &squeezed[prepare..];
+        let warm = arm
+            .find("tokio::task::spawn_blocking(restore_warmup::warm_restore_files).await")
+            .expect("the prepare does not run the restore warm-up to the end");
+        let network = arm
+            .find("snapshot_network::prepare_snapshot_network(token,")
+            .expect("no network prepare");
+        assert!(
+            warm < network,
+            "warm-up at {warm}, network prepare at {network}"
+        );
+    }
+
     #[test]
     fn the_container_is_frozen_across_the_boundary_and_thawed_on_every_way_out() {
         let main = include_str!("main.rs");
@@ -488,7 +556,7 @@ mod tests {
     fn the_gpu_one_shots_take_the_agents_podman_prefix_first() {
         let source = include_str!("main.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
-        for one_shot in ["gpu_park::park()", "gpu_park::unpark_source()"] {
+        for one_shot in ["gpu_park::park(", "gpu_park::unpark_source("] {
             let call = code.find(one_shot).expect(one_shot);
             let arm = code[..call].rfind("Some(\"--gpu-").unwrap();
             assert!(

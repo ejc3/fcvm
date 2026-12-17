@@ -26,6 +26,10 @@ VM_EVIDENCE_MM_INTERVAL="${FCVM_MM_SAMPLE_INTERVAL_SECONDS:-1}"
 # Linux comm is limited to 15 bytes. `cloud-hypervisor` is therefore observed as
 # `cloud-hypervis`; the prefix intentionally covers both that and the full spelling.
 VM_SCAN_RE='^(firecracker|cloud-hypervis|fcvm)'
+# fcvm's btrfs commit request helper (src/storage/cleaner.rs) is not a VM: it waits up to
+# one btrfs commit interval (30 s, in D state) after a snapshot deletion or a VM teardown
+# and exits by itself.
+VM_SCAN_EXCLUDE_RE='^fcvm-btrfs-kick$'
 
 # vm_scan_all_threads <destination> <timeout_seconds> <tmp_prefix>
 #
@@ -95,7 +99,7 @@ vm_select_vm_groups() {
 	local live_groups=$3
 	local zombie_groups=$4
 
-	awk -F '\t' -v re="$VM_SCAN_RE" \
+	awk -F '\t' -v re="$VM_SCAN_RE" -v exclude="$VM_SCAN_EXCLUDE_RE" \
 		-v selected="$selected_threads" \
 		-v live_out="$live_groups" \
 		-v zombie_out="$zombie_groups" '
@@ -104,7 +108,7 @@ vm_select_vm_groups() {
 		{
 			rows[++count] = $0
 			tgid[count] = $1
-			if ($1 == $2 && $5 ~ re)
+			if ($1 == $2 && $5 ~ re && $5 !~ exclude)
 				target[$1] = 1
 			if ($4 !~ /^Z/)
 				live[$1] = 1

@@ -39,7 +39,7 @@ pub async fn supervise_with(
     on_ready: impl Fn() + Send + 'static,
     how: Supervision,
 ) {
-    let http = reqwest::Client::builder()
+    let http = crate::tls_provider::client_builder()
         .no_proxy()
         .build()
         .expect("an HTTP client");

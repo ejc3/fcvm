@@ -163,6 +163,16 @@ fn pool_has_room(total: u64, room: u64, clone_pages: u64, busy: u64) -> bool {
     (busy + 2) * clone_pages <= total && room >= clone_pages
 }
 
+/// Run an engine start so that a panic in it is an `Err` the module handles like a failed
+/// start (the engine is tried again after `ENGINE_RETRY`), not a start that sends nothing.
+async fn guarded_start<T>(start: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(start).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("the engine start panicked")),
+    }
+}
+
 /// Workers of the fcvm side for `most` renders in flight: half as many again, and two more,
 /// because a clone's teardown outlasts its answer and the next clone starts meanwhile.
 fn fcvm_workers(most: u32) -> u32 {
@@ -184,6 +194,13 @@ fn pool_cap(total: u64, clone_pages: u64) -> u32 {
     most
 }
 
+/// The pages the module may plan its side on at its start. Nothing of the module's own holds
+/// any then, so the pages the kernel reports free and unreserved are all it can have; pages
+/// another process holds are not counted in them, though `HugePages_Total` counts them.
+fn startup_pool(total: u64, room: u64) -> u64 {
+    total.min(room)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))
@@ -200,54 +217,97 @@ pub struct Bounds {
     pub failed_clone_logs: usize,
 }
 
+/// What makes a records file.
+type Opener = Box<dyn FnMut(&Path) -> std::io::Result<std::fs::File> + Send>;
+
 /// A records file of JSON lines. With a limit, a line that would take it past the limit
 /// first renames it to `<name>.1` (replacing the one before) and starts a new one, so the file
 /// and its previous one hold at most twice the limit and a reader sees whole lines.
 struct Records {
     path: PathBuf,
-    out: std::io::BufWriter<std::fs::File>,
+    /// `None` after a rotation whose new file could not be made: lines are dropped, not
+    /// written to the renamed file, until a later line's rotation makes one.
+    out: Option<std::io::BufWriter<std::fs::File>>,
     written: u64,
     limit: Option<u64>,
+    /// Makes the file at `path` (a failure to is a test's).
+    open: Opener,
+    /// Lines dropped while no file is open, reported when a file is made again.
+    dropped: u64,
+    /// A rotation has failed and none has worked since: the warning is given once.
+    failing: bool,
+    /// Warnings given for failed rotations (one a streak).
+    warned: u64,
 }
 
 impl Records {
     fn create(path: PathBuf, limit: Option<u64>) -> std::io::Result<Self> {
-        let out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        let out = Some(std::io::BufWriter::new(std::fs::File::create(&path)?));
         Ok(Records {
             path,
             out,
             written: 0,
             limit,
+            open: Box::new(|path| std::fs::File::create(path)),
+            dropped: 0,
+            failing: false,
+            warned: 0,
         })
     }
 
     fn line(&mut self, line: &str) {
         let size = line.len() as u64 + 1;
-        if self
-            .limit
-            .is_some_and(|limit| self.written > 0 && self.written + size > limit)
+        if self.out.is_none()
+            || self
+                .limit
+                .is_some_and(|limit| self.written > 0 && self.written + size > limit)
         {
-            if let Err(e) = self.rotate() {
-                tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
+            match self.rotate() {
+                Ok(()) if self.dropped > 0 => {
+                    self.failing = false;
+                    tracing::warn!(target: "renders", "{} records again; {} lines were dropped", self.path.display(), self.dropped);
+                    self.dropped = 0;
+                }
+                Ok(()) => self.failing = false,
+                // One warning for a failure that goes on (a full disk would otherwise log
+                // one for every line), and the count when it ends.
+                Err(e) if !self.failing => {
+                    self.failing = true;
+                    self.warned += 1;
+                    tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
+                }
+                Err(_) => {}
             }
         }
-        if writeln!(self.out, "{line}").is_ok() {
-            self.written += size;
+        if let Some(out) = self.out.as_mut() {
+            if writeln!(out, "{line}").is_ok() {
+                self.written += size;
+            }
+        } else {
+            self.dropped += 1;
         }
     }
 
+    /// Rename the file to `<name>.1` and open a new one with `open`. When the new file
+    /// cannot be made the old handle is dropped, so nothing more is written to the renamed
+    /// file (which would grow past the limit), and the next line tries again.
     fn rotate(&mut self) -> std::io::Result<()> {
-        self.out.flush()?;
-        let mut previous = self.path.clone().into_os_string();
-        previous.push(".1");
-        std::fs::rename(&self.path, previous)?;
-        self.out = std::io::BufWriter::new(std::fs::File::create(&self.path)?);
+        if let Some(out) = self.out.as_mut() {
+            out.flush()?;
+            let mut previous = self.path.clone().into_os_string();
+            previous.push(".1");
+            std::fs::rename(&self.path, previous)?;
+            self.out = None;
+        }
         self.written = 0;
+        self.out = Some(std::io::BufWriter::new((self.open)(&self.path)?));
         Ok(())
     }
 
     fn flush(&mut self) {
-        let _ = self.out.flush();
+        if let Some(out) = self.out.as_mut() {
+            let _ = out.flush();
+        }
     }
 }
 
@@ -277,7 +337,7 @@ fn prune_clone_logs(
             (age >= settled).then(|| (modified, e.path()))
         })
         .collect();
-    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    logs.sort_by_key(|b| std::cmp::Reverse(b.0));
     logs.iter()
         .skip(keep)
         .filter(|(_, path)| std::fs::remove_file(path).is_ok())
@@ -316,15 +376,73 @@ impl Status {
 
 fn log_file(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
     let path = dir.join(name);
-    let file =
-        std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    let file = log_options(true)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
     Ok((path, file))
 }
+
+/// How a log is opened: every write lands at the end of the file, so a log cut down while its
+/// process runs ([`bound_log`]) is not followed by a hole of zeros where the process's
+/// offset used to be. `begin` empties the file first.
+fn log_options(begin: bool) -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .create(true)
+        .write(true)
+        .truncate(begin)
+        .custom_flags(libc::O_APPEND);
+    options
+}
+
+/// What a log may hold while a process writes it, and what it is cut down to.
+const LOG_LIMIT: u64 = 64 * 1024 * 1024;
+const LOG_KEPT: u64 = 8 * 1024 * 1024;
+
+/// Cut a log that passed `limit` down to about its last `kept` bytes, from the start of a line
+/// (of a character, when the tail holds no line start). The process writing it (the log is
+/// opened by [`log_options`]) goes on at the new end. What it writes between the read of the
+/// tail and the cut is lost, and what it writes between the cut and the tail's write comes
+/// before the tail. Returns whether a cut was made.
+fn bound_log(path: &Path, limit: u64, kept: u64) -> std::io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() <= limit {
+        return Ok(false);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let kept = kept.min(len);
+    let mut tail = vec![0u8; kept as usize];
+    file.read_exact_at(&mut tail, len - kept)?;
+    // A line start, unless the line is the whole tail; then past the bytes of a split character.
+    let from = match tail.iter().position(|b| *b == b'\n') {
+        Some(n) if n + 1 < tail.len() => n + 1,
+        _ => tail.iter().take_while(|b| **b & 0xC0 == 0x80).count(),
+    };
+    let tail = &tail[from..];
+    file.set_len(0)?;
+    // Appended, so what the process wrote since the cut is not written over.
+    log_options(false).open(path)?.write_all(tail)?;
+    Ok(true)
+}
+
+/// The reclaim scope of this module's run directory ([`reap::scope_of`]), set once at the
+/// start and given to every process the module starts.
+static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Start `cmd` in the cgroup at `join`, its output in `log`. It is killed when its handle
 /// is dropped; what it started itself is the cgroup's and the reaper's to end.
 fn spawn_in(join: &Join, mut cmd: std::process::Command, log: std::fs::File) -> Result<Child> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    if let Some(scope) = SCOPE.get() {
+        cmd.env(crate::reclaim::SCOPE_ENV, scope);
+    }
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -336,7 +454,7 @@ fn spawn_in(join: &Join, mut cmd: std::process::Command, log: std::fs::File) -> 
 }
 
 fn tail(path: &Path) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
     let lines: Vec<&str> = text.lines().rev().take(6).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
 }
@@ -352,7 +470,7 @@ async fn wait_for_line(
 ) -> Result<()> {
     let until = Instant::now() + deadline;
     loop {
-        if std::fs::read_to_string(log).is_ok_and(|t| t.contains(needle)) {
+        if std::fs::read(log).is_ok_and(|t| String::from_utf8_lossy(&t).contains(needle)) {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
@@ -584,14 +702,64 @@ fn engine_needs_a_start(
 /// How long after a failed start an engine is tried again.
 const ENGINE_RETRY: Duration = Duration::from_secs(5);
 
+/// The least time between one worker's start and the next start of its slot: a worker that
+/// exits at once (a missing module, a bad viewport) would otherwise be started again as fast
+/// as it exits.
+const WORKER_RESPAWN_PACE: Duration = Duration::from_secs(5);
+
+/// What a worker log may hold before a started-again worker begins a new one.
+const WORKER_LOG_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// How much longer a slot waits before its worker is started again, given how long the last
+/// one lived.
+fn respawn_wait(lived: Duration) -> Duration {
+    WORKER_RESPAWN_PACE.saturating_sub(lived)
+}
+
+/// Whether a slot waiting to be filled is due at `now`.
+fn respawn_is_due(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|t| t <= now)
+}
+
+/// A worker's log. The first worker of a slot in a run (`keep` none) begins a new one; a
+/// worker started again keeps the one before it wrote (what shows why it exited), until the
+/// file passes `keep` bytes.
+fn worker_log(dir: &Path, name: &str, keep: Option<u64>) -> Result<std::fs::File> {
+    let path = dir.join(name);
+    let big = keep.is_none_or(|limit| std::fs::metadata(&path).is_ok_and(|m| m.len() > limit));
+    log_options(big)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))
+}
+
 /// A job a worker carries.
 struct Job {
     seq: u64,
     page: usize,
     level: u32,
+    epoch: u64,
     /// Whether the wall was told its answer (an fcvm worker says so before its teardown).
     answered: bool,
+    /// When the wall was told (ms), which is what the job's record is stamped with.
+    answered_at: Option<u64>,
     inject: Option<String>,
+}
+
+impl Job {
+    /// The record's time: the answer's, or `now` for a job that was never answered.
+    fn recorded_at(&self, now: u64) -> u64 {
+        self.answered_at.unwrap_or(now)
+    }
+}
+
+/// Whether a worker's output line is its ready line, `{"ready": true, ...}`.
+fn is_ready_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|row| row["ready"] == json!(true))
+}
+
+/// Why a worker's row says a clone outlived its teardown, if it does.
+fn survivor_of(row: &Value) -> Option<String> {
+    (row["survived"] == json!(true)).then(|| row["error"].as_str().unwrap_or("unknown").to_string())
 }
 
 struct Worker {
@@ -599,6 +767,11 @@ struct Worker {
     stdin: Option<ChildStdin>,
     ready: bool,
     job: Option<Job>,
+    /// When it was started.
+    started: Instant,
+    /// A slot with no worker: when a new one is started (a worker that exited soon after its
+    /// start, or a start that failed).
+    respawn_at: Option<Instant>,
 }
 
 enum Event {
@@ -641,9 +814,14 @@ fn spawn_worker(
     index: usize,
     join: &Join,
     tx: &mpsc::UnboundedSender<Event>,
+    again: bool,
 ) -> Result<Worker> {
     let name = SIDES[side];
-    let (_, log) = log_file(&spec.logs, &format!("worker-{name}-{index}.log"))?;
+    let log = worker_log(
+        &spec.logs,
+        &format!("worker-{name}-{index}.log"),
+        again.then_some(WORKER_LOG_LIMIT),
+    )?;
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(spec.bench.join("renders_worker.py"))
         .args(["--side", name, "--index", &index.to_string()])
@@ -668,6 +846,9 @@ fn spawn_worker(
             .arg("--cgroup-procs")
             .arg(procs);
     }
+    if let Some(scope) = SCOPE.get() {
+        cmd.env(crate::reclaim::SCOPE_ENV, scope);
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
     join.confine(&mut cmd);
     let mut child = tokio::process::Command::from(cmd)
@@ -691,6 +872,8 @@ fn spawn_worker(
         stdin,
         ready: false,
         job: None,
+        started: Instant::now(),
+        respawn_at: None,
     })
 }
 
@@ -702,6 +885,8 @@ struct Side {
     /// Renders whose answer is not in hand.
     in_flight: u32,
     level: u32,
+    /// The wall's search epoch for the side, read with the level.
+    epoch: u64,
     cursor: usize,
     seq: u64,
     /// Times a clone was not started because the 2 MiB pool had no room for it.
@@ -720,6 +905,8 @@ struct Module {
     sides: Vec<Side>,
     engines: Vec<Engine>,
     engine_spec: Option<EngineSpec>,
+    /// A pass over the logs ([`Module::bound_logs`]) is running.
+    bounding: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recycle_bytes: u64,
     recycles: u64,
     recycle_ms: Vec<f64>,
@@ -763,6 +950,9 @@ struct Module {
     frames_serving: Arc<std::sync::atomic::AtomicBool>,
     /// The frame socket's plain listener as a URL, for the reports.
     frame_url: Option<String>,
+    /// Set when a worker reported a clone that outlived its teardown: no render starts
+    /// after it, and the run ends and fails once its records are written.
+    survivor: Option<String>,
 }
 
 /// What a render's answering line says of its screenshot.
@@ -866,13 +1056,16 @@ impl Module {
         // Kept, so the module can end every start that is under way before it lets its
         // reaper go: a start that ran on would put a process into a cgroup being removed.
         self.starting.spawn(async move {
-            let result = spec.recycle(index, join, old).await;
+            let result = guarded_start(spec.recycle(index, join, old)).await;
             let _ = tx.send(Event::Engine { index, result });
         });
     }
 
     /// Start renders on `side` until it has its level in flight or no worker can take one.
     async fn dispatch(&mut self, side: usize) {
+        if self.survivor.is_some() {
+            return;
+        }
         while self.sides[side].in_flight < self.sides[side].level {
             if self.sides[side]
                 .wait_until
@@ -893,7 +1086,9 @@ impl Module {
                 seq: s.seq,
                 page,
                 level: s.level,
+                epoch: s.epoch,
                 answered: false,
+                answered_at: None,
                 inject,
             };
             let mut line = json!({
@@ -937,7 +1132,9 @@ impl Module {
             return;
         };
         job.answered = true;
-        let (page, level, seq) = (job.page, job.level, job.seq);
+        let (page, level, seq, epoch) = (job.page, job.level, job.seq, job.epoch);
+        let at = now_ms();
+        job.answered_at = Some(at);
         s.in_flight = s.in_flight.saturating_sub(1);
         if ok {
             s.failed_in_a_row = 0;
@@ -947,7 +1144,6 @@ impl Module {
                 s.wait_until = Some(Instant::now() + WAIT_AFTER_FAILURES);
             }
         }
-        let at = now_ms();
         let error = (!ok).then(|| error.unwrap_or_else(|| "failed".to_string()));
         self.wall.render(&Completed {
             side,
@@ -955,6 +1151,7 @@ impl Module {
             at,
             ms,
             level,
+            epoch,
             error: error.clone(),
         });
         let Some(cell) = &self.frames else {
@@ -981,7 +1178,7 @@ impl Module {
     fn record(&mut self, side: usize, job: &Job, row: &Value) {
         let line = json!({
             "side": SIDES[side], "seq": job.seq, "page": self.pages[job.page].id,
-            "level": job.level, "at": now_ms(), "ok": row["ok"], "ms": row["ms"],
+            "level": job.level, "at": job.recorded_at(now_ms()), "ok": row["ok"], "ms": row["ms"],
             "cpu_ms": row["cpu_ms"], "sha256": row["sha256"], "bytes": row["bytes"],
             "stage": row["stage"], "error": row["error"], "inject_sha256": job.inject,
             "detail": row["detail"],
@@ -1001,6 +1198,10 @@ impl Module {
             if self.sides[side].workers[index].job.as_ref().map(|j| j.seq) != seq {
                 tracing::warn!(target: "renders", side = SIDES[side], index, "a row for no job: {line}");
                 return;
+            }
+            if let Some(error) = survivor_of(&row) {
+                tracing::error!(target: "renders", side = SIDES[side], index, "a clone survived teardown: {error}");
+                self.survivor.get_or_insert(error);
             }
             let ok = row["ok"] == json!(true);
             if side == KITE && row["answered"] != json!(true) {
@@ -1046,13 +1247,33 @@ impl Module {
         let s = &mut self.sides[side];
         let status = s.workers[index].child.try_wait().ok().flatten();
         tracing::warn!(target: "renders", side = SIDES[side], index, ?status, "a worker exited");
-        s.respawns += 1;
-        match spawn_worker(&s.spec, side, index, &s.drivers, &self.tx) {
-            Ok(w) => s.workers[index] = w,
-            Err(e) => {
-                tracing::error!(target: "renders", side = SIDES[side], index, "no new worker: {e:#}");
-                s.workers[index].ready = false;
-                s.workers[index].stdin = None;
+        // The old worker's handle stays until the slot has a new one.
+        s.workers[index].ready = false;
+        s.workers[index].stdin = None;
+        let wait = respawn_wait(s.workers[index].started.elapsed());
+        s.workers[index].respawn_at = Some(Instant::now() + wait);
+        if wait.is_zero() {
+            self.respawn_due(side);
+        }
+    }
+
+    /// Start a worker in each slot of `side` whose wait is over. A start that fails is tried
+    /// again after the pace, so the slot is not left without a worker for the run.
+    fn respawn_due(&mut self, side: usize) {
+        let s = &mut self.sides[side];
+        for index in 0..s.workers.len() {
+            if !respawn_is_due(s.workers[index].respawn_at, Instant::now()) {
+                continue;
+            }
+            match spawn_worker(&s.spec, side, index, &s.drivers, &self.tx, true) {
+                Ok(w) => {
+                    s.respawns += 1;
+                    s.workers[index] = w;
+                }
+                Err(e) => {
+                    tracing::error!(target: "renders", side = SIDES[side], index, "no new worker: {e:#}");
+                    s.workers[index].respawn_at = Some(Instant::now() + WORKER_RESPAWN_PACE);
+                }
             }
         }
     }
@@ -1091,10 +1312,50 @@ impl Module {
         self.dispatch(KITE).await;
     }
 
+    /// Cut down the module's own logs (`logs/*.log`) that a running process has grown past
+    /// [`LOG_LIMIT`], on a blocking thread and one pass at a time. A directory of the logs is
+    /// read, not one that grows with the clones: their logs are in `clones/`.
+    fn bound_logs(&self) {
+        if self
+            .bounding
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let dir = self.sides[0].spec.logs.clone();
+        let flag = self.bounding.clone();
+        tokio::task::spawn_blocking(move || {
+            // cleared on a panic too, or the logs would never be bounded again
+            struct Pass(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Pass {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _pass = Pass(flag);
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "log") {
+                    continue;
+                }
+                match bound_log(&path, LOG_LIMIT, LOG_KEPT) {
+                    Ok(true) => {
+                        tracing::warn!(target: "renders", log = %path.display(), "cut a log down to its last {LOG_KEPT} bytes")
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(target: "renders", log = %path.display(), "cannot bound a log: {e}")
+                    }
+                }
+            }
+        });
+    }
+
     /// Once a second: read each side's counters, let the wall decide the levels, and write
     /// a sample.
     async fn tick(&mut self) {
         let now = now_ms();
+        self.bound_logs();
         let mut pressure = [None; 2];
         let mut sample = json!({"at": now});
         for side in 0..2 {
@@ -1113,6 +1374,9 @@ impl Module {
                 "busy_workers": s.workers.iter().filter(|w| w.job.is_some()).count(),
                 "pool_waits": s.pool_waits, "respawns": s.respawns,
             });
+        }
+        for side in 0..2 {
+            self.respawn_due(side);
         }
         // An engine that died, or whose renders keep failing, is started again.
         for index in 0..self.engines.len() {
@@ -1139,6 +1403,10 @@ impl Module {
         };
         for (side, level) in levels.iter().enumerate() {
             self.sides[side].level = (*level).min(self.sides[side].workers.len() as u32);
+        }
+        let epochs = self.wall.epochs();
+        for (side, epoch) in epochs.iter().enumerate() {
+            self.sides[side].epoch = *epoch;
         }
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let (pool, room) = hugepages(&meminfo);
@@ -1302,6 +1570,30 @@ fn setup_values(given: &[String]) -> Result<[BTreeMap<String, String>; 2]> {
 /// the most it may run (what was asked for, lowered to what the 2 MiB pool carries for the
 /// fcvm side). Held levels are reported as run, so one the side would be kept below is
 /// refused.
+/// The viewport as the drivers parse it (`cdpdrive.parse_viewport`): empty, or
+/// WIDTHxHEIGHT with each 1 to 10000.
+fn viewport_refusal(viewport: &str) -> Option<String> {
+    if viewport.is_empty() {
+        return None;
+    }
+    let size = viewport.split_once('x').and_then(|(w, h)| {
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        (digits(w) && digits(h)).then(|| (w.parse::<u64>().ok(), h.parse::<u64>().ok()))
+    });
+    match size {
+        Some((Some(w), Some(h))) if (1..=10_000).contains(&w) && (1..=10_000).contains(&h) => None,
+        Some(_) => Some(format!("--viewport {viewport:?} is out of range")),
+        None => Some(format!("--viewport wants WIDTHxHEIGHT, got {viewport:?}")),
+    }
+}
+
+/// What a caller got wrong, refused before anything is started: a viewport the drivers
+/// would refuse, and held levels above the most a side was given. The 2 MiB pool can lower
+/// the fcvm side's most later; that is checked again once it is known.
+fn input_refusal(viewport: &str, fixed: Option<[u32; 2]>, most: [u32; 2]) -> Option<String> {
+    viewport_refusal(viewport).or_else(|| fixed.and_then(|f| fixed_levels_refusal(f, most)))
+}
+
 fn fixed_levels_refusal(fixed: [u32; 2], most: [u32; 2]) -> Option<String> {
     (0..2).find(|&side| fixed[side] > most[side]).map(|side| {
         format!(
@@ -1625,6 +1917,9 @@ pub async fn session(
         Some(_) => bail!("--levels takes two numbers"),
         None => None,
     };
+    if let Some(refusal) = input_refusal(&args.viewport, fixed, [args.max_fcvm, args.max_engines]) {
+        bail!(refusal);
+    }
     let pages: Vec<RendersPage> = args
         .urls
         .iter()
@@ -1644,6 +1939,8 @@ pub async fn session(
     };
     // One module per run directory, and never a directory that is someone else's.
     let lock = reap::RunLock::take(&args.run_dir)?;
+    // After the lock: it makes the run directory's parent, which the scope resolves.
+    let _ = SCOPE.set(reap::scope_of(&args.run_dir));
     lock.usable(&args.run_dir)?;
     // What a module that lost its host left, before anything is made.
     let left = reap::sweep(&target).await;
@@ -1653,9 +1950,9 @@ pub async fn session(
     );
     // The path is this run's from here; the sweep that removes its directory ends that.
     lock.claim(&args.run_dir)?;
-    std::fs::create_dir_all(&args.out)?;
+    crate::paths::ensure_dir(&args.out)?;
     let logs = args.out.join("logs");
-    std::fs::create_dir_all(logs.join("clones"))?;
+    crate::paths::ensure_dir(logs.join("clones"))?;
     let reaper = reap::Reaper::start(exe, &target, Some(&args.out.join("teardown.json")), &lock)?;
     // Nothing is made before this line but the records' directory, and from it on the
     // reaper removes what is.
@@ -1800,7 +2097,12 @@ async fn run(
                 }
             }
             event = rx.recv() => match event {
-                Some(event) => module.handle(event).await,
+                Some(event) => {
+                    module.handle(event).await;
+                    if module.survivor.is_some() {
+                        break "a clone that survived teardown";
+                    }
+                }
                 None => break "no worker left",
             },
             _ = every.tick() => {
@@ -1839,6 +2141,9 @@ async fn run(
     module.samples.flush();
     module.write_report("report.json");
     module.write_report("summary.json");
+    if let Some(error) = &module.survivor {
+        bail!("a clone survived teardown ({error}); the run is ended and its measurements after it are not valid");
+    }
     Ok(())
 }
 
@@ -1892,7 +2197,7 @@ async fn start(
 ) -> Result<Started> {
     let [cpus_fcvm, cpus_engines, cpus_harness] = cpus;
     let run_dir = &args.run_dir;
-    std::fs::create_dir_all(run_dir)?;
+    crate::paths::ensure_dir(run_dir)?;
 
     // The cgroups. Memory is counted for each side and each engine.
     unit.enable("memory").map_err(anyhow::Error::msg)?;
@@ -1939,7 +2244,7 @@ async fn start(
     for side in 0..2 {
         let name = SIDES[side];
         let certs = run_dir.join(format!("certs-{name}"));
-        std::fs::create_dir_all(&certs)?;
+        crate::paths::ensure_dir(&certs)?;
         let inject = run_dir.join(format!("inject-{name}.html"));
         std::fs::write(&inject, "")?;
         let join = replay_groups[side].join(None).map_err(anyhow::Error::msg)?;
@@ -2036,7 +2341,9 @@ async fn start(
             if clone_pages > 0 { "2 MiB" } else { "4 KiB" }.into(),
         );
         fcvm_setup.insert("kernel".into(), release.to_string());
-        let (pool, _) = hugepages(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+        let (total, room) =
+            hugepages(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+        let pool = startup_pool(total, room);
         let carries = pool_cap(pool, clone_pages);
         anyhow::ensure!(
             carries >= 1,
@@ -2114,7 +2421,7 @@ async fn start(
         let dist = std::fs::canonicalize(&dist)
             .with_context(|| format!("the bundle {}", dist.display()))?;
         let ns = run_dir.join("ns");
-        std::fs::create_dir_all(&ns)?;
+        crate::paths::ensure_dir(&ns)?;
         let mut hosts = String::from("127.0.0.1 localhost\n::1 localhost\n");
         for host in corpus_hosts(&args.corpus)? {
             hosts.push_str(&format!("{} {host}\n", addrs[KITE]));
@@ -2214,7 +2521,7 @@ async fn start(
         });
         let mut workers = Vec::new();
         for index in 0..counts[side] as usize {
-            workers.push(spawn_worker(&spec, side, index, &drivers, &tx)?);
+            workers.push(spawn_worker(&spec, side, index, &drivers, &tx, false)?);
         }
         sides.push(Side {
             group,
@@ -2223,6 +2530,7 @@ async fn start(
             workers,
             in_flight: 0,
             level: 0,
+            epoch: 0,
             cursor: 0,
             seq: 0,
             pool_waits: 0,
@@ -2241,10 +2549,7 @@ async fn start(
             .await
             .map_err(|_| anyhow::anyhow!("{waiting} workers were not ready within 120 s"))?;
         match event {
-            Some(Event::Line { side, index, line })
-                if serde_json::from_str::<Value>(&line)
-                    .is_ok_and(|row| row["ready"] == json!(true)) =>
-            {
+            Some(Event::Line { side, index, line }) if is_ready_line(&line) => {
                 sides[side].workers[index].ready = true;
                 waiting -= 1;
             }
@@ -2272,6 +2577,13 @@ async fn start(
     }
     wall.cap(FCVM, max_fcvm.max(1));
     wall.cap(KITE, args.max_engines.max(1));
+    // A side left out (`--max-fcvm 0`, `--max-engines 0`) has no level to report.
+    if !want_fcvm {
+        wall.off(FCVM);
+    }
+    if args.max_engines == 0 {
+        wall.off(KITE);
+    }
     let viewport = ("viewport".to_string(), args.viewport.clone());
     fcvm_setup.insert(viewport.0.clone(), viewport.1.clone());
     kite_setup.insert(viewport.0, viewport.1);
@@ -2303,6 +2615,7 @@ async fn start(
         sides,
         engines,
         engine_spec,
+        bounding: Default::default(),
         recycle_bytes: args.recycle_mib * 1024 * 1024,
         recycles: 0,
         recycle_ms: Vec::new(),
@@ -2337,6 +2650,7 @@ async fn start(
         frames_restarts: Arc::new(AtomicU64::new(0)),
         frames_serving: Default::default(),
         frame_url: frame_url(args),
+        survivor: None,
     };
     Ok(Started {
         module,
@@ -2648,6 +2962,46 @@ mod tests {
         }
     }
 
+    /// A viewport the drivers refuse and held levels above what the arguments allow are
+    /// refused before anything is started: before the start's sweep, the reaper and `run`,
+    /// which makes the cgroups, the replays and the snapshot (#2148). They were refused only once the engines were up.
+    #[test]
+    fn a_callers_error_is_refused_before_anything_is_started() {
+        assert_eq!(input_refusal("1280x720", Some([16, 36]), [40, 48]), None);
+        assert_eq!(input_refusal("", None, [40, 48]), None);
+        for bad in [
+            "1280-720",
+            "x720",
+            "1280x",
+            "0x720",
+            "1280x10001",
+            "１２x3",
+            "12x3x4",
+        ] {
+            let refused = input_refusal(bad, None, [40, 48]).unwrap_or_default();
+            assert!(refused.starts_with("--viewport"), "{bad:?}: {refused:?}");
+        }
+        let refused = input_refusal("1280x720", Some([41, 36]), [40, 48]).unwrap();
+        assert!(refused.contains("fcvm side for 41"), "{refused}");
+        let source = include_str!("mod.rs");
+        let body = &source[source.find("pub async fn session(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let refuse = body
+            .find("input_refusal(&args.viewport")
+            .expect("session checks its inputs");
+        for later in [
+            "reap::Target {",
+            "reap::sweep(",
+            "reap::Reaper::start(",
+            "let outcome = run(",
+        ] {
+            let at = body
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} not in session"));
+            assert!(refuse < at, "the input check comes after {later}");
+        }
+    }
+
     #[test]
     fn held_levels_above_what_a_side_may_run_are_refused() {
         assert_eq!(fixed_levels_refusal([16, 36], [16, 48]), None);
@@ -2780,6 +3134,15 @@ mod tests {
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's
     /// claim with its directory) and before the reaper and anything made in the directory.
+    /// The scope resolves the run directory's parent, which the lock makes (#2564).
+    #[test]
+    fn the_scope_is_taken_after_the_run_lock() {
+        let src = include_str!("mod.rs");
+        let at = |needle: &str| src.find(needle).unwrap();
+        assert!(at("reap::RunLock::take(&args.run_dir)?") < at("SCOPE.set(reap::scope_of("));
+        assert!(at("SCOPE.set(reap::scope_of(") < at("reap::sweep(&target).await"));
+    }
+
     #[test]
     fn the_run_directory_is_claimed_between_the_sweep_and_the_reaper() {
         let source = include_str!("mod.rs");
@@ -2794,6 +3157,9 @@ mod tests {
         let claimed = at("lock.claim(&args.run_dir)?;");
         let reaper = at("reap::Reaper::start(");
         assert!(usable < swept && swept < claimed && claimed < reaper);
+        // and before anything is made in the records' directory, which may sit in the path
+        let made = at("crate::paths::ensure_dir(&args.out)?;");
+        assert!(claimed < made && made < reaper);
     }
 
     fn two_pages() -> Vec<RendersPage> {
@@ -2840,6 +3206,7 @@ mod tests {
                 at,
                 ms: 300.0,
                 level: 1,
+                epoch: 0,
                 error: None,
             });
         }
@@ -2927,6 +3294,75 @@ mod tests {
             let report = wall.report(3_000, None, None);
             assert_eq!(report.sides["fcvm"].search.in_flight, 0);
         }
+    }
+
+    /// A render's record carries the time its answer was given, not the time the worker's
+    /// final row arrived after teardown (renders_analyze.py selects scored renders by it).
+    #[test]
+    fn a_record_is_stamped_with_the_answer_time_not_the_teardown_time() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let record = &source[source.find("    fn record(&mut self").unwrap()..];
+        let record = &record[..record.find("\n    }\n").unwrap()];
+        assert!(record.contains("job.recorded_at(now_ms())"), "{record}");
+        assert!(!record.contains("\"at\": now_ms()"), "{record}");
+        let answer = &source[source.find("    fn answer(").unwrap()..];
+        let answer = &answer[..answer.find("\n    }\n").unwrap()];
+        assert!(answer.contains("job.answered_at = Some(at)"), "{answer}");
+        let mut job = Job {
+            seq: 1,
+            page: 0,
+            level: 1,
+            epoch: 0,
+            answered: false,
+            answered_at: None,
+            inject: None,
+        };
+        assert_eq!(
+            job.recorded_at(99),
+            99,
+            "a job never answered is stamped when recorded"
+        );
+        job.answered_at = Some(5);
+        assert_eq!(job.recorded_at(99), 5);
+    }
+
+    /// A clone that survived teardown ends the run: the module stops and reaps it, rather
+    /// than respawning the worker and measuring on beside a clone still in the cgroup.
+    #[test]
+    fn a_survivor_of_teardown_stops_the_module() {
+        assert_eq!(
+            survivor_of(&json!({"ok": false, "survived": true, "error": "RuntimeError: x"})),
+            Some("RuntimeError: x".to_string())
+        );
+        assert_eq!(
+            survivor_of(&json!({"ok": false, "survived": true})),
+            Some("unknown".to_string())
+        );
+        assert_eq!(survivor_of(&json!({"ok": false, "survived": false})), None);
+        assert_eq!(survivor_of(&json!({"ok": true})), None);
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let dispatch = &source[source.find("    async fn dispatch(&mut self").unwrap()..];
+        let dispatch = &dispatch[..dispatch.find("\n    }\n").unwrap()];
+        assert!(
+            dispatch.contains("self.survivor.is_some()"),
+            "no job after a survivor"
+        );
+        let run = &source[source.find("async fn run(").unwrap()..];
+        let loop_end = run.find("module.starting.shutdown().await;").unwrap();
+        assert!(
+            run[..loop_end].contains("module.survivor.is_some()"),
+            "the loop ends on it"
+        );
+        let flushed = run.find("module.write_report(\"summary.json\");").unwrap();
+        let failed = run
+            .find("a clone survived teardown")
+            .expect("the run fails");
+        assert!(
+            flushed < failed,
+            "records and the report are written before the run fails"
+        );
     }
 
     /// A start is ended by an order to stop or by the end of the agent's connection, and by
@@ -3200,6 +3636,220 @@ mod tests {
         let none = run.find("        None\n    };").unwrap();
         assert!(guard < term && term < none);
         assert_eq!(source.matches("SignalKind::terminate()").count(), 1);
+    }
+
+    /// A worker that exits at once is not started again at once, a failed start is tried again,
+    /// and the log of the worker before it is kept.
+    #[test]
+    fn a_worker_that_exits_at_once_is_started_again_after_the_pace() {
+        assert_eq!(respawn_wait(Duration::ZERO), WORKER_RESPAWN_PACE);
+        assert_eq!(
+            respawn_wait(Duration::from_secs(2)),
+            WORKER_RESPAWN_PACE - Duration::from_secs(2)
+        );
+        assert_eq!(respawn_wait(WORKER_RESPAWN_PACE * 3), Duration::ZERO);
+        let now = Instant::now();
+        assert!(!respawn_is_due(None, now));
+        assert!(!respawn_is_due(Some(now + Duration::from_secs(1)), now));
+        assert!(respawn_is_due(Some(now), now));
+        let source = include_str!("mod.rs");
+        let gone = &source[source.find("    async fn gone(&mut self").unwrap()..];
+        let gone = &gone[..gone.find("    fn respawn_due").unwrap()];
+        assert!(gone.contains("respawn_wait("), "gone() waits out the pace");
+        assert!(
+            !gone.contains("spawn_worker("),
+            "gone() starts nothing itself"
+        );
+        let due = &source[source.find("    fn respawn_due").unwrap()..];
+        let due = &due[..due.find("    async fn engine(").unwrap()];
+        assert!(
+            due.contains("respawn_at = Some(Instant::now() + WORKER_RESPAWN_PACE)"),
+            "a failed start is tried again"
+        );
+        assert!(
+            due.contains("respawn_is_due(") && due.contains("&self.tx, true)"),
+            "a started-again worker appends to its log, on the pace"
+        );
+        assert!(
+            due.contains("Ok(w) => {\n                    s.respawns += 1;")
+                && source[..source.find("#[cfg(test)]").unwrap()]
+                    .matches("s.respawns += 1")
+                    .count()
+                    == 1,
+            "respawns counts started workers, not attempts"
+        );
+        assert!(
+            due.contains(
+                "if !respawn_is_due(s.workers[index].respawn_at, Instant::now()) {\n                continue;"
+            ),
+            "a slot is filled only when it is due"
+        );
+        let first = &source[source.find("workers.push(spawn_worker(").unwrap()..];
+        assert!(
+            first.starts_with(
+                "workers.push(spawn_worker(&spec, side, index, &drivers, &tx, false)?)"
+            ),
+            "a run's first worker begins a new log"
+        );
+        let tick = &source[source.find("    async fn tick(&mut self").unwrap()..];
+        assert!(tick[..tick.find("self.wall.step(").unwrap()].contains("respawn_due("));
+    }
+
+    #[test]
+    fn a_started_again_workers_log_keeps_what_the_one_before_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-fcvm-0.log");
+        for line in ["first death\n", "second death\n"] {
+            let mut f = worker_log(dir.path(), "worker-fcvm-0.log", Some(1024)).unwrap();
+            f.write_all(line.as_bytes()).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first death\nsecond death\n"
+        );
+        // past its limit the next worker begins a new one
+        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", Some(5)).unwrap();
+        f.write_all(b"third\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+        // the first worker of a slot in a later run does not meet the last run's log
+        f.write_all(b"more\n").unwrap();
+        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", None).unwrap();
+        f.write_all(b"fresh\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn a_log_a_process_keeps_writing_is_cut_down_and_its_writes_follow_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut log) = log_file(dir.path(), "engine-0.log").unwrap();
+        log.write_all(&[b'a'; 4096]).unwrap();
+        log.write_all(b"\nthe last line\n").unwrap();
+        assert!(!bound_log(&path, 1 << 20, 1024).unwrap(), "under its limit");
+        assert!(bound_log(&path, 1024, 100).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"the last line\n");
+        log.write_all(b"after the cut\n").unwrap();
+        let text = std::fs::read(&path).unwrap();
+        assert!(!text.contains(&0), "a hole where the writer's offset was");
+        assert_eq!(text, b"the last line\nafter the cut\n");
+    }
+
+    #[test]
+    fn a_cut_log_still_reads_as_text_when_the_cut_falls_inside_a_character() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut log) = log_file(dir.path(), "worker.log").unwrap();
+        log.write_all("é".repeat(600).as_bytes()).unwrap();
+        log.write_all("\nthe end\n".as_bytes()).unwrap();
+        // 1200 bytes of two-byte characters: a cut at an odd offset is inside one
+        assert!(bound_log(&path, 100, 52).unwrap());
+        assert!(std::fs::read_to_string(&path).is_ok(), "not UTF-8");
+        assert_eq!(tail(&path), "the end");
+        // a tail with no line start in it begins past a split character, and a reader that
+        // meets a log that is not UTF-8 still sees its lines
+        let (path, mut log) = log_file(dir.path(), "worker-2.log").unwrap();
+        log.write_all("é".repeat(600).as_bytes()).unwrap();
+        assert!(bound_log(&path, 100, 51).unwrap());
+        assert!(std::fs::read_to_string(&path).is_ok(), "not UTF-8");
+        std::fs::write(&path, b"a\xffb\nlast\n").unwrap();
+        assert_eq!(tail(&path), "a\u{fffd}b | last");
+    }
+
+    #[test]
+    fn only_a_ready_true_line_is_a_workers_ready_line() {
+        assert!(is_ready_line(r#"{"ready": true, "pid": 4242}"#));
+        assert!(!is_ready_line(r#"{"ready": false}"#));
+        assert!(!is_ready_line(r#"{"ready": "true"}"#));
+        assert!(!is_ready_line(r#"{"seq": 1, "ok": true}"#));
+        assert!(!is_ready_line("ready"));
+        assert!(!is_ready_line(""));
+    }
+
+    #[test]
+    fn a_side_left_out_is_off_in_the_wall() {
+        let source = include_str!("mod.rs");
+        let start = &source[source.find("\nasync fn start(\n").unwrap()..];
+        assert!(start.contains("if !want_fcvm {\n        wall.off(FCVM);"));
+        assert!(start.contains("if args.max_engines == 0 {\n        wall.off(KITE);"));
+    }
+
+    /// A rotation whose new file cannot be made leaves no handle on the renamed file: the
+    /// lines after it are dropped, not appended past the limit, and a later line makes the
+    /// file again.
+    #[test]
+    fn a_failed_rotation_does_not_keep_writing_to_the_renamed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renders.jsonl");
+        let mut r = Records::create(path.clone(), Some(100)).unwrap();
+        r.line("first");
+        r.open = Box::new(|_| Err(std::io::Error::other("no space")));
+        assert!(r.rotate().is_err());
+        for _ in 0..50 {
+            r.line("written after the failed rotation, to nowhere");
+        }
+        r.flush();
+        assert_eq!(
+            r.dropped, 50,
+            "every line the failed rotation left no file for"
+        );
+        let renamed = std::fs::read_to_string(dir.path().join("renders.jsonl.1")).unwrap();
+        assert_eq!(renamed, "first\n");
+        // once a file can be made again, the next line's own rotation makes it
+        r.open = Box::new(|path| std::fs::File::create(path));
+        r.line("again");
+        assert_eq!(r.dropped, 0);
+        r.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
+    }
+
+    /// A rotation that fails at the rename (the file stays open) is one failure streak, and a
+    /// later success ends it, so the warning is given once per streak and not for every line.
+    #[test]
+    fn a_failing_rename_is_one_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renders.jsonl");
+        let mut r = Records::create(path.clone(), Some(20)).unwrap();
+        r.line("0123456789");
+        // a non-empty directory at the target makes the rename fail
+        let previous = dir.path().join("renders.jsonl.1");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("x"), "x").unwrap();
+        for _ in 0..5 {
+            r.line("0123456789");
+            assert!(r.failing, "the streak goes on");
+        }
+        assert_eq!(r.warned, 1, "one warning for the whole streak");
+        std::fs::remove_dir_all(&previous).unwrap();
+        r.line("0123456789");
+        assert!(!r.failing, "a rotation that works ends the streak");
+    }
+
+    /// An engine start that panics is an error result the module retries, so its engine does
+    /// not stay down for the run.
+    #[tokio::test]
+    async fn an_engine_start_that_panics_is_a_failed_start() {
+        let panicked: Result<u32> = guarded_start(async { panic!("start") }).await;
+        assert!(panicked.unwrap_err().to_string().contains("panicked"));
+        let fine: Result<u32> = guarded_start(async { Ok(7) }).await;
+        assert_eq!(fine.unwrap(), 7);
+        let source = include_str!("mod.rs");
+        let recycle = &source[source.find("    fn recycle(&mut self").unwrap()..];
+        let recycle = &recycle[..recycle.find("\n    }\n").unwrap()];
+        assert!(recycle.contains("guarded_start(spec.recycle("));
+    }
+
+    /// The side is planned on the pages the kernel can still give, not on `HugePages_Total`,
+    /// which counts pages another process holds.
+    #[test]
+    fn the_start_plans_on_the_pages_that_are_free_not_the_total() {
+        assert_eq!(startup_pool(34_000, 34_000), 34_000);
+        assert_eq!(startup_pool(34_000, 10_000), 10_000);
+        assert_eq!(
+            pool_cap(startup_pool(34_000, 10_000), 512),
+            pool_cap(10_000, 512)
+        );
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(source.contains("pool_cap(pool, clone_pages)"));
+        assert!(source.contains("startup_pool(total, room)"));
     }
 
     /// A bounded records file is renamed to `.1` before a line would take it past its limit,

@@ -2416,5 +2416,44 @@ run_case "the usage-limit notice with another link is claimable" \
   "$(wrap9 "$(cmt "$CODEX" Bot 2026-01-02T01:00:00Z "$(jq -c 'sub("chatgpt.com/settings/code-review"; "example.com/settings/code-review")' <<<"$CODEX_LIM")")")" 1 "carry no disposition"
 
 echo
+echo "== finding 55: CodeRabbit's clean walkthrough with a plain Generate unit tests fold =="
+# The summary comment CodeRabbit posted on #2442 (2026-12-10), read from tests/fixtures/review-gate
+# with its ids replaced. Its Finishing Touches block holds one fold, titled "Generate unit
+# tests" without the "(beta)" the listed shape required, so the block failed its shapes and
+# the whole comment read as an unanswered finding (#2437 and #2442 each needed an answer).
+# The recent-review block still names the reviewed range, which ends at UT_HEAD; the commit
+# in change_assessment_commit and final_review_risk_coverage sits in free regions and is
+# not read.
+UT_HEAD=3e5a7c9b1d2f4e6a8c0b2d4f6e8a1c3b5d7f9e02
+CR_UT=$(jq -Rs --arg from "$UT_HEAD" --arg to "$HEAD40" 'gsub($from; $to)' < "$FIXDIR/cr-clean-walkthrough-unit-tests.md")
+ut_edit() { jq -c "$@" <<<"$CR_UT"; }
+CR_UT_RATE_LIMITED=$(ut_edit 'sub("<!-- review_stack_entry_end -->\n"; "<!-- review_stack_entry_end -->\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n> [!WARNING]\n> ## Review limit reached\n> \n> **Next included review available in 17 minutes.**\n\n<!-- end of auto-generated comment: rate limited by coderabbit.ai -->\n")')
+CR_UT_IN_PROGRESS=$(ut_edit 'sub("<!-- review_stack_entry_end -->\n"; "<!-- review_stack_entry_end -->\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n\n> [!NOTE]\n> ## Currently processing new changes in this PR. This may take a few minutes, please wait...\n\n<!-- end of auto-generated comment: review in progress by coderabbit.ai -->\n")')
+run_case "the unit-tests walkthrough at the head needs no disposition and covers it" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_UT" 2026-01-02T01:00:00Z)]")" 0 "HEAD COVERED" "CLEAR"
+run_case "the unit-tests walkthrough whose range ends at an older commit needs no disposition and covers nothing" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(ut_edit --arg h "$HEAD40" --arg o "$OLD40" 'gsub($h; $o)')" 2026-01-02T01:00:00Z)]")" 1 "UNREVIEWED HEAD" "" "carry no disposition"
+run_case "the unit-tests walkthrough naming the head only in its free regions covers nothing" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(ut_edit --arg h "$HEAD40" --arg o "$OLD40" 'sub(" and \($h)\\."; " and \($o).")')" 2026-01-02T01:00:00Z)]")" 1 "UNREVIEWED HEAD" "" "carry no disposition"
+run_case "the unit-tests walkthrough edited before the head arrived covers nothing" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_UT" 2026-01-02T00:10:00Z)]")" 1 "UNREVIEWED HEAD" "" "carry no disposition"
+run_case "the unit-tests walkthrough with a rate-limit notice is claimable, not coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_UT_RATE_LIMITED" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+run_case "the unit-tests walkthrough with an in-progress notice is claimable, not coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_UT_IN_PROGRESS" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+run_case "the unit-tests walkthrough without its no-actionable line is claimable, not coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(ut_edit 'sub("No actionable comments were generated in the recent review.\n"; "")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+run_case "the unit-tests walkthrough reporting findings is claimable, not coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(ut_edit 'sub("No actionable comments were generated in the recent review."; "Actionable comments posted: 1")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+run_case "the unit-tests walkthrough with a finding in its fold title is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(ut_edit 'sub("Generate unit tests</strong>"; "Generate unit tests: P1 drops the last row</strong>")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "HEAD COVERED"
+run_case "the unit-tests walkthrough with a finding appended is claimable" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(ut_edit '. + "\nP1: this drops the last row\n"')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "HEAD COVERED"
+run_case "the unit-tests walkthrough that gains a rate-limit notice between the two reads blocks" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_UT" 2026-01-02T01:00:00Z)]" "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_UT_RATE_LIMITED" 2026-01-02T01:20:00Z)]")" 2 "changed under us"
+run_case "the unit-tests walkthrough from a human is claimable, not coverage" \
+  "$(wrap7 "[$(cmt helpful-human User 2026-01-01T00:00:00Z "$CR_UT" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+
+echo
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

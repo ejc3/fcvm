@@ -123,22 +123,30 @@ fcvm's lockfile.
 - **The agent** (`fcvm fleet agent --minecraft N`): runs N servers on a host, named in its hello
   (`minecraft`), each an fcvm VM of the `fleet/minecraft` image in routed mode with its own
   public IPv6 address. With `--tls-publish-base` and the host's public IPv4 address, each server's
-  view socket (443 in the VM) is also published on the host at the base plus the Minecraft
-  range's offset plus its index (`fleet/published-ports.json`), behind the host's IPv4 front on
-  443, which routes `mc-<n>-<token>-v4` there by TLS server name: a viewer with no IPv6 reaches
-  the tile on 443, as it reaches a GPU slot or a sandbox. The game port (25565) is IPv6 only and
-  not part of the front. At
-  start it boots one gold VM (`mc-gold`), waits until its `/health` says
-  ready (the server listens, every bot spawned, every column of the map known) and the tick rate
-  has read 20 for 5 s, and puts it to sleep with `fcvm snapshot create --stop`. Every server is
-  a `fcvm snapshot run` of that snapshot at its own address. A server relaunches when its
-  desired generation moves (a reset, a borrow ending), and after a failure with a backoff of 1 s
-  doubling to 30 s. A fork (the generation moves with `fork` set) is `fcvm snapshot create` of
-  the source's running VM (the source is not paused for longer than the snapshot's own pause and
-  is never stopped), then the target's VM stopped and the fork restored at the target's address,
-  then the fork's snapshot removed. The agent posts each server's scene (its slot, its
-  generation, the admission keys, its driver) and reports `restoring`, `forking`, `running` or
-  `failed` with the restore's timings and the time to the first chunk.
+  view socket (443 in the VM) also listens on the host at the base plus the Minecraft range's
+  offset plus its index (`fleet/published-ports.json`), behind the host's IPv4 front on 443,
+  which routes `mc-<n>-<token>-v4` there by TLS server name: a viewer with no IPv6 reaches the
+  tile on 443, as it reaches a GPU slot or a sandbox. The range is not published (no security
+  group admits it) and holds 1024 servers, so the front is the only IPv4 path to a server and
+  the port count does not bound how many a host runs. The game port (25565) is IPv6 only and
+  not part of the front. At start it boots one gold VM (`mc-gold`), waits until its `/health`
+  says ready (the server listens, every bot spawned, every column of the map known) and the tick
+  rate has read 20 for 5 s, and puts it to sleep with `fcvm snapshot create --stop`. Every server
+  is a `fcvm snapshot run` of that snapshot at its own address. At most one server for every
+  eight of the host's CPUs restores at a time, and at least four (`restores_at_once`): a host's
+  servers all restore together once the gold is made, on a reset of all and at the 30-minute
+  reset, and the wall's GPU slots draw on the same CPUs. A server waiting for its turn keeps its
+  old VM. A server relaunches when its desired generation moves (a reset, a borrow ending), and
+  after a failure with a backoff of 1 s doubling to 30 s. A fork (the generation moves with
+  `fork` set) is `fcvm snapshot create` of the source's running VM (the source is not paused for
+  longer than the snapshot's own pause and is never stopped), then the target's VM stopped and
+  the fork restored at the target's address. The fork's snapshot stays while it is the last one
+  of its source or of the copy, because the next fork of either then writes only the memory that
+  server changed since (about 0.5 s, against 3.5 to 4.7 s for the whole 1 GiB). It is removed
+  when both have been snapshotted again, reset or stopped. The agent posts
+  each server's scene (its slot, its generation, the admission keys, its driver) and reports
+  `restoring`, `forking`, `running` or `failed` with the restore's timings and the time to the
+  first chunk.
 - **The coordinator.** `state.minecraft` mirrors `state.windows`: tiles with `frame_url` (the
   view socket), `join`, `phase`, `last_relaunch` (click to first chunk), the borrow, and the last
   fork. Intents: `minecraft_reset` (one, or all), `claim_minecraft`, `release_minecraft`,
@@ -148,6 +156,43 @@ fcvm's lockfile.
   tile renderer (3D on one WebGL2 canvas from the tiles' view sockets), the take-over panel with its key
   handling and timer, the mock coordinator's servers and a mock tile, and Playwright tests on
   desktop and phone layouts.
+
+### Without an IPv6 prefix
+
+An agent started without `--ipv6-prefix` runs its servers in fcvm's rootless mode, so it needs
+neither root nor an IPv6 prefix. The gold VM and every server publish their tile's HTTP port (8080
+in the VM) on the host. A server's port is `--base-port` plus the number of GPUs and sandboxes
+plus its index, on `--publish-ip`, and its `frame_url` is `ws://<frame host>:<port>/view`. The gold
+takes the port after the last server's, on loopback. A restore can move a port its snapshot
+published but cannot add one, so a rootless gold and a routed one are different snapshots with
+different keys.
+
+The servers' HTTP ports run up from `--base-port` and every TLS port from `--tls-publish-base`,
+so keep the two further apart than the number of GPUs, sandboxes and servers plus one. With 20100
+and 20200, 100 servers beside 8 GPUs would take the GPUs' TLS ports. The agent refuses to start
+when any two of its listeners would share a host port, and names both.
+
+With `--frame-zone` and `--tls-publish-base` the `frame_url` is
+`wss://<server>.<zone>:<TLS port>/view` instead. A coordinator that publishes DNS names shows a
+view only for a server that reports an address, as it does for every tile. A rootless server
+reports one when the agent has `--public-ipv4-from-imds` and `--tls-publish-base`.
+
+Three things a routed host has are absent. A server's game port (25565) is not published, so
+nobody joins from the Java Edition client. The join limits are therefore not installed. The
+neighbour-table check does not run: its allowances were counted on routed servers, and a rootless
+agent may run in a container where the limits cannot be read.
+
+### A gold snapshot made elsewhere
+
+`--minecraft-snapshot <tag>` names a gold snapshot an agent made before, on this host or on one
+with the same CPU. The agent then makes no gold and asks podman for nothing, so the host needs
+neither podman nor the tile image. It reads `<tag>/` and `<tag>.minecraft.json` in fcvm's
+snapshot directory. `fcvm snapshot export` carries the snapshot without that record, so copy the
+record next to an imported snapshot. The record names the server for the page's header and says
+how the gold's network and TLS were set up. The agent refuses to start when its servers would
+run in the other mode, when only one of the two publishes a TLS port, and when its TLS
+certificate is not where the gold's was (`--tls-dir`, or none): the tile opens its TLS port at
+its start or never, and every restore reads the certificate from the gold's directory.
 
 ### Many servers on one host
 
@@ -220,9 +265,10 @@ IPv6 neighbour limit was Ubuntu's 1024 for the first two runs and 16384 after.
      377 GiB hold about 610 with the store in RAM and about 660 with it on a disk.
   4. CPU: 0.26 of a CPU a server in its first minutes, 0.20 at 30. 192 CPUs give about 730 at
      the first figure.
-  5. On a fleet host, before any of these: `fleet/published-ports.json` declares 4 IPv4 ports
-     for Minecraft view sockets, and with `--tls-publish-base` the agent refuses a fifth
-     server. This run gave the agent no base.
+  5. On a fleet host, Minecraft's range of `fleet/published-ports.json`: 1024 host-local view
+     socket listeners, behind the host's IPv4 front on 443, so more than the other bounds allow.
+     Until #2119 it declared 4 published ports and the agent with `--tls-publish-base` refused a
+     fifth server. This run gave the agent no base.
   Addresses do not bound it: a server takes one of the host's /80.
 - **Not measured:** a local NVMe store, an x86 host, the fleet's GPU host with its other modes
   running, and more than 512 servers through this path.
@@ -373,16 +419,18 @@ rows") names more servers than the page can draw. The page then shows two things
 
 - **The field:** every server a cell on one canvas, with no element per cell, coloured by what
   its host's last status row says: running at 19.5 TPS or more, running slower, restoring,
-  forking, failed. A server whose host has sent no row, or none for 5 s, is an outline: not
-  reported, never zero and never running. Hovering, tapping or the arrow keys give one cell's
+  forking, failed, or waiting for its turn to be restored. A server whose host has sent no row,
+  or none for 5 s, is an outline with "No report" in it where the words fit: not reported, never
+  zero and never running. Hovering, tapping or the arrow keys give one cell's
   line: its state, TPS, players, time since its restore and how long the restore took. A cell
   is lighter for the first minute after its server's restore. The cells shrink to 9 px to fit;
   under that the field scrolls.
 - **Six 3D tiles**, each a real view socket to one server. They cut to other running servers
   every 12 s; a click or Enter on a cell brings that server into the first tile for a minute.
   Only the six servers in tiles, and any lent one, have a socket and a world on the GPU.
-- **The headline** counts the servers and their states from the rows, and gives servers per busy
-  CPU and per GiB in use from the hosts' own readings (`busy`, `mem_used_mib`). With a host
+- **The headline** counts the servers that are up and the states of the others from the rows,
+  and gives the CPU and the memory per server from the hosts' own readings (`busy`,
+  `mem_used_mib`). With a host
   silent, or a reading absent, that part is not shown.
 - **Reset all** is counted as it comes back: "Reset all: 212 of 512 back · 31.8 a second ·
   6.7 s", then the whole time once every server the reset was sent to is back. A reset is over
@@ -460,8 +508,9 @@ timeout below), in offline mode, speaking Java Edition 26.3 and nothing else, on
 only. Nothing else in a Minecraft VM or on a host listens on 25565, and Pumpkin's query,
 management, proxy, LAN and Bedrock services are off by name
 (`the_config_is_offline_creative_and_reaches_nowhere`). Every other port of a VM is closed to the
-internet by the security group, except the tile's view socket (443 over IPv6, and its port of the
-host's IPv4 range over IPv4).
+internet by the security group, except the tile's view socket (443 over IPv6 on the server's
+own address, and over IPv4 the host's front on 443, which relays it by TLS server name to the
+server's host-local listener).
 
 **Limits**, each enforced by code and covered by a test that fails without it:
 

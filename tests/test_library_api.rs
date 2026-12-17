@@ -20,7 +20,7 @@ fn test_run_args(name: &str) -> RunArgs {
     RunArgs {
         name: name.to_string(),
         cpu: 2,
-        mem: 1024,
+        mem: Some(1024),
         rootfs_size: "10G".to_string(),
         map: vec![],
         disk: vec![],
@@ -34,7 +34,9 @@ fn test_run_args(name: &str) -> RunArgs {
         publish_limit_per_source: None,
         balloon: None,
         free_page_reporting: false,
+        drive_queues: 1,
         network: NetworkMode::Rootless,
+        rootless_stack: fcvm::cli::RootlessStack::Pasta,
         hypervisor: fcvm::cli::args::Hypervisor::Firecracker,
         health_check: None,
         startup_snapshot: false,

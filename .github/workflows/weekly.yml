@@ -14,7 +14,10 @@ jobs:
   # quinn-udp failed main's Lint at 9c22f734). This finds it the day it is published.
   advisories:
     name: RustSec advisories
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -24,26 +27,36 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@48b64ba94bc1a6fe819fd9afc0799a7647efdc65 # 1.93.0
         with:
-          toolchain: 1.93.0
+          toolchain: 1.100.1
       - name: Cache cargo tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin
-          key: cargo-tools-audit-0.22.0-deny-0.18.9-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-tools-audit-0.23.0-deny-0.22.3-${{ runner.os }}-${{ runner.arch }}
       - name: Install cargo tools
         run: |
-          which cargo-audit || cargo install cargo-audit@0.22.0 --locked
-          which cargo-deny || cargo install cargo-deny@0.18.9 --locked
+          which cargo-audit || cargo install cargo-audit@0.23.0 --locked
+          which cargo-deny || cargo install cargo-deny@0.22.3 --locked
       - name: Audit
         working-directory: fcvm
         run: cargo audit
       - name: Deny advisories
         working-directory: fcvm
         run: cargo deny check advisories
+      # fleet/minecraft is its own Cargo workspace, so the audit above does not read its
+      # lock. RUSTSEC-2023-0071 (rsa, no fixed release) is reached only through
+      # azalea-auth's chat-signing certificates of a Microsoft account; the bots log in
+      # with Account::offline and hold no RSA private key.
+      - name: Audit fleet/minecraft
+        working-directory: fcvm/fleet/minecraft
+        # Not the workspace's pinned nightly: cargo-audit reads only the lock.
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: cargo audit --ignore RUSTSEC-2023-0071
 
   benchmarks:
     name: Benchmarks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -54,13 +67,15 @@ jobs:
         run: |
           export FUSE_BACKEND_RS=${{ github.workspace }}/fuse-backend-rs
           export FUSER=${{ github.workspace }}/fuser
-          export CONTAINER_ARCH=x86_64
           make container-bench
+      - name: Locate the container target mount
+        id: container_target
+        run: echo "dir=/tmp/fcvm-container-target-ci-$(${{ github.workspace }}/fcvm/scripts/ci-trust-class.sh)" >> "$GITHUB_OUTPUT"
       - name: Upload results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-results-${{ github.run_id }}
-          path: /tmp/fcvm-container-target/criterion/
+          path: ${{ steps.container_target.outputs.dir }}/criterion/
           if-no-files-found: error
 
   # Seeded lifecycle chaos fuzz (tests/test_fuzz_chaos.rs): 20 seeds x 25 ops
@@ -111,12 +126,9 @@ jobs:
       - name: Build passt from source
         working-directory: fcvm
         run: ./scripts/build-passt.sh
-      - name: Install Firecracker
-        working-directory: fcvm
-        run: ./scripts/ci-install-firecracker.sh
       - name: Install cargo tools
         run: |
-          which cargo-nextest || cargo install cargo-nextest@0.9.115 --locked
+          which cargo-nextest || cargo install cargo-nextest@0.9.152 --locked
           sudo ln -sf $HOME/.cargo/bin/cargo /usr/local/bin/
           sudo ln -sf $HOME/.cargo/bin/rustc /usr/local/bin/
           sudo ln -sf $HOME/.cargo/bin/cargo-nextest /usr/local/bin/
@@ -217,9 +229,6 @@ jobs:
         # Build passt from source for consistent version across environments
         working-directory: fcvm
         run: ./scripts/build-passt.sh
-      - name: Install Firecracker
-        working-directory: fcvm
-        run: ./scripts/ci-install-firecracker.sh
       - name: Setup KVM and networking
         run: |
           sudo chmod 666 /dev/kvm
@@ -244,7 +253,7 @@ jobs:
           printf '[storage]\ndriver = "overlay"\ngraphroot = "/mnt/fcvm-btrfs/containers/storage"\n' > ~/.config/containers/storage.conf
           podman system migrate || true
           # Fix lock file permissions from previous sudo runs (bench-vm runs as root)
-          sudo chmod 666 /mnt/fcvm-btrfs/state/*.lock /mnt/fcvm-btrfs/state/vms/*/*.lock 2>/dev/null || true
+          sudo chmod 666 /run/fcvm-*/*/boot-*/state/*.lock /run/fcvm-*/*/boot-*/state/vms/*/*.lock 2>/dev/null || true
       - name: Clean stale state
         run: |
           # Kill any leftover fcvm processes from crashed previous runs
@@ -252,10 +261,15 @@ jobs:
           sudo pkill -9 -f firecracker 2>/dev/null || true
           sleep 2
           # Remove stale state files and snapshots from previous benchmark runs
+          # The states are in the runtime directories (under /run/fcvm-<uid>, or in the data
+          # directory's run/); each data directory's record of its runtime directory
+          # goes with them, so the next fcvm binds a new one.
+          sudo rm -rf /run/fcvm-*/* /mnt/fcvm-btrfs/run /mnt/fcvm-btrfs/*/run 2>/dev/null || true
+          sudo rm -rf /mnt/fcvm-btrfs/state/runtime /mnt/fcvm-btrfs/*/state/runtime 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/state/vms /mnt/fcvm-btrfs/state/names /mnt/fcvm-btrfs/state/pids 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/snapshots/bench-* 2>/dev/null || true
           # Clean up old benchmark VM disks
-          sudo rm -rf /mnt/fcvm-btrfs/vm-disks/vm-* 2>/dev/null || true
+          sudo rm -rf /mnt/fcvm-btrfs/vm-disks/*/vm-* 2>/dev/null || true
       - name: Run VM benchmarks
         working-directory: fcvm
         env:

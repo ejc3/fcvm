@@ -23,8 +23,7 @@
 //! cache entries stay valid).
 //!
 //! Only *successful* derivations are cached. A binary that fails to run (wrong
-//! arch, missing loader) re-runs every time and keeps producing its real error,
-//! which is what the fallback logic in `find_cloud_hypervisor()` depends on.
+//! arch, missing loader) re-runs every time and keeps producing its real error.
 //!
 //! Cache IO never fails a derivation: an unreadable or unwritable cache degrades
 //! to recomputing (so a root-created cache dir does not break unprivileged
@@ -252,7 +251,7 @@ fn write_disk_entry(dir: &Path, key: &str, id: &BinaryIdentity, namespace: &str,
         namespace: namespace.to_string(),
         stdout: stdout.to_string(),
     };
-    if std::fs::create_dir_all(dir).is_err() {
+    if crate::paths::ensure_dir(dir).is_err() {
         return;
     }
     // uuid, not pid — separate PID namespaces reuse numbers.

@@ -576,6 +576,69 @@ async fn gymhold_binary() -> Result<PathBuf> {
         .cloned()
 }
 
+/// Run a script with the host's sh the way the exec helpers run one in a guest: its
+/// stdout when it exits 0, an error with its stderr otherwise.
+async fn host_sh(script: String) -> Result<String> {
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", &script])
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "exec failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The block read of a file opened after the restore tells a read that failed, a read
+/// that came back short and an exec whose output never arrived apart from each other and
+/// from data. With dd's status lost in a pipeline and its stderr sent to /dev/null, all
+/// three came back as "" and exit 0 (gym_pairs_08, CI run 48456245090).
+#[tokio::test]
+async fn a_block_read_names_a_failed_read_a_short_read_and_lost_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other");
+    std::fs::write(&file, patterned(salt_of("other"))).unwrap();
+    let path = file.display().to_string();
+    let want = (block_byte(84, salt_of("other")) as char).to_string();
+    assert_eq!(first_byte_of_block(host_sh, &path, 84).await.unwrap(), want);
+
+    // dd cannot open the file.
+    let missing = dir.path().join("missing").display().to_string();
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(host_sh, &missing, 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("missing"), "a failed read: {error}");
+
+    // dd reads nothing: the file ends before the block.
+    let short = dir.path().join("short");
+    std::fs::write(&short, vec![b'x'; 84 * 4096]).unwrap();
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(host_sh, &short.display().to_string(), 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("dd read 0 bytes"), "a short read: {error}");
+
+    // The exec exits 0 and nothing it printed arrives.
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(|_| async { Ok(String::new()) }, &path, 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        error.contains("no output of its own"),
+        "lost output: {error}"
+    );
+}
+
 /// A notify hold's check names must never repeat: a clone restored from a snapshot runs
 /// the same check numbers again, and a name a killed later generation left on the shared
 /// host directory makes the create find the file and raise no IN_CREATE. Here the files
@@ -743,36 +806,21 @@ impl Started {
 
     /// Record the helpers now under `pid`, for the teardown oracle.
     fn track(&mut self, pid: u32) {
-        let mut stack = vec![pid];
-        while let Some(p) = stack.pop() {
-            let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
-                continue;
-            };
-            for task in tasks.flatten() {
-                let children =
-                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-                for child in children
-                    .split_whitespace()
-                    .filter_map(|c| c.parse::<u32>().ok())
-                {
-                    let comm =
-                        std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
-                    let comm = comm.trim();
-                    if [
-                        "firecracker",
-                        "cloud-hyperviso",
-                        "pasta",
-                        "sleep",
-                        "unshare",
-                    ]
-                    .iter()
-                    .any(|c| comm.starts_with(c))
-                    {
-                        if let Some(start) = fcvm::utils::process_start_time(child) {
-                            self.helpers.push((child, start, comm.to_string()));
-                        }
-                    }
-                    stack.push(child);
+        for child in common::descendants_of(pid) {
+            let comm = std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
+            let comm = comm.trim();
+            if [
+                "firecracker",
+                "cloud-hyperviso",
+                "pasta",
+                "sleep",
+                "unshare",
+            ]
+            .iter()
+            .any(|c| comm.starts_with(c))
+            {
+                if let Some(start) = fcvm::utils::process_start_time(child) {
+                    self.helpers.push((child, start, comm.to_string()));
                 }
             }
         }
@@ -807,7 +855,7 @@ impl Started {
         );
         let state_dir = fcvm::paths::state_dir();
         let mut left = Vec::new();
-        for path in fcvm::state::StateManager::new(state_dir).state_files() {
+        for path in fcvm::state::StateManager::new(state_dir).state_files()? {
             let name = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -976,11 +1024,96 @@ fn a_hold_that_has_not_created_its_log_yet_reads_as_no_lines() {
     }
 }
 
+/// #2494. The source of a snapshot had logged 20 lines of every hold when the marks were
+/// read, 22 when the snapshot caught it, and kept logging after it resumed. A clone's
+/// logs are the snapshot's 22 lines, and only lines past them are the clone's own: the
+/// two the source logged between the marks and the snapshot are judged but are no
+/// progress of the clone, and a clone's check at line 22 is judged however far the
+/// source got.
+#[test]
+fn a_clone_counts_its_own_checks_and_is_judged_from_before_the_snapshot() {
+    let holds = holds(Storage::Nfs, false);
+    let line = |n: usize, text: &str| (n, format!("{n} {text}"));
+    let at_snapshot: HoldLogs = holds
+        .iter()
+        .map(|h| (h.label, (0..22).map(|n| line(n, "ok")).collect()))
+        .collect();
+    let before: Marks = holds.iter().map(|h| (h.label, 20)).collect();
+    let first_read: Marks = holds.iter().map(|h| (h.label, 22)).collect();
+    let judge = |logs: &HoldLogs| judge_holds(&holds, logs, &before, &first_read, 5, "clone", true);
+
+    // Right after the restore the clone has logged nothing of its own.
+    let waiting = judge(&at_snapshot).unwrap();
+    assert_eq!(
+        waiting.len(),
+        holds.len(),
+        "a line the source logged before the snapshot counted as the clone's: {waiting:?}"
+    );
+
+    // One check of the notify hold, refused as it may be on an NFS clone, and five of
+    // every other hold are enough.
+    let mut clone = at_snapshot.clone();
+    for (label, lines) in clone.iter_mut() {
+        if *label == "notify" {
+            lines.push(line(22, "BAD no IN_CREATE for created-1-22-0 within 5 s"));
+        } else {
+            lines.extend((22..27).map(|n| line(n, "ok")));
+        }
+    }
+    let waiting = judge(&clone).unwrap();
+    assert!(waiting.is_empty(), "{waiting:?}");
+
+    // The clone's first check is judged.
+    let mut wrong = at_snapshot.clone();
+    wrong
+        .get_mut("read")
+        .unwrap()
+        .push(line(22, "WRONG read 'q' at block 22, want 'w'"));
+    let error = judge(&wrong).unwrap_err().to_string();
+    assert!(error.contains("hold read"), "{error}");
+}
+
+/// #2494. Every snapshot in a scenario goes through [`snapshot_holds`], which reads the
+/// marks before the snapshot. Marks read from the source after it are past the clone's
+/// first checks, which then went unjudged, and on an NFS clone they left the notify
+/// hold short after 90 s.
+#[test]
+fn every_scenario_snapshot_reads_its_marks_first() {
+    let source = include_str!("test_fuzz_gym.rs");
+    // A function's text, from its signature at a line start to its closing brace.
+    let span = |signature: &str| {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("no {signature}"));
+        let end = start + source[start..].find("\n}\n").expect("the function ends");
+        start..end
+    };
+    let helper = span("\nasync fn snapshot_holds(");
+    let this_test = span("\nfn every_scenario_snapshot_reads_its_marks_first(");
+    let call = "create_snapshot(";
+    for (at, _) in source.match_indices(call) {
+        if source[..at].ends_with("fn ") || this_test.contains(&at) {
+            continue;
+        }
+        let line = source[..at].lines().count();
+        assert!(
+            helper.contains(&at),
+            "line {line} snapshots a VM outside snapshot_holds, without reading the marks first"
+        );
+    }
+    let text = &source[helper];
+    let marks = text
+        .find("log_marks(")
+        .expect("snapshot_holds reads the marks");
+    let snapshot = text.find(call).expect("snapshot_holds snapshots");
+    assert!(
+        marks < snapshot,
+        "snapshot_holds reads the marks after the snapshot"
+    );
+}
+
 /// The number of lines each hold has logged.
-async fn log_marks(
-    pid: u32,
-    holds: &[Hold],
-) -> Result<std::collections::BTreeMap<&'static str, usize>> {
+async fn log_marks(pid: u32, holds: &[Hold]) -> Result<Marks> {
     Ok(hold_logs(pid, holds)
         .await?
         .into_iter()
@@ -988,56 +1121,89 @@ async fn log_marks(
         .collect())
 }
 
-/// Wait until every hold has logged `count` checks past its mark, and hold each to its
-/// [`Expect`]: every check passed, or (for `CorrectOrError`, after a restore) no check
-/// read wrong content. `restored` is false before the first snapshot, where every hold
-/// must work.
+type Marks = std::collections::BTreeMap<&'static str, usize>;
+type HoldLogs = std::collections::BTreeMap<&'static str, Vec<(usize, String)>>;
+
+/// Judge one read of the hold logs. Every check past a hold's mark must meet its
+/// [`Expect`]; a check is counted toward `count` only past `counted_from`, the hold's
+/// line count at the first read of this VM. Returns the holds still short of their
+/// count.
+///
+/// The two points differ for a clone. Its logs are the snapshot's, so its own checks
+/// start at the line count the snapshot caught, and that count is only known to lie
+/// between the marks read before the snapshot and the source's count after it, which
+/// keeps logging once it resumes. Judged from the earlier mark, every check the clone
+/// made is judged; counted from the first read, no check the source made before the
+/// snapshot counts as the clone's progress.
+fn judge_holds(
+    holds: &[Hold],
+    logs: &HoldLogs,
+    marks: &Marks,
+    counted_from: &Marks,
+    count: usize,
+    what: &str,
+    restored: bool,
+) -> Result<Vec<String>> {
+    let mut waiting = Vec::new();
+    for h in holds {
+        let from = marks.get(h.label).copied().unwrap_or(0);
+        let lines = logs.get(h.label).map(Vec::as_slice).unwrap_or(&[]);
+        let past = lines.get(from..).unwrap_or(&[]);
+        let expect = if restored { h.expect } else { Expect::Works };
+        let failed: Vec<_> = past
+            .iter()
+            .filter(|(_, l)| match expect {
+                Expect::Works => !l.ends_with(" ok"),
+                Expect::CorrectOrError => l.contains(" WRONG "),
+            })
+            .collect();
+        ensure!(
+            failed.is_empty(),
+            "{what}: hold {} ({} {}, expected {expect:?}) failed: {:?}",
+            h.label,
+            h.kind,
+            h.arg,
+            &failed[..failed.len().min(3)]
+        );
+        // A hold that may answer with an error (CorrectOrError, after a restore) can
+        // take its whole timeout per check (a notify on NFS waits 5 s for an event
+        // that does not come), so one check is enough of it.
+        let needed = if count == 0 {
+            0
+        } else if expect == Expect::CorrectOrError {
+            1
+        } else {
+            count
+        };
+        let start = counted_from.get(h.label).copied().unwrap_or(0).max(from);
+        let made = lines.len().saturating_sub(start);
+        if made < needed {
+            waiting.push(format!("{} {made}/{needed}", h.label));
+        }
+    }
+    Ok(waiting)
+}
+
+/// Wait until every hold has logged `count` checks in VM `pid` (counted from the first
+/// read here), and hold each check past `marks` to its [`Expect`]: every check passed,
+/// or (for `CorrectOrError`, after a restore) no check read wrong content. `restored` is
+/// false before the first snapshot, where every hold must work. For a clone, `marks` are
+/// the ones [`snapshot_holds`] read before the snapshot.
 async fn holds_keep_working(
     pid: u32,
     holds: &[Hold],
-    marks: &std::collections::BTreeMap<&'static str, usize>,
+    marks: &Marks,
     count: usize,
     what: &str,
     restored: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(90);
+    let mut counted_from: Option<Marks> = None;
     loop {
         let logs = hold_logs(pid, holds).await?;
-        let mut waiting = Vec::new();
-        for h in holds {
-            let from = marks.get(h.label).copied().unwrap_or(0);
-            let lines = logs.get(h.label).map(Vec::as_slice).unwrap_or(&[]);
-            let past = lines.get(from..).unwrap_or(&[]);
-            let expect = if restored { h.expect } else { Expect::Works };
-            let failed: Vec<_> = past
-                .iter()
-                .filter(|(_, l)| match expect {
-                    Expect::Works => !l.ends_with(" ok"),
-                    Expect::CorrectOrError => l.contains(" WRONG "),
-                })
-                .collect();
-            ensure!(
-                failed.is_empty(),
-                "{what}: hold {} ({} {}, expected {expect:?}) failed: {:?}",
-                h.label,
-                h.kind,
-                h.arg,
-                &failed[..failed.len().min(3)]
-            );
-            // A hold that may answer with an error (CorrectOrError, after a restore) can
-            // take its whole timeout per check (a notify on NFS waits 5 s for an event
-            // that does not come), so one check past the mark is enough of it.
-            let needed = if count == 0 {
-                0
-            } else if expect == Expect::CorrectOrError {
-                1
-            } else {
-                count
-            };
-            if past.len() < needed {
-                waiting.push(format!("{} {}/{needed}", h.label, past.len()));
-            }
-        }
+        let counted_from = counted_from
+            .get_or_insert_with(|| logs.iter().map(|(label, l)| (*label, l.len())).collect());
+        let waiting = judge_holds(holds, &logs, marks, counted_from, count, what, restored)?;
         if waiting.is_empty() {
             return Ok(());
         }
@@ -1047,8 +1213,6 @@ async fn holds_keep_working(
             let state = common::exec_in_vm(
                 pid,
                 &[
-                    "sh",
-                    "-c",
                     "cat /proc/fs/nfsfs/servers /proc/fs/nfsfs/volumes 2>/dev/null; ss -tn 2>/dev/null; grep -h nfs /proc/self/mountinfo; \
                      for p in $(pgrep gymhold); do \
                        echo \"== $p $(cut -d' ' -f3 /proc/$p/stat)\"; cat /proc/$p/stack; done",
@@ -1468,12 +1632,7 @@ async fn scenario_body(
 
     // -- The snapshot -------------------------------------------------------
     let mut snapshot = tag.to_string();
-    if s.origin == Origin::DiskOnly {
-        create_snapshot(base, &snapshot, true).await?;
-    } else {
-        create_snapshot(base, &snapshot, false).await?;
-    }
-    let mut marks = log_marks(base, &holds).await?;
+    let mut marks = snapshot_holds(base, &holds, &snapshot, s.origin == Origin::DiskOnly).await?;
     started.kill(base).await;
     drop(held_tcp);
 
@@ -1487,8 +1646,7 @@ async fn scenario_body(
         let clone = restore(started, s, &snapshot, &name).await?;
         holds_keep_working(clone, &holds, &marks, 5, &name, true).await?;
         let next = format!("{tag}-g{generation}");
-        create_snapshot(clone, &next, false).await?;
-        marks = log_marks(clone, &holds).await?;
+        marks = snapshot_holds(clone, &holds, &next, false).await?;
         started.kill(clone).await;
         snapshot = next;
     }
@@ -1564,8 +1722,7 @@ async fn scenario_body(
         After::Nothing | After::LateRestore => {}
         After::SnapshotOfTheClone => {
             let third = format!("{tag}-g9");
-            create_snapshot(clone, &third, s.origin == Origin::DiskOnly).await?;
-            let at = log_marks(clone, active).await?;
+            let at = snapshot_holds(clone, active, &third, s.origin == Origin::DiskOnly).await?;
             let again = restore(started, s, &third, &format!("{clone_name}-g9")).await?;
             if s.origin == Origin::DiskOnly {
                 start_holds(again, s.storage, active).await?;
@@ -1647,6 +1804,19 @@ fn twin_holds(s: &Scenario, active: &[Hold]) -> Vec<Hold> {
         .collect()
 }
 
+/// Snapshot VM `pid` as `tag`, and return the marks to judge a restore of it from: the
+/// hold log line counts read before the snapshot. A clone's logs are the snapshot's, and
+/// the source keeps logging once it resumes, so counts read from the source after the
+/// snapshot can exceed what the clone's logs hold. Judged from those, the clone's first
+/// checks after the restore were never judged, and a hold whose checks are slow in the
+/// clone (a notify on an NFS clone, 5 s each) had to log the source's extra lines over
+/// again before one counted (#2494).
+async fn snapshot_holds(pid: u32, holds: &[Hold], tag: &str, disk_only: bool) -> Result<Marks> {
+    let marks = log_marks(pid, holds).await?;
+    create_snapshot(pid, tag, disk_only).await?;
+    Ok(marks)
+}
+
 async fn create_snapshot(pid: u32, tag: &str, disk_only: bool) -> Result<()> {
     let fcvm = common::find_fcvm_binary()?;
     let mut args = vec![
@@ -1703,6 +1873,45 @@ async fn wait_for_startup_snapshot(log: &Path) -> Result<()> {
     }
 }
 
+/// Read the first byte of 4 KiB block `block` of `path` with `run`, which runs a shell
+/// script where the file is (the clone's container in a scenario, the host in the test
+/// of this function) and returns its stdout, or fails when the script exits non-zero.
+///
+/// dd's exit status and stderr fail the script, and the script reports how many bytes dd
+/// read and ends with a marker, so a read that failed, a read that came back short and an
+/// exec whose output did not arrive each say which they are. The read used to be
+/// `dd 2>/dev/null | head -c 1`: the pipeline's status is head's, so all three came back
+/// as an empty string from a command that exited 0.
+async fn first_byte_of_block<F, Fut>(run: F, path: &str, block: usize) -> Result<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let script = format!(
+        "t=$(mktemp) && dd if={path} of=\"$t\" bs=4096 count=1 skip={block} 2>\"$t.err\" \
+         || {{ rc=$?; cat \"$t.err\" >&2; rm -f \"$t\" \"$t.err\"; exit \"$rc\"; }}; \
+         printf 'read=%s first=%s;end' \"$(wc -c < \"$t\")\" \"$(head -c 1 \"$t\")\"; \
+         rm -f \"$t\" \"$t.err\""
+    );
+    let out = run(script).await?;
+    let report = out
+        .strip_suffix(";end")
+        .with_context(|| format!("the read printed no output of its own: {out:?}"))?;
+    let (bytes, first) = report
+        .strip_prefix("read=")
+        .and_then(|rest| rest.split_once(" first="))
+        .with_context(|| format!("the read printed {out:?}"))?;
+    let bytes: usize = bytes
+        .trim()
+        .parse()
+        .with_context(|| format!("the read printed {out:?}"))?;
+    ensure!(
+        bytes == 4096,
+        "dd read {bytes} bytes of block {block} of {path}, want 4096"
+    );
+    Ok(first.to_string())
+}
+
 /// The changes every scenario makes in the clone, each checked: new opens on the
 /// volume, a fresh exec of a program on it, and where the storage allows them a guest
 /// write, a guest rename, a write the host makes and a write the host reads.
@@ -1710,16 +1919,17 @@ async fn common_afters(clone: u32, s: &Scenario, layout: &Layout) -> Result<()> 
     let g = s.storage.guest_dir();
     for i in 0..6 {
         let block = 10 + i * 37;
-        let got = common::exec_in_container(
-            clone,
-            &[&format!(
-                "dd if={g}/other bs=4096 count=1 skip={block} 2>/dev/null | head -c 1"
-            )],
+        let path = format!("{g}/other");
+        let got = first_byte_of_block(
+            |script| async move { common::exec_in_container(clone, &[&script]).await },
+            &path,
+            block,
         )
-        .await?;
+        .await
+        .with_context(|| format!("a file opened after the restore, block {block}"))?;
         let want = block_byte(block, salt_of("other")) as char;
         ensure!(
-            got.trim() == want.to_string(),
+            got == want.to_string(),
             "a file opened after the restore read {got:?} at block {block}, want {want:?}"
         );
     }

@@ -1,0 +1,179 @@
+{
+ "campaign": "renders-20261212-2",
+ "fcvm_commit": null,
+ "files": [
+  {
+   "path": "bench/chromium/results/renders-20261212-2/alone-fcvm/renders.jsonl",
+   "sha256": "f68b4daf2ab8cbe406e33a969184a8a89da455156babfa819df21e7722c26368",
+   "size": 8063698
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/alone-fcvm/samples.jsonl",
+   "sha256": "26e74d8064606f8c73cd7c4c8940078bded0718d9743f1e550fbdb25e38b3aa4",
+   "size": 205071
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/alone-kitesurf/renders.jsonl",
+   "sha256": "aed9ef11c6b98a37b86836f116b980ad299b7c9be5b7fc98e4a1dccf14e48a78",
+   "size": 8297332
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/alone-kitesurf/samples.jsonl",
+   "sha256": "ed6a2f6a0a1d192f306c324e3a1accb8f01acd9cf267ffbdfe20369ab666b03c",
+   "size": 205841
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default-1/renders.jsonl",
+   "sha256": "7a7f17c769d9866217d8b5f8112fec6b4830e2f35984546e66df794715bc7a0e",
+   "size": 131223
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default-1/samples.jsonl",
+   "sha256": "a1f596537ee277df362bdb86c229dc31f92e9c0c4dfcb00880a49c603d26b44d",
+   "size": 99927
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default-38/renders.jsonl",
+   "sha256": "db2ba4f2cdd97bddfc988982b248c1f9bda88ef2f405b9247c6fb48d86b445bf",
+   "size": 4011486
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default-38/samples.jsonl",
+   "sha256": "dbf81446bfb76a314e9a15abbc4c09b1beb7cb293a5c3a3546763d14991ef009",
+   "size": 102880
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default2-1/renders.jsonl",
+   "sha256": "921a7d3ddbfcbbda4ddc21971d81427ba67ac75bd613a56f0913d31d96650612",
+   "size": 130430
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default2-1/samples.jsonl",
+   "sha256": "709da9b4d26ac825ac9f7a9c813ffd8630d0f94281f897d30df02ab467521723",
+   "size": 100136
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default2-38/renders.jsonl",
+   "sha256": "50dcc6667c0f6f4d49d96ca046bab721b201eb59ac1364a6281352083341aab9",
+   "size": 4036069
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-default2-38/samples.jsonl",
+   "sha256": "8ef65b0b4917bced0007a52b89890f9844a3ef14c802ebb2ec2cc1571daf515d",
+   "size": 102911
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt-1/renders.jsonl",
+   "sha256": "d8402c6e9cc780bbc81d3918889a18282d8e040753fa743228e90dc3540f9d9f",
+   "size": 130421
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt-1/samples.jsonl",
+   "sha256": "0d891c2bc9540e0a7b7ae2d141b608def823c83c8cd593b20638a67190200fb2",
+   "size": 100182
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt-38/renders.jsonl",
+   "sha256": "8de4d62f2fb3d1ff58f90e7a3fd8c5ae6ac3127ba879255b4adef37e3acd6f9c",
+   "size": 4027438
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt-38/samples.jsonl",
+   "sha256": "536982a74484e4f18ee91ec75df6c6e2625668299ca299ca3c9f248076007b64",
+   "size": 102553
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt2-1/renders.jsonl",
+   "sha256": "24a4abf10d1dc3b1a671bb1d1d3c211737688789f79eefbd372cb75b002dff7d",
+   "size": 132127
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt2-1/samples.jsonl",
+   "sha256": "aa360efc54d11cd117b06e88c05e316dd1c70f64aaccce7462cfc6b9d8150b20",
+   "size": 99935
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt2-38/renders.jsonl",
+   "sha256": "2211dd9a4f2dafbe674e619d5e42fe0d6c4d5d1e131517b25b12a6b5a2ba4015",
+   "size": 4021445
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/bm-opt2-38/samples.jsonl",
+   "sha256": "56690f3403629d9299c6e781bbac770b9f2dedffbdee0ef41fb11f2f8e0e9464",
+   "size": 102889
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/held-a/renders.jsonl",
+   "sha256": "6dfc95fc816abc1dfbccab3bb036b23d615ddeae3d5a3d8154bb50a6c78bff1d",
+   "size": 17901057
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/held-a/samples.jsonl",
+   "sha256": "7e3783f5a6dd820a696d9d82bc4aa3bbe55dbac0612f800177e242f498197aaf",
+   "size": 259398
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/held-b/renders.jsonl",
+   "sha256": "d553cbfcdf0ec55f4cb0e315e3325dec19ce12237d63c1fecaef518e4dcce913",
+   "size": 17852661
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/held-b/samples.jsonl",
+   "sha256": "15b9fd07bdcb7585c3d21f86965518c60d82b86204d697594f289a2c70d998d5",
+   "size": 259336
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/one-fcvm/renders.jsonl",
+   "sha256": "2f967190982c7971aa19b7a7b290645a2ddf21267600325516aebc743e725460",
+   "size": 383462
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/one-fcvm/samples.jsonl",
+   "sha256": "3791e065ca5d1adfda7375e331e8e973eafd59d8f5743bc8e76a1861eac7babc",
+   "size": 120192
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/one-kitesurf/renders.jsonl",
+   "sha256": "70e33472c7d395a18469c8acf2979e5456a9c01c586607a096efc219054b5fd0",
+   "size": 158180
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/one-kitesurf/samples.jsonl",
+   "sha256": "0a7c8b8740b24a32310d747d92655c5a65854d98b5d10e5d4353a225b187cec8",
+   "size": 120180
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/search-a/renders.jsonl",
+   "sha256": "beea00f085d26144da462962331d520cfbd3f5da81a050b3dfbea84daf864eb0",
+   "size": 81921803
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/search-a/samples.jsonl",
+   "sha256": "dc67e15b8361a4c61cb028f1b0b911ae7b793da8ef512bea6e450bc343894eec",
+   "size": 1303888
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/search-b/renders.jsonl",
+   "sha256": "69e4ec4a8da57d67516312240b1a29dbdb089cb0a98f6e074fc4da4f7a240daf",
+   "size": 52044163
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/search-b/samples.jsonl",
+   "sha256": "c960fd1ee3db1072f8a3fb107f580bdd56eaa2147479bc52f428b33856b4881d",
+   "size": 864670
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/search-c/renders.jsonl",
+   "sha256": "304566e8a96744694f9eff50d916af91bba1df5e3f4beed59ab6c93616203716",
+   "size": 52030428
+  },
+  {
+   "path": "bench/chromium/results/renders-20261212-2/search-c/samples.jsonl",
+   "sha256": "ad08b88be2dedd6654d4efd4071280ae24f8d309714fc44e6adb77f34bad5924",
+   "size": 865252
+  }
+ ],
+ "records_commit": "0d62e4d5c1fa39d8ed834bd7aed50cc58f1816e6",
+ "repository": "ejc3/fcvm-bench-records",
+ "schema": 1
+}

@@ -23,6 +23,7 @@ pub mod scene;
 pub mod spend;
 pub mod state;
 pub mod terrain;
+pub mod text;
 pub mod tiling;
 pub mod view;
 pub mod warm;

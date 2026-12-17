@@ -21,7 +21,6 @@ use crate::{
     network::{BridgedNetwork, NetworkConfig, NetworkManager, PastaNetwork},
     paths,
     state::{StateManager, VmState, VmStatus},
-    storage::DiskManager,
 };
 
 /// Runtime configuration from kernel profile, passed explicitly instead of env vars.
@@ -97,6 +96,35 @@ pub const VSOCK_BOOTPLAN_PORT: u32 = 4995;
 /// Must match `fc-agent::vsock::RESTORE_COMPLETE_PORT`.
 pub const VSOCK_RESTORE_COMPLETE_PORT: u32 = 4994;
 
+/// Vsock port the guest agent listens on for the host's nudge after a Cloud Hypervisor
+/// restore. Its vsock device raises no transport reset, so a connection to this port is
+/// the event that tells the agent to read its restore document (#2191). Must match
+/// `fc-agent::vsock::RESTORE_NUDGE_PORT`.
+pub const VSOCK_RESTORE_NUDGE_PORT: u32 = 4993;
+
+/// Connect to the restored guest's nudge port through the VMM's vsock socket and close
+/// again. The guest listener is a kernel socket that the snapshot carries, so the connect
+/// is answered as soon as the guest runs. An error is not fatal: the agent polls as a
+/// backstop, and a restore the nudge did not reach is acknowledged late, not wrongly.
+pub(crate) fn nudge_restored_guest(vsock_socket: &Path) -> Result<()> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(vsock_socket)
+        .with_context(|| format!("connecting to {}", vsock_socket.display()))?;
+    let timeout = Some(std::time::Duration::from_secs(1));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(format!("CONNECT {VSOCK_RESTORE_NUDGE_PORT}\n").as_bytes())?;
+    let mut answer = [0u8; 32];
+    let n = stream.read(&mut answer)?;
+    let answer = String::from_utf8_lossy(&answer[..n]);
+    anyhow::ensure!(
+        answer.starts_with("OK "),
+        "the guest refused the restore nudge: {}",
+        answer.trim()
+    );
+    Ok(())
+}
+
 /// Minimum required Firecracker version. 1.14.0 is the first whose balloon has
 /// free page reporting: its `PUT /balloon` takes the switch, and its
 /// `GET /vm/config` reply says whether a device has it, which every snapshot and
@@ -115,8 +143,9 @@ pub const HOLDER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from
 const SUBORDINATE_HOST_FIRST: u32 = 100000;
 /// Number of namespace ids, from 1, the extended mapping gives the subordinate range.
 const SUBORDINATE_COUNT: u32 = 65535;
-/// Namespace id of the sudo invoker in a root run's holder namespace: past both layouts
-/// (0 alone, or 0 and 1-65535), so it collides with neither.
+/// Namespace id of the first user a root run maps beside itself (the sudo invoker, else the
+/// store's owner), the next one above it: past both layouts (0 alone, or 0 and 1-65535), so
+/// they collide with neither.
 const INVOKER_NAMESPACE_ID: u32 = 65536;
 
 /// One line of a uid_map or gid_map: namespace id, host id, count.
@@ -128,15 +157,15 @@ struct IdMapLine {
 }
 
 /// The lines of one id map of a holder namespace: `own` (the caller's uid or gid) at 0,
-/// the subordinate range at 1-65535 when `extended`, and `invoker` at 65536 unless a line
-/// already maps it.
+/// the subordinate range at 1-65535 when `extended`, and each of `others` at 65536 and up,
+/// unless a line already maps it.
 ///
-/// `invoker` is the sudo invoker's uid or gid in a root run. The pmem store hands its
+/// `others` are the uids or gids a root run maps beside itself ([`namespace_users`]). The pmem store hands its
 /// entries to that user with mode 0400, and Firecracker runs inside this namespace,
 /// where the capability that overrides file permissions applies only to a file whose
 /// owner and group are both mapped. Without the line Firecracker gets EACCES opening an
 /// entry, and so does a root run opening one a rootless run of the same user published.
-fn holder_id_map(own: u32, extended: bool, invoker: Option<u32>) -> Vec<IdMapLine> {
+fn holder_id_map(own: u32, extended: bool, others: &[u32]) -> Vec<IdMapLine> {
     let mut lines = vec![IdMapLine {
         inside: 0,
         outside: own,
@@ -149,14 +178,14 @@ fn holder_id_map(own: u32, extended: bool, invoker: Option<u32>) -> Vec<IdMapLin
             count: SUBORDINATE_COUNT,
         });
     }
-    if let Some(invoker) = invoker {
+    for (inside, &other) in (INVOKER_NAMESPACE_ID..).zip(others) {
         let mapped = lines
             .iter()
-            .any(|line| (line.outside..line.outside + line.count).contains(&invoker));
+            .any(|line| (line.outside..line.outside + line.count).contains(&other));
         if !mapped {
             lines.push(IdMapLine {
-                inside: INVOKER_NAMESPACE_ID,
-                outside: invoker,
+                inside,
+                outside: other,
                 count: 1,
             });
         }
@@ -164,13 +193,14 @@ fn holder_id_map(own: u32, extended: bool, invoker: Option<u32>) -> Vec<IdMapLin
     lines
 }
 
-/// Whether the holder namespace of a run whose real uid or gid is `own`, with the sudo
-/// invoker's uid or gid `invoker`, maps the host id `id`, read from the single layout of
+/// Whether the holder namespace of a run whose real uid or gid is `own`, with the uids or
+/// gids `others` it maps beside itself ([`namespace_users`]), maps the host id `id`, read
+/// from the single layout of
 /// `holder_id_map`. The extended layout maps every id the single one does, so this holds for
 /// every holder. The pmem store asks it which entries Firecracker can open there
 /// (`storage::pmem_store::entry_owner_is_mapped`).
-pub(crate) fn holder_maps_id(own: u32, invoker: Option<u32>, id: u32) -> bool {
-    holder_id_map(own, false, invoker).iter().any(|line| {
+pub(crate) fn holder_maps_id(own: u32, others: &[u32], id: u32) -> bool {
+    holder_id_map(own, false, others).iter().any(|line| {
         id.checked_sub(line.outside)
             .is_some_and(|offset| offset < line.count)
     })
@@ -228,35 +258,59 @@ fn subordinate_range_granted_to_root(text: &str) -> bool {
 }
 
 /// What decides the id maps of a holder this process would start, as text: its own uid and
-/// gid, for a root run started with sudo the invoker's, and the subordinate id files, which
+/// gid, the users a root run maps beside itself (`namespace_users`: the sudo invoker, and
+/// the data directory's owner), and the subordinate id files, which
 /// decide between the extended and the single layout (`setup_namespace_mappings`: a root
 /// run reads them itself, any other run through newuidmap and newgidmap). Two processes
 /// with the same text start holders whose user namespaces map the same ids. The files are
 /// read at each call: a pool lives for days, and a clone that starts after an edit to
 /// either file would build a namespace the pool's are not.
 pub(crate) fn holder_id_inputs() -> String {
-    let invoker = crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw()));
+    let uid = nix::unistd::getuid().as_raw();
     holder_id_inputs_of(
-        nix::unistd::getuid().as_raw(),
+        uid,
         nix::unistd::getgid().as_raw(),
-        invoker,
+        &mapped_users(uid),
         std::fs::read("/etc/subuid").as_deref().ok(),
         std::fs::read("/etc/subgid").as_deref().ok(),
     )
 }
 
-/// [`holder_id_inputs`] of the ids and of the two files' contents (`None`: unreadable).
+/// The users a process of `uid` maps beside itself in a holder's namespace
+/// ([`namespace_users`] of this process's sudo invoker and its data directory's owner).
+/// The holder's namespace, the pool key that names it and the pmem store's owner rule
+/// (`storage::pmem_store::RunIds`) all read it here.
+pub(crate) fn mapped_users(uid: u32) -> Vec<(u32, u32)> {
+    // Only root maps anyone beside itself; any other run reads nothing more.
+    if uid != 0 {
+        return Vec::new();
+    }
+    namespace_users(
+        uid,
+        crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
+        crate::runtime_dir::store_owner(&crate::paths::data_dir()).ok(),
+    )
+}
+
+/// [`holder_id_inputs`] of the ids, the user mapped beside them, and the two files'
+/// contents (`None`: unreadable).
 fn holder_id_inputs_of(
     uid: u32,
     gid: u32,
-    invoker: Option<(u32, u32)>,
+    users: &[(u32, u32)],
     subuid: Option<&[u8]>,
     subgid: Option<&[u8]>,
 ) -> String {
     use sha2::Digest;
-    let invoker = invoker
-        .map(|(uid, gid)| format!("{uid}:{gid}"))
-        .unwrap_or_else(|| "none".to_string());
+    let invoker = if users.is_empty() {
+        "none".to_string()
+    } else {
+        users
+            .iter()
+            .map(|(uid, gid)| format!("{uid}:{gid}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let digest = |file: Option<&[u8]>| match file {
         Some(text) => hex::encode(&sha2::Sha256::digest(text)[..8]),
         None => "unreadable".to_string(),
@@ -309,16 +363,16 @@ impl InvokerIdMap {
 /// so the second write is allowed.
 fn write_id_map_with_invoker(
     own: u32,
-    invoker: u32,
+    others: &[u32],
     subordinate_file: Option<&str>,
     mut write: impl FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<InvokerIdMap> {
-    let single = id_map_text(&holder_id_map(own, false, Some(invoker)));
+    let single = id_map_text(&holder_id_map(own, false, others));
     if !subordinate_file.is_some_and(subordinate_range_granted_to_root) {
         write(&single)?;
         return Ok(InvokerIdMap::NotGranted);
     }
-    match write(&id_map_text(&holder_id_map(own, true, Some(invoker)))) {
+    match write(&id_map_text(&holder_id_map(own, true, others))) {
         Ok(()) => Ok(InvokerIdMap::Extended),
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
             write(&single)?;
@@ -326,6 +380,34 @@ fn write_id_map_with_invoker(
         }
         Err(error) => Err(error),
     }
+}
+
+/// The users a root run maps beside itself, from 65536: the sudo invoker, and the data
+/// directory's owner when that is not root and not the invoker. A non-root caller maps
+/// nobody beside itself.
+///
+/// The owner's VM runtime directories are under its tmpfs base, `/run/fcvm-<uid>`, mode 0700
+/// (`crate::runtime_dir`), and the VMM binds its sockets there from inside this namespace,
+/// where root's capability to override file permissions applies only to a file whose owner
+/// and group are mapped. Root launching a VM of another user's store without sudo (a service,
+/// `su -`) mapped only itself and its subordinate range, and the VMM's bind failed with
+/// EACCES. So did one started with sudo by a user other than the owner, which mapped only
+/// the invoker.
+fn namespace_users(
+    uid: u32,
+    sudo_invoker: Option<(u32, u32)>,
+    store_owner: Option<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    if uid != 0 {
+        return Vec::new();
+    }
+    let mut users: Vec<(u32, u32)> = sudo_invoker.into_iter().collect();
+    if let Some(owner) = store_owner.filter(|(owner, _)| *owner != 0) {
+        if !users.contains(&owner) {
+            users.push(owner);
+        }
+    }
+    users
 }
 
 /// Set up UID/GID mappings for a process in a new user namespace.
@@ -348,9 +430,12 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     let gid = nix::unistd::getgid().as_raw();
     let pid_s = pid.to_string();
 
-    // Only a root run has a sudo invoker (`sudo_invoker` is None otherwise).
-    let invoker = crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw()));
-    if let (0, Some((invoker_uid, invoker_gid))) = (uid, invoker) {
+    // Only a root run maps users beside itself: the sudo invoker and the data directory's
+    // owner (`namespace_users`). The pool key reads the same list (`holder_id_inputs`).
+    let users = mapped_users(uid);
+    if uid == 0 && !users.is_empty() {
+        let uids: Vec<u32> = users.iter().map(|(uid, _)| *uid).collect();
+        let gids: Vec<u32> = users.iter().map(|(_, gid)| *gid).collect();
         let read = |path: &str| match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
             Err(error) => {
@@ -359,20 +444,20 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
             }
         };
         let uid_map =
-            write_id_map_with_invoker(uid, invoker_uid, read("/etc/subuid").as_deref(), |text| {
+            write_id_map_with_invoker(uid, &uids, read("/etc/subuid").as_deref(), |text| {
                 std::fs::write(format!("/proc/{pid}/uid_map"), text)
             })
             .context("writing uid_map")?;
         let gid_map =
-            write_id_map_with_invoker(gid, invoker_gid, read("/etc/subgid").as_deref(), |text| {
+            write_id_map_with_invoker(gid, &gids, read("/etc/subgid").as_deref(), |text| {
                 std::fs::write(format!("/proc/{pid}/gid_map"), text)
             })
             .context("writing gid_map")?;
         info!(
             pid,
-            ?invoker,
-            "UID/GID mappings written by root with the sudo invoker at 65536: uid_map {}, \
-             gid_map {}",
+            ?users,
+            "UID/GID mappings written by root with the sudo invoker and the store's owner from \
+             65536: uid_map {}, gid_map {}",
             uid_map.describe("/etc/subuid"),
             gid_map.describe("/etc/subgid"),
         );
@@ -383,7 +468,7 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     // These read /etc/subuid and /etc/subgid to authorize the mapping range.
     let uid_ok = tokio::process::Command::new("newuidmap")
         .arg(&pid_s)
-        .args(id_map_args(&holder_id_map(uid, true, None)))
+        .args(id_map_args(&holder_id_map(uid, true, &[])))
         .output()
         .await
         .map(|o| o.status.success())
@@ -391,7 +476,7 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     let gid_ok = uid_ok
         && tokio::process::Command::new("newgidmap")
             .arg(&pid_s)
-            .args(id_map_args(&holder_id_map(gid, true, None)))
+            .args(id_map_args(&holder_id_map(gid, true, &[])))
             .output()
             .await
             .map(|o| o.status.success())
@@ -411,13 +496,13 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     if !uid_ok {
         std::fs::write(
             format!("/proc/{pid}/uid_map"),
-            id_map_text(&holder_id_map(uid, false, None)),
+            id_map_text(&holder_id_map(uid, false, &[])),
         )
         .context("writing uid_map")?;
     }
     std::fs::write(
         format!("/proc/{pid}/gid_map"),
-        id_map_text(&holder_id_map(gid, false, None)),
+        id_map_text(&holder_id_map(gid, false, &[])),
     )
     .context("writing gid_map")?;
     info!(pid, "single UID/GID mapping (fallback)");
@@ -1636,9 +1721,10 @@ fn merge_with(
 /// For a confined start, as soon as its Firecracker binary is known and before anything is
 /// created: the binary has the seccomp filter `fcvm setup` compiled for it, unchanged
 /// ([`crate::confine::Decision::require_filter`]). A host that was upgraded and not set up
-/// again is refused here with nothing started. A binary that cannot be found here fails the
-/// start where it is looked up, with that error; the launch makes this check again on the
-/// binary it runs, and hands the VMM the bytes it checked.
+/// again is refused here with nothing started, and so is a start whose Firecracker binary
+/// cannot be found: no start builds one (`fcvm setup` does), so there is nothing to wait
+/// for. The launch makes this check again on the binary it runs, and hands the VMM the bytes
+/// it checked.
 pub fn require_confined_filter(
     decision: &crate::confine::Decision,
     runtime_config: &RuntimeConfig,
@@ -1646,15 +1732,22 @@ pub fn require_confined_filter(
     if decision.confinement().is_none() {
         return Ok(());
     }
+    let unfound = |why: String| {
+        anyhow::anyhow!(
+            "this start must be confined and cannot be; nothing was started:\n  seccomp: \
+             {why}, so its confined seccomp filter cannot be checked. Run `fcvm setup`"
+        )
+    };
     let firecracker = match runtime_config.firecracker_bin.clone() {
         Some(path) => path,
-        None => match find_firecracker(runtime_config) {
-            Ok(path) => path,
-            Err(_) => return Ok(()),
-        },
+        None => find_firecracker(runtime_config)
+            .map_err(|error| unfound(format!("no Firecracker binary was found ({error:#})")))?,
     };
     if !firecracker.exists() {
-        return Ok(());
+        return Err(unfound(format!(
+            "the Firecracker binary {} does not exist",
+            firecracker.display()
+        )));
     }
     decision.require_filter(&firecracker)
 }
@@ -1666,7 +1759,9 @@ pub fn require_confined_filter(
 /// 1. `RuntimeConfig.firecracker_bin` (from --firecracker-bin, the binary a snapshot
 ///    recorded, or the kernel profile / [firecracker] config)
 /// 2. `FCVM_FIRECRACKER_BIN` env var
-/// 3. PATH lookup (system firecracker)
+///
+/// With neither, it fails: PATH is never searched, because a system-wide
+/// Firecracker is not one of fcvm's builds.
 pub fn find_firecracker(config: &RuntimeConfig) -> Result<std::path::PathBuf> {
     find_firecracker_with_version(config).map(|(firecracker_bin, _)| firecracker_bin)
 }
@@ -1687,7 +1782,7 @@ pub(crate) fn find_firecracker_with_version(
         }
         p
     } else {
-        which::which("firecracker").context("firecracker not found in PATH")?
+        anyhow::bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
     };
 
     // Check version. Cached per binary identity (path + mtime + size): this runs
@@ -1725,34 +1820,33 @@ pub(crate) fn find_firecracker_with_version(
     Ok((firecracker_bin, version))
 }
 
+/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-751-g41e5ae726f0a`).
+/// Cached per binary identity, and only when the probe succeeds, so a binary that cannot
+/// run here keeps failing.
+pub(crate) fn cloud_hypervisor_version(bin: &std::path::Path) -> Option<String> {
+    crate::version_cache::version_output(bin)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
 /// Locate the Cloud Hypervisor binary (#632).
 ///
 /// Resolution order:
 ///   1. `FCVM_CLOUD_HYPERVISOR_BIN` (explicit override)
-///   2. newest content-addressed binary built by `fcvm setup --cloud-hypervisor`
-///      (assets_dir/cloud-hypervisor/cloud-hypervisor-<sha>.bin) — offline, no git ls-remote
-///   3. `cloud-hypervisor` on PATH
-///
-/// The content-addressed lookup carries the fork build (aarch64 SVE register fix,
-/// CH #8268, post-v52.0) that CH snapshot/restore requires. Cold boot (P1) works with
-/// any v52+; the cached build is preferred so CI and dev hosts use the pinned fork.
+///   2. the build of the commit the config's `[cloud_hypervisor]` section names
+///      (assets_dir/cloud-hypervisor/cloud-hypervisor-<sha>.bin, built by
+///      `fcvm setup --cloud-hypervisor`). Its name is computed from the config, so this
+///      needs no network, and when that file is absent the lookup fails: no other build
+///      in the store and nothing on PATH stands in for the configured commit.
+///   3. `cloud-hypervisor` on PATH, only for a config with no `[cloud_hypervisor]` section
 pub fn find_cloud_hypervisor() -> Result<std::path::PathBuf> {
-    // Run `<bin> --version`; returns the trimmed version string on success.
-    // Cached per binary identity (only successful probes are cached), so a
-    // binary that cannot run here keeps failing and keeps falling through.
-    fn version_of(bin: &std::path::Path) -> Option<String> {
-        crate::version_cache::version_output(bin)
-            .ok()
-            .map(|s| s.trim().to_string())
-    }
-
     // 1. Explicit override — must exist and run; no fallback (the user asked for THIS one).
     if let Ok(path) = std::env::var("FCVM_CLOUD_HYPERVISOR_BIN") {
         let p = std::path::PathBuf::from(&path);
         if !p.exists() {
             anyhow::bail!("FCVM_CLOUD_HYPERVISOR_BIN={} does not exist", path);
         }
-        match version_of(&p) {
+        match cloud_hypervisor_version(&p) {
             Some(v) => {
                 debug!(
                     "Found Cloud Hypervisor via FCVM_CLOUD_HYPERVISOR_BIN {:?}: {}",
@@ -1764,29 +1858,69 @@ pub fn find_cloud_hypervisor() -> Result<std::path::PathBuf> {
         }
     }
 
-    // 2. Content-addressed build. A cached binary that can't run here (e.g. an assets_dir
-    //    shared across an incompatible arch/libc) must NOT mask a working PATH binary —
-    //    fall through to PATH instead of failing.
-    if let Some(cached) = crate::setup::newest_cached_cloud_hypervisor() {
-        match version_of(&cached) {
-            Some(v) => {
-                debug!(
-                    "Found Cloud Hypervisor (content-addressed build) {:?}: {}",
-                    cached, v
-                );
-                return Ok(cached);
-            }
-            None => warn!(
-                path = %cached.display(),
-                "cached cloud-hypervisor failed `--version`; falling back to PATH"
-            ),
+    let (plan, _, _) = crate::setup::rootfs::load_plan()
+        .context("reading the config that names the Cloud Hypervisor build")?;
+    find_configured_cloud_hypervisor(&plan, cloud_hypervisor_version, || {
+        which::which("cloud-hypervisor").map_err(Into::into)
+    })
+}
+
+/// [`find_cloud_hypervisor`] for the loaded config `plan`: the build it names, in the store
+/// of the assets directory it names. Both come from that one config and not from this
+/// process's paths: `fcvm fleet` starts with the default paths, and its agent looks up the
+/// build that its `fcvm vm run` commands, which read the config, run.
+fn find_configured_cloud_hypervisor(
+    plan: &crate::setup::rootfs::Plan,
+    version_of: impl Fn(&std::path::Path) -> Option<String>,
+    on_path: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<std::path::PathBuf> {
+    find_cloud_hypervisor_in(
+        plan.cloud_hypervisor.as_ref(),
+        &crate::setup::kernel::cloud_hypervisor_store_of(plan),
+        version_of,
+        on_path,
+    )
+}
+
+/// [`find_cloud_hypervisor`] after the override: the configured build in `store`, or PATH
+/// when nothing is configured. `version_of` and `on_path` are parameters so tests need
+/// neither a real binary nor the process's PATH.
+fn find_cloud_hypervisor_in(
+    pin: Option<&crate::setup::rootfs::CloudHypervisorConfig>,
+    store: &std::path::Path,
+    version_of: impl Fn(&std::path::Path) -> Option<String>,
+    on_path: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<std::path::PathBuf> {
+    // 2. The configured build, or nothing.
+    if let Some(pin) = pin {
+        let bin = crate::setup::kernel::cloud_hypervisor_path_in(store, pin)?;
+        if !bin.exists() {
+            anyhow::bail!(
+                "Cloud Hypervisor commit {} of {} is not built here ({} is missing): run \
+                 `fcvm setup --cloud-hypervisor`, or set FCVM_CLOUD_HYPERVISOR_BIN",
+                pin.commit,
+                pin.repo,
+                bin.display()
+            );
         }
+        return match version_of(&bin) {
+            Some(v) => {
+                debug!("Found Cloud Hypervisor (configured build) {:?}: {}", bin, v);
+                Ok(bin)
+            }
+            None => anyhow::bail!(
+                "the Cloud Hypervisor build of commit {} ({}) failed `--version`; remove it and \
+                 run `fcvm setup --cloud-hypervisor`",
+                pin.commit,
+                bin.display()
+            ),
+        };
     }
 
-    // 3. PATH.
-    let bin = which::which("cloud-hypervisor").context(
-        "cloud-hypervisor not found: build it with `fcvm setup --cloud-hypervisor`, \
-         set FCVM_CLOUD_HYPERVISOR_BIN, or install it on PATH",
+    // 3. PATH, for a config that names no build.
+    let bin = on_path().context(
+        "cloud-hypervisor not found: the config has no [cloud_hypervisor] section to build \
+         one from; set FCVM_CLOUD_HYPERVISOR_BIN, or install it on PATH",
     )?;
     match version_of(&bin) {
         Some(v) => {
@@ -1800,35 +1934,108 @@ pub fn find_cloud_hypervisor() -> Result<std::path::PathBuf> {
     }
 }
 
-/// Parse Firecracker version from --version output
+/// Parse Firecracker version from `--version` output without compiling a `Regex`.
 ///
-/// Expected format: "Firecracker v1.14.0" or similar
+/// Matches the leftmost `v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`
+/// occurrence (e.g. `"Firecracker v1.17.0-dev+fcvm.drive-overrides"`).
 pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersion> {
-    // Find version number pattern vX.Y.Z, with an optional pre-release suffix (-dev).
-    let version_re =
-        regex::Regex::new(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
-            .context("invalid regex")?;
+    fn is_meta_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
+    }
 
-    let caps = version_re
-        .captures(output)
-        .context("could not parse Firecracker version from output")?;
+    let bytes = output.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let digit_start = if bytes[pos] == b'v' { pos + 1 } else { pos };
+        let mut i = digit_start;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start || i >= bytes.len() || bytes[i] != b'.' {
+            pos += 1;
+            continue;
+        }
+        let major_end = i;
+        i += 1;
+        let minor_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == minor_start || i >= bytes.len() || bytes[i] != b'.' {
+            pos += 1;
+            continue;
+        }
+        let minor_end = i;
+        i += 1;
+        let patch_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == patch_start {
+            pos += 1;
+            continue;
+        }
+        let patch_end = i;
 
-    let major: u32 = caps[1].parse().context("invalid major version")?;
-    let minor: u32 = caps[2].parse().context("invalid minor version")?;
-    let patch: u32 = caps[3].parse().context("invalid patch version")?;
+        let major: u32 = output[digit_start..major_end]
+            .parse()
+            .context("invalid major version")?;
+        let minor: u32 = output[minor_start..minor_end]
+            .parse()
+            .context("invalid minor version")?;
+        let patch: u32 = output[patch_start..patch_end]
+            .parse()
+            .context("invalid patch version")?;
 
-    let build: Vec<&str> = caps
-        .get(5)
-        .map(|build| build.as_str()[1..].split('.').collect())
-        .unwrap_or_default();
-    Ok(FirecrackerVersion {
-        release: (major, minor, patch),
-        prerelease: caps.get(4).is_some(),
-        drive_overrides: build.first() == Some(&"fcvm") && build.contains(&"drive-overrides"),
-        numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
-        write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
-        tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
-    })
+        let prerelease = if i + 1 < bytes.len() && bytes[i] == b'-' && is_meta_byte(bytes[i + 1]) {
+            i += 1;
+            while i < bytes.len() && is_meta_byte(bytes[i]) {
+                i += 1;
+            }
+            true
+        } else {
+            false
+        };
+
+        let build_slice = if i + 1 < bytes.len() && bytes[i] == b'+' && is_meta_byte(bytes[i + 1]) {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() && is_meta_byte(bytes[i]) {
+                i += 1;
+            }
+            &output[start..i]
+        } else {
+            ""
+        };
+
+        let mut build = build_slice.split('.');
+        let is_fcvm = build.next() == Some("fcvm");
+        let (mut drive_overrides, mut numa_window, mut write_set, mut tap_fd, mut block_queues) =
+            (false, false, false, false, false);
+        if is_fcvm {
+            for tag in build {
+                match tag {
+                    "drive-overrides" => drive_overrides = true,
+                    "numa-window" => numa_window = true,
+                    "write-set" => write_set = true,
+                    "tap-fd" => tap_fd = true,
+                    "block-queues" => block_queues = true,
+                    _ => {}
+                }
+            }
+        }
+        return Ok(FirecrackerVersion {
+            release: (major, minor, patch),
+            prerelease,
+            drive_overrides,
+            numa_window,
+            write_set,
+            tap_fd,
+            block_queues,
+        });
+    }
+
+    anyhow::bail!("could not parse Firecracker version from output")
 }
 
 /// A Firecracker build's version, from its `--version` output.
@@ -1849,6 +2056,9 @@ pub(crate) struct FirecrackerVersion {
     /// Whether the build metadata says a net device takes `host_dev_fd`, a TAP queue the
     /// VMM inherited (`tap-fd` after `+fcvm.`, ejc3/firecracker).
     pub tap_fd: bool,
+    /// Whether a drive takes a queue count (`block-queues` after `+fcvm.`), which puts the
+    /// drive's queue on a worker thread of its own. A build without it refuses the field.
+    pub block_queues: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -1863,6 +2073,31 @@ pub(crate) fn firecracker_takes_numa_window(bin: &Path) -> bool {
         .ok()
         .and_then(|out| parse_firecracker_version(&out).ok())
         .is_some_and(|version| version.numa_window)
+}
+
+/// Where the Firecracker at `bin` serves a drive's queue: on a worker thread of the drive's
+/// own when its version says it takes a queue count, and on the VMM thread when it does not
+/// or its version cannot be read.
+pub(crate) fn firecracker_drive_queue(bin: &Path) -> crate::firecracker::api::DriveQueue {
+    let version = crate::version_cache::version_output(bin)
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|out| parse_firecracker_version(&out).map_err(|e| format!("{e:#}")));
+    let takes = match version {
+        Ok(version) => version.block_queues,
+        Err(e) => {
+            warn!(
+                firecracker = %bin.display(),
+                error = %e,
+                "could not read the Firecracker version; serving every drive on the VMM thread"
+            );
+            false
+        }
+    };
+    if takes {
+        crate::firecracker::api::DriveQueue::Workers(1)
+    } else {
+        crate::firecracker::api::DriveQueue::VmmThread
+    }
 }
 
 impl FirecrackerVersion {
@@ -2190,7 +2425,11 @@ pub struct CleanupContext {
     /// Each volume's server, for its inode table at snapshot time, one entry per volume.
     /// Dropped during cleanup.
     pub volume_tables: Vec<crate::volume::TableSource>,
+    /// The VM's runtime directory (`paths::vm_runtime_dir`): sockets and markers.
     pub data_dir: PathBuf,
+    /// The VM's disk directory (`paths::vm_disk_dir`): disks, and the logs the runtime
+    /// directory does not hold.
+    pub disk_dir: PathBuf,
     pub health_cancel_token: Option<tokio_util::sync::CancellationToken>,
     pub health_monitor_handle: Option<JoinHandle<()>>,
     pub output_listener_handle: Option<JoinHandle<()>>,
@@ -2391,18 +2630,46 @@ pub async fn cleanup_vm_verified(
     cleanup_vm_inner(ctx, vm_manager, holder_child, network, state_manager).await
 }
 
-/// Copy a VM's logs into `dest_dir` as `fcvm-<kind>-<vm_id>.log`: the Firecracker log (for
-/// debugging snapshot restore failures) and the container output a `podman prepare` kept, which it
-/// forwards nowhere else. A Firecracker log that cannot be copied is logged; container output that
-/// cannot be copied is an error, because it is lost once the directory is removed.
-async fn save_vm_logs(data_dir: &Path, vm_id: &str, dest_dir: &Path) -> Result<()> {
+/// Set (to anything but empty or `0`) to have teardown copy the VM's Firecracker log to
+/// `/tmp/fcvm-firecracker-<vm_id>.log`. Unset, no copy is made: one copy per exit is unbounded
+/// growth of one flat directory on a host that starts VMs continuously.
+pub(crate) const KEEP_FIRECRACKER_LOG_ENV: &str = "FCVM_KEEP_FIRECRACKER_LOG";
+
+fn keep_firecracker_log() -> bool {
+    std::env::var(KEEP_FIRECRACKER_LOG_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Copy a VM's logs into `dest_dir` as `fcvm-<kind>-<vm_id>.log`: the VMM log at `vmm_log`, where
+/// the VMM was told to write it (only when `keep_firecracker`, for debugging snapshot restore
+/// failures), and the container output a `podman prepare` kept in `disk_dir`, which it forwards
+/// nowhere else. A VMM log that cannot be copied is logged; container output that cannot be
+/// copied is an error, because it is lost once the directory is removed.
+async fn save_vm_logs(
+    vmm_log: Option<&Path>,
+    disk_dir: &Path,
+    vm_id: &str,
+    dest_dir: &Path,
+    keep_firecracker: bool,
+) -> Result<()> {
     let mut lost = Vec::new();
-    for (name, kind) in [
-        ("firecracker.log", "firecracker"),
-        (super::podman::CONTAINER_LOG, "container"),
-        (super::podman::CONTAINER_LOG_ROTATED, "container.1"),
-    ] {
-        let src = data_dir.join(name);
+    let logs = [
+        (vmm_log.map(Path::to_path_buf), "firecracker"),
+        (
+            Some(disk_dir.join(super::podman::CONTAINER_LOG)),
+            "container",
+        ),
+        (
+            Some(disk_dir.join(super::podman::CONTAINER_LOG_ROTATED)),
+            "container.1",
+        ),
+    ];
+    for (src, kind) in logs {
+        if kind == "firecracker" && !keep_firecracker {
+            continue;
+        }
+        let Some(src) = src else {
+            continue;
+        };
         if !src.exists() {
             continue;
         }
@@ -2430,6 +2697,22 @@ async fn save_vm_logs(data_dir: &Path, vm_id: &str, dest_dir: &Path) -> Result<(
 /// level a whole log is far below it (the largest of 382 kept on one test host was 129 KiB).
 pub(crate) const FIRECRACKER_LOG_KEPT: u64 = 16 << 20;
 
+/// Where the data of `file`, `len` bytes long, starts: after the hole at its start, if it has
+/// one. A file that is all hole starts at its end. A filesystem that cannot say
+/// (`SEEK_DATA` refused) is read as having none.
+fn first_data(file: &tokio::fs::File, len: u64) -> u64 {
+    use std::os::fd::AsRawFd;
+    // SAFETY: lseek on a descriptor `file` owns, with no pointers.
+    let at = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_DATA) };
+    if at >= 0 {
+        (at as u64).min(len)
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+        len
+    } else {
+        0
+    }
+}
+
 /// Where teardown copies a VM's log of `kind` (`firecracker`, `container`, `container.1`).
 pub(crate) fn saved_log_path(dest_dir: &Path, kind: &str, vm_id: &str) -> PathBuf {
     dest_dir.join(format!("fcvm-{kind}-{vm_id}.log"))
@@ -2441,7 +2724,10 @@ pub(crate) fn saved_log_path(dest_dir: &Path, kind: &str, vm_id: &str) -> PathBu
 /// so a symlink planted at the name cannot make fcvm (often root) overwrite the file it points to.
 ///
 /// With `keep`, a `src` longer than that many bytes is copied from its end: from the first whole
-/// line in its last `keep` bytes, after a line saying how much was left out.
+/// line in its last `keep` bytes, after a line saying how much was left out. A `src` whose start
+/// was dropped while it was written (a hole, as [`crate::firecracker::vm`]'s cap on a log in the
+/// runtime directory leaves) is copied from the first whole line after the hole, and a second
+/// line says how much was dropped.
 pub(crate) async fn publish_log(
     src: &std::path::Path,
     dest: &std::path::Path,
@@ -2462,11 +2748,13 @@ pub(crate) async fn publish_log(
     let copied = async {
         let mut input = tokio::fs::File::open(src).await?;
         let len = input.metadata().await?.len();
-        match keep {
-            Some(keep) if len > keep => {
+        let dropped = first_data(&input, len);
+        let cut = keep.map_or(0, |keep| len.saturating_sub(keep)).max(dropped);
+        match cut {
+            cut if cut > 0 => {
                 // The byte before the cut says whether the cut lands inside a line: when it is
                 // a newline the kept bytes start with a whole line, and nothing more is skipped.
-                input.seek(std::io::SeekFrom::Start(len - keep - 1)).await?;
+                input.seek(std::io::SeekFrom::Start(cut - 1)).await?;
                 let mut before = [0u8; 1];
                 input.read_exact(&mut before).await?;
                 let mut input = tokio::io::BufReader::new(input);
@@ -2475,14 +2763,17 @@ pub(crate) async fn publish_log(
                     let mut partial = Vec::new();
                     skipped = input.read_until(b'\n', &mut partial).await? as u64;
                 }
-                out.write_all(
-                    format!(
-                        "fcvm: the first {} of this log's {len} bytes were not kept\n",
-                        len - keep + skipped
-                    )
-                    .as_bytes(),
-                )
-                .await?;
+                let mut note = format!(
+                    "fcvm: the first {} of this log's {len} bytes were not kept\n",
+                    cut + skipped
+                );
+                if dropped > 0 {
+                    note.push_str(&format!(
+                        "fcvm: {dropped} of them were dropped while the VM ran, to hold the log \
+                         in the VM's runtime directory to its cap\n"
+                    ));
+                }
+                out.write_all(note.as_bytes()).await?;
                 tokio::io::copy(&mut input, &mut out).await?;
             }
             _ => {
@@ -2512,6 +2803,7 @@ async fn cleanup_vm_inner(
         mut volume_server_handles,
         volume_tables: _,
         data_dir,
+        disk_dir,
         health_cancel_token,
         health_monitor_handle,
         mut output_listener_handle,
@@ -2522,6 +2814,9 @@ async fn cleanup_vm_inner(
     let cleanup_start = std::time::Instant::now();
     let cpu_before = reaped_children_cpu();
     let mut failures = CleanupFailures::default();
+    // Where the VMM was told to write its log: the runtime or the disk directory
+    // (`crate::firecracker::firecracker_log`).
+    let vmm_log = vm_manager.vmm_log_path().map(Path::to_path_buf);
     info!("cleaning up resources");
 
     // --- Phase 1: signal everything. No `await` until all signals are out. -------------
@@ -2665,15 +2960,22 @@ async fn cleanup_vm_inner(
     let state_deleted = state_manager.delete_state(&vm_id);
     let data_dir_removed = async {
         // The logs are copied out BEFORE removing the directory they live in.
-        let saved = save_vm_logs(&data_dir, &vm_id, std::path::Path::new("/tmp")).await;
+        let saved = save_vm_logs(
+            vmm_log.as_deref(),
+            &disk_dir,
+            &vm_id,
+            std::path::Path::new("/tmp"),
+            keep_firecracker_log(),
+        )
+        .await;
 
         failpoint::hit_async("teardown.pre_remove_data_dir").await;
-        // Includes disks, sockets, everything under the VM's runtime directory. A clone of
-        // this VM's snapshot binds its own directory on a tmpfs of its own namespace, not
-        // over this one, so nothing waits for a restore (#1311).
-        let removed = remove_runtime_dir(&data_dir)
+        // The runtime directory (sockets, markers) and the disk directory (disks, logs). A
+        // clone of this VM's snapshot binds its own directories on a tmpfs of its own
+        // namespace, not over these, so nothing waits for a restore (#1311).
+        let removed = remove_vm_dirs(&data_dir, &disk_dir)
             .await
-            .map(|()| info!(vm_id = %vm_id, "cleaned up VM data directory"));
+            .map(|()| info!(vm_id = %vm_id, "cleaned up VM directories"));
         (saved, removed)
     };
     let (exports_removed, state_deleted, (logs_saved, data_dir_removed)) =
@@ -2683,11 +2985,18 @@ async fn cleanup_vm_inner(
     failures.record("saving the container's output", logs_saved);
     failures.record("removing VM data directory", data_dir_removed);
     // Teardown removed what it made. This deletes the VM's owner record; a resource it
-    // cannot remove stays recorded for the next launch (crate::reclaim).
+    // cannot remove stays recorded for the next sweep (crate::reclaim).
     failures.record(
         "reclaiming the VM's recorded resources",
         crate::reclaim::complete(&vm_id).await,
     );
+    // A snapshot generation deleted while this VM's VMM mapped its memory file is queued for
+    // the btrfs cleaner only now that the VMM has exited: ask for it to be dropped now rather
+    // than with every generation deleted in the next 30 s (#2266). Nothing queued, nothing
+    // asked.
+    if let Some(store) = data_dir.parent() {
+        crate::storage::cleaner::drop_deleted_subvolumes_async(store).await;
+    }
     let disk_us = disk_start.elapsed().as_micros();
 
     info!(
@@ -2792,6 +3101,8 @@ pub struct SnapshotRestoreConfig {
     pub memory_backend: MemoryBackend,
     /// Source disk for CoW copy
     pub source_disk_path: PathBuf,
+    /// Precomputed total extent count of the snapshot's `disk/` files, if recorded.
+    pub disk_extents: Option<u64>,
     /// Original VM lineage (from original cache creation), used for disk redirects.
     pub original_vm_id: String,
     /// Exact vsock base path embedded in the source VMM state. When the load
@@ -2814,6 +3125,10 @@ pub struct SnapshotRestoreConfig {
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
     pub snapshot_dir: Option<PathBuf>,
+    /// The Cloud Hypervisor build that wrote the snapshot, as its metadata records it
+    /// (`SnapshotMetadata::cloud_hypervisor_version`). A Cloud Hypervisor restore refuses a
+    /// snapshot another build wrote; a Firecracker restore does not read it.
+    pub cloud_hypervisor_version: Option<String>,
 }
 
 /// What Firecracker reports when it cannot read a snapshot's format, from
@@ -2823,8 +3138,8 @@ pub struct SnapshotRestoreConfig {
 /// first ("An error occurred during bitcode serialization: <cause>"), which is what
 /// v1.17.0 reports for a format 11 snapshot.
 const FIRECRACKER_UNREADABLE_SNAPSHOT: [&str; 2] = [
-    "Invalid data version",
-    "An error occurred during bitcode serialization",
+    crate::firecracker::error_text::INVALID_DATA_VERSION,
+    crate::firecracker::error_text::STATE_DOES_NOT_DECODE,
 ];
 
 /// Why a Firecracker restore runs on the binary it runs on.
@@ -3013,16 +3328,98 @@ fn snapshot_load_drive_overrides(
     Some(overrides)
 }
 
-/// The VM directories a restore's snapshot names its disks under: the VM the snapshot
+/// The ids of the VMs a restore's snapshot names its disks under: the VM the snapshot
 /// lineage started from, and the VM the snapshot was taken of when that is another one.
-fn clone_source_dirs(restore_config: &SnapshotRestoreConfig) -> Vec<PathBuf> {
-    let mut dirs = vec![paths::vm_runtime_dir(&restore_config.original_vm_id)];
-    if let Some(ref snapshot_vm_id) = restore_config.snapshot_vm_id {
-        if snapshot_vm_id != &restore_config.original_vm_id {
-            dirs.push(paths::vm_runtime_dir(snapshot_vm_id));
+fn source_vm_ids<'a>(original_vm_id: &'a str, snapshot_vm_id: Option<&'a str>) -> Vec<&'a str> {
+    let mut ids = vec![original_vm_id];
+    if let Some(snapshot_vm_id) = snapshot_vm_id {
+        if snapshot_vm_id != original_vm_id {
+            ids.push(snapshot_vm_id);
+        }
+    }
+    ids
+}
+
+/// The source VMs' runtime directories as the snapshot recorded them: each directory `D`
+/// named by one of `ids`, inside this host's `vm-disks`, for which a disk path the snapshot
+/// names is under `D/disks/`. What the snapshot recorded is what the VMM will open, so these
+/// are the directories to check (#608) and to redirect, whatever layout the build that made
+/// the snapshot used (`vm-disks/<id>`, or `vm-disks/<bucket>/<id>`).
+///
+/// A directory outside `vm-disks` of this data directory is not taken (a snapshot made under
+/// another data directory, #638), nor one named by another VM's id (a sibling's disk, #608):
+/// the coverage check then refuses the restore.
+fn recorded_source_dirs<'p>(
+    disk_paths: impl IntoIterator<Item = &'p Path>,
+    ids: &[&str],
+) -> Vec<PathBuf> {
+    let vm_disks = paths::vm_disks_dir();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in disk_paths {
+        let dir = path.ancestors().skip(1).find(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| ids.contains(&name))
+        });
+        let Some(dir) = dir else {
+            continue;
+        };
+        let under_disks = path.starts_with(dir.join("disks"));
+        if under_disks
+            && dir.starts_with(&vm_disks)
+            && dir != vm_disks
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
         }
     }
     dirs
+}
+
+/// The disk paths inside this host's `vm-disks` that a VMM state names, as far as
+/// `recorded_source_dirs` needs them: for each occurrence of `<data_dir>/vm-disks/` followed
+/// by `<id>/disks/` or by one directory and `<id>/disks/`, for an id of `ids`, the path up
+/// to and including `disks/`. The serialized state gives no reliable end to a string, so the
+/// path is matched by its known parts and never read to an end; the data directory's own
+/// bytes are matched exactly.
+fn vmstate_vm_disks_paths(bytes: &[u8], ids: &[&str]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let vm_disks = paths::vm_disks_dir();
+    let mut prefix = vm_disks.as_os_str().as_bytes().to_vec();
+    prefix.push(b'/');
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = bytes[from..]
+        .windows(prefix.len())
+        .position(|window| window == prefix.as_slice())
+    {
+        let rest = &bytes[from + at + prefix.len()..];
+        for id in ids {
+            let mut tail = id.as_bytes().to_vec();
+            tail.extend_from_slice(b"/disks/");
+            if rest.starts_with(&tail) {
+                found.push(vm_disks.join(id).join("disks/"));
+                continue;
+            }
+            // One directory between vm-disks and the id: a bucket, short and plain.
+            let Some(slash) = rest.iter().take(64).position(|byte| *byte == b'/') else {
+                continue;
+            };
+            let segment = &rest[..slash];
+            let plain =
+                !segment.is_empty() && segment.iter().all(|b| b.is_ascii_graphic() && *b != b'/');
+            if plain && rest[slash + 1..].starts_with(&tail) {
+                found.push(
+                    vm_disks
+                        .join(std::ffi::OsStr::from_bytes(segment))
+                        .join(id)
+                        .join("disks/"),
+                );
+            }
+        }
+        from += at + prefix.len();
+    }
+    found
 }
 
 /// The vsock base path a restored VMM's state names, which a snapshot of the clone
@@ -3072,9 +3469,9 @@ fn balloon_target_failure(error: anyhow::Error, target_mib: u32) -> anyhow::Erro
 /// another process has just changed.
 pub(crate) async fn require_active_balloon(
     client: &crate::firecracker::FirecrackerClient,
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
 ) -> Result<()> {
-    let _snapshot_lock = acquire_vm_snapshot_lock(disk_path).await?;
+    let _snapshot_lock = acquire_vm_snapshot_lock(vm_runtime_dir).await?;
     let device = client
         .balloon_device()
         .await
@@ -3211,7 +3608,10 @@ pub struct RestoreParams<'a> {
     pub decision: crate::confine::Decision,
     pub vm_id: &'a str,
     pub vm_name: &'a str,
+    /// The clone's runtime directory (`paths::vm_runtime_dir`): its sockets.
     pub data_dir: &'a Path,
+    /// The clone's disk directory (`paths::vm_disk_dir`): its disks and log.
+    pub disk_dir: &'a Path,
     pub socket_path: &'a Path,
     pub runtime_config: &'a RuntimeConfig,
     pub restore_config: &'a SnapshotRestoreConfig,
@@ -3268,6 +3668,22 @@ pub struct RestoreIdentity {
     /// records no proxy, and a guest restored without one must not keep the proxy of
     /// the run that made the snapshot.
     pub proxy: GuestProxy,
+    /// Whether the guest has an IPv6 default route via its gateway: this namespace's
+    /// mode, which a boot gives as `ipv6=...` with or without `|local`
+    /// (`ipv6_default_route`). None, for a guest without IPv6, keeps the snapshot's.
+    pub ipv6_default_route: Option<bool>,
+}
+
+/// The IPv6 mode a restore gives the guest, from the restoring namespace: a default
+/// route via the gateway when it reaches beyond it, none when the gateway is all it
+/// reaches (a rootless namespace on a host without global IPv6). The boot fixed the
+/// mode of the host that made the snapshot, which a later host need not share
+/// (#2549). None for a network without guest IPv6.
+pub fn ipv6_default_route(network_config: &NetworkConfig) -> Option<bool> {
+    network_config
+        .guest_ipv6
+        .as_ref()
+        .map(|_| !network_config.guest_ipv6_local_only)
 }
 
 /// The proxy settings a guest is given (`vm_config::guest_proxy`), at boot in the boot
@@ -3302,6 +3718,9 @@ impl RestoreIdentity {
             "https_proxy": self.proxy.https_proxy,
             "no_proxy": self.proxy.no_proxy,
         });
+        if let Some(default_route) = self.ipv6_default_route {
+            document["ipv6-default-route"] = serde_json::Value::Bool(default_route);
+        }
         // This fcvm's output listener takes fc-agent's own lines (the `agent` stream) and
         // logs them (`run_output_listener`). fc-agent sends a restore's progress lines
         // there only when the document says so; without it, as from an fcvm older than
@@ -3332,7 +3751,15 @@ fn rootfs_disk_vm_ids_in_bytes(bytes: &[u8]) -> Vec<String> {
         .windows(PREFIX.len())
         .position(|w| w == PREFIX)
     {
-        let id_start = search_from + rel + PREFIX.len();
+        let mut id_start = search_from + rel + PREFIX.len();
+        // `vm-disks/<bucket>/<id>` (paths::vm_disk_dir), or `vm-disks/<id>` from builds
+        // before the buckets.
+        let bucket = bytes.get(id_start..id_start + 3);
+        if bucket.is_some_and(|b| {
+            b[2] == b'/' && std::str::from_utf8(&b[..2]).is_ok_and(paths::is_vm_bucket)
+        }) {
+            id_start += 3;
+        }
         let mut id_end = id_start;
         while id_end < bytes.len() {
             let c = bytes[id_end];
@@ -3383,14 +3810,18 @@ fn assert_vmstate_vsock_source_matches(vmstate_path: &Path, source_path: &Path) 
 
 /// Build the ordered `(mountpoint, source)` bind pairs that isolate a clone.
 ///
-/// Every disk dir the vmstate references is redirected to the clone runtime
-/// dir. The source vsock directory (parent of the vmstate-embedded socket) is
-/// redirected to `vsock_target_dir` — the clone runtime dir by default, or a
-/// caller-owned `--vsock-dir`. When the source colocated its vsock with its
-/// disks AND the clone wants a different vsock target, the pair list splits at
-/// the existing `disks/` directory boundary: the whole source dir goes to the
-/// vsock target first, then the clone's `disks/` is bound back on top (order
-/// matters — the second mountpoint resolves inside the first mount).
+/// Every source disk directory the vmstate references is redirected to the clone's disk
+/// directory (`clone_dir`). The source vsock directory is the parent of the socket path
+/// the snapshot recorded (`source_vsock_socket_path`), never one derived from the source
+/// VM's id: a snapshot made before the runtime directories moved to tmpfs records it in
+/// the source's disk directory, a later one in the source's runtime directory, and a
+/// `--vsock-dir` source wherever that named. It is redirected to `vsock_target_dir`, the
+/// clone's runtime directory by default or a caller-owned `--vsock-dir`. When the source
+/// colocated its vsock with its disks and the clone wants a different vsock target, which
+/// is every snapshot made before the move, the pair list splits at the existing `disks/`
+/// directory boundary: the whole source dir goes to the vsock target first, then the
+/// clone's `disks/` is bound back on top (order matters: the second mountpoint resolves
+/// inside the first mount).
 ///
 /// `vsock_redirected` is false when the snapshot load overrides the vsock path
 /// (Firecracker 1.16.0 and later): the source vsock directory then gets no pair, and
@@ -3454,6 +3885,85 @@ fn build_clone_mount_redirects(
     Ok(redirects)
 }
 
+/// The redirect pairs of a restored clone ([`build_clone_mount_redirects`]) and the
+/// directory its vsock sockets go to: `vsock_dir` (`--vsock-dir`) when given, else the
+/// clone's runtime directory. The source disk directories (`source_dirs`, from what the
+/// snapshot recorded) go to the clone's disk directory, and the source vsock directory is
+/// taken from `source_vsock_socket_path`, the path the snapshot recorded. A load that
+/// overrides every source path needs no pair.
+fn clone_redirect_pairs(
+    source_dirs: &[PathBuf],
+    source_vsock_socket_path: &Path,
+    vsock_dir: Option<&Path>,
+    runtime_dir: &Path,
+    disk_dir: &Path,
+    overrides: LoadOverrides,
+) -> Result<(Vec<(PathBuf, PathBuf)>, PathBuf)> {
+    if overrides == LoadOverrides::None && in_a_runtime_place(source_vsock_socket_path) {
+        let (major, minor, patch) = VSOCK_OVERRIDE_MIN_FIRECRACKER;
+        bail!(
+            "this snapshot records its vsock socket in its source VM's runtime directory on tmpfs \
+             ({}), and this Firecracker is older than {major}.{minor}.{patch}, so its snapshot load \
+             cannot be told the clone's own socket. Redirecting the recorded directory instead \
+             would make that directory on the host when the source is gone, and let a running \
+             source's teardown detach the clone's socket. Restore it with Firecracker \
+             {major}.{minor}.{patch} or later (every Firecracker fcvm builds is)",
+            source_vsock_socket_path.display()
+        );
+    }
+    let disk_dirs = match overrides {
+        LoadOverrides::Everything => Vec::new(),
+        LoadOverrides::None | LoadOverrides::Vsock => source_dirs.to_vec(),
+    };
+    let vsock_target_dir = vsock_dir.unwrap_or(runtime_dir).to_path_buf();
+    let redirects = build_clone_mount_redirects(
+        &disk_dirs,
+        source_vsock_socket_path,
+        disk_dir,
+        &vsock_target_dir,
+        overrides == LoadOverrides::None,
+    )?;
+    Ok((redirects, vsock_target_dir))
+}
+
+/// Whether `socket` is in a VM's runtime directory (`<runtime>/vm/<bucket>/<12 hex>/`, or
+/// `<runtime>/vm/<16 hex>/` as a snapshot of an earlier build recorded it), where a VM
+/// started by this build keeps its vsock socket, rather than in a disk directory under
+/// `vm-disks` (a snapshot from before the move) or a `--vsock-dir`.
+fn in_a_runtime_place(socket: &Path) -> bool {
+    let hex = |name: Option<&std::ffi::OsStr>, len: usize| {
+        name.and_then(|name| name.to_str()).is_some_and(|name| {
+            name.len() == len
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    };
+    let is_vm_dir = |dir: Option<&Path>| {
+        dir.and_then(Path::file_name)
+            .is_some_and(|name| name == crate::runtime_dir::VM_DIR)
+    };
+    let Some(dir) = socket.parent() else {
+        return false;
+    };
+    let above = dir.parent();
+    // <runtime>/vm/<bucket>/<12 hex>
+    (hex(dir.file_name(), 12)
+        && hex(above.and_then(Path::file_name), 2)
+        && is_vm_dir(above.and_then(Path::parent)))
+        // <runtime>/vm/<16 hex>
+        || (hex(dir.file_name(), 16) && is_vm_dir(above))
+}
+
+/// What a load overrides, from whether it overrides the drives and the vsock path.
+fn overrides_of(drives: bool, vsock: bool) -> LoadOverrides {
+    match (drives, vsock) {
+        (true, _) => LoadOverrides::Everything,
+        (false, true) => LoadOverrides::Vsock,
+        (false, false) => LoadOverrides::None,
+    }
+}
+
 /// The directories directly inside `view`, sorted.
 fn view_entries(view: &Path) -> Result<Vec<PathBuf>> {
     view_children(view, |kind| kind.is_dir())
@@ -3470,7 +3980,17 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
         .with_context(|| format!("listing {} for the clone's mount view", view.display()))?
     {
         let entry = entry.with_context(|| format!("listing {}", view.display()))?;
-        if entry.file_type().is_ok_and(|kind| wanted(&kind)) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // The store's own entries (`VmDiskStore::is_internal`, exact names) are directories,
+        // no VM's and never a source path. Every other entry, a dot name or a regular file
+        // with one of the store's names included, may be a disk a VM was given (a `--disk`
+        // under `vm-disks`) or a directory holding one.
+        if kind.is_dir() && crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
+            continue;
+        }
+        if wanted(&kind) {
             children.push(entry.path());
         }
     }
@@ -3478,13 +3998,53 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
     Ok(children)
 }
 
+/// The view's entries with every bucket (`paths::is_vm_bucket`) that holds a redirect's
+/// mountpoint or one of the clone's own directories replaced by that bucket's own entries.
+///
+/// The view's direct entries are buckets (and, from builds before the buckets, VM
+/// directories). A bucket that held a mountpoint and were bound onto itself would put that
+/// mountpoint on the host's real directory under it, whose removal by its VM's teardown
+/// detaches the clone's mount (#1187); kept whole after the pairs, it would cover them.
+/// So such a bucket is made in the view's tmpfs like the mountpoints in it, and its entries
+/// are kept one by one, one bucket's worth, not every VM's: its directories (returned first)
+/// and its regular files (returned second, for `keep_files`), such as a read-only `--disk`
+/// image a source VM was given from inside the bucket.
+fn expand_buckets(
+    entries: Vec<PathBuf>,
+    pairs: &[(PathBuf, PathBuf)],
+    own: &[&Path],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut expanded = Vec::with_capacity(entries.len());
+    let mut files = Vec::new();
+    for entry in entries {
+        let bucket = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(paths::is_vm_bucket);
+        let holds = pairs
+            .iter()
+            .map(|(mountpoint, _)| mountpoint.as_path())
+            .chain(own.iter().copied())
+            .any(|path| path != entry && path.starts_with(&entry));
+        if bucket && holds {
+            expanded.extend(view_entries(&entry)?);
+            files.extend(view_files(&entry)?);
+        } else {
+            expanded.push(entry);
+        }
+    }
+    expanded.sort();
+    files.sort();
+    Ok((expanded, files))
+}
+
 /// The mount view of a clone's VMM, or `None` when the snapshot load overrides every source
 /// path and the VMM needs no mount namespace.
 ///
-/// With `None` nothing under `view` is read. `view` is the directory every VM's runtime
+/// With `None` nothing under `view` is read. `view` is the directory every VM's disk
 /// directory is in, so listing it costs a directory entry per VM alive, and btrfs takes a
 /// directory's lock exclusively to open it for reading and again in each read of it, which
-/// is the lock every other start's `mkdir` of its own runtime directory needs. Two listings
+/// is the lock every other start's `mkdir` of its own disk directory needs. Two listings
 /// a start (directories, then files) made that lock the one thing every start queued on:
 /// of 1555 ms a clone spent asleep on locks and I/O in a ramp of 1000 at 512 at a time,
 /// 641 ms was these listings waiting for it and 133 ms the `mkdir`s waiting behind them
@@ -3499,18 +4059,21 @@ fn clone_mount_redirects(
     if overrides == LoadOverrides::Everything {
         return Ok(None);
     }
-    let entries = view_entries(view)?;
+    let (entries, bucket_files) =
+        expand_buckets(view_entries(view)?, &pairs, &[clone_dir, vsock_target_dir])?;
     let mut redirects = clone_mount_view(view, pairs, clone_dir, vsock_target_dir, &entries)?;
     redirects.keep_files = view_files(view)?;
+    redirects.keep_files.extend(bucket_files);
     Ok(Some(redirects))
 }
 
 /// The mount namespace for a clone's VMM: `pairs` (from [`build_clone_mount_redirects`])
-/// under a tmpfs over `view`, the directory every VM's runtime directory is in.
+/// under a tmpfs over `view`, the directory every VM's disk directory is in (`vm-disks`).
 ///
-/// Only what a pair names is visible under `view`. The clone's runtime directory (API
-/// socket, log, disks) and its vsock directory, when that is inside `view`, get a pair
-/// onto themselves. Every other directory `view` holds (`view_entries`, listed before the
+/// Only what a pair names is visible under `view`. The clone's disk directory (`clone_dir`:
+/// disks, log) and its vsock directory, when that is inside `view`, get a pair onto
+/// themselves. The clone's runtime directory (API socket, vsock sockets) is on tmpfs
+/// outside `view`, where the VMM reaches it as the host does. Every other directory `view` holds (`view_entries`, listed before the
 /// VMM starts) that no redirect replaces is kept: bound onto itself if it still exists as
 /// the VMM starts, so a read-only `--disk` under another VM's directory stays reachable,
 /// and passed over if that VM's teardown removed it first. Nothing is read out of the
@@ -3595,7 +4158,7 @@ fn vmstate_rootfs_covered(bytes: &[u8], covered_dirs: &[PathBuf]) -> bool {
 }
 
 /// #608 real fix: refuse to restore if vmstate.bin does not reference a rootfs disk path
-/// covered by the mount-namespace redirect (`vm_runtime_dir(original|snapshot)`).
+/// covered by the mount-namespace redirect (`vm_disk_dir(original|snapshot)`).
 ///
 /// `LoadSnapshot` reopens the rootfs path embedded in vmstate BEFORE `patch_drive`
 /// retargets it; the redirect only covers the baseline VM dirs. If the embedded rootfs
@@ -3607,7 +4170,7 @@ fn assert_vmstate_rootfs_covered(
     vmstate_path: &Path,
     original_vm_id: &str,
     snapshot_vm_id: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     // Fail CLOSED: if we cannot read vmstate we cannot verify coverage, and Firecracker
     // may still open whatever path it has embedded — so abort rather than proceed blind.
     let bytes = std::fs::read(vmstate_path).with_context(|| {
@@ -3616,12 +4179,9 @@ fn assert_vmstate_rootfs_covered(
             vmstate_path.display()
         )
     })?;
-    let mut covered_dirs = vec![paths::vm_runtime_dir(original_vm_id)];
-    if let Some(s) = snapshot_vm_id {
-        if s != original_vm_id {
-            covered_dirs.push(paths::vm_runtime_dir(s));
-        }
-    }
+    let ids = source_vm_ids(original_vm_id, snapshot_vm_id);
+    let recorded = vmstate_vm_disks_paths(&bytes, &ids);
+    let covered_dirs = recorded_source_dirs(recorded.iter().map(PathBuf::as_path), &ids);
     if vmstate_rootfs_covered(&bytes, &covered_dirs) {
         // #608 diagnostics: the observed ~0.7% sibling-disk failure has never been
         // caught with its inputs visible (the metadata-divergence hypothesis was
@@ -3640,7 +4200,7 @@ fn assert_vmstate_rootfs_covered(
             data_dir = %paths::data_dir().display(),
             "#608 coverage check passed"
         );
-        return Ok(());
+        return Ok(covered_dirs);
     }
     anyhow::bail!(
         "#608: refusing to restore — vmstate.bin does not reference a rootfs disk under any \
@@ -3660,7 +4220,7 @@ fn assert_vmstate_rootfs_covered(
 ///
 /// CH has no `patch_drive`: it opens the disk paths embedded in the snapshot's
 /// `config.json` directly, and the mount-namespace redirect only retargets the baseline VM
-/// dirs (`vm_runtime_dir(original|snapshot)`). A WRITABLE disk path outside those dirs
+/// dirs (`vm_disk_dir(original|snapshot)`). A WRITABLE disk path outside those dirs
 /// (sibling VM, or a different `data_dir` prefix between create and restore) would be
 /// opened read-write against another VM's real disk and corrupt it — the exact exposure the
 /// FC path guards against. Read-only disks (external `--disk`) may legitimately point
@@ -3696,13 +4256,17 @@ fn assert_ch_config_disks_covered(
     cfg: &serde_json::Value,
     original_vm_id: &str,
     snapshot_vm_id: Option<&str>,
-) -> Result<()> {
-    let mut covered_dirs = vec![paths::vm_runtime_dir(original_vm_id)];
-    if let Some(s) = snapshot_vm_id {
-        if s != original_vm_id {
-            covered_dirs.push(paths::vm_runtime_dir(s));
-        }
-    }
+) -> Result<Vec<PathBuf>> {
+    let ids = source_vm_ids(original_vm_id, snapshot_vm_id);
+    let disk_paths: Vec<&Path> = cfg
+        .get("disks")
+        .and_then(|disks| disks.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|disk| disk.get("path").and_then(|path| path.as_str()))
+        .map(Path::new)
+        .collect();
+    let covered_dirs = recorded_source_dirs(disk_paths, &ids);
     if let Some(path) = ch_config_uncovered_writable_disk(cfg, &covered_dirs) {
         anyhow::bail!(
             "#608 (CH): refusing to restore — snapshot config.json references writable disk \
@@ -3717,7 +4281,7 @@ fn assert_ch_config_disks_covered(
             paths::data_dir().display(),
         );
     }
-    Ok(())
+    Ok(covered_dirs)
 }
 
 /// Refuse a Cloud Hypervisor restore whose snapshot config does not name the exact
@@ -3767,6 +4331,22 @@ fn assert_ch_config_vsock_source_matches(
     Ok(())
 }
 
+/// Point the vsock device of a Cloud Hypervisor snapshot's config at `socket`, the
+/// restored clone's own vsock base, as a Firecracker load's vsock override does. The
+/// snapshot names the source VM's socket, in the source's runtime directory (or, for a
+/// snapshot made when one directory held disks and sockets, in its disk directory). With
+/// the clone's own path the source's vsock directory needs no redirect, so a restore makes
+/// nothing at the source's runtime directory on the host, which is outside the clone's
+/// mount view over `vm-disks` (#1311). A config without a vsock device is left alone.
+fn point_ch_vsock_at(cfg: &mut serde_json::Value, socket: &Path) {
+    if let Some(vsock) = cfg.get_mut("vsock").and_then(|v| v.as_object_mut()) {
+        vsock.insert(
+            "socket".to_string(),
+            serde_json::Value::String(socket.display().to_string()),
+        );
+    }
+}
+
 /// Backend-neutral substrate for a snapshot restore: the per-clone CoW disk, the holder
 /// process (rootless), and the namespace/mount isolation to apply to the VMM process.
 ///
@@ -3782,7 +4362,7 @@ pub struct CloneSubstrate {
     /// caller fills in after spawn.
     pub holder_pid_for_post_start: Option<u32>,
     /// Namespace/mount isolation to apply to the VMM spawn. `mount_redirects` is already
-    /// set to `(baseline_dirs, clone_dir)` so the VMM opens the clone's CoW disk where the
+    /// set to `(baseline_dirs, clone disk dir)` so the VMM opens the clone's CoW disk where the
     /// snapshot embedded the baseline's path.
     pub namespace: crate::utils::NamespaceParams,
 }
@@ -3809,17 +4389,43 @@ async fn cleanup_failed_clone_holder(holder: &mut Option<tokio::process::Child>,
 /// change for Firecracker); the only difference is it records the namespace isolation into a
 /// [`NamespaceParams`](crate::utils::NamespaceParams) instead of mutating a `VmManager`, so a
 /// Cloud Hypervisor backend can apply the same isolation to its `ProcessSpec`.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_clone_substrate(
     network: &mut dyn NetworkManager,
     restore_config: &SnapshotRestoreConfig,
+    // The source VMs' runtime directories as the snapshot recorded them
+    // (`recorded_source_dirs`, from the hypervisor's coverage check).
+    source_dirs: &[PathBuf],
     vm_id: &str,
-    data_dir: &Path,
+    // The clone's runtime directory, where its vsock sockets go unless `--vsock-dir`
+    // names another.
+    runtime_dir: &Path,
+    // The clone's disk directory, where its disks go and the source disk directories are
+    // redirected.
+    disk_dir: &Path,
     vm_state: &mut VmState,
     // What the snapshot load overrides, so needs no redirect.
     overrides: LoadOverrides,
     decision: &crate::confine::Decision,
 ) -> Result<CloneSubstrate> {
-    let vm_dir = data_dir.join("disks");
+    let vm_dir = disk_dir.join("disks");
+    // Mount-namespace redirect: disks are under the source VM runtime dirs, but
+    // vsock may be under an arbitrary dedicated `--vsock-dir`, on the source
+    // side (the path embedded in vmstate) AND on the clone side (where this
+    // clone's actual listener should live). Ordered (mountpoint, source) pairs
+    // make the VMM open only clone-local disks while binding its socket in the
+    // clone's vsock target directory.
+    // A load that overrides every such path needs neither the namespace nor the lease.
+    // Worked out before any holder starts: a snapshot this restore cannot redirect is
+    // refused with nothing to clean up.
+    let (redirects, vsock_target_dir) = clone_redirect_pairs(
+        source_dirs,
+        &restore_config.source_vsock_socket_path,
+        restore_config.vsock_target_dir.as_deref(),
+        runtime_dir,
+        disk_dir,
+        overrides,
+    )?;
     let mut holder_child: Option<tokio::process::Child> = None;
     let mut holder_pid_for_post_start: Option<u32> = None;
     let mut namespace = crate::utils::NamespaceParams::new(vm_id, decision.clone());
@@ -3833,17 +4439,18 @@ async fn prepare_clone_substrate(
             namespace.namespace_id = Some(ns_id.to_string());
         }
 
-        let disk_manager = DiskManager::new(
-            vm_id.to_string(),
-            restore_config.source_disk_path.clone(),
-            vm_dir.clone(),
-        );
-        rootfs_path = disk_manager
-            .create_cow_disk()
+        let disk = disk_store_of(disk_dir, vm_id)?
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
+        rootfs_path = disk.rootfs;
         info!(
             rootfs = %rootfs_path.display(),
+            origin = disk.origin.name(),
             source_disk = %restore_config.source_disk_path.display(),
             "CoW disk prepared from snapshot"
         );
@@ -3855,17 +4462,18 @@ async fn prepare_clone_substrate(
         // Rootless mode in a pooled namespace (`crate::netpool`): the namespace, its links
         // and its pasta exist. The VMM enters it through the descriptors the pool sent and
         // keeps the lease open for as long as it runs.
-        let disk_manager = DiskManager::new(
-            vm_id.to_string(),
-            restore_config.source_disk_path.clone(),
-            vm_dir.clone(),
-        );
-        rootfs_path = disk_manager
-            .create_cow_disk()
+        let disk = disk_store_of(disk_dir, vm_id)?
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
+        rootfs_path = disk.rootfs;
         info!(
             rootfs = %rootfs_path.display(),
+            origin = disk.origin.name(),
             source_disk = %restore_config.source_disk_path.display(),
             slot = lease.grant.slot,
             "CoW disk prepared from snapshot (pooled namespace)"
@@ -3888,15 +4496,16 @@ async fn prepare_clone_substrate(
         let (mut child, holder_pid) = spawn_namespace_holder().await?;
 
         let source_disk = restore_config.source_disk_path.clone();
+        let disk_extents = restore_config.disk_extents;
         let disk_task = async {
-            let disk_manager =
-                DiskManager::new(vm_id.to_string(), source_disk.clone(), vm_dir.clone());
-            let rootfs_path = disk_manager
-                .create_cow_disk()
+            let disk = disk_store_of(disk_dir, vm_id)?
+                .take_with_extents(vm_id, &source_disk, disk_extents)
                 .await
                 .context("creating CoW disk from snapshot")?;
+            let rootfs_path = disk.rootfs;
             info!(
                 rootfs = %rootfs_path.display(),
+                origin = disk.origin.name(),
                 source_disk = %source_disk.display(),
                 "CoW disk prepared from snapshot"
             );
@@ -3935,17 +4544,18 @@ async fn prepare_clone_substrate(
             info!(namespace = %ns_id, "configuring VM to run in routed network namespace");
             namespace.namespace_id = Some(ns_id.to_string());
         }
-        let disk_manager = DiskManager::new(
-            vm_id.to_string(),
-            restore_config.source_disk_path.clone(),
-            vm_dir.clone(),
-        );
-        rootfs_path = disk_manager
-            .create_cow_disk()
+        let disk = disk_store_of(disk_dir, vm_id)?
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
+        rootfs_path = disk.rootfs;
         info!(
             rootfs = %rootfs_path.display(),
+            origin = disk.origin.name(),
             source_disk = %restore_config.source_disk_path.display(),
             "CoW disk prepared from snapshot (routed)"
         );
@@ -3953,40 +4563,22 @@ async fn prepare_clone_substrate(
         anyhow::bail!("Unknown network type");
     }
 
-    // Mount-namespace redirect: disks are under the source VM runtime dirs, but
-    // vsock may be under an arbitrary dedicated `--vsock-dir` — on the source
-    // side (the path embedded in vmstate) AND on the clone side (where this
-    // clone's actual listener should live). Ordered (mountpoint, source) pairs
-    // make the VMM open only clone-local disks while binding its socket in the
-    // clone's vsock target directory.
-    // A load that overrides every such path needs neither the namespace nor the lease.
-    let disk_dirs = match overrides {
-        LoadOverrides::Everything => Vec::new(),
-        LoadOverrides::None | LoadOverrides::Vsock => clone_source_dirs(restore_config),
-    };
-    let vsock_target_dir = restore_config
-        .vsock_target_dir
-        .clone()
-        .unwrap_or_else(|| data_dir.to_path_buf());
-    let redirects = build_clone_mount_redirects(
-        &disk_dirs,
-        &restore_config.source_vsock_socket_path,
-        data_dir,
-        &vsock_target_dir,
-        overrides == LoadOverrides::None,
-    )?;
     // A split pair binds the clone's disks back INSIDE the vsock target mount,
     // so the nested mountpoint needs a backing directory there.
     if redirects
         .iter()
         .any(|(mountpoint, _)| mountpoint.file_name() == Some(std::ffi::OsStr::new("disks")))
     {
-        tokio::fs::create_dir_all(vsock_target_dir.join("disks"))
+        if let Err(error) = crate::paths::ensure_dir_async(vsock_target_dir.join("disks"))
             .await
-            .context("creating disks backing dir inside the vsock target")?;
+            .context("creating disks backing dir inside the vsock target")
+        {
+            cleanup_failed_clone_holder(&mut holder_child, "creating the disks backing dir").await;
+            return Err(error);
+        }
     }
     let view = paths::data_dir().join("vm-disks");
-    match clone_mount_redirects(overrides, &view, redirects, data_dir, &vsock_target_dir) {
+    match clone_mount_redirects(overrides, &view, redirects, disk_dir, &vsock_target_dir) {
         Ok(Some(redirects)) => {
             info!(
                 view = %redirects.view.display(),
@@ -4020,6 +4612,10 @@ async fn prepare_clone_substrate(
                 .parent()
                 .context("the snapshot's source disk has no parent directory")?;
             let mut copied = 0usize;
+            // A reflink of an extra disk has no cheaper way to be made, so it waits for one
+            // of the store's reflink slots, taken once for all the disks, as the root
+            // disk's reflink takes one (`create_cow_disk`).
+            let mut reflink_slot = None;
             for extra_disk in &restore_config.extra_disks {
                 let source = snap_disk_dir.join(&extra_disk.filename);
                 let dest = vm_dir.join(&extra_disk.filename);
@@ -4027,6 +4623,16 @@ async fn prepare_clone_substrate(
                     format!("checking the clone's extra disk {}", extra_disk.filename)
                 })? {
                     continue;
+                }
+                if reflink_slot.is_none() {
+                    if let Some(snapshots_dir) = snap_disk_dir.parent().and_then(Path::parent) {
+                        let snapshots_dir = snapshots_dir.to_path_buf();
+                        reflink_slot = tokio::task::spawn_blocking(move || {
+                            crate::storage::creates_in_flight::wait_reflink_slot(&snapshots_dir)
+                        })
+                        .await
+                        .context("reflink slot task panicked")?;
+                    }
                 }
                 reflink_copy(&source, &dest)
                     .await
@@ -4054,14 +4660,56 @@ async fn prepare_clone_substrate(
     })
 }
 
-/// Remove a VM's runtime directory (`vm-disks/<vm_id>`). A missing directory is not an
-/// error.
-async fn remove_runtime_dir(dir: &Path) -> Result<()> {
-    match tokio::fs::remove_dir_all(dir).await {
+/// The store of VM disks that `disk_dir` is VM `vm_id`'s directory in, opened for this
+/// process. Fails for a path that is not that VM's directory in a store.
+pub(crate) fn disk_store_of(
+    disk_dir: &Path,
+    vm_id: &str,
+) -> Result<crate::storage::vm_disks::VmDiskStore> {
+    match crate::paths::split_vm_disk_dir(disk_dir) {
+        Some((data_dir, id)) if id == vm_id => Ok(crate::storage::vm_disks::VmDiskStore::open(
+            &data_dir,
+            crate::utils::effective_uid(),
+        )),
+        _ => anyhow::bail!(
+            "{} is not VM {vm_id}'s disk directory in a store",
+            disk_dir.display()
+        ),
+    }
+}
+
+/// Remove both of a VM's directories, its runtime directory and its disk directory, the
+/// second also when the first fails. A missing directory is not an error. A disk directory
+/// in a store of VM disks is retired through it (`crate::storage::vm_disks`); any other path
+/// is removed in place.
+pub(crate) async fn remove_vm_dirs(runtime_dir: &Path, disk_dir: &Path) -> Result<()> {
+    let retire_disk_dir = async {
+        match crate::paths::split_vm_disk_dir(disk_dir) {
+            Some((data_dir, vm_id)) => {
+                crate::storage::vm_disks::VmDiskStore::open(
+                    &data_dir,
+                    crate::utils::effective_uid(),
+                )
+                .retire(&vm_id)
+                .await
+            }
+            None => remove_runtime_dir(disk_dir).await,
+        }
+    };
+    match (remove_runtime_dir(runtime_dir).await, retire_disk_dir.await) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(runtime), Err(disk)) => Err(anyhow::anyhow!("{runtime:#}; {disk:#}")),
+    }
+}
+
+/// Remove a VM's runtime directory. A missing directory is not an error.
+pub(crate) async fn remove_runtime_dir(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => {
-            Err(error).with_context(|| format!("removing runtime directory {}", dir.display()))
+            Err(error).with_context(|| format!("removing VM directory {}", dir.display()))
         }
     }
 }
@@ -4106,6 +4754,7 @@ pub async fn restore_from_snapshot(
         vm_id,
         vm_name,
         data_dir,
+        disk_dir,
         socket_path,
         runtime_config,
         restore_config,
@@ -4122,11 +4771,11 @@ pub async fn restore_from_snapshot(
     if raw_ns_helper.is_some() {
         bail!("a raw VM restores on Cloud Hypervisor, not Firecracker");
     }
-    let vm_dir = data_dir.join("disks");
+    let vm_dir = disk_dir.join("disks");
 
     // #608: abort BEFORE any side effects (holder/disk) if vmstate's rootfs path would not
     // be covered by the mount redirect — otherwise LoadSnapshot opens a sibling VM's disk.
-    assert_vmstate_rootfs_covered(
+    let source_dirs = assert_vmstate_rootfs_covered(
         &restore_config.vmstate_path,
         &restore_config.original_vm_id,
         restore_config.snapshot_vm_id.as_deref(),
@@ -4141,6 +4790,9 @@ pub async fn restore_from_snapshot(
     let (firecracker_bin, firecracker_version) =
         restore_firecracker_bin(runtime_config, &firecracker_choice, vm_state)?;
     tap_queue_needs_its_capability(network_config.tap_fd, firecracker_version)?;
+    // The log's place depends on FCVM_FIRECRACKER_LOG_LEVEL, which can be invalid for a
+    // library caller (the CLI checks it first): resolve it here too, before the holder exists.
+    let firecracker_log = crate::firecracker::firecracker_log(data_dir, disk_dir)?;
     let clone_vsock_socket_path = vm_state
         .config
         .vsock_socket_path
@@ -4158,16 +4810,12 @@ pub async fn restore_from_snapshot(
         firecracker_version,
         vsock_override.is_some(),
         &vmstate,
-        &clone_source_dirs(restore_config),
+        &source_dirs,
         &restore_config.source_vsock_socket_path,
         &restore_config.extra_disks,
         &vm_dir,
     );
-    let load_overrides = match (&drive_overrides, &vsock_override) {
-        (Some(_), _) => LoadOverrides::Everything,
-        (None, Some(_)) => LoadOverrides::Vsock,
-        (None, None) => LoadOverrides::None,
-    };
+    let load_overrides = overrides_of(drive_overrides.is_some(), vsock_override.is_some());
     let firecracker_args = runtime_config.effective_firecracker_args();
 
     // Configure namespace isolation, create the CoW disk, copy extra disks, and compute the
@@ -4175,8 +4823,10 @@ pub async fn restore_from_snapshot(
     let mut substrate = prepare_clone_substrate(
         network,
         restore_config,
+        &source_dirs,
         vm_id,
         data_dir,
+        disk_dir,
         vm_state,
         load_overrides,
         &decision,
@@ -4195,11 +4845,10 @@ pub async fn restore_from_snapshot(
     }
     let holder_pid_for_post_start = substrate.holder_pid_for_post_start;
 
-    let fc_log_path = data_dir.join("firecracker.log");
-    let mut vm_manager = VmManager::new(
+    let mut vm_manager = VmManager::with_log(
         vm_id.to_string(),
         socket_path.to_path_buf(),
-        Some(fc_log_path),
+        firecracker_log,
         decision.clone(),
     );
     vm_manager.set_vm_name(vm_name.to_string());
@@ -4272,6 +4921,21 @@ pub async fn restore_from_snapshot(
                     "could not mark the memory file in use: a server that starts for another \
                      snapshot may drop its cached pages"
                 );
+            }
+            // One restore per memory file reads it into the page cache on a thread of its own
+            // (`firecracker::file_warmup`); this restore does not wait for it. The manager holds the
+            // read, so it ends with this VMM, a kill after a rejected load included. Its lock
+            // directory is the store owner's, whoever makes it first.
+            match crate::runtime_dir::make_store_dir(
+                &crate::paths::data_dir(),
+                &crate::paths::runtime_dir(),
+                crate::runtime_dir::FILE_WARMUP_DIR,
+            ) {
+                Ok(lock_dir) => vm_manager.read_memory_ahead(memory_path, &lock_dir),
+                Err(error) => warn!(
+                    error = %format!("{error:#}"),
+                    "could not make the read-ahead lock directory; the memory file is not read ahead"
+                ),
             }
         }
 
@@ -4516,6 +5180,10 @@ pub async fn restore_from_snapshot(
         if let Some(mtu) = network_config.guest_mtu {
             mmds_latest["guest-mtu"] = serde_json::json!(mtu);
         }
+        // The same gateway route the restore-only vsock document carries.
+        if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
+            mmds_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
+        }
         // The command the guest runs in the container before the restored VM is
         // published (`--on-restore`). The guest skips it when its container has not
         // started yet, which is every restore of a pre-start snapshot.
@@ -4632,7 +5300,7 @@ pub const CH_MEMORY_FILE: &str = "memory-ranges";
 /// `config.json`, which the caller rewrites.
 ///
 /// The memory file is a symbolic link to the snapshot's, not a copy: the restore maps it
-/// `MAP_PRIVATE` (`memory_restore_mode=map`), and clones share its clean pages only when
+/// `MAP_PRIVATE` (`memory_restore_mode=copyonwrite`), and clones share its clean pages only when
 /// they map the same inode. A reflink is a new inode with a page cache of its own, so every
 /// clone would read every page from disk again (measured: a reflinked memory file answered
 /// RDP 1.0 to 1.2 s after launch for one Windows clone, a shared one in 74 to 76 ms;
@@ -4668,15 +5336,38 @@ async fn prepare_ch_restore_files(ch_dir: &Path, clone_ch_dir: &Path) -> Result<
     Ok(())
 }
 
-/// What a failed `--restore` launch says. A Cloud Hypervisor older than the pinned fork rejects
-/// `memory_restore_mode=map` while it parses its arguments ("unable to convert map for
-/// memory_restore_mode"), before any VM exists, so that failure names the fix.
+/// The `--restore` argument of a clone: `clone_ch_dir` holds the snapshot's Cloud Hypervisor
+/// files with the clone's own `config.json`.
+///
+/// - `memory_restore_mode=copyonwrite` maps the snapshot's memory file `MAP_PRIVATE` over
+///   guest RAM, so nothing is read before the guest resumes and clones of one snapshot share
+///   its clean pages through the page cache, as Firecracker's File backend does.
+/// - `clock_restore_mode=preserve` resumes the guest's clock from its value at the snapshot.
+///   Cloud Hypervisor's default (`advance`) adds the wall time since the snapshot, so a clone
+///   of a day-old snapshot would start with CLOCK_MONOTONIC a day ahead and every armed timer
+///   expired. fcvm sets a restored guest's wall clock itself (the restore epoch for a guest
+///   with fc-agent, the namespace's clock line for a raw guest).
+/// - `resume=false` restores paused, so the network post-start runs before the guest does.
+fn ch_restore_args(clone_ch_dir: &Path) -> String {
+    format!(
+        "--restore source_url=file://{},memory_restore_mode=copyonwrite,\
+         clock_restore_mode=preserve,resume=false",
+        clone_ch_dir.display()
+    )
+}
+
+/// What a failed `--restore` launch says. A Cloud Hypervisor without one of the options (a
+/// release before v54.0 has no `copyonwrite`, and no release up to v55.0 has
+/// `clock_restore_mode`) rejects it while it parses its arguments ("Error parsing
+/// --restore"), before any VM exists, so that failure names the fix. Only a build named by
+/// `FCVM_CLOUD_HYPERVISOR_BIN` or found on PATH can be one.
 fn ch_restore_launch_error(error: anyhow::Error, ch_bin: &std::path::Path) -> anyhow::Error {
-    if format!("{error:#}").contains("memory_restore_mode") {
+    if format!("{error:#}").contains("Error parsing --restore") {
         error.context(format!(
-            "{} does not support memory_restore_mode=map, which fcvm restores Cloud Hypervisor \
-             clones with; run `fcvm setup --cloud-hypervisor` to build the pinned fork \
-             (rootfs-config.toml [cloud_hypervisor]), or set FCVM_CLOUD_HYPERVISOR_BIN to such a build",
+            "{} does not take the restore options fcvm passes (memory_restore_mode=copyonwrite, \
+             clock_restore_mode=preserve); run `fcvm setup --cloud-hypervisor` to build the \
+             pinned commit (rootfs-config.toml [cloud_hypervisor]), or set \
+             FCVM_CLOUD_HYPERVISOR_BIN to such a build",
             ch_bin.display()
         ))
     } else {
@@ -4684,23 +5375,115 @@ fn ch_restore_launch_error(error: anyhow::Error, ch_bin: &std::path::Path) -> an
     }
 }
 
+/// Refuse a snapshot another Cloud Hypervisor build wrote.
+///
+/// Cloud Hypervisor's `state.json` is the serialized state of that build's devices, and
+/// upstream promises compatibility only for live migration from the two previous releases.
+/// `recorded` is what the VMM that wrote the snapshot printed for
+/// `--version` ([`SnapshotMetadata::cloud_hypervisor_version`]), and `None` for a snapshot
+/// from before fcvm recorded it, which one of the v52-based fork builds fcvm pinned
+/// earlier wrote (a create that cannot name its VMM's build fails,
+/// [`snapshot_cloud_hypervisor_version`]). Whether another build's state loads, and loads
+/// correctly, is not something fcvm can tell from the file, so it restores a snapshot only
+/// on the build that wrote it. `podman run` treats the refusal of a cached snapshot as an
+/// unusable entry: it deletes it and boots fresh ([`CH_SNAPSHOT_OF_ANOTHER_BUILD`]).
+///
+/// [`SnapshotMetadata::cloud_hypervisor_version`]: crate::storage::SnapshotMetadata
+pub(crate) const CH_SNAPSHOT_OF_ANOTHER_BUILD: &str =
+    "a Cloud Hypervisor snapshot restores only on the build that wrote it";
+
+fn ensure_ch_snapshot_written_by(
+    recorded: Option<&str>,
+    running: &str,
+    ch_bin: &std::path::Path,
+) -> Result<()> {
+    match recorded {
+        Some(recorded) if recorded == running => Ok(()),
+        Some(recorded) => bail!(
+            "this snapshot was written by `{recorded}` and this host runs `{running}` ({}): \
+             {CH_SNAPSHOT_OF_ANOTHER_BUILD}. Create the snapshot again, or set \
+             FCVM_CLOUD_HYPERVISOR_BIN to the build that wrote it",
+            ch_bin.display()
+        ),
+        None => bail!(
+            "this snapshot records no Cloud Hypervisor build, so an earlier Cloud Hypervisor \
+             than `{running}` ({}) wrote it: {CH_SNAPSHOT_OF_ANOTHER_BUILD}. Create the \
+             snapshot again",
+            ch_bin.display()
+        ),
+    }
+}
+
+/// Whether `maps` (the text of a `/proc/<pid>/maps`) has a mapping of the file with inode
+/// `ino` whose path ends in `file_name`. A file replaced after it was mapped reads back as
+/// "<path> (deleted)".
+fn maps_names_file(maps: &str, ino: u64, file_name: &str) -> bool {
+    maps.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let inode = fields.nth(4).and_then(|inode| inode.parse::<u64>().ok());
+        let path = line.trim_end();
+        let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+        inode == Some(ino) && path.ends_with(file_name)
+    })
+}
+
+/// Fail a restore whose VMM did not map the snapshot's memory file.
+///
+/// `memory_restore_mode=copyonwrite` falls back to reading the whole file into anonymous
+/// memory, with one line in the VMM's log, when it judges the guest's RAM unsuitable (shared
+/// or huge pages, hotplug, a passthrough device). The restored guest runs the same, but
+/// every clone then holds a private copy of the whole guest (4,097 MiB against 840 MiB for
+/// eight 4 GiB Windows clones) and reads it before it runs. fcvm configures none of those,
+/// so a fallback is a defect to see at the restore, not in a host's memory a day later.
+///
+/// `memory_ino` is the file's inode as the caller read it before the VMM started
+/// ([`memory_file_inode`]): the clone's memory file is a link into the snapshot, and a
+/// snapshot replaced under its tag after the VMM mapped it would otherwise be compared with
+/// the new file's inode.
+fn ensure_ch_mapped_the_memory_file(
+    vmm_pid: u32,
+    memory_ino: u64,
+    memory_file: &Path,
+) -> Result<()> {
+    let maps_path = format!("/proc/{vmm_pid}/maps");
+    let maps = std::fs::read_to_string(&maps_path)
+        .with_context(|| format!("reading {maps_path} to check the restored memory mapping"))?;
+    if !maps_names_file(&maps, memory_ino, CH_MEMORY_FILE) {
+        bail!(
+            "Cloud Hypervisor (pid {vmm_pid}) restored without mapping {}: it copied the \
+             guest's memory instead (its log says why, at \"falling back to copy\"), which \
+             costs every clone a private copy of the whole guest",
+            memory_file.display()
+        );
+    }
+    Ok(())
+}
+
+/// The inode of the file `path` names, following a link.
+fn memory_file_inode(path: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .ino())
+}
+
 /// Restore a Cloud Hypervisor VM from a snapshot (#632 P2).
 ///
 /// The Cloud Hypervisor analogue of [`restore_from_snapshot`]. It reuses the shared clone
 /// substrate (network/namespace/CoW disk/mount-redirect via [`prepare_clone_substrate`]),
 /// then — instead of Firecracker's `LoadSnapshot` + `patch_drive` — launches
-/// `cloud-hypervisor --restore source_url=file://{clone dir}/ch-restore,memory_restore_mode=map`.
+/// `cloud-hypervisor --restore` with [`ch_restore_args`], which says what each option is for.
 /// CH reads its own `config.json`/`state.json`/memory ranges from that subdir; the disk
 /// paths it embeds are redirected to the clone's CoW disk by the mount namespace (CH has no
 /// `patch_drive`). The VM restores PAUSED (`resume=false`) so the network post-start runs
 /// before [`Hypervisor::resume`], mirroring Firecracker.
 ///
-/// `map` (our fork, ejc3/cloud-hypervisor#1) maps the snapshot's memory file `MAP_PRIVATE`
-/// over guest RAM, so nothing is read before the guest resumes and clones of one snapshot
-/// share its clean pages through the page cache, as Firecracker's File backend does.
-/// Measured against `copy` (eager read-copy) on 4 GiB Windows clones: first desktop frame
-/// 2.2 to 2.6 s against 4.2 to 4.6 s for one, 3.0 s against 8.7 s for eight at once, 845 MiB
-/// PSS each against 4,097 MiB. The restored guest reconnects its
+/// A snapshot restores only on the Cloud Hypervisor build that wrote it
+/// ([`ensure_ch_snapshot_written_by`]), and the restore fails if the VMM copied the memory
+/// file instead of mapping it ([`ensure_ch_mapped_the_memory_file`]). Mapped against copied,
+/// measured on 4 GiB Windows clones: first desktop frame 2.2 to 2.6 s against 4.2 to 4.6 s
+/// for one, 3.0 s against 8.7 s for eight at once, 845 MiB PSS each against 4,097 MiB.
+/// The restored guest reconnects its
 /// vsock channels and syncs its clock when the CALLER serves a restore-epoch over the
 /// boot-plan vsock port (its restore-epoch watcher triggers `handle_clone_restore`).
 pub async fn restore_from_snapshot_ch(
@@ -4721,8 +5504,9 @@ pub async fn restore_from_snapshot_ch(
         vm_id,
         vm_name,
         data_dir,
+        disk_dir,
         socket_path,
-        runtime_config: _, // CH binary is resolved via find_cloud_hypervisor (env/PATH)
+        runtime_config: _, // the binary is find_cloud_hypervisor's: the configured build
         restore_config,
         network_config,
         restore_epoch: _,      // delivered by the caller's boot-plan vsock listener
@@ -4739,7 +5523,7 @@ pub async fn restore_from_snapshot_ch(
     if !gpus.is_empty() {
         bail!("a Cloud Hypervisor restore cannot attach passthrough devices ({gpus:?})");
     }
-    let vm_dir = data_dir.join("disks");
+    let vm_dir = disk_dir.join("disks");
 
     // CH's own snapshot files live in the `ch/` subdir (written by create_snapshot_ch).
     let snapshot_dir = restore_config
@@ -4753,6 +5537,15 @@ pub async fn restore_from_snapshot_ch(
             ch_dir.display()
         );
     }
+    // Before any side effect: a snapshot another build wrote is refused, not loaded.
+    let ch_bin = find_cloud_hypervisor()?;
+    let running = cloud_hypervisor_version(&ch_bin)
+        .with_context(|| format!("{} failed `--version`", ch_bin.display()))?;
+    ensure_ch_snapshot_written_by(
+        restore_config.cloud_hypervisor_version.as_deref(),
+        &running,
+        &ch_bin,
+    )?;
 
     // #608 guard (CH analogue of assert_vmstate_rootfs_covered): CH opens the disk paths
     // embedded in config.json directly (no patch_drive), so validate they are covered by the
@@ -4764,7 +5557,7 @@ pub async fn restore_from_snapshot_ch(
         .context("reading CH snapshot config.json")?;
     let mut cfg: serde_json::Value =
         serde_json::from_slice(&cfg_bytes).context("parsing CH snapshot config.json")?;
-    assert_ch_config_disks_covered(
+    let source_dirs = assert_ch_config_disks_covered(
         &cfg,
         &restore_config.original_vm_id,
         restore_config.snapshot_vm_id.as_deref(),
@@ -4775,14 +5568,27 @@ pub async fn restore_from_snapshot_ch(
         vm_state.config.guest,
     )?;
 
+    // The clone's vsock base, which its copied config names (`point_ch_vsock_at`), so the
+    // vsock path is overridden as a Firecracker load overrides it. A raw guest has none.
+    let clone_vsock =
+        if vm_state.config.guest.runs_fc_agent() {
+            Some(vm_state.config.vsock_socket_path.clone().ok_or_else(|| {
+                anyhow::anyhow!("clone {vm_id} has no recorded vsock socket path")
+            })?)
+        } else {
+            None
+        };
+
     // Shared substrate: network namespace / CoW disk / mount-redirect / extra disks.
     let mut substrate = prepare_clone_substrate(
         network,
         restore_config,
+        &source_dirs,
         vm_id,
         data_dir,
+        disk_dir,
         vm_state,
-        LoadOverrides::None,
+        LoadOverrides::Vsock,
         &decision,
     )
     .await?;
@@ -4795,14 +5601,18 @@ pub async fn restore_from_snapshot_ch(
     // to the clone's TAP before restoring (the FC path does the equivalent via
     // LoadSnapshot's `network_overrides`). Copying also avoids mutating the shared snapshot,
     // which concurrent clones restore from.
-    let clone_prepare: Result<(PathBuf, PathBuf)> = async {
-        let clone_ch_dir = data_dir.join("ch-restore");
+    let clone_prepare: Result<(PathBuf, u64)> = async {
+        // On the store: a reflink copy of the snapshot's files, its memory file among them.
+        let clone_ch_dir = disk_dir.join("ch-restore");
         let _ = tokio::fs::remove_dir_all(&clone_ch_dir).await;
-        tokio::fs::create_dir_all(&clone_ch_dir)
+        crate::paths::ensure_dir_async(&clone_ch_dir)
             .await
             .context("creating CH restore directory")?;
         prepare_ch_restore_files(&ch_dir, &clone_ch_dir).await?;
         // `cfg` was read, parsed, and #608-validated above (before the substrate side effects).
+        if let Some(socket) = clone_vsock.as_deref() {
+            point_ch_vsock_at(&mut cfg, socket);
+        }
         if let Some(nets) = cfg.get_mut("net").and_then(|v| v.as_array_mut()) {
             for net in nets.iter_mut() {
                 if let Some(obj) = net.as_object_mut() {
@@ -4820,10 +5630,12 @@ pub async fn restore_from_snapshot_ch(
         .await
         .context("writing CH restore config.json")?;
 
-        Ok((clone_ch_dir, find_cloud_hypervisor()?))
+        // Read before the VMM starts, for the mapping check after the resume.
+        let memory_ino = memory_file_inode(&clone_ch_dir.join(CH_MEMORY_FILE))?;
+        Ok((clone_ch_dir, memory_ino))
     }
     .await;
-    let (clone_ch_dir, ch_bin) = match clone_prepare {
+    let (clone_ch_dir, memory_ino) = match clone_prepare {
         Ok(prepared) => prepared,
         Err(error) => {
             cleanup_failed_clone_holder(
@@ -4834,7 +5646,7 @@ pub async fn restore_from_snapshot_ch(
             return Err(error);
         }
     };
-    let log_path = data_dir.join("firecracker.log");
+    let log_path = disk_dir.join("firecracker.log");
     let mut backend = CloudHypervisorBackend::new(
         vm_id.to_string(),
         socket_path.to_path_buf(),
@@ -4843,10 +5655,7 @@ pub async fn restore_from_snapshot_ch(
     );
 
     // Restore paused, then resume after network post-start (mirrors the FC load/resume split).
-    let restore_args = format!(
-        "--restore source_url=file://{},memory_restore_mode=map,resume=false",
-        clone_ch_dir.display()
-    );
+    let restore_args = ch_restore_args(&clone_ch_dir);
     let ch_bin_shown = ch_bin.clone();
     let spec = ProcessSpec {
         binary: ch_bin,
@@ -4927,12 +5736,38 @@ pub async fn restore_from_snapshot_ch(
             .resume()
             .await
             .context("resuming Cloud Hypervisor after restore")?;
+        // Cloud Hypervisor raises no vsock transport reset on a restore, so the agent
+        // learns of it from this connection instead of its poll (#2191). The restore
+        // document is already on the host's boot-plan listener.
+        match vm_state.config.vsock_socket_path.clone() {
+            Some(vsock_socket) => {
+                let nudged =
+                    tokio::task::spawn_blocking(move || nudge_restored_guest(&vsock_socket)).await;
+                match nudged {
+                    Ok(Ok(())) => debug!(vm_id = %vm_id, "nudged the restored guest"),
+                    Ok(Err(error)) => warn!(
+                        vm_id = %vm_id,
+                        error = %format!("{error:#}"),
+                        "the restore nudge failed; the agent's backstop poll finds the restore"
+                    ),
+                    Err(error) => warn!(vm_id = %vm_id, %error, "the restore nudge task failed"),
+                }
+            }
+            None => warn!(vm_id = %vm_id, "no vsock socket recorded; the restore is not nudged"),
+        }
+        // The resume is answered once the restore has finished, so the mapping is there now
+        // if it ever will be.
+        ensure_ch_mapped_the_memory_file(vm_pid, memory_ino, &clone_ch_dir.join(CH_MEMORY_FILE))?;
 
         vm_state.pid = Some(std::process::id());
         // Future snapshots of this clone must redirect using the original vsock vm_id.
         vm_state.config.original_vsock_vm_id = Some(restore_config.original_vm_id.clone());
-        vm_state.config.source_vsock_socket_path =
-            Some(restore_config.source_vsock_socket_path.clone());
+        // A snapshot of this clone names the socket its config names: its own.
+        vm_state.config.source_vsock_socket_path = Some(
+            clone_vsock
+                .clone()
+                .unwrap_or_else(|| restore_config.source_vsock_socket_path.clone()),
+        );
         if !restore_config.extra_disks.is_empty() {
             vm_state.config.extra_disks = restore_config
                 .extra_disks
@@ -5012,6 +5847,26 @@ pub(crate) async fn reflink_copy(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The `disks` directory of the VM being snapshotted, from its rootfs path: the VM's own
+/// record of where its disks are (`<disk dir>/disks/<rootfs>`), so a VM an older build
+/// started under another layout is found. A rootfs outside a `disks` directory named by the
+/// VM's id falls back to where this build puts a VM's disks (`paths::vm_disk_dir`).
+fn runtime_disks_of(disk_path: &Path, vm_id: &str) -> PathBuf {
+    disk_path
+        .parent()
+        .filter(|disks| disks.file_name().is_some_and(|name| name == "disks"))
+        .filter(|disks| {
+            disks
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == vm_id)
+        })
+        .map_or_else(
+            || paths::vm_disk_dir(vm_id).join("disks"),
+            Path::to_path_buf,
+        )
+}
+
 /// Reflink the rootfs + any extra disks into the temp snapshot dir (instant btrfs CoW).
 /// Shared by the Firecracker and Cloud Hypervisor snapshot-create paths; the caller must
 /// have the VM paused so the disk image matches the captured memory.
@@ -5022,10 +5877,10 @@ async fn reflink_disks_to_snapshot(
     commit_free: bool,
 ) -> Result<()> {
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(temp_snapshot_dir);
-    let runtime_disks = paths::vm_runtime_dir(&snapshot_config.vm_id).join("disks");
+    let runtime_disks = runtime_disks_of(disk_path, &snapshot_config.vm_id);
     // `commit_free` (--memory-dir): disks with few extents are reflinked into an ordinary
-    // directory, which commits no transaction, and a clone of the snapshot reflinks them
-    // again (REFLINK_MAX_EXTENTS) rather than snapshotting a subvolume.
+    // directory, which commits no transaction (REFLINK_MAX_EXTENTS), and a clone of the
+    // snapshot reflinks them again, since an ordinary directory cannot be snapshotted.
     let reflink_into_dir = commit_free && {
         let mut files = vec![disk_path.to_path_buf()];
         files.extend(
@@ -5063,7 +5918,7 @@ async fn reflink_disks_to_snapshot(
         }
     }
     if reflink_into_dir {
-        tokio::fs::create_dir_all(&disk_dir)
+        crate::paths::ensure_dir_async(&disk_dir)
             .await
             .context("creating the snapshot's disk directory")?;
     } else {
@@ -5073,9 +5928,7 @@ async fn reflink_disks_to_snapshot(
     }
     reflink_copy(disk_path, &disk_dir.join("disk.raw")).await?;
     for extra_disk in &snapshot_config.metadata.extra_disks {
-        let source = paths::vm_runtime_dir(&snapshot_config.vm_id)
-            .join("disks")
-            .join(&extra_disk.filename);
+        let source = runtime_disks.join(&extra_disk.filename);
         let dest = disk_dir.join(&extra_disk.filename);
         reflink_copy(&source, &dest)
             .await
@@ -5115,6 +5968,24 @@ async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Mark a snapshot create running in the directory that holds `snapshot_dir`, for as long
+/// as the returned value lives: a clone that starts meanwhile reflinks a small disk rather
+/// than take a subvolume snapshot whose commit waits out this create's (#2301,
+/// `storage::creates_in_flight`). A mark that cannot be made only costs those clones the
+/// wait, so it is logged and the create goes on.
+fn mark_create_in_flight(
+    snapshot_dir: &Path,
+) -> Option<crate::storage::creates_in_flight::CreateInFlight> {
+    let snapshots_dir = snapshot_dir.parent()?;
+    // The first create of a store makes the directory that holds the snapshots.
+    let _ = crate::paths::ensure_dir(snapshots_dir);
+    crate::storage::creates_in_flight::mark_create_in_flight(snapshots_dir)
+        .map_err(|error| {
+            debug!(dir = %snapshots_dir.display(), %error, "could not mark the snapshot create in flight")
+        })
+        .ok()
+}
+
 /// Limit concurrent snapshot creation to prevent dirty_ratio writeback throttling.
 ///
 /// Each full snapshot writes the VM's memory to page cache, up to its configured size (default
@@ -5149,8 +6020,9 @@ fn snapshot_semaphore() -> &'static Semaphore {
 /// different formats (VolumeConfig vs SnapshotVolumeConfig, ExtraDisk vs
 /// SnapshotExtraDisk) and the conversion depends on context.
 ///
-/// `firecracker_pid` is the VM's Firecracker process, when the caller can name it;
-/// the snapshot records the executable it runs (see [`snapshot_firecracker_bin`]).
+/// `firecracker_pid` is the VM's VMM process, when the caller can name it; the snapshot
+/// records the executable it runs (see [`snapshot_firecracker_bin`]) or, for Cloud
+/// Hypervisor, the build that executable is (see [`snapshot_cloud_hypervisor_version`]).
 pub fn build_snapshot_config(
     vm_state: &VmState,
     snapshot_key: &str,
@@ -5219,6 +6091,7 @@ pub fn build_snapshot_config(
         memory_path: snapshot_dir.join("memory.bin"),
         vmstate_path: snapshot_dir.join("vmstate.bin"),
         disk_path: crate::storage::snapshot::snapshot_disk_dir(snapshot_dir).join("disk.raw"),
+        disk_extents: None,
         created_at: jiff::Timestamp::now(),
         snapshot_type,
         // Prod builder always produces Full snapshots; the disk-only path (P2)
@@ -5265,8 +6138,10 @@ pub fn build_snapshot_config(
             image_disk_identity: vm_state.config.image_disk_identity.clone(),
             hypervisor: vm_state.config.hypervisor,
             firecracker_bin: snapshot_firecracker_bin(vm_state, firecracker_pid),
+            cloud_hypervisor_version: snapshot_cloud_hypervisor_version(vm_state, firecracker_pid)?,
             balloon_mib: vm_state.config.balloon_mib,
             balloon_free_page_reporting: vm_state.config.balloon_free_page_reporting,
+            drive_queues: vm_state.config.drive_queues,
             // Read from the guest by `create_snapshot_core`, just before the pause.
             page_reporting_order: None,
             parked_gpus: 0,
@@ -5294,6 +6169,47 @@ fn snapshot_firecracker_bin(vm_state: &VmState, firecracker_pid: Option<u32>) ->
         Some(RunningExecutable::Replaced) => None,
         Some(RunningExecutable::Unreadable) | None => vm_state.config.firecracker_bin.clone(),
     }
+}
+
+/// The Cloud Hypervisor build a snapshot of `vm_state` records: what the executable of the
+/// VM's VMM process prints for `--version`, which a restore compares with its own build
+/// ([`ensure_ch_snapshot_written_by`]). Without a process to ask, it is the build this host
+/// resolves. Firecracker VMs record none.
+///
+/// A Cloud Hypervisor VM whose build cannot be named fails the create, before anything is
+/// paused: its executable was replaced after it started (so no path names the build that is
+/// running), or does not answer `--version`. A snapshot written without the record would be
+/// one no restore accepts.
+fn snapshot_cloud_hypervisor_version(
+    vm_state: &VmState,
+    vmm_pid: Option<u32>,
+) -> Result<Option<String>> {
+    if vm_state.config.hypervisor != crate::hypervisor::Backend::CloudHypervisor {
+        return Ok(None);
+    }
+    let bin = match vmm_pid.map(running_executable) {
+        Some(RunningExecutable::Path(exe)) => exe,
+        Some(RunningExecutable::Unreadable) | None => find_cloud_hypervisor()
+            .context("finding the Cloud Hypervisor build to record in the snapshot")?,
+        Some(RunningExecutable::Replaced) => bail!(
+            "VM {} runs a Cloud Hypervisor whose binary was replaced after it started, so the \
+             build that would write this snapshot cannot be named and no restore would \
+             accept it; restart the VM on the current build, then snapshot it",
+            vm_state.vm_id
+        ),
+    };
+    ch_version_for_snapshot(&bin, cloud_hypervisor_version(&bin)).map(Some)
+}
+
+/// The version to record, or why there is none.
+fn ch_version_for_snapshot(bin: &Path, version: Option<String>) -> Result<String> {
+    version.with_context(|| {
+        format!(
+            "{} failed `--version`, so the build that would write this snapshot cannot be \
+             named and no restore would accept it",
+            bin.display()
+        )
+    })
 }
 
 /// What /proc/<pid>/exe says about the executable a process runs.
@@ -5340,11 +6256,11 @@ pub fn volume_configs_to_snapshot(
 
 /// Convert VmState extra_disks to SnapshotExtraDisk for snapshot metadata.
 ///
-/// Only includes disks inside the VM's data directory (disk-dir disks).
+/// Only includes disks inside the VM's disk directory (disk-dir disks).
 /// External --disk files are at arbitrary host paths and don't need copying
 /// into the snapshot — clones access them directly.
 pub fn extra_disks_to_snapshot(vm_state: &VmState) -> Vec<crate::storage::SnapshotExtraDisk> {
-    let vm_data_dir = paths::vm_runtime_dir(&vm_state.vm_id);
+    let vm_data_dir = vm_state.vm_disk_dir();
     let vm_data_prefix = vm_data_dir.to_string_lossy().to_string();
     vm_state
         .config
@@ -5402,8 +6318,12 @@ pub async fn unless_cancelled<T>(
     }
 }
 
-pub async fn acquire_vm_snapshot_lock(disk_path: &Path) -> Result<std::fs::File> {
-    lock_vm_snapshots(disk_path, None)
+/// The per-VM snapshot lock of the VM whose runtime directory is `vm_runtime_dir`, waiting
+/// for it. Every taker passes the directory the VM's state records
+/// ([`crate::state::VmState::vm_runtime_dir`]), which is the one the VM's own fcvm started
+/// it in, so all of them open one file ([`vm_snapshot_lock_path`]).
+pub async fn acquire_vm_snapshot_lock(vm_runtime_dir: &Path) -> Result<std::fs::File> {
+    lock_vm_snapshots(vm_runtime_dir, None)
         .await?
         .context("the wait for the per-VM snapshot lock ended without the lock")
 }
@@ -5414,31 +6334,36 @@ pub async fn acquire_vm_snapshot_lock(disk_path: &Path) -> Result<std::fs::File>
 /// `fcvm balloon` takes it to set a target, and a snapshot of a large VM holds
 /// the lock for minutes.
 pub async fn acquire_vm_snapshot_lock_within(
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
     wait: std::time::Duration,
 ) -> Result<Option<std::fs::File>> {
-    lock_vm_snapshots(disk_path, Some(std::time::Instant::now() + wait)).await
+    lock_vm_snapshots(vm_runtime_dir, Some(std::time::Instant::now() + wait)).await
+}
+
+/// The per-VM snapshot lock's file: `snapshot.lock` in the VM's runtime directory.
+///
+/// It was in the VM's disk directory, `vm-disks/<bucket>/<vm_id>` on the store, where its
+/// create at every start joined the running btrfs transaction and waited for the commit a
+/// clone's subvolume snapshot starts. In the runtime directory (tmpfs) nothing waits. The
+/// lock lives as long as the VM: teardown removes the runtime directory with the VM.
+pub fn vm_snapshot_lock_path(vm_runtime_dir: &Path) -> PathBuf {
+    vm_runtime_dir.join("snapshot.lock")
 }
 
 async fn lock_vm_snapshots(
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
     give_up_at: Option<std::time::Instant>,
 ) -> Result<Option<std::fs::File>> {
-    let vm_dir = disk_path
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or_else(|| anyhow::anyhow!("cannot derive VM directory from disk path"))?;
-    let lock_path = vm_dir.join("snapshot.lock");
+    let lock_path = vm_snapshot_lock_path(vm_runtime_dir);
     let lock_file = open_lock_file(&lock_path)
         .with_context(|| format!("creating snapshot lock: {}", lock_path.display()))?;
-    use fs2::FileExt;
     let mut noted_wait = false;
     // A holder that is about to let go (a restore publishing its clone holds this for a
     // few milliseconds) is not waited out in 100 ms steps: the wait starts short and
     // doubles up to that.
     let mut pause = std::time::Duration::from_millis(2);
     loop {
-        match lock_file.try_lock_exclusive() {
+        match lock_file.try_lock().map_err(std::io::Error::from) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if give_up_at.is_some_and(|at| std::time::Instant::now() >= at) {
@@ -5494,7 +6419,7 @@ fn restore_publication_pending(state: &VmState) -> bool {
 /// balloon command) it waits as long as that takes, as it always did. Which of the two it
 /// is waiting behind is read from the VM's state, once a second.
 pub(crate) async fn acquire_vm_snapshot_lock_for_create(
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
     state_manager: &StateManager,
     vm_id: &str,
     publication_limit: std::time::Duration,
@@ -5504,7 +6429,7 @@ pub(crate) async fn acquire_vm_snapshot_lock_for_create(
     let mut said = false;
     loop {
         let slice = LOOK.min(publication_limit.max(std::time::Duration::from_millis(1)));
-        if let Some(lock) = acquire_vm_snapshot_lock_within(disk_path, slice).await? {
+        if let Some(lock) = acquire_vm_snapshot_lock_within(vm_runtime_dir, slice).await? {
             return Ok(lock);
         }
         let Ok(state) = state_manager.load_state(vm_id).await else {
@@ -5592,11 +6517,7 @@ pub async fn acquire_snapshot_dir_lock(
 /// its snapshot's lock, and an O_TRUNC open takes the inode lock for writing and changes the
 /// file each time.
 fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
+    crate::utils::open_shared_lock_file(lock_path)
 }
 
 /// Take an flock on `lock_path`, created if missing, waiting for it.
@@ -5607,13 +6528,11 @@ async fn acquire_flock(lock_path: &Path, exclusive: bool) -> Result<std::fs::Fil
     let mut next_info_log = std::time::Duration::from_secs(5);
     let mut noted_wait = false;
     loop {
-        // Fully-qualified fs2 calls: std::fs::File now has inherent try_lock_*
-        // methods with a different error type, and inherent methods win over
-        // trait methods.
+        // As an io::Error, a held lock is ErrorKind::WouldBlock.
         let result = if exclusive {
-            fs2::FileExt::try_lock_exclusive(&lock_file)
+            lock_file.try_lock().map_err(std::io::Error::from)
         } else {
-            fs2::FileExt::try_lock_shared(&lock_file)
+            lock_file.try_lock_shared().map_err(std::io::Error::from)
         };
         match result {
             Ok(()) => break,
@@ -6035,8 +6954,34 @@ async fn publish_snapshot_dir(
                 .await
                 .with_context(|| format!("writing snapshot extra file {}", filename))?;
         }
-        let config_json =
-            serde_json::to_string_pretty(snapshot_config).context("serializing snapshot config")?;
+        let mut config_to_write = snapshot_config.clone();
+        if config_to_write.disk_extents.is_none() {
+            let snap_dir = temp_snapshot_dir.to_path_buf();
+            let snap_dir_fd = crate::storage::disk::open_dir_fd(&snap_dir)
+                .with_context(|| format!("opening staging snapshot dir {}", snap_dir.display()))?;
+            let commit_free = memory_file.is_some();
+            struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
+            config_to_write.disk_extents = tokio::task::spawn_blocking(move || {
+                crate::storage::disk::prepare_snapshot_disk_extents_pinned(
+                    &snap_dir_fd,
+                    &snap_dir,
+                    commit_free,
+                    &cancelled,
+                )
+            })
+            .await
+            .context("disk extent preparation task panicked")?
+            .context("preparing snapshot disk extents")?;
+        }
+        let config_json = serde_json::to_string_pretty(&config_to_write)
+            .context("serializing snapshot config")?;
         tokio::fs::write(temp_snapshot_dir.join("config.json"), &config_json)
             .await
             .context("writing snapshot config")
@@ -6074,6 +7019,206 @@ pub enum SnapshotSourceDisposition {
     LeavePaused,
 }
 
+/// The guest's podman container store: its own filesystem (a btrfs loopback backed by a
+/// file on the rootfs), frozen before the rootfs by a disk-only create.
+const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
+
+/// A best-effort thaw of every filesystem a disk-only create freezes, in the order that
+/// lets the storage mount's loop device write again (the rootfs first). A filesystem that
+/// is not frozen is not an error. Run over exec by the create when its freeze or unfreeze
+/// failed, and by its source guard when the create stopped while frozen (#1939), both
+/// through [`thaw_guest_filesystems`].
+///
+/// With a `token` (one per disk-only create), the thaw first writes that create's cancel
+/// mark and then waits for that create's freeze lock, so it unfreezes only once the freeze
+/// exec has finished or is gone (see [`freeze_guest_filesystems_command`]). The mark is a
+/// `c` appended to the freeze's lock file, which the freeze has already given a page, so a
+/// thaw that comes after the freeze opened that file needs no new inode or block in `/run`
+/// (#2351). The unfreezes run whatever came of the
+/// mark and the wait. The script then exits 3 if the mark could not be written, and
+/// [`THAW_FREEZE_STILL_LOCKED`] if the freeze still held its lock after
+/// [`GUEST_FREEZE_LOCK_WAIT_SECS`].
+pub(crate) fn thaw_guest_filesystems_command(token: Option<&str>) -> Vec<String> {
+    thaw_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token, GUEST_FREEZE_LOCK_WAIT_SECS)
+}
+
+/// Where the guest keeps a disk-only create's freeze lock, which also carries the cancel
+/// mark: tmpfs, so writing it needs nothing from the filesystems the create freezes.
+const GUEST_FREEZE_MARK_DIR: &str = "/run/fcvm";
+
+/// How long one thaw waits for its create's freeze to let go of the freeze lock. A freeze
+/// whose exec was killed lets go when its last process dies, which for one killed inside
+/// FIFREEZE is when the ioctl returns; one that runs to its end lets go as it exits. A
+/// thaw that gives up exits [`THAW_FREEZE_STILL_LOCKED`], and [`thaw_guest_filesystems`]
+/// runs it again within its caller's bound.
+const GUEST_FREEZE_LOCK_WAIT_SECS: u32 = 60;
+
+/// The thaw's exit status when it wrote its mark and unfroze, but its create's freeze still
+/// held the freeze lock: a freeze still inside FIFREEZE can land after this thaw, so the
+/// thaw has to be run again once the lock is free.
+pub(crate) const THAW_FREEZE_STILL_LOCKED: i32 = 4;
+
+fn thaw_guest_filesystems_command_in(
+    mark_dir: &str,
+    token: Option<&str>,
+    lock_wait_secs: u32,
+) -> Vec<String> {
+    let ordered = match token {
+        // The mark in a subshell: the unfreezes below must run whether or not it could be
+        // written. The mark's directory is made by itself and only when missing: `mkdir -p`
+        // also calls mkdir on each ancestor, and a mkdir of `/run` on the frozen rootfs
+        // waits for the thaw (mnt_want_write takes the frozen superblock's write side before
+        // the lookup). The lock is waited for whenever its file exists, the mark written or
+        // not: a freeze that holds it is still to be outlasted. A missing file was not
+        // made by a freeze, and `flock` would make it.
+        Some(token) => format!(
+            "L='{mark_dir}/freeze-lock.{token}'; \
+             [ -d '{mark_dir}' ] || mkdir '{mark_dir}' 2>/dev/null; \
+             ( printf c >> \"$L\" ) 2>/dev/null || \
+             {{ echo \"could not write the cancel mark into $L\" >&2; s=3; }}; \
+             if [ -e \"$L\" ]; then flock -w {lock_wait_secs} \"$L\" true 2>/dev/null || \
+             {{ echo \"the freeze still held $L\" >&2; [ $s = 3 ] || s={locked}; }}; fi; ",
+            locked = THAW_FREEZE_STILL_LOCKED
+        ),
+        None => String::new(),
+    };
+    outliving_script(format!(
+        "s=0; {ordered}fsfreeze --unfreeze / 2>/dev/null; \
+         fsfreeze --unfreeze {m} 2>/dev/null; exit $s",
+        m = GUEST_STORAGE_MOUNT
+    ))
+}
+
+/// `sh -c script` that a restarted fc-agent leaves running when the agent that ran it died
+/// (`exec_proto::outlives_its_agent`): a freeze or thaw of the guest's filesystems, whose
+/// lock and cancel mark order it against the other, and which must not be ended halfway.
+///
+/// The script ignores SIGPIPE. Its stdout and stderr are pipes the agent reads, and they
+/// close with an agent that dies: a write to one then fails with EPIPE where SIGPIPE would
+/// have ended the script, as it did a thaw that reported a failure on stderr before its
+/// unfreezes.
+fn outliving_script(script: String) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!("{}trap '' PIPE; {script}", exec_proto::OUTLIVES_ITS_AGENT),
+    ]
+}
+
+/// What a thaw try needs of its bound beyond its own lock wait: the exec around it. A try
+/// cut off inside its wait would not get to its unfreezes, so no try starts without this
+/// much and the wait left.
+const THAW_TRY_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run [`thaw_guest_filesystems_command`] in the guest over exec, again for as long as it
+/// reports [`THAW_FREEZE_STILL_LOCKED`] and `bound` leaves room for a whole try. A freeze
+/// killed inside FIFREEZE keeps its lock until the ioctl returns, which can be after one
+/// thaw's wait; the try after that returns unfreezes what it froze (#2351). A one-line
+/// outcome: `ok`, or what the last try said.
+pub(crate) async fn thaw_guest_filesystems(
+    vsock: &Path,
+    vm_id: &str,
+    token: Option<&str>,
+    bound: std::time::Duration,
+) -> String {
+    let thaw = thaw_guest_filesystems_command(token);
+    let try_needs =
+        std::time::Duration::from_secs(GUEST_FREEZE_LOCK_WAIT_SECS.into()) + THAW_TRY_MARGIN;
+    thaw_until_the_freeze_lets_go(bound, try_needs, |limit| {
+        let thaw = thaw.clone();
+        async move {
+            crate::commands::exec::run_exec_in_vm_captured_within(
+                vsock,
+                &thaw,
+                false,
+                vm_id,
+                Some(limit),
+            )
+            .await
+            .map(|out| (out.exit_code, out.stderr))
+        }
+    })
+    .await
+}
+
+/// The tries of [`thaw_guest_filesystems`], over `run(limit)`, which runs one thaw within
+/// `limit` and returns its exit status and stderr. A try after one that reported
+/// [`THAW_FREEZE_STILL_LOCKED`] starts only with `try_needs` of `bound` left, and there are
+/// at most `bound / try_needs` tries, so a guest that answers at once cannot make this spin.
+async fn thaw_until_the_freeze_lets_go<F, Fut>(
+    bound: std::time::Duration,
+    try_needs: std::time::Duration,
+    mut run: F,
+) -> String
+where
+    F: FnMut(std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<(i32, String)>>,
+{
+    let deadline = std::time::Instant::now() + bound;
+    let most = (bound.as_millis() / try_needs.as_millis().max(1)).max(1);
+    let mut tries = 0u128;
+    loop {
+        tries += 1;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let outcome = match tokio::time::timeout(left, run(left)).await {
+            Ok(Ok((0, _))) => return "ok".to_string(),
+            Ok(Ok((code, stderr))) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if code == THAW_FREEZE_STILL_LOCKED && tries < most && left >= try_needs {
+                    continue;
+                }
+                format!("exit {code}: {}", stderr.trim())
+            }
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => format!("no answer within {}s", left.as_secs_f64()),
+        };
+        return format!("{outcome} (try {tries} within {}s)", bound.as_secs());
+    }
+}
+
+/// The disk-only create's freeze, storage mount first and then the rootfs, ordered against
+/// [`thaw_guest_filesystems_command`] of the same `token`.
+///
+/// The create's guard can thaw while this exec is still running in the guest, because
+/// fc-agent kills the exec only once it sees the connection close, and that kill can land
+/// while `fsfreeze` is inside FIFREEZE, after which the freeze completes and the script
+/// does not run another line. So the script holds the token's freeze lock from before its
+/// first look for the cancel mark until it exits, on a descriptor its `fsfreeze` children
+/// inherit, and the thaw writes the mark and then waits for the lock before it unfreezes:
+/// a thaw that comes first leaves a mark this script finds before it freezes anything, and
+/// one that comes later unfreezes after this script and its children are gone. The script
+/// still looks for the mark after its last freeze and unfreezes itself if it is there, so a
+/// thaw that gave up waiting is not needed. The mark is a `c` in the lock file: the script
+/// appends an `f` before it takes the lock and exits if it cannot, so the page the thaw's
+/// byte lands in is already the file's, and a thaw after that needs no new inode or block
+/// in `/run` (#2351). A freeze that cannot make its lock file or write its byte freezes
+/// nothing, so a thaw that could not write its mark (no inode or block for it) is not
+/// followed by a freeze that could, short of space freed in between.
+pub(crate) fn freeze_guest_filesystems_command(token: &str) -> Vec<String> {
+    freeze_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
+}
+
+fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<String> {
+    let script = format!(
+        "L='{dir}/freeze-lock.{token}'; \
+         find '{dir}' -maxdepth 1 -name 'freeze-lock.*' -mmin +60 -delete 2>/dev/null; \
+         [ -d '{dir}' ] || mkdir '{dir}' 2>/dev/null; \
+         {{ exec 9>>\"$L\"; }} 2>/dev/null || exit 1; \
+         printf f >&9 2>/dev/null || exit 1; \
+         flock -w {wait} 9 || exit 1; \
+         c() {{ IFS= read -r x < \"$L\"; case \"$x\" in *c*) return 0;; esac; return 1; }}; \
+         if c; then exit 0; fi; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
+         fsfreeze --freeze / || exit 1; \
+         if c; then fsfreeze --unfreeze / 2>/dev/null; \
+         fsfreeze --unfreeze {m} 2>/dev/null; fi; exit 0",
+        dir = mark_dir,
+        m = GUEST_STORAGE_MOUNT,
+        wait = GUEST_FREEZE_LOCK_WAIT_SECS,
+    );
+    outliving_script(script)
+}
+
 /// Disk-only capture: quiesce the guest, reflink only the disk (no memory dump,
 /// no vCPU pause — `fsfreeze` provides consistency), unfreeze, and finalize a
 /// `DiskOnly` snapshot. Clones cold-boot from this disk. See
@@ -6081,16 +7226,24 @@ pub enum SnapshotSourceDisposition {
 ///
 /// `snapshot_config.kind` must already be `DiskOnly`. `vsock_socket` is the VM's exact
 /// recorded exec vsock (including a custom `--vsock-dir`), used to run the quiesce
-/// commands in the guest.
+/// commands in the guest. `api_socket` and `hypervisor` are the source's VMM, which the
+/// source guard checks is still there before it thaws the guest.
 ///
 /// # Locking
-/// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`).
+/// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`), and
+/// passes the per-VM lock as `vm_lock` for the source guard to hold.
 pub async fn create_disk_only_snapshot_core(
     snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket: &Path,
+    api_socket: &Path,
+    hypervisor: crate::cli::Hypervisor,
+    vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
+
+    // One token per create: its freeze and the thaw of its guard order themselves by it.
+    let freeze_token = uuid::Uuid::new_v4().simple().to_string();
 
     // memory_path's parent is the snapshot dir (the disk sits one level down, in `disk/`).
     let snapshot_dir = snapshot_config
@@ -6099,6 +7252,7 @@ pub async fn create_disk_only_snapshot_core(
         .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?
         .to_path_buf();
     let temp_snapshot_dir = snapshot_sibling(&snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(&snapshot_dir);
 
     let _staging = record_snapshot_staging(&snapshot_dir)?;
     crate::storage::disk::clear_staging(&temp_snapshot_dir).await?;
@@ -6147,108 +7301,137 @@ pub async fn create_disk_only_snapshot_core(
         );
     }
 
-    const STORAGE_MOUNT: &str = "/var/lib/containers/storage";
-    let freeze_script = format!(
-        "if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
-         fsfreeze --freeze /",
-        m = STORAGE_MOUNT
+    // The source keeps running, so it gets a guard before the freeze: a process that thaws
+    // the guest if this create stops before its own unfreeze, SIGKILL included (#1939,
+    // `snapshot_guard`).
+    let spawned = super::snapshot_guard::SourceGuard::spawn(
+        &super::snapshot_guard::GuardTarget {
+            hypervisor,
+            api_socket,
+            vsock_socket: Some(vsock_socket),
+            vm_id: &snapshot_config.vm_id,
+            snapshot: &snapshot_config.name,
+            resume_timeout: std::time::Duration::from_secs(30),
+            create_token: Some(&freeze_token),
+        },
+        vm_lock,
     );
-    let freeze_cmd = vec!["sh".to_string(), "-c".to_string(), freeze_script];
-    // An exec-level error (vsock reset after the request was written) can leave the
-    // guest frozen with no response — always attempt a best-effort thaw of BOTH
-    // mounts before bailing, never leave the source wedged.
-    let freeze_out =
-        match run_exec_in_vm_captured(vsock_socket, &freeze_cmd, false, &snapshot_config.vm_id)
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                let thaw = vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    format!(
-                        "fsfreeze --unfreeze / 2>/dev/null; \
-                     fsfreeze --unfreeze {m} 2>/dev/null; true",
-                        m = STORAGE_MOUNT
-                    ),
-                ];
-                let _ = run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id)
+    let source_guard = match spawned {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = source_guard.mark(super::snapshot_guard::FREEZE).await {
+        let _ = source_guard.disarm().await;
+        let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+        return Err(error).context("telling the snapshot source guard the freeze is next");
+    }
+    let captured: Result<()> = async {
+        const STORAGE_MOUNT: &str = GUEST_STORAGE_MOUNT;
+        let freeze_cmd = freeze_guest_filesystems_command(&freeze_token);
+        // An exec-level error (vsock reset after the request was written) can leave the
+        // guest frozen with no response — always attempt a best-effort thaw of BOTH
+        // mounts before bailing, never leave the source wedged.
+        let freeze_out =
+            match run_exec_in_vm_captured(vsock_socket, &freeze_cmd, false, &snapshot_config.vm_id)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = thaw_guest_filesystems(
+                        vsock_socket,
+                        &snapshot_config.vm_id,
+                        Some(&freeze_token),
+                        super::snapshot_guard::GUEST_REOPEN_TIMEOUT,
+                    )
                     .await;
-                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-                return Err(e).context("freezing guest filesystems");
-            }
-        };
-    if freeze_out.exit_code != 0 {
-        // Best-effort thaw in case the storage mount froze but the rootfs didn't.
-        let thaw = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            format!(
+                    let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                    return Err(e).context("freezing guest filesystems");
+                }
+            };
+        if freeze_out.exit_code != 0 {
+            // Best-effort thaw in case the storage mount froze but the rootfs didn't.
+            let thaw = outliving_script(format!(
                 "fsfreeze --unfreeze {m} 2>/dev/null; true",
                 m = STORAGE_MOUNT
-            ),
-        ];
-        let _ = run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
-        let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-        anyhow::bail!(
-            "fsfreeze failed (exit {}): {}",
-            freeze_out.exit_code,
-            freeze_out.stderr
-        );
-    }
-    info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
+            ));
+            let _ =
+                run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            anyhow::bail!(
+                "fsfreeze failed (exit {}): {}",
+                freeze_out.exit_code,
+                freeze_out.stderr
+            );
+        }
+        info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
+        // failpoint: the guest's filesystems are frozen and nothing has thawed them yet.
+        failpoint::hit_async("snapshot.disk_only.frozen").await;
 
-    // Reflink the disk (+ any disk-dir images) while frozen.
-    let copy_result: Result<()> = async {
-        let disk_dir = crate::storage::snapshot::snapshot_disk_dir(&temp_snapshot_dir);
-        crate::storage::disk::create_dir_or_subvolume(&disk_dir)
-            .await
-            .context("creating the snapshot's disk directory")?;
-        let temp_disk = disk_dir.join("disk.raw");
-        reflink_copy(disk_path, &temp_disk).await?;
-        for extra in &snapshot_config.metadata.extra_disks {
-            let source = paths::vm_runtime_dir(&snapshot_config.vm_id)
-                .join("disks")
-                .join(&extra.filename);
-            let dest = disk_dir.join(&extra.filename);
-            reflink_copy(&source, &dest).await?;
+        // Reflink the disk (+ any disk-dir images) while frozen.
+        let copy_result: Result<()> = async {
+            let disk_dir = crate::storage::snapshot::snapshot_disk_dir(&temp_snapshot_dir);
+            crate::storage::disk::create_dir_or_subvolume(&disk_dir)
+                .await
+                .context("creating the snapshot's disk directory")?;
+            let temp_disk = disk_dir.join("disk.raw");
+            reflink_copy(disk_path, &temp_disk).await?;
+            for extra in &snapshot_config.metadata.extra_disks {
+                let source =
+                    runtime_disks_of(disk_path, &snapshot_config.vm_id).join(&extra.filename);
+                let dest = disk_dir.join(&extra.filename);
+                reflink_copy(&source, &dest).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        // Unfreeze ALWAYS, in reverse order (rootfs first so the loop device can write
+        // again, then the storage mount). A failed unfreeze wedges the source VM — that
+        // is a hard error even when the reflink succeeded, so the caller knows.
+        let unfreeze_script = format!(
+            "fsfreeze --unfreeze /; rc=$?; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --unfreeze {m} || rc=1; fi; \
+         exit $rc",
+            m = STORAGE_MOUNT
+        );
+        let unfreeze_cmd = outliving_script(unfreeze_script);
+        let unfreeze_result =
+            run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id)
+                .await;
+
+        if let Err(e) = copy_result {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(e).context("reflinking disk for disk-only snapshot");
+        }
+
+        match unfreeze_result {
+            Ok(o) if o.exit_code == 0 => info!(snapshot = %snapshot_config.name, "guest unfrozen"),
+            Ok(o) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                anyhow::bail!(
+                    "fsfreeze --unfreeze failed (exit {}): {} — source VM may be wedged",
+                    o.exit_code,
+                    o.stderr
+                );
+            }
+            Err(e) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                return Err(e).context("unfreezing guest — source VM may be wedged");
+            }
         }
         Ok(())
     }
     .await;
-
-    // Unfreeze ALWAYS, in reverse order (rootfs first so the loop device can write
-    // again, then the storage mount). A failed unfreeze wedges the source VM — that
-    // is a hard error even when the reflink succeeded, so the caller knows.
-    let unfreeze_script = format!(
-        "fsfreeze --unfreeze /; rc=$?; \
-         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --unfreeze {m} || rc=1; fi; \
-         exit $rc",
-        m = STORAGE_MOUNT
-    );
-    let unfreeze_cmd = vec!["sh".to_string(), "-c".to_string(), unfreeze_script];
-    let unfreeze_result =
-        run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id).await;
-
-    if let Err(e) = copy_result {
+    // The create ran its own unfreeze (whatever its result): the guard stands down. A guard
+    // that never reported ready did not guard the freeze, and the create fails.
+    let disarmed = source_guard.disarm().await;
+    captured?;
+    if let Err(error) = disarmed {
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-        return Err(e).context("reflinking disk for disk-only snapshot");
-    }
-
-    match unfreeze_result {
-        Ok(o) if o.exit_code == 0 => info!(snapshot = %snapshot_config.name, "guest unfrozen"),
-        Ok(o) => {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            anyhow::bail!(
-                "fsfreeze --unfreeze failed (exit {}): {} — source VM may be wedged",
-                o.exit_code,
-                o.stderr
-            );
-        }
-        Err(e) => {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            return Err(e).context("unfreezing guest — source VM may be wedged");
-        }
+        return Err(error);
     }
 
     // Write config.json (kind = DiskOnly; no memory.bin / vmstate.bin).
@@ -6289,7 +7472,7 @@ pub async fn create_disk_only_snapshot_core(
 /// (VM mid-teardown) is expected, and a failed bump must not fail the
 /// snapshot — it only degrades orphan detection for currently-blocked execs
 /// back to the pre-epoch behavior.
-async fn record_vsock_reset_for_snapshot(vm_id: &str, snapshot_name: &str) {
+pub(crate) async fn record_vsock_reset_for_snapshot(vm_id: &str, snapshot_name: &str) {
     let state_manager = crate::state::StateManager::new(paths::state_dir());
     match state_manager.bump_vsock_epoch(vm_id).await {
         Ok(Some(epoch)) => {
@@ -6365,9 +7548,16 @@ async fn run_snapshot_network_command(vsock_socket: &Path, vm_id: &str, flag: &s
     if let Some(token) = &token {
         args.extend(["--boundary", token]);
     }
-    run_fc_agent_command(vsock_socket, vm_id, &args)
-        .await
-        .map(|_| ())
+    let output = run_fc_agent_command(vsock_socket, vm_id, &args).await?;
+    // The one-shot's own report (the prepare's page cache write-back, with its timing)
+    // reaches no other log: the exec channel returns it here, and only a failure carried it
+    // before.
+    for line in output.stderr.lines().chain(output.stdout.lines()) {
+        if !line.trim().is_empty() {
+            info!(vm_id, step = flag, "{line}");
+        }
+    }
+    Ok(())
 }
 
 /// Give a snapshot create's boundary its token and write it on the VM's state.
@@ -6630,7 +7820,7 @@ fn reopen_try_of(vm_id: &str, output: crate::commands::exec::ExecOutput) -> Reop
 /// the VM test the new agent was up about a second after the kill and the first ask
 /// landed. The bound also covers a stop that waits systemd's 90 s stop timeout for a
 /// frozen container that ignores SIGTERM, which was read from systemd and not observed.
-const SOURCE_REOPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
+pub(crate) const SOURCE_REOPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
 /// The wait between two tries, and the least a try is worth starting for.
 const SOURCE_REOPEN_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 const SOURCE_REOPEN_LEAST_TRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -6696,7 +7886,7 @@ enum ReopenTry {
 /// second try writes the record and clears it, and leaves the state as it found it.
 ///
 /// `Ok(true)`: open, and the agent that served the prepare died before the resume.
-async fn reopen_source_network(
+pub(crate) async fn reopen_source_network(
     vsock_socket: &Path,
     vm_id: &str,
     pause_preceded: bool,
@@ -7048,9 +8238,9 @@ async fn read_guest_page_reporting_order(vsock_socket: &Path, vm_id: &str) -> Op
 pub(crate) async fn run_fc_agent_one_shot(
     vsock_socket: &Path,
     vm_id: &str,
-    flag: &str,
+    args: &[&str],
 ) -> Result<()> {
-    run_fc_agent_command(vsock_socket, vm_id, &[flag])
+    run_fc_agent_command(vsock_socket, vm_id, args)
         .await
         .map(|_| ())
 }
@@ -7267,6 +8457,13 @@ fn hand_memory_file_to_publication(
     )
 }
 
+/// How long a memory snapshot's pause and save may take: `max(300, mem_gib * 10)` seconds
+/// (64 GiB is 640 s, 128 GiB 1280 s). 64 GiB at about 500 MB/s takes 128 s for a full
+/// snapshot, and dirty-page tracking costs two to three times that.
+pub(crate) fn snapshot_timeout_secs(memory_mib: impl Into<u64>) -> u64 {
+    std::cmp::max(300, (memory_mib.into() / 1024) * 10)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_snapshot_core(
     client: &crate::firecracker::FirecrackerClient,
@@ -7277,6 +8474,8 @@ pub async fn create_snapshot_core(
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
+    vm_lock: &std::fs::File,
+    lent_guard: Option<super::snapshot_guard::SourceGuard>,
 ) -> Result<PublishedMemoryFile> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -7291,12 +8490,42 @@ pub async fn create_snapshot_core(
         .await
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
 
+    // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
+    // Snapshot timeout: scales with memory size for large VMs (`snapshot_timeout_secs`).
+    let snapshot_timeout_secs = snapshot_timeout_secs(snapshot_config.metadata.memory_mib);
+
+    // A source that keeps running gets a guard before anything changes it: a process that
+    // undoes the prepare and the pause if this create stops without reopening the source,
+    // SIGKILL included (#1936, `snapshot_guard`). It holds what it needs from the fork, so
+    // nothing waits for it to start; the stand-down after the reopen checks that it did.
+    // A `--gpu-warm` create spawned its guard before it parked the GPUs and lends it here:
+    // this create then reports its reopen to it and the caller stands it down.
+    let mut source_guard = match source_disposition {
+        SnapshotSourceDisposition::Resume => Some(match lent_guard {
+            Some(guard) => guard,
+            None => super::snapshot_guard::SourceGuard::spawn(
+                &super::snapshot_guard::GuardTarget {
+                    hypervisor: crate::cli::Hypervisor::Firecracker,
+                    api_socket: client.socket_path(),
+                    vsock_socket: Some(vsock_socket_path),
+                    vm_id: &snapshot_config.vm_id,
+                    snapshot: &snapshot_config.name,
+                    resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
+                    create_token: None,
+                },
+                vm_lock,
+            )?,
+        }),
+        SnapshotSourceDisposition::LeavePaused => None,
+    };
+
     // Derive directories from snapshot config (memory_path's parent is the snapshot dir)
     let snapshot_dir = snapshot_config
         .memory_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?;
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(snapshot_dir);
     // --memory-dir is made ready (created, and checked private and outside the snapshots)
     // before anything else, so the free-space check below reads its filesystem.
     let memory_dir = match memory_dir {
@@ -7402,7 +8631,7 @@ pub async fn create_snapshot_core(
     // transaction commit a file fsynced in a new subvolume forces.
     if !staged {
         if memory_dir.is_some() {
-            tokio::fs::create_dir_all(&temp_snapshot_dir)
+            crate::paths::ensure_dir_async(&temp_snapshot_dir)
                 .await
                 .context("creating temp snapshot directory")?;
         } else {
@@ -7477,7 +8706,7 @@ pub async fn create_snapshot_core(
         let created = match memory_dir {
             Some(dir) => {
                 // Recorded before it exists: a create killed before it publishes leaves the
-                // file to the next launch's reclaim instead of to the memory directory forever.
+                // file to the next sweep instead of to the memory directory forever.
                 let target = crate::storage::disk::linked_memory_target(dir);
                 begin_memory_file_owner(&target)
                     .and_then(|owner| {
@@ -7501,12 +8730,6 @@ pub async fn create_snapshot_core(
         }
     }
 
-    // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
-    // Snapshot timeout: scales with memory size for large VMs.
-    // 64GB at ~500MB/s ≈ 128s for full, but with dirty page tracking overhead can be 2-3x.
-    // Formula: max(300, mem_gib * 10) seconds — 300s minimum, 64GB=640s, 128GB=1280s.
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout_secs = std::cmp::max(300, (mem_gib as u64) * 10);
     let pause_client = client.with_timeout(std::time::Duration::from_secs(30));
     let snapshot_client =
         client.with_timeout(std::time::Duration::from_secs(snapshot_timeout_secs));
@@ -7529,6 +8752,12 @@ pub async fn create_snapshot_core(
     // failpoint: widen the window before preparation — never sleep after the
     // gate closes and before the pause.
     failpoint::hit_async("snapshot.pre_pause").await;
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.arm().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     info!(snapshot = %snapshot_config.name, "preparing guest network and pausing VM for snapshot");
     let boundary_started = std::time::Instant::now();
     let mut boundary = SnapshotBoundaryTimes::default();
@@ -7540,11 +8769,11 @@ pub async fn create_snapshot_core(
     .await
     {
         // The exec transport can lose the reply after fc-agent has already
-        // closed the gate and brought eth0 down.  Recovery is safe to issue
-        // after every invoked prepare: the guest serializes both commands on
-        // one flock, so this blocks behind an in-flight prepare and then
-        // reopens the exact transaction it completed.  No hypervisor pause was
-        // invoked yet.
+        // closed the gate. Recovery is safe to issue after every invoked
+        // prepare: the guest runs both commands under one flock with this
+        // create's token, so this reopen either follows the prepare or makes a
+        // prepare that has not taken the lock yet refuse. No hypervisor pause
+        // was invoked yet.
         let operation_error =
             error.context("preparing guest network boundary for Firecracker snapshot");
         let guest_network_resume_result = reopen_source_after_failed_prepare(
@@ -7554,6 +8783,9 @@ pub async fn create_snapshot_core(
         )
         .await
         .context("reopening guest network after Firecracker preparation failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(operation_error),
@@ -7562,6 +8794,24 @@ pub async fn create_snapshot_core(
         );
     }
     boundary.prepare_ms = boundary.lap(boundary_started);
+    // A guard that cannot be told about the pause cannot undo it: fail closed, before the
+    // pause, reopening the guest as after a failed prepare.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.mark(super::snapshot_guard::PAUSE).await {
+            drop(source_guard.take());
+            let guest_network_resume_result =
+                reopen_source_network(vsock_socket_path, &snapshot_config.vm_id, false)
+                    .await
+                    .map(|_agent_restarted| ())
+                    .context("reopening guest network after the snapshot source guard was lost");
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return combine_snapshot_boundary_results(
+                Err(error.context("the snapshot source guard is gone; not pausing the VM")),
+                Ok(()),
+                guest_network_resume_result,
+            );
+        }
+    }
     let pause_result = pause_client
         .patch_vm_state(ApiVmState {
             state: "Paused".to_string(),
@@ -7589,6 +8839,9 @@ pub async fn create_snapshot_core(
             resume_paused_source(vsock_socket_path, &snapshot_config.vm_id)
                 .await
                 .context("reopening guest network after Firecracker pause failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(pause_error),
@@ -7797,11 +9050,17 @@ pub async fn create_snapshot_core(
         error!(snapshot = %snapshot_config.name, error = %e,
             "CRITICAL: failed to reopen guest network after snapshot!");
     }
+    // A create whose guard never started was not guarded, and fails.
+    let guard_result = match source_guard.take() {
+        Some(guard) => guard.disarm().await,
+        None => Ok(()),
+    };
 
     let (operation_result, extra_files_reader) = match extra_files_result {
         Ok(reader) => (snapshot_result.and(disk_copy_result), reader),
         Err(error) => (snapshot_result.and(disk_copy_result).and(Err(error)), None),
     };
+    let operation_result = operation_result.and(guard_result);
     if let Err(error) = combine_snapshot_boundary_results(
         operation_result,
         hypervisor_resume_result,
@@ -8110,6 +9369,27 @@ impl<'a> ChSnapshotGuest<'a> {
         }
     }
 
+    /// Reopen the boundary after a prepare that succeeded and a guard that was lost before
+    /// the pause: no pause preceded it, so the guest's clock is left alone.
+    async fn reopen_after_lost_guard(&self, vm_id: &str) -> Result<()> {
+        match self {
+            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
+                reopen_source_network(vsock_socket_path, vm_id, false)
+                    .await
+                    .map(|_agent_restarted| ())
+            }
+            ChSnapshotGuest::Raw => Ok(()),
+        }
+    }
+
+    /// The exec vsock socket of a guest that runs fc-agent.
+    fn vsock_socket(&self) -> Option<&'a Path> {
+        match self {
+            ChSnapshotGuest::FcAgent { vsock_socket_path } => Some(vsock_socket_path),
+            ChSnapshotGuest::Raw => None,
+        }
+    }
+
     /// Record the vsock reset the pause caused, before the VM resumes.
     async fn record_pause(&self, vm_id: &str, snapshot_name: &str) {
         match self {
@@ -8146,6 +9426,7 @@ pub async fn create_snapshot_ch(
     guest: ChSnapshotGuest<'_>,
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
+    vm_lock: &std::fs::File,
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
@@ -8160,6 +9441,30 @@ pub async fn create_snapshot_ch(
         .await
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
 
+    // Dumping all of guest RAM can take well over the default 30s API timeout for large
+    // `--mem` VMs or slow disks, so scale it like the Firecracker path: max(300s, mem_gib*10).
+    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
+    let snapshot_timeout =
+        std::time::Duration::from_secs(std::cmp::max(300, (mem_gib as u64) * 10));
+
+    // As on Firecracker: a source that keeps running is guarded before anything changes it
+    // (#1936, `snapshot_guard`).
+    let mut source_guard = match source_disposition {
+        SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(
+            &super::snapshot_guard::GuardTarget {
+                hypervisor: crate::cli::Hypervisor::CloudHypervisor,
+                api_socket: client.socket_path(),
+                vsock_socket: guest.vsock_socket(),
+                vm_id: &snapshot_config.vm_id,
+                snapshot: &snapshot_config.name,
+                resume_timeout: snapshot_timeout,
+                create_token: None,
+            },
+            vm_lock,
+        )?),
+        SnapshotSourceDisposition::LeavePaused => None,
+    };
+
     // Owned so no borrow of `snapshot_config` is held across the later config write.
     let snapshot_dir = snapshot_config
         .memory_path
@@ -8168,6 +9473,7 @@ pub async fn create_snapshot_ch(
         .to_path_buf();
     let snapshot_dir = snapshot_dir.as_path();
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(snapshot_dir);
 
     // Clean up a stale (incomplete) snapshot dir — one with no config.json.
     if snapshot_dir.exists() && !snapshot_dir.join("config.json").exists() {
@@ -8204,30 +9510,55 @@ pub async fn create_snapshot_ch(
         .await
         .context("creating temp CH snapshot directory")?;
     let ch_dir = temp_snapshot_dir.join(CH_SNAPSHOT_SUBDIR);
-    tokio::fs::create_dir_all(&ch_dir)
+    crate::paths::ensure_dir_async(&ch_dir)
         .await
         .context("creating temp CH snapshot directory")?;
 
     // As on Firecracker, no fallible or blocking work may separate successful
     // guest preparation from the pause that captures its manifest.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.arm().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     info!(snapshot = %snapshot_config.name, "preparing guest network and pausing Cloud Hypervisor VM for snapshot");
     if let Err(error) = guest.prepare(&snapshot_config.vm_id).await {
         // A failed exec response does not prove that preparation did not run.
-        // Guest-side flock serialization makes an unconditional resume the
-        // exact recovery operation even if the prepare command is still
-        // finishing when this second exec arrives.
+        // The guest's flock and this create's token make an unconditional
+        // resume the exact recovery operation: it waits for a prepare that
+        // holds the lock, and a prepare that comes after it refuses.
         let operation_error =
             error.context("preparing guest network boundary for Cloud Hypervisor snapshot");
         let guest_network_resume_result = guest
             .reopen_after_failed_prepare(&snapshot_config.vm_id, &operation_error)
             .await
             .context("reopening guest network after Cloud Hypervisor preparation failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(operation_error),
             Ok(()),
             guest_network_resume_result,
         );
+    }
+    // As on Firecracker: a guard that cannot be told about the pause fails the create first.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.mark(super::snapshot_guard::PAUSE).await {
+            drop(source_guard.take());
+            let guest_network_resume_result = guest
+                .reopen_after_lost_guard(&snapshot_config.vm_id)
+                .await
+                .context("reopening guest network after the snapshot source guard was lost");
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return combine_snapshot_boundary_results(
+                Err(error.context("the snapshot source guard is gone; not pausing the VM")),
+                Ok(()),
+                guest_network_resume_result,
+            );
+        }
     }
     let pause_result = client
         .pause_vm()
@@ -8252,6 +9583,9 @@ pub async fn create_snapshot_ch(
             .resume(&snapshot_config.vm_id)
             .await
             .context("reopening guest network after Cloud Hypervisor pause failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(pause_error),
@@ -8261,12 +9595,7 @@ pub async fn create_snapshot_ch(
     }
 
     // VM is paused — we MUST resume it before returning, regardless of outcome.
-    // Dumping all of guest RAM can take well over the default 30s API timeout for large
-    // `--mem` VMs or slow disks, so scale it like the Firecracker path: max(300s, mem_gib*10).
     let dest_url = format!("file://{}", ch_dir.display());
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout =
-        std::time::Duration::from_secs(std::cmp::max(300, (mem_gib as u64) * 10));
     let snapshot_result = client
         .with_timeout(snapshot_timeout)
         .snapshot_vm(&dest_url)
@@ -8295,6 +9624,8 @@ pub async fn create_snapshot_ch(
         .record_pause(&snapshot_config.vm_id, &snapshot_config.name)
         .await;
 
+    // failpoint: hold after the save (VM still paused) and before the resume, as on Firecracker.
+    failpoint::hit_async("snapshot.post_save_pre_resume").await;
     // Resume a normal source even if the snapshot or disk copy failed. A `--stop` source
     // never runs again: its fcvm is stopped next, so it stays paused and its guest gate shut.
     let hypervisor_resume_result = match source_disposition {
@@ -8320,11 +9651,17 @@ pub async fn create_snapshot_ch(
         error!(snapshot = %snapshot_config.name, error = %e,
             "CRITICAL: failed to reopen guest network after Cloud Hypervisor snapshot!");
     }
+    // A create whose guard never started was not guarded, and fails.
+    let guard_result = match source_guard.take() {
+        Some(guard) => guard.disarm().await,
+        None => Ok(()),
+    };
 
     let (operation_result, extra_files_reader) = match extra_files_result {
         Ok(reader) => (snapshot_result.and(disk_copy_result), reader),
         Err(error) => (snapshot_result.and(disk_copy_result).and(Err(error)), None),
     };
+    let operation_result = operation_result.and(guard_result);
     if let Err(error) = combine_snapshot_boundary_results(
         operation_result,
         hypervisor_resume_result,
@@ -8384,6 +9721,36 @@ mod tests {
             .await;
         crate::companion::forget(holder_pid);
         crate::network::netns_agent::forget(holder_pid);
+    }
+
+    /// A confined start whose Firecracker binary cannot be found is refused at the
+    /// preflight, where nothing has been created yet. It used to pass there and fail at the
+    /// launch, after namespaces and disks existed.
+    #[test]
+    fn the_confined_preflight_refuses_a_binary_it_cannot_find() {
+        let confined = crate::confine::Decision::for_test(Some(crate::confine::Confinement {
+            landlock_abi: crate::confine::LANDLOCK_ABI_FLOOR,
+            layers: vec![
+                crate::confine::Layer::Process,
+                crate::confine::Layer::Seccomp,
+            ],
+            core_limit: 1,
+            seccomp: Some(crate::confine::SeccompMode::Enforce),
+        }));
+        let absent = super::RuntimeConfig {
+            firecracker_bin: Some("/nonexistent/firecracker".into()),
+            ..super::RuntimeConfig::default()
+        };
+        let refused = super::require_confined_filter(&confined, &absent)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("nothing was started")
+                && refused.contains("/nonexistent/firecracker does not exist"),
+            "{refused}"
+        );
+        // An unconfined start needs no filter and is not asked for the binary here.
+        super::require_confined_filter(&crate::confine::Decision::for_test(None), &absent).unwrap();
     }
 
     /// `SO_NETNS_COOKIE` of a socket: the identity of the network namespace it was made in.
@@ -8922,6 +10289,7 @@ mod tests {
                 https_proxy: Some("http://10.0.2.2:3129".to_string()),
                 no_proxy: Some("localhost".to_string()),
             },
+            ipv6_default_route: Some(true),
         };
         let mut document = serde_json::json!({ "restore-epoch": "e" });
         identity.write_into(&mut document);
@@ -8936,6 +10304,7 @@ mod tests {
                     "https_proxy": "http://10.0.2.2:3129",
                     "no_proxy": "localhost",
                 },
+                "ipv6-default-route": true,
                 "agent-log": true,
             })
         );
@@ -8961,6 +10330,55 @@ mod tests {
                 super::RESTORE_AGENT_LOG_KEY
             )),
             "fc-agent no longer reads the restore document's agent-log key"
+        );
+    }
+
+    /// #2549: a restore gives the guest the restoring namespace's IPv6 mode, not the
+    /// one the snapshot's guest booted with. A rootless namespace on a host without
+    /// global IPv6 reaches only its gateway (the boot's `|local`), one on a host with
+    /// it reaches beyond; a network without guest IPv6 names no mode.
+    #[test]
+    fn the_restore_document_carries_the_restoring_namespaces_ipv6_mode() {
+        let rootless = |local_only| crate::network::NetworkConfig {
+            guest_ipv6: Some("fd00::100".to_string()),
+            host_ipv6: Some("fd00::2".to_string()),
+            guest_ipv6_local_only: local_only,
+            ..Default::default()
+        };
+        assert_eq!(super::ipv6_default_route(&rootless(true)), Some(false));
+        assert_eq!(super::ipv6_default_route(&rootless(false)), Some(true));
+        assert_eq!(
+            super::ipv6_default_route(&crate::network::NetworkConfig::default()),
+            None
+        );
+
+        for (local_only, written) in [(true, false), (false, true)] {
+            let identity = super::RestoreIdentity {
+                ipv6_default_route: super::ipv6_default_route(&rootless(local_only)),
+                ..Default::default()
+            };
+            let mut document = serde_json::json!({ "restore-epoch": "e" });
+            identity.write_into(&mut document);
+            assert_eq!(
+                document["ipv6-default-route"],
+                serde_json::Value::Bool(written),
+                "local_only={local_only}: {document}"
+            );
+        }
+
+        // The restore builds its identity, which both the vsock document and the MMDS
+        // mirror write, from the namespace it set up for the clone.
+        assert!(
+            include_str!("snapshot.rs").contains(
+                "ipv6_default_route: super::common::ipv6_default_route(&network_config),"
+            ),
+            "the restore no longer gives the guest its namespace's IPv6 mode"
+        );
+        // fc-agent reads the key this side writes.
+        assert!(
+            include_str!("../../fc-agent/src/types.rs")
+                .contains("#[serde(rename = \"ipv6-default-route\", default)]"),
+            "fc-agent no longer reads the restore document's ipv6-default-route key"
         );
     }
 
@@ -9392,6 +10810,224 @@ mod tests {
         }
     }
 
+    /// A restore resolves the VMM log's place, which fails on an invalid
+    /// `FCVM_FIRECRACKER_LOG_LEVEL`, before `prepare_clone_substrate` starts the rootless
+    /// holder. A `?` after that point returns past `cleanup_failed_clone_holder`, and the agent
+    /// registry keeps the holder's channel, so the holder outlives the failed restore.
+    ///
+    /// RED BEFORE THE FIX: the log was resolved where the VmManager is built, after the
+    /// substrate.
+    #[test]
+    fn a_restore_resolves_the_vmm_log_before_the_holder_starts() {
+        let source = include_str!("common.rs");
+        let restore = &source[source.find("pub async fn restore_from_snapshot(").unwrap()..];
+        let restore = &restore[..restore.find("\n}\n").unwrap()];
+        let log = restore
+            .find("crate::firecracker::firecracker_log(")
+            .expect("the restore resolves the VMM log");
+        let substrate = restore
+            .find("prepare_clone_substrate(")
+            .expect("the restore prepares the substrate");
+        assert!(
+            log < substrate,
+            "the VMM log is resolved after prepare_clone_substrate starts the holder"
+        );
+    }
+
+    /// The extra disks a clone reflinks into its disk directory are made while holding one of
+    /// the store's reflink slots, as the root disk's reflink is (#2311).
+    #[test]
+    fn a_clones_extra_disk_reflinks_hold_a_reflink_slot() {
+        let source = include_str!("common.rs");
+        let prepare = &source[source.find("async fn prepare_clone_substrate(").unwrap()..];
+        let prepare = &prepare[..prepare.find("\n}\n").unwrap()];
+        let slot = prepare
+            .find("creates_in_flight::wait_reflink_slot(")
+            .expect("prepare_clone_substrate waits for a reflink slot");
+        let reflink = prepare
+            .find("reflink_copy(&source, &dest)")
+            .expect("prepare_clone_substrate reflinks the extra disks");
+        assert!(
+            slot < reflink,
+            "the slot is taken after the first extra disk's reflink starts"
+        );
+    }
+
+    /// With buckets in the view: a bucket that holds a redirect's mountpoint or the clone's own
+    /// directory is opened into its VMs' directories, which are kept one by one; any other
+    /// bucket, and a VM directory of the layout before the buckets, is kept whole.
+    #[test]
+    fn a_bucket_that_holds_a_mountpoint_is_opened_and_one_that_does_not_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let (held, quiet, own) = (view.join("3c"), view.join("7f"), view.join("a0"));
+        let (source, neighbour, clone) = (
+            held.join("vm-source"),
+            held.join("vm-neighbour"),
+            own.join("vm-clone"),
+        );
+        let flat = view.join("vm-old");
+        for dir in [&source, &neighbour, &quiet.join("vm-other"), &clone, &flat] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pairs = vec![(source.clone(), clone.clone())];
+        let (entries, _) = expand_buckets(view_entries(&view).unwrap(), &pairs, &[&clone]).unwrap();
+        assert_eq!(
+            entries,
+            [
+                clone.clone(),
+                neighbour.clone(),
+                source.clone(),
+                quiet.clone(),
+                flat.clone()
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+            "the source's bucket and the clone's are opened into their VMs' directories; the \
+             bucket with no mountpoint and the old layout's VM directory stay whole"
+        );
+        let redirects = clone_mount_view(&view, pairs, &clone, &clone, &entries).unwrap();
+        assert!(
+            !redirects.keep.iter().any(|dir| *dir == held || *dir == own),
+            "a bucket that holds a mountpoint is never bound onto itself (#1187): {:?}",
+            redirects.keep
+        );
+        assert!(redirects.keep.contains(&neighbour) && redirects.keep.contains(&quiet));
+        assert!(
+            !redirects
+                .pairs
+                .iter()
+                .any(|(mountpoint, _)| *mountpoint == held),
+            "{:?}",
+            redirects.pairs
+        );
+    }
+
+    /// Retired disk directories (`.trash-<vm_id>`) and the pool's own directory
+    /// (`vm-disks/.pool`) are no VM's directory and never a source path: the mount view
+    /// binds none of them, each of which would be one more mount per clone.
+    #[test]
+    fn the_mount_view_keeps_no_dot_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let held = view.join("3c");
+        let (source, clone) = (held.join("vm-source"), view.join("a0").join("vm-clone"));
+        let dotted = [
+            held.join(".trash-vm-0123456789abcdef0123456789abcdef"),
+            view.join(".pool"),
+            view.join(".trash-pool-0123456789abcdef0123456789abcdef"),
+        ];
+        for dir in [&source, &clone].into_iter().chain(&dotted) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(view.join(".pool").join("phase.lock"), b"").unwrap();
+        let pairs = vec![(source.clone(), clone.clone())];
+        let (entries, files) =
+            expand_buckets(view_entries(&view).unwrap(), &pairs, &[&clone]).unwrap();
+        for path in entries.iter().chain(&files) {
+            assert!(
+                !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.')),
+                "the mount view keeps {}",
+                path.display()
+            );
+        }
+        assert!(entries.contains(&source));
+    }
+
+    /// A regular file directly in a bucket the mount view opens (a read-only `--disk` image
+    /// a source VM was given at `<vm-disks>/<b>/data.raw`) stays reachable to the clone's
+    /// VMM: the view keeps it, as it keeps a file directly in `vm-disks`, whatever its name.
+    #[test]
+    fn a_file_in_an_opened_bucket_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let held = view.join("3c");
+        let (source, clone) = (held.join("vm-source"), view.join("a0").join("vm-clone"));
+        for dir in [&source, &clone] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let disk = held.join("data.raw");
+        std::fs::write(&disk, b"").unwrap();
+        let top = view.join("top.raw");
+        std::fs::write(&top, b"").unwrap();
+        // The store's own entries are directories, so a file with a dot name is still a disk.
+        let dotted = [view.join(".external.raw"), held.join(".data.raw")];
+        for file in &dotted {
+            std::fs::write(file, b"").unwrap();
+        }
+        let redirects = clone_mount_redirects(
+            LoadOverrides::None,
+            &view,
+            vec![(source.clone(), clone.clone())],
+            &clone,
+            &clone,
+        )
+        .unwrap()
+        .expect("a mount view");
+        assert!(
+            redirects.keep_files.contains(&disk)
+                && redirects.keep_files.contains(&top)
+                && dotted
+                    .iter()
+                    .all(|file| redirects.keep_files.contains(file)),
+            "{:?}",
+            redirects.keep_files
+        );
+    }
+
+    /// A directory with a dot name that is not one of the store's own (a read-only `--disk`
+    /// at `vm-disks/.mydisks/data.raw`, or under `vm-disks/.trash-mine`) is kept in the view
+    /// like any other directory, and so is a regular file with one of the store's names (a
+    /// `--disk` at `vm-disks/.trash-backup.raw`): the store's own entries are directories
+    /// with exactly the store's names.
+    ///
+    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own, then a
+    /// regular file named like the trash was hidden from the clone's VMM, and then every
+    /// directory whose name began `.trash-`.
+    #[test]
+    fn a_dot_named_directory_and_a_file_named_like_the_trash_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let (source, clone) = (view.join("vm-source"), view.join("vm-clone"));
+        let mydisks = view.join(".mydisks");
+        let mine = view.join(".trash-mine");
+        for dir in [&source, &clone, &mydisks, &mine] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(mydisks.join("data.raw"), b"").unwrap();
+        let (pool, trashed) = (view.join(".pool"), view.join(".trash-backup.raw"));
+        for file in [&pool, &trashed] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let redirects = clone_mount_redirects(
+            LoadOverrides::None,
+            &view,
+            vec![(source.clone(), clone.clone())],
+            &clone,
+            &clone,
+        )
+        .unwrap()
+        .expect("a mount view");
+        for dir in [&mydisks, &mine] {
+            assert!(
+                redirects.keep.contains(dir),
+                "the view hides {}: {:?}",
+                dir.display(),
+                redirects.keep
+            );
+        }
+        assert!(
+            redirects.keep_files.contains(&pool) && redirects.keep_files.contains(&trashed),
+            "the view hides a regular file named like the store's own directories: {:?}",
+            redirects.keep_files
+        );
+    }
+
     /// A read-only `--disk` under another directory of vm-disks stays reachable,
     /// whatever that directory is called: every directory the view holds that no
     /// redirect replaces is kept, bound onto itself when it still exists as the VMM starts.
@@ -9599,15 +11235,15 @@ mod tests {
         use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
         let root = tempfile::tempdir().unwrap();
         let snapshot_dir = root.path().join("snap");
-        let disk = root.path().join("vm").join("disks").join("rootfs.raw");
-        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let runtime = root.path().join("vm");
+        std::fs::create_dir_all(&runtime).unwrap();
         drop(
             acquire_snapshot_dir_lock(&snapshot_dir, false)
                 .await
                 .unwrap(),
         );
         drop(
-            acquire_vm_snapshot_lock_within(&disk, std::time::Duration::from_secs(1))
+            acquire_vm_snapshot_lock_within(&runtime, std::time::Duration::from_secs(1))
                 .await
                 .unwrap(),
         );
@@ -9621,7 +11257,7 @@ mod tests {
                 .unwrap(),
         );
         drop(
-            acquire_vm_snapshot_lock_within(&disk, std::time::Duration::from_secs(1))
+            acquire_vm_snapshot_lock_within(&runtime, std::time::Duration::from_secs(1))
                 .await
                 .unwrap(),
         );
@@ -9631,6 +11267,176 @@ mod tests {
             Err(error) => panic!("reading inotify events: {error}"),
         };
         assert!(modified.is_empty(), "lock files modified: {modified:?}");
+    }
+
+    const VM_SNAPSHOT_LOCK_CHILD: &str = "FCVM_TEST_VM_SNAPSHOT_LOCK_CHILD";
+    /// The child's exit codes: it got the lock, or it was refused within its wait.
+    const LOCK_TAKEN: i32 = 10;
+    const LOCK_REFUSED: i32 = 11;
+
+    /// Every taker of a VM's snapshot lock opens one file. The VM's own fcvm takes it from the
+    /// runtime directory it started the VM in and recorded; every other process
+    /// (`fcvm snapshot create`, `fcvm balloon`) takes it from the runtime directory the VM's
+    /// state records. Here this process holds the lock as the owner, and a second process
+    /// loads the state from disk and takes the lock as `fcvm balloon` does: it is refused while
+    /// the owner holds it, and gets it once the owner lets go.
+    #[test]
+    fn a_second_process_takes_the_vm_snapshot_lock_the_owner_holds() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Some(root) = std::env::var_os(VM_SNAPSHOT_LOCK_CHILD) {
+            let root = PathBuf::from(root);
+            let taken = runtime.block_on(async {
+                let manager = crate::state::StateManager::new(root.join("state"));
+                let state = manager.load_state("vm-lockpair").await.unwrap();
+                acquire_vm_snapshot_lock_within(
+                    &state.vm_runtime_dir(),
+                    std::time::Duration::from_millis(300),
+                )
+                .await
+                .unwrap()
+            });
+            std::process::exit(if taken.is_some() {
+                LOCK_TAKEN
+            } else {
+                LOCK_REFUSED
+            });
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let vm_runtime_dir = root.path().join("run/vm/3c/lockpair");
+        let vm_disk_dir = root.path().join("store/vm-disks/3c/vm-lockpair");
+        std::fs::create_dir_all(&vm_runtime_dir).unwrap();
+        std::fs::create_dir_all(&vm_disk_dir).unwrap();
+        let held = runtime.block_on(async {
+            let manager = crate::state::StateManager::new(root.path().join("state"));
+            manager.init().await.unwrap();
+            let mut state = VmState::new(
+                "vm-lockpair".to_string(),
+                "alpine:latest".to_string(),
+                1,
+                512,
+            );
+            state.config.vm_runtime_dir = Some(vm_runtime_dir.clone());
+            state.config.vm_disk_dir = Some(vm_disk_dir.clone());
+            manager.save_state(&state).await.unwrap();
+            // The owner, from the directory it recorded.
+            acquire_vm_snapshot_lock(&vm_runtime_dir).await.unwrap()
+        });
+        let second = || {
+            std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "commands::common::tests::a_second_process_takes_the_vm_snapshot_lock_the_owner_holds",
+                    "--nocapture",
+                ])
+                .env(VM_SNAPSHOT_LOCK_CHILD, root.path())
+                .status()
+                .expect("running the second process")
+                .code()
+        };
+        assert_eq!(
+            second(),
+            Some(LOCK_REFUSED),
+            "a second process got the VM's snapshot lock while its owner held it: the two \
+             opened different files"
+        );
+        drop(held);
+        assert_eq!(
+            second(),
+            Some(LOCK_TAKEN),
+            "the second process did not get the lock once the owner let go"
+        );
+        assert!(vm_snapshot_lock_path(&vm_runtime_dir).exists());
+        assert!(
+            std::fs::read_dir(&vm_disk_dir).unwrap().next().is_none(),
+            "the lock was made on the store"
+        );
+    }
+
+    /// Every caller of the per-VM snapshot lock names the VM's runtime directory: as the
+    /// VM's state records it (`vm_state.vm_runtime_dir()`), or as the start that recorded it
+    /// holds it (`data_dir`), so all of them open the file [`vm_snapshot_lock_path`] names,
+    /// and nothing else names that file.
+    #[test]
+    fn every_taker_of_the_vm_snapshot_lock_names_the_runtime_directory() {
+        let sources = [
+            ("common.rs", include_str!("common.rs")),
+            ("snapshot.rs", include_str!("snapshot.rs")),
+            ("podman/snapshot.rs", include_str!("podman/snapshot.rs")),
+            ("podman/mod.rs", include_str!("podman/mod.rs")),
+            ("balloon.rs", include_str!("balloon.rs")),
+        ];
+        // The callee, and which argument names the directory.
+        let callees = [
+            ("acquire_vm_snapshot_lock(", 0),
+            ("acquire_vm_snapshot_lock_within(", 0),
+            ("acquire_vm_snapshot_lock_for_create(", 0),
+            ("require_active_balloon(", 1),
+            ("lock_for_set(", 0),
+        ];
+        let allowed = [
+            "&vm_state.vm_runtime_dir()",
+            "&data_dir",
+            "&ctx.data_dir",
+            "vm_runtime_dir",
+        ];
+        let mut calls = Vec::new();
+        let code_of = |source: &'static str| {
+            &source[..source
+                .find("#[cfg(test)]\nmod tests {")
+                .expect("a test module")]
+        };
+        for (name, source) in sources {
+            let code = code_of(source);
+            for (callee, argument) in callees {
+                for (at, _) in code.match_indices(callee) {
+                    let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+                    let line = code[line_start..at].trim_start();
+                    if line.starts_with("//") || code[..at].ends_with("fn ") {
+                        continue;
+                    }
+                    // Split the call's arguments at top-level commas, so an argument that is
+                    // itself a call (`&vm_state.vm_runtime_dir()`) keeps its parentheses.
+                    let mut depth = 0usize;
+                    let mut parts = vec![String::new()];
+                    for ch in code[at + callee.len()..].chars() {
+                        match ch {
+                            '(' | '[' | '{' => depth += 1,
+                            ')' | ']' | '}' if depth == 0 => break,
+                            ')' | ']' | '}' => depth -= 1,
+                            ',' if depth == 0 => {
+                                parts.push(String::new());
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        parts.last_mut().expect("one part at least").push(ch);
+                    }
+                    let named = parts
+                        .get(argument)
+                        .map(|part| part.trim().to_string())
+                        .unwrap_or_default();
+                    calls.push(format!("{name}: {callee}{named}"));
+                    assert!(
+                        allowed.contains(&named.as_str()),
+                        "{name}: {callee} names {named:?}, not the VM's runtime directory"
+                    );
+                }
+            }
+        }
+        assert!(
+            calls.len() >= 8,
+            "the scan found too few callers: {calls:?}"
+        );
+        let common = code_of(include_str!("common.rs"));
+        assert_eq!(
+            common.matches("\"snapshot.lock\"").count(),
+            1,
+            "the per-VM lock's name appears outside vm_snapshot_lock_path"
+        );
     }
 
     /// `with_extension` would map "app.v1" onto "app.creating", colliding with an
@@ -9658,6 +11464,8 @@ mod tests {
 
     fn make_vm_state(vm_id: &str, original_vsock: Option<&str>) -> VmState {
         let mut state = VmState::new(vm_id.to_string(), "nginx:alpine".to_string(), 2, 1024);
+        state.config.vm_runtime_dir = Some(PathBuf::from(format!("/runtime/{vm_id}")));
+        state.config.vm_disk_dir = Some(paths::vm_disk_dir(vm_id));
         state.config.network = NetworkConfig::default();
         state.config.health_check_url = Some("http://localhost/".to_string());
         state.config.hugepages = false;
@@ -10026,21 +11834,21 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let manager = crate::state::StateManager::new(tmp.path().join("state"));
         manager.init().await.unwrap();
-        let disk = tmp.path().join("vm-held/disks/rootfs.raw");
-        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let runtime = tmp.path().join("vm-held");
+        std::fs::create_dir_all(&runtime).unwrap();
         let vm_id = "vm-held";
         let limit = std::time::Duration::from_secs(1);
 
         // The owner: acknowledged, holding the lock, not yet published.
         let mut clone = saved_restoring_clone(&manager, vm_id).await;
-        let held = acquire_vm_snapshot_lock(&disk).await.unwrap();
+        let held = acquire_vm_snapshot_lock(&runtime).await.unwrap();
         publish_restore_acknowledged(&manager, &mut clone)
             .await
             .unwrap();
         let started = std::time::Instant::now();
         let gave_up = tokio::time::timeout(
             limit * 10,
-            acquire_vm_snapshot_lock_for_create(&disk, &manager, vm_id, limit),
+            acquire_vm_snapshot_lock_for_create(&runtime, &manager, vm_id, limit),
         )
         .await
         .expect("a create waited behind an owner that had not published, past its limit")
@@ -10055,7 +11863,7 @@ mod tests {
         );
 
         // Published while the create waits: it gets the lock when the owner lets go.
-        let waiting = acquire_vm_snapshot_lock_for_create(&disk, &manager, vm_id, limit);
+        let waiting = acquire_vm_snapshot_lock_for_create(&runtime, &manager, vm_id, limit);
         let owner = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             publish_lifecycle_ready(&manager, &mut clone).await.unwrap();
@@ -10066,7 +11874,7 @@ mod tests {
 
         // Behind another holder (here the lock just taken) there is no limit to run into:
         // the VM is published, so the wait is the ordinary one.
-        let waiting = acquire_vm_snapshot_lock_for_create(&disk, &manager, vm_id, limit);
+        let waiting = acquire_vm_snapshot_lock_for_create(&runtime, &manager, vm_id, limit);
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(limit * 3, &mut waiting).await.is_err(),
@@ -10333,21 +12141,125 @@ mod tests {
     fn the_holders_id_inputs_follow_the_subordinate_id_files() {
         let grants = b"root:100000:65536\n";
         let other = b"someone:100000:65536\n";
-        let base = holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(grants), Some(grants));
+        let base = holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(grants), Some(grants));
         assert_eq!(
             base,
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(grants), Some(grants))
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(grants), Some(grants))
         );
         for changed in [
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(other), Some(grants)),
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(grants), Some(other)),
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), None, Some(grants)),
-            holder_id_inputs_of(0, 0, Some((1001, 1000)), Some(grants), Some(grants)),
-            holder_id_inputs_of(0, 0, None, Some(grants), Some(grants)),
-            holder_id_inputs_of(1000, 1000, None, Some(grants), Some(grants)),
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(other), Some(grants)),
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(grants), Some(other)),
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], None, Some(grants)),
+            holder_id_inputs_of(0, 0, &[(1001, 1000)], Some(grants), Some(grants)),
+            holder_id_inputs_of(0, 0, &[], Some(grants), Some(grants)),
+            holder_id_inputs_of(1000, 1000, &[], Some(grants), Some(grants)),
         ] {
             assert_ne!(base, changed);
         }
+    }
+
+    /// A root run without sudo maps the data directory's owner, so the pool key changes with
+    /// that owner: a pooled holder that maps an old owner must not serve a clone whose runtime
+    /// directory belongs to a new one (it binds with EACCES). RED BEFORE THE FIX
+    /// (PRRT_kwDOQSXJos69GTo4): the key held the sudo invoker only, and both owners matched.
+    #[test]
+    fn the_holders_id_inputs_follow_the_store_owner_a_root_run_maps() {
+        let grants = b"root:100000:65536\n";
+        let key = |invoker, owner| {
+            holder_id_inputs_of(
+                0,
+                0,
+                &namespace_users(0, invoker, Some(owner)),
+                Some(grants),
+                Some(grants),
+            )
+        };
+        assert_ne!(key(None, (1000, 1000)), key(None, (1001, 1001)));
+        assert_eq!(key(None, (1000, 1000)), key(None, (1000, 1000)));
+        // With a sudo invoker the owner is mapped too, so the key follows it as well.
+        assert_ne!(
+            key(Some((1002, 1002)), (1000, 1000)),
+            key(Some((1002, 1002)), (1001, 1001))
+        );
+        // The pmem store's owner rule reads the same list (RunIds::of_run).
+        let pmem = include_str!("../storage/pmem_store.rs");
+        let of_run = &pmem[pmem.find("pub(crate) fn of_run(").unwrap()..];
+        let of_run = &of_run[..of_run.find("\n    }\n").unwrap()];
+        assert!(
+            of_run.contains("crate::commands::common::mapped_users(own.0)"),
+            "RunIds::of_run must read the holder's mapped users:\n{of_run}"
+        );
+        let source = include_str!("common.rs");
+        let body = &source[source
+            .find("pub(crate) fn holder_id_inputs() -> String {")
+            .unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            body.contains("mapped_users(uid)"),
+            "the pool key must read the user the holder maps: {body}"
+        );
+    }
+
+    /// A restore works out its mount redirects before it starts a namespace holder, and a
+    /// failure after the holder starts kills it. RED BEFORE THE FIX
+    /// (PRRT_kwDOQSXJos69GTpD): an unpooled rootless restore whose snapshot it could not
+    /// redirect returned with `?` after spawning its holder, and the holder lived until fcvm
+    /// exited; the backing directory's creation had the same gap.
+    #[test]
+    fn a_restore_refuses_a_snapshot_it_cannot_redirect_before_it_starts_a_holder() {
+        let source = include_str!("common.rs");
+        let code = &source[..source.find(concat!("#[cfg", "(test)]\nmod tests")).unwrap()];
+        let body = &code[code.find("async fn prepare_clone_substrate(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let pairs = body.find("clone_redirect_pairs(").unwrap();
+        let holder = body.find("spawn_namespace_holder()").unwrap();
+        assert!(
+            pairs < holder,
+            "the redirect pairs are worked out after a holder starts"
+        );
+        let backing = &body[body
+            .find("creating disks backing dir inside the vsock target")
+            .unwrap()..];
+        assert!(
+            backing[..backing.find("return Err(").unwrap()]
+                .contains("cleanup_failed_clone_holder("),
+            "a failed backing directory returns without killing the holder"
+        );
+    }
+
+    /// Root maps the sudo invoker and the data directory's owner beside itself, the owner only
+    /// when it is not root and not the invoker; anyone else maps nobody beside itself. RED
+    /// BEFORE THE FIX (CodeRabbit on #2258, src/commands/common.rs:390): a sudo run by one user
+    /// for a store another user owns mapped only the invoker, and the VMM could not enter the
+    /// owner's 0700 runtime base.
+    #[test]
+    fn root_maps_the_sudo_invoker_and_the_stores_owner() {
+        assert_eq!(
+            namespace_users(0, Some((1000, 1000)), Some((1001, 1001))),
+            [(1000, 1000), (1001, 1001)]
+        );
+        assert_eq!(
+            namespace_users(0, Some((1000, 1000)), Some((1000, 1000))),
+            [(1000, 1000)]
+        );
+        assert_eq!(namespace_users(0, None, Some((1001, 1002))), [(1001, 1002)]);
+        assert_eq!(
+            namespace_users(0, Some((1000, 1000)), Some((0, 0))),
+            [(1000, 1000)]
+        );
+        assert_eq!(namespace_users(0, None, None), []);
+        assert!(namespace_users(1000, None, Some((1000, 1000))).is_empty());
+        assert!(namespace_users(1000, Some((1001, 1001)), None).is_empty());
+        // Both get a line of the map, the invoker at 65536 and the owner at 65537.
+        let line = |inside, outside| IdMapLine {
+            inside,
+            outside,
+            count: 1,
+        };
+        assert_eq!(
+            holder_id_map(0, false, &[1000, 1001]),
+            [line(0, 0), line(65536, 1000), line(65537, 1001)]
+        );
     }
 
     /// The holder namespace's id maps: unchanged without a sudo invoker, and with one, the
@@ -10361,28 +12273,28 @@ mod tests {
         };
         // A rootless run: no invoker.
         assert_eq!(
-            holder_id_map(1000, true, None),
+            holder_id_map(1000, true, &[]),
             [line(0, 1000, 1), line(1, 100000, 65535)]
         );
-        assert_eq!(holder_id_map(1000, false, None), [line(0, 1000, 1)]);
+        assert_eq!(holder_id_map(1000, false, &[]), [line(0, 1000, 1)]);
         // A root run started with sudo by uid 2000.
         assert_eq!(
-            holder_id_map(0, true, Some(2000)),
+            holder_id_map(0, true, &[2000]),
             [line(0, 0, 1), line(1, 100000, 65535), line(65536, 2000, 1)]
         );
-        let single = holder_id_map(0, false, Some(2000));
+        let single = holder_id_map(0, false, &[2000]);
         assert_eq!(single, [line(0, 0, 1), line(65536, 2000, 1)]);
         assert_eq!(id_map_text(&single), "0 0 1\n65536 2000 1\n");
         assert_eq!(id_map_args(&single), ["0", "0", "1", "65536", "2000", "1"]);
         // An invoker a line already maps gets no second line: the kernel refuses a map
         // whose host ranges overlap.
-        assert_eq!(holder_id_map(0, false, Some(0)), [line(0, 0, 1)]);
+        assert_eq!(holder_id_map(0, false, &[0]), [line(0, 0, 1)]);
         assert_eq!(
-            holder_id_map(0, true, Some(100500)),
+            holder_id_map(0, true, &[100500]),
             [line(0, 0, 1), line(1, 100000, 65535)]
         );
         assert_eq!(
-            holder_id_map(0, false, Some(100500)),
+            holder_id_map(0, false, &[100500]),
             [line(0, 0, 1), line(65536, 100500, 1)]
         );
     }
@@ -10402,24 +12314,35 @@ mod tests {
             })
         };
         const UNMAPPED: u32 = 3000;
-        for (own, invoker) in [
-            ((1000, 1000), None),
-            ((0, 0), None),
-            ((0, 0), Some((1000, 1001))),
-            ((0, 0), Some((100500, 100501))),
-        ] {
-            let uids = [Some(own.0), invoker.map(|(uid, _)| uid), Some(UNMAPPED)];
-            let gids = [Some(own.1), invoker.map(|(_, gid)| gid), Some(UNMAPPED)];
+        type Ids = (u32, u32);
+        let cases: [(Ids, &[Ids]); 5] = [
+            ((1000, 1000), &[]),
+            ((0, 0), &[]),
+            ((0, 0), &[(1000, 1001)]),
+            ((0, 0), &[(100500, 100501)]),
+            ((0, 0), &[(1000, 1001), (2000, 2001)]),
+        ];
+        for (own, mapped) in cases {
+            let others_uids: Vec<u32> = mapped.iter().map(|(uid, _)| *uid).collect();
+            let others_gids: Vec<u32> = mapped.iter().map(|(_, gid)| *gid).collect();
+            let uids: Vec<u32> = [own.0, UNMAPPED]
+                .into_iter()
+                .chain(others_uids.clone())
+                .collect();
+            let gids: Vec<u32> = [own.1, UNMAPPED]
+                .into_iter()
+                .chain(others_gids.clone())
+                .collect();
             for extended in [false, true] {
-                let uid_map = holder_id_map(own.0, extended, invoker.map(|(uid, _)| uid));
-                let gid_map = holder_id_map(own.1, extended, invoker.map(|(_, gid)| gid));
-                for uid in uids.into_iter().flatten() {
-                    for gid in gids.into_iter().flatten() {
+                let uid_map = holder_id_map(own.0, extended, &others_uids);
+                let gid_map = holder_id_map(own.1, extended, &others_gids);
+                for &uid in &uids {
+                    for &gid in &gids {
                         let in_maps = maps(&uid_map, uid) && maps(&gid_map, gid);
                         assert_eq!(
-                            entry_owner_is_mapped((uid, gid), own, invoker),
+                            entry_owner_is_mapped((uid, gid), own, mapped),
                             uid == own.0 || in_maps,
-                            "own {own:?}, invoker {invoker:?}, extended {extended}: an entry of \
+                            "own {own:?}, mapped {mapped:?}, extended {extended}: an entry of \
                              uid {uid}, gid {gid}"
                         );
                     }
@@ -10442,7 +12365,7 @@ mod tests {
         refuse: Option<i32>,
     ) -> (Result<InvokerIdMap, Option<i32>>, Vec<String>) {
         let mut writes = Vec::new();
-        let result = write_id_map_with_invoker(0, 2000, subordinate_file, |text| {
+        let result = write_id_map_with_invoker(0, &[2000], subordinate_file, |text| {
             writes.push(text.to_string());
             match refuse {
                 Some(errno) if writes.len() == 1 => Err(std::io::Error::from_raw_os_error(errno)),
@@ -10836,7 +12759,10 @@ mod tests {
     /// and closes the file before the cache path deletes the snapshot and cold-boots.
     /// `the_memory_mark_ends_when_the_vmm_is_killed` and its siblings in
     /// `firecracker::vm` pin the manager's side. No fake VMM can drive the restore, so the
-    /// order is pinned by its source.
+    /// order is pinned by its source. The read-ahead of the memory file
+    /// (`VmManager::read_memory_ahead`, which returns at once) starts after the mark, so a
+    /// release pass cannot drop what it reads, and before the load, so its pages arrive while
+    /// Firecracker loads; the kill ends it with the mark.
     #[test]
     fn a_file_backed_restore_marks_its_memory_file_on_the_vmm_manager() {
         let source = include_str!("common.rs");
@@ -10851,6 +12777,7 @@ mod tests {
             ".start(&firecracker_bin, None, firecracker_args.as_deref())",
             "MemoryBackend::File { memory_path, .. } = &restore_config.memory_backend",
             "vm_manager.mark_memory_in_use(memory_path)",
+            "vm_manager.read_memory_ahead(memory_path, &lock_dir)",
             ".load_snapshot(",
             "if let Err(e) = post_start {",
             "Err(kill_err) = vm_manager.kill().await",
@@ -10907,22 +12834,148 @@ mod tests {
         }
     }
 
-    /// A Cloud Hypervisor without `map` (upstream, or a cached build of the fork from before it)
-    /// fails at argument parsing with this stderr; the restore's error then says how to get one
-    /// that has it, and any other launch failure is left as it was.
+    fn ch_pin(commit: &str) -> crate::setup::rootfs::CloudHypervisorConfig {
+        crate::setup::rootfs::CloudHypervisorConfig {
+            repo: "example/cloud-hypervisor".to_string(),
+            commit: commit.to_string(),
+            artifacts: Default::default(),
+        }
+    }
+
+    /// A store holding another build (newer on disk, and it runs) and a `cloud-hypervisor`
+    /// on PATH do not stand in for the configured commit: the lookup fails and names the
+    /// command that builds it. Launch used to run the newest build in the store whatever
+    /// the config named, so a host whose setup had not run after a pin change kept running
+    /// the old VMM with no word of it.
     #[test]
-    fn a_ch_without_map_restore_names_the_fix() {
-        let bin = std::path::Path::new("/assets/cloud-hypervisor/cloud-hypervisor-old.bin");
+    fn a_configured_commit_that_is_not_built_fails_and_names_setup() {
+        let store = tempfile::tempdir().unwrap();
+        let other = store.path().join("cloud-hypervisor-0123456789ab.bin");
+        std::fs::write(&other, b"another build").unwrap();
+        let pin = ch_pin(&"a".repeat(40));
+
+        let error = find_cloud_hypervisor_in(
+            Some(&pin),
+            store.path(),
+            |_| Some("cloud-hypervisor v0".to_string()),
+            || Ok(std::path::PathBuf::from("/usr/bin/cloud-hypervisor")),
+        )
+        .expect_err("another build ran in place of the configured commit");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("fcvm setup --cloud-hypervisor"),
+            "{message}"
+        );
+        assert!(message.contains(&pin.commit), "{message}");
+    }
+
+    /// The build is looked up in the assets directory the config names, also in a process
+    /// that started with the default paths, as `fcvm fleet` does. Its agent looked in the
+    /// default store and refused to start with a build its `fcvm vm run` commands find.
+    #[test]
+    fn the_configured_build_is_found_in_the_configured_assets_dir() {
+        crate::paths::init_with_defaults();
+        let assets = tempfile::tempdir().unwrap();
+        let mut plan: crate::setup::rootfs::Plan =
+            toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
+        plan.paths.assets_dir = assets.path().to_str().unwrap().to_string();
+        let pin = plan
+            .cloud_hypervisor
+            .as_ref()
+            .expect("the embedded config pins Cloud Hypervisor");
+        let store = assets.path().join("cloud-hypervisor");
+        std::fs::create_dir_all(&store).unwrap();
+        let built = crate::setup::kernel::cloud_hypervisor_path_in(&store, pin).unwrap();
+        std::fs::write(&built, b"the configured build").unwrap();
+
+        let found = find_configured_cloud_hypervisor(
+            &plan,
+            |_| Some("cloud-hypervisor v0".to_string()),
+            || anyhow::bail!("PATH is not consulted when a commit is configured"),
+        )
+        .unwrap();
+        assert_eq!(found, built);
+    }
+
+    /// The configured commit's build is the one that runs, whatever else the store holds,
+    /// and another commit resolves to another file (the name the snapshot cache key
+    /// carries, so a new pin never restores a cached snapshot the old build wrote).
+    #[test]
+    fn the_configured_commit_resolves_to_its_own_build() {
+        let store = tempfile::tempdir().unwrap();
+        let pin = ch_pin(&"a".repeat(40));
+        let built = crate::setup::kernel::cloud_hypervisor_path_in(store.path(), &pin).unwrap();
+        std::fs::write(&built, b"the configured build").unwrap();
+        // Written after it, so it is the newest file in the store.
+        std::fs::write(store.path().join("cloud-hypervisor-0123456789ab.bin"), b"x").unwrap();
+
+        let found = find_cloud_hypervisor_in(
+            Some(&pin),
+            store.path(),
+            |_| Some("cloud-hypervisor v0".to_string()),
+            || anyhow::bail!("PATH is not consulted when a commit is configured"),
+        )
+        .unwrap();
+        assert_eq!(found, built);
+
+        let next = ch_pin(&"b".repeat(40));
+        assert_ne!(
+            crate::setup::kernel::cloud_hypervisor_path_in(store.path(), &next).unwrap(),
+            built
+        );
+        // A build that does not run is an error, not a reason to look elsewhere.
+        let broken = find_cloud_hypervisor_in(
+            Some(&pin),
+            store.path(),
+            |_| None,
+            || Ok(std::path::PathBuf::from("/usr/bin/cloud-hypervisor")),
+        )
+        .unwrap_err();
+        assert!(format!("{broken:#}").contains("failed `--version`"));
+        // An abbreviated commit is refused: it does not name one build.
+        assert!(find_cloud_hypervisor_in(
+            Some(&ch_pin("4969a51a3")),
+            store.path(),
+            |_| Some(String::new()),
+            || anyhow::bail!("unused"),
+        )
+        .is_err());
+    }
+
+    /// A config with no `[cloud_hypervisor]` section names no build, so PATH is all there is.
+    #[test]
+    fn without_a_configured_commit_cloud_hypervisor_comes_from_path() {
+        let store = tempfile::tempdir().unwrap();
+        std::fs::write(store.path().join("cloud-hypervisor-0123456789ab.bin"), b"x").unwrap();
+        let on_path = std::path::PathBuf::from("/usr/bin/cloud-hypervisor");
+        let found = find_cloud_hypervisor_in(
+            None,
+            store.path(),
+            |_| Some("cloud-hypervisor v0".to_string()),
+            || Ok(on_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(found, on_path);
+    }
+
+    /// A Cloud Hypervisor without `copyonwrite` (only an override or a PATH binary can be one)
+    /// fails at argument parsing with this stderr; the restore's error then says how to get a
+    /// build that takes the options, and any other launch failure is left as it was.
+    #[test]
+    fn a_ch_that_rejects_the_restore_options_names_the_fix() {
+        let bin = std::path::Path::new("/opt/old/cloud-hypervisor");
         let parse = anyhow::anyhow!(
             "Cloud Hypervisor exited with exit status: 1 before its API socket became ready; last stderr output:\n  \
              Error: Cloud Hypervisor exited with the following chain of errors:\n  \
              0: Error parsing restore\n  1: Error parsing --restore\n  \
-             2: unable to convert map for memory_restore_mode"
+             2: unable to convert copyonwrite for memory_restore_mode"
         )
         .context("launching Cloud Hypervisor --restore");
         let message = format!("{:#}", ch_restore_launch_error(parse, bin));
         assert!(
-            message.starts_with("/assets/cloud-hypervisor/cloud-hypervisor-old.bin does not support memory_restore_mode=map"),
+            message.starts_with(
+                "/opt/old/cloud-hypervisor does not take the restore options fcvm passes"
+            ),
             "{message}"
         );
         assert!(
@@ -10930,7 +12983,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("unable to convert map for memory_restore_mode"),
+            message.contains("unable to convert copyonwrite for memory_restore_mode"),
             "{message}"
         );
         let other = anyhow::anyhow!("Cloud Hypervisor exited with signal 9")
@@ -10941,7 +12994,130 @@ mod tests {
         );
     }
 
-    /// A Cloud Hypervisor clone maps the snapshot's memory file (`memory_restore_mode=map`),
+    /// A snapshot restores only on the Cloud Hypervisor build that wrote it. One written by
+    /// another build, and one from before snapshots recorded their build (every snapshot the
+    /// v52-based fork builds wrote), is refused with both builds named, before the restore
+    /// creates anything.
+    #[test]
+    fn a_ch_snapshot_another_build_wrote_is_refused() {
+        let bin = std::path::Path::new("/assets/cloud-hypervisor/cloud-hypervisor-abc.bin");
+        let running = "cloud-hypervisor v55.0-117-g4969a51a3d3f";
+        ensure_ch_snapshot_written_by(Some(running), running, bin).unwrap();
+
+        let other = ensure_ch_snapshot_written_by(
+            Some("cloud-hypervisor v52.0-49-ga354afd77"),
+            running,
+            bin,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(other.contains("v52.0-49-ga354afd77"), "{other}");
+        assert!(other.contains(running), "{other}");
+        // The text `podman run` classifies a cached entry by.
+        assert!(other.contains(CH_SNAPSHOT_OF_ANOTHER_BUILD), "{other}");
+        assert!(other.contains("Create the snapshot again"), "{other}");
+
+        let unrecorded = ensure_ch_snapshot_written_by(None, running, bin)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unrecorded.contains("records no Cloud Hypervisor build")
+                && unrecorded.contains(CH_SNAPSHOT_OF_ANOTHER_BUILD),
+            "{unrecorded}"
+        );
+        assert!(
+            unrecorded.contains("Create the snapshot again"),
+            "{unrecorded}"
+        );
+
+        let source = include_str!("common.rs");
+        assert_in_order(
+            "restore_from_snapshot_ch",
+            body_of(source, "pub async fn restore_from_snapshot_ch("),
+            &[
+                "ensure_ch_snapshot_written_by(",
+                "prepare_clone_substrate(",
+                ".spawn(&spec)",
+            ],
+        );
+    }
+
+    /// A restored Cloud Hypervisor clone's config names its own vsock base, so the
+    /// source's vsock directory gets no redirect pair; a config without a vsock device (a
+    /// raw guest) gets none.
+    #[test]
+    fn a_ch_restore_names_the_clone_s_own_vsock_socket() {
+        let source = "/run/fcvm-0/k/boot-b/vm/0123456789abcdef/vsock.sock";
+        let mut cfg = serde_json::json!({"vsock": {"cid": 3, "socket": source}});
+        let clone = Path::new("/run/fcvm-0/k/boot-b/vm/fedcba9876543210/vsock.sock");
+        point_ch_vsock_at(&mut cfg, clone);
+        assert_eq!(
+            cfg["vsock"],
+            serde_json::json!({"cid": 3, "socket": clone.display().to_string()})
+        );
+        let mut raw = serde_json::json!({"vsock": null, "disks": []});
+        point_ch_vsock_at(&mut raw, clone);
+        assert_eq!(raw, serde_json::json!({"vsock": null, "disks": []}));
+        // The restore rewrites it and tells the substrate the vsock needs no redirect.
+        let source = include_str!("common.rs");
+        let body = body_of(source, "pub async fn restore_from_snapshot_ch(");
+        assert!(body.contains("point_ch_vsock_at(&mut cfg, socket)"));
+        assert!(body.contains("LoadOverrides::Vsock,"));
+        assert!(!body.contains("LoadOverrides::None,"));
+    }
+
+    /// The mapping check reads `/proc/<pid>/maps`: the memory file is there by inode and
+    /// name when the VMM mapped it, also after the snapshot was replaced under the clone, and
+    /// absent when the VMM copied it into anonymous memory.
+    #[test]
+    fn a_ch_restore_that_copied_the_memory_file_is_told_from_one_that_mapped_it() {
+        let mapped = "\
+aaaae0000000-aaaae0a00000 r-xp 00000000 00:1f 4242 /assets/cloud-hypervisor/cloud-hypervisor-abc.bin\n\
+ffff40000000-ffff80000000 rw-p 00000000 00:1f 9001 /mnt/store/snapshots/s 1/ch/memory-ranges\n\
+ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
+        assert!(maps_names_file(mapped, 9001, CH_MEMORY_FILE));
+        // Another file with that inode number, and that name under another inode.
+        assert!(!maps_names_file(mapped, 4242, CH_MEMORY_FILE));
+        assert!(!maps_names_file(mapped, 9002, CH_MEMORY_FILE));
+        let replaced = mapped.replace("memory-ranges", "memory-ranges (deleted)");
+        assert!(maps_names_file(&replaced, 9001, CH_MEMORY_FILE));
+        let copied = "\
+ffff40000000-ffff80000000 rw-p 00000000 00:00 0 \n\
+ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
+        assert!(!maps_names_file(copied, 9001, CH_MEMORY_FILE));
+
+        // This process maps no memory file, so the check refuses it and says what happened.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CH_MEMORY_FILE);
+        std::fs::write(&file, b"x").unwrap();
+        let ino = memory_file_inode(&file).unwrap();
+        let error = ensure_ch_mapped_the_memory_file(std::process::id(), ino, &file)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("restored without mapping"), "{error}");
+        // A VMM that has exited cannot be checked, which is an error too, not a pass.
+        assert!(ensure_ch_mapped_the_memory_file(u32::MAX, ino, &file).is_err());
+        // The inode is the snapshot's file, through the clone's link, read before the VMM
+        // starts: a snapshot replaced under its tag afterwards does not change it.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(memory_file_inode(&link).unwrap(), ino);
+        let body = body_of(
+            include_str!("common.rs"),
+            "pub async fn restore_from_snapshot_ch(",
+        );
+        assert_in_order(
+            "restore_from_snapshot_ch",
+            body,
+            &[
+                "memory_file_inode(",
+                ".spawn(&spec)",
+                "ensure_ch_mapped_the_memory_file(",
+            ],
+        );
+    }
+
+    /// A Cloud Hypervisor clone maps the snapshot's memory file (`memory_restore_mode=copyonwrite`),
     /// and clones share its pages only through one inode: the clone's restore directory gets
     /// a link to the snapshot's memory file, never a copy, while every other snapshot file is the
     /// clone's own and config.json is left to the caller to rewrite.
@@ -10980,24 +13156,85 @@ mod tests {
         assert!(!clone.join("config.json").exists());
     }
 
-    /// Every Cloud Hypervisor restore maps the memory file; `copy` read the whole guest
-    /// into each clone before it ran (8.7 s to the first desktop frame for eight Windows
-    /// clones at once, against 3.0 s mapped).
+    /// Every Cloud Hypervisor restore maps the memory file (`copy` read the whole guest into
+    /// each clone before it ran: 8.7 s to the first desktop frame for eight Windows clones at
+    /// once, against 3.0 s mapped), keeps the guest's clock where the snapshot left it
+    /// (Cloud Hypervisor's default adds the snapshot's age to CLOCK_MONOTONIC), and checks
+    /// after the resume that the VMM did map the file, since `copyonwrite` falls back to
+    /// copying without failing.
     #[test]
-    fn a_ch_restore_maps_the_memory_file() {
+    fn a_ch_restore_maps_the_memory_file_and_preserves_the_clock() {
+        let args = ch_restore_args(Path::new("/clones/c1/ch-restore"));
+        assert_eq!(
+            args,
+            "--restore source_url=file:///clones/c1/ch-restore,memory_restore_mode=copyonwrite,\
+             clock_restore_mode=preserve,resume=false"
+        );
         let body = body_of(
             include_str!("common.rs"),
             "pub async fn restore_from_snapshot_ch(",
         );
+        assert!(body.contains("ch_restore_args(&clone_ch_dir)"));
         assert!(
-            body.contains("memory_restore_mode=map,"),
-            "restore_from_snapshot_ch does not restore with map"
-        );
-        assert!(
-            !body.contains("memory_restore_mode=copy"),
-            "restore_from_snapshot_ch still copies"
+            !body.contains("memory_restore_mode="),
+            "restore_from_snapshot_ch builds its own --restore argument"
         );
         assert!(body.contains("prepare_ch_restore_files(&ch_dir, &clone_ch_dir)"));
+        assert_in_order(
+            "restore_from_snapshot_ch",
+            body,
+            &[
+                ".resume()",
+                "nudge_restored_guest(&vsock_socket)",
+                "ensure_ch_mapped_the_memory_file(",
+                "save_vm_state_with_network(",
+            ],
+        );
+    }
+
+    /// The nudge is a vsock CONNECT to the guest's nudge port through the VMM's socket, and a
+    /// refusal is an error the restore logs and survives.
+    #[test]
+    fn the_restore_nudge_connects_to_the_guests_nudge_port() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in [&b"OK 1073741824\n"[..], &b"NO\n"[..]] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap();
+                asked.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                stream.write_all(answer).unwrap();
+            }
+            asked
+        });
+        nudge_restored_guest(&socket).unwrap();
+        assert!(nudge_restored_guest(&socket).is_err());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![format!("CONNECT {VSOCK_RESTORE_NUDGE_PORT}\n"); 2]
+        );
+    }
+
+    /// The two ends of the nudge name one port, and it is none of the others.
+    #[test]
+    fn the_restore_nudge_port_matches_the_guest_agents() {
+        let agent = include_str!("../../fc-agent/src/vsock.rs");
+        assert!(agent.contains(&format!(
+            "pub const RESTORE_NUDGE_PORT: u32 = {VSOCK_RESTORE_NUDGE_PORT};"
+        )));
+        for other in [
+            VSOCK_STATUS_PORT,
+            VSOCK_OUTPUT_PORT,
+            VSOCK_TTY_PORT,
+            VSOCK_BOOTPLAN_PORT,
+            VSOCK_RESTORE_COMPLETE_PORT,
+        ] {
+            assert_ne!(other, VSOCK_RESTORE_NUDGE_PORT);
+        }
     }
 
     /// `snapshot create --memory-dir`, in create_snapshot_core's order: the directory is made
@@ -11122,6 +13359,636 @@ mod tests {
                 "{what} after the save does not skip a LeavePaused source"
             );
         }
+    }
+
+    /// The disk-only create's freeze and thaw scripts are left running by an agent started
+    /// after the one that ran them died: a thaw ended halfway can leave the guest frozen with
+    /// nothing left to thaw it (#2305). A user's command is not.
+    #[test]
+    fn the_freeze_and_thaw_scripts_outlive_a_restarted_agent() {
+        for command in [
+            freeze_guest_filesystems_command("tok"),
+            thaw_guest_filesystems_command(Some("tok")),
+            thaw_guest_filesystems_command(None),
+        ] {
+            assert!(
+                exec_proto::outlives_its_agent(false, &command),
+                "a restarted agent ends {command:?}"
+            );
+            assert!(!exec_proto::outlives_its_agent(true, &command));
+        }
+        for user in ["sleep 6000", "fsfreeze --freeze /data; sleep 6000"] {
+            let user = ["sh", "-c", user].map(String::from);
+            assert!(
+                !exec_proto::outlives_its_agent(false, &user),
+                "a restarted agent leaves a user's {user:?}"
+            );
+        }
+        // Every `sh -c` the host sends, the freeze and thaw scripts among them, is built by
+        // outliving_script: the only `"-c"` outside the tests is in it.
+        let body = include_str!("common.rs");
+        let code = &body[..body.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let shell = "\"-c\"";
+        assert_eq!(
+            code.matches(shell).count(),
+            1,
+            "a script is built without outliving_script"
+        );
+        let builder = code.find("fn outliving_script(").unwrap();
+        let built = code.find(shell).unwrap();
+        assert!(builder < built && !code[builder..built].contains("\n}\n"));
+    }
+
+    /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
+    /// that blocks the rootfs freeze until released, so each ordering is driven by events
+    /// and not by timing. The fake records a filesystem as frozen from its freeze until an
+    /// unfreeze finds it frozen.
+    struct FakeFreezeGuest {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeFreezeGuest {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::create_dir(dir.path().join("run")).unwrap();
+            let fsfreeze = bin.join("fsfreeze");
+            std::fs::write(
+                &fsfreeze,
+                "#!/bin/sh\n\
+                 f=\"$FAKE/frozen.$(echo \"$2\" | tr / _)\"\n\
+                 case \"$1\" in\n\
+                 --freeze) if [ \"$2\" = / ] && [ -z \"$FAKE_NOBLOCK\" ]; then echo in > \"$FAKE/entered\"; read go < \"$FAKE/go\"; fi; : > \"$f\"; echo \"froze $2\" >> \"$FAKE/log\";\n\
+                 if [ \"$2\" = / ] && [ -n \"$FAKE_HOLD\" ]; then echo in > \"$FAKE/landed\"; read held < \"$FAKE/hold\"; fi;;\n\
+                 --unfreeze) echo \"unfreeze $2\" >> \"$FAKE/log\"; [ -e \"$f\" ] || exit 1; rm \"$f\";;\n\
+                 esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fsfreeze, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let findmnt = bin.join("findmnt");
+            std::fs::write(&findmnt, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // flock, held before it takes the freeze's lock on descriptor 9 when FAKE_FLOCK_HOLD
+            // is set: the freeze script has opened its lock file and not locked it yet.
+            let real_flock = std::process::Command::new("sh")
+                .args(["-c", "command -v flock"])
+                .output()
+                .unwrap();
+            let real_flock = String::from_utf8(real_flock.stdout).unwrap();
+            let flock = bin.join("flock");
+            std::fs::write(
+                &flock,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$3\" = 9 ] && [ -n \"$FAKE_FLOCK_HOLD\" ]; then echo in > \"$FAKE/flock_entered\"; read go < \"$FAKE/flock_go\"; fi\n\
+                     if [ \"$3\" != 9 ]; then : > \"$FAKE/thaw-flock\"; fi\n\
+                     exec {} \"$@\"\n",
+                    real_flock.trim()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&flock, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for fifo in [
+                "entered",
+                "go",
+                "landed",
+                "hold",
+                "flock_entered",
+                "flock_go",
+            ] {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(dir.path().join(fifo))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            Self { dir }
+        }
+
+        fn mark_dir(&self) -> String {
+            self.dir.path().join("run").to_str().unwrap().to_string()
+        }
+
+        fn command(&self, command: &[String]) -> std::process::Command {
+            let path = format!(
+                "{}:{}",
+                self.dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            let mut cmd = std::process::Command::new(&command[0]);
+            cmd.args(&command[1..])
+                .env("PATH", path)
+                .env("FAKE", self.dir.path());
+            cmd
+        }
+
+        fn run(&self, command: &[String]) -> std::process::Child {
+            self.command(command).spawn().unwrap()
+        }
+
+        /// The freeze of the rootfs in the fake returns at once.
+        fn run_unblocked(&self, command: &[String]) -> std::process::Child {
+            self.command(command)
+                .env("FAKE_NOBLOCK", "1")
+                .spawn()
+                .unwrap()
+        }
+
+        /// In a process group of its own, and held after its rootfs freeze has landed until
+        /// the group is killed: a SIGKILL that arrives inside FIFREEZE takes effect there.
+        fn run_held(&self, command: &[String]) -> std::process::Child {
+            use std::os::unix::process::CommandExt;
+            self.command(command)
+                .env("FAKE_HOLD", "1")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        }
+
+        /// What the fake did, in order: `froze <fs>` and `unfreeze <fs>` lines.
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// Blocks until the held freeze has frozen the rootfs.
+        fn wait_until_landed(&self) {
+            std::fs::read_to_string(self.dir.path().join("landed")).unwrap();
+        }
+
+        /// Blocks until `thaw` has exited or has written its mark and started its wait for
+        /// the freeze lock (the fake `flock` was called on the lock file by path). This reads
+        /// no /proc/locks: on an overlay `/tmp`, as in the container lanes, the inode a lock
+        /// is listed under is not the one `stat` returns, and the wait never saw the thaw
+        /// blocked. Starting the wait is enough for the tests: the mark is written before it,
+        /// and a lock released before `flock` asks for it is taken at once.
+        fn wait_until_thaw_done_or_blocked(&self, thaw: &mut std::process::Child) {
+            let started = self.dir.path().join("thaw-flock");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if thaw.try_wait().unwrap().is_some() || started.exists() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the thaw neither exited nor started its lock wait within 120 s"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn frozen(&self) -> Vec<String> {
+            let mut frozen: Vec<String> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with("frozen."))
+                .collect();
+            frozen.sort();
+            frozen
+        }
+
+        /// Blocks until the freeze script is inside its rootfs freeze.
+        fn wait_until_freezing(&self) {
+            std::fs::read_to_string(self.dir.path().join("entered")).unwrap();
+        }
+
+        /// Lets the rootfs freeze in the fake return.
+        fn release_freeze(&self) {
+            std::fs::write(self.dir.path().join("go"), "go\n").unwrap();
+        }
+    }
+
+    /// A thaw that runs while the freeze exec is still inside its last freeze (the guard
+    /// thaws before fc-agent has seen the hangup and killed the exec) leaves the guest
+    /// unfrozen: the freeze notices the thaw's mark after its last freeze and undoes it.
+    /// RED WITHOUT THE MARK: the freeze lands after the thaw and `frozen._` stays.
+    #[test]
+    fn a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "tok"));
+        guest.wait_until_freezing();
+        let mut thaw = guest.run(&thaw_guest_filesystems_command_in(
+            &dir,
+            Some("tok"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        ));
+        guest.wait_until_thaw_done_or_blocked(&mut thaw);
+        assert!(guest.frozen().is_empty(), "nothing is frozen yet");
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert!(thaw.wait().unwrap().success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// The freeze exec is SIGKILLed with its process group (fc-agent's `kill_on_disconnect`)
+    /// while its rootfs freeze is inside FIFREEZE: the freeze lands and the script never gets
+    /// to its second look for the mark. A thaw that started meanwhile waits for the killed
+    /// freeze to be gone before it unfreezes, so the rootfs ends thawed.
+    /// RED WITHOUT THE LOCK: the thaw has already unfrozen nothing and exited when the
+    /// freeze lands, and `frozen._` stays.
+    #[test]
+    fn a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest.run_held(&freeze_guest_filesystems_command_in(&dir, "tok"));
+        guest.wait_until_freezing();
+        let mut thaw = guest.run(&thaw_guest_filesystems_command_in(
+            &dir,
+            Some("tok"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        ));
+        guest.wait_until_thaw_done_or_blocked(&mut thaw);
+        guest.release_freeze();
+        guest.wait_until_landed();
+        // SAFETY: kill(2) of the process group this test spawned.
+        let pgid = freeze.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+        freeze.wait().unwrap();
+        thaw.wait().unwrap();
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
+        let froze = guest.log().iter().position(|l| l == "froze /").unwrap();
+        assert!(
+            guest.log()[..froze]
+                .iter()
+                .all(|l| !l.starts_with("unfreeze")),
+            "the thaw unfroze before the freeze landed: {:?}",
+            guest.log()
+        );
+    }
+
+    /// A thaw that runs before the freeze exec has started at all cancels it: nothing is
+    /// ever frozen. A thaw that runs after a completed freeze unfreezes it. A thaw of
+    /// another create's token does not cancel this create's freeze.
+    #[test]
+    fn the_freeze_and_thaw_of_one_create_order_every_way_and_only_for_that_create() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        // Thaw first.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("a"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(guest
+            .run(&freeze_guest_filesystems_command_in(&dir, "a"))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Freeze completes, then thaw.
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "b"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("b"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Another create's mark cancels nothing here.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("other"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "c"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+    }
+
+    /// A thaw whose mark cannot be written still unfreezes: dash ends a script when a
+    /// redirection on a special builtin such as `:` fails.
+    #[test]
+    fn a_thaw_whose_mark_cannot_be_written_still_unfreezes() {
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let command = thaw_guest_filesystems_command_in(
+            "/proc/no-such-dir/fcvm",
+            Some("t"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        );
+        guest.run(&command).wait().unwrap();
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// A thaw whose agent died, and with it the reader of its stderr, still unfreezes after
+    /// it reports a failure there (#2305): the report fails with EPIPE instead of SIGPIPE
+    /// ending the script before its unfreezes.
+    /// RED WITHOUT `trap '' PIPE`: the shell dies of SIGPIPE on its `echo ... >&2` and
+    /// `frozen._` stays.
+    #[test]
+    fn a_thaw_whose_stderr_reader_is_gone_still_unfreezes() {
+        use std::os::fd::FromRawFd;
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let mut ends = [0; 2];
+        // SAFETY: a pipe into an array of two descriptors.
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: both descriptors were just made and are owned here.
+        let (read, write) = unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(ends[0]),
+                std::os::fd::OwnedFd::from_raw_fd(ends[1]),
+            )
+        };
+        drop(read);
+        // The mark cannot be written, so the thaw reports it on stderr.
+        let command = thaw_guest_filesystems_command_in(
+            "/proc/no-such-dir/fcvm",
+            Some("t"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        );
+        let status = guest
+            .command(&command)
+            .stderr(std::process::Stdio::from(write))
+            .status()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            None,
+            "the thaw was ended by a signal: {status}"
+        );
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
+    }
+
+    /// A thaw that cannot write its mark says so in its exit status, and a freeze of the
+    /// same create that starts after it, with the same directory unwritable, freezes nothing:
+    /// it cannot take the lock it needs before freezing, which is a file in that directory.
+    /// RED WITHOUT THE LOCK: the thaw exits 0 and the later freeze freezes the rootfs.
+    #[test]
+    fn a_thaw_that_cannot_write_its_mark_fails_and_a_later_freeze_freezes_nothing() {
+        let guest = FakeFreezeGuest::new();
+        let dir = "/proc/no-such-dir/fcvm";
+        let thaw = guest
+            .run(&thaw_guest_filesystems_command_in(
+                dir,
+                Some("t"),
+                GUEST_FREEZE_LOCK_WAIT_SECS,
+            ))
+            .wait()
+            .unwrap();
+        assert!(!thaw.success(), "a thaw without its mark reported success");
+        let freeze = guest
+            .run_unblocked(&freeze_guest_filesystems_command_in(dir, "t"))
+            .wait()
+            .unwrap();
+        assert!(!freeze.success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// The thaw runs on a guest whose rootfs is frozen, where a mkdir of any directory on the
+    /// rootfs blocks until it is thawed, even one that exists. So it makes no directory but
+    /// the mark's own, and only when that is missing.
+    /// RED WITH `mkdir -p`: it calls mkdir on the existing mark directory, and coreutils
+    /// `mkdir -p` calls mkdir on every ancestor (`/run` on the rootfs) first, which hung
+    /// `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` until teardown.
+    #[test]
+    fn the_thaw_makes_no_directory_on_the_frozen_rootfs() {
+        use std::os::unix::fs::PermissionsExt;
+        let guest = FakeFreezeGuest::new();
+        let mkdir = guest.dir.path().join("bin/mkdir");
+        std::fs::write(
+            &mkdir,
+            "#!/bin/sh\necho \"$*\" >> \"$FAKE/mkdir.log\"\nexec /bin/mkdir \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = guest.dir.path().join("mkdir.log");
+        // The mark directory exists: nothing is made.
+        let dir = guest.mark_dir();
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("t"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+        // It is missing: only it is made, without -p.
+        let missing = format!("{dir}/fcvm");
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &missing,
+                Some("t"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{missing}\n")
+        );
+        assert_eq!(
+            std::fs::read(std::path::Path::new(&missing).join("freeze-lock.t")).unwrap(),
+            b"c",
+            "the thaw's mark is a byte appended to the freeze's lock file"
+        );
+    }
+
+    /// The thaw runs on a guest whose `/run` has no inode left to give: the freeze's lock file
+    /// took the last one, and the freeze has opened it but not locked it yet. The thaw's mark
+    /// goes into that file, so the freeze then finds it and freezes nothing, and the thaw
+    /// makes no new entry in the directory (#2351). Read-only stands in for out of inodes,
+    /// and the listing holds the same for root, whom the mode does not stop.
+    /// RED WITH A SEPARATE CANCEL FILE: the thaw cannot make it and exits 3, the freeze finds
+    /// no mark and freezes the rootfs, and `frozen._` stays (as root: the thaw makes a new
+    /// entry).
+    #[test]
+    fn a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest
+            .command(&freeze_guest_filesystems_command_in(&dir, "tok"))
+            .env("FAKE_FLOCK_HOLD", "1")
+            .env("FAKE_NOBLOCK", "1")
+            .spawn()
+            .unwrap();
+        std::fs::read_to_string(guest.dir.path().join("flock_entered")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let listing = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        assert_eq!(before, ["freeze-lock.tok"]);
+        let thaw = guest
+            .command(&thaw_guest_filesystems_command_in(&dir, Some("tok"), 1))
+            .output()
+            .unwrap();
+        let after = listing();
+        std::fs::write(guest.dir.path().join("flock_go"), "go\n").unwrap();
+        assert!(freeze.wait().unwrap().success());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "thaw: {thaw:?}, log: {:?}",
+            guest.log()
+        );
+        assert!(thaw.status.success(), "{thaw:?}");
+        assert_eq!(
+            after, before,
+            "the thaw made a new entry in the mark directory"
+        );
+    }
+
+    /// A lock file that takes no byte (`/dev/full` stands in for a `/run` with an inode left
+    /// and no block): the thaw cannot write its mark and says so, and the freeze that follows
+    /// freezes nothing, because it writes a byte of its own before it locks.
+    /// RED WITH THE MARK AS A NON-EMPTY LOCK FILE: the freeze finds the file empty and freezes.
+    #[test]
+    fn a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        std::os::unix::fs::symlink("/dev/full", format!("{dir}/freeze-lock.tok")).unwrap();
+        let thaw = guest
+            .command(&thaw_guest_filesystems_command_in(&dir, Some("tok"), 1))
+            .output()
+            .unwrap();
+        assert_eq!(thaw.status.code(), Some(3), "{thaw:?}");
+        let freeze = guest
+            .run_unblocked(&freeze_guest_filesystems_command_in(&dir, "tok"))
+            .wait()
+            .unwrap();
+        assert!(!freeze.success());
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
+    }
+
+    /// The freeze exec is killed while its rootfs freeze is inside FIFREEZE, and the ioctl
+    /// returns only after one thaw's lock wait has run out: that thaw unfreezes nothing (the
+    /// freeze has not landed) and reports [`THAW_FREEZE_STILL_LOCKED`]. The next try, run
+    /// once the freeze has landed and its lock is gone, unfreezes it (#2351).
+    /// RED WITHOUT THE RETRY: the one thaw returns `exit 4` and `frozen._` stays.
+    #[test]
+    fn a_freeze_that_lands_after_one_thaws_wait_is_thawed_by_the_next_try() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = Some(guest.run_held(&freeze_guest_filesystems_command_in(&dir, "tok")));
+        guest.wait_until_freezing();
+        let thaw = thaw_guest_filesystems_command_in(&dir, Some("tok"), 1);
+        let mut codes = Vec::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(thaw_until_the_freeze_lets_go(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(2),
+            |_limit| {
+                if !codes.is_empty() {
+                    if let Some(mut freeze) = freeze.take() {
+                        guest.release_freeze();
+                        guest.wait_until_landed();
+                        // SAFETY: kill(2) of the process group this test spawned.
+                        let pgid = freeze.id() as libc::pid_t;
+                        assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+                        freeze.wait().unwrap();
+                    }
+                }
+                let out = guest.command(&thaw).output().unwrap();
+                let code = out.status.code().unwrap_or(-1);
+                codes.push(code);
+                std::future::ready(Ok((code, String::from_utf8_lossy(&out.stderr).to_string())))
+            },
+        ));
+        if let Some(mut freeze) = freeze.take() {
+            guest.release_freeze();
+            guest.wait_until_landed();
+            // SAFETY: kill(2) of the process group this test spawned.
+            let pgid = freeze.id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+            freeze.wait().unwrap();
+        }
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "outcome: {outcome}, log: {:?}",
+            guest.log()
+        );
+        assert_eq!(outcome, "ok");
+        assert_eq!(codes, [THAW_FREEZE_STILL_LOCKED, 0]);
+    }
+
+    /// A guest that keeps reporting the freeze's lock held is asked at most `bound /
+    /// try_needs` times, and never once `try_needs` of the bound is not left: the tries are
+    /// bounded even when each returns at once.
+    #[test]
+    fn thaw_tries_stop_at_the_bound() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut tries = 0;
+        let outcome = runtime.block_on(thaw_until_the_freeze_lets_go(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+            |_limit| {
+                tries += 1;
+                std::future::ready(Ok((THAW_FREEZE_STILL_LOCKED, "held".to_string())))
+            },
+        ));
+        assert_eq!(tries, 5);
+        assert_eq!(outcome, "exit 4: held (try 5 within 10s)");
+        let mut tries = 0;
+        let outcome = runtime.block_on(thaw_until_the_freeze_lets_go(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+            |_limit| {
+                tries += 1;
+                std::future::ready(Ok((3, "no mark".to_string())))
+            },
+        ));
+        assert_eq!(tries, 1, "only a held lock is tried again");
+        assert_eq!(outcome, "exit 3: no mark (try 1 within 10s)");
     }
 
     /// Fail unless each of `steps` appears in `body`, in that order.
@@ -11802,6 +14669,121 @@ mod tests {
         assert!(args.contains("if pause_preceded {\n        let host_time = crate::utils::host_clock_now().as_nanos().to_string();"));
     }
 
+    /// A create whose source keeps running holds a source guard from before its first
+    /// change until after its own reopen, on both backends, and hands the guard the per-VM
+    /// snapshot lock (#1936, `snapshot_guard`). The guard is armed before the prepare, told
+    /// before the pause, and stood down only after the reopen on each of the three paths
+    /// that reopen (failed prepare, failed pause, after the save), so a create killed
+    /// anywhere between the first and the last is undone by the guard. A guard that cannot
+    /// be told of the pause reopens the guest and returns before the pause. No fake VMM can
+    /// drive these functions; `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source`
+    /// kills one.
+    #[test]
+    fn a_source_that_keeps_running_is_guarded_from_its_prepare_to_its_reopen() {
+        let source = include_str!("common.rs");
+        for (name, prepare, pause, lost_guard_reopen, reopens) in [
+            (
+                "create_snapshot_core",
+                "\"--prepare-snapshot-network\"",
+                "state: \"Paused\".to_string()",
+                "reopen_source_network(vsock_socket_path, &snapshot_config.vm_id, false)",
+                [
+                    "reopen_source_after_failed_prepare(",
+                    "resume_paused_source(",
+                    "resume_paused_source(",
+                ],
+            ),
+            (
+                "create_snapshot_ch",
+                "guest.prepare(",
+                ".pause_vm()",
+                ".reopen_after_lost_guard(",
+                [
+                    ".reopen_after_failed_prepare(",
+                    ".resume(&snapshot_config.vm_id)",
+                    ".resume(&snapshot_config.vm_id)",
+                ],
+            ),
+        ] {
+            let body = body_of(source, &format!("pub async fn {name}("));
+            assert_in_order(
+                name,
+                body,
+                &[
+                    if name == "create_snapshot_core" {
+                        "SnapshotSourceDisposition::Resume => Some(match lent_guard {"
+                    } else {
+                        "SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn("
+                    },
+                    "SnapshotSourceDisposition::LeavePaused => None,",
+                    "guard.arm().await",
+                    prepare,
+                    "guard.mark(super::snapshot_guard::PAUSE)",
+                    pause,
+                ],
+            );
+            let spawn = &body[body.find("SourceGuard::spawn(").unwrap()..];
+            let spawn = &spawn[..spawn.find("LeavePaused => None").unwrap()];
+            assert!(
+                spawn.contains("vm_lock,"),
+                "{name} hands the guard its lock"
+            );
+            assert_eq!(body.matches("guard.disarm().await").count(), 3, "{name}");
+            // A failed PAUSE mark reopens the guest and returns before the pause.
+            let marked = body
+                .find("guard.mark(super::snapshot_guard::PAUSE)")
+                .unwrap();
+            let between = &body[marked..body.find(pause).unwrap()];
+            assert!(
+                between.contains(lost_guard_reopen)
+                    && between.contains("return combine_snapshot_boundary_results("),
+                "{name} pauses the VM after its guard could not be told about the pause"
+            );
+            let mut from = 0;
+            for reopen in reopens {
+                let at = from
+                    + body[from..]
+                        .find(reopen)
+                        .unwrap_or_else(|| panic!("{name}: no {reopen} after offset {from}"));
+                let disarm = at + body[at..].find("guard.disarm().await").unwrap();
+                let result = at
+                    + body[at..]
+                        .find("combine_snapshot_boundary_results(")
+                        .unwrap();
+                assert!(
+                    disarm < result,
+                    "{name}: the guard stands down after {reopen} only once the path has returned"
+                );
+                from = disarm;
+            }
+        }
+        // The guard's undo is the create's own reopen, the one that records the gate on the
+        // VM's state and reads the boundary's token from it.
+        let guard = include_str!("snapshot_guard.rs");
+        assert!(guard.contains("super::common::reopen_source_network(vsock, vm_id, paused)"));
+        // `cmd_snapshot_create` also hands it to the disk-only creator, whose guard holds it.
+        for (file, caller, creators) in [
+            (
+                include_str!("snapshot.rs"),
+                "async fn cmd_snapshot_create(",
+                // the disk-only creator, the memory creator, and the warm path's guard
+                4,
+            ),
+            (
+                include_str!("podman/snapshot.rs"),
+                "async fn create_podman_snapshot(",
+                2,
+            ),
+        ] {
+            let body = body_of(file, caller);
+            assert_eq!(
+                body.matches("&_vm_lock,").count(),
+                creators,
+                "{caller} hands every creator the per-VM snapshot lock it holds"
+            );
+        }
+    }
+
     /// A memory snapshot's balloon record is read from the VMM inside
     /// `create_snapshot_core`: after the pause, so nothing can change the target
     /// between the read and the save, and before the save, so the record is the
@@ -12026,6 +15008,34 @@ mod tests {
             4,
             "a function other than record_snapshot_staging_in and the three creators names a \
              snapshot's staging directory: record it there and list it here"
+        );
+    }
+
+    /// A disk-only create arms its source guard before the freeze and stands it down only
+    /// after its own unfreeze, so a create killed anywhere in between has its guest thawed
+    /// by the guard (#1939). `killed_disk_only_create_thaws_its_source`
+    /// (tests/test_lifecycle_interleave.rs) kills a real one at the failpoint named here.
+    #[test]
+    fn a_disk_only_create_is_guarded_from_its_freeze_to_its_unfreeze() {
+        let source = include_str!("common.rs");
+        let body = body_of(source, "pub async fn create_disk_only_snapshot_core(");
+        assert_in_order(
+            "create_disk_only_snapshot_core",
+            body,
+            &[
+                "SourceGuard::spawn(",
+                "source_guard.mark(super::snapshot_guard::FREEZE)",
+                "let freeze_out =",
+                "failpoint::hit_async(\"snapshot.disk_only.frozen\")",
+                "let unfreeze_result =",
+                "let disarmed = source_guard.disarm().await;",
+                "captured?;",
+            ],
+        );
+        assert_eq!(
+            body.matches("source_guard.disarm().await").count(),
+            2,
+            "a way out of the freeze window that does not stand the guard down"
         );
     }
 
@@ -12320,6 +15330,42 @@ mod tests {
         );
     }
 
+    /// What the Firecracker pinned from upstream main says for a snapshot of another layout:
+    /// one an earlier build wrote (no layout mark) and one a build of the chain with another
+    /// layout number wrote. Both are refused before anything is decoded, and both get the
+    /// re-create hint when the binary is not the one the snapshot recorded.
+    #[test]
+    fn a_snapshot_of_another_layout_gets_the_recreate_hint() {
+        let bin = Path::new("/fc/firecracker-default-new.bin");
+        for refusal in [
+            "Invalid data version: the snapshot has no layout mark, so another Firecracker \
+             build wrote it",
+            "Invalid data version: the snapshot's state has layout 2 and this build reads \
+             layout 1",
+        ] {
+            let error = anyhow::anyhow!(
+                "Firecracker API error: 400 Bad Request - {{\"fault_message\":\"Load snapshot \
+                 error: Failed to restore from snapshot: Failed to get snapshot state from \
+                 file: Failed to load snapshot state from file: {refusal}\"}}"
+            )
+            .context("loading snapshot");
+            for choice in [
+                FirecrackerChoice::NotRecorded,
+                FirecrackerChoice::RecordedMissing(PathBuf::from("/fc/older.bin")),
+            ] {
+                let hint = choice
+                    .load_failure_hint(&error, bin)
+                    .unwrap_or_else(|| panic!("no hint for {refusal:?} under {choice:?}"));
+                assert!(hint.contains("re-create the snapshot"), "{hint}");
+                assert!(hint.contains("--firecracker-bin"), "{hint}");
+            }
+            assert_eq!(
+                FirecrackerChoice::Recorded.load_failure_hint(&error, bin),
+                None
+            );
+        }
+    }
+
     #[test]
     fn load_failure_hint_names_the_cause_only_for_a_version_rejection_on_an_unrecorded_binary() {
         let bin = Path::new("/fc/firecracker-default-newer.bin");
@@ -12532,17 +15578,58 @@ mod tests {
     fn snapshot_records_no_firecracker_for_a_cloud_hypervisor_vm() {
         let mut state = make_vm_state("vm-ch", None);
         state.config.hypervisor = crate::hypervisor::Backend::CloudHypervisor;
-        let config = build_snapshot_config(
+        assert_eq!(
+            snapshot_firecracker_bin(&state, Some(std::process::id())),
+            None
+        );
+    }
+
+    /// A snapshot of a Cloud Hypervisor VM records its VMM's build or is not written: one
+    /// with no record is refused by every restore, and `snapshot create --stop` would have
+    /// stopped the VM to write it. The executable replaced under a running VMM (a rebuild of
+    /// the pinned commit) and one that does not answer `--version` both fail the create. A
+    /// Firecracker VM records none and is not asked.
+    #[test]
+    fn a_ch_snapshot_whose_build_cannot_be_named_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-hypervisor-old.bin");
+        let mut vmm = spawn_running_copy_of_sh(&path);
+        std::fs::remove_file(&path).unwrap();
+        let mut state = make_vm_state("vm-ch", None);
+        state.config.hypervisor = crate::hypervisor::Backend::CloudHypervisor;
+        let error = build_snapshot_config(
             &state,
             "key",
             SnapshotType::User,
             Path::new("/tmp/snap"),
             vec![],
             vec![],
-            Some(std::process::id()),
+            Some(vmm.id()),
         )
-        .unwrap();
-        assert_eq!(config.metadata.firecracker_bin, None);
+        .expect_err("a snapshot with no build recorded was configured");
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        assert!(
+            format!("{error:#}").contains("was replaced after it started"),
+            "{error:#}"
+        );
+
+        let bin = Path::new("/assets/cloud-hypervisor/cloud-hypervisor-abc.bin");
+        let silent = ch_version_for_snapshot(bin, None).unwrap_err();
+        assert!(
+            format!("{silent:#}").contains("failed `--version`"),
+            "{silent:#}"
+        );
+        assert_eq!(
+            ch_version_for_snapshot(bin, Some("cloud-hypervisor v1".to_string())).unwrap(),
+            "cloud-hypervisor v1"
+        );
+
+        let firecracker = make_vm_state("vm-fc", None);
+        assert_eq!(
+            snapshot_cloud_hypervisor_version(&firecracker, Some(std::process::id())).unwrap(),
+            None
+        );
     }
 
     /// Copy `sh` to `path`, run the copy, and return once the copy is running.
@@ -12772,6 +15859,64 @@ mod tests {
         }
     }
 
+    /// Differential check: the hand-written `parse_firecracker_version` matches the exact
+    /// grammar of the reference regex without calling `Regex::new`.
+    #[test]
+    fn parse_firecracker_version_matches_reference_regex() {
+        let re = regex::Regex::new(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+            .unwrap();
+        let reference = |output: &str| -> Result<FirecrackerVersion> {
+            let caps = re
+                .captures(output)
+                .context("could not parse Firecracker version from output")?;
+            let major: u32 = caps[1].parse()?;
+            let minor: u32 = caps[2].parse()?;
+            let patch: u32 = caps[3].parse()?;
+            let build: Vec<&str> = caps
+                .get(5)
+                .map(|b| b.as_str()[1..].split('.').collect())
+                .unwrap_or_default();
+            Ok(FirecrackerVersion {
+                release: (major, minor, patch),
+                prerelease: caps.get(4).is_some(),
+                drive_overrides: build.first() == Some(&"fcvm")
+                    && build.contains(&"drive-overrides"),
+                numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
+                write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
+                tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
+                block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
+            })
+        };
+
+        let cases = [
+            "",
+            "no version here",
+            "v1.2",
+            "v1.2.",
+            "1.2.3",
+            "v1.2.3",
+            "vv1.2.3",
+            "Firecracker v1.14.0\n",
+            "Firecracker v1.17.0-dev+fcvm.drive-overrides.numa-window.write-set.tap-fd.block-queues\n",
+            "Firecracker v1.17.0+fcvm.drive-overrides\n",
+            "Firecracker v1.17.0-rc.1-2+fcvm.tap-fd\n",
+            "Firecracker v1.17.0-\n",
+            "Firecracker v1.17.0+\n",
+            "Firecracker v1.17.0-dev+\n",
+            "prefix 1.2.3.4 suffix",
+            "utf8 café v2.0.1-alpha+fcvm.block-queues end",
+            "99999999999999999999.1.2 v1.2.3",
+            "a.b.c v0.0.0+other.fcvm.tap-fd",
+        ];
+        for case in cases {
+            assert_eq!(
+                parse_firecracker_version(case).ok(),
+                reference(case).ok(),
+                "mismatch on input {case:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_version_says_whether_firecracker_takes_the_numa_window() {
         for takes in [
@@ -12790,6 +15935,29 @@ mod tests {
         ] {
             assert!(
                 !parse_firecracker_version(other).unwrap().numa_window,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_version_says_whether_a_drive_takes_a_queue_count() {
+        for takes in [
+            "Firecracker v1.17.0+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues\n",
+            "Firecracker v1.17.0+fcvm.block-queues.fuzzing",
+        ] {
+            assert!(
+                parse_firecracker_version(takes).unwrap().block_queues,
+                "{takes}"
+            );
+        }
+        for other in [
+            "Firecracker v1.17.0",
+            "Firecracker v1.17.0+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty",
+            "Firecracker v1.17.0+other.block-queues",
+        ] {
+            assert!(
+                !parse_firecracker_version(other).unwrap().block_queues,
                 "{other}"
             );
         }
@@ -12975,6 +16143,7 @@ mod tests {
             numa_window: false,
             write_set: false,
             tap_fd: false,
+            block_queues: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
@@ -13206,14 +16375,14 @@ mod tests {
 
     #[test]
     fn test_extra_disks_to_snapshot_filters_external() {
-        // Only disks inside vm_runtime_dir should be included
+        // Only disks inside the VM's disk directory should be included
         let mut state = make_vm_state("vm-test123", None);
         state.config.extra_disks = vec![
-            // Disk inside data dir → should be included
+            // Disk inside the disk directory → should be included
             crate::state::types::ExtraDisk {
                 path: format!(
                     "{}/disk-dir-0.raw",
-                    paths::vm_runtime_dir("vm-test123").display()
+                    paths::vm_disk_dir("vm-test123").display()
                 ),
                 mount_path: "/data".to_string(),
                 read_only: false,
@@ -14562,6 +17731,217 @@ mod tests {
         assert!(rootfs_disk_vm_ids_in_bytes(&[]).is_empty());
     }
 
+    /// The scanner reads a rootfs path of the bucketed layout and of the flat one before it.
+    #[test]
+    fn the_rootfs_scanner_reads_both_layouts() {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"/data/vm-disks/3c/vm-aaa111/disks/rootfs.raw\x00");
+        buf.extend_from_slice(b"/data/vm-disks/vm-bbb222/disks/rootfs.raw\x00");
+        let mut ids = rootfs_disk_vm_ids_in_bytes(&buf);
+        ids.sort();
+        assert_eq!(ids, ["vm-aaa111", "vm-bbb222"]);
+    }
+
+    /// A restore takes its source directories from the paths the snapshot recorded, so a
+    /// snapshot made with the flat layout (`vm-disks/<id>`) and one made with the bucketed
+    /// layout (`vm-disks/<bucket>/<id>`) pass the coverage check (#608) through the same
+    /// function and come back with the directory each recorded; one whose rootfs is another
+    /// VM's, or under another data directory, is refused.
+    #[test]
+    fn a_snapshot_of_either_layout_restores_from_the_directory_it_recorded() {
+        let id = "vm-0123456789abcdef0123456789abcdef";
+        let vm_disks = paths::vm_disks_dir();
+        let flat = vm_disks.join(id);
+        let bucketed = paths::vm_disk_dir(id);
+        let dir = tempfile::tempdir().unwrap();
+        let vmstate = dir.path().join("vmstate.bin");
+        let state = |rootfs: &Path, extra: &Path| {
+            let mut bytes = b"\x00\x10".to_vec();
+            bytes.extend_from_slice(rootfs.as_os_str().as_encoded_bytes());
+            bytes.extend_from_slice(b"\x00\x22");
+            bytes.extend_from_slice(extra.as_os_str().as_encoded_bytes());
+            bytes.push(0);
+            bytes
+        };
+        for recorded in [&flat, &bucketed] {
+            std::fs::write(
+                &vmstate,
+                state(
+                    &recorded.join("disks/rootfs.raw"),
+                    &recorded.join("vsock.sock"),
+                ),
+            )
+            .unwrap();
+            let dirs = assert_vmstate_rootfs_covered(&vmstate, id, None).unwrap();
+            assert_eq!(
+                dirs,
+                std::slice::from_ref(recorded),
+                "{}",
+                recorded.display()
+            );
+        }
+        let sibling = paths::vm_disk_dir("vm-ffffffffffffffffffffffffffffffff");
+        std::fs::write(&vmstate, state(&sibling.join("disks/rootfs.raw"), &sibling)).unwrap();
+        assert!(assert_vmstate_rootfs_covered(&vmstate, id, None).is_err());
+        let elsewhere = Path::new("/other-data/vm-disks").join(id);
+        std::fs::write(
+            &vmstate,
+            state(&elsewhere.join("disks/rootfs.raw"), &elsewhere),
+        )
+        .unwrap();
+        assert!(assert_vmstate_rootfs_covered(&vmstate, id, None).is_err());
+    }
+
+    /// A snapshot made before the runtime directories moved to tmpfs records its vsock
+    /// socket in the source's disk directory (`vm-disks/<bucket>/<id>/vsock.sock`), a later
+    /// one in the source's runtime directory (`<runtime>/vm/<v>/vsock.sock`). Both restore,
+    /// through the functions a restore calls in the order it calls them, whatever the load
+    /// overrides:
+    ///
+    /// - with the vsock path overridden (Firecracker 1.16.0 and later) the override names
+    ///   the clone's runtime directory and only the source's disk directory is redirected;
+    /// - with nothing overridden the source vsock directory the snapshot recorded goes to
+    ///   the clone's runtime directory and the source's disks to the clone's disk directory
+    ///   (split at `disks/` when the snapshot kept both in one directory);
+    /// - with the drives overridden too nothing is redirected.
+    #[test]
+    fn a_snapshot_of_either_vsock_layout_restores_with_override_or_redirect() {
+        let source = "vm-0123456789abcdef0123456789abcdef";
+        let clone = "vm-fedcba9876543210fedcba9876543210";
+        let runtime = Path::new("/run/fcvm-1000/0123456789abcdef/boot-0123456789abcdef");
+        let source_disk = paths::vm_disk_dir(source);
+        let clone_disk = paths::vm_disk_dir(clone);
+        let clone_runtime = paths::vm_runtime_dir_under(runtime, clone);
+        let clone_vsock = clone_runtime.join("vsock.sock");
+        let before = source_disk.join("vsock.sock");
+        let after = paths::vm_runtime_dir_under(runtime, source).join("vsock.sock");
+        let versions = [
+            ("override", "Firecracker v1.16.0"),
+            ("redirect", "Firecracker v1.15.2"),
+            ("drives", "Firecracker v1.17.0+fcvm.drive-overrides"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let vmstate = dir.path().join("vmstate.bin");
+        let own = |path: &Path| (path.to_path_buf(), path.to_path_buf());
+        for (layout, recorded) in [("before", &before), ("after", &after)] {
+            let mut bytes = b"\x00\x10".to_vec();
+            bytes.extend_from_slice(
+                source_disk
+                    .join("disks/rootfs.raw")
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+            bytes.extend_from_slice(b"\x00\x22");
+            bytes.extend_from_slice(recorded.as_os_str().as_encoded_bytes());
+            bytes.push(0);
+            std::fs::write(&vmstate, &bytes).unwrap();
+            let source_dirs = assert_vmstate_rootfs_covered(&vmstate, source, None).unwrap();
+            assert_eq!(source_dirs, std::slice::from_ref(&source_disk), "{layout}");
+            assert_vmstate_vsock_source_matches(&vmstate, recorded).unwrap();
+            for (mode, version) in versions {
+                let case = format!("snapshot {layout} the move, {mode}");
+                let version = parse_firecracker_version(version).unwrap();
+                let vsock_override = snapshot_load_vsock_override(version, &clone_vsock);
+                let drive_overrides = snapshot_load_drive_overrides(
+                    version,
+                    vsock_override.is_some(),
+                    &bytes,
+                    &source_dirs,
+                    recorded,
+                    &[],
+                    &clone_disk.join("disks"),
+                );
+                let overrides = overrides_of(drive_overrides.is_some(), vsock_override.is_some());
+                let made = clone_redirect_pairs(
+                    &source_dirs,
+                    recorded,
+                    None,
+                    &clone_runtime,
+                    &clone_disk,
+                    overrides,
+                );
+                if (mode, layout) == ("redirect", "after") {
+                    let error = format!("{:#}", made.expect_err(&case));
+                    assert!(
+                        error.contains("older than 1.16.0") && error.contains("vsock socket"),
+                        "{case}: a Firecracker without the vsock override refuses a snapshot \
+                         whose socket is on tmpfs: {error}"
+                    );
+                    continue;
+                }
+                let (pairs, target) = made.unwrap();
+                assert_eq!(target, clone_runtime, "{case}");
+                assert_eq!(
+                    vsock_override.map(|vsock| PathBuf::from(vsock.uds_path)),
+                    (mode != "redirect").then(|| clone_vsock.clone()),
+                    "{case}: the override names the clone's runtime directory"
+                );
+                let expected = match (mode, layout) {
+                    ("drives", _) => {
+                        let drives = drive_overrides.expect("the drives are overridden");
+                        assert_eq!(
+                            drives[0].path_on_host,
+                            clone_disk.join("disks/rootfs.raw").display().to_string(),
+                            "{case}"
+                        );
+                        assert_eq!(overrides, LoadOverrides::Everything, "{case}");
+                        assert!(pairs.is_empty(), "{case}: {pairs:?}");
+                        continue;
+                    }
+                    ("override", _) => vec![(source_disk.clone(), clone_disk.clone())],
+                    ("redirect", "before") => vec![
+                        (source_disk.clone(), clone_runtime.clone()),
+                        (source_disk.join("disks"), clone_disk.join("disks")),
+                    ],
+                    _ => vec![
+                        (source_disk.clone(), clone_disk.clone()),
+                        (
+                            recorded.parent().unwrap().to_path_buf(),
+                            clone_runtime.clone(),
+                        ),
+                    ],
+                };
+                assert_eq!(pairs, expected, "{case}");
+                // The view over vm-disks keeps the clone's disk directory visible; its
+                // runtime directory is outside the view.
+                let view = clone_mount_view(
+                    &paths::vm_disks_dir(),
+                    pairs,
+                    &clone_disk,
+                    &clone_runtime,
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(
+                    view.pairs,
+                    [expected, vec![own(clone_disk.as_path())]].concat(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Only directories named by a source id, inside this host's vm-disks, holding the disk
+    /// under `disks/`, are source directories.
+    #[test]
+    fn recorded_source_dirs_are_named_by_a_source_id_inside_vm_disks() {
+        let vm_disks = paths::vm_disks_dir();
+        let (a, b) = ("vm-aaa", "vm-bbb");
+        let paths = [
+            vm_disks.join("3c").join(a).join("disks/rootfs.raw"),
+            vm_disks.join(a).join("disks/data.raw"),
+            vm_disks.join("vm-zzz").join("disks/rootfs.raw"),
+            vm_disks.join(b).join("vsock.sock"),
+            PathBuf::from("/elsewhere/vm-disks")
+                .join(b)
+                .join("disks/rootfs.raw"),
+        ];
+        assert_eq!(
+            recorded_source_dirs(paths.iter().map(PathBuf::as_path), &[a, b]),
+            [vm_disks.join("3c").join(a), vm_disks.join(a)]
+        );
+    }
+
     #[test]
     fn test_vmstate_rootfs_coverage() {
         // A snapshot whose rootfs lives under vm-aaa111, plus a read-only external --disk
@@ -14713,7 +18093,15 @@ mod publish_log_tests {
         std::fs::create_dir(&data).unwrap();
         std::fs::write(data.join("firecracker.log"), "fc\n").unwrap();
         assert!(
-            save_vm_logs(&data, "vm-x", &not_a_dir).await.is_ok(),
+            save_vm_logs(
+                Some(&data.join("firecracker.log")),
+                &data,
+                "vm-x",
+                &not_a_dir,
+                true
+            )
+            .await
+            .is_ok(),
             "a Firecracker log that cannot be copied is logged, not an error"
         );
         std::fs::write(
@@ -14721,9 +18109,15 @@ mod publish_log_tests {
             "stdout: why\n",
         )
         .unwrap();
-        let error = save_vm_logs(&data, "vm-x", &not_a_dir)
-            .await
-            .expect_err("the container output is lost once the directory goes");
+        let error = save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-x",
+            &not_a_dir,
+            true,
+        )
+        .await
+        .expect_err("the container output is lost once the directory goes");
         assert!(
             format!("{error}").contains("fcvm-container-vm-x.log"),
             "{error}"
@@ -14750,7 +18144,15 @@ mod publish_log_tests {
 
         let out = dir.path().join("tmp");
         std::fs::create_dir(&out).unwrap();
-        save_vm_logs(&data, "vm-x", &out).await.unwrap();
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-x",
+            &out,
+            true,
+        )
+        .await
+        .unwrap();
         let kept = std::fs::read(out.join("fcvm-firecracker-vm-x.log")).unwrap();
         assert!(
             kept.len() as u64 <= FIRECRACKER_LOG_KEPT + 100,
@@ -14778,11 +18180,94 @@ mod publish_log_tests {
 
         // A log under the bound is copied whole, with no note.
         std::fs::write(&log, "short\n").unwrap();
-        save_vm_logs(&data, "vm-y", &out).await.unwrap();
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-y",
+            &out,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(out.join("fcvm-firecracker-vm-y.log")).unwrap(),
             "short\n"
         );
+    }
+
+    /// Teardown copies the VMM log from where the VMM was told to write it: below Debug the
+    /// runtime directory, not the disk directory the container output is in. `cleanup_vm_inner`
+    /// asks the VMM where that was before it removes anything.
+    ///
+    /// RED BEFORE THE FIX: the copy read `firecracker.log` from the disk directory only, so at
+    /// the default level no Firecracker log reached /tmp.
+    #[tokio::test]
+    async fn teardown_copies_the_vmm_log_from_where_the_vmm_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("run");
+        let disk = dir.path().join("disk");
+        let out = dir.path().join("tmp");
+        for d in [&runtime, &disk, &out] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let log = runtime.join(crate::firecracker::FIRECRACKER_LOG);
+        std::fs::write(&log, "boot\n").unwrap();
+        save_vm_logs(Some(&log), &disk, "vm-r", &out, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(super::saved_log_path(&out, "firecracker", "vm-r")).unwrap(),
+            "boot\n"
+        );
+
+        let source = include_str!("common.rs");
+        let body = &source[source.find("async fn cleanup_vm_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let asked = body
+            .find("let vmm_log = vm_manager.vmm_log_path()")
+            .expect("teardown does not ask the VMM where its log is");
+        let copied = body
+            .find("save_vm_logs(\n            vmm_log.as_deref(),")
+            .expect("teardown does not copy the log from where the VMM wrote it");
+        let removed = body.find("remove_vm_dirs(").unwrap();
+        assert!(
+            asked < copied && copied < removed,
+            "{asked} {copied} {removed}"
+        );
+    }
+
+    /// A clean teardown leaves no Firecracker log in /tmp unless the caller asked for it. Every
+    /// exit copied one, and a start-rate host built up 150,196 files (1.3 GB) in one flat
+    /// directory, 56 thousand an hour.
+    #[tokio::test]
+    async fn teardown_copies_no_firecracker_log_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("vm");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("firecracker.log"), "boot\n").unwrap();
+        let out = dir.path().join("tmp");
+        std::fs::create_dir(&out).unwrap();
+
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-n",
+            &out,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-n",
+            &out,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(out.join("fcvm-firecracker-vm-n.log").exists());
     }
 
     #[tokio::test]

@@ -333,6 +333,18 @@ pub struct Host {
     /// label `agg-<host>-<token>` (see [`aggregate_id`]).
     #[serde(default)]
     pub aggregate_published: Option<Published>,
+    /// Starts mode's stream WebSocket on this host, once the agent reports it (`AgentMsg::Starts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_ipv6: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_ipv4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_v4_port: Option<u16>,
+    /// Starts mode's published DNS names (`starts-<host>-<token>`, see [`starts_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_published: Option<Published>,
     /// The take-over actions its phones carry out, as its hello listed them
     /// (`PhoneAction::offered`).
     #[serde(default)]
@@ -643,8 +655,10 @@ pub struct Action {
     pub viewer: String,
     /// The intent's client id.
     pub id: String,
+    /// The intent's name, or `unknown` for a name that is not an intent.
     pub name: String,
-    /// The intent's args, except a refused word's and any that are not an object (`{}`).
+    /// A committed intent's own args (its keys in `Intent::arg_keys`, a word's text as parsed);
+    /// `{}` for a refused intent, an unknown name and a claim's token.
     pub args: serde_json::Value,
     pub summary: String,
     pub outcome: Outcome,
@@ -1186,6 +1200,11 @@ pub fn lambda_name(n: u32) -> String {
 /// characters (an EC2 instance id is 19), and not `ec2`, kept for the EC2 half's aggregator.
 pub fn aggregate_id(host: &str) -> Option<String> {
     (host != "ec2" && host_label(host)).then(|| format!("agg-{host}"))
+}
+
+/// The id a host's Starts split-flap demo is named under in DNS, `starts-<host>`.
+pub fn starts_id(host: &str) -> Option<String> {
+    host_label(host).then(|| format!("starts-{host}"))
 }
 
 /// Whether a host's name can be part of a DNS label: lowercase letters, digits and inner

@@ -172,14 +172,28 @@ tcp-reset` in both chains and both families (`TCP_NEW_FLOW_REJECT`).
    TCP that packet is a SYN without ACK, with one exception the rule passes:
    the ACK that completes a handshake the listener answered with a SYN cookie
    (#2123). The restore covers it, below.
-3. **The restored clone's UDP rule is the exception, and only on the restore
-   side** (`udp_ingress_rule_args`): UDP has no packet that begins a flow. Its
-   doc says what it promises and what it does not.
+3. **UDP has no packet that begins a flow, so the restored clone's UDP gate keeps
+   its own record instead of asking the tracker** (#2112). It is an nf_tables
+   table of its own (`fcvm_snapshot_udp`, both families, `crate::nftables`
+   `UDP_GATE_*`), added over nfnetlink on the restore side only and deleted with
+   the ingress half. A rule on the output hook adds `(peer address, peer port,
+   local port)` of each datagram the guest sends, other than on `lo`, to a set
+   (120 s, 8192 entries), and the input hook drops a UDP datagram whose peer is
+   not in it. Replies pass, and loopback passes. Any send admits its peer, a
+   restored server's own send to a client it had before the snapshot included. The rule it replaced,
+   `-m conntrack --ctdir ORIGINAL`, attached the tracker for the whole restore
+   and left entries. The doc of `IptablesGate::install_udp_gate` says what the
+   gate promises and what it does not: a reply to a datagram the guest sent
+   before the snapshot is dropped, and a refused datagram is dropped without an
+   ICMP unreachable (the guest kernel has no nf_tables reject expression).
 
 **Enforcement:** `a_syn_is_refused_whatever_the_tracker_holds_for_its_tuple`,
-`a_segment_of_an_open_connection_passes_untracked` and
-`no_rule_the_snapshot_side_installs_uses_connection_tracking` run a packet model
+`a_segment_of_an_open_connection_passes_untracked` run a packet model
 over the chains `gate_chain_rules` builds.
+`no_rule_the_snapshot_side_or_the_restore_installs_uses_connection_tracking`
+covers the chains `close()` installs and the restore's UDP gate, and
+`the_udp_gate_refuses_a_peer_the_guest_has_not_sent_to_and_passes_replies` runs
+the UDP gate's rules over a peer set.
 `a_stale_tracked_tuple_does_not_pass_a_restored_clones_closed_gate` and
 `a_snapshot_leaves_the_sources_tracked_connections_as_it_found_them`
 (`tests/test_snapshot_gate_tcp.rs`) hold both in a routed VM.
@@ -293,13 +307,15 @@ it says "a source, and its snapshot is over" by running `--resume-snapshot-netwo
 guest's part is that the request can always be served and that a served request either
 opens the gate or leaves the boundary owed.
 
-Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
-`fc-agent/src/snapshot_network.rs`); they are in guest memory, so in the image:
+Two files under `/run/fcvm` say whose a closed gate is, and a third which prepare may not
+close one (`BoundaryMarks`, `fc-agent/src/snapshot_network.rs`); they are in guest memory, so
+in the image:
 
 | mark | written | removed | while it is there |
 |---|---|---|---|
 | `snapshot-boundary-owed` | by the prepare, under the boundary lock, before the freeze and the gate | by the resume that opened the gate; by a restore when it is dispatched | a resume that fails leaves it, the manifest and the freeze; an fc-agent that starts and finds it opens exec at once, for the resume one-shot alone (`exec::serve_only_the_boundary_resume`) |
 | `restore-under-way` | when a restore's epoch is dispatched, before anything else of the restore | at publication, before the acknowledgement | both one-shots refuse with exit 3, before they wait for the boundary lock, and change nothing; the freeze watchdog does not count its looks |
+| `snapshot-boundary-cancelled` | under the boundary lock, by a resume with a token that finds no `owed` mark | never; the next such resume writes its own token over it | a prepare with that token refuses under the lock, before its mark and its freeze, and changes nothing (#1941) |
 
 - **The host asks until the gate is open** (`reopen_source_network`,
   `src/commands/common.rs`): for 150 s in all, 2 s between tries, every try cut off at
@@ -309,8 +325,8 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   ask usually lands; the bound also covers systemd's 90 s stop timeout. A guest that
   refuses with exit 3 is not asked again.
 - **A source still gated then is left running and reported failed.** The host does not
-  end it: the connections it has go on working behind the gate. (A source whose agent
-  died is another matter today: see #2158 below.) The create fails with
+  end it: the connections it has go on working behind the gate, and a source whose agent
+  died is kept the same way (#2158, below). The create fails with
   `source VM <id> is LEFT WITH ITS NETWORK GATE CLOSED`. The VM's state records
   `network_gate_closed` before the first ask, so a create interrupted while it asks, in
   its first try as in any later one, leaves the record, and the try that opens the gate
@@ -324,21 +340,45 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   does not hold: it can outlive its gate. On Cloud Hypervisor the plan comes over vsock,
   outside the gate, and the restarted agent used to go on to its container start while
   the prepare believed the guest frozen.
-- **The agent's death still ends the VM** (#2158). systemd kills the container with the
-  agent, the next agent's `podman start` of it fails with 125, and the VM powers off
-  about a second after its boot plan arrives, with or without a snapshot in sight. On
-  Cloud Hypervisor the plan comes at once, so the same happens when the hold on the
-  container's start ends. For a death in the middle of a boundary this section buys a
-  gate that is reopened and no source left running behind a closed gate. It does not
-  keep the source; #2158 is to change that.
+- **An agent that dies is restarted and takes its container over** (#2158). The unit has
+  `KillMode=process`, so the agent's death ends the agent alone: the container, its conmon
+  and podman's client run on, and so do the agent's one-shots and chronyd. The agent runs in
+  the unit's `agent/` cgroup (`DelegateSubgroup=agent`) and starts podman in `container/`
+  beside it (`container::CONTAINER_CGROUP`, where the freeze looks): podman with
+  `--cgroups=split` moves every process of the cgroup it starts in under `runtime/` and
+  enables controllers there, and systemd cannot start a process in such a cgroup
+  (219/CGROUP). A container user's podman (rootless, cgroupfs, no `cgroupsPath`) runs in
+  `container/` too, and crun makes the container a cgroup beside it, the unit's child named
+  by the container's id, as the root of podman's user namespace: a subordinate uid owns it.
+  podman's exec sessions run in that namespace and can enter it; the restore hook's crun
+  runs as the user outside it, so the agent hands that cgroup to the user before the hook
+  (`hand_the_container_cgroup_to_its_user`; the unit's cgroup, the common ancestor, is the
+  user's from `create_vm_user`). Without it every restore of a user's container failed
+  closed, which is why the first landing was reverted (#2313). Once podman reports the container running, the agent writes
+  `/run/fcvm/container-launch.json` (`container::LaunchRecord`: the plan, what the boot
+  mounted, how the container was launched). An agent that finds it takes the container over
+  (`agent::take_over`) and repeats nothing of the boot: no boot plan (a restored clone is
+  served none), no resolvers or IPv6 address from the boot command line (a restored
+  clone's are its restore's, #2139), no mounts, no start. It starts again what was the dead
+  agent's own: exec, the output connection, the egress proxy and the localhost forwarders.
+  It attaches to the container's output with `podman attach` and takes the exit code from
+  `podman wait`; what the container wrote while no agent was attached is lost
+  (`--log-driver=none`). One that starts in a boundary serves the resume alone until the
+  boundary is over, as the hold below holds a booting agent's start. Such an agent did not
+  run the boot, so it lacks what the boot left in the agent's memory for a restore (the
+  boot's THP mode, the host identity address, the gate template): it writes
+  `/run/fcvm/agent-took-over` before exec opens, a snapshot's prepare refuses that guest
+  before it changes anything, and the agent runs no restore watcher. A container whose
+  FUSE volumes or TTY were the dead agent's is not taken over and the VM powers off, as it
+  does for an agent that died inside a clone's restore (the restore cannot be taken up
+  again) and for a death before the record is written: the next agent repeats the boot and
+  its start fails.
 - **A create whose source's agent died in the boundary fails and discards its image.**
   The agent that starts with the boundary owed writes that into the `owed` mark
   (`note_the_agent_restarted_in_a_boundary`), the resume reports it on its stderr, and
   the host fails the create on the report once the gate is open
   (`resume_paused_source`). An agent that died between the prepare's reply and the pause
-  is in the image, dead or starting, with the container systemd killed; on Firecracker a
-  clone of that image would wait for a boot plan behind its closed gate until the host
-  ended it, and the image can be a cached startup snapshot. The host cannot tell that
+  is in the image, dead or starting, and the image can be a cached startup snapshot. The host cannot tell that
   death from one after the pause, so both fail.
 - **The hold gives up after 300 looks, one a second, that find the gate closed and
   nobody at work on the boundary, and the agent then goes on to its container start
@@ -393,7 +433,7 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   either fails. The restarted agent's note is a read and a write of the mark, so it takes
   the boundary lock (`note_agent_restart_under_the_lock`) and looks at the mark again
   under it; with the default kill mode no one-shot of the dead agent is alive to hold
-  that lock, and with `KillMode=process` (#2158) one can be, for which the note waits up
+  that lock, and with the unit's `KillMode=process` (#2158) one can be, for which the note waits up
   to ten seconds. A resume that opens the gate
   and cannot remove the manifest or the mark after three tries exits 4, which the host
   reads as an open gate (`reopen_try_of`), and still does what follows an open gate (the
@@ -409,9 +449,87 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   lands does not leave the switch on for the next snapshot to capture. The undo writes
   the recorded 0 even if someone set the switch to 1 on purpose meanwhile, and a guest
   whose host died keeps the 1 until its agent restarts or its next snapshot.
-- Not covered: the host's `snapshot create` dying as well (#1936, #1941), and a stray
-  one-shot on a clone before its restore is dispatched, which only the host can refuse
-  (#2138's host half).
+- **A `snapshot create` that dies is undone by its guard** (#1936,
+  `src/commands/snapshot_guard.rs`). A create whose source keeps running spawns
+  `fcvm snapshot source-guard` before its first change. The guard inherits its end of a
+  socket pair, a pidfd of the create, and the create's per-VM snapshot lock (the same open
+  file description, so the flock stays held from the create's death to the end of the
+  undo). The create tells it the prepare is next and the pause is next, and after its own
+  reopen tells it to stand down and waits for it to drop the lock. A guard that never said it
+  was ready fails the create, and a create that cannot tell it of the pause reopens the guest
+  and does not pause. When the create stops otherwise (SIGKILL included) the guard bumps the
+  vsock epoch and resumes the VMM if the pause was asked for, then runs the create's own
+  reopen (`reopen_source_network`, with the state's token and its 150 s bound), so a source
+  it cannot open is left running and recorded gated, as a live create leaves it.
+- **A resume can overtake its own create's prepare.** The guest serves each exec on a task of
+  its own, so the reopen after a prepare the host took for failed, or a guard's reopen, can
+  take the boundary lock while that create's prepare still waits for it. The resume finds no
+  `owed` mark and records its token in `snapshot-boundary-cancelled`; the prepare then finds
+  its token there and refuses. Without it the late prepare closed the gate after the
+  create's last reopen and nothing opened it again.
+  `a_prepare_its_creates_resume_overtook_changes_nothing` pins the guest's half;
+  `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source` and its Cloud
+  Hypervisor twin SIGKILL a create held paused at `snapshot.post_save_pre_resume`.
+- **A `--disk-only` create is guarded across its freeze.** It spawns the guard before
+  `fsfreeze --freeze` and tells it `FREEZE`; a create that stops before its own unfreeze
+  has the guest's filesystems thawed by the guard over exec
+  (`thaw_guest_filesystems_command`), and nothing else is undone: a disk-only create
+  pauses no VMM and closes no gate.
+  `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
+  frozen at `snapshot.disk_only.frozen`.
+  The freeze exec can still be running in the guest when the guard's thaw lands, which
+  would leave the guest frozen: both scripts share a per-create lock file in guest tmpfs
+  (`/run/fcvm/freeze-lock.<token>`, the token passed as `--create-token`). The freeze writes
+  an `f` into it before it locks it and freezes nothing if it cannot, and the thaw's cancel
+  mark is a `c` appended to it, so a thaw after the freeze opened it needs no new inode or
+  block in `/run`
+  (`a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock`,
+  `a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing`, #2351). The
+  thaw writes the mark first, then unfreezes; the freeze script looks for the `c` before
+  freezing and after its last freeze, and unfreezes itself if it is there
+  (`a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed`, #2323). A freeze killed
+  inside `FIFREEZE` can still land after the thaw (its `fsfreeze` child outlives the exec's
+  kill until the ioctl returns), so the freeze holds that lock on a descriptor its children
+  inherit, and the thaw waits up to 60 s for it after writing its mark and before it
+  unfreezes (`a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile`,
+  #2330). A thaw that could not write its mark exits 3; one whose wait ran out exits 4, and
+  `thaw_guest_filesystems` runs it again while the caller's bound (the guard's 180 s guest
+  bound) leaves room for a whole try, so an ioctl that returns after one wait is undone by
+  the next (`a_freeze_that_lands_after_one_thaws_wait_is_thawed_by_the_next_try`, #2351).
+  The guard reports a thaw that still failed.
+  Neither script runs `mkdir -p`: on a frozen rootfs a mkdir of `/run` blocks even though it
+  exists (`the_thaw_makes_no_directory_on_the_frozen_rootfs`, #2346).
+- **A `--gpu-warm` create is guarded across its park, detach and attach.** One guard is
+  spawned before `fc-agent --gpu-park` and lent to `create_snapshot_core`, which reports its
+  own reopen as `REOPENED` and leaves the stand-down (`DONE`) to the warm path, after its
+  recovery; two guards on the one per-VM lock would have nothing to order them. The create
+  tells the guard the park (`GPU_PARKED`), each detach before the call
+  (`GPU_DETACHING | i`, sent first because the VMM carries a request out whether or not its
+  client is alive; a detach that fails is reported attached), each attach and the unpark.
+  A create that stops without `DONE` has the guard resume and reopen as above, then attach
+  each device still marked detached (indexes into the VM state's `gpus`,
+  `DevicePassthrough::for_gpus`) and unpark only if every attach succeeded
+  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). The create sends `GPU_PARKING`
+  before the park exec. The exec's process group is SIGKILLed with the create
+  (`kill_on_disconnect`), so the park runs no undo of its own and has written no record
+  (`Parked` is written last); it therefore journals each step it is about to take to
+  `/run/fcvm-gpu/parking.json` and holds `/run/fcvm-gpu/park.lock`. `--gpu-unpark` waits for
+  that lock, then unparks from the record if there is one, else undoes the journal, else
+  refuses as before. A journal names steps the park meant to take, so the undo first waits
+  for a release hook the killed park started (found by its command line; one still running
+  at the hook's timeout fails the unpark with nothing undone), then skips each
+  step the guest shows was not taken (a process not locked or not checkpointed), stops a
+  nvidia-persistenced the park may have signalled before the undo starts it again, and an
+  undo that fails keeps the journal for the next unpark (#2330). Park and unpark carry the
+  create's token (`--gpu-park <token>`, `--gpu-unpark <token>`): an unpark that finds
+  nothing parked writes `/run/fcvm-gpu/park-cancel.<token>`, and a park that finds its
+  token's mark refuses, so a park exec that lands after the guard's recovery parks nothing.
+  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create killed with `--stop` is not guarded, by design: its source
+  stays paused. The guard's order is tested over a
+  fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
+  a SIGKILL of a real warm create needs a GPU host and has not been run.
+- Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
+  host can refuse (#2138's host half).
 
 `a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume` and
 `a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs_deadline`
@@ -468,7 +586,7 @@ already runs with the address in its environment, which a restore cannot change,
 (`two_host_identities_share_the_pre_start_snapshot_and_not_the_startup_one`).
 `the_host_identity_is_replaced_before_egress_opens_and_before_the_hook` pins the order.
 
-A restored clone's published UDP ports are closed by the host. The guest adds its UDP rule only
+A restored clone's published UDP ports are closed by the host. The guest adds its UDP gate only
 once it runs, while pasta `-u` and the bridged UDP DNAT rules are live before the resume, and a
 client sending from before the resume had 13 and 18 datagrams delivered before the restore hook
 ran. From before the clone's TAP can carry a frame until the guest acknowledges its restore
@@ -501,15 +619,15 @@ for its length, because a normal grace period behind the arm64 guest's 100 Hz
 tick was the largest step of a restore: `tcp_barrier_ms` median 30 to 41, 37 to
 46 and 57 to 66 ms at 2, 4 and 8 vCPUs on m8g.metal-24xl, and 0.1 to 0.2 ms
 expedited.
-A restored clone also verifies its gate and adds its UDP rule over that socket,
-not with iptables. At boot fc-agent learns what iptables-nft writes for the gate
-(`GateTemplate`): in a network namespace of its own it runs the same
-iptables-restore input `close()` uses, reads the rules back, and keeps them only
-if a UDP rule inserted over nfnetlink then reads back in `iptables -S` exactly as
-iptables writes it. With the template, verification (`tcp_verify_ms`) went from
-5.6 to 7.6 ms to 0.3 to 0.8 ms and the UDP rule from 1.8 to 4.0 ms to 0.2 to
-0.5 ms at 2, 4 and 8 vCPUs on m8g.metal-24xl; without one, both use iptables as
-before (`tcp_gate_netlink` in the ACK says which).
+A restored clone also verifies its gate over that socket, not with iptables. At
+boot fc-agent learns what iptables-nft writes for the gate (`GateTemplate`): in a
+network namespace of its own it runs the same iptables-restore input `close()`
+uses and reads the rules back. With the template, verification (`tcp_verify_ms`)
+went from 5.6 to 7.6 ms to 0.3 to 0.8 ms at 2, 4 and 8 vCPUs on m8g.metal-24xl;
+without one it uses iptables as before (`tcp_gate_netlink` in the ACK says
+which). The UDP gate (above) is added over the same socket with no template and
+no process: one commit for both families, in `udp_ipv4_ms` (the iptables UDP
+rule it replaced took 0.2 to 0.5 ms with the template and 1.8 to 4.0 ms without).
 `the_gate_socket_is_kept_and_never_released`,
 `frames_are_sent_through_the_socket_that_is_never_released`,
 `a_verified_restore_gates_udp_without_starting_a_process`,
@@ -617,6 +735,48 @@ evidence. Never report a mode "up", "deployed" or "working" on anything less.
   every tile was black. The security group dropped their IPv4 ports, Windows over IPv6 never
   answered the TLS handshake, and Minecraft published no IPv4 path. The deploy smoke checked
   only the wall's renderers, over IPv4, on ports it hardcoded.
+
+## A START LISTS NO DIRECTORY THAT GROWS WITH THE VMS ALIVE
+
+Six times a start listed a directory that holds an entry for every VM alive, under a lock
+every other start's create in that directory needs: the state directory under the name
+lock, the reclaim owner records, `vm-disks` for a mount view nothing used, the parent
+cgroup of the per-VM scopes (#2178), `/run/netns`, which `ip link show` lists in a bridged
+clone's start (#2194), and the routed IPv6 address leases (#2202). The first four each
+bound the start rate; the last two were found by the test below before anything hit them.
+
+**Rules:**
+
+1. **A start reads what it needs by name.** It never lists a directory that gains an entry
+   per VM, on any filesystem: the store, cgroupfs, the runtime directory, `/proc`.
+2. **Work that has to visit every VM is a sweep**, and every sweep goes through
+   `src/sweep.rs`: once an interval behind a stamp, by the one start that has the turn,
+   never once a start. A table whose entries are made in two steps is held shared by
+   starts and exclusively by the sweep (`sweep::table`). A new sweep is a `Sweep` constant
+   there, listed in `sweep::ALL`, with a caller that runs the matrix
+   (`sweep::testing::caller_matrix!`): do not write another stamp or another lock by hand.
+3. **A new instance is not waived.** One in a directory the test's own starts own (its data
+   directory, its scopes' parent cgroup) goes into `allowances` in the test below with its
+   issue number, and the test fails that entry as soon as its directory stops growing, so
+   the entry leaves with the fix. One in a host-wide directory (`/run/netns`, `/proc`)
+   cannot be allowed, because other tests' VMs change its entries: it is fixed first
+   (#2194 was, found by this test).
+
+**Enforcement:** `tests/test_start_dir_reads.rs` names no directory. It starts a clone under
+`strace -f -y` beside one clone and beside six, sums the entries each `getdents64` returned
+per directory, and fails a directory from which the second start read at least one entry
+more for each clone added. `a_start_lists_no_directory_that_grows_with_the_vms_alive_rootless`,
+`_bridged`, `_routed`, `_unprivileged` and `_fallback` (a user's start with no runtime base, so
+its states are in `<data>/run` on the store) are the starts, all traced by root in `make test-root`: an
+unprivileged strace takes the setuid bit from `newuidmap`, so a rootless start traced by its
+own user writes the single-id map, and the test fails a traced start whose id map differs
+from an untraced one's. The test holds off the sweeps it knows by name
+(`FCVM_SWEEP_EVERY_MS`) and sets `*=0`, so a sweep added later runs in every start there
+and fails it until it is named. The `detector` tests in the same file prove that the tracer
+reports a known listing and that the comparison fails on one. The tests need `strace` and
+fail without it. It does not see a directory that gains less than one entry per VM (a hash
+bucket), processes the start did not create (`netpool serve`, `snapshot serve`), or per-VM
+work that is not a listing.
 
 ## MAXIMUM REUSE / CACHEABILITY
 
@@ -1009,6 +1169,27 @@ Guest side, pushed by fc-agent (`fc-agent/src/vitals.rs`):
 | cgroup `pids.current` / `pids.max` | same | the pids controller rejects forks with no message the caller sees |
 | which threads are runnable or blocked, the vsock-named workers' state and stack, virtio interrupt totals, per-CPU ticks | once a second while runnable plus blocked threads reach three per CPU (six at least), every 10s after 30s of that | the exec stalls of #938 read 12 to 18 runnable for 20 s and the 10s line could not name them; exec cannot reach a guest in that state |
 
+**Where the pile-up lines go, and why not all to the console.** A console byte is an exit to the
+VMM: 4 us in an L1 guest, 33 us in L2, about 2.2 ms in L3 (2048 bytes to `ttyS0`: 0.009 s,
+0.068 s; L3 from a trace). A 420 byte line every second is free in L1 and a second of CPU 0 per
+line in L3, where every device interrupt also lands. The sampler printed that line once a second
+for the 30 s it reported on, so in L3 it held CPU 0 in the UART and sustained the pile-up it
+was reporting: 14.8 KB in 34 s, with fc-agent's boot plan retry error (a kilobyte every 500 ms)
+beside it, and L3's kernel calling CPU 0 stuck for 21 to 57 s (#2250). L3's FUSE mount
+timeout is not this: it happens at the same rate with the burst gone. So (`vitals::PileupOut`):
+
+- the first line of a pile-up goes to the serial console, as does the on-failure `VITALS` block:
+  a host whose vsock is down still gets them;
+- the lines after it go to the host on the output connection, where fcvm logs them at DEBUG under
+  `guest-vitals` (outside `fcvm`, like the console's own targets);
+- when that connection is not up (before the boot plan, a TTY VM), they go to the console no
+  sooner than a second and ten times what the last line took to leave the tty, with a count of
+  the lines not printed.
+
+The boot plan retry prints its error in full once, then a count line every 10 s
+(`bootplan::RetryLog`). The 10 s line still goes to the console. **A diagnostic that costs the
+resource it measures sustains what it reports: price it at the deepest level it runs at.**
+
 **It is PUSHED, never pulled, and that is not a style choice.** The obvious design is to run
 `fcvm exec --pid P --vm -- sh -c '...'` from the host at the failure site. That cannot work for
 the cases it exists for: serving an exec makes fc-agent FORK, so a guest out of pids or threads
@@ -1020,7 +1201,8 @@ can no longer create one.
 Routing is by prefix and it is load-bearing (`console_line_is_important` in `src/utils.rs`
 classifies console lines for both backends, and checks this prefix before anything else, because
 a pile-up line can name a thread called `fc-agent`): `[fcvm-vitals]` is DEBUG, so the 10s sampler lands in the per-VM file and NOT the job log, which
-is what lets it run for every VM without flooding a runner. `[fc-agent] VITALS` is INFO, so the
+is what lets it run for every VM without flooding a runner. The pile-up lines that reach fcvm on the
+output connection are DEBUG under `guest-vitals` for the same reason. `[fc-agent] VITALS` is INFO, so the
 on-failure block also reaches the test's captured output. fc-agent's lines go under `fcvm::console`
 (INFO, and WARN for its `ERROR`, `FATAL`, `WARNING` and `Error:` lines, which fcvm's default `warn`
 filter then shows: a restore that failed closed in the guest used to leave only the host's
@@ -1181,10 +1363,16 @@ cannot. The top PR's run tests every layer: its `changes` job classifies the who
 `main`, not only the top PR's files, so a docs-only top cannot skip the matrix for code changed
 lower down.
 
-When the top's `Summary` passes, the `Stack coverage` job posts a **`Stack CI`** success status
-on each lower PR's head, naming the run, but only on heads that are ancestors of the tested
-head (`scripts/ci-stack-coverage.sh`). A lower PR is tested when it carries `Summary` success or
-`Stack CI` success on its current head; `Summary (deferred)` alone means nothing ran for it.
+Every pull request run states what it showed as a **`ci/pool`** commit status (the `Pool status`
+job, `scripts/ci-pool/ci_pool.py mark`). A run that tested nothing puts `pending` on its head. A
+run that passed puts `success`, naming the run, on its head and on each lower PR's head that is
+an ancestor of the tested head. A run that failed puts `failure` on its own head only. A PR is
+tested when its current head carries `ci/pool` success; `Summary (deferred)` alone means nothing
+ran for it, and its `ci/pool` status then reads `pending`.
+
+When the top is red, `python3 scripts/ci-pool/ci_pool.py bisect --of <PR>` reads the runs on every
+layer's head and prints the next step (run the failed jobs again once, run the failing lanes on a
+lower layer, or the first failing prefix); `--go` takes it. See `docs/ci-pool.md`.
 
 A lower PR defers only to a child whose head already contains its new head. Push every
 updated layer of a stack in one command (`git push origin layer-1 layer-2 layer-3`): a lower
@@ -1192,8 +1380,15 @@ layer pushed on its own starts its run before its child holds the new commit, an
 tests in full.
 
 To bisect a failure on the top, run one layer on its own:
-`gh workflow run ci.yml --ref <layer-branch>` (a dispatch run tests the full matrix). Also run it
+`gh workflow run ci.yml --ref <layer-branch>` (a dispatch run tests the full matrix), or only the
+lanes that failed: `-f lanes='Host-arm64 Container-arm64'`, by exact job name (a name that is not
+a lane fails the run's `Skip Check` job). Also run it
 when the top PR is closed and a lower PR becomes the top, since nothing re-triggers its CI.
+
+Which self-hosted lanes a run takes, and which lanes a push to `main` may skip because an
+earlier run proved them for the same tree, is decided by `scripts/ci-pool/ci_pool.py plan`
+(`docs/ci-pool.md`, "What main runs after a landing"). A landing that changes the workflow, the
+Makefile or a script runs every lane on `main`.
 
 Enforcement: `scripts/test-ci-stack-scope.py` (`make test-ci-scope`, run by the `actionlint`
 job) drives both scripts against a fake `gh` and evaluates every job's `if:` for a deferred run.
@@ -1225,9 +1420,19 @@ sudo usermod -aG kvm $USER
 #     to, that is a boundary you are removing for them too. fcvm cannot run
 #     rootless without it, so the answer for a shared host is a separate box,
 #     not a narrower sysctl.
+#
+#     net.ipv4.ping_group_range lets every group open unprivileged ping
+#     sockets (IPv6 included), which the TUN forwarder sends a guest's echo
+#     requests through. The kernel default, "1 0", allows no group: fcvm logs
+#     "this host refuses unprivileged ping sockets" and
+#     test_tun_stack_reaches_host_loopback_through_the_gateway fails with
+#     `ping 10.0.2.2: "PING-FAILED"`. ci.yml sets the same range on every
+#     runner (lines 1028, 1388 and 1659). It is host-wide too: any local user
+#     can then send ICMP echo requests without a raw socket.
 sudo tee /etc/sysctl.d/99-fcvm.conf >/dev/null <<'SYSCTL'
 kernel.unprivileged_userns_clone=1
 kernel.apparmor_restrict_unprivileged_userns=0
+net.ipv4.ping_group_range=0 2147483647
 SYSCTL
 sudo sysctl -p /etc/sysctl.d/99-fcvm.conf
 
@@ -1261,11 +1466,20 @@ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf || echo use
 #    /mnt/fcvm-btrfs when /tmp is on the root disk. iperf3 and nfs-kernel-server
 #    are the nested tests': the network ones start an iperf3 server on the host,
 #    the NFS ones export through the host's NFS server, and without them both
-#    fail in under 2 s with "No such file or directory".
+#    fail in under 2 s with "No such file or directory". strace is
+#    tests/test_start_dir_reads.rs's: it reads a start's directory listings from
+#    strace's log, and its tests fail without it.
+#    Two unit-test needs come with Ubuntu and not with every distribution
+#    (#2605): dpkg-deb, which src/setup/kernel.rs's stored-package tests run
+#    (Fedora and EPEL package: dpkg), and gcc's AddressSanitizer and
+#    UndefinedBehaviorSanitizer runtimes, which tests/test_kernel_patch_
+#    invariants.rs links its C harnesses with (build-essential pulls them in
+#    through libgcc-N-dev; Fedora, CentOS Stream and RHEL: libasan libubsan).
+#    Each of those tests fails at once naming the package when it is missing.
 sudo apt-get install -y build-essential git jq qemu-utils busybox-static \
     pkg-config libssl-dev clang make podman skopeo uidmap slirp4netns fuse3 passt \
     btrfs-progs bc bison flex libelf-dev libseccomp-dev \
-    debhelper libdw-dev rsync kmod cpio patch iperf3 nfs-kernel-server
+    debhelper libdw-dev rsync kmod cpio patch iperf3 nfs-kernel-server strace
 
 # 3. Fast local storage. Instance-store NVMe is WIPED by a cloud stop/start —
 #    put /mnt/fcvm-btrfs on it (rebuildable cache), keep sources on the durable
@@ -1296,7 +1510,7 @@ sudo sysctl -w vm.unprivileged_userfaultfd=1
 #    check-disk moves it there), recreate the target first: mkdir -p /mnt/fcvm-btrfs/cargo
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 
-# 6. Sources on the DURABLE disk. Cargo.lock pins the FUSE forks; sibling
+# 6. Sources on the DURABLE disk. Cargo.toml pins the FUSE forks by commit; sibling
 #    checkouts are for local dependency development and container mounts.
 mkdir -p ~/src && cd ~/src
 git clone https://github.com/ejc3/fcvm.git
@@ -1305,8 +1519,22 @@ git clone https://github.com/ejc3/fuser.git
 
 # 7. Build + full setup (downloads released kernels, builds pasta + the
 #    firecracker fork, creates the rootfs; ~10 min on 64 cores when the kernel
-#    releases exist, plus a local kernel build when one does not)
+#    releases exist, plus a local kernel build when one does not). Setup also
+#    builds the static libseccomp pinned in [libseccomp] for the Firecracker
+#    build to link, into the assets directory; nothing is installed on the host.
 cd ~/src/fcvm && make build && make setup-fcvm
+
+# 8. VM states on tmpfs. `make setup-default`, and `make setup-fcvm` through it, ends
+#    with `sudo fcvm setup --runtime-dir`, which makes /run/fcvm-<uid> and
+#    /etc/tmpfiles.d/fcvm-<uid>.conf, the rule that makes it at every boot (remove that
+#    file to undo). Without it a user's VM states are kept in the data directory on the
+#    store, and the first start of each boot logs a WARN saying so. On one
+#    c9gd.metal-48xl boot, two bursts of 2000 File restores at concurrency 512 started at
+#    613 and 609 clones/s with the states on btrfs, against 1005 and 1011 clones/s on
+#    tmpfs; agent-to-healthy p50 was 22.8 and 22.4 ms against 2.6 and 2.4 ms. It takes
+#    effect for a data directory at its first start after the next boot, or at once on a
+#    box that has started no VM yet. Setup run outside make does it with:
+sudo ./target/release/fcvm setup --runtime-dir
 ```
 
 Run everything as the unprivileged user; `make` shells out to sudo exactly where
@@ -1403,7 +1631,17 @@ test result: ok. 4 passed                                     <- summary_fails n
 Red/green verification is worthless under these conditions: "it went red" and "it went green"
 may both be reports about code you are not editing. Use the appropriate Make target. Before
 believing a result, confirm `readlink -f target` resolves to this worktree's unique target
-directory and the `Running .../deps/<binary>` line points beneath it.
+directory and the `Running` line of the test binary points beneath it (`.../deps/<binary>` before
+Cargo 1.100, `.../build/<package>/<hash>/out/<binary>` from 1.100 on).
+
+In CI the path also carries the trust class of the run (`scripts/ci-trust-class.sh`):
+`-ci-pr` for pull_request events and for anything not on main, `-ci-main` for pushes,
+dispatches, schedules and workflow runs on main. A runner's checkout is the same for every job, so
+without the class a pull_request job's build output was linked by the next main job (#2223).
+Each class keeps its own warm directory. The ghcr layer cache is pushed only outside the `pr` class
+(`CACHE_TO_FLAG`). Tests: `a_pull_request_job_and_a_main_job_never_share_a_target_directory`,
+`the_local_fallback_target_is_not_reused_across_trust_classes`,
+`a_pull_request_run_does_not_push_the_container_layer_cache`.
 
 ### Chromium bench harness is make-driven (bench/chromium)
 
@@ -1592,7 +1830,7 @@ Recursive nesting (Host → L1 → L2 → ...) is enabled via the `arm64.nv2` ke
 ### Requirements
 
 - **Hardware**: ARM64 with FEAT_NV2 (Graviton3+, c7g.metal)
-- **Host kernel**: 7.3.3 with `kvm-arm.mode=nested`, built from `kernel/patches-arm64-host`.
+- **Host kernel**: 7.3.8 with `kvm-arm.mode=nested`, built from `kernel/patches-arm64-host`.
   The host must not be older than the L1 guest kernel: a 6.19 or later L1 on a 6.18 host
   wedges L2 (#659)
 - **Nested kernel**: Custom kernel with CONFIG_KVM=y (use `--kernel-profile nested`)
@@ -1601,13 +1839,13 @@ Recursive nesting (Host → L1 → L2 → ...) is enabled via the `arm64.nv2` ke
 
 **Install host kernel**: `make install-host-kernel` (builds kernel, installs to /boot, updates GRUB).
 Patches from `kernel/patches-arm64-host/` are applied automatically during the build: the
-patches it shares with the 7.3.3 nested guest, linked from `kernel/patches-arm64/`, and the
+patches it shares with the 7.3.8 nested guest, linked from `kernel/patches-arm64/`, and the
 host-only KVM exit patches.
 
 **Current patches**:
 - `nv2-targeted-shadow-s2-unmap.patch`: upstream e6084aecaeef and its series, so an
   MMU notifier invalidation unmaps only the shadow stage-2 mappings of the invalidated range
-  (#1274): the v7.4-rc1 series cherry-picked onto 7.3.3, plus one record per shadow block
+  (#1274): the v7.4-rc1 series ported onto 7.3.8, plus one record per shadow block
 - `mmfr4-override.vm.patch`: ID register override for recursive nesting (guest only)
 
 **VM Graceful Shutdown (PSCI)**:
@@ -1656,11 +1894,17 @@ Firecracker fork with NV2 support (configured in kernel profile)
 ### Tests
 
 ```bash
-make test-root FILTER=kvm
+make test-root FILTER="-E 'test(=test_kvm_available_in_vm) | test(=test_nested_run_fcvm_inside_vm) | \
+  test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested) | \
+  test(=test_nested_l2_user_space_reads_the_kernels_counter)'"
 ```
 
 - `test_kvm_available_in_vm`: Verifies /dev/kvm works in guest
 - `test_nested_run_fcvm_inside_vm`: Full nested virtualization test
+- the other four are the nested tests CI keeps (`CI_ROOT_BASE` in the Makefile)
+
+`FILTER=kvm` is a substring match on test names. On arm64 it selects `test_kvm_available_in_vm`
+and four unit tests, and none of the nested VM tests above.
 
 ### Recursive Nesting: The ID Register Problem (Solved)
 
@@ -1676,9 +1920,67 @@ make test-root FILTER=kvm
 
 **Solution**: Use kernel's ID register override mechanism with `arm64.nv2` boot parameter.
 
-1. Added `arm64.nv2` alias for `id_aa64mmfr4.nv_frac=2` (NV2_ONLY)
+1. Added `arm64.nv2` alias for `id_aa64mmfr4.nv_frac=1` (NV2_ONLY)
 2. Changed `FTR_LOWER_SAFE` to `FTR_HIGHER_SAFE` for MMFR4 to allow upward overrides
-3. Kernel patch: `kernel/patches/mmfr4-override.patch`
+3. Kernel patch: `kernel/patches-arm64/mmfr4-override.vm.patch` (guest kernels only)
+
+**The value is 1, and 2 is a different feature.** ID_AA64MMFR4_EL1.NV_frac is 0 NV_NV2,
+1 NV2_ONLY, 2 NV2P1, 3 NV3 (`arch/arm64/tools/sysreg`, Linux 7.3.3). The alias set 2 until
+2026-11-28, which told every nested guest it had FEAT_NV2p1 on CPUs that have not.
+Measured on a c8gd.metal-24xl (#2249), reading CNTVCT_EL0 at EL0 against the kernel's
+`cycle_last` in the vDSO data page:
+
+| nested kernel | host | L1 | L2 | L3 |
+|---|---|---|---|---|
+| NV_frac = 2 (L1 logs `FEAT_NV2p1`) | +0.4 to +1.6 ms | +5 to +15 ms | -9 to -73 s | not read |
+| NV_frac = 1 | +0.3 to +1.6 ms | +0.8 to +15 ms | +5 to +15 ms | +13 ms |
+
+With 2, the counter L2's user space reads is behind the one its kernel keeps time with by
+L1's counter at L2's creation. The vDSO's difference wraps through the 56-bit clocksource
+mask and overflows, so every vDSO clock in L2 was up to 2^41 ns (2199 s) from the kernel's
+and jumped by multiples of 2^33 ns (8.59 s) whenever NTP moved the multiplier: 38 jumps in
+179 samples. Anything in L2 that waits for an absolute monotonic deadline taken from the
+vDSO waits out that gap (a Python `time.sleep(0.5)` took the test's whole 1140 s), and
+tokio's timers fire at once or not for half an hour: "Firecracker socket not ready after 5
+seconds", and #2246's restore watcher retrying 520 times a second. It needs no counter
+offset from the VMM: a Firecracker that never calls KVM_ARM_SET_COUNTER_OFFSET shows the
+same gap. Which FEAT_NV2p1-conditional path in L1's KVM makes the two counters differ has
+not been traced (candidates in 7.3.3: `timer_set_traps` writing CNTKCTL_EL1 instead of
+CNTHCTL_EL2, the save of a guest hypervisor's CNTHCTL_EL2, the CPACR_EL1 trap).
+
+**Why the kernel and the vDSO read different counters at all: the device tree.** That
+gap needs two things, and the false FEAT_NV2p1 was the second. The first was in the
+device tree Firecracker gave a guest with EL2: its timer node listed four interrupts
+(PPIs 13, 14, 11, 10) and not the EL2 virtual timer's (PPI 12, INTID 28). A kernel at EL2
+with VHE then prints `arch_timer: [Firmware Bug]: VHE-capable CPU without EL2 virtual
+timer interrupt`, takes its tick from the EL2 physical timer (`cp15 timer running at ...
+(hyp-phys)`) and keeps time on the physical counter, while its vDSO reads the virtual
+one. nested.arm64's Firecracker lists PPI 12 for a guest started with `--enable-nv2`
+since 790258178c97; the kernel then runs on the EL2 virtual timer (`hyp-virt`) and reads
+the counter its vDSO reads. Measured on one boot of a c8gd.metal-24xl (host
+7.3.3-fcvm-57abeebe8d9c) with the nested kernel that still set NV_frac to 2, in L2:
+
+| nested Firecracker | mode | L2 kernel timer | CNTVCT_EL0 - `cycle_last` | vDSO - syscall |
+|---|---|---|---|---|
+| 8750b5219068, four interrupts | snapshot | hyp-phys | -71.389 s | +2127.630 s |
+| 8750b5219068 | `FCVM_NO_SNAPSHOT=1` | hyp-phys | -64.314 s | +2134.699 s |
+| 790258178c97, five | snapshot | hyp-virt | +0.009 s | +7 us |
+| 790258178c97 | `FCVM_NO_SNAPSHOT=1` | hyp-virt | +0.018 s | +6 us |
+
+Both fixes stay: a guest must not be told it has FEAT_NV2p1, and a guest with EL2 must be
+told its EL2 virtual timer's interrupt. The fifth interrupt also shortens nested boots:
+`test_nested_l3`, five runs each in rotated order on that boot with today's nested kernel
+(NV_frac 1), took 276.7 s from L2's marker to L3's on 8750b5219068 (261.3 to 297.0) and
+202.5 s on 790258178c97 (196.9 to 206.8); L1 to L2 77.3 s against 76.0 s.
+`test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt` reads the timer node
+and the kernel's `arch_timer` interrupt in a guest of the nested profile. Only that
+profile starts Firecracker with `--enable-nv2`, so only its pin moved.
+
+An override may tell a guest about a feature the hypervisor below emulates, never about
+one it does not.
+`the_nv2_boot_parameter_claims_nv2_only` pins the value, and
+`test_nested_l2_user_space_reads_the_kernels_counter` reads the counters and each level's
+FEAT_NV2p1 detection.
 
 **Why it's safe**: The host KVM *does* provide NV2 emulation - we're just fixing the guest's
 view of this capability. We're not faking a feature, we're correcting a visibility issue.
@@ -1686,7 +1988,7 @@ view of this capability. We're not faking a feature, we're correcting a visibili
 **Verification**:
 ```
 $ dmesg | grep mmfr4
-CPU features: SYS_ID_AA64MMFR4_EL1[23:20]: forced to 2
+CPU features: SYS_ID_AA64MMFR4_EL1[23:20]: forced to 1
 
 $ check_kvm_caps
 KVM_CAP_ARM_EL2 (cap 240) = 1
@@ -1774,15 +2076,23 @@ was not identified.
 The "nested tests are too slow/flaky" disables (Jan 2026) traced to TWO snapshot-lifecycle
 bugs, both fixed. Neither was an inherent NV2 limitation:
 
-**1. Timer-domain skew on restore (firecracker fork fix).** Restore replayed CNTVCT/CNTPCT
-(KVM adjusts per-timer offsets, which for HAS_EL2 guests live in CNTVOFF_EL2 storage), then
-replayed CNTVOFF_EL2 — clobbering the adjustment. The guest's monotonic clock jumped forward
-by the host time elapsed since the snapshot, every armed timer CVAL landed in the past, and
-KVM's emulated EL1 timers (NV2 traps these) re-fired in a storm (~14k kvm_timer_emulate/s
-measured) that starved the vCPUs 25-300x. Fix: firecracker owns the VM-wide counter offset
-via `KVM_ARM_SET_COUNTER_OFFSET` — set at boot (zero-based counters), set coherently before
-the register replay on restore, and advanced by the pause duration on resume so the guest
-clock FREEZES while a VM is paused (fcvm's pre-start snapshot pauses VMs for many seconds).
+**1. The guest's clock ran while it was paused (firecracker fork fix).** Nothing owned the
+VM's counter offset, so the guest's counter kept running while the vCPUs were out of
+`KVM_RUN`: a VM resumed in place after a snapshot had its clock ahead by the whole pause, and
+every timer that came due in that time fired at once. A restore's register replay does not
+move the clock forward: on a `CNTVCT`/`CNTPCT` write KVM stores `now - value` in the VM-wide
+physical offset and keeps nothing in `CNTVOFF_EL2` storage (read at v6.18.3 and v7.3.3;
+measured by `verify/probe` on v7.3.3 only), so the counters continue from the saved values,
+except that a saved `CNTVOFF_EL2` of X on the last vCPU replayed leaves the physical counter X
+behind. Why restore-hit boots measured slow before the fix and fast after is not explained by
+this and is open. `kvm_timer_emulate` at about 14k a second can be the exit rate of a guest
+hypervisor without FEAT_ECV (read: both EL1 timers are emulated again on every exit whether
+or not one fires), so that count alone does not show timers firing; the trace's `should_fire`
+field would. Fix: firecracker owns the VM-wide counter offset via `KVM_ARM_SET_COUNTER_OFFSET`.
+It is set at boot (zero-based counters), set before the register replay on restore, and
+advanced by the pause duration on resume, so the guest clock FREEZES while a VM is paused
+(fcvm's pre-start snapshot pauses VMs for many seconds). The reading and the measurement are
+in `verify/ResumeVerify/REPAIRS.md`, 7 (`make verify-counter-probe`).
 
 **2. Event-loop starvation after pause→save→resume (fcvm design fix).** Resuming the VM that
 just produced a snapshot intermittently left Firecracker's single device event-loop thread
@@ -1819,7 +2129,7 @@ userfaultfd, of file-backed memory, and of a memory file it overwrites in place.
 zero-page pages across one snapshot.
 
 **Targeted shadow stage-2 unmap (#1274).** `kernel/patches-arm64/nv2-targeted-shadow-s2-unmap.patch`
-carries upstream e6084aecaeef and its series (v7.4-rc1) on the 7.3.3 host and nested
+carries upstream e6084aecaeef and its series (v7.4-rc1) on the 7.3.8 host and nested
 kernels: KVM records
 each shadow mapping's canonical and nested IPA ranges, and an MMU-notifier invalidation unmaps
 only the shadow mappings that overlap the invalidated canonical range. With the host compacting
@@ -1943,8 +2253,11 @@ How it works:
 - Path printed at end: `📋 Debug log: /tmp/fcvm-test-logs/{name}-{timestamp}.log`
 - CI uploads `/tmp/fcvm-test-logs/` as artifacts (7 day retention)
 - Tests add `--setup` flag automatically, so missing initrd auto-creates
-- Firecracker's own log (`firecracker.log` in the VM's data directory, its last 16 MiB copied
-  to `/tmp/fcvm-firecracker-<vm_id>.log` at teardown) is written at `Info`.
+- Firecracker's own log (`firecracker.log`) is written at `Info`, in the VM's runtime
+  directory (tmpfs), where fcvm keeps its last 1 MiB; at `Debug` it is in the VM's disk
+  directory on the store, whole (`firecracker::firecracker_log`). Teardown copies its last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log` only when
+  `FCVM_KEEP_FIRECRACKER_LOG` is set (the test helpers set it); otherwise every exit would add
+  a file to one flat directory, 150,196 files (1.3 GB) on a start-rate host.
   `FCVM_FIRECRACKER_LOG_LEVEL=Debug` raises it, and then the vsock muxer logs one line per
   packet: 311 MiB for a 75 s FUSE workload in a small VM, and 9.99 GiB in the first 84 minutes
   of a 128 GiB guest whose volumes are FUSE over vsock.
@@ -2672,14 +2985,50 @@ and oomd killed a session scope holding 138 GB, VM included (#1028).
    allocates stays charged to the caller.
 2. **A harness that places fcvm in a cgroup of its own sets `FCVM_CGROUP_PARENT=none`**,
    or a root fcvm moves out of it (`bench/chromium/guardexec.py`, `corpus_mem.py`,
-   `bench.sh`). `--no-swap` is refused there, and for an unprivileged fcvm.
-3. **Scope identity is (pid, start time)**, and sweep and creation run under an `flock`
-   on the parent. Never remove a scope by pid alone. The name is the scope's owner record
+   `bench.sh`). `--no-swap` is refused there, and for an unprivileged fcvm outside a
+   cgroup delegated to its user.
+3. **Scope identity is (pid, start time)**. A start holds the parent's `flock` shared
+   while it makes and enters its scope, and the sweep, which a start runs at most once per
+   5 s and parent (`src/sweep.rs`), removes only under that lock held exclusively. Never
+   remove a scope by pid alone. The name is the scope's owner record
    and the sweep is its reclaim: a `reclaim::Resource` record is per data_dir and per
    user, and a cgroup is per kernel.
+4. **A scope per process needs a kernel that frees a removed memory cgroup** (#2572).
+   Every fcvm process charges pages that outlive it to its scope: its log, the store files
+   it writes, the memory file a VMM writes. Before Linux 7.1 a removed memory cgroup stays
+   allocated, dying, with its per-CPU statistics, until the last of those pages is freed,
+   so every start adds one. fcvm's host kernel (7.3) moves them to the parent when the
+   scope is removed, and frees the cgroup once its writeback is clean and a later removal
+   hands its inodes on. Do not measure start or wake times on an older kernel (a pbox's stock
+   Ubuntu kernel is one): there they rise with the host's dying cgroups.
 
 `test_each_vm_and_memory_server_has_its_own_cgroup` (`tests/test_vm_cgroup.rs`) pins the
-placement, the charge, `--no-swap` and removal.
+placement, the charge, `--no-swap` and removal; `test_removed_scopes_leave_no_dying_memory_cgroup`
+pins rule 4 on the host it runs on.
+
+### A SWEEP RUNS ONCE AN INTERVAL, AND THERE IS ONE GATE FOR ALL OF THEM
+
+Removing what killed fcvm processes left means visiting every entry of a table: the VM
+states, the owner records, a cgroup parent's scopes, the routed address leases. Each of the
+four once ran in every start under a lock the other starts needed, and each bound the start
+rate (#2077, #2126, #2178, #2202). `src/sweep.rs` is the one mechanism they share.
+
+1. **A start sweeps only when it has the turn** (`sweep::turn_if_due`): no sweep began
+   within the interval, in this boot, and no other process is sweeping. A start without
+   the turn reads one stamp by name. The stamp is `<boot id> <CLOCK_BOOTTIME ns>`, so one
+   kept on a disk never holds off the first sweep of the next boot.
+2. **A table whose entries are made in two steps is held shared by starts and exclusively
+   by the sweep** (`sweep::table`, `sweep::sweep_table`). The sweep asks for the lock only
+   when it found something and waits at most 100 ms; what it found then waits for the
+   next sweep.
+3. **A new sweep is a `Sweep` constant in `sweep.rs`, listed in `sweep::ALL`, with a caller
+   that runs the matrix** (`sweep::testing::caller_matrix!`, and `table_matrix!` for a
+   table). Never write another stamp or another sweep lock by hand:
+   `every_sweep_defined_here_is_listed` fails a sweep that is defined elsewhere or has no
+   matrix caller.
+4. **`FCVM_SWEEP_EVERY_MS` names sweeps** (`state=`, `reclaim=`, `cgroup-scopes=`,
+   `routed-leases=`, and `*` for the rest). A test that must not meet a sweep holds off the
+   ones it knows by name and sets `*=0`, so a sweep added later runs in every start there.
 
 ### Container Build Rules
 
@@ -2692,7 +3041,7 @@ placement, the charge, `--no-swap` and removal.
 
 **Symlinks for sudo access**: The Containerfile creates symlinks in `/usr/local/bin/` so that `sudo cargo` works (sudo uses secure_path which includes `/usr/local/bin`). This matches how the host is configured.
 
-Cargo.lock pins the Git revision of `fuse-backend-rs` for normal builds and CI.
+Cargo.toml pins `fuse-backend-rs` and `fuser` to a Git commit (`rev`) for normal builds and CI.
 Host builds do not need a sibling checkout. Container recipes retain the
 `FUSE_BACKEND_RS` and `FUSER` source mounts, so those directories must exist;
 an explicit backend override replaces that mount's source directory.
@@ -2877,33 +3226,126 @@ On serve process exit (SIGTERM/SIGINT):
 2. **A periodic sweep, not one per start.** The fast path of a start reads no other VM's
    state, so its cost does not grow with the number of VMs (with every state read on every
    start, a start waited 25 s on the name lock with 800 VMs up, bench/start-rate). Once a
-   minute per state directory (`maybe_sweep`: `sweep.stamp` missing or expired, and
-   `sweep.lock` won), one launch runs `cleanup_stale_state()` after its claim; that launch
+   minute per state directory (`maybe_sweep`: the turn of `sweep::STATE`, behind
+   `sweep.stamp` and `sweep.lock`), one launch runs `cleanup_stale_state()` after its claim; that launch
    pays for the scan, and no other start waits for it. The sweep removes the states of dead
    or replaced processes, and the PID entries, name tokens and claim directories that
    outlive them. Until it runs a stale state holds nothing: its owner is not live.
 
-**Layout** (`src/state/manager.rs`, layout 2). No directory takes every VM's writes and no
+**Where** (`src/runtime_dir.rs`). VM states and the namespace pool describe running
+processes and nothing else (a state names an fcvm process by PID and start time, and that
+process dies with the host), so they are not user state a reboot must keep, and they live
+in the runtime directory, apart from what does outlive a reboot: a VM's disk directory
+`vm-disks/<bucket>/<vm_id>`, the owner records that reclaim it (`reclaim/`), snapshots and
+their working sets, all in the data directory. Each VM's runtime directory
+(`<runtime_dir>/vm/<16 hex digits of its id>`: its sockets, `pasta.pid`, the container
+markers, the memory server's failure note) is there too: every one of those is a directory
+entry a start creates, and in `vm-disks` each create waited for the running btrfs
+transaction commit that clone disk snapshots start, 0.6 to 1.0 s a clone. The start records
+both directories with its owner before it makes either (two `RuntimeDir` records), so a
+sweep after a reboot, which emptied the tmpfs, still frees the disk directory. A start rewrites its state five times, and on btrfs every rewrite is
+directory operations that join a transaction of the store's one tree: with state on the
+store a clone waited 1,667 ms of its 2,212 ms of lock wait on the state buckets'
+directory locks (512 clones at a time, 2026-11-25).
+
+The runtime directory is `<place>/boot-<16 characters of the boot id>`, and `<place>` is
+the first of:
+
+1. `<base>/<key>` when `FCVM_RUNTIME_DIR`, else `paths.runtime_dir`, names a base (`<key>`
+   is 16 hex digits of the SHA-256 of the data directory's canonical path);
+2. `/run/fcvm-<uid of the data directory's owner>/<key>` when that base exists or the
+   caller is root, who makes it for the owner (mode 0700). `sudo fcvm setup` (or `sudo
+   fcvm setup --runtime-dir` alone) makes it and installs
+   `/etc/tmpfiles.d/fcvm-<uid>.conf`, which makes it at every boot; removing that file
+   undoes it;
+3. `<data_dir>/run` otherwise: the default for a user with no root step, slower and
+   safe.
+
+- **Never `/dev/shm`, never `$XDG_RUNTIME_DIR`.** logind's `RemoveIPC` deletes a regular
+  user's files in `/dev/shm` when that user's last login session ends, also while a
+  service of that user runs. Measured on Ubuntu 24.04 (systemd 255), for a user without
+  lingering: a file a service of the user held in `/dev/shm` was gone 12 s after one
+  unrelated ssh login of that user ended, with the service still running; the same file
+  in a root-made `/run/fcvm-<uid>` stayed. A user with lingering, a system user and root
+  are exempt. `/run/user/<uid>` did not exist for the service before that login or after
+  it. `scripts/probe-runtime-dir-logout.sh` is that measurement; it needs two user
+  accounts and logind sessions, which no test lane has.
+- **The place is chosen once per boot and the store records it.** The first command of a
+  boot that writes a state chooses, and `<data_dir>/state/runtime` names the directory,
+  the place, a random id and the boot; the directory's `store` file holds the id and the
+  data directory. Every later command follows the store's record (`runtime_dir::locate`)
+  and compares the two (`runtime_dir::bind`), so a base made later in the boot does not
+  move a store whose VMs are running, and two first writers that located different
+  places (root, and a user with no base) end in the one the first recorded. A record of
+  another boot means a reboot: the first writer binds anew. A record of this boot whose
+  directory this process does not see, or that holds no such id, is refused: a container
+  has a `/run` of its own, and starting from an empty one would hand out names that are
+  taken. `make container-test*` therefore names a short base on the store
+  (`CONTAINER_RUNTIME_DIR`): the pool's pasta control sockets sit six levels under it and
+  must fit `sockaddr_un`, which the pool checks when it starts.
+- **The boot is in the path because two of the places can outlive a reboot** (the store,
+  and a base an operator names on a disk). A state from before the reboot names a process
+  of that boot; under another boot's directory nothing reads it, and the first writer
+  after the reboot removes those directories. So a reboot leaves, as it does on main with
+  state on btrfs, disks and owner records without a process, which reclaim collects, and
+  no state that could be taken for a running VM.
+- **Only the path functions know where it is.** A process's own: `paths::bind_runtime_dir`
+  and then `paths::runtime_dir()` / `paths::state_dir()`; before the bind those return
+  where this process would put it, which another first writer can change. Any other data
+  directory, and every test and tool: `runtime_dir::bound_to(data_dir)`; a script:
+  `fcvm ls --runtime-dir`, and `socket` in `fcvm netpool stats`. Nothing else builds a
+  path to a state, a name slot or the pool's socket.
+- **Ownership is checked on every command**: the directories fcvm made on the way to the
+  states must be real directories owned by the store's owner or root that nobody else can
+  write. What root makes there it hands to the owner.
+- **`<data_dir>/state` holds only markers now**: `layout` (`3`), `runtime`, `runtime.lock`.
+  Layouts 1 and 2 kept the states there. A VM of such a build that is still running
+  refuses the store, naming it; what dead ones left is removed by the first writer's bind
+  (layout 1's files under layout 1's `names.lock`), and a build that keeps states there
+  refuses a `layout` of 3.
+- A runtime directory under a base whose data directory no longer exists (tests make data
+  directories under temporary paths) is removed by the state sweep (`remove_orphans`).
+- **Clearing a runtime directory by hand** while the host stays up leaves its store bound
+  to a directory that is gone, and the store's next command refuses: remove
+  `<data_dir>/state/runtime` as well (`make clean-test-data` does both). To move a store
+  from `<data_dir>/run` to a base made since, without a reboot: stop its VMs and
+  remove `<data_dir>/run` and `<data_dir>/state/runtime`.
+- **Which place a lane runs in.** `make setup-fcvm` runs as the user and makes no base,
+  so the rootless lanes keep their states in `<data_dir>/run` and the root lanes
+  (fcvm as root) under `/run/fcvm-0`. Both places are covered by test whatever the host:
+  the unit tests of `src/runtime_dir.rs` bind each, and
+  `root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_made` runs root
+  and a store's owner through both, in both orders.
+
+**Layout** (`src/state/manager.rs`, layout 4). No directory takes every VM's writes and no
 lock is host-wide: a create or a rename holds its directory's lock exclusively, and with
 every state in one directory under one `names.lock`, clones starting together queued on
 both.
 
 ```
-/mnt/fcvm-btrfs/state/
-├── layout                              # "2"
-├── vms/<b>/vm-abc123.json             # { vm_id, pid, pid_start_time, name, ... }
-├── vms/<b>/vm-abc123.json.lock        # per-VM flock; .json.tmp while a write runs
-├── names/<b>/<sha256 of name>/        # a name slot: a directory with one token in it
+<runtime_dir>/state/                    # paths::state_dir(), in the runtime directory
+├── layout                              # "4"
+├── vms/<bb>/vm-abc123.json            # { vm_id, pid, pid_start_time, name, ... }
+├── vms/<bb>/vm-abc123.json.lock       # per-VM flock; .json.tmp while a write runs
+├── names/<bb>/<sha256 of name>/       # a name slot: a directory with one token in it
 │   └── 5000.12345.vm-abc123            # the holder's <pid>.<start time>.<vm_id>
-├── names/<b>/.claim.<pid>.<start>.<vm_id>/   # a claim being built
-├── pids/<b>/5000.vm-abc123            # PID index entry (empty)
+├── names/<bb>/.claim.<pid>.<start>.<vm_id>/  # a claim being built
+├── pids/<bb>/5000.vm-abc123           # PID index entry (empty)
 └── sweep.lock, sweep.stamp
 ```
 
-- `<b>` is the first hex digit of the SHA-256 of the key (vm_id, name, PID)
-  (`bucket_of`): the same in every process and build. Sixteen buckets: more would cut
-  the wait between starts further, but every listing opens every bucket, and with 256
-  an `fcvm ls` on an empty store spent more than half its time in 281 `openat` calls.
+- `<bb>` is the first byte of the SHA-256 of the key (vm_id, name, PID) as two hex digits
+  (`bucket_of`, `crate::store_buckets::name`): the same in every process and build. 256
+  buckets, each made by the first state that needs it, so in the fallback place, where
+  the state directory is on the store, a bucket's inode lock is shared by one start in
+  256 (#2240; `tests/test_start_dir_reads.rs` holds every store directory a start creates
+  in to 64 buckets or more). Measured there on a c8g.metal-24xl (1000 clones, 256 at
+  once, four runs a layout, interleaved), the start rate and the time to healthy were the
+  same with 16 buckets and with 256: the wait moved from the network setup to the state
+  writes. A listing reads each bucket right after opening it, one bucket open per listing
+  thread: holding all 256 open at once grew the descriptor table, each growth an RCU
+  grace period, and `fcvm ls` of an empty store took 39 ms. It takes 2.9 ms (2.6 ms with
+  16 buckets).
 - **A name is claimed by renaming a directory onto its slot** (`claim_name()`): the claim
   directory holds the claimer's token, and the kernel replaces a directory only with one
   that is absent or empty, so of any number of concurrent claims exactly one rename
@@ -2913,15 +3355,18 @@ both.
   the slot if empty. Every step is conditional in the kernel, so it holds through a
   fuse-pipe mount, where a flock would not
   (`test_rename_directory_onto_directory_needs_an_empty_target`).
-- `pids/<b>/<pid>.<vm_id>` is written by `save_state()` under the VM's state lock;
+- `pids/<bb>/<pid>.<vm_id>` is written by `save_state()` under the VM's state lock;
   `load_state_by_pid()` reads the states its bucket names and scans everything only on a
   miss.
 - The only flock on the start path is the VM's own `<vm_id>.json.lock`.
-- **A state is published by exchange, not by a rename over the old one** (`publish_state`):
-  `RENAME_EXCHANGE` of `<vm_id>.json.tmp` with `<vm_id>.json`, then the old state is
-  unlinked. btrfs starts writing a file's data out inside a rename that replaces another
-  file, with the directory locked, and with many clones starting together each such
-  rename slept in the block layer. An exchange starts no I/O.
+- **On a filesystem with blocks a state is published by exchange, not by a rename over the
+  old one** (`publish_state`): `RENAME_EXCHANGE` of `<vm_id>.json.tmp` with
+  `<vm_id>.json`, then the old state is unlinked. btrfs starts writing a file's data out
+  inside a rename that replaces another file, with the directory locked, and with many
+  clones starting together each such rename slept in the block layer. An exchange starts
+  no I/O. On tmpfs, where the state directory is under `/run/fcvm-<uid>`, there is nothing to write
+  out and the write is the rename alone (`rename_replaces`): two directory operations a
+  write, not three.
 - `list_vms()` opens and reads the buckets and the state files on up to 8 threads.
 - Root and the state directory's owner share one state directory (privileged tests run as
   root beside unprivileged ones), so a directory root makes (`shared_dir`, a claim
@@ -2929,7 +3374,10 @@ both.
   is written like a lock file (0666). Nothing is made world-writable.
 - **A store of layout 1** (`state/<vm_id>.json`, `name/`, `pid/`, `names.lock`) is refused
   by every command while a VM of it is running: the error lists each one's name and PID,
-  and they are stopped with the fcvm that started them. The layout check of a command
+  and they are listed and stopped with the fcvm that started them (this build's `fcvm ls`
+  is refused too, so it shows nothing of them). A VM of it that was killed leaves a state
+  file that is not a running VM (its PID is gone, a zombie, or another process's by start
+  time): a reader lists nothing and a launch removes it. The layout check of a command
   that only reads (`check_layout_for_read`) decides refuse or proceed and writes nothing,
   so `fcvm ls`, which only lists, needs no write access and removes nothing of an older
   launch in progress. A lookup by PID that misses still runs the sweep
@@ -2937,9 +3385,23 @@ both.
   (`check_layout_for_write`) removes what layout 1 left with no VM running, under layout
   1's own `names.lock`, held across a second scan and the removal, and writes the marker;
   the lock file stays, so an older launch and a conversion always exclude each other.
-  The marker's content is read: anything but this layout's number is refused. An older
-  fcvm pointed at a layout 2 store sees no VMs and cannot tell, so do not run two fcvm
-  builds of different layouts on one store.
+  The marker's content is read: anything but this layout's number and layout 2's is
+  refused. **A store of layout 2** (marker `2`, the same families in 16 buckets named by
+  one hex digit) is refused the same way while a VM of it runs (a state is found through
+  its file or its lock file, as in `list_vms`), and a launch with none running writes the
+  marker `4` and then removes what of layout 2 belongs to no running VM, and each
+  one-digit bucket that leaves empty (`remove_what_layout_2_left`). A layout 2 build
+  refuses a store marked `4`. One whose launch checked the marker before it changed can
+  still write a state afterwards: nothing of it is removed, and every layout check looks
+  the 16 buckets of `vms/` up by name, so the next command refuses the store while that
+  VM runs. **A store of layout 3** (marker `3`) has this layout's files; its fcvm takes a
+  VM's snapshot lock in the VM's disk directory, where this layout takes it in the runtime
+  directory, so a snapshot or `fcvm balloon` of this build would not wait for that fcvm's
+  snapshot. Every command refuses it while a VM in `vms/` runs, and a launch with none
+  running writes the marker `4`, which layout 3's build refuses. Nothing is removed: an
+  exited VM's state is the sweep's. A layout 3 launch that checked the marker before it
+  changed writes a state this build cannot tell from its own. Do not run two fcvm builds
+  of different layouts on one store.
 - **Liveness is read from the caller's own /proc** (`process_liveness`): a state directory
   is used from one PID namespace, which holds because each nesting level has its own data
   directory. Only "no such process" (or a zombie, or another start time) is dead; a /proc
@@ -2983,6 +3445,7 @@ tests/
 ├── test_fuse_in_vm_matrix.rs  # In-VM pjdfstest (17 categories, parallel via nextest)
 ├── test_localhost_image.rs    # Local image tests
 ├── test_snapshot_clone.rs     # Snapshot/clone workflow tests
+├── test_start_dir_reads.rs    # A start lists no directory that grows with the VMs alive
 ├── test_egress.rs             # Egress proxy tests (rootless + bridged, fresh + clone)
 ├── test_egress_stress.rs      # Egress proxy IPv4/IPv6 stress tests
 └── test_egress_proxy_bench.rs # 8000-connection concurrent benchmark
@@ -3015,7 +3478,7 @@ fuse-pipe/benches/
 1. **Core Implementation** (2025-11-09)
    - Pluggable `Hypervisor` trait (`src/hypervisor/mod.rs`) selecting the VMM behind the same orchestration, with two backends: **Firecracker (default)** and **Cloud Hypervisor**, chosen via `--hypervisor firecracker|cloud-hypervisor` (#632)
    - Firecracker backend: API client using hyper + hyperlocal (Unix sockets); boot plan via MMDS
-   - Cloud Hypervisor backend: cold boot + container run, snapshot/restore/clone via `--restore` + in-process UFFD; boot plan via vsock (no MMDS)
+   - Cloud Hypervisor backend: cold boot + container run, snapshot/restore/clone via `--restore` with the snapshot's memory file mapped copy-on-write (`memory_restore_mode=copyonwrite`); boot plan via vsock (no MMDS). Built from the commit `[cloud_hypervisor]` pins: upstream main with one patch on a branch of ejc3/cloud-hypervisor, which stops the guest's counter across a pause in place on arm64 (#2173)
    - Dual networking modes: bridged (iptables) + rootless (pasta)
    - Storage layer with btrfs CoW disk management
    - VM state persistence
@@ -3099,7 +3562,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 - Port forwarding via pasta CLI flags (-t/-u)
 - The holder builds every link over netlink in one `build` request from fcvm (`netns_agent::build`, `src/network/rtnl.rs`); both TAPs are persistent, so the VMM and pasta attach to devices that exist. The bridge takes four netlink requests (create, MTU and `addrgenmode none` while it is down, up after its ports have joined, address) and each TAP one
 - IPv6 supported with `--enable-ipv6` and native DNS proxying
-- `fcvm netpool serve --slots N` (`src/netpool/`) keeps N such namespaces and lends each to one restored clone at a time. The lease is the clone's connection to the pool, which the VMM inherits; the pool resets a returned namespace, checks it against the fingerprint taken at build (`src/network/fingerprint.rs`) and destroys one that differs. A pooled namespace's TAP is attached once, by its holder, and the VMM uses it through the queue it inherits (`NetworkConfig::tap_fd`, Firecracker's `host_dev_fd`): nothing may attach to a pooled TAP by name, and a VMM that takes no queue (Cloud Hypervisor, a Firecracker without `tap-fd` in its version) is never pooled. A clone with a published port, a cold boot and a clone with no pool build their own. A pooled clone's `holder_pid` is the pool's process: never signal it from a clone
+- `fcvm netpool serve --slots N` (`src/netpool/`) keeps N such namespaces and lends each to one restored clone at a time. The lease is the clone's connection to the pool, which the VMM inherits; the pool resets a returned namespace, checks it against the fingerprint taken at build (`src/network/fingerprint.rs`) and destroys one that differs. When the host changes under it (IPv6 address, resolver file, invoking user), the first claim for the new key makes it destroy its namespaces and build for the host as it is now; a stopping pool destroys them in batches within `--stop-budget-secs` (30 s by default). A pooled namespace's TAP is attached once, by its holder, and the VMM uses it through the queue it inherits (`NetworkConfig::tap_fd`, Firecracker's `host_dev_fd`): nothing may attach to a pooled TAP by name, and a VMM that takes no queue (Cloud Hypervisor, a Firecracker without `tap-fd` in its version) is never pooled. A clone with a published port, a cold boot and a clone with no pool build their own. A pooled clone's `holder_pid` is the pool's process: never signal it from a clone
 
 **Routed Architecture** (`src/network/routed.rs`):
 - veth pair connects VM namespace to host with native IPv6 kernel routing (no userspace proxy)
@@ -3119,6 +3582,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 
 **Loopback IP Allocation** (`src/state/manager.rs`):
 - Leased host-wide with an abstract Unix socket (`fcvm-loopback-<address>`), which exactly one process wins and the kernel releases when that process dies, so VMs of other data directories and other users skip it (#1882)
+- The lease writes no state of its own, so a start writes its state five times, not six. A start leases before its name claim (`lease_loopback_ip_for_claim`), and the claim's write, the VM's first state, carries the address: a restore's published port listens on it before the restore writes the state again, and a VM is never listed without the address its ports are on. Until the claim has written the state the lease's guard gives the address back (a refused name, a dropped start); after it `delete_state` does
 - The search starts at an address picked from the vm_id (127.0.0.2 to 127.0.255.254), so it takes no lock and reads no other VM's state
 
 ### btrfs CoW Reflinks
@@ -3128,9 +3592,10 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 **Architecture:**
 - All data under `/mnt/fcvm-btrfs/` — native btrfs used directly if host is btrfs, otherwise a loopback image is created (size from `paths.btrfs_size` in rootfs-config.toml, default 60G)
 - Base rootfs: `/mnt/fcvm-btrfs/rootfs/layer2-{sha}.raw` (~10GB raw disk with Ubuntu 24.04 + Podman)
-- VM disks: `/mnt/fcvm-btrfs/vm-disks/{vm_id}/disks/rootfs.raw` (sparse, expanded per `--rootfs-size`)
+- VM disks: `/mnt/fcvm-btrfs/vm-disks/{bucket}/{vm_id}/disks/rootfs.raw` (sparse, expanded per `--rootfs-size`), in the VM's disk directory; its sockets are in its runtime directory on tmpfs (`<runtime_dir>/vm/<16 hex digits of the id>`)
 - A snapshot keeps its disks (`disk.raw` and the extra disks) in `snapshots/{tag}/disk/`, a btrfs subvolume, and a
-  clone's `disks/` directory is one `btrfs subvolume snapshot` of it with the disk renamed to `rootfs.raw`. A reflink
+  clone's `disks/` directory is one subvolume snapshot of it with the disk renamed to `rootfs.raw`, made in fcvm's own
+  process with `BTRFS_IOC_SNAP_CREATE_V2` (`snapshot_subvolume`; a start forks and execs no `btrfs` tool). A reflink
   copy of the disk is O(extents): 9 to 11 s per clone on a 154 GB www root disk with 860,177 extents, 11 of a 25 s
   restore ACK (2026-10-15); the subvolume snapshot costs one transaction commit whatever the extent count: 20 to 60 ms
   on a quiet host, 0.2 to 1.0 s on a shared devserver at load 14 to 46. The disks sit in their own
@@ -3139,26 +3604,29 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   extent (2.57 s for a 128 GiB memory image of 2,969,599 extents). Where the store cannot make a subvolume (not
   btrfs, or btrfs behind a FUSE map in a nested guest) `disk/` is an ordinary directory and the clone reflinks the
   disk as before, and so does an unprivileged clone of a snapshot another user made (a snapshot keeps every inode's
-  owner, so it would get a disk it cannot write or remove). A disk of at most 4096 extents (`REFLINK_MAX_EXTENTS`,
-  counted with FIEMAP) is reflinked while one of the snapshot's 8 reflink slots (`REFLINK_SLOTS`: `flock`ed
-  `reflink-slot-N.lock` files beside `disk/`, taken without waiting and freed by the kernel when the clone's process
-  exits) is free, and takes the subvolume snapshot when all 8 are held. Both costs are measured: the subvolume
-  snapshot's commit, and the parent directory lock it holds through the commit, took 193 ms p50 and 1.8 s p99 with
-  four restores and four snapshots at once on a fleet host, against 17 ms and 192 ms for a reflink of a 684-extent
-  disk; but every clone of a snapshot reflinks the same source file and btrfs holds that inode's lock for the whole
-  reflink, so reflinks of one snapshot run one at a time, 4.6 ms each for an 871-extent disk, about 240 per second
-  at any concurrency. With 8 queued the last waits about 8 x 4.6 = 37 ms, under the subvolume median, and the fleet
-  relaunches 8 tiles of one snapshot at once, which stay on reflinks; deeper queues take subvolume snapshots, which
-  share no lock. On the disk piece (bench/start-rate/pieces RESULTS.md, c8g.metal-48xl, stock kernel 7.0.0-1013-aws,
-  none held), clones per second at C=1, 8, 128 and 512 were 286, 237, 1263 to 1689 and 1641 to 1977 with the slots,
-  against 286, 236, 235 and 256 for reflinks only and 128 to 140, 561 to 640, 1287 to 1316 and 1779 to 1943 for
-  subvolume snapshots only. The C=8 reflink p50 there was 47 ms, not the 37 ms the arithmetic gives. `rm -rf` removes
+  owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
+  disk included, and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
+  create runs on the store, a clone of disks of at most `REFLINK_MAX_EXTENTS` extents reflinks, holding one of the
+  store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301), into a plain directory, since creating an empty
+  subvolume waits on the same commit (#2338). The snapshot ends in a transaction commit, and
+  that commit waits out what the create has dirtied: in `potatobench burst` at 8 wakes beside 8 sleeps (7.3.6-fcvm,
+  three local NVMe disks in btrfs RAID0) the clone's disk step took 17 to 21 ms at the median and 55 to 62 ms at
+  p90 as a subvolume snapshot, 19 and 28 to 30 ms as a reflink, and wakes took p50 140 to 152 ms, p90 233 ms against
+  124 to 125 ms and 163 ms. A create also holds its paused source 70 to 130 ms on that commit when the source's disk
+  directory is a subvolume, against 10 ms for the reflink of a reflinked clone's disk. On fcvm's host kernel (7.3.3-fcvm, one local NVMe device, a standalone microbenchmark of 2000
+  operations, 2026-11-28) reflinks of an 871-extent file ran one after another at 230 to 250 per second at every
+  concurrency from 1 to 512, from one file, 16 reflinked copies or 16 byte copies alike: they serialize on the root of
+  the one subvolume tree the clones land in (`btrfs_lock_root_node < btrfs_insert_replace_extent < btrfs_clone`), and
+  unlinking reflinked files queues on the same tree (150 to 300 per second). Subvolume snapshots ran at 1,500 per
+  second alone (against 250 for reflinks), 7,000 at 16 at once and 13,800 at 128, because the snapshots that wait
+  together share one commit. Through fcvm at C=512 the 8 clones of 2000 that took a reflink slot, when there were slots, took 4.8 to
+  7.8 s each, the slowest 0.4% of the starts (p99 was 1.6 s). `rm -rf` removes
   subvolumes, so teardown is unchanged, but btrfs reclaims a removed subvolume's space on its cleaner thread after the rmdir returns, where an unlinked reflink
   freed its space at once; `df` right after many clone teardowns can read high for a while.
 - Each snapshot directory is a btrfs subvolume too, and a diff snapshot is staged as a subvolume snapshot of its
   parent's directory, keeping only the parent's `memory.bin`, which the diff is then written into
-  (`stage_from_parent_subvolume`). A memory file written by in-place diffs fragments: one written by eight of them
-  held 11,824,233 extents, a reflink of it took 133 s and removing that copy 52 s, while the subvolume snapshot and
+  (`stage_from_parent_subvolume`, by the same ioctl). A memory file written by in-place diffs fragments: one
+  written by eight of them held 11,824,233 extents, a reflink of it took 133 s and removing that copy 52 s, while the subvolume snapshot and
   its delete each finished within a second (2026-10-27). The parent's directory was synced when its own snapshot
   finished, so the flush a subvolume snapshot does first finds little. Snapshot directories are deleted with
   `btrfs subvolume delete` (`remove_snapshot_dir`), which detaches them at once, where `rm -rf` would drop the memory
@@ -3166,6 +3634,41 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   make one) is reflinked as before. An unprivileged user may delete a subvolume only on a filesystem mounted with
   `user_subvol_rm_allowed`; fcvm's own loopback store is mounted with it, and on a btrfs store mounted without it a
   rootless delete falls back to removing the files one by one.
+- **A deleted subvolume is dropped when fcvm deletes it, not at the next 30 s tick** (#2266,
+  `src/storage/cleaner.rs`). The cleaner thread runs when the transaction kthread wakes it, once a commit interval,
+  so every generation a host's snapshot creates deleted in 30 s was dropped in one pass. A dead generation costs the
+  cleaner one data reference drop per extent of its memory file (the diff written into the next generation copied
+  every leaf): 6,008 at the median in `potatobench burst` at 8 wakes and 8 sleeps, about 4 million in 70 trials.
+  The pass held btrfs's metadata reservations at their ceiling for 2 to 4 s, and every restore's `mkdir`, xattr and
+  reflink waited on a reservation ticket behind it, 0.6 to 1.3 s, together. `remove_snapshot_dir` and a VM's teardown
+  (a generation mapped by the VMM is queued only when the VMM exits) count the queued dead subvolumes
+  (`BTRFS_IOC_SUBVOL_SYNC_WAIT`) and, when there are some, ask for a commit (`BTRFS_IOC_START_SYNC`), on whose pass the
+  transaction kthread wakes the cleaner. The request is made by a helper, `fcvm __btrfs-kick` (comm
+  `fcvm-btrfs-kick`), never by the deleting process: the request waits for its transaction to start committing, and
+  one made while the kthread is in a commit of its own waits the kthread's whole 30 s interval. The helper is exec'd
+  (none of the caller's mappings), moves itself to the cgroup its caller left for its VM scope before the exec (the
+  scope's `rmdir` does not meet it), keeps none of the caller's descriptors but the lock, and is reaped by a thread
+  of the caller. At most one is in flight per filesystem and data directory: it holds an exclusive `flock` on
+  `<data_dir>/btrfs-kick-<filesystem uuid>.lock` (0600; the uuid from `BTRFS_IOC_FS_INFO`, which every subvolume
+  shares; a symlink, a non-file or a file of two links at that path is refused, since root hands the file to the
+  store's owner), and a caller that finds it held asks nothing. Only the fcvm binary starts it (`cleaner::enable`),
+  not a library caller, and not with `FCVM_CGROUP_PARENT=none`: a harness that placed fcvm removes its cgroup once
+  fcvm exits, and the helper would still be in it. It holds two descriptors on the store until it exits, so an `umount` of the store within one
+  commit interval of a deletion can fail with EBUSY. The stray-VM checks (`scripts/lib/vm-evidence.sh`,
+  `bench/chromium/corpus_mem.py`) leave it out. Made in the deleting process (#2277), teardowns waited 30.0 s in
+  `btrfs_commit_transaction_async < btrfs_ioctl_start_sync`, and a bulk `snapshots prune --all` of 447 snapshots ran
+  over 86 minutes on CI (#2307). Remounting the store with `commit=1` (a commit and a cleaner pass every
+  second) measured worse: p50 142 ms and p99 354 ms, against 130 and 172 on the default in the same session.
+- Each write into an in-place diff's memory file costs about the same whatever its length (0.2 to 0.4 ms on a
+  file shared with its parent), so the save time follows the number of writes, and a diff of a 128 GiB guest is
+  millions of runs of one or two pages. The Firecracker fork therefore writes clean gaps of up to 4 pages with the
+  runs around them (in a userfaultfd-restored VM every clean page; elsewhere only pages the VM has mapped or, for
+  file-backed memory, pages in the page cache). Measured on the v1.17.0-based pin and not repeated since: one
+  15.7 GB diff of 2,025,511 runs, replayed into a copy of its parent's memory file, took 810 s as written and
+  302 s bridged (839,660 writes, 25.5 GB), and a paused guest compared page by page with the file its diff wrote
+  matched in all 3,608,512 mapped pages. In a userfaultfd-restored VM a bridged page the guest never touched is
+  read through the memory server, so in copy mode it becomes private to the paused VM, and a save inside the
+  clone's recording window adds it to the snapshot's working set, which later clones then replay.
 - A snapshot's memory file is nodatacow (`chattr +C`, `create_memory_file_nodatacow`), so it is stored
   uncompressed even on a store mounted with `compress-force`: btrfs compresses only copy-on-write data. A
   compressed memory file makes every scattered 4 KiB read decompress its whole 128 KiB extent; replaying a
@@ -3347,10 +3850,32 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     minor fault is resolved with `UFFDIO_CONTINUE`, which maps the shared page
     read-only. Clean pages have one physical copy across all clones; a page a clone
     writes becomes private to it.
-  - Copy mode answers demand faults on fault workers (`FCVM_UFFD_FAULT_WORKERS`, default
-    16 per clone, 0 for none; #1050). The handler reads events up to 64 at a time with one
-    `read()` and decides each fault's answer; a free worker reads the source page, which is
-    where a page that is not in the host page cache waits on the disk, and fills it. A read
+  - Copy mode answers demand faults on fault workers (`FCVM_UFFD_FAULT_WORKERS`, 0 for
+    none; #1050): one pool per memory server, started when its first copy-mode clone
+    connects and shared by every clone, the host's core count (at least 16, at most 256) by
+    default. Each clone queues on a lane of its own (its userfaultfd, its gate, where its
+    returns go), and a clone that ends stops its lane, waits for the fills a worker is in, and
+    leaves its queued faults to be skipped unread. Sixteen threads started and joined for
+    every clone cost the serve its `mmap_lock` and the host's `tasklist_lock` with hundreds
+    of clones restoring at once. The handler reads events up to 64 at a time with one
+    `read()` and decides each fault's answer. A fault whose answer is the snapshot's bytes,
+    whose source page is in the host page cache (one `mincore`), and whose read held at most
+    4 events (`HANDLER_COPY_MAX_READ`) is copied on the handler: handing it over cost more
+    than the copy. That needs `mincore` to answer for the memory file, which it does only
+    when the server owns the file, may write it, or is root (`may_ask_residency`); for
+    another user's snapshot it reports every page cached, so there every fault is handed
+    over. A burst of 2000 one-vCPU clones at 512 ran at 61 to 63 clones/s with every
+    fault handed over and 153 to 157 with cached faults copied on the handler, and none of
+    its reads held more than 4 events. From a larger read a cached fault goes to a worker, so
+    a guest with many faulting vCPUs has its copies made in parallel. With every cached fault
+    copied on the handler, a 32-vCPU guest faulting 6.5 M pages from an evicted memory file
+    queued 3.29 M copies behind it, 97 percent from reads of 9 to 32 events, and took 17.3
+    to 19.1 s against 14.1 to 15.1 s with every fault handed over; with the read-size limit
+    it took 14.3 to 15.8 s against 14.5 to 14.9 s (another session). Each clone's exit
+    logs a `fault routing` line: the faults copied on the handler, the faults handed to a
+    worker, and every fault, each by the size of the read that returned it. Every other
+    fault a free worker answers: it reads the source page, which is where a page that is
+    not in the host page cache waits on the disk, and fills it. A read
     held up by the disk holds up one worker instead of every fault behind it, and the
     copies run on several threads. A worker takes the replay gate from its generation check
     through one fill, after the source read, so a REMOVE read after the answer was decided
@@ -3423,23 +3948,28 @@ separately.
   `FCVM_UFFD_PREFETCH_RECORD_WINDOW`; 0 records nothing; issue #858). Later faults are
   served but not recorded. Only a few clones record (#955; before, every clone's window was
   unioned in, so the set grew with every clone of a snapshot): at most
-  `RECORDING_CLONES` (4) clones of a server record at once, and a set whose sidecar counts
-  four complete recordings is frozen. A recording is complete when its window closed and it
-  saw a page; a clone killed before then, or one that never faulted, merges what it saw and
-  gives its slot to the next clone. The sidecar carries the count (format version 3: a v2
-  sidecar is dropped and re-recorded on upgrade, and an older serve sharing the snapshot
-  rewrites v2 over it, which loses the hint and corrupts nothing). Each publication adds the
-  server's unpublished complete recordings to the count on disk, so servers that record at
-  once sum their counts, and a serve per restore (the implicit server of `snapshot run
-  --snapshot`) freezes the set at the fourth complete restore, not the first. When one wave
-  of overlapping restores passes four together, that wave's union is kept and the count
-  stops at four. A publication the busy sidecar skipped is retried on the fault handler's
-  10 s progress tick, when the clone exits, and once more at shutdown, after the stopping
-  server's writer has drained. The server logs `froze the recorded working set` once; to
-  re-record, stop the serve, delete the sidecar and start it again. A recording clone's
+  `RECORDING_CLONES` (4) clones of a server record at once, and each of the 11 first-touch
+  tiers freezes once four recordings have covered it. A recording covers a bounded tier when
+  its fault service ran with the window open through that tier's upper bound (elapsed
+  fault-service time, not workload success), and covers every tier when its window closed.
+  An empty recording on an empty store does not count; once the store holds pages to replay,
+  a covering recording with zero misses still counts so a complete set freezes at four. The
+  sidecar carries per-tier counts (format version 4: a v3 sidecar is dropped with a warning
+  and re-recorded on upgrade, and a v3 archive imports without a set under the existing
+  version warning; an older serve sharing the snapshot rewrites v3 over it, which loses the
+  hint and corrupts nothing). Under the sidecar flock, each publication checks the freshly
+  read disk copy for frozen tiers, drops granules and stamp moves into any tier already
+  frozen on disk, replaces its local copy of frozen tiers with the disk's, and adds its
+  unpublished per-tier counts capped at four, so servers recording at once sum their counts
+  and a wave passing four together is kept whole per tier. A serve stops admitting recorders
+  once all 11 tiers are frozen. A publication the busy sidecar skipped is retried on the
+  fault handler's 10 s progress tick, when the clone exits, and once more at shutdown, after
+  the stopping server's writer has drained. The server logs `froze the recorded working set`
+  once when every tier freezes; to re-record, stop the serve, delete the sidecar and start
+  it again. A recording clone's
   bitmap is unioned into the serve process's in-memory set when its window closes, while the
   clone keeps running, or when it exits first, and scheduled onto one bounded, coalescing
-  background writer. The writer publishes `<memory.bin>.working-set` beside the snapshot under
+  background writer. The writer publishes `<memory.bin>.working-set` (or `@NAME`, below) beside the snapshot under
   an `flock` + atomic rename, and only writes when the union or the count changed. Persistence is a performance hint: sidecar lock contention skips that
   publication attempt without delaying clone teardown or admission slots; the in-memory union
   remains available for the next request. A stopping server waits up to 10 s for publications
@@ -3453,6 +3983,25 @@ separately.
   rename. Snapshot replacement takes that lock exclusively, so it either finishes before the
   check (the old clone declines to publish) or waits until an active publication completes; it
   cannot land in between.
+- **One set per workload (`--working-set-key NAME`)**: the server cannot tell what a clone will
+  do or how long it will live, so without a key every serve of a snapshot shares one set, and a
+  workload whose clones are held for minutes adds pages that every short clone then replays.
+  Measured on a 256 MiB guest: a set of 8,883 pages grew to 17,249 (recordings 4, frozen) after
+  1,000 long-held clones, 7,082 of the added pages first touched after 2 s (clusters at 2.8 to
+  2.9 s and about 91.8 s), and the 1 s clones replaying it at 500 starts/s went into direct
+  reclaim (329 healthy/s, an OOM kill, 0.50 CPU-s per start against 0.17).
+  `snapshot serve --working-set-key NAME` (`FCVM_UFFD_WORKING_SET_KEY`, also the only way to
+  key the implicit server inside `snapshot run`) records and replays `memory.bin.working-set@NAME`
+  with its own `.lock`, under the same image key, generation lock, flock protocol, freeze count,
+  byte cap and warm-up as the unkeyed set. NAME is `[a-z0-9][a-z0-9-]{0,62}`; anything else
+  refuses the serve (or fails the restore at setup). A new key starts empty and is not seeded
+  from the unkeyed set: its first clones demand-fault and record. Without a key the files and
+  behaviour are what they were, including the growth above. Keyed sets are host-local: `snapshot
+  export` leaves them behind like lock files, and `--inherit-working-set`, import, `podman
+  prepare`'s recording and `snapshot create`'s probe use the unkeyed set only. The serve's
+  working-set log lines carry `working_set_key` (`(none)` when unkeyed). Per-tier freezing
+  applies inside each key, so a short-lived workload freezes the early tiers its clones cover
+  instead of growing its own sidecar indefinitely.
 - **First-touch order**: each recorded granule also keeps when it was first touched, in tenths
   of a second after its clone's handshake (`FirstTouch`, 2 bytes per granule; the sidecar is
   format version 2, and a version 1 file is dropped and re-recorded). Merging keeps the earlier
@@ -3471,8 +4020,9 @@ separately.
   call it makes itself, so a demand fault waits behind at most one of the handler's calls.
   Replay yields to the runtime once per batch (one 2 MiB chunk, or 32 populate calls when the
   runs are small), because a yield after every small copy cost more than the copy. In copy
-  mode the copies of plain runs go to worker threads (`--uffd-replay-threads`,
-  `FCVM_UFFD_REPLAY_THREADS`, default 8 or the host's core count if lower): a large guest's
+  mode the copies of plain runs go to the server's replay pool (`--uffd-replay-threads`,
+  `FCVM_UFFD_REPLAY_THREADS`; `snapshot serve` defaults to the host's core count up to 64, a
+  restore's implicit server to 8 or the core count if lower): a large guest's
   set is millions of runs a few pages long (one 128 GiB guest: 2.36 M pages in 1.00 M runs,
   and merging runs across gaps of up to 4 pages would have cost 39 percent more pages), so
   replay is bound by `UFFDIO_COPY` calls, about 15 us each, and one thread took 15.3 s for
@@ -3482,7 +4032,17 @@ separately.
   their last outcomes; the workers' copies run beside the handler's fault service, never ahead
   of it in the queue. A job is a batch of up to 64 runs, or one 2 MiB chunk of bytes, through
   a bounded queue: one queue slot, one wake of the handler and one outcome per batch, not per
-  run. Each worker has its own handle on the clone's userfaultfd. A copy the kernel refuses
+  run. The pool is started once, when the server's first clone replays, and every clone
+  copies on it through a lane of its own: the lane holds the clone's queue (the pool's
+  threads times 4 jobs), a duplicate of its userfaultfd and its gate, and the pool's threads
+  take jobs from the lanes round-robin, so a clone that queues one job waits behind one job
+  of each other clone, not behind their whole sets. Starting eight threads per clone cost the
+  serve 1035 ms of lock wait per clone (`mmap_lock` for the threads' stacks, `tasklist_lock`
+  for their creation and exit) with 512 clones restoring at once. A clone whose replay ends,
+  finished or not, takes its lane out of the pool with its queued jobs, and a thread inside
+  one of its jobs stops at its next copy; a thread that finds a clone's VMM gone reports it on
+  that clone's lane and keeps serving, and a job that panics is reported refused. A copy the
+  kernel refuses
   while a REMOVE is queued and unread is retried a millisecond apart until it lands or the
   generation moves; if the retries do not clear the refusal within 2 s, the rest of the job
   falls back to demand paging. A clone on 2 MiB hugetlb pages copies one page per piece,
@@ -3492,30 +4052,47 @@ separately.
   under, the handler moves the generation when it records a REMOVE, a worker checks it before
   each copy, and a stale job goes back to the handler, which plans it again against the
   given-back pages, as it does with a job it still held when the generation moved. The check
-  and the copy are kept apart from the read by a spin gate (`ReplayGate`): the handler holds
+  and the copy are kept apart from the read by a futex-backed gate (`ReplayGate`): the handler holds
   it across each event read and waits for the copies in flight first, a worker holds it from
   its check through one copy (at most 64 KiB on 4 KiB pages, one page on 2 MiB hugetlb
-  pages), and a worker that finds the handler reading waits for the read. The handler takes the gate only when the queue is readable (one `poll`
-  before each chunk it plans), because a read-write lock taken for every read, the empty ones
-  included, made eight threads slower than one (replay 16.5 s against 14.3 s on that set).
-  The spin itself costs about 1.5 s of replay against no exclusion (6.4 to 6.9 s against
-  5.1 s); beginning the read and planning runs while the copies in flight finished measured
-  the same (6.3 to 6.6 s), so the handler spins. The runs of a planned range come out of a
+  pages), and a worker that finds the handler reading parks until the read ends. The uncontended
+  fast path is one atomic CAS with zero syscalls; contended callers park on separate reader and
+  copier bitsets (`FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`, private) instead of spinning across
+  blocking `UFFDIO_COPY` / `read_events` syscalls or preemptions (spinning burned 25 to 28 CPU-ms
+  per start at 700 to 775 starts/s on 192 cores). The handler takes the gate only when the queue is
+  readable (one `poll` before each chunk it plans). The runs of a planned range come out of a
   cursor (`PlainRuns`) one at a time, so a dense 128 GiB set, 2 M runs of 64 KiB, costs the
   fault server no list. A
-  pool that cannot start, or whose threads have all exited, means the handler copies alone,
-  as it does in minor mode. The runs of a job that a REMOVE read while the workers are finished turned
+  pool that cannot start means the handler copies alone, as it does in minor mode, and the
+  next clone tries to start it again. The runs of a job that a REMOVE read while the workers are finished turned
   stale are left to demand paging, as a refused copy's are. The replay line carries `replay_threads`, `worker_jobs`,
   `worker_runs`, `worker_populated_mib` and `worker_jobs_replanned`. Every recorded run is
   planned. The plan is an iterator over the recorded bitmap, so planning costs no memory, its
   work is bounded by the image size, and no cap drops part of a large guest's set when it
   fragments into millions of runs. A recorded page the clone's balloon has given back
-  by the time replay reaches it is stepped over. In copy mode a run of recorded pages
-  that are holes in the memory file is mapped to the kernel's shared zero page with one
+  by the time replay reaches it is stepped over. In copy mode a recorded page that is a
+  hole in the memory file is filled with zeros without reading the file. A hole the
+  snapshot generation's write set names (`storage::write_set`: the pages a clone writes
+  soon after restore) gets a private copy of zeros. `snapshot create` records both sets
+  for a cold snapshot with one probe clone, restored through a copy-mode server that
+  records the working set and tracks the clone's writes with userfaultfd write-protection
+  (`uffd::WriteTracker`); write-protection is registered for that probe only. Any
+  other recorded hole is mapped to the kernel's shared zero page with one
   `UFFDIO_ZEROPAGE`, as a read fault on a hole is, so a replaying clone holds no memory
-  for zeros it only reads and a later write is the kernel's own copy-on-write. An NV2
-  clone, and hugetlb memory, get private copies of zeros instead. `hole_zero_filled_pages`
-  on the replay line counts them (also in `prefetched_pages`), `hole_map_at_start` says
+  for zeros it only reads. A write to the zero page is a copy-on-write fault, and on arm64
+  its MMU-notifier invalidate unmaps the page from stage 2 and flushes the VM's TLB, in the
+  vCPU or in the VMM thread whose block read lands there. Replaying one recorded set of a
+  256 MiB guest at 2000 clones, 512 at once, on a c9gd.metal-48xl with main's host kernel,
+  in two rounds, with the zero page for every hole: 717 and 756 clones a second, 0.202 and
+  0.180 CPU-s a start. With the write set's holes private: 886 and 908 a second, 0.157 and
+  0.144 CPU-s, and 9,550 and 9,292 private pages a clone against 9,554 and 9,311; the set
+  named 208 of the 231 and 122 of the 135 holes a clone wrote. A generation with no write
+  set (one from before the create's probe, or one whose create recorded none) gives every
+  recorded hole the zero page. An NV2 clone, and hugetlb memory, get private copies of zeros
+  for every hole.
+  `hole_zero_filled_pages` on the replay line counts the recorded holes filled with zeros
+  either way (also in `prefetched_pages`), `hole_written_private_pages` those of them the
+  write set named, given private zeros, `hole_map_at_start` says
   whether the hole map was published when replay started (before it is, a recorded hole
   is replayed from the file), and the faults on holes are `hole_zero_filled` on the `VM
   exited` line. In minor mode on shmem the backing memfd
@@ -3644,34 +4221,12 @@ separately.
   `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled.
 - **Replay trades memory for latency.** A replaying clone materialises the recorded set at
   restore instead of faulting it in as it runs. The set is a union over the recording
-  windows of a generation's first few clones (above). With three waves of 1000 rootless
-  nginx clones per snapshot at C=128, each held 330 s, past the 300 s window (256 MiB
-  guests; m8gd.metal-24xl, Ubuntu's 7.0.0-1018-aws, btrfs on NVMe RAID0; one snapshot per
-  arm, #2056), the set held 68 MiB with every clone's window unioned and 66 MiB with the
-  bound, and wave 3's private memory was 68.5 and 69.9 MiB per clone. With the guest's
-  120 s boot burst gone (#2052) these clones' windows record the same pages, so on this
-  workload the bound changes nothing; it bounds growth where windows differ. Where they
-  differ it holds the set. Seven clones in turn, one run per arm, each reading a different
-  128 MiB of an 896 MiB tmpfs file that the snapshot of a 2 GiB alpine guest holds, inside a
-  60 s window, the seventh repeating the first's 128 MiB (c8gd.metal-24xl, Ubuntu's
-  7.0.0-1018-aws, btrfs on NVMe RAID0; private memory is the clone's Firecracker
-  `Anonymous` after its read):
-
-  | clone | set after it, MiB (all windows / bound) | clone private memory, MiB (all windows / bound) |
-  |---|---|---|
-  | 1 | 316 / 321 | 182 / 174 |
-  | 2 | 455 / 456 | 393 / 381 |
-  | 3 | 586 / 587 | 530 / 512 |
-  | 4 | 721 / 718 | 662 / 643 |
-  | 5 | 851 / 718 | 792 / 774 |
-  | 6 | 982 / 718 | 923 / 776 |
-  | 7, as 1 | 982 / 718 | 923 / 645 |
-
-  The repeat clone was no slower with the bound (all windows first, then the bound): 877
-  and 1,216 demand faults, replay 59 and 43 ms, restore acknowledged in 52 and 44 ms. In copy
-  mode every replayed page is a private copy, so a clone also holds pages it would never have
-  touched, including a clone that is created and destroyed at once (#955, #956). Turn replay
-  off for workloads that spawn many clones which never run, or
+  windows of a generation's first few clones (above). With the guest's 120 s boot burst gone
+  (#2052), clones of one workload record the same pages, so there the bound changes nothing;
+  it bounds the set's growth where the clones' windows differ, and there it holds the set.
+  In copy mode every replayed page is a private copy, so a clone also holds pages it would
+  never have touched, including a clone that is created and destroyed at once (#955, #956).
+  Turn replay off for workloads that spawn many clones which never run, or
   bound what each clone replays with `--uffd-prefetch-max-mib` (`FCVM_UFFD_PREFETCH_MAX_MIB`
   for the implicit server): replay stops planning once it has passed that much of the set,
   and the rest faults on demand (#955). Unbounded by default.
@@ -3895,13 +4450,27 @@ assets_dir (default: /mnt/fcvm-btrfs)
 └── cache/                        # Downloaded cloud images
 
 data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
-├── vm-disks/{vm_id}/disks/       # CoW reflink copies per VM
-├── state/vms/<b>/{vm_id}.json    # VM state files, in buckets
-├── reclaim/{euid}/{id}.json       # what a live fcvm made on the host; the next launch reclaims a dead one's (src/reclaim.rs)
+├── vm-disks/{bucket}/{vm_id}/    # a VM's disk directory, paths::vm_disk_dir (bucket: first byte of sha256(vm_id), two hex digits)
+│   ├── disks/                    # CoW reflink copies or a subvolume snapshot, extra disks, --disk-dir images
+│   ├── disk-dir-staging/         # a --disk-dir copy while its image is built
+│   ├── ch-restore/               # a Cloud Hypervisor clone's copy of its snapshot's files
+│   └── firecracker.log, ch-console.log, container.log  # Firecracker's log at Debug and Cloud Hypervisor's, the CH console, a prepare's output
+├── state/{layout,runtime}        # which runtime directory holds this store's VM states
+├── reclaim/{euid}/<b>/{id}.json   # what a live fcvm made on the host, in buckets; a dead one's is reclaimed by the first launch 1 s or more after the last sweep began, or the next setup, snapshot import or export (src/reclaim.rs)
 ├── pmem/{sha}.img                # --pmem copies, one per image content and owner, read-only
 ├── pmem/{sha}.source             # symlink from an image's path and file identity to its copy
 └── snapshots/{name}/             # Firecracker snapshots
     └── disk/                     # the snapshot's disks, a btrfs subvolume (clones snapshot it)
+
+runtime_dir (/run/fcvm-<uid>/<key of data_dir>/boot-<boot>, or <data_dir>/run/boot-<boot>)
+├── store                         # the data directory this serves, and the binding's id
+├── state/vms/<bb>/{vm_id}.json   # VM state files, in 256 buckets
+├── vm/<16 hex digits of vm_id>/  # a VM's runtime directory, paths::vm_runtime_dir: firecracker.sock,
+│                                 # vsock.sock and vsock.sock_<port>, pasta.pid, container-ready,
+│                                 # container-exit, the memory server's socket and failure note, rdp/,
+│                                 # snapshot.lock (the per-VM snapshot lock), and Firecracker's
+│                                 # firecracker.log below Debug, held to its last 1 MiB
+└── netpool/<user>/               # the namespace pool's socket and lock
 ```
 
 ## Key Learnings

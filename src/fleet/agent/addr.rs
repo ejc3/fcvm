@@ -8,6 +8,9 @@ use std::net::Ipv6Addr;
 
 /// Potato players' addresses start here in the host's prefix.
 pub const PLAYER_BASE: u128 = 0x1000;
+/// Starts mode's host TLS listener address offset in the host's prefix (`<prefix>::2000`),
+/// clear of the aggregator (`::1`), slots (`::2..`), and potato players (`::1000..`).
+pub const STARTS_HOST_OFFSET: u128 = 0x2000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefix {
@@ -40,6 +43,15 @@ impl Prefix {
     /// fcvm never gives a VM.
     pub fn aggregator_address(&self) -> Ipv6Addr {
         Ipv6Addr::from(self.base | 1)
+    }
+
+    /// Starts mode's host TLS listener address (`<prefix>::2000`), clear of slots and potato.
+    pub fn starts_address(&self) -> Result<Ipv6Addr> {
+        let host_bits = 128 - u32::from(self.len);
+        if host_bits < 128 && STARTS_HOST_OFFSET >> host_bits != 0 {
+            bail!("{self} has no address for Starts mode");
+        }
+        Ok(Ipv6Addr::from(self.base | STARTS_HOST_OFFSET))
     }
 
     /// The address of potato player `n` (potato mode): `<prefix>::<0x1000 + n>`, clear of

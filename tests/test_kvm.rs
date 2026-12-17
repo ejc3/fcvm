@@ -60,21 +60,6 @@ impl ImageCacheMount {
     }
 }
 
-/// Resolve the same active fcvm config directory used by the test wrapper.
-/// L1 runs its nested fcvm process as root, so callers mount this directory at
-/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
-fn active_fcvm_config_dir() -> std::path::PathBuf {
-    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
-        std::path::PathBuf::from(config_dir).join("fcvm")
-    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        std::path::PathBuf::from(config_home).join("fcvm")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        std::path::PathBuf::from(home).join(".config/fcvm")
-    } else {
-        std::path::PathBuf::from("/tmp/fcvm-config")
-    }
-}
-
 #[tokio::test]
 async fn test_kvm_available_in_vm() -> Result<()> {
     println!("\nNested KVM test");
@@ -236,6 +221,239 @@ async fn test_kvm_available_in_vm() -> Result<()> {
     Ok(())
 }
 
+/// The PPI numbers of a device tree timer node's `interrupts` property, from
+/// `od -An -v -tu1` of it: big-endian cells in threes (type, number, flags).
+#[cfg(target_arch = "aarch64")]
+fn timer_interrupt_ppis(od_output: &str) -> Result<Vec<u32>> {
+    let bytes = od_output
+        .split_whitespace()
+        .map(|byte| {
+            byte.parse::<u8>()
+                .with_context(|| format!("od byte {byte:?}"))
+        })
+        .collect::<Result<Vec<u8>>>()?;
+    anyhow::ensure!(
+        !bytes.is_empty() && bytes.len() % 12 == 0,
+        "the timer node's interrupts property is {} bytes, not a list of 12-byte entries",
+        bytes.len()
+    );
+    bytes
+        .chunks(12)
+        .map(|entry| {
+            let cell =
+                |i: usize| u32::from_be_bytes([entry[i], entry[i + 1], entry[i + 2], entry[i + 3]]);
+            anyhow::ensure!(cell(0) == 1, "interrupt type {} is not a PPI", cell(0));
+            Ok(cell(4))
+        })
+        .collect()
+}
+
+/// The GIC interrupt number of the `arch_timer` line in `/proc/interrupts`.
+#[cfg(target_arch = "aarch64")]
+fn arch_timer_intid(proc_interrupts: &str) -> Result<u32> {
+    let line = proc_interrupts
+        .lines()
+        .find(|line| line.split_whitespace().last() == Some("arch_timer"))
+        .context("no arch_timer line in /proc/interrupts")?;
+    let mut words = line
+        .split_whitespace()
+        .skip_while(|word| !word.starts_with("GIC"));
+    words
+        .next()
+        .with_context(|| format!("no GIC column in {line:?}"))?;
+    words
+        .next()
+        .with_context(|| format!("no interrupt number after the GIC column in {line:?}"))?
+        .parse()
+        .with_context(|| format!("interrupt number in {line:?}"))
+}
+
+/// A guest that has EL2 must be told the interrupt of the EL2 virtual timer.
+///
+/// A kernel that boots at EL2 with VHE keeps time on the EL2 virtual timer when its
+/// device tree lists that timer's interrupt as the fifth of the timer node (PPI 12,
+/// INTID 28, KVM's default for it). Without it the kernel prints
+/// "arch_timer: [Firmware Bug]: VHE-capable CPU without EL2 virtual timer interrupt"
+/// and falls back to the EL2 physical timer (PPI 10, INTID 26). Firecracker listed four
+/// interrupts for every guest, so every guest of the nested profile ran on that
+/// fallback, and so did the guests it started. On it the kernel keeps time on the
+/// physical counter while its vDSO reads the virtual one, which is what let a wrong
+/// counter offset turn into #2246's clock, and `test_nested_l3` took 276.7 s from L2's
+/// marker to L3's against 202.5 s with the interrupt listed (.claude/CLAUDE.md, "Why the
+/// kernel and the vDSO read different counters at all").
+///
+/// The name avoids "nested" so the CI root lane's filter keeps the test: it boots one
+/// guest and starts nothing inside it.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt() -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names("el2-timer");
+    let (mut child, fcvm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning fcvm podman run with the nested profile")?;
+    if let Err(e) = common::poll_health(&mut child, 180).await {
+        let _ = child.kill().await;
+        return Err(e.context("VM failed to become healthy"));
+    }
+
+    let checks = async {
+        let property = common::exec_in_vm(
+            fcvm_pid,
+            &[
+                "/usr/bin/od",
+                "-An",
+                "-v",
+                "-tu1",
+                "/sys/firmware/devicetree/base/timer/interrupts",
+            ],
+        )
+        .await
+        .context("reading the timer node's interrupts property in the guest")?;
+        let ppis = timer_interrupt_ppis(&property)?;
+        anyhow::ensure!(
+            ppis == [13, 14, 11, 10, 12],
+            "the guest's timer node lists PPIs {ppis:?}; a guest with EL2 needs the EL2 virtual \
+             timer's PPI 12 after the four every guest gets (13, 14, 11, 10)"
+        );
+
+        let interrupts = common::exec_in_vm(fcvm_pid, &["/usr/bin/cat", "/proc/interrupts"])
+            .await
+            .context("reading /proc/interrupts in the guest")?;
+        let intid = arch_timer_intid(&interrupts)?;
+        anyhow::ensure!(
+            intid == 28,
+            "the guest kernel's arch_timer interrupt is INTID {intid}; on the EL2 virtual timer \
+             it is 28 (26 is the EL2 physical timer, the kernel's fallback)"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    checks
+}
+
+/// A pause and a resume with no snapshot between them must leave the guest reachable
+/// over vsock.
+///
+/// Firecracker's vsock device holds back host-to-guest delivery while a
+/// `TRANSPORT_RESET` event it published waits for the guest's acknowledgment. Only a
+/// snapshot's save publishes one. The nested profile's Firecracker armed that wait on
+/// every resume, so after a resume with no save the guest had nothing to acknowledge
+/// and every host-initiated vsock connection, `fcvm exec` included, hung for good
+/// (#2180). fcvm resumes a VM without a save when a snapshot create fails between its
+/// pause and its save.
+///
+/// The name avoids "nested" so the CI root lane's filter keeps the test: it boots one
+/// guest and starts nothing inside it.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_exec_answers_after_a_pause_and_resume_with_no_snapshot() -> Result<()> {
+    // `fcvm exec` answers in milliseconds; a gated vsock device never answers.
+    const EXEC_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(90);
+
+    let (vm_name, _, _, _) = common::unique_names("bare-resume");
+    let (mut child, fcvm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning fcvm podman run with the nested profile")?;
+    if let Err(e) = common::poll_health(&mut child, 180).await {
+        let _ = child.kill().await;
+        return Err(e.context("VM failed to become healthy"));
+    }
+
+    let checks = async {
+        let before = tokio::time::timeout(
+            EXEC_HANG_GUARD,
+            common::exec_in_vm(fcvm_pid, &["/usr/bin/echo", "before"]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("fcvm exec did not answer within {EXEC_HANG_GUARD:?} before the pause")
+        })?
+        .context("fcvm exec before the pause")?;
+        anyhow::ensure!(
+            before.trim() == "before",
+            "exec before the pause printed {before:?}"
+        );
+
+        let client = common::firecracker_client_by_pid(fcvm_pid).await?;
+        client
+            .patch_vm_state(fcvm::firecracker::api::VmState {
+                state: "Paused".to_string(),
+            })
+            .await
+            .context("pausing the VM through the Firecracker API")?;
+        client
+            .patch_vm_state(fcvm::firecracker::api::VmState {
+                state: "Resumed".to_string(),
+            })
+            .await
+            .context("resuming the VM through the Firecracker API")?;
+
+        let after = tokio::time::timeout(
+            EXEC_HANG_GUARD,
+            common::exec_in_vm(fcvm_pid, &["/usr/bin/echo", "after"]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "fcvm exec did not answer within {EXEC_HANG_GUARD:?} after a pause and a resume \
+                 with no snapshot between: the vsock device holds host-to-guest delivery for a \
+                 TRANSPORT_RESET acknowledgment the guest was never asked for (#2180)"
+            )
+        })?
+        .context("fcvm exec after the pause and resume")?;
+        anyhow::ensure!(
+            after.trim() == "after",
+            "exec after the resume printed {after:?}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    checks
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn the_timer_interrupt_parsers_read_what_a_guest_prints() {
+    // A four-interrupt timer node (13, 14, 11, 10), then the fifth (12): type 1, flags 4.
+    let four = "0 0 0 1 0 0 0 13 0 0 0 4 0 0 0 1 0 0 0 14 0 0 0 4\n \
+                0 0 0 1 0 0 0 11 0 0 0 4 0 0 0 1 0 0 0 10 0 0 0 4\n";
+    assert_eq!(timer_interrupt_ppis(four).unwrap(), [13, 14, 11, 10]);
+    let five = format!("{four} 0 0 0 1 0 0 0 12 0 0 0 4\n");
+    assert_eq!(timer_interrupt_ppis(&five).unwrap(), [13, 14, 11, 10, 12]);
+    assert!(timer_interrupt_ppis("0 0 0 1 0 0 0 13\n").is_err());
+    assert!(timer_interrupt_ppis("").is_err());
+
+    let interrupts = "           CPU0       CPU1\n \
+        11:       5210       4873     GICv3  28 Level     arch_timer\n \
+        13:          0          0     GICv3  27 Level     kvm guest vtimer\n";
+    assert_eq!(arch_timer_intid(interrupts).unwrap(), 28);
+    assert!(arch_timer_intid("  9:  1  GICv3  33 Level  uart-pl011\n").is_err());
+}
+
 /// Read one file inside a VM. `Err` carries what the guest said about the
 /// failure, so an unreadable file is distinguishable from an empty one.
 async fn read_file_in_vm(
@@ -312,6 +530,44 @@ async fn assert_l1_dns_is_usable(fcvm_path: &std::path::Path, pid: u32) -> Resul
     }
 }
 
+/// The host's side of a nested run that has not finished: the load, and every thread of
+/// the outer fcvm (whose fuse-pipe server serves L1's map of the store, where L2's disk
+/// is) and of its children (the outer firecracker) with its state and wchan, and the
+/// kernel stack of each thread in D state (#2476).
+fn host_stall_state(outer_pid: u32) -> String {
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = format!("   host loadavg: {}", read("/proc/loadavg".into()));
+    let mut pids = vec![outer_pid];
+    pids.extend(common::children_of(outer_pid));
+    for pid in pids {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        let mut tids: Vec<u32> = tasks
+            .flatten()
+            .filter_map(|t| t.file_name().to_str()?.parse().ok())
+            .collect();
+        tids.sort_unstable();
+        for tid in tids {
+            let base = format!("/proc/{pid}/task/{tid}");
+            let comm = read(format!("{base}/comm"));
+            let stat = read(format!("{base}/stat"));
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("?");
+            let wchan = read(format!("{base}/wchan"));
+            out.push_str(&format!("   {pid}/{tid} {state} {wchan} {}\n", comm.trim()));
+            if state == "D" {
+                for line in read(format!("{base}/stack")).lines() {
+                    out.push_str(&format!("       {line}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Test running fcvm inside an fcvm VM (single level nesting)
 ///
 /// This test:
@@ -338,7 +594,7 @@ async fn test_nested_run_fcvm_inside_vm() -> Result<()> {
 
     let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
     // Mount the active isolated config so inner fcvm uses this exact worktree.
-    let config_dir = active_fcvm_config_dir();
+    let config_dir = common::active_fcvm_config_dir();
     let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
     // Use nginx so health check works (bridged networking does HTTP health check to port 80)
     // Note: firecracker is in /mnt/fcvm-btrfs/bin which is mounted via the btrfs mount
@@ -552,24 +808,85 @@ except OSError as e:
         # owner's lock and undo its resources (#1393).
         NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
         mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+        # The inner run goes in the background so that the state of one that
+        # stalls is taken while it is stalled (#2476): every 120 s, L1's load,
+        # memory, reclaim and pressure counters, pending FUSE requests (L2's
+        # disk is a file on L1's FUSE map of the host store), the state and
+        # wchan of every fcvm and firecracker thread, the kernel stacks of
+        # firecracker's threads and of every thread in D state, and what can
+        # be read in L2 through an exec.
         FCVM_DATA_DIR=$NESTED_DATA timeout 600 fcvm podman run \
             --name inner-test \
             --network bridged \
             --cmd "printf '%s_%s\n' NESTED_SUCCESS INNER_VM_WORKS" \
-            public.ecr.aws/nginx/nginx:alpine >"$inner_log" 2>&1
+            public.ecr.aws/nginx/nginx:alpine >"$inner_log" 2>&1 </dev/null &
+        inner=$!
+        started=$(date +%s)
+        stall_log=/tmp/inner-fcvm-stall.log
+        stall_state() {{
+            echo "=== inner fcvm still running $(( $(date +%s) - started )) s after its start ($(date -u +%T)) ==="
+            echo "--- L1 loadavg: $(cat /proc/loadavg)"
+            grep -E '^(MemTotal|MemFree|MemAvailable|Cached|AnonPages|Dirty|Writeback|WritebackTmp):' /proc/meminfo
+            grep -E '^(pgmajfault|workingset_refault_file|pgsteal_direct|allocstall_normal|oom_kill) ' /proc/vmstat
+            for f in memory io cpu; do echo "pressure $f: $(cat /proc/pressure/$f 2>/dev/null | tr '\n' ' ')"; done
+            echo "--- L1 FUSE connections ---"
+            for c in /sys/fs/fuse/connections/*; do
+                [ -d "$c" ] && echo "$c waiting=$(cat "$c/waiting") max_background=$(cat "$c/max_background")"
+            done
+            echo "--- L1 threads of fcvm and firecracker (pid tid stat wchan time comm) ---"
+            pids=$(ps -eo pid=,comm= | awk '$2 ~ /^(fcvm|firecracker)/ {{print $1}}')
+            for p in $pids; do ps -L -o pid=,tid=,stat=,wchan:32=,time=,comm= -p "$p"; done
+            echo "--- L1 kernel stacks: firecracker's threads, and every thread in D state ---"
+            tids=$(
+                for p in $pids; do
+                    case "$(cat /proc/$p/comm)" in firecracker*) ls /proc/$p/task ;; esac
+                done
+                ps -eLo tid=,stat= | awk '$2 ~ /^D/ {{print $1}}'
+            )
+            for t in $(printf '%s\n' $tids | sort -un); do
+                echo "-- tid $t $(cat /proc/$t/comm 2>/dev/null) wchan=$(cat /proc/$t/wchan 2>/dev/null)"
+                cat /proc/$t/stack 2>/dev/null
+            done
+            inner_fcvm=$(pgrep -P "$inner" -x fcvm)
+            [ -n "$inner_fcvm" ] || return 0
+            echo "--- L2, through fcvm exec (bounded at 30 s) ---"
+            FCVM_DATA_DIR=$NESTED_DATA RUST_LOG=warn timeout 30 fcvm exec --pid "$inner_fcvm" --vm -- sh -c '
+                echo "L2 loadavg: $(cat /proc/loadavg)"
+                grep -E "^(MemTotal|MemAvailable|Cached|AnonPages|Dirty|Writeback):" /proc/meminfo
+                ps -eo pid,stat,wchan:32,etime,comm
+                for p in $(pgrep -x podman) $(pgrep -x conmon) $(ps -eo pid=,stat= | awk "\$2 ~ /^D/ {{print \$1}}"); do
+                    echo "-- pid $p $(cat /proc/$p/comm)"
+                    cat /proc/$p/stack
+                done
+                ss -tnpi'
+            echo "fcvm exec into L2 exited $?"
+        }}
+        (while sleep 120; do stall_state; done) >"$stall_log" 2>&1 </dev/null &
+        watcher=$!
+        wait "$inner"
         rc=$?
+        kill $(pgrep -P "$watcher") "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
         echo "INNER_FCVM_EXIT_CODE=$rc"
-        tail -c 131072 "$inner_log"
+        # The health monitor's line every 3 s fills the tail of a stalled run.
+        grep -v 'health check still failing' "$inner_log" | tail -c 131072
         rm -rf "$NESTED_DATA"
         if [ "$rc" -ne 0 ]; then
             echo "=== L1 dmesg tail ==="
             dmesg | tail -80
         fi
+        # Last, so that the first lines the test prints stay the exit status and
+        # the inner log; the test prints this section on its own.
+        if [ -s "$stall_log" ]; then
+            echo "=== INNER FCVM STALL STATE ==="
+            tail -c 262144 "$stall_log"
+            echo "=== END OF INNER FCVM STALL STATE ==="
+        fi
         exit "$rc"
     "#
     );
 
-    let output = tokio::process::Command::new(&fcvm_path)
+    let exec = tokio::process::Command::new(&fcvm_path)
         .args([
             "exec",
             "--pid",
@@ -582,9 +899,23 @@ except OSError as e:
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .context("running fcvm inside outer VM")?;
+        .output();
+    // While the inner run has not finished, the host's side of it every 120 s, the same
+    // interval as L1's own capture in the script above (#2476).
+    tokio::pin!(exec);
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(120),
+    );
+    let output = loop {
+        tokio::select! {
+            output = &mut exec => break output.context("running fcvm inside outer VM")?,
+            _ = tick.tick() => println!(
+                "   === host state, inner run not finished ===\n{}",
+                host_stall_state(outer_pid)
+            ),
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -592,6 +923,12 @@ except OSError as e:
     println!("   Inner VM output:");
     for line in stdout.lines().take(20) {
         println!("     {}", line);
+    }
+    if let Some(start) = stdout.find("=== INNER FCVM STALL STATE ===") {
+        let end = stdout[start..]
+            .find("=== END OF INNER FCVM STALL STATE ===")
+            .map_or(stdout.len(), |at| start + at);
+        println!("{}", &stdout[start..end]);
     }
     if !stderr.is_empty() {
         println!("   Inner VM stderr (last 10 lines):");
@@ -632,6 +969,26 @@ except OSError as e:
          assertion below would pass without the inner VM running at all. Build the marker \
          in the guest (e.g. printf '%s_%s') instead of inlining it."
     );
+
+    // The marker alone is not a pass: the inner fcvm can print it and then never exit, and
+    // its run ends only at `timeout 600` with 124 (#2476, CI job 149648361470). The L1
+    // script prints the inner fcvm's status on a line of its own, in stdout, where fcvm's
+    // echo of the argv (which holds `=$rc`, not a number) does not go.
+    let inner_exit = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("INNER_FCVM_EXIT_CODE="))
+        .map(str::to_owned);
+    if inner_exit.as_deref() != Some("0") {
+        bail!(
+            "the inner fcvm did not exit 0 (INNER_FCVM_EXIT_CODE={}); its log, L1's dmesg \
+             and the stall capture are in the output above\n\
+             Got stdout: {}\n\
+             Got stderr: {}",
+            inner_exit.as_deref().unwrap_or("<missing>"),
+            stdout,
+            stderr
+        );
+    }
 
     let combined = format!("{}\n{}", stdout, stderr);
     if combined.contains(NESTED_MARKER) {
@@ -718,7 +1075,7 @@ async fn run_nested_chain(total_levels: usize) -> Result<()> {
     let fcvm_path = common::find_fcvm_binary()?;
 
     // Mount the active isolated config into the first nested level.
-    let config_dir = active_fcvm_config_dir();
+    let config_dir = common::active_fcvm_config_dir();
     let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
 
     // Track PIDs for cleanup
@@ -970,7 +1327,8 @@ async fn test_nested_l2_fuse() -> Result<()> {
         BenchmarkMode::None,
         ImageCacheMount::Fuse,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L1→L2 nesting with image cache via NFS (--nfs)
@@ -984,7 +1342,8 @@ async fn test_nested_l2_nfs() -> Result<()> {
         BenchmarkMode::None,
         ImageCacheMount::Nfs,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L1→L2 nesting with standard benchmarks
@@ -1000,7 +1359,8 @@ async fn test_nested_l2_with_benchmarks() -> Result<()> {
         BenchmarkMode::Standard,
         ImageCacheMount::Fuse,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L1→L2 nesting with large file benchmarks (100MB copies)
@@ -1016,7 +1376,8 @@ async fn test_nested_l2_with_large_files() -> Result<()> {
         BenchmarkMode::WithLargeFiles,
         ImageCacheMount::Fuse,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test nested VMs with network throughput benchmarks
@@ -1032,7 +1393,8 @@ async fn test_nested_l2_network_fuse() -> Result<()> {
         BenchmarkMode::WithNetwork,
         ImageCacheMount::Fuse,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L2 network benchmarks with image cache via NFS
@@ -1044,13 +1406,15 @@ async fn test_nested_l2_network_nfs() -> Result<()> {
         BenchmarkMode::WithNetwork,
         ImageCacheMount::Nfs,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L3 network: measures throughput degradation through triple NAT chain.
 ///
-/// 672 to 810 s in four runs on a c8g.metal-48xl with the 6.18.60 host and guest kernels
-/// (#660). Not in CI: Makefile CI_ROOT_BASE runs only the kept nested tests. Every
+/// 225 s on a c8g.metal-24xl with host kernel 7.3.6 and guest kernel 7.3.8 (278 s
+/// without nv-debug-ownership-needs-debug-enabled.vm.patch; 672 to 810 s with the
+/// 6.18.60 kernels, #660). Not in CI: Makefile CI_ROOT_BASE runs only the kept nested tests. Every
 /// transfer must complete (`network_script`), and the rate is reported, not judged: L3
 /// moved 0 to 3 Mbit/s out and 24 to 107 Mbit/s in with one stream, and 0 with four, in
 /// 2 s transfers, against 25 to 50 Gbit/s at L1 and 2 to 11 Gbit/s at L2.
@@ -1062,13 +1426,15 @@ async fn test_nested_l3_network_fuse() -> Result<()> {
         BenchmarkMode::WithNetwork,
         ImageCacheMount::Fuse,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L3 network with the image cache over NFS.
 ///
-/// 695 to 741 s in four runs on a c8g.metal-48xl with the 6.18.60 host and guest kernels
-/// (#660). Not in CI.
+/// 222 s on a c8g.metal-24xl with host kernel 7.3.6 and guest kernel 7.3.8 (272 s
+/// without nv-debug-ownership-needs-debug-enabled.vm.patch; 695 to 741 s with the
+/// 6.18.60 kernels, #660). Not in CI.
 #[tokio::test]
 async fn test_nested_l3_network_nfs() -> Result<()> {
     run_nested_n_levels(
@@ -1077,14 +1443,15 @@ async fn test_nested_l3_network_nfs() -> Result<()> {
         BenchmarkMode::WithNetwork,
         ImageCacheMount::Nfs,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L1→L2→L3: 3 levels of nesting.
 ///
-/// 627 to 681 s in four runs on a c8g.metal-48xl with the 6.18.60 host and guest kernels
-/// (#660); about 9 of those minutes are L3 booting through the three-hop FUSE
-/// chain. Not in CI.
+/// 97 s on a c8g.metal-24xl with host kernel 7.3.6 and guest kernel 7.3.8 (220 s
+/// without nv-debug-ownership-needs-debug-enabled.vm.patch; 627 to 681 s with the
+/// 6.18.60 kernels, #660). Not in CI.
 #[tokio::test]
 async fn test_nested_l3() -> Result<()> {
     run_nested_n_levels(
@@ -1093,21 +1460,18 @@ async fn test_nested_l3() -> Result<()> {
         BenchmarkMode::None,
         ImageCacheMount::Fuse,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Test L1→L2→L3→L4: 4 levels of nesting.
 ///
-/// Measured on a c8g.metal-48xl with the 6.18.60 host and guest kernels (#660), with
-/// the L1 lifetime cap raised to 3600 s: L3 is up and has loaded the image about 45 min
-/// in, and then the L4 Firecracker, started by L3, did not open its API socket within
-/// fcvm's 5 s wait ("Firecracker socket not ready after 5 seconds"), in the one run that got
-/// that far.
-/// With 4 GiB at every level L1 ran out of memory instead, its kernel killing L2's
-/// Firecracker 37 min in; the levels now get more memory the more levels run under
-/// them (`run_nested_n_levels`).
+/// 1227 and 1424 s in two runs on a c8g.metal-24xl with host kernel 7.3.6 and guest
+/// kernel 7.3.8; L4's guest takes 930 to 1008 s of that to boot. Without
+/// nv-debug-ownership-needs-debug-enabled.vm.patch, L4 had not come up 3255 s after L3
+/// started it, and the run was stopped. The L1 lifetime cap and the nextest budget for
+/// this test are about twice the longer run (`nested_l1_lifetime_s`). Not in CI.
 #[tokio::test]
-#[ignore = "nested L4: over 45 min to reach L4 on a c8g.metal-48xl, where L4's Firecracker misses fcvm's 5 s API socket wait (#660); run manually"]
 async fn test_nested_l4() -> Result<()> {
     run_nested_n_levels(
         4,
@@ -1115,7 +1479,475 @@ async fn test_nested_l4() -> Result<()> {
         BenchmarkMode::None,
         ImageCacheMount::Fuse,
     )
+    .await?;
+    Ok(())
+}
+
+/// A guest's user space must read the counter its kernel keeps time with, at every
+/// nesting level.
+///
+/// The vDSO computes a clock from CNTVCT_EL0 read at EL0 and the `cycle_last` the kernel
+/// recorded from its own counter. Measured 2026-11-27 and 28 on a c8gd.metal-24xl, host
+/// and guest kernels 7.3.3, while fcvm's guest patch made `arm64.nv2` set
+/// ID_AA64MMFR4_EL1.NV_frac to 2 (NV2P1; 1 is NV2_ONLY): on the host and in L1
+/// CNTVCT_EL0 was 0.4 to 15 ms past `cycle_last`, as it should be, and in L2 it was 9 to
+/// 73 s behind it, L1's counter when it created L2. L1's boot log showed `FEAT_NV2p1`,
+/// which the CPU has not. The vDSO's difference then wraps and overflows: in L2
+/// `clock_gettime` through the vDSO was 2125 to 2190 s from the syscall's for
+/// CLOCK_MONOTONIC_RAW, and CLOCK_MONOTONIC, REALTIME and BOOTTIME jumped by whole
+/// multiples of 2^33 ns (8.59 s) as NTP moved the clocksource multiplier, 38 jumps in
+/// 179 samples. Every tokio timer and `Instant` in L2 runs on that clock ("Firecracker
+/// socket not ready after 5 seconds", #2246). A Firecracker that sets no counter
+/// offset for L2 showed the same gap. With NV_frac = 1 the two agree in L1, L2 and L3
+/// (kernel/patches-arm64/mmfr4-override.vm.patch has the numbers).
+/// The kernel and the vDSO read different counters there only because the guest's device
+/// tree lacked the EL2 virtual timer's interrupt:
+/// `test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt`.
+///
+/// `counter_check.py` runs in each level's container, and here on the host, and prints
+/// one line. This asserts each level printed it, that it says ok, and that no guest's
+/// kernel detected FEAT_NV2p1 when the host's did not. No L3: 17 to 110 s.
+///
+/// It also checks each level's drive topology (`drive_topology_failures`): L1's drives,
+/// files on the host's local store, read ahead 128 KiB, and L2's, files on L1's
+/// FUSE-mapped store, are offered no topology. CI runs this test on its nested arm64 lanes.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_nested_l2_user_space_reads_the_kernels_counter() -> Result<()> {
+    let log = run_nested_n_levels(
+        2,
+        "MARKER_L2_OK_12345",
+        BenchmarkMode::None,
+        ImageCacheMount::Fuse,
+    )
+    .await?;
+    // The same check on the host: its counters must agree too, and its kernel log says
+    // whether this CPU has FEAT_NV2p1, which no guest may claim beyond. python3 reads the
+    // script from its stdin: this test runs as root, and a script written to the shared
+    // temp directory under a predictable name could be replaced before python3 opened it.
+    let mut check = std::process::Command::new("python3")
+        .args(["-", "0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("starting python3 for counter_check.py on the host")?;
+    {
+        use std::io::Write;
+        let mut stdin = check.stdin.take().context("python3 has no stdin pipe")?;
+        stdin
+            .write_all(include_str!("nested/counter_check.py").as_bytes())
+            .context("sending counter_check.py to python3")?;
+    }
+    let host = check
+        .wait_with_output()
+        .context("running counter_check.py on the host")?;
+    let host_line = String::from_utf8_lossy(&host.stdout).trim().to_string();
+    println!("{host_line}");
+    let host_has_nv2p1 = host_line.contains(" nv2p1=yes");
+
+    let mut failures = Vec::new();
+    if !host_line.starts_with("COUNTER_L0 ok ") {
+        failures.push(format!("host: {host_line}"));
+    }
+    for level in 1..=2 {
+        let tag = format!("COUNTER_L{level} ");
+        // The level's script runs under `set -x` in places and the line can arrive
+        // with a prefix: find the tag anywhere in a line, and take the last one.
+        let Some(line) = log
+            .lines()
+            .rev()
+            .find_map(|l| l.find(&tag).map(|at| &l[at..]))
+        else {
+            failures.push(format!("L{level} printed no COUNTER_L{level} line"));
+            continue;
+        };
+        println!("{line}");
+        if !line.starts_with(&format!("{tag}ok ")) {
+            failures.push(line.to_string());
+        }
+        // The cause, where it starts: a guest kernel that believes in FEAT_NV2p1 on a
+        // CPU without it. Its KVM then programs its guests' counter traps where the
+        // host cannot see them. A guest whose boot log is no longer whole cannot be
+        // vouched for, so that fails too.
+        if !host_has_nv2p1 && !line.contains(" nv2p1=no") {
+            failures.push(format!(
+                "L{level}'s kernel log does not show a kernel without FEAT_NV2p1 on a host \
+                 that has none (host: {}): {line}",
+                host_line
+                    .split_whitespace()
+                    .find(|w| w.starts_with("nv2p1="))
+                    .unwrap_or("nv2p1 not reported"),
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "user space does not read the kernel's counter at every level:\n{}",
+        failures.join("\n")
+    );
+    let topology = drive_topology_failures(&log);
+    assert!(
+        topology.is_empty(),
+        "a drive's I/O topology does not match where its backing file lives:\n{}",
+        topology.join("\n")
+    );
+    Ok(())
+}
+
+/// The QUEUE_L<level> lines of a nested run's log (basic_script), checked against where
+/// each level's drives live. L1's drives are files on the host's local store, which
+/// Firecracker offers the default I/O topology: optimal_io_size 65536, and the guest reads
+/// ahead twice that, 128 KiB. L2's drives are files on L1's store, which L1 sees through
+/// the FUSE map of the host's: Firecracker offers no topology on a file on FUSE or NFS, so
+/// optimal_io_size is 0 and the guest reads ahead twice its largest request
+/// (read_ahead_kb = 2 x max_sectors_kb, 8 MiB with a 4 MiB maximum). Each read of an L2
+/// drive is a request to a server, and with the 128 KiB readahead a three-level launch
+/// took 98.9 s from L2 to L3 against 93.0 s (rootfs-config.toml, `[firecracker]`).
+fn drive_topology_failures(log: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    for level in 1..=2 {
+        let tag = format!("QUEUE_L{level} ");
+        let mut drives = 0;
+        for line in log.lines().filter_map(|l| l.find(&tag).map(|at| &l[at..])) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let parsed = (f.len() == 5)
+                .then(|| {
+                    Some((
+                        f[2].parse::<u64>().ok()?,
+                        f[3].parse::<u64>().ok()?,
+                        f[4].parse::<u64>().ok()?,
+                    ))
+                })
+                .flatten();
+            let Some((opt, ra, max)) = parsed else {
+                failures.push(format!("L{level}: unexpected queue line {line:?}"));
+                continue;
+            };
+            drives += 1;
+            let ok = if level == 1 {
+                opt == 65536 && ra == 128
+            } else {
+                opt == 0 && ra == 2 * max
+            };
+            if !ok {
+                failures.push(format!(
+                    "L{level} {}: optimal_io_size {opt}, read_ahead_kb {ra}, max_sectors_kb {max}; \
+                     expected {}",
+                    f[1],
+                    if level == 1 {
+                        "65536 and 128 (a file on the host's local store)".to_string()
+                    } else {
+                        format!("0 and {} (a file on L1's FUSE-mapped store)", 2 * max)
+                    }
+                ));
+            }
+        }
+        if drives == 0 {
+            failures.push(format!("L{level} printed no QUEUE_L{level} line"));
+        }
+    }
+    failures
+}
+
+/// A clone of a nested-profile VM snapshotted while its inner VM's vCPUs run must leave the
+/// inner VM taking interrupts (#2179).
+///
+/// L1 (nested profile, 4 vCPUs) runs L2 (2 vCPUs) whose container keeps both vCPUs busy
+/// with `yes`, so at the pause each L2 vCPU is loaded on an L1 vCPU. The snapshot of L1 is
+/// restored and the source stopped first; then L2's per-CPU `arch_timer` counts are read
+/// through `fcvm exec`, from L1, twice, five seconds apart, in the source and in the
+/// clone. In the clone every count must move.
+///
+/// It needs the host kernel's
+/// `kernel/patches-arm64-host/nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`.
+/// Without it a clone vCPU restored inside L2 keeps the canonical stage-2 MMU it was created
+/// with, runs L2 on L1's own stage-2, and L2 faults into its EL1 vector and answers no exec.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts() -> Result<()> {
+    let fcvm_path = common::find_fcvm_binary()?;
+    let fcvm_dir = fcvm_path
+        .parent()
+        .context("the fcvm binary has no parent directory")?;
+    let (l1_name, clone_name, snapshot_name, _) = common::unique_names("nested-busy-l2");
+    let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
+    let config_dir = common::active_fcvm_config_dir();
+    let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
+    // L2's data directory on the mapped store, made by the script that starts L2.
+    let mut nested_data: Option<String> = None;
+    let (mut l1_child, l1_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &l1_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        "--cpu",
+        "4",
+        "--mem",
+        "8192",
+        "--map",
+        "/mnt/fcvm-btrfs:/mnt/fcvm-btrfs",
+        "--map",
+        &fcvm_volume,
+        "--map",
+        &config_mount,
+        common::TEST_IMAGE,
+    ])
     .await
+    .context("spawning L1")?;
+    let mut clone: Option<(tokio::process::Child, u32)> = None;
+    let mut snapshot_created = false;
+
+    let result = async {
+        common::poll_health_by_pid(l1_pid, 180)
+            .await
+            .context("L1 did not become healthy")?;
+        let start_l2 = format!(
+            r#"
+            export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+            modprobe tun 2>/dev/null; mkdir -p /dev/net
+            mknod /dev/net/tun c 10 200 2>/dev/null; chmod 666 /dev/net/tun
+            NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
+            mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+            cd /mnt/fcvm-btrfs
+            FCVM_NO_SNAPSHOT=1 FCVM_DATA_DIR=$NESTED_DATA setsid nohup fcvm podman run \
+                --name l2 --network bridged --cpu 2 \
+                --cmd "sh -c 'yes >/dev/null & yes >/dev/null & exec nginx -g \"daemon off;\"'" \
+                public.ecr.aws/nginx/nginx:alpine >/root/l2.log 2>&1 </dev/null &
+            echo "L2_STARTED $NESTED_DATA"
+            "#
+        );
+        let out = common::exec_in_vm(l1_pid, &[start_l2.as_str()]).await?;
+        let data = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("L2_STARTED /mnt/fcvm-btrfs/nd/"))
+            .with_context(|| format!("starting L2 in L1: {out}"))?;
+        let nested_data = nested_data
+            .insert(format!("/mnt/fcvm-btrfs/nd/{data}"))
+            .clone();
+
+        // The source: L2 answers and its timer ticks on both CPUs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let first = loop {
+            match l2_timer_counts(l1_pid, &nested_data).await {
+                Ok(counts) => break counts,
+                Err(error) if std::time::Instant::now() < deadline => {
+                    println!("   L2 not answering yet: {error:#}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                Err(error) => return Err(error.context("L2 never answered in the source")),
+            }
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let second = l2_timer_counts(l1_pid, &nested_data).await?;
+        println!("   source L2 arch_timer: {first:?} -> {second:?}");
+        anyhow::ensure!(
+            first.len() == 2 && first.iter().zip(&second).all(|(a, b)| b > a),
+            "L2's timer does not tick in the source: {first:?} -> {second:?}"
+        );
+
+        common::create_snapshot_by_pid(l1_pid, &snapshot_name).await?;
+        snapshot_created = true;
+        // The clone shares L2's disk on the mapped store with the source: stop the source.
+        common::kill_process(l1_pid).await;
+        let (clone_child, clone_pid) = common::spawn_fcvm(&[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+        ])
+        .await
+        .context("restoring the clone of L1")?;
+        clone = Some((clone_child, clone_pid));
+        common::poll_health_by_pid(clone_pid, 180)
+            .await
+            .context("the clone of L1 did not become healthy")?;
+
+        let first = l2_timer_counts(clone_pid, &nested_data)
+            .await
+            .context("L2 in the clone of L1 does not answer exec (#2179)")?;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let second = l2_timer_counts(clone_pid, &nested_data)
+            .await
+            .context("L2 in the clone of L1 does not answer exec (#2179)")?;
+        println!("   clone L2 arch_timer: {first:?} -> {second:?}");
+        anyhow::ensure!(
+            first.len() == 2 && first.iter().zip(&second).all(|(a, b)| b > a),
+            "L2's timer does not tick on every CPU in the clone (#2179): {first:?} -> {second:?}"
+        );
+        Ok(())
+    }
+    .await;
+
+    if let Some((mut child, pid)) = clone {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    common::kill_process(l1_pid).await;
+    let _ = l1_child.wait().await;
+    if snapshot_created {
+        let _ = tokio::process::Command::new(&fcvm_path)
+            .args(["snapshots", "delete", "--force", &snapshot_name])
+            .output()
+            .await;
+    }
+    if let Some(nested_data) = nested_data {
+        let _ = std::fs::remove_dir_all(&nested_data);
+    }
+    result
+}
+
+/// An L2 of the default size inside an L1 of the default size uses most of its memory and
+/// is still running (#2490). L2's memory is anonymous memory in L1, so with both at 1024 MiB
+/// (L1's `MemTotal` 982 MiB) a 512 MiB write in L2 had L1's kernel OOM-kill L2's Firecracker.
+/// The nested profile's `default_mem_mib` gives L1 room for both.
+#[tokio::test]
+async fn test_nested_default_l2_fills_its_memory_in_a_default_l1() -> Result<()> {
+    let fcvm_path = common::find_fcvm_binary()?;
+    let fcvm_dir = fcvm_path
+        .parent()
+        .context("the fcvm binary has no parent directory")?;
+    let (l1_name, _, _, _) = common::unique_names("nested-default-mem");
+    let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
+    let config_dir = common::active_fcvm_config_dir();
+    let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
+    let mut nested_data: Option<String> = None;
+    // No --cpu and no --mem at either level: the defaults are what is under test.
+    let (mut l1_child, l1_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &l1_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        "--map",
+        "/mnt/fcvm-btrfs:/mnt/fcvm-btrfs",
+        "--map",
+        &fcvm_volume,
+        "--map",
+        &config_mount,
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning L1")?;
+
+    let result = async {
+        common::poll_health_by_pid(l1_pid, 180)
+            .await
+            .context("L1 did not become healthy")?;
+        let start_l2 = r#"
+            export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+            modprobe tun 2>/dev/null; mkdir -p /dev/net
+            mknod /dev/net/tun c 10 200 2>/dev/null; chmod 666 /dev/net/tun
+            NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
+            mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+            cd /mnt/fcvm-btrfs
+            FCVM_NO_SNAPSHOT=1 FCVM_DATA_DIR=$NESTED_DATA setsid nohup fcvm podman run \
+                --name l2 --network bridged --cmd "sleep 7200" \
+                public.ecr.aws/nginx/nginx:alpine >/root/l2.log 2>&1 </dev/null &
+            echo "L2_STARTED $NESTED_DATA"
+            grep -E 'MemTotal|MemAvailable' /proc/meminfo
+            "#;
+        let out = common::exec_in_vm(l1_pid, &[start_l2]).await?;
+        println!("   L1 before L2:\n{out}");
+        let data = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("L2_STARTED /mnt/fcvm-btrfs/nd/"))
+            .with_context(|| format!("starting L2 in L1: {out}"))?;
+        let nested_data = nested_data
+            .insert(format!("/mnt/fcvm-btrfs/nd/{data}"))
+            .clone();
+
+        let in_l2 = |command: &str| {
+            format!(
+                r#"
+                export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+                export FCVM_DATA_DIR={nested_data}
+                P=$(fcvm ls --json | jq -r '.[] | select(.name == "l2") | .pid')
+                [ -n "$P" ] || {{ echo "no L2 in $FCVM_DATA_DIR"; tail -20 /root/l2.log; exit 3; }}
+                timeout 100 fcvm exec --pid "$P" --vm -- sh -c '{command}'
+                "#
+            )
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            match common::exec_in_vm(l1_pid, &[in_l2("echo L2_UP").as_str()]).await {
+                Ok(out) if out.contains("L2_UP") => break,
+                result if std::time::Instant::now() < deadline => {
+                    println!("   L2 not answering yet: {result:?}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                result => anyhow::bail!("L2 never answered: {result:?}"),
+            }
+        }
+
+        // 768 MiB of page cache in a 1024 MiB L2: L2 uses most of its memory.
+        let fill = common::exec_in_vm(
+            l1_pid,
+            &[in_l2("dd if=/dev/zero of=/fill bs=1M count=768 2>&1 && sync && echo FILLED").as_str()],
+        )
+        .await;
+        let report = common::exec_in_vm(
+            l1_pid,
+            &[r#"grep -E 'MemTotal|MemAvailable' /proc/meminfo; ps -eo rss,comm --sort=-rss | head -8
+                 dmesg | grep -E 'Out of memory|oom-kill' || echo NO_OOM"#],
+        )
+        .await?;
+        println!("   fill in L2: {fill:?}\n   L1 after:\n{report}");
+        anyhow::ensure!(
+            report.contains("NO_OOM"),
+            "L1's kernel OOM-killed a process while a default-size L2 filled its memory (#2490):\n{report}"
+        );
+        let fill = fill.context("filling L2's memory (#2490)")?;
+        anyhow::ensure!(fill.contains("FILLED"), "the fill in L2 did not finish: {fill}");
+        let after = common::exec_in_vm(l1_pid, &[in_l2("echo L2_UP").as_str()])
+            .await
+            .context("L2 does not answer after filling its memory (#2490)")?;
+        anyhow::ensure!(after.contains("L2_UP"), "L2 did not answer after the fill: {after}");
+        Ok(())
+    }
+    .await;
+
+    common::kill_process(l1_pid).await;
+    let _ = l1_child.wait().await;
+    if let Some(nested_data) = nested_data {
+        let _ = std::fs::remove_dir_all(&nested_data);
+    }
+    result
+}
+
+/// L2's per-CPU `arch_timer` interrupt counts, read from L1 (`vm_pid`) through the inner
+/// fcvm's exec, bounded to 30 s.
+#[cfg(target_arch = "aarch64")]
+async fn l2_timer_counts(vm_pid: u32, nested_data: &str) -> Result<Vec<u64>> {
+    let script = format!(
+        r#"
+        export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+        export FCVM_DATA_DIR={nested_data}
+        P=$(fcvm ls --json | jq -r '.[] | select(.name == "l2") | .pid')
+        [ -n "$P" ] || {{ echo "no L2 in $FCVM_DATA_DIR"; exit 3; }}
+        timeout 30 fcvm exec --pid "$P" --vm -- cat /proc/interrupts
+        "#
+    );
+    let out = common::exec_in_vm(vm_pid, &[script.as_str()]).await?;
+    let line = out
+        .lines()
+        .find(|line| line.contains("arch_timer"))
+        .with_context(|| format!("no arch_timer line in L2's /proc/interrupts:\n{out}"))?;
+    Ok(line
+        .split_whitespace()
+        .skip(1)
+        .map_while(|word| word.parse::<u64>().ok())
+        .collect())
 }
 
 /// Benchmark mode for nested tests
@@ -1123,7 +1955,7 @@ async fn test_nested_l4() -> Result<()> {
 enum BenchmarkMode {
     /// No benchmarks - just verify nesting works
     None,
-    /// Standard benchmarks (egress, disk I/O, FUSE latency, memory)
+    /// Standard benchmarks (gateway reachability, disk I/O, FUSE latency, memory)
     Standard,
     /// Standard + large file tests (100MB copies)
     WithLargeFiles,
@@ -1139,6 +1971,18 @@ LEVEL=${1:-unknown}
 echo "=== L${LEVEL} BASIC CHECK ==="
 echo "Kernel: $(uname -r)"
 echo "Memory: $(grep MemAvailable /proc/meminfo | awk '{print $2/1024 " MB"}')"
+# One QUEUE_L<level> line per virtio block device: its optimal_io_size, read_ahead_kb and
+# max_sectors_kb. test_nested_l2_user_space_reads_the_kernels_counter asserts on them.
+for q in /sys/block/vd*/queue; do
+    [ -e "$q" ] && echo "QUEUE_L${LEVEL} ${q%/queue} $(cat $q/optimal_io_size) $(cat $q/read_ahead_kb) $(cat $q/max_sectors_kb)"
+done
+# One COUNTER_L<level> line: whether this level's user space reads the counter its
+# kernel keeps time with (tests/nested/counter_check.py). It never fails the level;
+# test_nested_l2_user_space_reads_the_kernels_counter asserts on the lines.
+# Bounded: a guest with a broken clock can hang anything that waits on it, and a hang
+# here would be reported as a missing marker 19 minutes later instead of as this line.
+timeout 30 python3 "$(dirname "$0")/counter_check.py" "$LEVEL" ||
+    echo "COUNTER_L${LEVEL} FAIL the check did not finish in 30 s (exit $?)"
 echo "=== END L${LEVEL} ==="
 echo "MARKER_L${LEVEL}_OK"
 "#
@@ -1146,7 +1990,7 @@ echo "MARKER_L${LEVEL}_OK"
 
 /// Benchmark script that runs at each nesting level
 ///
-/// Measures: egress connectivity, local disk I/O, FUSE disk I/O, FUSE latency, memory usage.
+/// Measures: gateway reachability, local disk I/O, FUSE disk I/O, FUSE latency, memory usage.
 /// Outputs MARKER_L{level}_OK on success.
 fn benchmark_script() -> &'static str {
     r#"#!/bin/bash
@@ -1155,14 +1999,21 @@ LEVEL=${1:-unknown}
 
 echo "=== BENCHMARK L${LEVEL} ==="
 
-# Test 1: Egress - can we reach the gateway?
-echo "--- Egress Test ---"
-# Test by pinging the gateway (10.0.2.2 for rootless via pasta)
-# This validates network connectivity without external dependencies
-if ping -c 1 -W 5 10.0.2.2 > /dev/null 2>&1; then
-    echo "EGRESS_L${LEVEL}=OK gateway=10.0.2.2"
+# Test 1: Ping the default gateway the routing table names. Every level runs
+# with --network bridged, so the gateway is not pasta's 10.0.2.2. No route or
+# no answer fails the level.
+echo "--- Gateway Reachability Test ---"
+ROUTES=$(ip -4 route show default)
+GATEWAY=$(printf '%s\n' "$ROUTES" | awk '$1 == "default" && $2 == "via" {print $3; exit}')
+if [ -z "$GATEWAY" ]; then
+    echo "GATEWAY_L${LEVEL}=FAIL no default gateway: $ROUTES" >&2
+    exit 1
+fi
+if ping -c 1 -W 5 "$GATEWAY"; then
+    echo "GATEWAY_L${LEVEL}=OK gateway=$GATEWAY"
 else
-    echo "EGRESS_L${LEVEL}=FAIL"
+    echo "GATEWAY_L${LEVEL}=FAIL gateway=$GATEWAY routes=$ROUTES" >&2
+    exit 1
 fi
 
 # Test 2: Local disk performance (dd to /tmp which is on rootfs)
@@ -1234,7 +2085,7 @@ if mountpoint -q /mnt/fcvm-btrfs 2>/dev/null; then
     START=$(date +%s%N)
     for i in $(seq 1 100); do cat "${FUSE_DIR}/lat.txt" > /dev/null; done
     END=$(date +%s%N)
-    READ_US=$(( (END - START) / 1000 ))
+    READ_US=$(( (END - START) / (1000 * 100) ))
     echo "FUSE_SMALLREAD_L${LEVEL}=${READ_US}us/op (100 ops)"
 
     rm -rf "$FUSE_DIR"
@@ -1528,7 +2379,7 @@ echo "MARKER_NET_L${{LEVEL}}_OK"
 fn print_benchmark_summary(log_content: &str, include_large_files: bool, include_network: bool) {
     println!("\n=== BENCHMARK SUMMARY ===");
     for line in log_content.lines() {
-        let is_standard = line.contains("EGRESS_L")
+        let is_standard = line.contains("GATEWAY_L")
             || line.contains("LOCAL_WRITE_L")
             || line.contains("LOCAL_READ_L")
             || line.contains("FUSE_WRITE_L")
@@ -1552,6 +2403,20 @@ fn print_benchmark_summary(log_content: &str, include_large_files: bool, include
     println!("=========================\n");
 }
 
+/// The L1 VM's lifetime cap in seconds, which stays under the nextest budget in
+/// .config/nextest.toml so the VM dies, and cleans up, before nextest kills the test:
+/// 1140 s under the nested group's 1200 s, and 2940 s under test_nested_l4's 3000 s.
+/// The L3 tests took 627 to 810 s with the 6.18.60 kernels (#660), and an L3 run on a
+/// host busy with other VM tests took 847 s against an earlier 840 s cap. L4 took 1227
+/// and 1424 s with host kernel 7.3.6 and guest kernel 7.3.8.
+fn nested_l1_lifetime_s(n: usize) -> u64 {
+    if n >= 4 {
+        2940
+    } else {
+        1140
+    }
+}
+
 /// Run N levels of nesting with configurable benchmarks and image cache mount
 ///
 /// Uses streaming output for real-time visibility.
@@ -1563,7 +2428,7 @@ async fn run_nested_n_levels(
     marker: &str,
     mode: BenchmarkMode,
     image_cache_mount: ImageCacheMount,
-) -> Result<()> {
+) -> Result<String> {
     assert!(n >= 2, "Need at least 2 levels for nesting");
 
     println!(
@@ -1705,6 +2570,11 @@ async fn run_nested_n_levels(
 
     tokio::fs::write(&bench_path, benchmark_script()).await?;
     tokio::fs::write(&basic_path, basic_script()).await?;
+    tokio::fs::write(
+        format!("{}/counter_check.py", scripts_dir),
+        include_str!("nested/counter_check.py"),
+    )
+    .await?;
     tokio::fs::write(&large_path, large_file_script()).await?;
     let hop_path = format!("{}/hop.sh", scripts_dir);
     if mode == BenchmarkMode::WithNetwork {
@@ -1844,8 +2714,9 @@ echo "L{level}: Starting L{next_level} VM..."
 # A uuid, not $$: concurrent L1s share this host directory through the map,
 # and separate PID namespaces reuse numbers (see AGENTS.md on the cross-VM
 # cache race).
-# Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit at
-# <data>/vm-disks/vm-<32 hex>/firecracker.socket, which is 63 bytes on its own.
+# Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit in its runtime
+# directory, <data>/run/boot-<16 hex>/vm/<bucket>/<12 hex>/ when there is no tmpfs base, with names up
+# to vsock.sock_inode_tables.
 # A full uuid here produced a 128 byte path, bind() failed, and the L2's
 # VolumeServer died with "channel closed". That is almost certainly what was
 # misread in 55ef6350 as "FUSE doesn't support Unix sockets": the failure was
@@ -1908,8 +2779,9 @@ echo "L{level}: Starting L{next_level} VM..."
 # A uuid, not $$: concurrent L1s share this host directory through the map,
 # and separate PID namespaces reuse numbers (see AGENTS.md on the cross-VM
 # cache race).
-# Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit at
-# <data>/vm-disks/vm-<32 hex>/firecracker.socket, which is 63 bytes on its own.
+# Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit in its runtime
+# directory, <data>/run/boot-<16 hex>/vm/<bucket>/<12 hex>/ when there is no tmpfs base, with names up
+# to vsock.sock_inode_tables.
 # A full uuid here produced a 128 byte path, bind() failed, and the L2's
 # VolumeServer died with "channel closed". That is almost certainly what was
 # misread in 55ef6350 as "FUSE doesn't support Unix sockets": the failure was
@@ -1970,8 +2842,9 @@ echo "L{level}: Starting L{next_level} VM..."
 # A uuid, not $$: concurrent L1s share this host directory through the map,
 # and separate PID namespaces reuse numbers (see AGENTS.md on the cross-VM
 # cache race).
-# Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit at
-# <data>/vm-disks/vm-<32 hex>/firecracker.socket, which is 63 bytes on its own.
+# Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit in its runtime
+# directory, <data>/run/boot-<16 hex>/vm/<bucket>/<12 hex>/ when there is no tmpfs base, with names up
+# to vsock.sock_inode_tables.
 # A full uuid here produced a 128 byte path, bind() failed, and the L2's
 # VolumeServer died with "channel closed". That is almost certainly what was
 # misread in 55ef6350 as "FUSE doesn't support Unix sockets": the failure was
@@ -2048,12 +2921,12 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
     let image_cache_args = image_cache_mount_args.join(" ");
     // `timeout` bounds the L1 VM's lifetime: when nextest kills a timed-out
     // test, this spawned pipeline would otherwise survive as an orphan and
-    // collide with the retry. 1140 s < the nested group's 1200 s nextest budget
-    // so the VM dies (and cleans up) before the test harness gives up. The L3
-    // tests complete in 627 to 810 s (#660), so 840 s left them as little as 4% headroom,
-    // and an L3 run on a host busy with other VM tests took 847 s and was killed.
+    // collide with the retry. See `nested_l1_lifetime_s`.
+    // No sudo: the privileged runner already runs this test as root, and sudo
+    // would reset the environment, dropping FCVM_NO_SNAPSHOT, FCVM_DATA_DIR and
+    // FCVM_CONFIG_DIR before L1 starts.
     let fcvm_cmd = format!(
-        "timeout -k 10 1140 sudo ./target/release/fcvm podman run \
+        "timeout -k 10 {} ./target/release/fcvm podman run \
          --name l1-nested-{}-{}-{}-{} \
          --network bridged \
          --privileged \
@@ -2063,6 +2936,7 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
          {} \
          --cmd {} \
          localhost/nested-test 2>&1 | tee {}",
+        nested_l1_lifetime_s(n),
         n,
         mode_suffix,
         image_cache_mount.name(),
@@ -2165,7 +3039,7 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
         }
     }
 
-    Ok(())
+    Ok(log_content)
 }
 
 /// Test podman load performance over FUSE (localhost/nested-test)

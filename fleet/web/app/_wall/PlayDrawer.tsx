@@ -1,11 +1,10 @@
 "use client";
 
-// The drawer shell and its three panels. "play" directs the scene (choosing the camera's next
+// The drawer shell and its two panels. "play" directs the scene (choosing the camera's next
 // stop, writing a word, dropping a light, how the streams arrive, the stats overlay). "about"
-// is what the page is (title, sentence, counters, recent actions). "isolation" is how a square
-// is isolated. Each header button opens its own panel in the same shell, so they share the
-// close button, Escape and focus handling, and each opens at its top. On a phone the header has
-// no room for a third icon, so About carries the isolation section too (`isolationInAbout`). Every label comes from
+// is what the page is (title, sentence, counters, recent actions) and how a square is isolated.
+// Each header button opens its own panel in the same shell, so they share the close button,
+// Escape and focus handling, and each opens at its top. Every label comes from
 // the view model; every action goes through WallClient.act, which holds it until the Turnstile
 // check passes when the coordinator asks for one.
 
@@ -18,12 +17,12 @@ export function VerifyBox({ client, view }: { client: WallClient; view: WallView
   return view.play ? <VerifyCard client={client} verify={view.play.verify} /> : null;
 }
 
-export type DrawerPanel = "play" | "about" | "isolation";
+export type DrawerPanel = "play" | "about";
 
-export function PlayDrawer({ client, view, onClose, panel, isolationInAbout, word, setWord }: { client: WallClient; view: WallView; onClose: () => void; panel: DrawerPanel; isolationInAbout: boolean; word: string; setWord: (word: string) => void }) {
+export function PlayDrawer({ client, view, onClose, panel, word, setWord }: { client: WallClient; view: WallView; onClose: () => void; panel: DrawerPanel; word: string; setWord: (word: string) => void }) {
   const p = view.play!;
   const shell = useRef<HTMLElement | null>(null);
-  const title = panel === "about" ? view.title : panel === "isolation" ? view.isolation.title : p.title;
+  const title = panel === "about" ? view.title : p.title;
 
   useEffect(() => {
     // Every panel opens at its top: focus without scrolling, then pin the scroll to 0.
@@ -50,8 +49,7 @@ export function PlayDrawer({ client, view, onClose, panel, isolationInAbout, wor
       {/* In the shell, so a queued action's check is there whichever panel is open. */}
       <VerifyBox client={client} view={view} />
       {panel === "about" ? <AboutSection view={view} /> : null}
-      {panel === "about" && isolationInAbout ? <IsolationSection view={view} heading /> : null}
-      {panel === "isolation" ? <IsolationSection view={view} /> : null}
+      {panel === "about" ? <IsolationSection view={view} /> : null}
       {panel === "play" ? <PlaySections client={client} view={view} word={word} setWord={setWord} /> : null}
     </aside>
   );
@@ -147,6 +145,7 @@ function PlaySections({ client, view, word, setWord }: { client: WallClient; vie
           {p.light.label}
         </button>
       </section>
+      {view.streamMode ? <h3 className="stream-mode" data-testid="stream-mode">{view.streamMode}</h3> : null}
       {p.broadcast ? (
         <section>
           <button
@@ -202,7 +201,7 @@ function PlaySections({ client, view, word, setWord }: { client: WallClient; vie
 function AboutSection({ view }: { view: WallView }) {
   return (
     <section className="about" data-testid="about">
-      <p data-testid="sentence">{view.sentence}</p>
+      <p data-testid="sentence">{view.landing.line} {view.landing.added[0]}</p>
       <p>
         <a href="/boot-race" data-testid="boot-race-link">Boot race: recorded results</a> of fcvm restores against EC2, ECS and Lambda.
       </p>
@@ -239,11 +238,11 @@ function AboutSection({ view }: { view: WallView }) {
   );
 }
 
-function IsolationSection({ view, heading = false }: { view: WallView; heading?: boolean }) {
+function IsolationSection({ view }: { view: WallView }) {
   const iso = view.isolation;
   return (
     <section className="isolation" data-testid="isolation">
-      {heading ? <h3>{iso.title}</h3> : null}
+      <h3>{iso.title}</h3>
       {iso.sentences.map((t) => (
         <p key={t}>{t}</p>
       ))}

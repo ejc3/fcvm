@@ -147,8 +147,11 @@ X
   systemctl daemon-reload
   # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
   # agent.env.
-  systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-agent.service \
+  systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service \
     fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
+  # reenable: the store wants the agent, and a builder from a base image still holds the
+  # multi-user.target symlink an older image enabled.
+  systemctl reenable fcvm-fleet-renders-agent.service
   # irqbalance would move the NIC's interrupts off the harness's CPUs (fcvm-fleet-renders-nic.service):
   # the image runs none, whether or not the base image carries it.
   if systemctl cat irqbalance.service >/dev/null 2>&1; then
@@ -167,9 +170,9 @@ X
     dpkg-db-backup.timer)
   mapfile -t unused < <(systemctl list-unit-files --no-legend --plain "${unused[@]}" | awk '{print $1}')
   [ "${#unused[@]}" = 0 ] || systemctl disable "${unused[@]}"
-  # fcvm's host kernel ([kernel_profiles.nested.arm64.host_kernel]), installed as GRUB's default
-  # with the profile's boot_args, which are renders.conf's RENDERS_BOOT_PARAMS (test_pipeline.py).
-  # Built on the instance store, booted by the reboot after prep.
+  # fcvm's host kernel ([kernel_profiles.nested.arm64.host_kernel]), installed as GRUB's default,
+  # booted with renders.conf's RENDERS_BOOT_PARAMS, the recorded campaign's line, in place of the
+  # host kernel's own boot_args. Built on the instance store, booted by the reboot after prep.
   $APT install -y libdw-dev debhelper kmod cpio patch
   store_settled
   [ -x "$UH/.cargo/bin/cargo" ] || as_user 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
@@ -177,6 +180,9 @@ X
   as_user "cd $SRC && git fetch -q origin && git checkout -q -f --detach $FCVM_COMMIT && git clean -q -fd && git log --oneline -1"
   as_user "cd $SRC && make setup-btrfs"
   as_user "cd $SRC && make install-host-kernel"
+  printf '# fcvm renders host: the recorded campaign'"'"'s boot line (renders.conf)\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' \
+    "$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg
+  update-grub
   # The release GRUB boots next, which the build phase and every check compare the running kernel to.
   release=$(sed -n 's/^GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux \(.*\)"$/\1/p' /etc/default/grub)
   case "$release" in *-fcvm-*) ;; *) echo "GRUB's default is not fcvm's host kernel: '$release'"; exit 1 ;; esac
@@ -209,8 +215,9 @@ build)
   as_user "cd $SRC && make setup-default"
   # The module's snapshot is made from this image (`fcvm podman prepare` of localhost/chromium-bench-req).
   as_user "cd $SRC && make bench-chromium-request-build"
-  # fcvm finds fc-agent (the guest agent, musl) beside its own executable.
-  for b in fcvm fc-agent; do install -m 0755 "$(as_user "cd $SRC && readlink -f target/release/$b")" /usr/local/bin/$b; done
+  # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
+  # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
+  bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
   bg_wait fleet-ami-kitesurf "$L/kitesurf.log"
   # What the build made (renders-build.json), then the agent's environment from it and renders.conf.
   python3 "$HERE/host-check.py" record

@@ -146,27 +146,10 @@ impl Proc {
 
 /// Every live descendant of `pid`.
 fn descendants(pid: u32) -> Vec<Proc> {
-    let mut out = Vec::new();
-    let mut queue = vec![pid];
-    while let Some(p) = queue.pop() {
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let children =
-                std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            for child in children
-                .split_whitespace()
-                .filter_map(|c| c.parse::<u32>().ok())
-            {
-                if let Some(proc_) = Proc::of(child) {
-                    out.push(proc_);
-                    queue.push(child);
-                }
-            }
-        }
-    }
-    out
+    common::descendants_of(pid)
+        .into_iter()
+        .filter_map(Proc::of)
+        .collect()
 }
 
 async fn wait_gone(procs: &[Proc], timeout: Duration) -> Vec<Proc> {
@@ -185,7 +168,9 @@ async fn wait_gone(procs: &[Proc], timeout: Duration) -> Vec<Proc> {
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
     let (mut serve, base) = start_serve(&[], true).await?;
-    let client = reqwest::Client::new();
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
 
     let first = create(&client, &base).await?;
     destroy(&client, &base, &first).await?;
@@ -236,7 +221,9 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_no_snapshot_boots_sandboxes_cold() -> Result<()> {
     let (mut serve, base) = start_serve(&["--no-snapshot"], true).await?;
-    let client = reqwest::Client::new();
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
 
     let id = create(&client, &base).await?;
     let state = state_of(&id).await?;
@@ -260,7 +247,9 @@ async fn serve_no_snapshot_boots_sandboxes_cold() -> Result<()> {
 async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     let (mut serve, base) = start_serve(&[], false).await?;
     let serve_pid = serve.id().context("serve pid")?;
-    let client = reqwest::Client::new();
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
 
     create(&client, &base).await?;
     let pending = {
@@ -272,16 +261,7 @@ async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut children = Vec::new();
     while Instant::now() < deadline {
-        children = std::fs::read_dir(format!("/proc/{serve_pid}/task"))?
-            .flatten()
-            .flat_map(|t| {
-                std::fs::read_to_string(t.path().join("children"))
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .filter_map(|c| c.parse::<u32>().ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        children = common::children_of(serve_pid);
         if children.len() >= 2 {
             break;
         }

@@ -1,33 +1,49 @@
-/* Minecraft mode. The page frame, header, banners and the take-over sheet are Windows mode's
-   (windows.css); this sheet adds the tiles' canvases, their captions with three buttons, the
-   join line and the drive pad. Colours and controls come from wall.css. */
+/* Minecraft mode. The page frame, banners and the take-over sheet are Windows mode's
+   (windows.css); this sheet adds the tiles' canvases with their buttons and captions, the
+   Join panel, the field of a large fleet and the drive pad. Colours and controls come from wall.css. */
 
 .mc-page { background: #06080b; }
-/* One line: the label, the address to copy and its button never wrap apart; the hint drops first. */
-.mc-join { margin: 0; display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: var(--fcvm-soft); white-space: nowrap; }
-.mc-join .label { flex: none; }
-.mc-join code { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 2px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.06); font: 500 13px var(--mono); color: var(--text); user-select: all; }
-.mc-join .btn.mini { flex: none; min-height: 28px; padding: 0 10px; font-size: 12px; }
-/* not .hint: that is the wall's centred notice (wall.css), position: fixed */
-.mc-join .mc-hint { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+/* What a player needs to join, under its button in the row. */
+.mc-join-panel { position: fixed; inset: 60px 24px auto auto; margin: 0; color: var(--text); width: max-content; max-width: min(440px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); font-size: 14px; }
+.mc-join-panel p { margin: 0; }
+.mc-join-panel .address { display: flex; align-items: center; gap: 8px; }
+.mc-join-panel code { min-width: 0; overflow-wrap: anywhere; padding: 6px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.06); font: 500 13px var(--mono); user-select: all; }
+.mc-join-panel .btn { flex: none; }
+@media (max-width: 700px) { .mc-join-panel { inset: 56px 16px auto; width: auto; } }
 
 .mc-tile { position: absolute; border-radius: 4px; overflow: hidden; background: #06080b; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06); }
 .mc-tile.mine { box-shadow: 0 0 0 2px var(--fcvm); }
 /* The 3D view: one WebGL canvas the size of the stage, under the tiles. A tile is then a window
    onto its rectangle of it, and its own canvas holds only the bots' names. */
-.mc-gl { display: block; z-index: 0; }
+.mc-gl { position: absolute; display: block; z-index: 0; }
 .mc-tile.gl { background: none; }
+/* While a tile's world is on its way: its server's square from the field, or faintly the starting world. */
+.mc-still { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; image-rendering: pixelated; }
+.mc-still[data-shown=""] { display: none; }
+.mc-still[data-shown="false"] { opacity: 0.35; }
 .mc-tile.gl .mc-canvas { image-rendering: auto; }
+/* In a small tile the bots' names would lie over each other and over the picture: they are there while it is pointed at. */
+@media (hover: hover) { .mc-tile.gl.small:not(:hover) .mc-canvas:not(:focus-visible) { opacity: 0; } }
 .mc-tile.gl:not(.mine) .mc-canvas[role="button"] { cursor: zoom-in; }
 .mc-canvas:focus-visible { outline: 2px solid var(--fcvm); outline-offset: -2px; }
 /* The tile a copy is flying to shows the flight, not a dimmed square. */
 .mc-tile.gl.taking .dark { background: none; }
 .mc-tile.gl.taking .dark .timer { visibility: hidden; }
-.mc-drawn { margin: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* A phone's stage has no line to spare: there the same words are under an opened server. */
-@media (max-width: 700px) { .mc-drawn { display: none; } }
-.mc-tile .diff { position: absolute; left: 6px; top: 6px; max-width: calc(100% - 12px); padding: 2px 6px; border-radius: 4px; background: rgba(6, 8, 11, 0.78); font: 600 11px var(--mono); font-variant-numeric: tabular-nums; color: #ffed8c; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
-.mc-flights { inset: 0; pointer-events: none; }
+/* What a tile says about itself, small, in the picture's corner. */
+.mc-tile .tags { position: absolute; left: 6px; top: 6px; right: 6px; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; pointer-events: none; }
+.mc-tile .tag { max-width: 100%; padding: 2px 7px; border-radius: 4px; background: rgba(6, 8, 11, 0.78); font-size: 12px; line-height: 1.35; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-tile .tag.diff { color: #ffed8c; }
+.mc-tile .tag.lent { color: var(--fcvm-soft); }
+.mc-tile .buttons { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; padding: 28px 8px 8px; background: linear-gradient(transparent, rgba(6, 8, 11, 0.75)); pointer-events: none; }
+.mc-tile .buttons .btn { min-height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap; pointer-events: auto; background: rgba(11, 13, 16, 0.8); }
+@media (hover: hover) {
+  .mc-tile .buttons { opacity: 0; transition: opacity 0.12s; }
+  .mc-tile:hover .buttons, .mc-tile.opened .buttons, .mc-tile:has(:focus-visible) .buttons { opacity: 1; }
+}
+/* A small tile's buttons stay on one row, so the picture above them can still be clicked. */
+.mc-tile.small .buttons { flex-wrap: nowrap; gap: 3px; padding: 20px 4px 4px; }
+.mc-tile.small .buttons .btn { flex: 0 1 auto; min-width: 0; min-height: 30px; padding: 0 5px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.mc-flights { position: absolute; inset: 0; pointer-events: none; }
 .mc-flight { position: absolute; left: 0; top: 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 6px 8px; box-sizing: border-box; border-radius: 5px; box-shadow: 0 0 0 2px var(--fcvm), 0 0 24px rgba(124, 196, 255, 0.7); font: 600 12px var(--mono); color: var(--fcvm); text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9); white-space: nowrap; overflow: hidden; }
 .mc-flight span { padding: 2px 6px; border-radius: 4px; background: rgba(6, 8, 11, 0.78); }
 .mc-flight span:last-child { color: var(--text); font-variant-numeric: tabular-nums; }
@@ -39,46 +55,42 @@
 .mc-tile .timer { font: 500 18px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
 .mc-tile .error { font: 400 13px/1.3 var(--sans); color: var(--refused); overflow-wrap: anywhere; text-align: center; }
 
-.mc-caption { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow: hidden; pointer-events: none; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8); }
-.mc-caption .row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
-.mc-caption .slot { flex: none; white-space: nowrap; font: 600 14px var(--mono); color: var(--fcvm); }
-.mc-caption .tps, .mc-caption .in { font: 500 13px var(--mono); font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+.mc-caption { position: absolute; display: flex; flex-wrap: wrap; align-content: flex-start; align-items: baseline; gap: 0 10px; min-width: 0; padding-top: 6px; overflow: hidden; pointer-events: none; font-size: 13px; line-height: 1.4; color: var(--text); }
+.mc-caption > * { white-space: nowrap; }
+.mc-caption .slot { font: 600 14px var(--mono); color: var(--fcvm); }
+.mc-caption .tps, .mc-caption .in { font-variant-numeric: tabular-nums; }
 .mc-caption .tps { color: var(--muted); }
-.mc-caption .forked { margin: 0; font: 500 12px var(--mono); color: var(--fcvm-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mc-caption .forked .split { color: var(--muted); }
-.mc-caption .buttons { display: flex; flex-wrap: wrap; gap: 4px 6px; }
-.mc-caption .buttons .btn { min-height: 28px; padding: 0 10px; font-size: 13px; white-space: nowrap; pointer-events: auto; background: rgba(11, 13, 16, 0.55); }
-.mc-caption .note { margin: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mc-caption .about { margin: 0; font-size: 11px; line-height: 1.3; color: var(--muted); }
-.mc-caption .lent, .mc-caption .join { margin: 0; font-size: 11px; color: var(--fcvm-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mc-caption .join { font-family: var(--mono); color: var(--muted); }
-.mc-caption.compact .row { gap: 0 6px; }
-.mc-caption.compact .slot { font-size: 12px; }
-.mc-caption.compact .tps, .mc-caption.compact .in, .mc-caption.compact .forked { font-size: 10px; }
-.mc-caption.compact .buttons { gap: 3px; }
-.mc-caption.compact .buttons .btn { min-height: 26px; padding: 0 6px; font-size: 11px; }
+.mc-caption .join { min-width: 0; overflow: hidden; text-overflow: ellipsis; font: 500 12px var(--mono); color: var(--muted); pointer-events: auto; user-select: all; }
+.mc-caption.compact { gap: 0 8px; padding-top: 3px; font-size: 12px; line-height: 1.3; }
+/* line-height after the font shorthand: its normal height made the first line 20 px, and a second line ran past the caption */
+.mc-caption.compact .slot { font-size: 12px; line-height: 1.3; }
 
 .mc-sheet .first-change { margin: 0; font: 500 14px var(--mono); font-variant-numeric: tabular-nums; color: var(--text); }
 .mc-sheet .refused { margin: 0; font-size: 13px; color: var(--refused); }
 .mc-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; touch-action: none; user-select: none; -webkit-user-select: none; }
 .mc-pad .btn { justify-content: center; min-height: 44px; padding: 0 6px; touch-action: none; -webkit-touch-callout: none; }
 
+/* A large fleet: how many servers there are is the largest thing on the page. */
+.mc-head { position: absolute; pointer-events: none; overflow: hidden; }
+.mc-head p { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-head .servers { font-size: 52px; font-weight: 650; line-height: 56px; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.facts .event { color: var(--fcvm); }
+@media (max-width: 700px) {
+  .mc-head .servers { font-size: 32px; line-height: 38px; }
+  .mc-head .facts { white-space: normal; }
+}
 /* The field: every server of a large fleet as a cell, beside the 3D tiles (above them on a phone). */
-.mc-field { display: flex; flex-direction: column; min-width: 0; pointer-events: auto; }
-.mc-field-text { display: flex; flex-direction: column; gap: 2px; overflow: hidden; flex: none; }
-.mc-field-text p { margin: 0; font: 500 12px/1.3 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mc-field-text .servers { font: 600 16px/1.25 var(--sans); color: var(--text); }
-.mc-field-text .wave { color: var(--fcvm); }
+.mc-field { position: absolute; display: flex; flex-direction: column; min-width: 0; pointer-events: auto; }
 .mc-field-scroll { flex: none; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .mc-field-canvas { display: block; cursor: pointer; }
 .mc-field-canvas:focus-visible { outline: 2px solid var(--fcvm); outline-offset: 1px; }
 .mc-field-readout { flex: none; display: flex; align-items: center; gap: 4px; min-width: 0; }
-.mc-field-readout p { margin: 0; flex: 1 1 0; min-width: 0; font: 500 11px/18px var(--mono); font-variant-numeric: tabular-nums; color: var(--fcvm-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-field-readout p { margin: 0; flex: 1 1 0; min-width: 0; font-size: 13px; line-height: 18px; font-variant-numeric: tabular-nums; color: var(--fcvm-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mc-field-readout .btn.mini { flex: none; min-width: 26px; min-height: 24px; height: 24px; padding: 0 8px; justify-content: center; font-size: 12px; }
 .mc-field-readout.touch .btn.mini { min-width: 44px; height: 40px; }
-.mc-field-legend { margin: 0; flex: none; display: flex; flex-wrap: wrap; align-content: flex-start; align-items: center; gap: 0 10px; font: 500 10px/16px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; padding-top: 2px; box-sizing: border-box; }
+.mc-field-legend { margin: 0; flex: none; display: flex; flex-wrap: wrap; align-content: flex-start; align-items: center; gap: 0 10px; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; padding-top: 2px; box-sizing: border-box; }
 .mc-field-legend span { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .mc-field-legend i { display: inline-block; width: 8px; height: 8px; flex: none; }
 .mc-field-legend i.none { outline: 1px solid rgb(52, 58, 66); outline-offset: -1px; }
-.mc-field-legend i.ring { outline: 2px solid #fff; outline-offset: -2px; background: rgb(84, 176, 96); }
+.mc-field-legend i.ring { outline: 2px solid #fff; outline-offset: -2px; background: rgb(27, 37, 40); }
 .mc-caption .btn.mini.pin { margin-left: auto; min-height: 22px; padding: 0 8px; font-size: 11px; pointer-events: auto; background: rgba(11, 13, 16, 0.55); }

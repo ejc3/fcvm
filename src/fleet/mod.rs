@@ -15,6 +15,7 @@ pub mod cpuset;
 pub mod lambda_tile;
 pub mod lines;
 pub mod renders;
+pub mod starts;
 pub mod tunnel;
 
 use crate::cli::{FleetArgs, FleetCommand};
@@ -33,6 +34,7 @@ pub async fn cmd_fleet(args: FleetArgs) -> Result<()> {
         FleetCommand::RendersBench(a) => renders::bench(*a).await,
         FleetCommand::RendersReap(a) => renders::reap::cmd(a).await,
         FleetCommand::RendersFrames(a) => renders::frames::cmd(a).await,
+        FleetCommand::StartsDemo(a) => starts::run(*a).await,
     }
 }
 

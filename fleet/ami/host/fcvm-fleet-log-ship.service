@@ -1,0 +1,22 @@
+# Ships the host's boot journal and cloud-init output to CloudWatch Logs (log-ship.py), so a
+# host that never says hello to the coordinator leaves its reason readable after it is
+# terminated. Started only where the launch's user data (ejc3/aws modules/fcvm-fleet-region)
+# wrote /etc/fcvm-fleet/log.env (FLEET_LOG_GROUP, FLEET_LOG_REGION): by the user data's own
+# `systemctl start`, and from boot on a host that reboots.
+[Unit]
+Description=fcvm fleet: ship the host's journal and cloud-init output to CloudWatch Logs
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/fcvm-fleet/log.env
+
+[Service]
+EnvironmentFile=/etc/fcvm-fleet/log.env
+ExecStart=/usr/bin/python3 /usr/local/lib/fcvm-fleet/log-ship.py
+Restart=always
+RestartSec=10
+# SIGTERM sends what is queued, for at most 10 s.
+TimeoutStopSec=20
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

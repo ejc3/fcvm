@@ -8,6 +8,9 @@ import { admin, openWall, raceOver, setTimeOfDay } from "./helpers.ts";
 
 async function shot(page: Page, name: string): Promise<void> {
   const dir = process.env.FLEET_SCREENSHOT_DIR ?? test.info().outputPath();
+  // The rows over the wall's image fade at rest; a move seen by the window alone shows them and hovers nothing.
+  await page.evaluate(() => window.dispatchEvent(new Event("pointermove")));
+  await expect(page.locator(".wall.idle")).toHaveCount(0);
   await page.screenshot({ path: `${dir}/${name}.jpg`, type: "jpeg", quality: 86 });
 }
 
@@ -50,10 +53,10 @@ test("screenshots", async ({ page, browser }) => {
   await admin("/mock/schedule", { clear_cooldown: true, cooldown_s: 0, next_in_ms: 41_000 });
   await page.waitForTimeout(1500);
   await shot(page, "wall-desktop");
-  await page.getByTestId("isolation-link").click();
-  await expect(page.locator("#isolation-title")).toBeFocused();
+  await page.getByTestId("menu").click();
+  await expect(page.locator("#about-title")).toBeFocused();
   await page.waitForTimeout(300);
-  await shot(page, "isolation");
+  await shot(page, "about");
   await page.getByRole("button", { name: "Close" }).click();
 
   const b = await tileBox(page, "ec2:3");

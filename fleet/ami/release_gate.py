@@ -190,7 +190,7 @@ def unattributed(summary, placement):
         if not set(named[0]) <= hosts or not set(named[1]) <= tiles:
             return "has a probe served by a host or tile instance not on the release's images"
         mode, verdict, ok = entry.get("mode"), entry.get("verdict"), entry.get("ok")
-        if mode not in (*MODES, "aggregate"):
+        if mode not in (*MODES, "aggregate", "starts"):
             return "has a probe for an unknown mode"
         if verdict not in ("pass", "image_failure", "inconclusive") or ok is not (verdict == "pass"):
             return "has a probe without a valid verdict"

@@ -91,7 +91,7 @@ fn hold_unless_created(snapshot_dir: &Path, tag: &str) -> std::io::Result<Option
         .create(true)
         .truncate(false)
         .open(lock)?;
-    match fs2::FileExt::try_lock_shared(&file) {
+    match file.try_lock_shared().map_err(std::io::Error::from) {
         Ok(()) => Ok(Some(file)),
         Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
         Err(error) => Err(error),
@@ -109,7 +109,7 @@ pub async fn mark_in_use(file: &File) -> std::io::Result<()> {
     loop {
         // Fully qualified: `std::fs::File` has inherent `try_lock_*` methods with another
         // error type, and inherent methods win over trait methods.
-        match fs2::FileExt::try_lock_shared(file) {
+        match file.try_lock_shared().map_err(std::io::Error::from) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 tokio::time::sleep(IN_USE_RETRY).await;
@@ -141,14 +141,14 @@ fn drop_unless_in_use(
     file: &File,
     advise: &mut dyn FnMut(&File) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    let outcome = match fs2::FileExt::try_lock_exclusive(file) {
+    let outcome = match file.try_lock().map_err(std::io::Error::from) {
         Ok(()) => advise(file).map(|()| true),
         Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
         Err(error) => Err(error),
     };
     // A refused conversion may or may not have dropped the lock it was converting
     // (flock(2)), so the unlock is unconditional.
-    let _ = fs2::FileExt::unlock(file);
+    let _ = file.unlock();
     outcome
 }
 
@@ -357,7 +357,9 @@ mod tests {
         let done = release_with(root.path(), "served", |_file| {
             let reader = File::open(&path).unwrap();
             refused_during_the_drop = Some(
-                fs2::FileExt::try_lock_shared(&reader)
+                reader
+                    .try_lock_shared()
+                    .map_err(std::io::Error::from)
                     .err()
                     .map(|error| error.kind()),
             );
@@ -371,7 +373,9 @@ mod tests {
             "a reader got its mark while the pass was dropping the file it had found idle"
         );
         let reader = File::open(&path).unwrap();
-        fs2::FileExt::try_lock_shared(&reader)
+        reader
+            .try_lock_shared()
+            .map_err(std::io::Error::from)
             .expect("the pass kept the file locked after it had moved on");
     }
 
@@ -379,7 +383,7 @@ mod tests {
     /// `<tag>.creating` and `<tag>.old`.
     fn creating(root: &Path, tag: &str) -> File {
         let lock = File::create(root.join(format!("{tag}.lock"))).unwrap();
-        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        lock.try_lock().unwrap();
         lock
     }
 
@@ -475,7 +479,9 @@ mod tests {
         let done = release_with(root.path(), "served", |_file| {
             let create = File::open(&lock).unwrap();
             refused_during_the_drop = Some(
-                fs2::FileExt::try_lock_exclusive(&create)
+                create
+                    .try_lock()
+                    .map_err(std::io::Error::from)
                     .err()
                     .map(|error| error.kind()),
             );
@@ -489,7 +495,9 @@ mod tests {
             "a create could start while a pass was dropping a directory it could stage"
         );
         let create = File::open(&lock).unwrap();
-        fs2::FileExt::try_lock_exclusive(&create)
+        create
+            .try_lock()
+            .map_err(std::io::Error::from)
             .expect("the pass kept the tag's lock after it had moved on");
     }
 
@@ -562,7 +570,8 @@ mod tests {
             "a file no reader holds is still in the page cache"
         );
         let pass = File::open(&path).unwrap();
-        fs2::FileExt::try_lock_exclusive(&pass)
+        pass.try_lock()
+            .map_err(std::io::Error::from)
             .expect("a reader that gave its file back still holds its mark");
     }
 }

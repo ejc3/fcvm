@@ -257,6 +257,8 @@ pub struct Front {
     public_port: u16,
     /// The id the host's aggregator is named under (`agg-<host>`), for its reports.
     aggregate_id: Option<String>,
+    /// The id the host's Starts split-flap demo is named under (`starts-<host>`), for its reports.
+    starts_id: Option<String>,
     /// Each place's listener port, by the id it last reported.
     routes: Mutex<HashMap<String, u16>>,
     limits: Limits,
@@ -277,13 +279,23 @@ impl Front {
         public_port: u16,
         aggregate_id: Option<String>,
     ) -> Result<Arc<Front>> {
-        Front::bind_limited(listen, public_port, aggregate_id, LIMITS).await
+        Front::bind_limited(listen, public_port, aggregate_id, None, LIMITS).await
+    }
+
+    pub async fn bind_with_starts(
+        listen: SocketAddr,
+        public_port: u16,
+        aggregate_id: Option<String>,
+        starts_id: Option<String>,
+    ) -> Result<Arc<Front>> {
+        Front::bind_limited(listen, public_port, aggregate_id, starts_id, LIMITS).await
     }
 
     async fn bind_limited(
         listen: SocketAddr,
         public_port: u16,
         aggregate_id: Option<String>,
+        starts_id: Option<String>,
         limits: Limits,
     ) -> Result<Arc<Front>> {
         let listener = TcpListener::bind(listen)
@@ -293,6 +305,7 @@ impl Front {
             listen: listener.local_addr()?,
             public_port,
             aggregate_id,
+            starts_id,
             routes: Mutex::new(HashMap::new()),
             limits,
             hellos: Counts::new(),
@@ -315,6 +328,12 @@ impl Front {
         let mut r = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         r.retain(|i, p| *p != port || i == id);
         r.insert(id.to_string(), port);
+    }
+
+    /// Remove any backend route for `id`.
+    fn unroute(&self, id: &str) {
+        let mut r = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        r.remove(id);
     }
 
     /// The listener port of the place `name` is for.
@@ -370,6 +389,32 @@ impl Front {
                     }
                 }
                 hello
+            }
+            AgentMsg::Starts {
+                stream_url,
+                ipv6,
+                ipv4,
+                v4_port,
+            } => {
+                let v4_port = match (&ipv4, v4_port, &self.starts_id) {
+                    (Some(_), Some(port), Some(id)) => {
+                        self.route(id, port);
+                        Some(self.public_port)
+                    }
+                    _ => v4_port,
+                };
+                AgentMsg::Starts {
+                    stream_url,
+                    ipv6,
+                    ipv4,
+                    v4_port,
+                }
+            }
+            AgentMsg::StartsStopped => {
+                if let Some(id) = &self.starts_id {
+                    self.unroute(id);
+                }
+                AgentMsg::StartsStopped
             }
             other => other,
         }
@@ -667,7 +712,7 @@ mod tests {
     use rustls::pki_types::ServerName;
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(crate::tls_provider::provider())
     }
 
     /// A certificate for every launch name of `zone`, and the client trust that takes it.
@@ -843,6 +888,39 @@ mod tests {
         assert_eq!(
             front.backend("agg-host-1-abcdefgh-v4.fcvm.dev"),
             Some(20216)
+        );
+        let front_with_starts = Front::bind_with_starts(
+            "127.0.0.1:0".parse().unwrap(),
+            443,
+            Some("agg-host-1".into()),
+            Some("starts-host-1".into()),
+        )
+        .await
+        .unwrap();
+        let starts = front_with_starts.publish(AgentMsg::Starts {
+            stream_url: "ws://h:20310/starts/v1".into(),
+            ipv6: Some("2001:db8::2000".into()),
+            ipv4: Some("192.0.2.10".into()),
+            v4_port: Some(22224),
+        });
+        assert_eq!(
+            match starts {
+                AgentMsg::Starts { v4_port, .. } => v4_port,
+                _ => None,
+            },
+            Some(443)
+        );
+        assert_eq!(
+            front_with_starts.backend("starts-host-1-abcdefgh-v4.fcvm.dev"),
+            Some(22224)
+        );
+        assert_eq!(
+            front_with_starts.publish(AgentMsg::StartsStopped),
+            AgentMsg::StartsStopped
+        );
+        assert_eq!(
+            front_with_starts.backend("starts-host-1-abcdefgh-v4.fcvm.dev"),
+            None
         );
         // A place with no IPv4 path keeps none, and other messages pass unchanged.
         assert_eq!(v4_port(&front.publish(report("slot-4", None))), None);
@@ -1104,7 +1182,7 @@ mod tests {
             relayed_per_source_frames: 8,
             ..LIMITS
         };
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, limits)
             .await
             .unwrap();
         let (port, _) = holding_place().await;
@@ -1145,7 +1223,7 @@ mod tests {
     #[tokio::test]
     async fn the_frame_socket_is_routed_from_the_hello_and_held_to_its_limit() {
         assert_eq!(MAX_RELAYED_PER_SOURCE_FRAMES, 64);
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, LIMITS)
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, LIMITS)
             .await
             .unwrap();
         let (port, accepted, sources) = proxied_place().await;
@@ -1238,7 +1316,7 @@ mod tests {
             relayed_per_source_frames: 2,
             ..LIMITS
         };
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, limits)
             .await
             .unwrap();
         let mut places = HashMap::new();
@@ -1363,7 +1441,7 @@ mod tests {
     /// carried the same bytes.
     #[tokio::test]
     async fn only_a_relay_to_the_frame_socket_has_its_buffers_fixed() {
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, LIMITS)
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, LIMITS)
             .await
             .unwrap();
         let (slot_port, _) = holding_place().await;
@@ -1423,6 +1501,7 @@ mod tests {
         let front = Front::bind_limited(
             "127.0.0.1:0".parse().unwrap(),
             443,
+            None,
             None,
             Limits {
                 renders_write_deadline: deadline,
@@ -1506,6 +1585,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             443,
             None,
+            None,
             Limits {
                 renders_write_deadline: deadline,
                 ..LIMITS
@@ -1554,6 +1634,7 @@ mod tests {
         let front = Front::bind_limited(
             "127.0.0.1:0".parse().unwrap(),
             443,
+            None,
             None,
             Limits {
                 renders_relayed: 2,

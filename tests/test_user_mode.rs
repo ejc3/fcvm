@@ -283,3 +283,115 @@ async fn test_user_mode_fuse_mount_readable() -> Result<()> {
     println!("  PASSED!");
     Ok(())
 }
+
+/// The guest runs the upstream container runtime the rootfs installs from
+/// scripts/container-runtime (podman v6.2.1, crun 1.31, conmon v2.2.1, netavark v2.1.0),
+/// for root and for the `--user` account, and podman mounts its store with the kernel's
+/// overlay or btrfs: the rootfs has no fuse-overlayfs, so a store that needed one would
+/// fail here rather than at a user's first run. The container runs from the image store the
+/// host's podman built, read by the guest's podman 6. Podman reads the archive's seccomp
+/// profile, which leaves AF_VSOCK sockets open to a container.
+#[tokio::test]
+async fn the_guest_runs_the_upstream_container_runtime_for_root_and_the_user() -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names("ctr-runtime");
+    let uid = 1000;
+    let (mut _child, fcvm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--user",
+        &format!("{uid}:{uid}"),
+        common::ALPINE_IMAGE,
+        "sleep",
+        "300",
+    ])
+    .await
+    .context("spawning fcvm with --user")?;
+    let result = async {
+        common::poll_health_by_pid(fcvm_pid, 300).await?;
+        let prefix: Vec<String> = serde_json::from_str(
+            &common::exec_in_vm(fcvm_pid, &["cat", "/run/fcvm-podman-cmd-prefix.json"]).await?,
+        )
+        .context("reading the user's podman command prefix")?;
+        assert!(!prefix.is_empty(), "--user gave no podman command prefix");
+        let as_user: Vec<&str> = prefix.iter().map(String::as_str).collect();
+        for (who, prefix) in [("root", &[][..]), ("the user", &as_user[..])] {
+            let mut argv = prefix.to_vec();
+            argv.extend(["podman", "info", "--format", "json"]);
+            let out = common::exec_in_vm(fcvm_pid, &argv).await?;
+            let json = out
+                .find('{')
+                .map(|at| &out[at..])
+                .with_context(|| format!("podman info as {who} printed no JSON: {out}"))?;
+            let info: serde_json::Value = serde_json::from_str(json)
+                .with_context(|| format!("podman info as {who}: {out}"))?;
+            let text = |pointer: &str| info.pointer(pointer).and_then(|v| v.as_str()).unwrap_or("");
+            assert_eq!(text("/version/Version"), "6.2.1", "podman as {who}");
+            assert_eq!(text("/host/ociRuntime/name"), "crun", "runtime as {who}");
+            assert!(
+                text("/host/ociRuntime/version").contains("crun version 1.31"),
+                "crun as {who}: {}",
+                text("/host/ociRuntime/version")
+            );
+            assert!(
+                text("/host/conmon/version").contains("conmon version 2.2.1"),
+                "conmon as {who}: {}",
+                text("/host/conmon/version")
+            );
+            assert_eq!(text("/host/networkBackend"), "netavark", "network as {who}");
+            assert_eq!(
+                text("/host/security/seccompProfilePath"),
+                "/usr/share/containers/seccomp.json",
+                "seccomp profile as {who}"
+            );
+            let driver = text("/store/graphDriverName");
+            assert!(
+                driver == "overlay" || driver == "btrfs",
+                "graph driver as {who}: {driver}"
+            );
+            let options = info
+                .pointer("/store/graphOptions")
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !options.to_string().contains("mount_program"),
+                "the store as {who} takes a mount program: {options}"
+            );
+        }
+        // The installed profile lets a container open AF_VSOCK sockets (--vsock-dir), which
+        // podman 6's built-in default answers with EPERM.
+        let profile: serde_json::Value = serde_json::from_str(
+            &common::exec_in_vm(fcvm_pid, &["cat", "/usr/share/containers/seccomp.json"]).await?,
+        )
+        .context("reading the guest's seccomp profile")?;
+        let af_vsock = u64::from(libc::AF_VSOCK as u32);
+        let naming_vsock: Vec<&serde_json::Value> = profile["syscalls"]
+            .as_array()
+            .context("the profile has no syscalls")?
+            .iter()
+            .filter(|rule| {
+                rule["names"]
+                    .as_array()
+                    .is_some_and(|n| n.iter().any(|n| n == "socket"))
+            })
+            .filter(|rule| {
+                rule["args"].as_array().into_iter().flatten().any(|arg| {
+                    arg["index"] == 0 && (arg["value"] == af_vsock || arg["valueTwo"] == af_vsock)
+                })
+            })
+            .collect();
+        assert!(
+            naming_vsock.is_empty(),
+            "the guest's seccomp profile singles out AF_VSOCK: {naming_vsock:?}"
+        );
+        let id = common::exec_in_container(fcvm_pid, &["id", "-u"]).await?;
+        assert_eq!(id.trim(), uid.to_string(), "the container's user");
+        anyhow::Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    result
+}

@@ -63,6 +63,13 @@ function view(s: ClientState, now: number, over: Partial<WallInput> = {}) {
   });
 }
 
+it("the wall's panel stops saying EC2 when the view lists a Lambda tile", () => {
+  const lam = view(stateWith(lambdaFleet()), EPOCH);
+  expect(lam.landing.added[0]).toBe("About half are restored by fcvm; the rest are started on AWS the usual way.");
+  const ec2 = view(stateWith(fleet(2, 2)), EPOCH);
+  expect(ec2.landing.added[0]).toContain("EC2");
+});
+
 function race(start: number, over: Partial<RelaunchAll> = {}): RelaunchAll {
   return {
     started_at: start,
@@ -953,7 +960,7 @@ describe("the stage", () => {
     }
     expect(v.labels.sides[0]!.x).toBeLessThan(v.layout!.halfLineX!);
     expect(v.labels.sides[1]!.x).toBeGreaterThan(v.layout!.halfLineX!);
-    expect(v.sentence).toBe("Each square is its own virtual machine with its own NVIDIA GPU. Restart them all and watch which side comes back.");
+    expect(v.landing.line).toBe("Each square is a virtual machine with its own NVIDIA GPU.");
   });
 
   it("shortens a half's tag to its name when that half is too narrow for the whole tag", () => {
@@ -1304,6 +1311,17 @@ describe("streaming modes", () => {
     expect(v.plan.mode).toBe("direct");
     expect(v.play!.streams).toMatchObject({ on: true, disabled: true });
   });
+  it("says switching only until the worker draws the planned mode, whatever the saved choice", () => {
+    // No aggregates: the saved "aggregated" plans direct, so once direct is drawn nothing is switching.
+    const s = stateWith(fleet(2, 2));
+    expect(s.ui.mode).toBe("aggregated");
+    const drawn = reduce(s, { type: "ui", patch: { shownMode: "direct" } });
+    expect(view(drawn, EPOCH).play!.streams.note).toMatch(/^8 streams straight from the VMs/);
+    // Aggregates and the saved "aggregated": switching while direct is still drawn, not once it is drawn.
+    const a = stateWith(fleet(2, 2, { aggregates: aggs }));
+    expect(view(reduce(a, { type: "ui", patch: { shownMode: "direct" } }), EPOCH).play!.streams.note).toMatch(/^switching\. /);
+    expect(view(reduce(a, { type: "ui", patch: { shownMode: "aggregated" } }), EPOCH).play!.streams.note).not.toMatch(/switching/);
+  });
   it("suggests aggregated when the link reports less than direct needs, or direct streams run late", () => {
     expect(suggestMode({ aggregators: 2, downlinkMbps: 4, directBps: 30e6, lateShare: null }).mode).toBe("aggregated");
     expect(suggestMode({ aggregators: 2, downlinkMbps: 10, directBps: 30e6, lateShare: null }).mode).toBe("direct");
@@ -1386,7 +1404,7 @@ describe("asleep and waking", () => {
     const st = sleeping({ state: "asleep", asleep_since: EPOCH - 600_000, reason: "budget" });
     let s = stateWith(st);
     // Seats full: this viewer watches the broadcast while the fleet is awake.
-    const late = { type: "admission", seat: null, locked: true, reason: "Direct streams are full, so you are watching the broadcast.", direct: null, broadcast: { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 }, seat_free: false, capacity: 500, verify: false };
+    const late = { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 }, seat_free: false, capacity: 500, verify: false };
     s = msg(s, late);
     const media = { base: "/media", meta: null };
     let v = view(s, EPOCH, { media });

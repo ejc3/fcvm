@@ -332,3 +332,236 @@ fn a_config_that_will_not_load_is_an_error_not_a_panic() {
         "stderr: {stderr}"
     );
 }
+
+/// `fcvm paths --json` prints the directories `fcvm::paths` resolves, as one JSON object: the
+/// data directory FCVM_DATA_DIR names and its state directory (`paths::state_dir`: the
+/// `state` directory of the runtime directory `fcvm::runtime_dir::locate` names for that data
+/// directory; here a named base, FCVM_RUNTIME_DIR, so the answer does not depend on the
+/// host's /run). It reads no VM state and makes nothing: the data directory and the base are
+/// still empty afterwards.
+#[test]
+fn paths_prints_the_directories_the_path_functions_resolve() {
+    let fcvm_path = common::find_fcvm_binary().expect("fcvm binary not found");
+    let data = tempfile::tempdir().expect("temporary data directory");
+    let base = tempfile::tempdir().expect("temporary runtime base");
+    let output = Command::new(&fcvm_path)
+        .args(["paths", "--json"])
+        .env("FCVM_DATA_DIR", data.path())
+        .env("FCVM_RUNTIME_DIR", base.path())
+        .output()
+        .expect("failed to run fcvm");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "one JSON line, got: {stdout}");
+    let value: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON object");
+    assert_eq!(
+        value["data_dir"],
+        data.path().to_str().expect("UTF-8 temp path"),
+        "{stdout}"
+    );
+    let host = fcvm::runtime_dir::Host::current().expect("this host's boot id and uid");
+    let runtime = fcvm::runtime_dir::locate(
+        Some(base.path().as_os_str().to_owned()),
+        None,
+        data.path(),
+        std::path::Path::new("/run"),
+        &host,
+    );
+    assert_eq!(
+        value["state_dir"],
+        runtime.dir.join("state").to_str().expect("UTF-8 temp path"),
+        "{stdout}"
+    );
+    for dir in [data.path(), base.path()] {
+        let made: Vec<_> = std::fs::read_dir(dir)
+            .expect("read the directory")
+            .collect();
+        assert!(
+            made.is_empty(),
+            "fcvm paths created {made:?} in {}",
+            dir.display()
+        );
+    }
+}
+
+/// The exec helpers join their command and run it through the guest's `sh -c`, so a command
+/// that is itself `sh -c SCRIPT` would give the inner shell only SCRIPT's first word: a
+/// `dd` with no operands that copies nothing and exits 0. The helpers refuse that form.
+#[test]
+fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
+    for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash", "ash", "/bin/dash"] {
+        for refused in [
+            format!("{shell} -c dd if=/dev/zero of=f"),
+            format!("{shell} -c dd >/dev/null of=/tmp/example-output bs=1 count=1"),
+            format!("{shell} -c dd >& /tmp/out of=f"),
+            format!("{shell} -c true; echo done"),
+        ] {
+            let r = common::exec_script(&[refused.as_str()]);
+            assert!(r.is_err(), "{refused} was accepted: {r:?}");
+        }
+        let split = common::exec_script(&[shell, "-c", "dd if=/dev/zero of=f"]);
+        assert!(split.is_err(), "{shell} -c split was accepted: {split:?}");
+        for ok in [
+            format!("{shell} -c 'dd if=/dev/zero of=f'"),
+            format!("{shell} -c 'sleep 600' >/dev/null 2>&1 &"),
+            format!("{shell} -c 'true' 2>&1; echo status=$?"),
+            format!("{shell} -c 'true'; echo status=$?"),
+            format!("{shell} -c 'x'|grep y"),
+            format!("{shell} -c 'echo \"$1\"' sh arg"),
+            format!("{shell} -c \"echo hi\" > \"/tmp/my file\""),
+            format!("{shell} -c true"),
+        ] {
+            assert_eq!(common::exec_script(&[ok.as_str()]).unwrap(), ok);
+        }
+    }
+    assert_eq!(
+        common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
+        "dd if=/dev/zero of=f 2>&1 && echo done"
+    );
+    assert_eq!(
+        common::exec_script(&["head -c 1 /tmp/f"]).unwrap(),
+        "head -c 1 /tmp/f"
+    );
+    assert_eq!(
+        common::exec_script(&["ping", "-6", "-c", "1", "fd00::2"]).unwrap(),
+        "ping -6 -c 1 fd00::2"
+    );
+}
+
+/// Runs fcvm with `args` and `envs` in a new user namespace with RLIMIT_NPROC `nproc`, and
+/// returns its exit status, `None` if it still ran after 20 s, and its stderr.
+///
+/// RLIMIT_NPROC is counted per user namespace from Linux 5.14, so in a new one the limit counts
+/// this command's threads alone. The kernel exempts the host's root user from it, so a root test
+/// run becomes `nobody` first, and starts the binary it opened as root.
+fn run_with_nproc(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    nproc: libc::rlim_t,
+) -> (Option<std::process::ExitStatus>, String) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fcvm = std::fs::File::open(common::find_fcvm_binary().expect("fcvm binary not found"))
+        .expect("open the fcvm binary");
+    let fd = fcvm.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let refused = |r: libc::c_int| match r {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    // Safe: system calls only, between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::geteuid() == 0 {
+                refused(libc::setgid(65534))?;
+                refused(libc::setuid(65534))?;
+            }
+            refused(libc::unshare(libc::CLONE_NEWUSER))?;
+            let limit = libc::rlimit {
+                rlim_cur: nproc,
+                rlim_max: nproc,
+            };
+            refused(libc::setrlimit(libc::RLIMIT_NPROC, &limit))?;
+            refused(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))
+        });
+    }
+    let mut child = cmd.spawn().expect("start fcvm");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for fcvm") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().expect("kill fcvm");
+            child.wait().expect("reap fcvm");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stderr)
+}
+
+/// A command the system refuses a worker thread exits with an error. Tokio panics there, and
+/// the process then waited for ever for the workers it had started, so `fcvm snapshot create`
+/// never came back to its caller.
+#[test]
+fn a_command_that_cannot_start_its_threads_exits() {
+    let (status, stderr) = run_with_nproc(
+        &["snapshot", "create", "--pid", "1", "--tag", "t"],
+        &[("FCVM_RUNTIME_WORKERS", "8")],
+        4,
+    );
+    assert!(
+        stderr.contains("spawn worker thread"),
+        "the limit was not reached: {stderr}"
+    );
+    let status = status.unwrap_or_else(|| panic!("fcvm still ran after 20 s: {stderr}"));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Error: fcvm could not start its worker threads"),
+        "{stderr}"
+    );
+}
+
+/// A blocking-pool thread the system refuses after the runtime is up ends the command the
+/// same way as a refused worker: one error and exit 1. Tokio panics on it, and the command
+/// exited 101, which its caller cannot tell from a crash (#2627). With one worker the
+/// runtime starts no thread, so under a limit of one the first thread fcvm asks for is a
+/// blocking-pool thread: `snapshot import` first collects what killed commands left, on one.
+#[test]
+fn a_command_refused_a_blocking_pool_thread_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    // A root run starts fcvm as nobody: the data directory is open to it, and so is a copy of
+    // the config this run would read.
+    let dir = tempfile::tempdir().expect("make a directory");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("open the directory");
+    // fcvm reads `$FCVM_CONFIG_DIR/fcvm/rootfs-config.toml`.
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(config_dir.join("fcvm")).expect("make the config directory");
+    std::fs::copy(
+        fcvm::setup::rootfs::find_config_file(None).expect("find the config"),
+        config_dir.join("fcvm").join("rootfs-config.toml"),
+    )
+    .expect("copy the config");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir).expect("make the data directory");
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o777))
+        .expect("open the data directory");
+    let (status, stderr) = run_with_nproc(
+        &["snapshot", "import", "--input", "/dev/null"],
+        &[
+            ("FCVM_RUNTIME_WORKERS", "1"),
+            (
+                "FCVM_CONFIG_DIR",
+                config_dir.to_str().expect("a UTF-8 path"),
+            ),
+            ("FCVM_DATA_DIR", data_dir.to_str().expect("a UTF-8 path")),
+        ],
+        1,
+    );
+    assert!(
+        stderr.contains("OS can't spawn worker thread"),
+        "no blocking-pool thread was refused: {stderr}"
+    );
+    let status = status.unwrap_or_else(|| panic!("fcvm still ran after 20 s: {stderr}"));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Error: fcvm could not start its worker threads"),
+        "{stderr}"
+    );
+}

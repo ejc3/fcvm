@@ -3,6 +3,7 @@
 import hashlib
 import concurrent.futures
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -300,6 +301,20 @@ class PipelineTests(unittest.TestCase):
 
     def no_manifest(self):
         self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
+
+    def test_the_renders_track_asks_for_no_tls_identity(self):
+        env = {"FLEET_AMI_BROKER_ARN": "b", "FLEET_AMI_BUCKET": "k", "FLEET_AMI_REGION": "r",
+               "FLEET_AMI_ASSET_REGION": "r", "FLEET_AMI_SECRET_REGION": "r",
+               "FLEET_AMI_PUBLISHED_ASSET_BUCKET": "p", "FLEET_AMI_PUBLISHED_ASSET_REGION": "r",
+               "CODEBUILD_BUILD_ID": "i", "CODEBUILD_RESOLVED_SOURCE_VERSION": "c",
+               "FLEET_AMI_CAPABILITY": "x"}
+        config = pipeline.read_config({**env, "FLEET_AMI_TRACK": "renders"})
+        self.assertEqual(config["track"], "renders")
+        self.assertNotIn("tls_build_arn", config)
+        with self.assertRaises(KeyError):
+            pipeline.read_config(env)
+        tls = {"FLEET_AMI_TLS_BUILD_ARN": "a", "FLEET_AMI_TLS_TEST_ARN": "b"}
+        self.assertEqual(pipeline.read_config({**env, **tls})["tls_test_arn"], "b")
 
     def test_pair_requires_fresh_hardware_three_boots_then_cleanup(self):
         result = self.run_driver()
@@ -628,6 +643,38 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("limits='MINECRAFT_JOIN_LIMITS=enforced\\n'", block)
         self.assertIn("printf \"$limits\" > /etc/fcvm-fleet/minecraft.env", build)
 
+    def test_minecraft_env_says_how_many_servers_the_agent_runs_behind_the_front(self):
+        # The host bootstrap (ejc3/aws modules/fcvm-fleet-region) gives an image --minecraft past 4
+        # only when minecraft.env says its agent runs that many: an agent from before #2119 had 4
+        # published Minecraft ports and refuses a fifth server, and the host's agent does not
+        # start. The build reads the count from the tree's own fleet/published-ports.json, and
+        # only from a Minecraft range that is not published (reached through the front on 443).
+        source = (HERE / "host/build.sh").read_text()
+        build = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["build"]
+        start = build.index("  servers=$(")
+        end = build.index("\n", build.index("MINECRAFT_SERVERS_MAX=", start))
+        self.assertLess(end, build.index("> /etc/fcvm-fleet/minecraft.env"))
+        snippet = build[start:end]
+        declared = json.loads((HERE.parents[1] / "fleet/published-ports.json").read_text())
+        published = copy.deepcopy(declared)
+        for r in published["gpu_host_ipv4"]["ranges"]:
+            if r["mode"] == "minecraft":
+                r.update(offset=12, count=4, published=True)
+        before = copy.deepcopy(published)
+        for r in before["gpu_host_ipv4"]["ranges"]:
+            r.pop("published")
+        want = {r["mode"]: r["count"] for r in declared["gpu_host_ipv4"]["ranges"]}["minecraft"]
+        for name, doc, line in (("this tree", declared, f"MINECRAFT_SERVERS_MAX={want}\\n"),
+                                ("a published range", published, ""),
+                                ("a tree from before published", before, "")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as src:
+                (Path(src) / "fleet").mkdir()
+                (Path(src) / "fleet/published-ports.json").write_text(json.dumps(doc))
+                out = subprocess.run(["bash", "-euc", f'limits=\n{snippet}\nprintf %s "$limits"'],
+                                     env={"SRC": src, "PATH": os.environ["PATH"]},
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out, line)
+
     def test_the_bake_drops_build_only_state_from_the_root(self):
         # A host hydrates every root block it reads from the image's snapshot, and the image is
         # what every host boots: the compiler cache (4.1 GB on the cad0ddad image), the Rust
@@ -757,6 +804,87 @@ class PipelineTests(unittest.TestCase):
         settings = [line.split("=", 1)[0].strip() for line in unit.splitlines() if "=" in line and not line.lstrip().startswith("#")]
         self.assertNotIn("DefaultDependencies", settings)
         self.assertIn("DefaultDependencies=no", (HERE / "host/fcvm-fleet-store.service").read_text())
+
+    def test_multi_user_target_does_not_wait_for_the_store_through_the_agent(self):
+        # A target orders itself after every unit it wants that has default dependencies. The
+        # agent keeps them (the test above) and orders itself after the store, so an agent
+        # wanted by multi-user.target held multi-user.target, and cloud-final after it, until
+        # the store was restored: on a gpubox from the host image multi-user.target was reached
+        # within 10 ms of the store's end on a cold and a warm boot (2026-12-03, #2344). The
+        # fleet's user data runs in cloud-final and writes agent.env, so the agent started only
+        # after the user data ran behind the restore (1.7 s from store ready to agent on a
+        # staging wake) instead of at the restore's end. The store wants the agent instead, and
+        # each build re-enables it so a builder from a base image drops the old symlink.
+        for family, unit, build in (("host", "host/fcvm-fleet-agent.service", "host/build.sh"),
+                                    ("renders", "renders/fcvm-fleet-renders-agent.service", "renders/build.sh")):
+            with self.subTest(family=family):
+                text = (HERE / unit).read_text()
+                settings = [line.split("=", 1) for line in text.splitlines()
+                            if "=" in line and not line.lstrip().startswith("#")]
+                self.assertNotIn("DefaultDependencies", [k.strip() for k, _ in settings])
+                self.assertIn("fcvm-fleet-store.service",
+                              " ".join(v for k, v in settings if k.strip() == "After").split())
+                wanted_by = " ".join(v for k, v in settings if k.strip() in ("WantedBy", "RequiredBy")).split()
+                self.assertEqual(wanted_by, ["fcvm-fleet-store.service"])
+                name = unit.rsplit("/", 1)[1]
+                source = (HERE / build).read_text()
+                self.assertIn(f"systemctl reenable {name}", source)
+                self.assertNotRegex(source, rf"systemctl enable [^\n]*{re.escape(name)}")
+
+    def test_a_failed_warm_launch_puts_the_vms_reason_in_the_phase_log(self):
+        # build.sh sends warm.sh's own output to the phase log, which the factory archives, and
+        # the VM's output to warm.log, which it does not. On 2026-12-12 the phase log ended at
+        # "warm: ok=0 first_frame_ms=10086" with the reason only in warm.log (ejc3/aws#1315).
+        with tempfile.TemporaryDirectory(prefix="fleet-warm-failure-") as directory:
+            bin_dir, log = Path(directory, "bin"), Path(directory, "warm.log")
+            bin_dir.mkdir()
+            for name, body in (("fcvm", "echo 'Error: example reason the warm VM stopped' >&2\nexit 1\n"),
+                               ("curl", "exit 7\n")):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body)
+                (bin_dir / name).chmod(0o755)
+            result = subprocess.run(["bash", str(HERE / "host/warm.sh"), "0000:00:00.0", str(log)],
+                                    env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, capture_output=True,
+                                    text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("warm: ok=0", result.stdout)
+        self.assertIn("Error: example reason the warm VM stopped", result.stdout)
+
+    def test_the_installed_fcvm_reads_the_config_its_build_wrote(self):
+        # `make build` writes its config beside its own binary (target/release/build-config, #2288)
+        # and fcvm reads that file before any user's. An fcvm installed elsewhere without it read
+        # the ~/.config/fcvm a base image carried: on 2026-12-12 the host build's warm VM failed on
+        # one written on 2026-12-02 by an older build (ejc3/aws#1315).
+        rootfs = (HERE.parent.parent / "src/setup/rootfs.rs").read_text()
+        self.assertIn('exe.parent()?.join("build-config").join(CONFIG_FILE)', rootfs)
+        for build in ("host/build.sh", "renders/build.sh"):
+            with self.subTest(build=build), tempfile.TemporaryDirectory(prefix="fleet-install-fcvm-") as directory:
+                root = Path(directory)
+                release, dest = root / "src/target/release", root / "bin"
+                (release / "build-config").mkdir(parents=True)
+                dest.mkdir()
+                for name in ("fcvm", "fc-agent"):
+                    (release / name).write_text("#!/bin/sh\n")
+                    (release / name).chmod(0o755)
+                (release / "build-config/rootfs-config.toml").write_text("# this build's config\n")
+                source = (HERE / build).read_text()
+                steps = [line for line in source.splitlines()
+                         if "target/release" in line and "/usr/local/bin" in line and not line.lstrip().startswith("#")]
+                self.assertEqual(len(steps), 1, steps)
+                script = "\n".join([
+                    "set -euo pipefail",
+                    f"HERE={shlex.quote(str((HERE / build).parent))}",
+                    f"SRC={shlex.quote(str(root / 'src'))}",
+                    'as_user() { bash -c "$1"; }',
+                    steps[0].replace("/usr/local/bin", str(dest)),
+                ])
+                result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("fcvm", "fc-agent"):
+                    self.assertTrue(os.access(dest / name, os.X_OK), name)
+                installed = dest / "build-config/rootfs-config.toml"
+                self.assertTrue(installed.is_file(), "no config beside the installed fcvm")
+                self.assertEqual(installed.read_text(), "# this build's config\n")
 
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
@@ -1925,8 +2053,14 @@ class RendersTrackTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "track"):
             pipeline.Pipeline(self.broker, self.worker, {**CONFIG, "track": "everything"})
         # The pair's CodeBuild project sets nothing new: without FLEET_AMI_TRACK it builds the pair.
+        env = {"FLEET_AMI_BROKER_ARN": "b", "FLEET_AMI_BUCKET": "k", "FLEET_AMI_REGION": "r",
+               "FLEET_AMI_ASSET_REGION": "r", "FLEET_AMI_SECRET_REGION": "r",
+               "FLEET_AMI_PUBLISHED_ASSET_BUCKET": "p", "FLEET_AMI_PUBLISHED_ASSET_REGION": "r",
+               "CODEBUILD_BUILD_ID": "i", "CODEBUILD_RESOLVED_SOURCE_VERSION": "c",
+               "FLEET_AMI_CAPABILITY": "x", "FLEET_AMI_TLS_BUILD_ARN": "a", "FLEET_AMI_TLS_TEST_ARN": "b"}
+        self.assertEqual(pipeline.read_config(env)["track"], "pair")
         source = (HERE / "pipeline.py").read_text().split("\ndef main():", 1)[1]
-        self.assertIn('config["track"] = os.environ.get("FLEET_AMI_TRACK", "pair")', source)
+        self.assertIn("read_config(os.environ)", source)
 
 
 class RendersRecipeTests(unittest.TestCase):
@@ -1934,9 +2068,19 @@ class RendersRecipeTests(unittest.TestCase):
         import tomllib
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
         profile = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())["kernel_profiles"]["nested"]["arm64"]
-        # make install-host-kernel writes the profile's boot_args to GRUB; the check expects these
-        self.assertEqual(conf["RENDERS_BOOT_PARAMS"], profile["boot_args"])
+        # The recorded campaign's line, numa=off included, which the host kernel's own boot_args
+        # dropped: prep writes these to GRUB after make install-host-kernel, replacing those.
         self.assertEqual(conf["RENDERS_BOOT_PARAMS"].split(), ["kvm-arm.mode=nested", "numa=off", "arm64.nv2"])
+        self.assertNotIn("numa=off", profile["host_kernel"]["boot_args"].split())
+        _, phases = renders_phases()
+        prep = phases["prep"]
+        write = prep.index('"$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg')
+        # The cloud image's line plus exactly these, as install-host-kernel writes its own.
+        self.assertIn('\\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\\n\' \\\n'
+                      '    "$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg', prep)
+        self.assertLess(prep.index('make install-host-kernel"'), write)
+        self.assertLess(write, prep.index("update-grub", write))
+        self.assertLess(prep.index("update-grub", write), prep.index("renders-kernel"))
         self.assertEqual(conf["RENDERS_HUGEPAGES"], "34000")
 
     def test_prep_installs_fcvms_host_kernel_and_records_grubs_default(self):
@@ -2119,8 +2263,10 @@ class RendersRecipeTests(unittest.TestCase):
                 self.assertIn('"$HERE/../host/fcvm-fleet-store.service"', phases[phase])
         enable = [line for line in phases["prep"].splitlines() if line.strip().startswith("systemctl enable ")]
         self.assertEqual(len(enable), 1)
-        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service"):
+        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
             self.assertIn(unit, enable[0])
+        # The agent is re-enabled on a line of its own (test_multi_user_target_does_not_wait_...).
+        self.assertIn("\n  systemctl reenable fcvm-fleet-renders-agent.service\n", phases["prep"] + "\n")
 
     def test_the_agents_unit_is_the_benchs_unit(self):
         unit = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
@@ -2149,6 +2295,7 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertNotIn("AmbientCapabilities", unit)
         self.assertIn("net.ipv4.ip_unprivileged_port_start=0", (RENDERS / "build.sh").read_text())
         self.assertEqual(unit["ConditionPathExists"], ["/etc/fcvm-fleet/agent.env"])
+        self.assertEqual(unit["AssertPathExists"], ["/etc/fcvm-fleet/renders.conf"])
         for key in ("Requires", "After"):
             words = " ".join(unit[key]).split()
             for name in ("cve-2026-98432-mitigation.service", "fcvm-fleet-hugepages.service", "fcvm-fleet-store.service",
@@ -2714,37 +2861,102 @@ class RendersUnitProofTests(unittest.TestCase):
         settings = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
         props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
         for key, values in settings.items():
-            if key in ("ExecStart", "Description", "Requires", "After", "Wants", "ConditionPathExists", "WantedBy"):
+            if key in ("ExecStart", "Description", "Requires", "After", "Wants", "ConditionPathExists", "AssertPathExists", "WantedBy"):
                 continue
             for value in values:
                 if value == "/etc/fcvm-fleet/agent.env":
                     value = "/tmp/validation-agent.env"
                 self.assertIn(key + "=" + value, props)
         self.assertNotIn("EnvironmentFile=/etc/fcvm-fleet/agent.env", props)
+        # the transient unit never restarts the agent, whatever the installed unit says
+        self.assertIn("Restart=on-failure", props)
+        self.assertEqual(props[-1], "Restart=no")
         words = settings["ExecStart"][0].split()
         self.assertEqual(argv[-len(words):], words)
 
     def test_the_census_is_renders_bench_shs(self):
+        # Both take the state and data directories from fcvm's own answer. The state directory
+        # here is not under the data directory, so neither side can have joined one to the other.
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
-        ours = guest.unit_census(conf, "fcvm-fleet-renders-unit-check")
+        paths = {"state_dir": "/run/example-runtime/state", "data_dir": "/mnt/example-data"}
+        ours = guest.unit_census(conf, "fcvm-fleet-renders-unit-check", paths)
+        self.assertEqual(ours[ours.index("--state-dir") + 1], "/run/example-runtime/state")
+        self.assertEqual(ours[ours.index("--vm-dir") + 1], "/mnt/example-data/vm-disks")
         bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
         fn = re.search(r"\ncensus_args\(\) \{.*?\n\}\n", bench, re.S).group(0)
         env = {"PATH": "/usr/bin:/bin", "UNIT": "fcvm-fleet-renders-unit-check",
                "STATUS": conf["RENDERS_OUT"] + ".status.json", "OUT": conf["RENDERS_OUT"],
                "RUN_DIR": conf["RENDERS_RUN_DIR"], "TAG": conf["RENDERS_SNAPSHOT_TAG"],
-               "MAX_ENGINES": conf["RENDERS_MAX_ENGINES"], "FCVM_DATA_DIR": "/mnt/fcvm-btrfs"}
+               "MAX_ENGINES": conf["RENDERS_MAX_ENGINES"],
+               "FCVM_STATE_DIR": paths["state_dir"], "FCVM_DATA_ROOT": paths["data_dir"]}
         done = subprocess.run(["bash", "-c", fn + "census_args"], capture_output=True, env=env, timeout=10)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ours, done.stdout.decode().split("\0")[:-1])
 
+    def test_a_census_without_fcvms_directories_prints_nothing(self):
+        # Without fcvm's answer (unset, empty or not absolute) the census is refused whole: a
+        # census of an empty state directory would count no state and pass.
+        bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
+        fn = re.search(r"\ncensus_args\(\) \{.*?\n\}\n", bench, re.S).group(0)
+        base = {"PATH": "/usr/bin:/bin", "UNIT": "u", "STATUS": "/s", "OUT": "/o", "RUN_DIR": "/r", "TAG": "t",
+                "MAX_ENGINES": "2", "FCVM_DATA_DIR": "/mnt/fcvm-btrfs"}
+        good = {"FCVM_STATE_DIR": "/state", "FCVM_DATA_ROOT": "/data"}
+        for missing in ({}, {"FCVM_STATE_DIR": "/state"}, {"FCVM_DATA_ROOT": "/data"},
+                        {**good, "FCVM_STATE_DIR": ""}, {**good, "FCVM_DATA_ROOT": "data"}):
+            with self.subTest(missing=missing):
+                done = subprocess.run(["bash", "-c", fn + "census_args"], capture_output=True,
+                                      env={**base, **missing}, timeout=10)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertEqual(done.stdout, b"")
+                self.assertIn(b"BLOCKED: census_args", done.stderr)
+        # and each mode loads fcvm's answer before it takes the census, and refuses an empty one
+        for mode in ("teardown-check", "agent-check"):
+            body = bench.split(f"    {mode})\n", 1)[1].split(";;", 1)[0]
+            self.assertLess(body.index("load_fcvm_paths || exit 2"), body.index("< <(census_args)"), mode)
+            self.assertIn('[ "${#count[@]}" -gt 0 ] ||', body, mode)
+
+    def unit_with(self, binary):
+        return ("[Unit]\nDescription=x\n\n[Service]\nUser=ubuntu\n"
+                "Environment=HOME=/home/example XDG_RUNTIME_DIR=/run/user/1000 RUST_LOG=info\n"
+                "Environment=PATH=/usr/bin:/bin\n"
+                f"ExecStart={binary} fleet agent $FLEET_AGENT_ARGS\n\n[Install]\nWantedBy=multi-user.target\n")
+
+    def test_the_units_fcvm_names_the_directories_or_the_proof_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, seen = Path(directory, "fcvm"), Path(directory, "seen")
+            def answer(body):
+                fake.write_text("#!/bin/bash\n" + body)
+                fake.chmod(0o755)
+                return guest.unit_fcvm_paths(self.unit_with(fake))
+            # the unit's binary, asked `paths --json`, with the unit's Environment= and nothing else
+            paths = answer(f'printf \'%s|%s|%s\\n\' "$*" "$HOME" "${{FCVM_DATA_DIR-unset}}" > {seen}\n'
+                           'echo \'{"state_dir":"/run/example/state","data_dir":"/mnt/example","more":1}\'\n')
+            self.assertEqual(paths, {"state_dir": "/run/example/state", "data_dir": "/mnt/example"})
+            self.assertEqual(seen.read_text(), "paths --json|/home/example|unset\n")
+            for body in ("exit 3\n", "echo not json\n", "echo '[1]'\n",
+                         'echo \'{"state_dir":"/s"}\'\n', 'echo \'{"state_dir":"","data_dir":"/d"}\'\n',
+                         'echo \'{"state_dir":"state","data_dir":"/d"}\'\n',
+                         'echo \'{"state_dir":"/s","data_dir":7}\'\n'):
+                with self.subTest(body=body):
+                    with self.assertRaisesRegex(RuntimeError, "paths --json"):
+                        answer(body)
+        with self.assertRaisesRegex(RuntimeError, "no ExecStart"):
+            guest.unit_fcvm_paths("[Service]\nUser=ubuntu\n")
+
     def test_the_proof_needs_the_unit_verified_and_every_running_case(self):
         names = ["hello", "renders", "overlay", "stop"]
+        census = []
+        paths_answer = '{"state_dir": "/run/example/state", "data_dir": "/mnt/example"}'
         def run(verify_code, record):
             real = tempfile.TemporaryDirectory
             with real() as directory:
                 def go(argv, **kwargs):
                     if argv[0] == "systemd-analyze":
                         return SimpleNamespace(returncode=verify_code, stdout="", stderr="")
+                    if argv[1:] == ["paths", "--json"]:
+                        self.assertEqual(argv[0], "/usr/local/bin/fcvm")
+                        return SimpleNamespace(returncode=0 if paths_answer else 1, stdout=paths_answer, stderr="")
+                    census.append(argv)
                     out = argv[argv.index("--out") + 1]
                     if record is not None:
                         Path(out).write_text(json.dumps(record))
@@ -2760,6 +2972,16 @@ class RendersUnitProofTests(unittest.TestCase):
                     return guest.renders_unit_proof()
         good = {"rows": [{"case": n, "ok": True} for n in names], "cases": 4, "failed": []}
         self.assertEqual(run(0, good), (True, []))
+        # the check counted the directories the unit's fcvm named
+        self.assertEqual(census[-1][census[-1].index("--state-dir") + 1], "/run/example/state")
+        self.assertEqual(census[-1][census[-1].index("--data-dir") + 1], "/mnt/example")
+        # a unit whose fcvm does not name them fails the proof before any check runs
+        ran, paths_answer = len(census), ""
+        ok, failures = run(0, good)
+        self.assertIs(ok, False)
+        self.assertEqual(failures, ["the agent unit's fcvm did not name its state and data directories"])
+        self.assertEqual(len(census), ran)
+        paths_answer = '{"state_dir": "/run/example/state", "data_dir": "/mnt/example"}'
         for verify_code, record in ((1, good), (0, None), (0, {**good, "rows": good["rows"][:2], "cases": 2}),
                                     (0, {**good, "failed": ["renders"]})):
             with self.subTest(verify=verify_code, record=None if record is None else record["cases"]):
@@ -2852,6 +3074,200 @@ class RendersGuestTests(unittest.TestCase):
                 path.write_text(json.dumps({**RENDERS_RECORD, "extra": "field"}))
                 with self.assertRaises(RuntimeError):
                     guest.renders_record()
+
+
+class KernelPurgeTests(unittest.TestCase):
+    """A build from a released image keeps earlier builds' kernels unless prep removes them:
+    they filled /boot and every host build since 2026-12-05 failed in update-initramfs
+    (ejc3/aws#1315)."""
+
+    SCRIPT = HERE / "common/purge-old-kernels.sh"
+    KEEP = "7.3.6-fcvm-aaaaaaaaaaaa"
+    OLD_FCVM = ("7.3.6-fcvm-bbbbbbbbbbbb", "7.3.3-fcvm-cccccccccccc")
+    UBUNTU = "7.0.0-1018-aws"
+
+    def test_prep_purges_old_kernels_before_it_regenerates_the_initramfs(self):
+        for recipe in ("host/build.sh", "tile/build.sh"):
+            with self.subTest(recipe=recipe):
+                prep = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", (HERE / recipe).read_text(), re.S))["prep"]
+                call = prep.index('bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"')
+                self.assertLess(call, prep.index("update-initramfs -u"))
+
+    def tree(self, top):
+        root = top / "root"
+        for version in (self.KEEP, *self.OLD_FCVM, self.UBUNTU):
+            for name in ("vmlinuz", "initrd.img", "System.map", "config"):
+                (root / "boot").mkdir(parents=True, exist_ok=True)
+                (root / "boot" / f"{name}-{version}").write_text(version)
+            (root / "lib/modules" / version / "kernel").mkdir(parents=True)
+        (root / "boot" / f"initrd.img-{self.OLD_FCVM[0]}.bak").write_text("old")
+        return root
+
+    def stubs(self, top, autoremove, fcvm):
+        bin_dir = top / "bin"
+        bin_dir.mkdir()
+        log = top / "apt.log"
+        (bin_dir / "apt-get").write_text(
+            "#!/bin/bash\n"
+            f"if [[ \" $* \" == *\" -s \"* ]]; then cat {shlex.quote(str(autoremove))}; exit 0; fi\n"
+            f"echo \"$*\" >> {shlex.quote(str(log))}\n")
+        (bin_dir / "dpkg-query").write_text(f"#!/bin/bash\ncat {shlex.quote(str(fcvm))}\n")
+        for stub in ("apt-get", "dpkg-query"):
+            (bin_dir / stub).chmod(0o755)
+        return bin_dir, log
+
+    def run_purge(self, top, root, bin_dir):
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        return subprocess.run(["bash", str(self.SCRIPT), "--packages", str(root), self.KEEP],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_purge_leaves_only_the_running_kernel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            root = self.tree(top)
+            autoremove = top / "autoremove"
+            autoremove.write_text(
+                "Reading package lists...\n"
+                "Purg linux-image-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
+                "Purg linux-modules-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
+                "Purg libunused1 [1.0]\n"
+                "Purg linux-firmware [20240318.git3b128b60-0ubuntu2]\n")
+            fcvm = top / "fcvm"
+            fcvm.write_text(f"ii |linux-image-{self.KEEP}\nii |linux-image-{self.OLD_FCVM[0]}\n"
+                            f"rc |linux-image-{self.OLD_FCVM[1]}\nun |linux-image-7.3.6-fcvm-dddddddddddd\n")
+            bin_dir, log = self.stubs(top, autoremove, fcvm)
+            result = self.run_purge(top, root, bin_dir)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            purged = log.read_text().split()
+            self.assertEqual(purged[:4], ["-o", "DPkg::Lock::Timeout=600", "purge", "-y"], purged)
+            self.assertEqual(sorted(purged[4:]), sorted([
+                "linux-image-7.0.0-1014-aws", "linux-modules-7.0.0-1014-aws",
+                f"linux-image-{self.OLD_FCVM[0]}", f"linux-image-{self.OLD_FCVM[1]}"]))
+            boot = sorted(p.name for p in (root / "boot").iterdir())
+            self.assertEqual(boot, sorted(f"{name}-{version}" for version in (self.KEEP, self.UBUNTU)
+                                          for name in ("vmlinuz", "initrd.img", "System.map", "config")))
+            modules = sorted(p.name for p in (root / "lib/modules").iterdir())
+            self.assertEqual(modules, sorted([self.KEEP, self.UBUNTU]))
+            self.assertTrue((root / "lib/modules" / self.KEEP / "kernel").is_dir())
+            self.assertIn("space before", result.stdout)
+            self.assertIn("space after", result.stdout)
+
+            # A second run, with nothing left to remove, succeeds and changes nothing.
+            autoremove.write_text("Reading package lists...\n")
+            fcvm.write_text(f"ii |linux-image-{self.KEEP}\n")
+            log.unlink()
+            again = self.run_purge(top, root, bin_dir)
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("no kernel package to purge", again.stdout)
+            self.assertFalse(log.exists())
+            self.assertEqual(sorted(p.name for p in (root / "boot").iterdir()), boot)
+
+    def test_the_purge_refuses_without_a_kernel_to_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(Path(tmp))
+            result = subprocess.run(["bash", str(self.SCRIPT), str(root), ""], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(len(list((root / "boot").iterdir())), 17)
+
+
+
+class HostBootPrefetchTests(unittest.TestCase):
+    """The GPU host reads its boot's root volume pieces from init= (host/boot-init.c), issue #2344."""
+
+    def recipe(self, phase):
+        text = (HERE / "host/build.sh").read_text()
+        return text.split("\n" + phase + ")\n", 1)[1].split("\n  ;;", 1)[0].splitlines()
+
+    def boot_list(self):
+        spec = importlib.util.spec_from_file_location("boot_list", HERE / "host/boot-list.py")
+        value = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(value)
+        return value
+
+    def test_the_boot_line_names_boot_init_only_after_prep_built_it(self):
+        prep = self.recipe("prep")
+        def at(pattern):
+            found = [i for i, line in enumerate(prep) if re.search(pattern, line)]
+            self.assertTrue(found, pattern)
+            return found[0]
+        built = max(at(r"gcc .*-static .*-o /usr/local/lib/fcvm-fleet/boot-init .*boot-init\.c"),
+                    at(r"gcc .*-static .*-o /usr/local/lib/fcvm-fleet/prefetch .*prefetch\.c"))
+        named = at(r"init=/usr/local/lib/fcvm-fleet/boot-init\"' > /etc/default/grub\.d/")
+        self.assertLess(built, named)
+        self.assertLess(named, at(r"^  update-grub$"))
+        # The reboot after prep records the boot's reads: it must not prefetch a base image's list.
+        self.assertTrue(any("rm -f /etc/fcvm-fleet/boot-prefetch.list" in line for line in prep))
+
+    def test_the_build_phase_records_the_boot_before_it_reads_anything_else(self):
+        build = self.recipe("build")
+        settled = next(i for i, line in enumerate(build) if line.strip().startswith("store_settled"))
+        commands = [line.strip() for line in build[settled + 1:] if line.strip() and not line.strip().startswith("#")]
+        self.assertIn('/resident.py" "$S/boot-pieces.list" / ', commands[0])
+        self.assertEqual(commands[1], 'python3 "$HERE/boot-list.py" order "$S/boot-pieces.list"')
+        self.assertTrue(any('warm-root.sh" "$G0" "$S/launch-files.list"' in line for line in build))
+        bake = "\n".join(self.recipe("bake"))
+        self.assertIn('boot-list.py" assemble "$S/boot-pieces.list" "$S/launch-files.list" /etc/fcvm-fleet/boot-prefetch.list', bake)
+        self.assertNotIn("fcvm-fleet-prefetch.service", bake)
+        source = (HERE / "host/boot-init.c").read_text()
+        self.assertIn('#define LIST "/etc/fcvm-fleet/boot-prefetch.list"', source)
+
+    def test_the_boot_list_puts_systemd_first_and_covers_the_store_and_the_launch(self):
+        boot_list = self.boot_list()
+        pieces = [("/usr/lib/python3/dist-packages/botocore/data/endpoints.json", 0, 4096),
+                  ("/usr/bin/zstd", 0, 8192), ("/usr/lib/python3.12/os.py", 0, 4096),
+                  ("/usr/lib/systemd/system/fcvm-fleet-store.service", 0, 4096),
+                  ("/usr/lib/systemd/systemd", 0, 65536), ("/usr/bin/tar", 0, 4096),
+                  ("/usr/bin/mkfs.btrfs", 0, 4096), ("/usr/local/lib/fcvm-fleet/s3-cat.py", 0, 4096)]
+        ordered = [p[0] for p in boot_list.order(pieces)]
+        self.assertEqual(ordered[:3], ["/usr/lib/systemd/systemd", "/usr/lib/systemd/system/fcvm-fleet-store.service",
+                                       "/usr/lib/python3.12/os.py"])
+        self.assertEqual(boot_list.missing_store_tools(pieces), [])
+        self.assertEqual(boot_list.missing_store_tools(pieces[2:5]), ["s3-cat.py", "zstd", "tar", "mkfs.btrfs", "botocore"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launch = root / "fcvm"; launch.write_bytes(b"x" * 5000)
+            (root / "pieces").write_text("".join(f"{n}\t{o}\t{l}\n" for n, o, l in pieces))
+            (root / "launch").write_text(f"{launch}\n{root / 'gone'}\n")
+            run = lambda env: subprocess.run([sys.executable, "-B", str(HERE / "host/boot-list.py"), "assemble",
+                                              str(root / "pieces"), str(root / "launch"), str(root / "out")],
+                                             capture_output=True, text=True, env=env)
+            done = run({k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = (root / "out").read_text().splitlines()
+            self.assertEqual(len(lines), len(pieces) + 1)
+            self.assertEqual(lines[-1], f"{launch}\t0\t5000")
+            (root / "pieces").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            refused = run({k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("did not restore the store", refused.stderr)
+
+    def test_the_first_image_override_reaches_the_assembler_from_the_build_env(self):
+        # build-ami.sh env writes plain assignments to /var/lib/fleet-ami/env, which build.sh
+        # sources without exporting: the bake's assembler must be handed the override itself.
+        line = next(l.strip() for l in self.recipe("bake") if 'boot-list.py" assemble' in l)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "boot-pieces.list").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            (root / "launch-files.list").write_text(f"{HERE / 'host/boot-list.py'}\n")
+            (root / "env").write_text("BOOT_LIST_WITHOUT_STORE='1'\n")
+            script = (f'set -e; HERE={HERE / "host"}; S={root}; . "$S/env"\n'
+                      + line.replace("/etc/fcvm-fleet/boot-prefetch.list", str(root / "out")) + "\n")
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len((root / "out").read_text().splitlines()), 2)
+
+    def test_boot_init_execs_init_with_the_kernels_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init = root / "init"; seen = root / "seen"
+            init.write_text(f"#!/bin/sh\necho \"$0 $*\" > {seen}\n"); init.chmod(0o755)
+            built = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", f'-DINIT="{init}"',
+                                    f'-DPREFETCH="{root}/none"', "-o", str(root / "boot-init"),
+                                    str(HERE / "host/boot-init.c")], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            subprocess.run([str(root / "boot-init"), "splash", "single"], check=True, timeout=30)
+            self.assertEqual(seen.read_text(), f"{init} splash single\n")
 
 
 if __name__ == "__main__":

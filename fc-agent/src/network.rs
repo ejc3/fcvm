@@ -183,6 +183,47 @@ fn set_interface_mtu(interface: &str, mtu: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The connections the guest's netfilter tracks at once, at least.
+const TRACKED_CONNECTIONS: u32 = 65536;
+
+/// The hash buckets that go with it: 8 bytes each, for chains of 8 entries in a full table (each
+/// connection is in the hash twice).
+const TRACKED_CONNECTION_BUCKETS: u32 = 16384;
+
+/// Raise the size of netfilter's connection table to [`TRACKED_CONNECTIONS`].
+///
+/// The kernel sizes the table by memory, 2,048 connections for a 256 MiB guest, and a closed
+/// connection stays in it for 120 s. The guest's NAT rules put every connection in the table, so
+/// 18 short connections a second filled it. The kernel then drops the first packet of each new
+/// one, and the client waits a second or more for its retransmission.
+///
+/// An entry takes memory (about 256 bytes) only while its connection is tracked.
+pub fn widen_connection_table() {
+    widen_connection_table_in(std::path::Path::new("/proc/sys/net/netfilter"));
+}
+
+fn widen_connection_table_in(dir: &std::path::Path) {
+    // The buckets first: the kernel sets the maximum with them only at boot, and drops a new
+    // connection whose hash chain is too long.
+    for (file, wanted) in [
+        ("nf_conntrack_buckets", TRACKED_CONNECTION_BUCKETS),
+        ("nf_conntrack_max", TRACKED_CONNECTIONS),
+    ] {
+        let path = dir.join(file);
+        let raised =
+            std::fs::read_to_string(&path).and_then(|now| match now.trim().parse::<u32>() {
+                Ok(now) if now >= wanted => Ok(()),
+                _ => std::fs::write(&path, wanted.to_string()),
+            });
+        if let Err(error) = raised {
+            eprintln!(
+                "[fc-agent] WARNING: {} stays as the kernel set it: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// Set eth0's MTU to the one the host's links run at (`Plan::guest_mtu` at boot,
 /// `LatestMetadata::guest_mtu` on a restore). The host's links are at that MTU whether
 /// or not this succeeds, so a failure leaves the guest working at its old MTU and is
@@ -820,10 +861,26 @@ fn resolv_conf_for(
 ///
 /// Fails when the file cannot be written: a clone published with the preparing
 /// host's resolvers asks servers the restoring host's network may not reach.
-pub fn apply_restore_dns(dns: &crate::types::RestoreDns) -> anyhow::Result<()> {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
-    apply_restore_dns_at(std::path::Path::new("/etc/resolv.conf"), dns, &cmdline)
+///
+/// Reads and writes files the guest owns, and `/etc/resolv.conf` can be a FIFO, so
+/// the work runs on the blocking pool under `RESTORE_FILE_STEP_LIMIT`.
+pub async fn apply_restore_dns(dns: &crate::types::RestoreDns) -> anyhow::Result<()> {
+    let dns = dns.clone();
+    off_the_runtime_within(
+        "the restore resolvers",
+        RESTORE_FILE_STEP_LIMIT,
+        move || {
+            let cmdline =
+                std::fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
+            apply_restore_dns_at(std::path::Path::new("/etc/resolv.conf"), &dns, &cmdline)
+        },
+    )
+    .await
 }
+
+/// How long a restore waits for one step that touches a file or mount a workload
+/// can make block for good.
+pub(crate) const RESTORE_FILE_STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn apply_restore_dns_at(
     path: &std::path::Path,
@@ -974,6 +1031,106 @@ pub fn configure_ipv6_from_cmdline() {
     }
 }
 
+/// The change a restore makes to eth0's IPv6 default route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ipv6RouteChange {
+    /// Add the default route via the gateway, as a boot without `local` does.
+    Add,
+    /// Delete the default route via the gateway, as a boot with `local` never adds it.
+    Delete,
+}
+
+/// The default routes on `device` in `/proc/net/ipv6_route`, by gateway. A row is
+/// the destination, its prefix length, the source, its prefix length, the next hop,
+/// the metric, three counters and flags, and the device; addresses are 32 hex digits.
+fn ipv6_default_route_gateways(table: &str, device: &str) -> Vec<Ipv6Addr> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [destination, destination_len, _, _, next_hop, _, _, _, _, dev] = fields[..] else {
+                return None;
+            };
+            let destination = u128::from_str_radix(destination, 16).ok()?;
+            let destination_len = u8::from_str_radix(destination_len, 16).ok()?;
+            (destination == 0 && destination_len == 0 && dev == device)
+                .then(|| u128::from_str_radix(next_hop, 16).ok().map(Ipv6Addr::from))
+                .flatten()
+        })
+        .collect()
+}
+
+/// What makes eth0's IPv6 default route the one the restoring host's mode needs:
+/// a route via `gateway` when the host reaches beyond the gateway (`want` true), none
+/// when the gateway is all it reaches. None when the route table already says so.
+fn ipv6_default_route_change(
+    table: &str,
+    gateway: Ipv6Addr,
+    want: bool,
+) -> Option<Ipv6RouteChange> {
+    let present = ipv6_default_route_gateways(table, "eth0").contains(&gateway);
+    match (want, present) {
+        (true, false) => Some(Ipv6RouteChange::Add),
+        (false, true) => Some(Ipv6RouteChange::Delete),
+        _ => None,
+    }
+}
+
+/// Give eth0 the IPv6 default route the restoring host's mode needs (#2549). The
+/// boot sets it once from the `ipv6=` parameter: a route via the gateway, or none
+/// with `local`, when the host the snapshot was made on had no global IPv6 address.
+/// A snapshot is restored on hosts whose state differs from that one's, so the
+/// restore sets it from the host that restores it. The gateway is the boot
+/// parameter's, which the restoring namespace has too. Returns whether it changed
+/// the route; a guest booted without `ipv6=` has nothing to change.
+pub fn apply_ipv6_default_route(want: bool) -> anyhow::Result<bool> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
+    let Some(param) = cmdline
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("ipv6="))
+    else {
+        return Ok(false);
+    };
+    let (_, gateway, _) = parse_ipv6_param(param)
+        .with_context(|| format!("the boot's ipv6= parameter {param:?} is malformed"))?;
+    let gateway: Ipv6Addr = gateway
+        .parse()
+        .with_context(|| format!("the boot's IPv6 gateway {gateway:?}"))?;
+    let table =
+        std::fs::read_to_string("/proc/net/ipv6_route").context("reading /proc/net/ipv6_route")?;
+    let Some(change) = ipv6_default_route_change(&table, gateway, want) else {
+        return Ok(false);
+    };
+    let gateway = gateway.to_string();
+    let args: &[&str] = match change {
+        Ipv6RouteChange::Add => &[
+            "-6", "route", "replace", "default", "via", &gateway, "dev", "eth0", "onlink",
+        ],
+        Ipv6RouteChange::Delete => &[
+            "-6", "route", "del", "default", "via", &gateway, "dev", "eth0",
+        ],
+    };
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .context("running ip -6 route")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "ip {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    eprintln!(
+        "[fc-agent] IPv6 default route via {gateway}: {}",
+        match change {
+            Ipv6RouteChange::Add => "added, the restoring host has global IPv6",
+            Ipv6RouteChange::Delete => "deleted, the restoring host has no global IPv6",
+        }
+    );
+    Ok(true)
+}
+
 const NETLINK_ROUTE: i32 = 0;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
@@ -1024,6 +1181,17 @@ impl std::fmt::Display for Ipv6Prefix {
 /// Returns the address it removed from eth0, if it found one.
 pub async fn reconfigure_ipv6(new_ipv6: &str) -> Option<Ipv6Addr> {
     let retired = reconfigure_ipv6_over(eth0_route_channel, new_ipv6).await;
+    // Announced only once eth0 answers a solicitation for the address: see
+    // `announce_ipv6`.
+    let address = new_ipv6.to_owned();
+    let joined = off_the_runtime("the solicited-node join", move || {
+        await_solicited_node_group("eth0", &address, SOLICITED_NODE_JOIN_LIMIT);
+        Ok(())
+    })
+    .await;
+    if let Err(error) = joined {
+        eprintln!("[fc-agent] WARNING: waiting for the solicited-node join: {error:#}");
+    }
     announce_ipv6("eth0", new_ipv6);
     retired
 }
@@ -1096,6 +1264,16 @@ fn icmpv6_checksum(source: Ipv6Addr, destination: Ipv6Addr, message: &[u8]) -> u
 /// with no client before the ACK it took 1 to 4 ms. An unsolicited
 /// advertisement updates an INCOMPLETE entry and sends its queue at once
 /// (`ndisc_recv_na`); with no entry it changes nothing.
+///
+/// So it is sent only after eth0 has joined the address's solicited-node group
+/// (`await_solicited_node_group`, in `reconfigure_ipv6`). A host whose entry did
+/// not exist when the advertisement arrived creates one on its next packet and
+/// solicits the address on that group, and the guest drops that solicitation
+/// until the join. Measured on potato burst wakes at 4 concurrent restores
+/// (#2631): in each of 24 wakes that took 1.06 to 1.12 s, the advertisement
+/// arrived 50.6 to 52.2 ms after `snapshot run` started, the host's first
+/// solicitation 0.02 to 1.3 ms later went unanswered, and its retransmit a
+/// second later was answered.
 pub fn announce_ipv6(interface: &str, address: &str) {
     let Ok(address) = address.parse::<Ipv6Addr>() else {
         eprintln!("[fc-agent] WARNING: {address:?} is not an IPv6 address; not announcing it");
@@ -1114,6 +1292,71 @@ pub fn announce_ipv6(interface: &str, address: &str) {
                 "[fc-agent] WARNING: announcing IPv6 {address} on {interface} failed: {error}"
             )
         }
+    }
+}
+
+/// The solicited-node multicast group of `address` (RFC 4291 2.7.1):
+/// ff02::1:ff00:0/104 with the address's low 24 bits.
+fn solicited_node_group(address: Ipv6Addr) -> Ipv6Addr {
+    let low = address.octets();
+    let mut group = [0u8; 16];
+    group[0] = 0xff;
+    group[1] = 0x02;
+    group[11] = 0x01;
+    group[12] = 0xff;
+    group[13..16].copy_from_slice(&low[13..16]);
+    Ipv6Addr::from(group)
+}
+
+/// Whether `/proc/net/igmp6` text lists `group` on `interface`. Each line is
+/// the interface index, its name, the group as 32 hex digits, then counters.
+fn igmp6_lists(igmp6: &str, interface: &str, group: Ipv6Addr) -> bool {
+    igmp6.lines().any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some(interface)
+            && fields
+                .next()
+                .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+                .is_some_and(|bits| Ipv6Addr::from(bits) == group)
+    })
+}
+
+/// The longest a restore waits for eth0 to join a new address's solicited-node
+/// group before it announces the address anyway.
+const SOLICITED_NODE_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wait until `interface` has joined the solicited-node group of `address`, at
+/// most `limit`. Blocks: run it off the runtime.
+///
+/// An address added with RTM_NEWADDR is on the interface when the request
+/// returns, but the kernel joins its solicited-node group later, in
+/// `addrconf_dad_work`, a work item the add queues (`addrconf_dad_begin`,
+/// Linux 7.3). Until then the guest drops a Neighbor Solicitation for the
+/// address, which is sent to that group.
+fn await_solicited_node_group(interface: &str, address: &str, limit: std::time::Duration) {
+    let Ok(address) = address.parse::<Ipv6Addr>() else {
+        return;
+    };
+    let group = solicited_node_group(address);
+    let started = std::time::Instant::now();
+    loop {
+        let listed = std::fs::read_to_string("/proc/net/igmp6")
+            .is_ok_and(|igmp6| igmp6_lists(&igmp6, interface, group));
+        if listed {
+            eprintln!(
+                "[fc-agent] {interface} joined {group} for {address} after {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            return;
+        }
+        if started.elapsed() >= limit {
+            eprintln!(
+                "[fc-agent] WARNING: {interface} has not joined {group} for {address} after \
+                 {limit:?}; announcing it anyway"
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
 
@@ -1361,13 +1604,27 @@ fn swap_host_identity<C: NetlinkChannel>(
 /// Each receive can block for the socket's five-second timeout, and a guest
 /// with one or two vCPUs has that many runtime workers. The exec rebind and
 /// the output writer need them while the restore waits on the kernel.
-async fn off_the_runtime<T: Send + 'static>(
+pub(crate) async fn off_the_runtime<T: Send + 'static>(
     work: &str,
     step: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(step)
         .await
         .with_context(|| format!("{work} did not finish"))?
+}
+
+/// [`off_the_runtime`] for work that a peer can block for good: a FIFO where a
+/// file was, a hung mount. The restore stops waiting after `limit` and fails
+/// closed; the blocking-pool thread stays in the call, which costs the pool one
+/// thread and no runtime worker.
+pub(crate) async fn off_the_runtime_within<T: Send + 'static>(
+    work: &str,
+    limit: std::time::Duration,
+    step: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(limit, off_the_runtime(work, step))
+        .await
+        .map_err(|_| anyhow::anyhow!("{work} did not finish within {limit:?}"))?
 }
 
 /// eth0's interface index and a NETLINK_ROUTE socket to change it with.
@@ -2168,6 +2425,46 @@ mod gateway_arp_tests {
         assert_eq!(parse_ipv6_param("fd00::100"), None);
     }
 
+    /// #2549: a restore gives eth0 the IPv6 default route the restoring host's mode
+    /// needs, whichever mode the snapshot's guest booted in. Rows in the shape of
+    /// /proc/net/ipv6_route in a rootless guest: its /64, the default route via the
+    /// gateway, and lo's unreachable default.
+    #[test]
+    fn a_restore_sets_the_ipv6_default_route_from_the_restoring_hosts_mode() {
+        const NET: &str = "fd000000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     eth0\n";
+        const DEFAULT: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fd000000000000000000000000000002 00000400 00000001 00000000 00000003     eth0\n";
+        const LO: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";
+        let gateway: Ipv6Addr = "fd00::2".parse().unwrap();
+        let booted_local = format!("{NET}{LO}");
+        let booted_global = format!("{NET}{DEFAULT}{LO}");
+
+        assert_eq!(
+            ipv6_default_route_gateways(&booted_global, "eth0"),
+            vec![gateway]
+        );
+        assert!(ipv6_default_route_gateways(&booted_local, "eth0").is_empty());
+
+        // Snapshot from a host without global IPv6, restored on one with it.
+        assert_eq!(
+            ipv6_default_route_change(&booted_local, gateway, true),
+            Some(Ipv6RouteChange::Add)
+        );
+        // Snapshot from a host with global IPv6, restored on one without it.
+        assert_eq!(
+            ipv6_default_route_change(&booted_global, gateway, false),
+            Some(Ipv6RouteChange::Delete)
+        );
+        // The host's mode is the snapshot's: nothing to change, and no process runs.
+        assert_eq!(
+            ipv6_default_route_change(&booted_global, gateway, true),
+            None
+        );
+        assert_eq!(
+            ipv6_default_route_change(&booted_local, gateway, false),
+            None
+        );
+    }
+
     #[test]
     fn default_route_parses_from_proc_net_route() {
         // Verbatim shape of /proc/net/route on a bridged Firecracker guest:
@@ -2270,6 +2567,57 @@ mod ipv6_announce_tests {
             !body.contains("open_raw_socket"),
             "send_ethernet_frame opens a socket per send:\n{body}"
         );
+    }
+
+    /// The unsolicited advertisement goes out only once eth0 has joined the new
+    /// address's solicited-node group (#2631). The kernel joins that group in
+    /// `addrconf_dad_work`, a work item queued by the RTM_NEWADDR, so for a moment
+    /// after the add the guest drops a Neighbor Solicitation for its own address.
+    /// A host whose entry for the address did not exist when the advertisement
+    /// arrived ignores it, creates the entry on its next packet and sends a
+    /// solicitation; one landing in that moment went unanswered and the next went
+    /// out a second later. Source-pinned: the window is a workqueue interleaving no
+    /// runtime test can hold open.
+    #[test]
+    fn the_new_ipv6_is_announced_only_after_eth0_joins_its_solicited_node_group() {
+        let source = include_str!("network.rs");
+        let start = source
+            .find("pub async fn reconfigure_ipv6(")
+            .expect("reconfigure_ipv6 is in network.rs");
+        let end = start + source[start..].find("\n}\n").expect("its body ends");
+        let body = &source[start..end];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} is not in reconfigure_ipv6:\n{body}"))
+        };
+        assert!(
+            at("await_solicited_node_group(") < at("announce_ipv6("),
+            "reconfigure_ipv6 announces the address before eth0 answers solicitations for it:\n{body}"
+        );
+    }
+
+    #[test]
+    fn the_solicited_node_group_carries_the_low_24_bits() {
+        let address: Ipv6Addr = "2001:db8::12:1005".parse().unwrap();
+        assert_eq!(
+            solicited_node_group(address),
+            "ff02::1:ff12:1005".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn igmp6_lists_a_group_only_on_its_own_interface() {
+        let igmp6 = "\
+1    lo              ff020000000000000000000000000001     1 0000000C 0
+2    eth0            ff0200000000000000000001ff001005     1 00000004 0
+2    eth0            ff020000000000000000000000000001     1 0000000C 0
+3    eth1            ff0200000000000000000001ff001006     1 00000004 0
+";
+        let group = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        assert!(igmp6_lists(igmp6, "eth0", group("ff02::1:ff00:1005")));
+        assert!(!igmp6_lists(igmp6, "eth0", group("ff02::1:ff00:1006")));
+        assert!(!igmp6_lists(igmp6, "eth1", group("ff02::1:ff00:1005")));
+        assert!(!igmp6_lists("", "eth0", group("ff02::1:ff00:1005")));
     }
 
     #[test]
@@ -3928,6 +4276,29 @@ mod runtime_worker_tests {
         assert_stall_leaves_the_worker_free(|channel| {
             pin_namespace_neighbour_over(move || Ok((channel, 2)))
         });
+    }
+}
+
+#[cfg(test)]
+mod connection_table_tests {
+    use super::*;
+
+    /// A 256 MiB guest's table grows, and a larger guest's stays as the kernel sized it.
+    #[test]
+    fn the_connection_table_is_raised_and_never_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let buckets = dir.path().join("nf_conntrack_buckets");
+        let max = dir.path().join("nf_conntrack_max");
+        for (before, after) in [
+            ("2048\n", ("16384", "65536")),
+            ("262144\n", ("262144\n", "262144\n")),
+        ] {
+            std::fs::write(&buckets, before).unwrap();
+            std::fs::write(&max, before).unwrap();
+            widen_connection_table_in(dir.path());
+            assert_eq!(std::fs::read_to_string(&buckets).unwrap(), after.0);
+            assert_eq!(std::fs::read_to_string(&max).unwrap(), after.1);
+        }
     }
 }
 

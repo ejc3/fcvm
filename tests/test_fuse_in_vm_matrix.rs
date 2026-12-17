@@ -12,7 +12,6 @@
 mod common;
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use std::process::Stdio;
 use std::time::Instant;
 
@@ -50,7 +49,7 @@ async fn run_category_in_vm(category: &str) -> Result<()> {
         .truncate(true)
         .open(lock_path)
         .context("opening build lock file")?;
-    lock_file.lock_exclusive().context("acquiring build lock")?;
+    lock_file.lock().context("acquiring build lock")?;
 
     // Check if pjdfstest container exists (inside lock to prevent race)
     let check = tokio::process::Command::new("podman")

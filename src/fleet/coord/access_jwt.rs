@@ -93,7 +93,9 @@ impl AccessJwt {
         Ok(AccessJwt {
             issuer: issuer.to_string(),
             certs_url: certs_url.to_string(),
-            http: reqwest::Client::builder().timeout(FETCH_TIMEOUT).build()?,
+            http: crate::tls_provider::client_builder()
+                .timeout(FETCH_TIMEOUT)
+                .build()?,
             keys: tokio::sync::Mutex::default(),
         })
     }

@@ -9,6 +9,14 @@
 # Override per nesting level (e.g., /mnt/fcvm-btrfs/level-1)
 data_dir = "/mnt/fcvm-btrfs"
 
+# Directory under which each data directory keeps what describes running processes only:
+# VM states and the namespace pool, in <runtime_dir>/<key of data_dir>. Unset (the
+# default): /run/fcvm-<uid of data_dir's owner> when it exists (`sudo fcvm setup` makes it
+# and has it made at every boot) or the caller is root, else <data_dir>/runtime.
+# FCVM_RUNTIME_DIR overrides it. Every process that uses a data directory must see the
+# same directory here: a container with its own /run needs a base named for it.
+# runtime_dir = "/run/fcvm-example"
+
 # Directory for shared content-addressed assets (kernels, rootfs, initrd, image-cache)
 # All nesting levels share this for deduplication via btrfs reflinks
 assets_dir = "/mnt/fcvm-btrfs"
@@ -28,69 +36,183 @@ mode = "off"
 # this is true; a start in log mode warns and is shown as "seccomp-log", never "seccomp".
 allow_seccomp_log = false
 
+# A guest kernel and root disk made elsewhere, for a host that already has both files and
+# neither podman nor the network to make them with `fcvm setup`. The kernel stands in for the
+# default profile's. The root disk is one ext4 filesystem with no partition table, holding
+# systemd, podman and what fc-agent runs. Unset (the default): setup makes both.
+# [guest]
+# kernel = "/opt/example/vmlinux"
+# rootfs = "/opt/example/rootfs.ext4"
+
 # Pinned pasta (passt) build
-# This upstream commit keeps `-a`, `-g` and `-n` on a host with no IPv4
-# interface for pasta to copy its configuration from. Before it, pasta used
-# 169.254.2.1 and 169.254.2.2 there instead, answered ARP for the guest's
-# address, and took the packets the VM's namespace sent to the guest.
+# This upstream commit contains the fix that keeps `-a`, `-g` and `-n` on a
+# host with no IPv4 interface for pasta to copy its configuration from
+# (4e8aa70379a3). Before it, pasta used 169.254.2.1 and 169.254.2.2 there
+# instead, answered ARP for the guest's address, and took the packets the VM's
+# namespace sent to the guest.
 # It also contains 3f57f0382f6a, the addr_seen fix for issue #661: overheard
 # bridge traffic must not retarget inbound port forwarding away from the guest.
-# `fcvm setup` builds it, plus the carried patches (scripts/passt-*.patch: a
-# guard of udp_sock_errs() against a NULL flow, and for the pastas of a
-# namespace pool `--no-neigh-notify` and a reset with a status reply on the
-# control socket), into a content-addressed binary. Rootless VMs require that binary while this section
-# is present.
+# And it contains e055de0, which keeps flow_log_() from reading the state of a
+# NULL flow, so a published UDP port's listening socket cannot crash pasta on a
+# socket error. fcvm carried that fix as a patch until upstream merged it.
+# fcvm carries seven patches on top of it (scripts/passt-*.patch). Six are for the
+# pastas of a namespace pool: `--no-neigh-notify`, a four-patch series that gives
+# the control socket a reset request answered with a status, and one that skips
+# idle port scans. The seventh keeps pasta from sending the guest's traffic to the
+# bridge after the bridge sent a frame of its own.
+# `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
+# that binary while this section is present.
 #
-# The source comes from the commit's snapshot archive, verified by
-# archive_sha256, from the first of `archives` that serves it. passt.top refused
-# TLS handshakes from the runners for hours on 2026-09-24 (#1008), so the first
-# copy is a release asset of this repository, uploaded by
-# scripts/publish-passt-archive.sh when the pin moves.
+# The source is an archive of the commit with those patches applied, made and
+# uploaded as a release asset of this repository by
+# scripts/publish-passt-archive.sh, which names it after the patches' hash.
+# `fcvm setup` and scripts/build-passt.sh verify archive_sha256 and build it with
+# no patch step, so the fcvm binary carries none of passt's code. After a patch
+# changes or the pin moves, run that script with --print, pin what it prints
+# here and in scripts/build-passt.sh, and run it again to upload.
 [pasta]
 repo = "https://passt.top/passt"
-commit = "4e8aa70379a35ec9deb11d76513e7f6c4123b667"
-archive_sha256 = "ef88ad2c6137b52286e6fcd10311d61f2ab329e5558abe097170e9e5851da8b9"
+commit = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
+archive_sha256 = "01753484fcd10ffd97c90873b361a22dbf39e43dd363bb153e85d93507de22d5"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-4e8aa70379a3/passt-4e8aa70379a35ec9deb11d76513e7f6c4123b667.tar.xz",
-    "https://passt.top/passt/snapshot/passt-4e8aa70379a35ec9deb11d76513e7f6c4123b667.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-d3caa36f3462.tar.xz",
+]
+
+# Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.
+# Firecracker's seccompiler links libseccomp (`-lseccomp`) into the build script
+# that compiles the binary's seccomp policy, and upstream Firecracker now calls
+# seccomp_export_bpf_mem(), which libseccomp has from 2.6.0 on. Ubuntu 24.04
+# ships 2.5.5, so a Firecracker with that call does not link against the host's
+# library. 2.6.2 fixes four advisories that 2.6.1 has, two of which generate a
+# filter that allows what its rules deny; tests/test_libseccomp_pin.rs reproduces
+# each against this pin.
+# `fcvm setup` builds this release as a static archive into a content-addressed
+# directory, and the Firecracker build is given that directory as a library
+# search path. Nothing is installed on the host. The build needs make and a C compiler. The archive's
+# name is part of each Firecracker binary's name, so moving this pin rebuilds
+# them.
+#
+# The source is the release tarball, verified by archive_sha256, from the first
+# of `archives` that serves it. Upstream's release is the only source listed.
+# scripts/publish-libseccomp-archive.sh uploads a copy as a release asset of
+# this repository
+# (https://github.com/ejc3/fcvm/releases/download/libseccomp-<version>/libseccomp-<version>.tar.gz);
+# once that release exists, listing it first here is a one-line change.
+[libseccomp]
+version = "2.6.2"
+archive_sha256 = "6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42"
+archives = [
+    "https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz",
 ]
 
 # Default Firecracker binary, for every kernel profile that does not set its
-# own firecracker_repo (all of them except nested.arm64).
-# Build from the fork's patch chain rebased onto upstream v1.17.0 (95f868c8e,
-# 2026-09-04): vsock muxer capacity + the bounded UFFD-minor memory backend,
-# and a Full snapshot written to a new memory file leaves all-zero 4 KiB pages
-# as holes, and with dirty tracking on a diff holds the pages a discard emptied
-# (balloon, free page reporting) as zeros. nested.arm64 builds its own NV2
-# fork, which has neither change; its Full snapshot leaves only never-written
-# guest memory as holes. This build's snapshot load takes drive_overrides, so a clone opens its
-# own disks and needs no mount namespace; its --version says so (+fcvm.drive-overrides).
-# It also takes --numa-balancing-after-secs, which keeps new guest memory out of NUMA
-# balancing for that long (+fcvm.drive-overrides.numa-window; fcvm passes 60). Guest memory
-# that maps a memfd (a clone of a --uffd-mode minor serve) is left as it is.
-# fcvm builds it for the gnu target, which has no seccomp policy of its own, so the
-# default policy is upstream's unimplemented.json: every syscall of the native
-# architecture allowed, the same program for the API, vCPU and VMM threads. This build
-# installs that program once per process and its threads inherit it, where each thread
-# installed a copy (one kernel BPF program per thread to compile and to free).
-# A net device takes host_dev_fd, a TAP queue the process inherited, which is how a clone
-# in a pooled namespace gets its TAP (`tap-fd` in the same build metadata).
-# On x86_64 a snapshot load ends with a paravirtual kick for every vCPU the snapshot holds
-# as runnable, in a guest that was offered KVM_FEATURE_PV_UNHALT: KVM keeps a spinlock kick
-# that is pending for a runnable vCPU in a flag no ioctl reads, so the snapshot does not
-# hold it, and without the kick a vCPU restored just before the HLT of its lock wait halts
-# with interrupts off for good (#2131). KVM from 6.15 on clears the kick again on the
-# vCPU's first entry (#2132) unless it carries the patch that keeps it
-# (kernel/README.md): every x86_64 kernel below that builds KVM does, the host kernel and
-# the guest kernels that run KVM themselves, and no distribution kernel does. The
-# gpu, phone and nested amd64 profiles pin the same fix on their own branches, and
-# every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore fails when one of these
-# pins moves to a commit that is not listed as carrying it.
-# v1.17.0 writes snapshot format 12 and refuses format 11, and the previous
-# build cannot restore format 12. A restore uses the binary the snapshot
-# recorded (SnapshotMetadata::firecracker_bin) while that file exists. A
-# snapshot that records none is loaded with this build, so a format 11 one
-# fails to load, and the error says to re-create it or pass --firecracker-bin.
+# own firecracker_repo.
+# Built from the fork's patch chain on upstream Firecracker's main branch
+# (9b58cc993, 2026-12-10, 1.19.0-dev). The branch is named for its upstream base
+# and only grows; a later base gets a new branch. What the chain adds to upstream:
+# - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
+# - the UffdMinor memory backend: clones map one sealed file of the snapshot's
+#   memory and share its clean pages (--uffd-mode minor);
+# - a Full snapshot written to a new memory file leaves all-zero 4 KiB pages and
+#   never-mapped guest memory as holes, and with dirty tracking a snapshot holds
+#   the pages a discard emptied (balloon, free page reporting) as zeros;
+# - --numa-balancing-after-secs, which keeps new guest memory out of NUMA
+#   balancing for that long (fcvm passes 60). Guest memory that maps a memfd (a
+#   clone of a --uffd-mode minor serve) is left as it is;
+# - mem_backend.write_set_path: a File-backend load populates the recorded write
+#   set before the guest runs;
+# - host_dev_fd: a net device takes a TAP queue the process inherited, which is
+#   how a clone in a pooled namespace gets its TAP;
+# - drive backing files opened with POSIX_FADV_RANDOM, except a file on FUSE or
+#   NFS, which keeps the host's readahead: there every read asks a server, and
+#   a nested guest's drive is such a file (a three-level launch took 193.1 s
+#   with the advice on such files and 183.8 s without it);
+# - a drive on a plain file on FUSE or NFS offers no VIRTIO_BLK_F_TOPOLOGY, so
+#   a Linux guest reads ahead twice its largest request (8 MiB) on it. A drive
+#   on a local file is offered the default topology, as upstream offers every
+#   plain file, and the guest reads ahead twice its 64 KiB optimal I/O size
+#   (128 KiB). A nested guest's drive is a file on FUSE: an L2 guest read a
+#   512 MiB file from its drive in 2129 to 2131 requests and 270 to 609 ms with
+#   the topology, against 474 to 539 requests and 90 to 124 ms without it, and
+#   a three-level launch took 93.0 s from L2 to L3 without it against 98.9 s
+#   (medians of 4). On a local file the 8 MiB window reads past what the guest
+#   needs, and in a small guest the extra pages push out pages it uses, which
+#   every clone of its snapshot then reads back from the host;
+# - `block-queues` in --version: the build takes a drive's queue count
+#   (upstream's `num_queues`), and fcvm asks for one queue on a worker thread
+#   of its own for every drive. Without it a drive's queue is served by the VMM
+#   thread, which also serves vsock and the network, and a guest's write-out
+#   holds both up: volume operations of up to 2.1 s (5.2 s under a 700 MiB
+#   write and fsync) against 0.15 s with the worker. The shipped seccomp
+#   filter's blk_worker category has the two calls the backing file's open
+#   makes;
+# - a Diff snapshot of a VM that maps its memory file privately without dirty
+#   tracking (a File or UFFD minor restore) takes the pages the guest wrote from
+#   /proc/self/pagemap, where upstream takes every page of the file that is in
+#   the page cache (mincore);
+# - a Diff written in place over a memory file that already holds the guest's
+#   memory as of the last snapshot writes up to four clean pages lying between
+#   two written runs with them, as one write (each write into a file that
+#   shares its extents with its parent costs about the same whatever its
+#   length: 810 s against 302 s for a 15.7 GB diff of a 128 GiB guest, measured
+#   on the v1.17.0-based branch, #2047);
+# - a balloon inflate on 2 MiB pages zeroes a huge page it covers only in part
+#   when that allocates nothing, and leaves it otherwise: upstream zeroes it
+#   always, which on a clone served from a shared memfd copied a huge page for
+#   every 4 KiB of balloon (850 MiB for a 1536 MiB inflate of a 2 GiB guest);
+# - on arm64 a restore gives the GIC the enable and active state the snapshot
+#   holds: the saved value used to be written to the clear-registers as well,
+#   which left every interrupt the new VM starts with enabled (all sixteen SGIs)
+#   enabled whatever the guest had done (#2172, firecracker#6486);
+# - the default seccomp policy installed once per process. fcvm builds for the
+#   gnu target, which has no policy of its own, so that policy is upstream's
+#   unimplemented.json: every syscall of the native architecture allowed;
+# - on x86_64 a snapshot load ends with a paravirtual kick for every vCPU the
+#   snapshot holds as runnable, in a guest that was offered KVM_FEATURE_PV_UNHALT:
+#   KVM keeps a spinlock kick that is pending for a runnable vCPU in a flag no
+#   ioctl reads, so the snapshot does not hold it, and without the kick a vCPU
+#   restored just before the HLT of its lock wait halts with interrupts off for
+#   good (#2131). KVM from 6.15 on clears the kick again on the vCPU's first
+#   entry (#2132) unless it carries the patch that keeps it (kernel/README.md):
+#   every x86_64 kernel below that builds KVM does, the host kernel and the guest
+#   kernels that run KVM themselves, and no distribution kernel does. The gpu
+#   and phone profiles build this chain with their own commits on top, and
+#   every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore fails when one
+#   of these pins moves to a commit that is not listed as carrying it.
+# - on x86_64 a snapshot holds each vCPU's nested virtualization state
+#   (KVM_GET_NESTED_STATE). Without it a restored guest that runs KVM itself
+#   comes back outside VMX operation and its own VMs never start (#664). Only
+#   the nested and phone profiles' guests use it;
+# - on arm64 the VMM owns the VM's counter offset: the guest's counter starts at
+#   zero at boot, goes on at a snapshot load from where it stopped when its
+#   source was paused, however long the save took and however long the VM stays
+#   loaded before its resume, and stands still while the VM is paused, so a
+#   snapshot create does not move the source's clock (#2173);
+# - on arm64 a snapshot with dirty tracking empties KVM's dirty logs a slot at a
+#   time, where KVM_GET_DIRTY_LOG write-protects every nested stage-2 MMU once
+#   per 64 dirty pages;
+# - on arm64 --enable-nv2 gives the guest a virtual EL2 (the nested profile
+#   passes it), and a snapshot holds a guest hypervisor's ICH_*_EL2 registers,
+#   without which a snapshot taken while an inner VM runs restores that VM with
+#   its interrupts masked (#2179). A guest with EL2 gets the hypervisor
+#   virtual timer's interrupt in its device tree. Upstream documents nested
+#   virtualization as unsupported.
+# A snapshot load's drive_overrides is upstream's own on this base
+# (firecracker#6402); a clone opens its own disks through it.
+# `--version` names what fcvm reads before it uses a field or flag:
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
+# Snapshots: upstream's format is 13.0.0, and the chain ends every state file
+# with a mark of its own layout (5 at this commit), checked before anything is
+# decoded. A file
+# without the mark, which is every file an earlier build wrote (formats 10, 12
+# and the nested builds' 13), and a file of another layout are refused with
+# "Invalid data version". A restore uses the binary the snapshot recorded
+# (SnapshotMetadata::firecracker_bin) while that file exists. A snapshot whose
+# binary is gone, or that records none, is loaded with this build, is refused,
+# and the error says to re-create it or pass --firecracker-bin. An earlier
+# build refuses a file of this one: the chain on 2a8d0138c (layout 4) by its
+# mark, and the v1.17.0-based builds, default and nested, when the decode fails
+# ("bitcode error").
 # `fcvm setup` builds this automatically; `find_firecracker()` uses it.
 # `commit` is required. Setup keeps a binary already built for it without
 # contacting the remote. Otherwise it fetches the commit by its hash, which
@@ -102,19 +224,106 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "agent/uffd-minor-v1.17.0-pv-kick-restore"
-commit = "2a33289b55b7f611959891dd5295438a416f386e"
+branch = "fcvm/base-9b58cc99-topology-local"
+commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
-# Built on demand with `fcvm setup --cloud-hypervisor` (content-addressed, like firecracker).
-# Pinned to a fork branch carrying the aarch64 SVE register save/restore fix
-# (upstream CH PR #8268), which landed after the v52.0 release and is in no tagged
-# release yet. Required for CH snapshot/restore on SVE-capable hosts (Graviton3+).
-# The branch also carries memory_restore_mode=map (ejc3/cloud-hypervisor#1), which fcvm's
-# Cloud Hypervisor restores use: the snapshot's memory file mapped instead of copied.
+# Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
+# a42bc5231d44 (v55.0 plus 750 commits) with one patch of fcvm's own, on the branch
+# `fcvm-pause-freezes-counter` of ejc3/cloud-hypervisor: on arm64 a pause and resume in place
+# sets the guest's counter back to its value at the pause, so a snapshot's source does not
+# count the pause (#2173). The restore options fcvm passes are upstream's
+# (memory_restore_mode=copyonwrite since v54.0, and clock_restore_mode=preserve, which is on
+# main and in no release yet).
+# `commit` is required. The binary's name is a hash of the repo, the commit, the
+# architecture and the libc, launch runs that file and no other, and setup refuses a
+# checkout whose HEAD is not the commit. A snapshot restores only on the build that wrote
+# it, so moving this pin means every Cloud Hypervisor snapshot is created again.
 [cloud_hypervisor]
 repo = "ejc3/cloud-hypervisor"
-branch = "fcvm-v52-sve-fix"
+commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
+
+# Published builds of the pinned VMMs above (src/setup/vmm_artifacts.rs). vmm.yml builds each
+# Firecracker pin of a published kernel profile and the Cloud Hypervisor pin from source, per
+# architecture and libc, on GitHub-hosted runners, publishes each binary as a release asset of
+# `repo` named for its store file, and pushes the entries below to a vmm-digests/ branch.
+# Setup installs an entry whose name is the one it would build, checked against `sha256`, and
+# builds locally when there is none. A pin change builds locally until its entries land.
+# The guest's container runtime (scripts/container-runtime-build.sh: upstream podman, crun,
+# conmon and netavark) is published the same way, as container-runtime-<key>-<arch>.tar.xz
+# entries whose commit is the podman commit.
+[vmm_artifacts]
+repo = "ejc3/fcvm"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-184bd44bb193.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "9c2b2f78b55934ad32fd4355a7fe570a14bf0133ca531e9c111873029d807cf7"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-41b129c5dd7a.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "83d3b827edbcd0c07b7a6b443a587c07fb0236bf5c9f25f2512cbc3cc2f10159"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-5143650bd9c5.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "6701bf1cfa5e5acf510725198d274248aec504718e5f3c3ab44215b7ade33b70"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-7d6f676fc316.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "b82468234de17029f06aa59d6f9e54824ca8d996dbee929abf289482d9a46ad0"
+
+[[vmm_artifacts.files]]
+name = "container-runtime-bebd9c98acad-aarch64.tar.xz"
+commit = "3471162efb28760529d852706c493c29245def6d"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "c669a99b11d0ff5daef2714ed7e0cc313b423f922187c93624a46257b555a52f"
+
+[[vmm_artifacts.files]]
+name = "container-runtime-bebd9c98acad-x86_64.tar.xz"
+commit = "3471162efb28760529d852706c493c29245def6d"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "3f563ca4de7c3c6364aa392f7ff0ea45941be89b913edd50911c6a1ffa24a0dd"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-2fc071a3587e.bin"
+commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "a69c32574151b1e8434c43cc307752e96c8736e162143a9e4edeac65ff206c59"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-46fe3252fc14.bin"
+commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "08cdd45bddda82c62150a203a827d14a906f86481365ba721f8e7d4e88b3601e"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-b3cbd4bc518e.bin"
+commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "6279cb7973e674dd46eaee05d9f7fba02ddaf36bcae72d529bd17de6b7dddccf"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-da179b284663.bin"
+commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "a57d53a11fcd79ac7388c73fd466066a0308402410508fa374abd7aa13cbd44f"
 
 # Rootfs Modification Plan
 #
@@ -142,8 +351,12 @@ url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64
 url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
 
 [packages]
-# Container runtime
-runtime = ["podman", "crun", "fuse-overlayfs", "skopeo", "uidmap"]
+# Container runtime. podman, crun, conmon and netavark are not packages: they come from the
+# upstream build in [vmm_artifacts] (scripts/container-runtime-build.sh), and the download
+# step adds the packages its shared libraries need. uidmap gives rootless podman newuidmap.
+# Nothing in the guest runs skopeo, and podman uses the kernel's overlay (fuse-overlayfs only
+# stands in where the kernel's overlay cannot mount a graph root), so neither is installed.
+runtime = ["uidmap"]
 
 # FUSE support for overlay filesystem
 fuse = ["fuse3"]
@@ -166,21 +379,12 @@ enable = [
 ]
 
 # Services to disable
-# podman services race with fc-agent: they run `podman start --all` at boot,
-# which initializes db.sql before fc-agent writes storage.conf, causing
-# "database graph driver does not match" errors.
 disable = [
     "multipathd",
     "snapd",
     "cloud-init",
     "cloud-config",
     "cloud-final",
-    "podman.service",
-    "podman.socket",
-    "podman-restart.service",
-    "podman-auto-update.service",
-    "podman-auto-update.timer",
-    "podman-clean-transient.service",
     # Periodic maintenance of a long-lived Ubuntu server. Restored clones fire them together
     # on the wall clock, in guests of a few hundred MiB: fwupd-refresh started fwupd, which
     # grew to 121 MiB of anonymous memory in a 256 MiB player guest until the guest's OOM
@@ -200,6 +404,15 @@ disable = [
     "update-notifier-motd.timer",
     "ua-timer.timer",
     "apport-autoreport.timer",
+    # cron runs the fixed-time jobs whose time a restore skipped over, on its first wake after
+    # the restore, and it wakes at the next minute of the clock it had when the snapshot was
+    # taken. A snapshot taken at 06:14:57 and restored at 06:50 ran cron.daily (06:25) 4.24 s
+    # after each of 3 restores, and the job's fork and exec faulted in about 1,100 pages the
+    # create's probe had not recorded, in every clone. When it runs depends on the second the
+    # snapshot was taken, anywhere up to a minute after the restore, so no probe can record it
+    # ahead. logrotate.timer is a calendar timer that catches up the same way.
+    "cron.service",
+    "logrotate.timer",
     # fc-agent configures the guest's network itself, so nothing ever marks it online for
     # networkd: the wait ran into its 2 min timeout on every boot, holding network-online.target
     # and 24 jobs behind it (multi-user and graphical targets, apport, pollinate, ModemManager,
@@ -290,13 +503,15 @@ remove_dirs = [
 # "# CONFIG_INET_DIAG is not set", which leaves SOCK_DESTROY unavailable and no
 # way to retire a restored clone's snapshot-time sockets. kernel_sha is the
 # verified content hash of build_inputs and lets installed binaries resolve the
-# release artifact without retaining a source checkout. The pin follows the
+# release artifact without retaining a source checkout. kernel_artifact_sha256 is
+# the SHA-256 of the released vmlinux; setup refuses a download with any other. The pin follows the
 # deployable-profile rule above.
 [kernel_profiles.default.arm64]
 description = "Default fcvm guest kernel"
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "ca1837829fd0"
+kernel_artifact_sha256 = "9241c6ddd43785e3c6a3933c3134d513354daf79dc9487b4443e1604712b52c0"
 build_inputs = [
     "kernel/default-arm64.build.toml",
     "kernel/default.conf",
@@ -311,19 +526,19 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 
 [kernel_profiles.default.amd64]
 description = "Default fcvm guest kernel (x86_64)"
-kernel_version = "6.18.60"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "cb9d7ff723d3"
+kernel_sha = "727964352f21"
+kernel_artifact_sha256 = "df17692a8f93ea48937e01c6e2b6b6a52a5f61c2e8a5fb1a453a7585dfedb0a0"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
-    "kernel/patches-default-x86/0001-virtio_ring-fix-infinite-loop-in-virtnet_poll_cleantx.patch",
-    "kernel/patches-default-x86/0003-fuse-trust-server-attributes-without-writers.patch",
+    "kernel/patches-default-7.3/0001-fuse-trust-server-attributes-without-writers.patch",
 ]
 kernel_config = "kernel/default-x86.conf"
-# Applies every patch in kernel/patches-default-x86 (today the same patch set as
-# arm64), and build_inputs above names each one. Keep this line: an omitted value applies kernel/patches.
-patches_dir = "kernel/patches-default-x86"
+# Applies every patch in kernel/patches-default-7.3, the patch set arm64 applies, and
+# build_inputs above names each one. Keep this line: an omitted value applies kernel/patches.
+patches_dir = "kernel/patches-default-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
 
 # GPU passthrough guest. The default kernel plus loadable modules,
@@ -340,7 +555,7 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # profile yet, so setup builds the kernel locally (--build-kernels).
 [kernel_profiles.gpu.arm64]
 description = "GPU passthrough guest kernel (PCI, MSI-X, NVIDIA proprietary kernel modules)"
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 # No release is published; `fcvm setup --build-kernels` builds it.
 published = false
@@ -351,15 +566,26 @@ build_inputs = [
 kernel_config = "kernel/gpu.conf"
 patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config"
-# Device passthrough (PUT /device-passthrough and LoadSnapshot
-# device_passthrough) on the PCI transport. A detach keeps the VFIO device open,
-# so guest memory stays mapped for DMA until the device is attached again: on a
-# g5g.metal (SMMUv3 without range invalidation) unmapping it took 9.8 s of a
-# 6 GiB guest's detach (DESIGN.md "arm64: g5g.metal", #1317). amd64 stays on the
-# previous commit until the change is measured on a g4dn.metal.
+# The [firecracker] chain with four commits of the gpu and phone profiles on top, one
+# branch for both architectures:
+# - LoadSnapshot takes device_passthrough and attaches each device to the paused VM's
+#   primary PCI bus before any vCPU runs, so a snapshot taken without the GPU restores
+#   with it;
+# - in a VM without PCIe root ports (fcvm configures none), PUT /device-passthrough/{id}
+#   after boot attaches to the primary bus and DELETE detaches at once, the guest having
+#   removed the device itself. A detach keeps the VFIO device open, so guest memory stays
+#   mapped for DMA until the device is attached again: on a g5g.metal (SMMUv3 without range
+#   invalidation) unmapping it took 9.8 s of a 6 GiB guest's detach (DESIGN.md "arm64:
+#   g5g.metal", #1317). Upstream's own runtime attach needs a free root port;
+# - guest memory is faulted in (MADV_POPULATE_WRITE, on up to 8 threads) before the DMA
+#   map pins it, so an attach to a VM restored over UFFD waits for the handler instead of
+#   failing with EFAULT;
+# - the Prefilled memory backend: the load maps a file that already holds guest memory
+#   (prefilled hugepages, crate::storage::hugepage_spares) MAP_SHARED.
+# The rest of VFIO passthrough is upstream's own on this base.
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-keep-dma-on-detach"
-firecracker_commit = "afeb8da92d1d6aaaa4ff009e8df88aafbfc3b1a4"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -394,7 +620,7 @@ cuda_checkpoint_sha256 = "4636b2615135b87e5ff524d2e80ecc0d4a4e599f1e61fab0737474
 
 [kernel_profiles.gpu.amd64]
 description = "GPU passthrough guest kernel (PCI, MSI-X, NVIDIA proprietary kernel modules) (x86_64)"
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 # No release is published; `fcvm setup --build-kernels` builds it.
 published = false
@@ -405,11 +631,10 @@ build_inputs = [
 kernel_config = "kernel/gpu-x86.conf"
 patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-# The fork's VFIO branch (agent/vfio-uffd-populate) plus the paravirtual kick a snapshot
-# load gives every runnable vCPU (#2131, see [firecracker]).
+# The gpu.arm64 build (see there).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-pv-kick-restore"
-firecracker_commit = "6ab54b9fe17f81cbfe6e127807c37870313ee3a5"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -442,7 +667,7 @@ cuda_checkpoint_sha256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474
 description = "GPU passthrough guest kernel with KVM for an Android Emulator (x86_64)"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 # No release is published; `fcvm setup --build-kernels` builds it.
 published = false
@@ -456,12 +681,12 @@ kernel_config = "kernel/phone-x86.conf"
 # completion (kernel/README.md, #2132).
 patches_dir = "kernel/patches-phone-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-# The fork's VFIO branch with the nested state in snapshots (ejc3/firecracker#23) and the
-# Prefilled memory backend (ejc3/firecracker#24) merged, plus the paravirtual kick a
-# snapshot load gives every runnable vCPU (#2131, see [firecracker]).
+# The gpu.arm64 build (see there). Its base, the [firecracker] chain, saves the guest's
+# nested virtualization state in a snapshot and gives every runnable vCPU a paravirtual kick
+# at a snapshot load (#2131).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-pv-kick-restore"
-firecracker_commit = "6ab54b9fe17f81cbfe6e127807c37870313ee3a5"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 boot_args = "net.ifnames=0"
 
@@ -481,9 +706,14 @@ cuda_checkpoint_sha256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474
 description = "Nested virtualization support for running VMs inside VMs"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
-kernel_version = "7.3.3"
+# Memory of a guest of this profile started with no --mem: an inner VM of the default 1024
+# MiB plus what this guest runs itself. An inner VM's memory is anonymous memory here, and
+# one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of it (#2490).
+default_mem_mib = 2048
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "2889ae84beea"
+kernel_sha = "a003cee66031"
+kernel_artifact_sha256 = "1ac8d14956bcd4c350bd6d2fac7ff95b1167e5fa60007a8936b210ac8aa503b0"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -501,23 +731,17 @@ patches_dir = "kernel/patches-arm64"
 # Base config for VM kernel (Firecracker's microvm config)
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config"
 
-# Firecracker fork: diff snapshot fix + NV2 nested virt (ARM64)
-# PR: https://github.com/firecracker-microvm/firecracker/pull/5696
-# nv2-on-main plus a Full snapshot that leaves never-written guest memory as
-# holes instead of reading it, which would map it to the zero page and make
-# the resumed guest's first write to each page a copy-on-write (#1264), and a
-# dirty log reset that turns logging off and on instead of KVM_GET_DIRTY_LOG,
-# which write-protects every nested stage-2 MMU once per 64 dirty pages, and a
-# restore kick that replays the vsock TX queue notification, as the default
-# build's does: a TX descriptor the guest published just before the pause is in
-# the snapshot but its notification is not, and under EVENT_IDX the guest never
-# notifies again, so the clone never reached the host over vsock (#1207).
-firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fix/vsock-restore-tx-kick-nv2"
-firecracker_commit = "dbea5779fb3777e5f237e8cc1d0d15e4e1d22448"
+# The [firecracker] build with --enable-nv2: the guest gets a virtual EL2
+# (KVM_ARM_VCPU_HAS_EL2, VHE), boots at EL2h with PSCI over SMC, and the vsock
+# handlers execute DSB SY before they read a queue.
+# The build also lists the EL2 virtual timer's interrupt (PPI 12) in the device tree of a
+# guest started with --enable-nv2. Without it a guest kernel at EL2 keeps time on the EL2
+# physical timer and the physical counter while its vDSO reads the virtual counter (#2246,
+# .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
 firecracker_args = "--enable-nv2"
 
-# Boot args for nested KVM
+# The nested guest's boot args. numa=off is for the guest only; the host kernel has its
+# own boot_args below.
 boot_args = "kvm-arm.mode=nested numa=off arm64.nv2"
 fuse_readers = 64
 
@@ -527,14 +751,18 @@ fuse_readers = 64
 # Then applies the fcvm patches in kernel/patches-arm64-host (FUSE, NV2 shadow stage-2
 # and host-only KVM exit patches)
 [kernel_profiles.nested.arm64.host_kernel]
-# The host must not be older than the L1 guest kernel: an L1 newer than its L0
-# wedges L2 (#659). kernel/patches-arm64-host links the patches it shares with the
+# The host must run the L1 guest kernel's series: an L1 of a newer series than its
+# L0 wedges L2 (#659). kernel/patches-arm64-host links the patches it shares with the
 # nested guest from kernel/patches-arm64 and holds the host-only KVM patches.
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 patches_dir = "kernel/patches-arm64-host"
 # Kconfig lines set on top of the running kernel's config and checked after olddefconfig:
 # no wireless extensions (#2034).
 config_fragment = "kernel/host-arm64.conf"
+# Written to GRUB by --install-host-kernel. No numa=off: on a two-node host it costs each
+# Firecracker's memory setup about five times the CPU (0.23 to 0.28 CPU-s per start against
+# 0.034 to 0.049, under lru_add_drain_cpu), and the host start rate falls with it.
+boot_args = "kvm-arm.mode=nested arm64.nv2"
 
 # Build inputs for SHA calculation (patches and the config fragment)
 build_inputs = [
@@ -550,9 +778,14 @@ build_inputs = [
 description = "Nested virtualization support for running VMs inside VMs (x86_64)"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
-kernel_version = "6.18.60"
+# Memory of a guest of this profile started with no --mem: an inner VM of the default 1024
+# MiB plus what this guest runs itself. An inner VM's memory is anonymous memory here, and
+# one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of it (#2490).
+default_mem_mib = 2048
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "6544a8efc8d3"
+kernel_sha = "5ae34522f29a"
+kernel_artifact_sha256 = "5de5fa4a53599ee387462bb5a178e886933ab7b17b8507792e6ef33781ff0001"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
@@ -563,29 +796,22 @@ build_inputs = [
 
 # Build paths (relative to repo root)
 kernel_config = "kernel/nested-x86.conf"
-# The FUSE and virtio patches, and patch 0008 for the KVM this guest runs: it keeps a pending
+# The FUSE and NFS patches, and patch 0003 for the KVM this guest runs: it keeps a pending
 # paravirtual kick across an async page-ready completion (kernel/README.md, #2132).
 patches_dir = "kernel/patches-x86"
 
 # Base config for VM kernel (Firecracker's microvm config)
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
 
-# The default fork plus the vCPU's nested virtualization state in snapshots
-# (ejc3/firecracker#23, on the default branch's pinned commit). Without it a
-# restored L1 comes back outside VMX operation and its L2 never starts, which
-# kept the x86_64 L2 tests off the SnapshotEnabled runners (#664).
-# The pin adds the paravirtual kick a snapshot load gives every runnable vCPU (#2131, see
-# [firecracker]).
+# Runs the [firecracker] build, whose snapshots hold the vCPU's nested
+# virtualization state.
 # No special boot_args needed for x86.
-firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/uffd-minor-v1.17.0-nested-state-pv-kick-restore"
-firecracker_commit = "af888e7aec38fe4727fd75878aaed017a3113028"
 
 # Host kernel configuration for x86 nested profile
 # Uses the running kernel's config (/boot/config-$(uname -r)) as base,
 # then applies FUSE remap_file_range patch for reflink support in nested VMs
 [kernel_profiles.nested.amd64.host_kernel]
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 patches_dir = "kernel/patches-x86-host"
 # Kconfig lines set on top of the running kernel's config and checked after olddefconfig:
 # ENA built in, so cloud-init finds the NIC at boot (ejc3/aws#823).
@@ -604,9 +830,10 @@ build_inputs = [
 [kernel_profiles.btrfs.arm64]
 rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "b1dd099392e5"
+kernel_artifact_sha256 = "79f715c68cf59801469b2a9f3ecfe3aca65b68523a1d059dd68fa6a68c84dff2"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -629,9 +856,10 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 [kernel_profiles.btrfs.amd64]
 rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
-kernel_version = "7.3.3"
+kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "e710148cf2c4"
+kernel_artifact_sha256 = "1f52aff04d5c22851f3fc090c2ab5dbb14f95932d509632317309cfd9f110bb4"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -642,8 +870,8 @@ build_inputs = [
 ]
 
 kernel_config = "kernel/btrfs-x86.conf"
-# kernel/patches (the FUSE patches and the virtio_ring fix), linked. Keep
-# this line: the build applies kernel/patches when it is omitted.
+# The FUSE patches, linked. Keep this line: the build applies kernel/patches
+# when it is omitted.
 patches_dir = "kernel/patches-7.3"
 
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"

@@ -105,7 +105,7 @@ pub enum Cmd {
         viewer: String,
         reply: oneshot::Sender<Option<ClaimMsg>>,
     },
-    /// The current camera hold and the aggregators to take its poster from.
+    /// The current camera hold and the streams to take its poster from.
     PosterPlan {
         reply: oneshot::Sender<Option<poster::Plan>>,
     },
@@ -169,6 +169,8 @@ pub struct Outputs {
     /// Spot interruption notices for the host launcher, by host name (the instance id of a
     /// host the coordinator launched).
     pub draining: DrainNotices,
+    /// Agent hellos for the host launchers, by host name, each sent as the hello is accepted.
+    pub hellos: AgentHellos,
     /// The shared scene, for the EC2 tiles' renderers.
     pub scene: watch::Sender<Option<SharedScene>>,
     /// The grid budget, for the EC2 tiles' renderers.
@@ -776,30 +778,49 @@ impl Actor {
                     return;
                 }
                 let d = &f.director;
-                // Only aggregators with a region: one without (a host whose GPUs are all
-                // on standby, the EC2 side with no tile) never sends a frame, and the
-                // capture waits for every source. A host aggregator is read at its
-                // published name when it has one (IPv4 first): the URL its agent reported
-                // can be an address only that host reaches.
-                let mut sources: Vec<String> = f
-                    .hosts
-                    .values()
-                    .filter(|h| h.region.is_some())
-                    .filter_map(|h| {
-                        let (v6, v4) = fleet_core::view::host_aggregate_urls(&self.state, h);
-                        v4.or(v6).or_else(|| h.aggregate_url.clone())
-                    })
-                    .collect();
-                if let Some(u) = self
-                    .ec2_aggregate_local
-                    .clone()
-                    .or_else(|| self.state.config.ec2_aggregate_url.clone())
-                    .filter(|_| f.layout.ec2.is_some())
-                {
-                    sources.push(u);
+                // Only regions of the image: a host without one (its GPUs all on standby)
+                // and the EC2 side with no tile never send a frame, and the capture waits
+                // for every source. A host aggregator is read at its published name when
+                // it has one (IPv4 first): the URL its agent reported can be an address
+                // only that host reaches. A region with no aggregator (a fleet that streams
+                // direct runs none) is read from its placed tiles, at their published IPv6
+                // names first, as the broadcast reads them; a lent tile is left black.
+                let tile = |s: &fleet_core::state::Slot| {
+                    let rect = s.rect?;
+                    if s.claim.is_some() {
+                        return None;
+                    }
+                    let (v6, v4) = fleet_core::view::frame_urls(&self.state, s);
+                    Some(poster::tile_source(&v6.or(v4)?, rect))
+                };
+                let mut sources: Vec<String> = Vec::new();
+                for h in f.hosts.values().filter(|h| h.region.is_some()) {
+                    let (v6, v4) = fleet_core::view::host_aggregate_urls(&self.state, h);
+                    match v4.or(v6).or_else(|| h.aggregate_url.clone()) {
+                        Some(u) => sources.push(u),
+                        None => sources.extend(
+                            f.slots
+                                .values()
+                                .filter(|s| s.host.as_deref() == Some(h.name.as_str()))
+                                .filter_map(tile),
+                        ),
+                    }
                 }
-                // The poster reads the aggregators' public streams: with admission keys, as
-                // a holder of a direct token, sent as each stream's first message.
+                if f.layout.ec2.is_some() {
+                    match self
+                        .ec2_aggregate_local
+                        .clone()
+                        .or_else(|| self.state.config.ec2_aggregate_url.clone())
+                    {
+                        Some(u) => sources.push(u),
+                        None => {
+                            sources.extend(f.ec2.values().chain(f.lambda.values()).filter_map(tile))
+                        }
+                    }
+                }
+                // The poster reads public streams (aggregators' and renderers'): with
+                // admission keys, as a holder of a direct token, sent as each stream's
+                // first message.
                 let admit = self
                     .admit_keys
                     .first()
@@ -810,6 +831,15 @@ impl Actor {
                             crate::fleet::now_ms() / 1000 + admission::DIRECT_TOKEN_SECS,
                         )
                     });
+                let mut lent: Vec<String> = f
+                    .slots
+                    .values()
+                    .chain(f.ec2.values())
+                    .chain(f.lambda.values())
+                    .filter(|s| s.claim.is_some())
+                    .map(|s| s.id.clone())
+                    .collect();
+                lent.sort();
                 let plan = poster::Plan {
                     step: d.step,
                     arrive_t: d.arrive_t,
@@ -820,6 +850,7 @@ impl Actor {
                     epoch_unix_ms: f.scene.epoch_unix_ms,
                     sources,
                     admit,
+                    lent: (f.claim_count, lent),
                 };
                 let _ = reply.send(Some(plan));
             }
@@ -859,6 +890,7 @@ impl Actor {
                 }
                 let host = host.clone();
                 tracing::info!(%host, conn, "agent hello");
+                self.out.hellos.send(&host);
                 self.agents.insert(
                     conn,
                     AgentConn {
@@ -1222,6 +1254,30 @@ impl DrainNotices {
     }
 }
 
+/// Agent hellos, each host's name sent to every host launcher (one per host group) as its
+/// agent's hello is accepted: a launcher terminates a running host whose agent has not said
+/// hello within its deadline (`hosts::HostConfig::agent_deadline`). A launcher keeps only the
+/// hellos of its own instances.
+#[derive(Default)]
+pub struct AgentHellos {
+    tx: Vec<mpsc::UnboundedSender<String>>,
+}
+
+impl AgentHellos {
+    /// A launcher's channel: every hello accepted from now on.
+    pub fn subscribe(&mut self) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx.push(tx);
+        rx
+    }
+
+    fn send(&self, host: &str) {
+        for tx in &self.tx {
+            let _ = tx.send(host.to_string());
+        }
+    }
+}
+
 /// The launch names' subzone, served by this coordinator ([`authority`]): names are
 /// published as they are minted, and the zone the server answers from is sent on `zone`.
 pub struct Names {
@@ -1288,6 +1344,8 @@ pub fn start_with_groups(
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let mut draining_tx = DrainNotices::default();
     let draining_rx: Vec<_> = groups.iter().map(|_| draining_tx.subscribe()).collect();
+    let mut hellos_tx = AgentHellos::default();
+    let hellos_rx: Vec<_> = groups.iter().map(|_| hellos_tx.subscribe()).collect();
     let (scene_tx, scene_rx) = watch::channel(None);
     let (budget_tx, budget_rx) = watch::channel(state.fleet.budget.body());
     let (owned_tx, owned_rx) = watch::channel(store.is_none());
@@ -1304,6 +1362,7 @@ pub fn start_with_groups(
             broadcast_layout: broadcast_layout_tx,
             power: power_tx,
             draining: draining_tx,
+            hellos: hellos_tx,
             scene: scene_tx,
             budget: budget_tx,
             zone: names,
@@ -1343,6 +1402,7 @@ pub fn start_with_groups(
             }
         }
     });
+    let hosts_owned = owned_rx.clone();
     if let Some(driver) = lambda {
         let mut owned = owned_rx.clone();
         let handle = handle.clone();
@@ -1367,8 +1427,15 @@ pub fn start_with_groups(
             }
         });
     }
-    for (cfg, draining) in groups.into_iter().zip(draining_rx) {
-        tokio::spawn(hosts::run(cfg, power_rx.clone(), draining, handle.clone()));
+    for ((cfg, draining), hellos) in groups.into_iter().zip(draining_rx).zip(hellos_rx) {
+        tokio::spawn(hosts::run(
+            cfg,
+            power_rx.clone(),
+            draining,
+            hellos,
+            hosts_owned.clone(),
+            handle.clone(),
+        ));
     }
     (handle, task)
 }
@@ -1482,6 +1549,9 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             liveness: Duration::from_secs(15),
             capacity_retry: Duration::from_secs(10),
             lost_launch_ttl: Duration::from_secs(120),
+            // About five times the 58 s from boot to hello measured on good wakes.
+            agent_deadline: Some(Duration::from_secs(300)),
+            hello_failures: Default::default(),
         });
     }
     if args.renders_templates.is_empty() {
@@ -1508,6 +1578,9 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             liveness: Duration::from_secs(15),
             capacity_retry: Duration::from_secs(10),
             lost_launch_ttl: Duration::from_secs(120),
+            // No boot-to-hello time is measured for pages mode's host.
+            agent_deadline: None,
+            hello_failures: Default::default(),
         });
     }
     Ok(groups)
@@ -1704,6 +1777,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                 args.ec2_on_demand_template.clone(),
                 tls.tile_zone.clone(),
             )?;
+            d = d.priced_by(spend::on_demand_rates(&args.spend_rates)?);
             d.fleet = args.fleet_name.clone();
             d.pool_max = args.ec2_pool;
             d.pool_template = args.ec2_pool_template.clone();
@@ -1787,6 +1861,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                     class: p.class,
                     driver: p.driver.clone(),
                     regions: p.regions.clone(),
+                    failures: Some(p.hello_failures.reporter()),
                 })
                 .collect(),
             fleet: args.fleet_name.clone(),
@@ -2470,6 +2545,7 @@ mod store_tests {
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
             draining: Default::default(),
+            hellos: Default::default(),
             scene: watch::channel(None).0,
             budget: watch::channel(None).0,
             zone: None,
@@ -2513,6 +2589,122 @@ mod store_tests {
         assert_eq!(c.id, "claim-1");
     }
 
+    /// Pages mode's host whose frame socket is not serving has no published frame names: a
+    /// report with `serving: false` takes them out of `state.renders` and the subzone, a
+    /// report with `serving: true` names the socket again under a new label, and a report
+    /// without the field (an agent built before it) keeps them.
+    #[tokio::test]
+    async fn a_renders_host_not_serving_frames_has_no_published_names() {
+        let cfg = Arc::new(
+            authority::ZoneConfig::new(
+                "tiles.fcvm.example",
+                &["ns1-tiles.fcvm.example".into()],
+                authority::Acme::None,
+            )
+            .unwrap(),
+        );
+        let (zone_tx, zone) = watch::channel(Arc::new(authority::Zone::default()));
+        let out = Outputs {
+            snapshot: watch::channel(snapshot_of(&State::new(Config::default(), 0))).0,
+            ec2: watch::channel(Vec::new()).0,
+            lambda: watch::channel(Vec::new()).0,
+            ec2_layout: watch::channel(None).0,
+            broadcast_layout: watch::channel(None).0,
+            power: watch::channel(String::new()).0,
+            draining: Default::default(),
+            hellos: Default::default(),
+            scene: watch::channel(None).0,
+            budget: watch::channel(None).0,
+            zone: Some(Names { cfg, zone: zone_tx }),
+            store: None,
+            owned: watch::channel(true).0,
+        };
+        let config = Config {
+            names_published: true,
+            ..Config::default()
+        };
+        let mut actor = Actor::new(State::new(config, 0), out, Box::new(|| 1_000));
+        let host = "i-0123456789abcdef0";
+        let agent = |msg: serde_json::Value| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "type": "agent", "at": 0, "host": host, "msg": msg,
+            }))
+            .unwrap()
+        };
+        let send = |actor: &mut Actor, msg: serde_json::Value| {
+            actor.handle(Cmd::Apply {
+                event: agent(msg),
+                reply: None,
+            })
+        };
+        send(
+            &mut actor,
+            serde_json::json!({"type": "hello", "host": host, "arch": "aarch64",
+                "capacity": 0, "gpus": [], "renders": {"cpus": 40, "pages": [],
+                "ipv6": "2001:db8:7:7::5", "ipv4": "198.51.100.5", "v4_port": 8443}}),
+        );
+        // What a viewer is given, and what the subzone answers for the host.
+        let named = |actor: &Actor| {
+            let v = view(&actor.state).renders.expect("the renders host");
+            let records: Vec<String> = {
+                let z = zone.borrow();
+                z.aaaa.keys().chain(z.a.keys()).cloned().collect()
+            };
+            let published = actor.state.fleet.renders.hosts[host]
+                .published
+                .as_ref()
+                .map(|p| p.label.clone());
+            (v.frame_url, v.frame_url_v4, published, records)
+        };
+        let (v6, v4, label, records) = named(&actor);
+        let first = label.expect("named once the hello gives addresses");
+        assert_eq!(
+            v6.as_deref(),
+            Some(format!("wss://{first}.tiles.fcvm.example/frames").as_str())
+        );
+        assert_eq!(
+            v4.as_deref(),
+            Some(format!("wss://{first}-v4.tiles.fcvm.example:8443/frames").as_str())
+        );
+        assert_eq!(records.len(), 2, "{records:?}");
+
+        // An agent built before the field: the names stay.
+        send(&mut actor, serde_json::json!({"type": "renders", "at": 1}));
+        assert_eq!(named(&actor).2.as_deref(), Some(first.as_str()));
+        assert_eq!(named(&actor).3.len(), 2);
+
+        // The frame process stopped: no names in the state, the view or the subzone, and
+        // none minted on the next event.
+        send(
+            &mut actor,
+            serde_json::json!({"type": "renders", "at": 2, "serving": false}),
+        );
+        send(
+            &mut actor,
+            serde_json::json!({"type": "renders", "at": 3, "serving": false}),
+        );
+        assert_eq!(named(&actor), (None, None, None, Vec::new()));
+
+        // Serving again: named anew, as a host that came back is.
+        send(
+            &mut actor,
+            serde_json::json!({"type": "renders", "at": 4, "serving": true}),
+        );
+        let (v6, v4, label, records) = named(&actor);
+        let second = label.expect("named again once it serves");
+        assert_ne!(second, first, "a label is never answered for two launches");
+        assert_eq!(
+            v6.as_deref(),
+            Some(format!("wss://{second}.tiles.fcvm.example/frames").as_str())
+        );
+        assert!(v4.is_some());
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(
+            records.iter().all(|r| r.starts_with(&second)),
+            "{records:?}"
+        );
+    }
+
     /// During a store outage the answers of closed sockets do not pile up: each reconnect
     /// submits its unanswered intents again, and the actor keeps only answers still awaited.
     #[tokio::test]
@@ -2526,6 +2718,7 @@ mod store_tests {
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
             draining: Default::default(),
+            hellos: Default::default(),
             scene: watch::channel(None).0,
             budget: watch::channel(None).0,
             zone: None,

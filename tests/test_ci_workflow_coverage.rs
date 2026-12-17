@@ -14,6 +14,11 @@
 //! base *was* main. "No failing checks" and "the checks ran" are different
 //! claims, and a base-branch filter is what pries them apart.
 
+/// The shared hang guard, for its budget (`the_hang_guard_budget_is_under_the_runners_kill`).
+#[allow(dead_code)]
+#[path = "common/hang_guard.rs"]
+mod hang_guard;
+
 use serde_norway::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -70,8 +75,17 @@ fn daily_benchmarks_require_results_from_the_container_target_mount() {
         .expect("benchmark result upload");
     assert_eq!(
         upload["with"]["path"].as_str(),
-        Some("/tmp/fcvm-container-target/criterion/"),
+        Some("${{ steps.container_target.outputs.dir }}/criterion/"),
         "upload the target directory mounted by container-bench"
+    );
+    let locate = steps
+        .iter()
+        .find(|step| step["id"].as_str() == Some("container_target"))
+        .expect("a step that names the classified container target mount");
+    let run = locate["run"].as_str().expect("locate step runs a command");
+    assert!(
+        run.contains("/tmp/fcvm-container-target-ci-") && run.contains("scripts/ci-trust-class.sh"),
+        "the upload path must follow the Makefile's CONTAINER_TARGET_DIR: {run}"
     );
     assert_eq!(
         upload["with"]["if-no-files-found"].as_str(),
@@ -209,7 +223,7 @@ fn ci_runs_on_pull_requests_regardless_of_base_branch() {
 /// even waits for it.
 ///
 /// Membership in `summary.needs` is necessary but NOT sufficient: `needs` only
-/// makes Summary *wait*, and with `if: always()` Summary then reports its own
+/// makes Summary *wait*, and with `if: !cancelled()` Summary then reports its own
 /// result regardless of theirs. `summary_fails_when_a_gating_job_fails` below
 /// covers the second half.
 /// Skipping draft PRs is only safe if marking one ready re-triggers CI.
@@ -389,7 +403,9 @@ fn fleet_web_changes_run_the_fleet_web_job() {
     );
     // A change to ci.yml can break the fleet-web job itself, so it runs it.
     assert!(
-        text.contains(".github/workflows/ci.yml) code=true; web=true"),
+        text.lines()
+            .find(|l| l.trim_start().starts_with(".github/workflows/ci.yml)"))
+            .is_some_and(|l| l.contains("web=true")),
         "a ci.yml-only change does not run `fleet-web`, so a broken fleet-web job merges green"
     );
     // Every fail-open branch opens the web gate too: each `emit true` that is not
@@ -483,8 +499,10 @@ fn fleet_web_uploads_the_playwright_traces_of_a_failed_run() {
         .expect("`fleet-web` has no steps");
     let browser = steps
         .iter()
-        .position(|s| s.get("run").and_then(Value::as_str) == Some("pnpm test:e2e"))
-        .expect("`fleet-web` no longer runs `pnpm test:e2e`");
+        .position(|s| {
+            s.get("run").and_then(Value::as_str) == Some("pnpm test:e2e:${{ matrix.shard }}")
+        })
+        .expect("`fleet-web` no longer runs its shard's browser tests");
     let upload = steps
         .iter()
         .position(|s| {
@@ -833,6 +851,28 @@ fn runner_kernel_check_finding(job: &Value, workflow_shell: Option<&Value>) -> O
 /// (#1563), and on the x86_64 host build without patch 0003 restored clones hung with a guest
 /// soft lockup about once in several lanes (#2125). Every job on a runner of ours therefore runs
 /// scripts/check-runner-kernel.py first, or is listed above with the reason it does not.
+#[test]
+fn hosted_jobs_pin_an_image_instead_of_ubuntu_latest() {
+    // ubuntu-latest moved to 26.04 mid-PR, and a 26.04 image on some hosts came up with an
+    // empty ubuntu.sources (actions/runner-images#15501), so a job's result depended on
+    // which image it landed on.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("runs-on:") && line.contains("ubuntu-latest") {
+                found.push(format!("{}:{}", path.display(), n + 1));
+            }
+        }
+    }
+    assert!(found.is_empty(), "jobs on ubuntu-latest: {found:?}");
+}
+
 #[test]
 fn every_self_hosted_job_checks_the_runner_kernel() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
@@ -1229,6 +1269,7 @@ const ACTIONS_THAT_UPLOAD_NOTHING: &[&str] = &[
     "actions/cache",
     "actions/cache/restore",
     "actions/cache/save",
+    "actions/setup-node",
     "Swatinem/rust-cache",
     "./fcvm/.github/actions/checkout-deps",
 ];
@@ -1882,7 +1923,7 @@ fn summary_fails_when_a_gating_job_fails() {
 
     assert!(
         !conds.is_empty(),
-        "ci.yml's `summary` job never inspects `needs.*.result`. With `if: always()` it \
+        "ci.yml's `summary` job never inspects `needs.*.result`. With `if: !cancelled()` it \
          therefore reports success no matter what its gating jobs did — observed in 8 of the \
          last 40 runs, including one where Lint failed. Add a step conditioned on \
          `contains(needs.*.result, 'failure')` that exits non-zero."
@@ -2021,7 +2062,7 @@ fn ci_runs_infrastructure_classifier_fixtures_on_ubuntu() {
 
     assert_eq!(
         lint.get("runs-on").and_then(Value::as_str),
-        Some("ubuntu-latest"),
+        Some("ubuntu-24.04"),
         "the classifier fixtures must run on a GitHub-hosted Ubuntu runner"
     );
 
@@ -2728,7 +2769,8 @@ fn path_classification_holds_on_both_sides_of_the_bench_arm() {
         ("scripts/claude-assistant/index.ts", false, false),
         ("src/main.rs", true, false),
         ("scripts/scan-test-log.sh", true, false),
-        (".github/workflows/ci.yml", true, false),
+        // ci.yml holds bench-tests and its traced check, so it runs the bench job too.
+        (".github/workflows/ci.yml", true, true),
         // fcvm builds fleet/core; the rest of fleet/ is outside the matrix.
         ("fleet/core/src/protocol.rs", true, false),
         ("fleet/core/Cargo.toml", true, false),
@@ -2901,10 +2943,12 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
         "a PR touching fleet/core and fleet/renderer must run the matrix and fleet-renderer: \
          {outputs:?}"
     );
+    // fleet-renderer's tests read fleet/core (the job's traced check found 85 of its
+    // files among their reads), so fleet/core alone runs the job too.
     let outputs = run_changes_step_with_files("pull_request", Some(&["fleet/core/Cargo.toml"]));
     assert!(
-        outputs.lines().any(|l| l == "fleet=false"),
-        "fleet/core alone does not touch the renderer: {outputs:?}"
+        outputs.lines().any(|l| l == "fleet=true"),
+        "a fleet/core change does not run fleet-renderer, whose tests read it: {outputs:?}"
     );
     // This file holds the job, so a change to it runs the job.
     let outputs = run_changes_step_with_files("pull_request", Some(&[".github/workflows/ci.yml"]));
@@ -2926,7 +2970,7 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
     );
     assert_eq!(
         job.get("runs-on").and_then(Value::as_str),
-        Some("ubuntu-latest"),
+        Some("ubuntu-24.04"),
         "`fleet-renderer` needs no KVM and must not take a self-hosted runner"
     );
     let script = format!("{:?}", job.get("steps"));
@@ -3205,13 +3249,14 @@ fn self_hosted_apt_calls_wait_for_apt_locks() {
     );
 }
 
-/// `scripts/ci-apt-get.sh` retries a held apt lock until its deadline, and nothing else.
+/// `scripts/ci-apt-get.sh` retries a held apt lock until its deadline, and not a failure that
+/// is neither a held lock nor a mirror's 5xx refusal (that one has its own test below).
 ///
 /// Driven with a fake apt-get that records its arguments and plays one outcome per call:
 /// `lock` prints apt's held-lock error, `other` prints a different error (both exit 100),
 /// and anything else exits 0.
 #[test]
-fn ci_apt_get_retries_a_held_lock_and_nothing_else() {
+fn ci_apt_get_retries_a_held_lock_and_not_other_failures() {
     use std::os::unix::fs::PermissionsExt;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
@@ -3242,6 +3287,7 @@ esac
             .arg("update")
             .env("APT_GET", &fake)
             .env("SUDO", "")
+            .env("RUNNER_TEMP", &dir)
             .env("APT_LOCK_RETRY_S", "0")
             .env("APT_LOCK_WAIT", wait_s)
             .output()
@@ -3291,6 +3337,7 @@ esac
         .arg("update")
         .env("APT_GET", &fake)
         .env("SUDO", "")
+        .env("RUNNER_TEMP", &dir)
         .env("APT_LOCK_RETRY_S", "2")
         .env("APT_LOCK_WAIT", "1")
         .output()
@@ -3309,6 +3356,421 @@ esac
         calls.len(),
         1,
         "no apt-get attempt may start after the sleep crossed the deadline: {calls:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `scripts/ci-apt-get.sh` retries a fetch the mirror refused with a 5xx status, and after
+/// its bounded tries moves the rest of the job to the primary Ubuntu archive without changing
+/// the runner's sources (#2184: the regional EC2 mirror answered 503 for hours at a time).
+///
+/// The fake apt-get records its arguments and plays one outcome per call: `refused` prints
+/// apt's 503 lines and exits 100, anything else exits 0.
+#[test]
+fn ci_apt_get_moves_to_the_primary_archive_when_the_regional_mirror_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-get-5xx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/bash
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  refused)
+    echo 'Err:1 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble/universe amd64 musl-tools amd64 1.2.4-2'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'E: Failed to fetch http://us-east-2.ec2.archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl-tools_1.2.4-2_amd64.deb  503  Service Unavailable [IP: 192.0.2.1 80]'
+    exit 100 ;;
+  warned)
+    echo 'Err:2 http://archive.ubuntu.com/ubuntu noble InRelease'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Some index files failed to download. They have been ignored, or old ones used instead.'
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The runner's sources as an EC2 amd64 Ubuntu 24.04 image has them.
+    let regional = "Types: deb\nURIs: http://us-east-2.ec2.archive.ubuntu.com/ubuntu/\n\
+                    Suites: noble noble-updates\nComponents: main universe\n\n\
+                    Types: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\n";
+    let etc = dir.join("etc-apt");
+    std::fs::create_dir_all(etc.join("sources.list.d")).unwrap();
+    std::fs::write(etc.join("sources.list"), "# moved to sources.list.d\n").unwrap();
+    std::fs::write(etc.join("sources.list.d/ubuntu.sources"), regional).unwrap();
+    let primary_etc = dir.join("etc-apt-primary");
+    std::fs::create_dir_all(primary_etc.join("sources.list.d")).unwrap();
+    std::fs::write(
+        primary_etc.join("sources.list.d/ubuntu.sources"),
+        regional.replace("us-east-2.ec2.archive.", "archive."),
+    )
+    .unwrap();
+
+    let job = dir.join("runner-temp");
+    let fallback = job.join("ci-apt-get-primary-archive");
+    let run = |plan: &[&str], etc: &std::path::Path, args: &[&str]| -> (i32, Vec<String>, String) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .args(args)
+            .env("APT_GET", &fake)
+            .env("SUDO", "")
+            .env("APT_ETC", etc)
+            .env("RUNNER_TEMP", &job)
+            .env("APT_LOCK_RETRY_S", "0")
+            .env("APT_FETCH_RETRY_S", "0")
+            .output()
+            .expect("bash must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (
+            out.status.code().unwrap_or(-1),
+            calls,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let fresh_job = || {
+        let _ = std::fs::remove_dir_all(&job);
+        std::fs::create_dir_all(&job).unwrap();
+    };
+    let on_primary =
+        |c: &String| c.contains("Dir::Etc::sourcelist=") && c.contains("Dir::Etc::sourceparts=");
+    let install = ["install", "-y", "musl-tools"];
+
+    // A refusal that clears within the tries stays on the regional mirror.
+    fresh_job();
+    let (code, calls, err) = run(&["refused", "ok"], &etc, &install);
+    assert_eq!(
+        code, 0,
+        "a refusal followed by a fetch must end in success: {calls:?} {err}"
+    );
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!calls.iter().any(on_primary), "{calls:?}");
+    assert!(
+        !fallback.exists(),
+        "no move to the primary archive was needed"
+    );
+
+    // A refusal on every try moves to the primary archive: update against it, then the command.
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(
+        code, 0,
+        "the primary archive must take over: {calls:?} {err}"
+    );
+    assert_eq!(
+        calls.len(),
+        5,
+        "three tries on the regional mirror, then update and install: {calls:?}"
+    );
+    assert!(!calls[..3].iter().any(on_primary), "{calls:?}");
+    assert!(
+        calls[3].ends_with(" update") && on_primary(&calls[3]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].ends_with(" install -y musl-tools") && on_primary(&calls[4]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].contains(&format!(
+            "Dir::Etc::sourcelist={}/sources.list",
+            fallback.display()
+        )),
+        "{calls:?}"
+    );
+    // The primary archive's package lists are its own: an update against it must not remove
+    // the regional mirror's lists from the system directory, and a system update must not
+    // remove its lists (Codex CLI review of #2354).
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| c.contains(&format!("Dir::State::lists={}/lists", fallback.display()))),
+        "{calls:?}"
+    );
+    assert!(fallback.join("lists/partial").is_dir());
+    let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
+    assert!(
+        copied.contains("URIs: http://archive.ubuntu.com/ubuntu/")
+            && copied.contains("URIs: http://security.ubuntu.com/ubuntu/")
+            && !copied.contains(".ec2."),
+        "the copy must name the primary archive and keep the other sources: {copied}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(etc.join("sources.list.d/ubuntu.sources")).unwrap(),
+        regional,
+        "the runner's own sources must not change"
+    );
+
+    // A later call in the same job stays on the primary archive, with no second update.
+    let (code, calls, err) = run(&["ok"], &etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(on_primary(&calls[0]), "{calls:?}");
+
+    // apt-get update exits 0 when an index fetch was refused, with W: lines. Such an update
+    // of the primary archive is retried, not recorded as done, so the install does not run
+    // on lists that update did not fetch (Codex CLI review of #2354).
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "warned", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "an update that warned of a 5xx is tried again before the install: {calls:?}"
+    );
+    assert!(
+        calls[3].ends_with(" update") && calls[4].ends_with(" update"),
+        "{calls:?}"
+    );
+    assert!(calls[5].ends_with(" install -y musl-tools"), "{calls:?}");
+
+    // An update of the primary archive that warns on every try leaves the install unrun and
+    // fails.
+    fresh_job();
+    let mut plan = vec!["refused"; 3];
+    plan.extend(["warned"; 10]);
+    let (code, calls, err) = run(&plan, &etc, &install);
+    assert_ne!(code, 0, "the install never ran: {calls:?} {err}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(
+        calls[3..].iter().all(|c| c.ends_with(" update")),
+        "{calls:?}"
+    );
+    assert!(!fallback.join("updated").exists());
+
+    // `update` refused everywhere: the primary archive gets its own bounded tries, then the
+    // status is apt-get's.
+    fresh_job();
+    let refused = vec!["refused"; 20];
+    let (code, calls, err) = run(&refused, &etc, &["update"]);
+    assert_eq!(code, 100, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "three tries on each mirror and no more: {calls:?}"
+    );
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| on_primary(c) && c.ends_with(" update")),
+        "{calls:?}"
+    );
+
+    // Sources with no regional mirror have nothing to fall back to.
+    fresh_job();
+    let (code, calls, err) = run(&refused, &primary_etc, &install);
+    assert_eq!(code, 100, "{calls:?} {err}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(!calls.iter().any(on_primary), "{calls:?}");
+    assert!(!fallback.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Containerfiles a test builds: the string literals in `tests/` that name one.
+fn containerfiles_tests_build() -> BTreeSet<String> {
+    fn walk(dir: &std::path::Path, found: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("\"Containerfile.") {
+                let name: String = text[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                    .collect();
+                // This function's own pattern names no file.
+                if name.len() > "Containerfile.".len() {
+                    found.insert(name);
+                }
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    walk(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
+        &mut found,
+    );
+    found
+}
+
+/// Every package fetch in an image a test builds goes through `scripts/image-apt-get.sh`,
+/// which refreshes the index and tries again when a fetch fails. A test builds its image
+/// when the runner has none, so a mirror error during the build failed the test before any
+/// VM started: on 2026-11-19 both arm64 Host-Root lanes of one run on main failed
+/// test_nested_l2_nfs with `nginx-common_1.24.0-2ubuntu7.20_all.deb  404  Not Found`
+/// from the ports mirror (#2189). The helper is copied into each stage that uses it, before
+/// its first use.
+#[test]
+fn images_the_tests_build_fetch_packages_through_image_apt_get() {
+    const COPY: &str = "COPY scripts/image-apt-get.sh /usr/local/bin/image-apt-get";
+    let files = containerfiles_tests_build();
+    for expected in [
+        "Containerfile.nested",
+        "Containerfile.pjdfstest",
+        "Containerfile.vsock-integrity",
+    ] {
+        assert!(
+            files.contains(expected),
+            "no test names {expected}: the scan of tests/ is broken ({files:?})"
+        );
+    }
+    let mut fetches = 0usize;
+    let mut findings = Vec::new();
+    for name in &files {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is named by a test: {e}", path.display()));
+        // Instructions, with continuation lines joined and comment lines dropped.
+        let mut instructions = Vec::new();
+        let mut current = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || (trimmed.is_empty() && current.is_empty()) {
+                continue;
+            }
+            match trimmed.strip_suffix('\\') {
+                Some(head) => {
+                    current.push_str(head);
+                    current.push(' ');
+                }
+                None => {
+                    current.push_str(trimmed);
+                    instructions.push(std::mem::take(&mut current));
+                }
+            }
+        }
+        let mut copied = false;
+        for instruction in &instructions {
+            if instruction.starts_with("FROM ") {
+                copied = false;
+            } else if instruction == COPY {
+                copied = true;
+            } else if instruction.starts_with("RUN ") && instruction.contains("apt-get") {
+                fetches += 1;
+                if instruction.replace("image-apt-get", "").contains("apt-get") {
+                    findings.push(format!(
+                        "{name}: apt-get outside image-apt-get: `{instruction}`"
+                    ));
+                } else if !copied {
+                    findings.push(format!(
+                        "{name}: image-apt-get used in a stage without `{COPY}` before it"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        fetches > 0,
+        "found no package fetch in {files:?}: a check that inspects nothing must not pass"
+    );
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// `scripts/image-apt-get.sh` runs `apt-get update` and then the caller's command, and runs
+/// both again when either fails, a bounded number of times, returning apt-get's last status.
+/// Driven with a fake apt-get that records its arguments and plays one outcome per call:
+/// `404` prints apt's not-found error and exits 100, anything else exits 0.
+#[test]
+fn image_apt_get_refreshes_the_index_and_tries_again_when_a_fetch_fails() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/image-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-image-apt-get-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  404) echo 'E: Failed to fetch http://ports.ubuntu.com/ubuntu-ports/pool/main/n/nginx/nginx-common_1.24.0-2ubuntu7.20_all.deb  404  Not Found'; exit 100 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |plan: &[&str]| -> (Option<i32>, Vec<String>) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(&script)
+            .args(["install", "-y", "nginx"])
+            .env("APT_GET", &fake)
+            .env("IMAGE_APT_RETRY_S", "0")
+            .output()
+            .expect("sh must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (out.status.code(), calls)
+    };
+    let update = "-o Acquire::Retries=3 update";
+    let install = "-o Acquire::Retries=3 install -y nginx";
+
+    let (code, calls) = run(&["ok", "404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a fetch that succeeds on the second try: {calls:?}"
+    );
+    assert_eq!(
+        calls,
+        [update, install, update, install],
+        "the index is refreshed before each try"
+    );
+
+    let (code, calls) = run(&["404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a refused index fetch is tried again: {calls:?}"
+    );
+    assert_eq!(calls, [update, update, install]);
+
+    let (code, calls) = run(&["ok", "404", "ok", "404", "ok", "404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(100),
+        "after the last try, apt-get's status: {calls:?}"
+    );
+    assert_eq!(
+        calls.len(),
+        6,
+        "three tries of update and install, no fourth: {calls:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3435,26 +3897,18 @@ fn job_set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
-/// Run skip-check's planning step with fake `gh` and `git` on PATH and return what it
-/// wrote to `$GITHUB_OUTPUT`. The fake `gh` reports one successful PR run, whose commit
-/// has this push's tree when `pr_tree_matches`, with `pr_jobs` as that run's jobs. Any
-/// other `gh` or `git` call fails the step.
-fn run_matrix_plan(
-    event: &str,
-    pr_tree_matches: bool,
-    pr_jobs: &[&str],
-) -> BTreeMap<String, String> {
-    run_matrix_plan_for(event, pr_tree_matches, pr_jobs, false)
+/// Run skip-check's planning step and return what it wrote to `$GITHUB_OUTPUT`. The step
+/// runs `scripts/ci-pool/ci_pool.py plan`. A fake `gh` on PATH fails every call, so a push
+/// finds no evidence. What a push does with evidence (lanes proven for its tree, a run that
+/// skipped the matrix by its scope, a deferred run, a landing that edits the workflow) is
+/// tested where the planner lives: `scripts/test-ci-pool.py`, run by `make test-ci-pool`.
+fn run_matrix_plan(event: &str) -> BTreeMap<String, String> {
+    run_matrix_plan_for(event, false)
 }
 
 /// [`run_matrix_plan`], saying whether the `changes` job found the pull request touching
 /// the VMM's confinement (`needs.changes.outputs.confine`).
-fn run_matrix_plan_for(
-    event: &str,
-    pr_tree_matches: bool,
-    pr_jobs: &[&str],
-    touches_confinement: bool,
-) -> BTreeMap<String, String> {
+fn run_matrix_plan_for(event: &str, touches_confinement: bool) -> BTreeMap<String, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let ci = parse_workflow("ci.yml");
     let run = workflow_job(&ci, "skip-check")
@@ -3474,32 +3928,14 @@ fn run_matrix_plan_for(
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    for (name, body) in [
-        (
-            "gh",
-            r#"#!/bin/bash
-case "$1 $2" in
-  'run list') echo '101 feedface' ;;
-  'api repos/o/r/git/commits/feedface') echo "$FAKE_PR_TREE" ;;
-  'api repos/o/r/actions/runs/101/jobs') printf '%s\n' "$FAKE_PR_JOBS" ;;
-  *) echo "unexpected: gh $*" >&2; exit 1 ;;
-esac
-"#,
-        ),
-        (
-            "git",
-            r#"#!/bin/bash
-if [ "$*" = 'rev-parse HEAD^{tree}' ]; then echo push-tree; exit 0; fi
-echo "unexpected: git $*" >&2
-exit 1
-"#,
-        ),
-    ] {
-        let path = dir.join(name);
-        std::fs::write(&path, body).expect("write fake command");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake command executable");
-    }
+    let gh = dir.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/bash\necho \"no answer for: gh $*\" >&2\nexit 1\n",
+    )
+    .expect("write the fake gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .expect("make the fake gh executable");
     let out_file = dir.join("github_output");
     std::fs::write(&out_file, "").expect("seed GITHUB_OUTPUT");
     let path = format!(
@@ -3510,24 +3946,19 @@ exit 1
     let result = std::process::Command::new("bash")
         .arg("-c")
         .arg(&run)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("PATH", path)
+        .env("GH", &gh)
         .env("EVENT", event)
         .env("REPO", "o/r")
+        .env("SHA", "0000000000000000000000000000000000000000")
+        .env("LANES", "")
         .env(
             "CONFINE",
             if touches_confinement { "true" } else { "false" },
         )
         .env("GH_TOKEN", "unused")
         .env("GITHUB_OUTPUT", &out_file)
-        .env(
-            "FAKE_PR_TREE",
-            if pr_tree_matches {
-                "push-tree"
-            } else {
-                "another-tree"
-            },
-        )
-        .env("FAKE_PR_JOBS", pr_jobs.join("\n"))
         .output()
         .expect("run the skip-check planner");
     assert!(
@@ -3617,7 +4048,7 @@ fn planned_jobs(outputs: &BTreeMap<String, String>) -> BTreeSet<String> {
 /// where the x86-specific KVM and vCPU state code lives.
 #[test]
 fn a_pull_request_runs_every_arm64_job_and_one_x64_job() {
-    let jobs = planned_jobs(&run_matrix_plan("pull_request", false, &[]));
+    let jobs = planned_jobs(&run_matrix_plan("pull_request"));
     let x64: BTreeSet<String> = jobs.iter().filter(|j| j.contains("x64")).cloned().collect();
     assert_eq!(
         x64,
@@ -3647,7 +4078,7 @@ fn a_pull_request_runs_every_arm64_job_and_one_x64_job() {
 /// reads it as `needs.changes.outputs.confine`.
 #[test]
 fn a_pull_request_that_touches_confinement_also_runs_host_x64() {
-    let jobs = planned_jobs(&run_matrix_plan_for("pull_request", false, &[], true));
+    let jobs = planned_jobs(&run_matrix_plan_for("pull_request", true));
     let x64: BTreeSet<String> = jobs.iter().filter(|j| j.contains("x64")).cloned().collect();
     assert_eq!(
         x64,
@@ -3668,7 +4099,16 @@ fn a_pull_request_that_touches_confinement_also_runs_host_x64() {
         "resources/seccomp/*",
         "src/confine.rs",
         "src/firecracker/vm.rs",
+        "src/utils.rs",
+        "src/commands/common.rs",
+        "src/commands/snapshot.rs",
+        "src/commands/podman/mod.rs",
+        "src/setup/kernel.rs",
+        "src/setup/rootfs.rs",
+        "rootfs-config.toml",
         "scripts/confine-*",
+        "tests/common/mod.rs",
+        "|Makefile)",
     ] {
         assert!(
             scope.contains(path),
@@ -3677,93 +4117,43 @@ fn a_pull_request_that_touches_confinement_also_runs_host_x64() {
     }
 }
 
-/// Main runs whatever its PR run of the same tree did not.
-///
-/// Together the two runs are the full matrix, so x86 is still fully tested before a
-/// release, and nothing that already passed on the PR runs again on main. Other jobs in
-/// the PR run's list (Lint here) must not change the plan.
+/// Nothing is assumed without evidence: a push whose evidence cannot be read, a manual
+/// dispatch that names no lane and the Build Kernels trigger all run everything.
 #[test]
-fn main_runs_the_x64_jobs_its_pull_request_left_out() {
-    let pr = planned_jobs(&run_matrix_plan("pull_request", false, &[]));
-    let mut reported: Vec<&str> = pr.iter().map(String::as_str).collect();
-    reported.push("Lint");
-    reported.push("Summary");
-    let main = planned_jobs(&run_matrix_plan("push", true, &reported));
-    assert!(
-        pr.is_disjoint(&main),
-        "main re-ran jobs that already passed on the PR: {:?}",
-        pr.intersection(&main).collect::<Vec<_>>()
-    );
-    let both: BTreeSet<String> = pr.union(&main).cloned().collect();
-    assert_eq!(
-        both,
-        job_set(&SELF_HOSTED_JOBS),
-        "the PR run and the main run together must cover the full matrix"
-    );
-}
-
-/// Nothing is assumed without a passing PR run of the same tree: a push whose tree never
-/// passed on a PR, a manual dispatch and the Build Kernels trigger all run everything.
-#[test]
-fn runs_without_a_passing_pull_request_tree_get_the_full_matrix() {
-    assert_eq!(
-        planned_jobs(&run_matrix_plan("push", false, &SELF_HOSTED_JOBS)),
-        job_set(&SELF_HOSTED_JOBS),
-        "a push whose tree never passed on a PR must run the full matrix"
-    );
-    for event in ["workflow_dispatch", "workflow_run"] {
+fn a_push_without_evidence_and_every_other_event_get_the_full_matrix() {
+    for event in ["push", "workflow_dispatch", "workflow_run"] {
         assert_eq!(
-            planned_jobs(&run_matrix_plan(event, false, &[])),
+            planned_jobs(&run_matrix_plan(event)),
             job_set(&SELF_HOSTED_JOBS),
             "{event} must run the full matrix"
         );
     }
 }
 
-/// When the matching PR run already covered everything, main runs nothing: either that
-/// run had the full matrix, or its `changes` job skipped the matrix, which the jobs API
-/// reports under the unexpanded matrix names.
+/// What main skips is decided by `scripts/ci-pool/ci_pool.py plan` from the evidence of
+/// earlier runs, and those rules are tested in `scripts/test-ci-pool.py`. That file must
+/// therefore run in CI, in the job that runs on every pull request that runs CI.
 #[test]
-fn main_skips_the_matrix_when_its_pull_request_needed_nothing_more() {
-    let mut passed: Vec<&str> = SELF_HOSTED_JOBS.to_vec();
-    passed.push("Summary");
+fn the_planners_own_tests_run_on_every_pull_request() {
+    let ci = parse_workflow("ci.yml");
+    let runs_them = workflow_job(&ci, "actionlint")["steps"]
+        .as_sequence()
+        .expect("`actionlint` has no steps")
+        .iter()
+        .any(|step| {
+            step.get("run").and_then(Value::as_str) == Some("make test-ci-pool")
+                && step.get("continue-on-error").is_none()
+                && step.get("if").is_none()
+        });
     assert!(
-        planned_jobs(&run_matrix_plan("push", true, &passed)).is_empty(),
-        "every self-hosted job already passed for this tree, so main must run none"
+        runs_them,
+        "ci.yml's actionlint job must run `make test-ci-pool`, and fail when it fails"
     );
-    let skipped = [
-        "Host-${{ matrix.arch }}",
-        "Host-Root-${{ matrix.arch }}-${{ matrix.mode }}",
-        "Container-${{ matrix.arch }}",
-        "Lint",
-        "Summary",
-    ];
+    let makefile = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Makefile"))
+        .expect("Makefile");
     assert!(
-        planned_jobs(&run_matrix_plan("push", true, &skipped)).is_empty(),
-        "the PR run skipped the matrix for this tree, so main must skip it too"
-    );
-}
-
-/// A PR run that tested nothing is not evidence for main. A draft's or a lower stack PR's
-/// run skips every job (so the jobs API reports the unexpanded matrix names, the same as
-/// a run whose `changes` job skipped the matrix) and succeeds under a Summary named
-/// "Summary (deferred)". Reusing it would skip every self-hosted job on main.
-#[test]
-fn main_ignores_a_pull_request_run_that_tested_nothing() {
-    let deferred = [
-        "Changes",
-        "Skip Check",
-        "Host-${{ matrix.arch }}",
-        "Host-Root-${{ matrix.arch }}-${{ matrix.mode }}",
-        "Container-${{ matrix.arch }}",
-        "Lint",
-        "actionlint",
-        "Summary (deferred)",
-    ];
-    assert_eq!(
-        planned_jobs(&run_matrix_plan("push", true, &deferred)),
-        job_set(&SELF_HOSTED_JOBS),
-        "main reused a deferred PR run and skipped self-hosted jobs nothing tested"
+        makefile.contains("test-ci-pool:\n\tpython3 scripts/test-ci-pool.py\n"),
+        "`make test-ci-pool` must run scripts/test-ci-pool.py"
     );
 }
 
@@ -4381,6 +4771,23 @@ fn advisories_are_checked_on_a_schedule() {
             "the scheduled advisories job does not run `{check}`"
         );
     }
+    // fleet/minecraft is its own Cargo workspace: the audit above does not read its lock.
+    let minecraft = job
+        .get("steps")
+        .and_then(Value::as_sequence)
+        .expect("the advisories job has steps")
+        .iter()
+        .any(|step| {
+            step.get("working-directory").and_then(Value::as_str) == Some("fcvm/fleet/minecraft")
+                && step.get("run").and_then(Value::as_str).is_some_and(|run| {
+                    run.lines()
+                        .any(|l| l.trim() == "cargo audit --ignore RUSTSEC-2023-0071")
+                })
+        });
+    assert!(
+        minecraft,
+        "the scheduled advisories job does not audit fleet/minecraft's Cargo.lock"
+    );
 }
 
 /// The x64 runners boot a stock image, so `Install dependencies` downloaded about 228 MB
@@ -4409,9 +4816,10 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
             "{job}: Install dependencies must install from the cached archives directory"
         );
         // apt takes a file already in its archives directory on size alone, so the step
-        // checks every restored file's SHA256 itself, before the install.
-        let check = run.find("sha256sum <").unwrap_or_else(|| {
-            panic!("{job}: restored archives must be checked against the package lists' SHA256")
+        // checks every restored file against the package lists' hash itself, before the
+        // install (`ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints`).
+        let check = run.find("ci-apt-verify-archives.sh").unwrap_or_else(|| {
+            panic!("{job}: restored archives must be checked with ci-apt-verify-archives.sh")
         });
         let installs = run.find("ci-apt-get.sh install").unwrap();
         assert!(
@@ -4446,6 +4854,95 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
     }
 }
 
+/// `apt-get install --print-uris` names the hash algorithm apt chose per package, and on
+/// Ubuntu 24.04 that is MD5Sum for archive packages. The check that only knew SHA256 removed
+/// every restored file, so the Host jobs logged `from_cache=0` with a cache hit (#2356).
+#[test]
+fn ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints() {
+    use std::process::Command;
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-verify-archives.sh");
+    let tmp = tempfile::tempdir().expect("fixture dir");
+    let dir = tmp.path().join("archives");
+    std::fs::create_dir(&dir).unwrap();
+    let hash = |tool: &str, data: &str| -> String {
+        let f = tmp.path().join("data");
+        std::fs::write(&f, data).unwrap();
+        let out = Command::new(tool).arg(&f).output().expect("hash tool");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let mut uris = String::new();
+    for (name, tool, label, data) in [
+        ("a_1_all.deb", "md5sum", "MD5Sum", "a"),
+        ("b_1%3a2_all.deb", "sha256sum", "SHA256", "b"),
+        ("c_1_all.deb", "sha512sum", "SHA512", "c"),
+        ("d_1_all.deb", "sha1sum", "SHA1", "d"),
+    ] {
+        std::fs::write(dir.join(name), data).unwrap();
+        uris += &format!("'http://x/{name}' {name} 1 {label}:{}\n", hash(tool, data));
+    }
+    // Wrong content, an algorithm the script does not know, and a file that was not restored.
+    std::fs::write(dir.join("e_1_all.deb"), "changed").unwrap();
+    uris += &format!(
+        "'http://x/e' e_1_all.deb 1 MD5Sum:{}\n",
+        hash("md5sum", "e")
+    );
+    std::fs::write(dir.join("f_1_all.deb"), "f").unwrap();
+    uris += "'http://x/f' f_1_all.deb 1 BLAKE:00\n";
+    uris += "'http://x/g' g_1_all.deb 1 MD5Sum:00\n";
+    let list = tmp.path().join("uris");
+    std::fs::write(&list, uris).unwrap();
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg(&dir)
+        .arg(&list)
+        .env("SUDO", "")
+        .output()
+        .expect("bash must be runnable");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4", "{out:?}");
+    for kept in [
+        "a_1_all.deb",
+        "b_1%3a2_all.deb",
+        "c_1_all.deb",
+        "d_1_all.deb",
+    ] {
+        assert!(
+            dir.join(kept).exists(),
+            "{kept} matched its hash and must stay"
+        );
+    }
+    for gone in ["e_1_all.deb", "f_1_all.deb"] {
+        assert!(!dir.join(gone).exists(), "{gone} must be removed");
+    }
+}
+
+/// A mismatched archive that cannot be removed must fail the step, not be installed.
+#[test]
+fn ci_apt_verify_archives_fails_when_a_mismatched_file_cannot_be_removed() {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-verify-archives.sh");
+    let tmp = tempfile::tempdir().expect("fixture dir");
+    std::fs::write(tmp.path().join("a_1_all.deb"), "changed").unwrap();
+    let list = tmp.path().join("uris");
+    std::fs::write(&list, "'http://x/a' a_1_all.deb 1 MD5Sum:00\n").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(tmp.path())
+        .arg(&list)
+        .env("SUDO", "false")
+        .output()
+        .expect("bash must be runnable");
+    assert!(
+        !out.status.success(),
+        "a failed removal must fail the script: {out:?}"
+    );
+}
+
 /// The Lean model of the vCPU wake-up path (`verify/`) is checked by a workflow of its own,
 /// `verify.yml`, whose one job runs `lake build`: every proof, every recorded break and the
 /// axiom check. It is not in `Summary`, so these are the ways it could stop checking while
@@ -4459,9 +4956,10 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
 /// - `continue-on-error`, an `if:` or an `|| true` on the build step turns a broken proof
 ///   into a pass;
 /// - a build step without `./check-imports.sh` before the build, or without
-///   `./check-sweep.sh`, the two gate tests and the search comparison after it, still builds
-///   every proof and no longer checks what those check: the axiom sweep is not elaborated
-///   again on a restored build directory, and nothing else runs the search or the harness.
+///   `./check-sweep.sh`, the two gate tests, the search comparison, the boundary model's drift
+///   check naming a rule book and its search comparison after it, still builds every proof and
+///   no longer checks what those check: the axiom sweep is not elaborated again on a restored
+///   build directory, and nothing else runs the searches, the harness or the drift check.
 #[test]
 fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
     let wf = parse_workflow("verify.yml");
@@ -4485,7 +4983,13 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    for needed in ["verify/**", ".github/workflows/verify.yml"] {
+    // fc-agent/src/snapshot_network.rs is the source the boundary model's order is compared
+    // with: a change to it has to start the job that makes the comparison.
+    for needed in [
+        "verify/**",
+        ".github/workflows/verify.yml",
+        "fc-agent/src/snapshot_network.rs",
+    ] {
         assert!(
             paths.contains(&needed),
             "verify.yml `pull_request.paths` is {paths:?}; without `{needed}` a change there \
@@ -4581,7 +5085,12 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
     //   when a file nothing imports is added, so the axiom sweep inside it does not see one;
     // - after the build, the sweep elaborated again whatever the build directory holds, the
     //   tests of the search's and the harness's own gates, and the small searches compared
-    //   with the result the documents quote.
+    //   with the result the documents quote;
+    // - after the build, the boundary model's drift check, naming the rule book of this tree
+    //   (without a name it passes on any order the model knows, an earlier one included), and
+    //   the boundary model's search, compared with the result its documents quote;
+    // - after the build, the resume model's search likewise, its mutants (each of which must
+    //   have a break), and its recorded runs, which must be what its generator makes today.
     let lines: Vec<&str> = script.lines().map(str::trim).collect();
     let line_of = |what: &str, wanted: &dyn Fn(&str) -> bool| -> usize {
         lines
@@ -4609,6 +5118,60 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
             "`{after}` runs what `lake build` makes, so it must come after it: {script:?}"
         );
     }
+    let drift = line_of(
+        "`lake exe gate-seq check ../fc-agent/src/snapshot_network.rs <rule book>`",
+        &|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            words.len() == 6
+                && words[..5]
+                    == [
+                        "lake",
+                        "exe",
+                        "gate-seq",
+                        "check",
+                        "../fc-agent/src/snapshot_network.rs",
+                    ]
+        },
+    );
+    let search = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe gate-breaks summary | diff GateVerify/search.expected -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe gate-breaks summary | diff GateVerify/search.expected -"
+        },
+    );
+    let resume_search = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks | diff ResumeVerify/search.expected -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks | diff ResumeVerify/search.expected -"
+        },
+    );
+    let resume_mutants = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants | diff ResumeVerify/mutants.expected -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants | diff ResumeVerify/mutants.expected -"
+        },
+    );
+    let resume_runs = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks traces | ./gen-resume-breaks.py | diff ResumeVerify/Breaks.lean -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks traces | ./gen-resume-breaks.py | diff ResumeVerify/Breaks.lean -"
+        },
+    );
+    let resume_mutant_runs = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants traces | ./gen-resume-breaks.py mutants | diff ResumeVerify/MutantBreaks.lean -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants traces | ./gen-resume-breaks.py mutants | diff ResumeVerify/MutantBreaks.lean -"
+        },
+    );
+    assert!(
+        built < drift
+            && built < search
+            && built < resume_search
+            && built < resume_mutants
+            && built < resume_runs
+            && built < resume_mutant_runs,
+        "the drift check and the searches run the executables `lake build` makes: {script:?}"
+    );
 
     // The toolchain is the one verify/lean-toolchain pins, read from the file, and its cache
     // is keyed on that file: a toolchain bump cannot be served the old compiler.
@@ -4643,4 +5206,1231 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
                 .all(|k| k.contains("hashFiles('verify/lean-toolchain')")),
         "the ~/.elan cache must be keyed on verify/lean-toolchain: {toolchain_caches:?}"
     );
+}
+
+/// The cargo tools the `cargo install` lines of `text` install, each with the versions it
+/// is pinned to (`tool@version`), or `None` for an install that names no version.
+fn cargo_installs(text: &str) -> BTreeMap<String, BTreeSet<Option<String>>> {
+    let mut installs: BTreeMap<String, BTreeSet<Option<String>>> = BTreeMap::new();
+    for line in text.lines() {
+        let Some((_, arguments)) = line.split_once("cargo install ") else {
+            continue;
+        };
+        for word in arguments.split_whitespace() {
+            if !word.starts_with("cargo-") {
+                continue;
+            }
+            let (tool, version) = match word.split_once('@') {
+                Some((tool, version)) => (tool, Some(version.to_string())),
+                None => (word, None),
+            };
+            installs
+                .entry(tool.to_string())
+                .or_default()
+                .insert(version);
+        }
+    }
+    installs
+}
+
+#[test]
+fn cargo_installs_reads_pinned_and_unpinned_tools() {
+    let installs = cargo_installs(concat!(
+        "RUN cargo install cargo-nextest cargo-deny@0.18.9 --locked\n",
+        "          which cargo-deny || cargo install cargo-deny@0.18.9 --locked\n",
+        "          which cargo-audit || cargo install cargo-audit@0.22.0 --locked\n",
+        "  # Verifies cargo install works without source tree access\n",
+    ));
+    let versions =
+        |tool: &str| -> Vec<Option<&str>> { installs[tool].iter().map(|v| v.as_deref()).collect() };
+    assert_eq!(installs.len(), 3);
+    assert_eq!(versions("cargo-nextest"), [None]);
+    assert_eq!(versions("cargo-deny"), [Some("0.18.9")]);
+    assert_eq!(versions("cargo-audit"), [Some("0.22.0")]);
+}
+
+/// The test container installs the cargo tools at the versions the workflows install.
+///
+/// The Containerfile once installed them with no version. The image's layer was cached,
+/// so nothing rebuilt it, until the newest cargo-deny needed a newer rustc than the
+/// image's: from then on any change that rebuilt the layer failed every container lane
+/// (#2205). The host lanes had been pinned all along, in the workflows.
+#[test]
+fn the_test_container_installs_the_cargo_tools_the_workflows_pin() {
+    let read = |path: PathBuf| {
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+    };
+    let mut pinned: BTreeMap<String, BTreeSet<Option<String>>> = BTreeMap::new();
+    for workflow in ["ci.yml", "weekly.yml"] {
+        for (tool, versions) in cargo_installs(&read(workflow_path(workflow))) {
+            pinned.entry(tool).or_default().extend(versions);
+        }
+    }
+    for tool in ["cargo-nextest", "cargo-audit", "cargo-deny"] {
+        assert!(
+            pinned.contains_key(tool),
+            "no workflow installs {tool}: this test read nothing to compare with"
+        );
+    }
+    for (tool, versions) in &pinned {
+        assert!(
+            versions.len() == 1 && versions.iter().all(Option::is_some),
+            "the workflows install {tool} at {versions:?}: one version, in every step"
+        );
+    }
+    let containerfile = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Containerfile");
+    let in_container = cargo_installs(&read(containerfile));
+    assert!(
+        !in_container.is_empty(),
+        "the Containerfile installs no cargo tool: this test read nothing to compare"
+    );
+    for (tool, versions) in &in_container {
+        assert_eq!(
+            Some(versions),
+            pinned.get(tool),
+            "the Containerfile installs {tool} at {versions:?} and the workflows at {:?}",
+            pinned.get(tool)
+        );
+    }
+}
+
+/// The condition every self-hosted job of a pull_request-triggered workflow carries: true for
+/// every other event, and for a pull request only when its head branch is in this
+/// repository.
+const NOT_A_FORK: &str = "(github.event_name != 'pull_request' || \
+                          github.event.pull_request.head.repo.full_name == github.repository)";
+
+/// The self-hosted jobs a fork's pull request could reach in one workflow, with how many
+/// self-hosted jobs of pull-request-triggered workflows were read. Under `pull_request` a job
+/// must start its `if` with [`NOT_A_FORK`] as a conjunct. Under `pull_request_target` no
+/// self-hosted job is accepted at all: that event runs with the base repository's secrets
+/// and write token, and [`NOT_A_FORK`] reads only `pull_request`, so it is true there for
+/// every fork.
+fn fork_guard_findings(name: &str, workflow: &Value) -> (usize, Vec<String>) {
+    let on = triggers(workflow);
+    let events: Vec<&str> = match on {
+        Value::String(event) => vec![event.as_str()],
+        Value::Sequence(events) => events.iter().filter_map(Value::as_str).collect(),
+        Value::Mapping(events) => events.keys().filter_map(Value::as_str).collect(),
+        _ => panic!("{name}: cannot read its `on:`"),
+    };
+    let target = events.contains(&"pull_request_target");
+    if !target && !events.contains(&"pull_request") {
+        return (0, Vec::new());
+    }
+    let mut checked = 0;
+    let mut findings = Vec::new();
+    let jobs = workflow["jobs"].as_mapping().expect("jobs");
+    for (id, job) in jobs {
+        let id = id.as_str().unwrap_or_default();
+        match runner_of(job) {
+            Ok(Runner::GitHub) => continue,
+            Ok(Runner::Ours) | Ok(Runner::Caller(_)) | Err(_) => {}
+        }
+        checked += 1;
+        if target {
+            findings.push(format!(
+                "{name}: job {id} is not GitHub-hosted in a pull_request_target workflow"
+            ));
+            continue;
+        }
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
+        let inner = condition
+            .trim()
+            .strip_prefix("${{")
+            .and_then(|c| c.strip_suffix("}}"))
+            .unwrap_or(condition)
+            .trim();
+        // The guard must be a conjunct of the whole condition, not inside an `||`.
+        let guarded = inner == NOT_A_FORK
+            || inner
+                .strip_prefix(NOT_A_FORK)
+                .is_some_and(|rest| rest.trim_start().starts_with("&&") && !rest.contains("||"));
+        if !guarded {
+            findings.push(format!("{name}: job {id} has `if: {condition}`"));
+        }
+    }
+    (checked, findings)
+}
+
+/// [`fork_guard_findings`] on workflows written for it: the guard is accepted under
+/// `pull_request` and refused under `pull_request_target`, where it does not exclude forks.
+#[test]
+fn the_fork_guard_check_refuses_self_hosted_jobs_under_pull_request_target() {
+    let workflow = |on: &str, condition: &str| -> Value {
+        serde_norway::from_str(&format!(
+            "on: {on}\njobs:\n  lane:\n    runs-on: [self-hosted, Linux, ARM64]\n    if: ${{{{ {condition} }}}}\n    steps: []\n  hosted:\n    runs-on: ubuntu-latest\n    steps: []\n"
+        ))
+        .expect("fixture parses")
+    };
+    let guarded = format!("{NOT_A_FORK} && github.event.inputs.job != 'container'");
+    assert_eq!(
+        fork_guard_findings("pr.yml", &workflow("pull_request", &guarded)),
+        (1, vec![])
+    );
+    let (_, unguarded) = fork_guard_findings("pr.yml", &workflow("pull_request", "true"));
+    assert_eq!(unguarded.len(), 1, "{unguarded:?}");
+    let (_, target) = fork_guard_findings("target.yml", &workflow("pull_request_target", &guarded));
+    assert_eq!(
+        target.len(),
+        1,
+        "a guarded self-hosted job under pull_request_target: {target:?}"
+    );
+    let (_, both) = fork_guard_findings(
+        "both.yml",
+        &workflow("[pull_request, pull_request_target]", &guarded),
+    );
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert_eq!(
+        fork_guard_findings("push.yml", &workflow("push", "true")),
+        (0, vec![])
+    );
+}
+
+/// A pull request from a fork runs no job on a runner of ours, even once a maintainer has
+/// approved its run. `pull_request` runs the fork's code, the self-hosted jobs run it with
+/// passwordless sudo, and the instance then serves jobs on main, kernels.yml (which holds
+/// `contents: write`) and the fleet smoke (environment secrets): #2223. A job that calls
+/// another workflow is held to the same rule, since its called jobs may be self-hosted.
+#[test]
+fn self_hosted_jobs_refuse_fork_pull_requests() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut findings = Vec::new();
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).expect("read .github/workflows") {
+        let path = entry.expect("dir entry").path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !(name.ends_with(".yml") || name.ends_with(".yaml")) {
+            continue;
+        }
+        let (count, found) = fork_guard_findings(&name, &parse_workflow(&name));
+        checked += count;
+        findings.extend(found);
+    }
+    assert!(
+        checked >= 3,
+        "found {checked} self-hosted jobs in pull_request workflows; expected at least host, \
+         host-root and container in ci.yml"
+    );
+    assert!(
+        findings.is_empty(),
+        "self-hosted jobs a fork's pull request can reach; each must start its `if` with \
+         {NOT_A_FORK} &&: {findings:#?}"
+    );
+
+    // Summary analyses the self-hosted jobs' artifacts. A fork's run has none, and the
+    // analysis fails on a missing directory, so those steps must not run for it either.
+    let ci = parse_workflow("ci.yml");
+    let mut artifact_steps = 0;
+    for step in workflow_job(&ci, "summary")["steps"]
+        .as_sequence()
+        .expect("summary steps")
+    {
+        let downloads = step
+            .get("uses")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.starts_with("actions/download-artifact@"));
+        let analyses = step
+            .get("run")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.contains("analyze_ci_vms.py"));
+        if downloads || analyses {
+            artifact_steps += 1;
+            assert!(
+                condition_of(step).contains(NOT_A_FORK),
+                "Summary step {:?} reads the self-hosted artifacts on a fork's run too",
+                step.get("name")
+            );
+        }
+    }
+    assert_eq!(
+        artifact_steps, 2,
+        "found {artifact_steps} artifact steps in Summary"
+    );
+}
+
+fn read_file(path: PathBuf) -> String {
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+/// The Makefile's rules as `target -> (prerequisites, recipe lines)`. Only plain
+/// `name: prerequisites` rules are read; a target-specific variable line
+/// (`name: private SHELL := ...`) is skipped.
+fn makefile_rules(makefile: &str) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+    let mut rules: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in makefile.lines() {
+        if let Some(recipe) = line.strip_prefix('\t') {
+            if let Some(name) = &current {
+                rules
+                    .entry(name.clone())
+                    .or_default()
+                    .1
+                    .push(recipe.to_string());
+            }
+            continue;
+        }
+        current = None;
+        let Some((head, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if head.is_empty()
+            || !head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || rest.starts_with('=')
+            || rest.contains(":=")
+            || rest.contains("?=")
+        {
+            continue;
+        }
+        let prerequisites = rest
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        rules
+            .entry(head.to_string())
+            .or_default()
+            .0
+            .extend(prerequisites);
+        current = Some(head.to_string());
+    }
+    rules
+}
+
+/// `make test-agent-unit` runs fc-agent's unit tests, which read no fcvm config and start no
+/// VM. Its recipe went through scripts/with-test-config.sh, which refuses to run without
+/// `./target/release/fcvm` ("BLOCKED: ./target/release/fcvm is missing"), so in a tree where
+/// fcvm had not been built the lane needed a whole release build of fcvm to run tests that
+/// never read what the wrapper makes. The lane must reach neither the wrapper nor `build`.
+#[test]
+fn the_agent_unit_lane_needs_no_fcvm_binary() {
+    let makefile = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Makefile"))
+        .expect("read Makefile");
+    let rules = makefile_rules(&makefile);
+    let mut reached = BTreeSet::new();
+    let mut todo = vec!["test-agent-unit".to_string()];
+    while let Some(target) = todo.pop() {
+        let Some((prerequisites, _)) = rules.get(&target) else {
+            continue;
+        };
+        if reached.insert(target) {
+            todo.extend(prerequisites.iter().cloned());
+        }
+    }
+    assert!(
+        reached.contains("_test-agent-unit"),
+        "test-agent-unit no longer reaches _test-agent-unit: {reached:?}"
+    );
+    for built in ["build", "setup-fcvm", "_setup-fcvm"] {
+        assert!(
+            !reached.contains(built),
+            "test-agent-unit depends on `{built}`, which builds or needs the fcvm binary"
+        );
+    }
+    let recipe = rules["_test-agent-unit"].1.join("\n");
+    assert!(
+        recipe.contains("-p fc-agent"),
+        "_test-agent-unit does not run fc-agent's tests: {recipe}"
+    );
+    for needs_fcvm in [
+        "TEST_CONFIG_WRAPPER",
+        "with-test-config",
+        "target/release/fcvm",
+    ] {
+        assert!(
+            !recipe.contains(needs_fcvm),
+            "_test-agent-unit runs through `{needs_fcvm}`, which needs ./target/release/fcvm: \
+             {recipe}"
+        );
+    }
+}
+
+/// A test's hang guard has to fire before the runner kills the test, or a wait that never
+/// ends is reported as a timeout that names nothing. The shared guard's budget
+/// (tests/common/hang_guard.rs), plus its margin for what a test does outside its waits,
+/// fits under the kill time of every slow-timeout the default and ci profiles set, their
+/// overrides included: the period times `terminate-after`. The quick profile is a
+/// developer's own choice and is not a lane.
+#[test]
+fn the_hang_guard_budget_is_under_the_runners_kill() {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.config/nextest.toml"))
+            .expect("read .config/nextest.toml");
+    let config: toml::Table = text.parse().expect("parse .config/nextest.toml");
+    let kill = |at: &str, slow: &toml::Value| -> std::time::Duration {
+        let period = slow["period"]
+            .as_str()
+            .and_then(|period| period.strip_suffix('s'))
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{at}: slow-timeout period is not whole seconds: {slow:?}"));
+        let terminate_after = slow["terminate-after"]
+            .as_integer()
+            .unwrap_or_else(|| panic!("{at}: slow-timeout has no terminate-after: {slow:?}"));
+        std::time::Duration::from_secs(period * terminate_after as u64)
+    };
+    let needed = hang_guard::BUDGET + hang_guard::MARGIN;
+    let mut checked = 0;
+    for profile in ["default", "ci"] {
+        let table = &config["profile"][profile];
+        let base = table
+            .get("slow-timeout")
+            .unwrap_or_else(|| panic!("profile.{profile} sets no slow-timeout"));
+        let mut limits = vec![(format!("profile.{profile}"), kill(profile, base))];
+        for (index, entry) in table
+            .get("overrides")
+            .and_then(|overrides| overrides.as_array())
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(slow) = entry.get("slow-timeout") {
+                let at = format!("profile.{profile}.overrides[{index}]");
+                limits.push((at.clone(), kill(&at, slow)));
+            }
+        }
+        for (at, limit) in limits {
+            checked += 1;
+            assert!(
+                needed <= limit,
+                "{at} kills a test after {limit:?}, and the hang guard's budget and margin \
+                 need {needed:?}: a guarded wait that hangs there ends as the runner's timeout"
+            );
+        }
+    }
+    assert!(checked >= 2, "no slow-timeout was checked");
+}
+
+/// The run-only test targets (`_test-*`) that `target` reaches, through its prerequisites
+/// and the targets its recipe names, transitively.
+fn run_only_test_targets(
+    rules: &BTreeMap<String, (Vec<String>, Vec<String>)>,
+    target: &str,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![target.to_string()];
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some((prerequisites, recipe)) = rules.get(&name) else {
+            continue;
+        };
+        // A recipe names other targets only where it runs make (`$(MAKE)` or `make`): the
+        // words after that, up to the end of the command. Other words are text and paths.
+        let named = recipe
+            .iter()
+            .flat_map(|line| make_targets(&line.replace("$(MAKE)", "make")))
+            .filter(|word| rules.contains_key(word.trim_end_matches(';')))
+            .map(|word| word.trim_end_matches(';').to_string());
+        for next in prerequisites.iter().cloned().chain(named) {
+            if next.starts_with("_test-") {
+                found.insert(next.clone());
+            }
+            pending.push(next);
+        }
+    }
+    found
+}
+
+/// The cargo features a run-only test target compiles the workspace with, read from its
+/// recipe: the package defaults unless it passes `--no-default-features`, plus every
+/// `--features` list.
+fn compiled_features(
+    rules: &BTreeMap<String, (Vec<String>, Vec<String>)>,
+    defaults: &BTreeSet<String>,
+    run_only: &str,
+) -> BTreeSet<String> {
+    let recipe = rules
+        .get(run_only)
+        .unwrap_or_else(|| panic!("the Makefile has no {run_only} rule"))
+        .1
+        .join(" ");
+    let mut features = if recipe.contains("--no-default-features") {
+        BTreeSet::new()
+    } else {
+        defaults.clone()
+    };
+    let words: Vec<&str> = recipe.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0] == "--features" {
+            features.extend(pair[1].split(',').map(str::to_string));
+        }
+    }
+    features
+}
+
+fn default_features() -> BTreeSet<String> {
+    let manifest = read_file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+    let manifest: toml::Table = manifest.parse().expect("Cargo.toml parses");
+    manifest["features"]["default"]
+        .as_array()
+        .expect("Cargo.toml has [features] default")
+        .iter()
+        .map(|f| f.as_str().expect("feature name").to_string())
+        .collect()
+}
+
+/// The make targets a step's commands name: the words after each `make`, up to the end of
+/// that command, without variable assignments and options.
+fn make_targets(run: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in run.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        while i < words.len() {
+            if words[i].rsplit('/').next() == Some("make") {
+                for word in &words[i + 1..] {
+                    if ["||", "&&", ";", "|"].contains(word) {
+                        break;
+                    }
+                    if !word.contains('=') && !word.starts_with('-') {
+                        targets.push(word.to_string());
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    targets
+}
+
+/// Every distinct cargo feature set is a full rebuild of the workspace crates: 11 to 13.7
+/// minutes for the test binaries on the self-hosted runners (runs 45931415934 and
+/// 45935858819). A job that compiles its tests twice, once for a set whose tests are all in
+/// the other, pays that for no test it would not run anyway: the Host job's test-unit step
+/// was one (no features, a subset of test-fast's integration-fast).
+#[test]
+fn ci_jobs_build_one_test_feature_set() {
+    let makefile = read_file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Makefile"));
+    let rules = makefile_rules(&makefile);
+    let defaults = default_features();
+    let features_of = |target: &str| -> Option<BTreeSet<String>> {
+        let run_only = run_only_test_targets(&rules, target);
+        assert!(
+            run_only.len() <= 1,
+            "make {target} reaches several run-only test targets: {run_only:?}"
+        );
+        run_only
+            .first()
+            .map(|t| compiled_features(&rules, &defaults, t))
+    };
+
+    // The reader itself, on targets whose feature sets are known.
+    let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(features_of("test-unit"), Some(set(&[])));
+    assert_eq!(features_of("test-fast"), Some(set(&["integration-fast"])));
+    assert_eq!(features_of("test-confine"), Some(defaults.clone()));
+    let mut root = defaults.clone();
+    root.insert("privileged-tests".into());
+    assert_eq!(features_of("test-root"), Some(root));
+    assert_eq!(features_of("container-test"), Some(defaults.clone()));
+    assert_eq!(features_of("setup-fcvm"), None);
+
+    let ci = parse_workflow("ci.yml");
+    let jobs = ci["jobs"].as_mapping().expect("ci.yml has jobs");
+    let mut checked = 0;
+    for (id, job) in jobs {
+        let id = id.as_str().expect("job id");
+        if !matches!(runner_of(job), Ok(Runner::Ours)) {
+            continue;
+        }
+        let mut sets: BTreeMap<BTreeSet<String>, Vec<String>> = BTreeMap::new();
+        for step in job["steps"].as_sequence().into_iter().flatten() {
+            let Some(run) = step.get("run").and_then(Value::as_str) else {
+                continue;
+            };
+            for target in make_targets(run) {
+                if let Some(features) = features_of(&target) {
+                    sets.entry(features).or_default().push(target);
+                }
+            }
+        }
+        if sets.is_empty() {
+            continue;
+        }
+        checked += 1;
+        assert_eq!(
+            sets.len(),
+            1,
+            "{id} compiles its tests for {} feature sets ({sets:?}); each is a full rebuild",
+            sets.len()
+        );
+    }
+    assert!(
+        checked >= 3,
+        "found test steps in {checked} self-hosted jobs; expected host, host-root and container"
+    );
+}
+
+/// Why one build per job loses no test: the tests compiled without a feature are a subset
+/// of those compiled with it only while no code is gated on a feature being OFF. Only
+/// `privileged-tests` is (test_no_sudo.rs, and tests ignored outside a privileged build),
+/// and no unprivileged lane is folded into a privileged one.
+#[test]
+fn no_code_is_gated_on_an_integration_feature_being_off() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut offenders = Vec::new();
+    let mut scanned = 0;
+    let mut pending = vec![root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let entry = entry.expect("dir entry");
+            let file_type = entry.file_type().expect("file type");
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            scanned += 1;
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            for feature in ["integration-fast", "integration-slow"] {
+                for negation in ["not(feature=", "not(any(feature=", "not(all(feature="] {
+                    if squeezed.contains(&format!("{negation}\"{feature}\"")) {
+                        offenders.push(format!("{}: {negation}\"{feature}\"", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        scanned > 100,
+        "scanned {scanned} .rs files; the walk found too few to mean anything"
+    );
+    assert!(
+        offenders.is_empty(),
+        "code gated on an integration feature being off: {offenders:?}"
+    );
+}
+
+/// The SnapshotEnabled lanes run bench-vm right after test-root. `cargo bench` builds in the
+/// bench profile, which cargo keeps apart from release, so it rebuilt the workspace crates
+/// test-root had just built (7.6 to 7.9 min, run 45935858819). bench-vm builds the benches
+/// as `cargo test` with test-root's profile and features, so only the two bench binaries
+/// compile.
+#[test]
+fn bench_vm_reuses_the_test_root_build() {
+    let makefile = read_file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Makefile"));
+    let rules = makefile_rules(&makefile);
+    let root_recipe = rules["_test-root"].1.join(" ");
+    let root_features: Vec<&str> = root_recipe
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0] == "--features")
+        .map(|w| w[1])
+        .collect();
+    assert_eq!(root_features, ["privileged-tests"], "_test-root's features");
+    let nextest = makefile
+        .lines()
+        .find(|l| l.starts_with("NEXTEST :="))
+        .expect("Makefile defines NEXTEST");
+    assert!(
+        root_recipe.contains("$(NEXTEST)") && nextest.contains("--release"),
+        "_test-root builds through $(NEXTEST) in the release profile: {nextest}"
+    );
+
+    let bench = rules["bench-vm"].1.join(" ");
+    let bench = bench.replace("$(BENCH_VM_CARGO)", "");
+    let cargo = makefile
+        .lines()
+        .skip_while(|l| !l.starts_with("BENCH_VM_CARGO ="))
+        .take_while(|l| !l.starts_with("bench-vm:"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        cargo.contains("$(CARGO) test --release --features privileged-tests"),
+        "BENCH_VM_CARGO must build with test-root's profile and features: {cargo}"
+    );
+    for name in ["exec", "clone"] {
+        assert!(
+            bench.contains(&format!("--bench {name} -- --test")),
+            "bench-vm must run the {name} benchmarks once each: {bench}"
+        );
+    }
+    assert!(
+        !bench.contains("$(CARGO) bench") && !cargo.contains("$(CARGO) bench"),
+        "bench-vm uses the bench profile again: {bench}"
+    );
+}
+
+/// Whether a test file is compiled into the fc-mock job's build (the default features plus
+/// privileged-tests), judged by its file-level `#![cfg(...)]` only.
+fn in_the_mock_vmm_build(text: &str) -> bool {
+    let Some(cfg) = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("#![cfg("))
+    else {
+        return true;
+    };
+    let cfg: String = cfg.chars().filter(|c| !c.is_whitespace()).collect();
+    if cfg.contains("not(feature=\"privileged-tests\")") {
+        return false;
+    }
+    let built = ["integration-fast", "integration-slow", "privileged-tests"];
+    let features = regex::Regex::new(r#"feature="([^"]+)""#).unwrap();
+    features.captures_iter(&cfg).all(|c| built.contains(&&c[1])) && !cfg.contains("target_arch")
+}
+
+/// The fc-mock job (GitHub-hosted) names on its command line the binaries that hold the
+/// tests its filter selects, so the build skips the rest. A test added under a matching
+/// name in another file would otherwise drop out of the job without a sign.
+#[test]
+fn the_mock_vmm_job_builds_the_binaries_its_filter_selects() {
+    let ci = parse_workflow("ci.yml");
+    let step = workflow_job(&ci, "fc-mock")["steps"]
+        .as_sequence()
+        .expect("fc-mock steps")
+        .iter()
+        .find(|s| s.get("name").and_then(Value::as_str) == Some("Test fc-mock"))
+        .expect("fc-mock has a Test fc-mock step");
+    let run = step["run"].as_str().expect("run");
+    let words: Vec<&str> = run.split_whitespace().collect();
+    let named: BTreeSet<&str> = words
+        .windows(2)
+        .filter(|w| w[0] == "--test")
+        .map(|w| w[1])
+        .collect();
+    let lib = words.contains(&"--lib");
+    let patterns: Vec<regex::Regex> = regex::Regex::new(r"test\(/([^/]+)/\)")
+        .unwrap()
+        .captures_iter(run)
+        .map(|c| regex::Regex::new(&c[1]).unwrap())
+        .collect();
+    let excluded: BTreeSet<String> = regex::Regex::new(r"not test\(=([^)]+)\)")
+        .unwrap()
+        .captures_iter(run)
+        .map(|c| c[1].to_string())
+        .collect();
+    assert!(
+        patterns.len() >= 3,
+        "read {} patterns from: {run}",
+        patterns.len()
+    );
+
+    // A test function: a `fn` whose attribute lines just above name a test attribute.
+    let test_fns = |text: &str| -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let fn_name = regex::Regex::new(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)").unwrap();
+        let mut found = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(c) = fn_name.captures(line) else {
+                continue;
+            };
+            let attrs = lines[i.saturating_sub(4)..i].join("\n");
+            if attrs.contains("#[test]") || attrs.contains("::test") {
+                found.push(c[1].to_string());
+            }
+        }
+        found
+    };
+    let selected =
+        |name: &str| !excluded.contains(name) && patterns.iter().any(|p| p.is_match(name));
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut wanted = BTreeSet::new();
+    for entry in std::fs::read_dir(root.join("tests")).expect("tests/") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = read_file(path.clone());
+        if !in_the_mock_vmm_build(&text) {
+            continue;
+        }
+        if test_fns(&text).iter().any(|n| selected(n)) {
+            wanted.insert(path.file_stem().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    let mut lib_wanted = Vec::new();
+    let mut pending = vec![root.join("src")];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = read_file(path.clone());
+                lib_wanted.extend(test_fns(&text).into_iter().filter(|n| selected(n)));
+            }
+        }
+    }
+    assert!(
+        !wanted.is_empty(),
+        "found no test file the filter selects: the scan read nothing"
+    );
+    let named_owned: BTreeSet<String> = named.iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        named_owned, wanted,
+        "the fc-mock step's --test list must be exactly the files holding tests its filter selects"
+    );
+    assert_eq!(
+        lib,
+        !lib_wanted.is_empty(),
+        "--lib on the fc-mock step: library tests the filter selects: {lib_wanted:?}"
+    );
+}
+
+/// The Fleet Web job runs its browser suite in shards, one package.json script each. Every
+/// Playwright config must run in exactly one shard, and `pnpm test:e2e` (what README.md
+/// tells people to run) must be the shards in order, so CI and a local run cover the same.
+#[test]
+fn fleet_web_shards_run_every_playwright_config() {
+    let ci = parse_workflow("ci.yml");
+    let shards: Vec<String> = workflow_job(&ci, "fleet-web")["strategy"]["matrix"]["shard"]
+        .as_sequence()
+        .expect("fleet-web has a shard matrix")
+        .iter()
+        .map(|v| v.as_str().expect("shard name").to_string())
+        .collect();
+    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fleet/web");
+    let package: serde_json::Value =
+        serde_json::from_str(&read_file(web.join("package.json"))).expect("package.json parses");
+    let scripts = &package["scripts"];
+    let script = |name: &str| -> String {
+        scripts[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("package.json has no {name} script"))
+            .to_string()
+    };
+    let in_order = shards
+        .iter()
+        .map(|s| format!("pnpm test:e2e:{s}"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    assert_eq!(
+        script("test:e2e"),
+        in_order,
+        "test:e2e must be the CI shards in order"
+    );
+
+    let mut ran: BTreeMap<String, usize> = BTreeMap::new();
+    for shard in &shards {
+        for command in script(&format!("test:e2e:{shard}")).split("&&") {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert_eq!(
+                words.get(..2),
+                Some(&["playwright", "test"][..]),
+                "{shard}: {command}"
+            );
+            let config = match words.iter().position(|w| *w == "-c") {
+                Some(i) => words[i + 1].to_string(),
+                None => "playwright.config.ts".to_string(),
+            };
+            *ran.entry(config).or_default() += 1;
+        }
+    }
+    let configs: BTreeMap<String, usize> = std::fs::read_dir(&web)
+        .expect("fleet/web")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("playwright.") && n.ends_with(".config.ts"))
+        .map(|n| (n, 1))
+        .collect();
+    assert!(
+        configs.len() >= 7,
+        "found {} Playwright configs",
+        configs.len()
+    );
+    assert_eq!(
+        ran, configs,
+        "each Playwright config runs in exactly one shard"
+    );
+}
+
+/// CI compiles this workspace with codegen-units=16 and no LTO: the shipped profile
+/// (codegen-units=1, thin LTO) compiles the 220k-line fcvm crate on one core, 420 s for make
+/// build and 546 s for test-root's test build on a 96-vCPU arm64 box, against 128 and 132 s.
+/// The Makefile gives the profile as `--config` to this workspace's cargo commands only
+/// (FCVM_CI_PROFILE=light): through CARGO_PROFILE_RELEASE_* in the environment it also
+/// reached the Firecracker and Cloud Hypervisor builds `fcvm setup` runs, overriding their own
+/// profiles, in every lane. One self-hosted lane (Host-Root-arm64-SnapshotDisabled) and
+/// Packaging keep the shipped profile. fc-mock runs cargo directly and builds nothing else,
+/// so it sets the environment.
+#[test]
+fn ci_builds_use_the_light_profile_but_one_lane() {
+    let makefile = read_file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Makefile"));
+    let line = |prefix: &str| -> String {
+        makefile
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("the Makefile has no `{prefix}` line"))
+            .to_string()
+    };
+    assert_eq!(
+        line("CARGO_CI_CONFIG ="),
+        "CARGO_CI_CONFIG = $(if $(filter light,$(FCVM_CI_PROFILE)),--config \
+         profile.release.codegen-units=16 --config 'profile.release.lto=\"off\"')"
+    );
+    assert!(line("override CARGO =").ends_with("$(CARGO_CI_CONFIG)"));
+    assert!(line("NEXTEST :=").contains("$(CARGO_CI_CONFIG)"));
+    assert!(
+        makefile.contains("CONTAINER_TEST_OPTIONS += -e FCVM_CI_PROFILE\n"),
+        "the container build must receive the CI profile"
+    );
+
+    let ci = parse_workflow("ci.yml");
+    let env_of = |job: &str, name: &str| -> Option<String> {
+        workflow_job(&ci, job)["env"][name]
+            .as_str()
+            .map(str::to_string)
+    };
+    for job in ["host", "container"] {
+        assert_eq!(
+            env_of(job, "FCVM_CI_PROFILE").as_deref(),
+            Some("light"),
+            "{job}"
+        );
+    }
+    assert_eq!(
+        env_of("host-root", "FCVM_CI_PROFILE").as_deref(),
+        Some(
+            "${{ (matrix.arch == 'arm64' && matrix.mode == 'SnapshotDisabled') && 'shipped' \
+             || 'light' }}"
+        )
+    );
+    assert_eq!(
+        env_of("fc-mock", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS").as_deref(),
+        Some("16")
+    );
+    assert_eq!(
+        env_of("fc-mock", "CARGO_PROFILE_RELEASE_LTO").as_deref(),
+        Some("off")
+    );
+    // Nothing that runs `fcvm setup` (which builds Firecracker and Cloud Hypervisor) carries
+    // the environment overrides, and Packaging carries no profile at all.
+    for job in ["host", "host-root", "container", "packaging"] {
+        for name in [
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "CARGO_PROFILE_RELEASE_LTO",
+        ] {
+            assert_eq!(env_of(job, name), None, "{job} sets {name}");
+        }
+    }
+    assert_eq!(env_of("packaging", "FCVM_CI_PROFILE"), None);
+    for name in [
+        "FCVM_CI_PROFILE",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+        "CARGO_PROFILE_RELEASE_LTO",
+    ] {
+        assert!(
+            ci["env"][name].is_null(),
+            "{name} must not be workflow-wide"
+        );
+    }
+}
+
+/// A recipe that runs under TARGET_LEASE_SHELL needs target/: the wrapper refuses to run
+/// without it. clean-test-data runs under it, so cargo-target-link is a prerequisite whatever
+/// CLEAN_PRUNE says; with only `build` (dropped under CLEAN_PRUNE=0) a fresh checkout's clean
+/// failed before its first command, hidden by CI's `|| true`.
+#[test]
+fn clean_test_data_links_target_without_a_build() {
+    let makefile = read_file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Makefile"));
+    let rules = makefile_rules(&makefile);
+    let leased: Vec<&str> = makefile
+        .lines()
+        .filter_map(|l| l.strip_suffix(": private SHELL := $(TARGET_LEASE_SHELL)"))
+        .collect();
+    assert!(
+        leased.contains(&"clean-test-data"),
+        "clean-test-data runs under the lease"
+    );
+    let prerequisites = &rules["clean-test-data"].0;
+    assert!(
+        prerequisites.first().map(String::as_str) == Some("cargo-target-link"),
+        "clean-test-data's prerequisites must start with cargo-target-link, unconditionally: \
+         {prerequisites:?}"
+    );
+}
+
+/// runner-bundle.yml's publish job reads the artifact the build job uploaded. upload-artifact
+/// keeps each file's path relative to the uploaded paths' common ancestor, so every file the
+/// publish step names must be one of those relative paths. A name that is not (`MANIFEST` for
+/// an upload of `/out/bundle/MANIFEST` beside `/out/*.tar.gz`) fails the first publish of
+/// each release under `set -e`, after the build has passed.
+#[test]
+fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
+    let workflow = parse_workflow("runner-bundle.yml");
+    let upload = workflow_job(&workflow, "build")["steps"]
+        .as_sequence()
+        .expect("build steps")
+        .iter()
+        .find(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/upload-artifact"))
+        })
+        .expect("build uploads an artifact");
+    let paths: Vec<&str> = upload["with"]["path"]
+        .as_str()
+        .expect("upload path list")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let first: Vec<&str> = paths[0].split('/').collect();
+    let common = (0..first.len())
+        .take_while(|&i| paths.iter().all(|p| p.split('/').nth(i) == Some(first[i])))
+        .count()
+        .min(first.len() - 1);
+    let prefix = first[..common].join("/") + "/";
+    let kept: BTreeSet<String> = paths
+        .iter()
+        .map(|p| p.strip_prefix(prefix.as_str()).unwrap().to_string())
+        .collect();
+    let publish = workflow_job(&workflow, "publish")["steps"]
+        .as_sequence()
+        .expect("publish steps")
+        .iter()
+        .filter_map(|s| s["run"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut named = 0;
+    for word in publish.split_whitespace() {
+        let word = word.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == ')');
+        if word.ends_with("MANIFEST") || word.starts_with("fcvm-runner-bundle-") {
+            named += 1;
+            assert!(
+                kept.contains(word),
+                "the publish step reads `{word}`, which the artifact does not hold; it holds {kept:?}"
+            );
+        }
+    }
+    assert!(
+        named >= 3,
+        "found only {named} artifact files named in the publish step"
+    );
+}
+
+/// vmm.yml runs its build jobs on pull requests, so those jobs build a pull request's code.
+/// Every job that can run on `pull_request` must hold no more than `contents: read`, name no
+/// secret or token, and interpolate no `github.event` value into a `run:` line. A job that may
+/// write (publishing releases, pushing the digests branch) must say in its `if:` that it never
+/// runs on `pull_request`; "only on main" by ref alone is not that statement.
+#[test]
+fn vmm_pull_request_jobs_hold_no_secret_and_no_write_permission() {
+    let workflow = parse_workflow("vmm.yml");
+    assert!(
+        triggers(&workflow).get("pull_request").is_some(),
+        "vmm.yml has no pull_request trigger, so this check covers nothing"
+    );
+    let top = workflow
+        .get("permissions")
+        .expect("vmm.yml sets no top-level permissions");
+    assert!(
+        top.as_mapping().is_some_and(|m| m.is_empty()),
+        "vmm.yml's top-level permissions must be {{}}, got {top:?}"
+    );
+    let jobs = workflow
+        .get("jobs")
+        .and_then(Value::as_mapping)
+        .expect("vmm.yml has no jobs");
+    let mut pr_jobs = 0;
+    let mut problems = Vec::new();
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or("?");
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or("");
+        if condition.contains("github.event_name != 'pull_request'") {
+            continue;
+        }
+        pr_jobs += 1;
+        let permissions = job.get("permissions");
+        let read_only = permissions.and_then(Value::as_mapping).is_some_and(|m| {
+            m.iter()
+                .all(|(k, v)| k.as_str() == Some("contents") && v.as_str() == Some("read"))
+        });
+        if !read_only {
+            problems.push(format!(
+                "{name}: runs on pull_request with permissions {permissions:?}, want contents: read"
+            ));
+        }
+        let text = serde_norway::to_string(job).unwrap();
+        for forbidden in ["secrets.", "github.token", "id-token", "aws-actions/"] {
+            if text.contains(forbidden) {
+                problems.push(format!(
+                    "{name}: runs on pull_request and names `{forbidden}`"
+                ));
+            }
+        }
+        for step in job
+            .get("steps")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(run) = step.get("run").and_then(Value::as_str) {
+                if run.contains("${{ github.event.") {
+                    problems.push(format!(
+                        "{name}: a run: line interpolates github.event (pass it through env:)"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        pr_jobs > 0,
+        "no vmm.yml job runs on pull_request, so nothing was checked"
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// vmm-build.sh runs the container runtime build as a plain command, so a failed build fails
+/// the job. Read through a process substitution (`read < <(build | tail -1)`), a crun
+/// configure error left the job green with no archive: bash does not see the exit status of
+/// a process substitution, and `set -e` cannot act on it.
+#[test]
+fn vmm_build_fails_when_the_container_runtime_build_fails() {
+    let script = std::fs::read_to_string(repo_root().join("scripts/vmm-build.sh")).unwrap();
+    let calls: Vec<&str> = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| l.contains("container-runtime-build.sh"))
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected one call of the runtime build: {calls:?}"
+    );
+    let call = calls[0];
+    for hiding in ["<(", "$(", "`", "|", "||", "&&", ";"] {
+        assert!(
+            !call.contains(hiding),
+            "the runtime build's exit status can be lost through {hiding:?}: {call}"
+        );
+    }
+}
+
+/// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into a fresh
+/// directory. Returns (success, output directory, stdout).
+fn run_container_runtime_build(engine: &str) -> (bool, tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_container_runtime_build_in(dir.path(), engine);
+    (ok, dir, stdout)
+}
+
+/// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into
+/// `dir`/out. Returns (success, stdout).
+fn run_container_runtime_build_in(dir: &std::path::Path, engine: &str) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = dir.join("engine");
+    std::fs::write(&stub, format!("#!/bin/bash\n{engine}")).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = dir.join("out");
+    let run = std::process::Command::new("bash")
+        .arg(repo_root().join("scripts/container-runtime-build.sh"))
+        .arg(&out)
+        .env("CONTAINER_ENGINE", &stub)
+        .output()
+        .unwrap();
+    (
+        run.status.success(),
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+    )
+}
+
+/// A build that fails while packing, after an earlier build into the same directory, leaves
+/// that directory as the earlier build left it: no partial archive under the archive's name,
+/// and no manifest naming a SHA-256 the archive no longer has.
+#[test]
+fn a_failed_pack_leaves_the_previous_build_in_place() {
+    let engine = r#"for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_container_runtime_build_in(dir.path(), engine);
+    assert!(ok, "the first build failed: {stdout}");
+    let read_out = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path().join("out"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), std::fs::read(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = read_out();
+    // The engine succeeds but leaves no root tree, so tar fails while packing.
+    let (ok, _) = run_container_runtime_build_in(dir.path(), "exit 0\n");
+    assert!(!ok, "the build passed although packing failed");
+    assert!(
+        read_out() == before,
+        "a failed pack changed the output directory of the earlier build"
+    );
+}
+
+/// A failed build leaves no archive and no manifest behind it, and fails.
+#[test]
+fn a_failed_container_runtime_build_records_nothing() {
+    let (ok, dir, _) = run_container_runtime_build("exit 1\n");
+    assert!(!ok, "the build script passed although the engine failed");
+    let left: Vec<_> = std::fs::read_dir(dir.path().join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "a failed build left {left:?}");
+}
+
+/// A build that succeeds records the archive it packed: manifest.json names it, with its
+/// SHA-256, the podman commit and this machine's architecture.
+#[test]
+fn a_container_runtime_build_records_the_archive_it_packed() {
+    // The stub engine stands in for the builder container: it writes one file where the
+    // container would mount /out. It refuses a run with a pids limit: podman's default (2048)
+    // stopped the parallel Go build on a 96-core host.
+    let engine = r#"case " $* " in *" --pids-limit=-1 "*) ;; *) echo "no --pids-limit=-1: $*" >&2; exit 1;; esac
+for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
+"#;
+    let (ok, dir, stdout) = run_container_runtime_build(engine);
+    assert!(ok, "the build failed: {stdout}");
+    let (name, sha) = stdout.trim().split_once(' ').expect("prints name and sha");
+    let archive = std::fs::read(dir.path().join("out").join(name)).unwrap();
+    use sha2::Digest;
+    assert_eq!(sha, hex::encode(sha2::Sha256::digest(&archive)));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("out/manifest.json")).unwrap())
+            .unwrap();
+    let pins =
+        std::fs::read_to_string(repo_root().join("scripts/container-runtime/pins.env")).unwrap();
+    let podman = pins
+        .lines()
+        .find_map(|l| l.strip_prefix("PODMAN_COMMIT="))
+        .unwrap();
+    assert_eq!(
+        manifest,
+        serde_json::json!([{
+            "name": name,
+            "commit": podman,
+            "arch": std::env::consts::ARCH,
+            "libc": "libc-2.39",
+            "sha256": sha,
+        }])
+    );
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

@@ -609,6 +609,23 @@ export function shotOf(inp: ShotInput): McShot {
   return orbit(bot, bot.name, 12 + (pick % 3) * 5);
 }
 
+/**
+ * The shot of a tile that stands still (`shotOf` with `still`), given the one it drew last. The wide
+ * view stays where it was while the world changes under it: its height follows the ground at the
+ * region's middle, and a bot building there would lift the whole picture a block at a time. It is
+ * taken again when the tile is at another place in the wall or its region changes size (the eye's
+ * place moves), and when ground rises to within 2.5 blocks of the eye, which it then clears.
+ */
+export function stillShotOf(prev: McShot | null, inp: ShotInput): McShot {
+  const next = shotOf(inp);
+  if (!inp.still || prev === null || prev.kind !== "wide" || next.kind !== "wide") return next;
+  const [px, py, pz] = prev.cam.eye;
+  if (px !== next.cam.eye[0] || pz !== next.cam.eye[2]) return next;
+  const s = inp.scene;
+  if (px < 0 || px >= s.w || pz < 0 || pz >= s.h) return prev;
+  return keepAbove(s, [px, py, pz], 2.5)[1] > py ? next : prev;
+}
+
 // ---- matrices (column-major, as WebGL takes them) ----------------------------------------------
 
 const sub = (a: McVec3, b: McVec3): McVec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];

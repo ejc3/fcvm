@@ -1,5 +1,5 @@
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -410,6 +410,40 @@ pub fn serve_everything() {
     RESUME_ONLY.store(false, Ordering::Release);
 }
 
+/// The boundary resumes this server is running, from before the one-shot starts until its
+/// result has been written to the host.
+static RESUMES_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one boundary resume in [`RESUMES_RUNNING`] for as long as it lives.
+struct ResumeRunning;
+
+impl ResumeRunning {
+    fn start() -> Self {
+        RESUMES_RUNNING.fetch_add(1, Ordering::AcqRel);
+        ResumeRunning
+    }
+}
+
+impl Drop for ResumeRunning {
+    fn drop(&mut self) {
+        RESUMES_RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait, at most `bound`, until no boundary resume is running here. The one-shot opens the
+/// gate before it finishes, and the host reads its result from the reply: an agent that
+/// powers the VM off once the gate is open must first let that reply go out.
+pub async fn wait_for_the_boundary_resumes(bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while RESUMES_RUNNING.load(Ordering::Acquire) != 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
 /// What a client whose command is refused while the server runs the resume alone is sent.
 fn refusal_frame() -> Vec<u8> {
     exec_proto::Message::Error(
@@ -458,6 +492,7 @@ async fn handle_connection(client_fd: OwnedFd) {
         return;
     }
 
+    let _running = is_the_boundary_resume(&request).then(ResumeRunning::start);
     crate::tty::run_session(conn, session_spec(&request)).await;
 }
 
@@ -523,6 +558,9 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         user: request.user.clone().filter(|_| guest),
         detach: request.detach && guest,
         kill_on_disconnect: true,
+        cgroup: None,
+        record_in: (!exec_proto::outlives_its_agent(request.in_container, &request.command))
+            .then_some(crate::exec_record::DIR),
     }
 }
 
@@ -534,7 +572,33 @@ mod exec_fuzz_tests;
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    /// The wait for the boundary's resumes does not end while one is counted, and ends as
+    /// soon as none is; a resume is counted from before its one-shot starts until its
+    /// session has written its result (`handle_connection`). No other test may count a
+    /// resume: the count is the process's.
+    #[tokio::test]
+    async fn the_wait_for_the_boundary_resumes_lasts_while_one_runs() {
+        let running = ResumeRunning::start();
+        assert!(!wait_for_the_boundary_resumes(Duration::ZERO).await);
+        drop(running);
+        assert!(wait_for_the_boundary_resumes(Duration::from_secs(120)).await);
+
+        let source = include_str!("exec.rs");
+        let handle = &source[source.find("async fn handle_connection(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        let squeezed = handle.replace(char::is_whitespace, "");
+        assert!(
+            squeezed.ends_with(
+                "let_running=is_the_boundary_resume(&request).then(ResumeRunning::start);\
+                 crate::tty::run_session(conn,session_spec(&request)).await;"
+            ),
+            "handle_connection does not count the boundary's resume across its whole session, \
+             as its last two statements"
+        );
+    }
 
     fn request(command: &[&str], in_container: bool) -> ExecRequest {
         ExecRequest {
@@ -594,6 +658,20 @@ mod tests {
             .expect("argv runs podman exec");
         assert_eq!(spec.argv[exec - 1], "podman");
         spec.argv[exec + 1..].iter().map(String::as_str).collect()
+    }
+
+    /// A guest command is recorded for the agent started after this one to end, unless its
+    /// own protocol covers an agent's death (#2305).
+    #[test]
+    fn a_guest_command_is_recorded_unless_it_outlives_its_agent() {
+        let recorded = |command: &[&str]| session_spec(&request(command, false)).record_in;
+        assert_eq!(recorded(&["sleep", "6000"]), Some(crate::exec_record::DIR));
+        assert_eq!(
+            recorded(&["/usr/local/bin/fc-agent", "--resume-snapshot-network"]),
+            None
+        );
+        let thaw = format!("{}fsfreeze --unfreeze /", exec_proto::OUTLIVES_ITS_AGENT);
+        assert_eq!(recorded(&["sh", "-c", &thaw]), None);
     }
 
     #[test]
@@ -823,18 +901,31 @@ mod tests {
         let _enter = handle.enter();
 
         let (server, mut client) = socketpair();
+        // A child another thread forks holds a copy of the server end until its exec, and
+        // the client sees EOF only when the last copy closes: this one closes 50 ms after
+        // the task drops its own.
+        let child_copy = server.try_clone().unwrap();
         let mut conn = std::pin::pin!(handle_connection(server));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         // One poll reaches spawn_blocking, which drops the task unstarted because
         // the pool is shut down; the join then resolves to a cancellation error.
         let _ = conn.as_mut().poll(&mut cx);
+        let exec = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(child_copy);
+        });
 
-        client.set_nonblocking(true).unwrap();
+        // EOF is awaited, with a guard against a connection that is never closed.
+        // RED WITH A NONBLOCKING READ: WouldBlock while the copy was open.
+        client
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
         let mut byte = [0u8; 1];
         match client.read(&mut byte) {
             Ok(0) => {}
             other => panic!("connection left open after the handshake task was dropped: {other:?}"),
         }
+        exec.join().unwrap();
     }
 
     /// Client vanishes after the request (EOF before GO): close without executing.

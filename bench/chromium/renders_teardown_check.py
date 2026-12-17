@@ -72,6 +72,44 @@ def files_under(root):
     return found
 
 
+HEX32 = re.compile(r"[0-9a-f]{32}")
+
+
+def store_internal(name):
+    """Whether `name` is one of the names the store keeps for itself
+    (`VmDiskStore::is_internal`), exactly: `.pool`, a retired disk directory (`.trash-vm-` and
+    32 lowercase hex digits) or a staging name of `.pool` (`.trash-pool-` and 32 of them). Any
+    other name, dot names and other `.trash-` names included, may be a VM's or something a VM
+    was given."""
+    if name == ".pool":
+        return True
+    return any(name.startswith(prefix) and HEX32.fullmatch(name[len(prefix):])
+               for prefix in (".trash-vm-", ".trash-pool-"))
+
+
+def real_dir(path):
+    """Whether `path` is a directory itself, not a link to one: the file type the mount view
+    reads from the directory entry, which does not follow a link."""
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def vm_dirs(root):
+    """Every VM's directory under `root` (`vm-disks`, or the runtime directory's `vm`) as
+    `<bucket>/<name>`: they are one level down, in buckets named by two hex digits, and the
+    same name in two buckets is two VMs. A directory with one of the store's own names is no
+    VM's and no bucket; a file with one is counted, as the mount view counts it."""
+    found = set()
+    for bucket in os.listdir(root):
+        if store_internal(bucket) and real_dir(os.path.join(root, bucket)):
+            continue
+        try:
+            found.update(f"{bucket}/{name}" for name in os.listdir(os.path.join(root, bucket))
+                         if not (store_internal(name) and real_dir(os.path.join(root, bucket, name))))
+        except OSError:
+            continue
+    return found
+
+
 def listening():
     rows = out(["ss", "-H", "-ltn"]).splitlines() + out(["ss", "-H", "-lun"]).splitlines()
     return {row.split()[3] for row in rows if len(row.split()) > 3}
@@ -90,7 +128,12 @@ def census(opts):
         "processes": processes(),
         "namespaces": set(out(["lsns", "-t", "net", "-n", "-o", "NS"]).split()),
         "states": files_under(opts.state_dir) if opts.state_dir else set(),
-        "vms": set(os.listdir(opts.vm_dir)) if opts.vm_dir and os.path.isdir(opts.vm_dir) else set(),
+        "vms": vm_dirs(opts.vm_dir) if opts.vm_dir and os.path.isdir(opts.vm_dir) else set(),
+        # A VM's runtime directory (sockets, pid files), apart from its disk directory: the
+        # runtime directory's `vm/`, one entry per VM in each bucket.
+        "runtime_vms": (vm_dirs(opts.runtime_vm_dir)
+                        if getattr(opts, "runtime_vm_dir", "") and os.path.isdir(opts.runtime_vm_dir)
+                        else set()),
         "pages": hugepages_free(),
     }
 
@@ -106,7 +149,8 @@ def leftovers(opts, before, after, reaped, cgroups):
         "processes": sorted(cmd for pid, cmd in after["processes"].items() if pid not in before["processes"]),
         "cgroup": [c for c in cgroups if os.path.exists(f"/sys/fs/cgroup{c}")],
         "namespaces": sorted(after["namespaces"] - before["namespaces"]),
-        "clones": sorted((after["states"] - before["states"]) | (after["vms"] - before["vms"])),
+        "clones": sorted((after["states"] - before["states"]) | (after["vms"] - before["vms"])
+                         | (after["runtime_vms"] - before["runtime_vms"])),
         "sockets": sockets,
         "ports": ports,
         "run dir": [opts.run_dir] if os.path.exists(opts.run_dir) else [],
@@ -194,6 +238,7 @@ def main(argv=None):
     p.add_argument("--port", action="append", default=[], metavar="ADDR:PORT")
     p.add_argument("--state-dir", default="")
     p.add_argument("--vm-dir", default="")
+    p.add_argument("--runtime-vm-dir", default="", help="the runtime directory's vm/: each VM's runtime directory")
     p.add_argument("--data-dir", default="")
     p.add_argument("--snapshot-tag", default="")
     p.add_argument("--after-s", type=float, default=0.0, help="seconds of a stage's work before the signal, at 'golden' and 'running'")

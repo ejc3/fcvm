@@ -466,6 +466,20 @@ describe("mock aggregates", () => {
     expect(await c.next((m) => m["type"] === "receipt" && String(m["id"]).startsWith("tod-"))).toMatchObject({ outcome: "refused", reason: 'unknown intent "time_of_day"' });
     c.ws.close();
   });
+
+  it("lists an action as the coordinator does: a name that is not an intent as unknown, a word as parsed", async () => {
+    const c = await live();
+    // "constructor" is a property of every object, not an intent.
+    c.ws.send(JSON.stringify({ type: "intent", id: "ctor-1", name: "constructor", args: { k: "ZQXMARKERZQX" } }));
+    await c.next((m) => m["type"] === "receipt" && m["id"] === "ctor-1");
+    expect(coord.fleetState().actions.at(-1)).toMatchObject({ id: "ctor-1", name: "unknown", args: {}, summary: "unknown intent", outcome: "refused" });
+    c.ws.send(JSON.stringify({ type: "intent", id: "wp-1", name: "word", args: { text: "  a   b  ", extra: "ZQXMARKERZQX" } }));
+    await c.next((m) => m["type"] === "receipt" && m["id"] === "wp-1");
+    const word = coord.fleetState().actions.at(-1)!;
+    expect(word).toMatchObject({ id: "wp-1", name: "word", outcome: "committed", args: { text: "a b", text_style: "lockup" } });
+    expect(JSON.stringify(coord.fleetState().actions)).not.toContain("ZQXMARKERZQX");
+    c.ws.close();
+  });
 });
 
 describe("mock race, second design review", () => {

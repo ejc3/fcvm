@@ -235,6 +235,24 @@ def regular_key(metadata):
     return (metadata.st_dev, metadata.st_ino)
 
 
+def is_unit_hash(name):
+    return len(name) == 16 and all(c in "0123456789abcdef" for c in name)
+
+
+def is_fingerprint_entry(parents, name):
+    # Cargo keeps a unit fingerprint in <profile>/.fingerprint/<unit>-<hash> before Cargo
+    # 1.100, and in <profile>/build/<package>/<hash>/fingerprint from 1.100 on. parents
+    # names the directories from the target root down to the one holding name.
+    if name == ".fingerprint":
+        return True
+    return (
+        name == "fingerprint"
+        and len(parents) >= 3
+        and parents[-3] == "build"
+        and is_unit_hash(parents[-1])
+    )
+
+
 def record_regular(census, metadata, in_fingerprint):
     key = regular_key(metadata)
     record = census.get(key)
@@ -263,7 +281,7 @@ def record_regular(census, metadata, in_fingerprint):
         record["fingerprint_seen"] += 1
 
 
-def inspect_tree(fd, census, in_fingerprint=False):
+def inspect_tree(fd, census, in_fingerprint=False, parents=()):
     """Return activity, apparent bytes, and retained metadata bytes."""
     active = False
     root_metadata = os.fstat(fd)
@@ -276,7 +294,8 @@ def inspect_tree(fd, census, in_fingerprint=False):
                 child_active, child_size, child_retained = inspect_tree(
                     child_fd,
                     census,
-                    in_fingerprint or name == ".fingerprint",
+                    in_fingerprint or is_fingerprint_entry(parents, name),
+                    parents + (name,),
                 )
                 active = active or child_active
                 size += child_size
@@ -290,7 +309,7 @@ def inspect_tree(fd, census, in_fingerprint=False):
             continue
         try:
             metadata = os.fstat(path_fd)
-            if name == ".fingerprint":
+            if is_fingerprint_entry(parents, name):
                 raise RuntimeError("Cargo .fingerprint entry is not a real directory")
             size += metadata.st_size
             if stat.S_ISREG(metadata.st_mode):
@@ -341,12 +360,16 @@ def open_payload_writer(path_fd, record):
 def visit_regular_payloads(fd, census, fingerprint_phase, action):
     processed = set()
 
-    def visit(directory_fd, in_fingerprint=False):
+    def visit(directory_fd, in_fingerprint=False, parents=()):
         for name in child_directory_names(directory_fd):
             child_fd = open_child_directory(directory_fd, name)
             if child_fd is not None:
                 try:
-                    visit(child_fd, in_fingerprint or name == ".fingerprint")
+                    visit(
+                        child_fd,
+                        in_fingerprint or is_fingerprint_entry(parents, name),
+                        parents + (name,),
+                    )
                 finally:
                     os.close(child_fd)
                 continue
@@ -356,7 +379,7 @@ def visit_regular_payloads(fd, census, fingerprint_phase, action):
                 raise RuntimeError(f"target entry disappeared during reclaim: {name}")
             try:
                 metadata = os.fstat(path_fd)
-                if name == ".fingerprint":
+                if is_fingerprint_entry(parents, name):
                     raise RuntimeError("Cargo .fingerprint entry is not a real directory")
                 if not stat.S_ISREG(metadata.st_mode) or in_fingerprint != fingerprint_phase:
                     continue

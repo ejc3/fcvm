@@ -191,10 +191,10 @@ launch templates (g4dn.metal: x86, eight T4; g5g.metal: arm64, two T4G; fcvm nee
 `/dev/kvm`, so nothing smaller qualifies), every AZ the region offers a host type in, and
 the `price-capacity-optimized` allocation strategy. When spot is refused for capacity the
 same pass launches on demand, at most 8 on-demand hosts across the fleet
-(fleet/PROTOCOL.md, `--host-template`). The regions are us-east-2, us-west-2 and us-east-1,
-so one region losing spot capacity leaves the others. Each region runs 1 host while the
-fleet is awake, so up to three hosts render at once; one host is
-enough to show the whole image, at coarser tiles. The account's G spot quota is 96 vCPUs per
+(fleet/PROTOCOL.md, `--host-template`). The host regions are preferences, in the order
+given: a wake asks spot in each region in turn, then on demand in each region in turn, for
+`--awake-hosts` hosts in all regions together, so one region losing spot capacity leaves
+the others. One host is enough to show the whole image, at coarser tiles. The account's G spot quota is 96 vCPUs per
 region (64 in us-east-1), which is one g4dn.metal or one g5g.metal, so three regions give
 up to three hosts; a quota increase raises it.
 
@@ -209,7 +209,7 @@ replacement is launched when EC2 takes the instance.
 Production is to run two hosts awake in one region (`--awake-hosts 2 --host-spread az`), so a
 spot reclaim leaves no gap. With more than one awake host the replacement is launched at the
 notice, two minutes before EC2 takes the instance, so the quota must hold one host more than
-the awake ones; the draining host is terminated once its region runs its awake hosts without
+the awake ones; the draining host is terminated once the regions run the awake hosts without
 it. Each host is launched by its own request into the subnets of an
 availability zone no live host of the region is in (a draining host's zone counts as used,
 since its spot pool was just reclaimed); when those have no capacity in either market, a
@@ -225,8 +225,10 @@ whose type has no rate gets no CreateFleet, and the group's component (`scale`,
 `scale-renders`) is degraded with the template and the type until a rate is given. One such
 template holds its region's whole request, its priced templates included; the group's other
 regions launch. The rule holds with or without `--daily-spend-usd`. An instance of such a type
-already running is metered at the highest rate known. EC2 tiles are launched from their
-templates without reading the type, and are not checked (#2169); nothing is checked when the
+already running is metered at the highest rate known. EC2 tiles are checked the same way: the launch reads the template's
+type (`DescribeLaunchTemplateVersions`, cached 5 minutes) before its first RunInstances and
+fails with the type and the `--spend-rates` remedy when the table has no rate, so the tile
+shows `failed` with that text. Nothing is checked when the
 coordinator starts, because the types are read from the templates at the first launch.
 
 ECS is used for the coordinator only. The GPU hosts stay plain EC2: the ECS GPU AMIs bind
@@ -519,19 +521,29 @@ browser: IVS web player; the overlay drawn from the state in effect at the shown
 - **A seat** is taken by a `/live` connection admitted while fewer than N are held. The
   admission message gives it a direct token (below) and a seat ticket. The seat is held while
   the connection is open and for 60 s after it closes, so a page that reconnects with its
-  ticket (its first `/live` message) keeps it. A hidden tab keeps its seat while its socket is
-  open.
+  ticket (its first `/live` message) keeps it. A hidden tab gives its seat back the same way
+  and takes one again when it is shown.
+- **One client** (an IPv4 address or an IPv6 /64) holds at most a tenth of the seats, 50 of
+  500. Two, the limit until 2026-12-16, locked out the third tab of one person and the third
+  person of an office. A seat streams once from every tile, so 50 are 50 of the 500 viewers a
+  tile was measured to serve, and it takes ten addresses to fill the fleet.
+- **"Watch here instead"** moves a seat between two tabs of one browser. The tabs are known to
+  be one person's by a random id in the browser's storage, never by the address.
 - **Every viewer has a broadcast toggle.** A seated viewer may switch to the broadcast and
   back; switching does not give up the seat.
 - **A late viewer**, one that connects while all N seats are held, is admitted to the
-  broadcast only. Its toggle is shown on and disabled, with the reason ("Direct streams are
-  full, so you are watching the broadcast"). It never receives a direct token, and
+  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("All
+  500 places for live video are taken.") and the page's "You are watching the broadcast." The reason names no
+  broadcast because Phones, Windows and Minecraft have none; those pages say their streams stay
+  dark until a seat is free. It never receives a direct token, and
   `claim_gpu` (a private GPU, also a direct stream) is refused to it.
-- **No promotion mid-session.** A late viewer stays on the broadcast for as long as its
+- **No promotion mid-session on the wall.** A late viewer of the wall stays on the broadcast for as long as its
   connection lasts. When a seat is free the coordinator says so in the admission message and
   the page offers a reload; the new connection is admitted afresh. Promoting a viewer in the
   middle of a session would swap its picture for the direct tiles while it watched, and two
   late viewers would race for one seat; a reload makes the order the order of connections.
+  Phones, Windows and Minecraft show such a viewer nothing, so there the coordinator seats a
+  visible page as soon as there is room (`waits` in its first message).
 
 **Enforcement is server side.** A renderer's or aggregator's `GET /frames` needs a direct
 token as the socket's first message once it holds an admission key (never in the URL, which
@@ -1122,7 +1134,11 @@ Vulkan path is measured on the T4.
   interpolation rounds differently at other window positions, even with vertices snapped to a
   subpixel grid. Blended particles are drawn unscissored (scissored, a few glow pixels blended
   1 level differently), and no two particles start at one point (a leaper's coincident
-  sparkles made the same frame come out two ways from run to run). `scripts/phone/seam.py`
+  sparkles made the same frame come out two ways from run to run). Every particle fragment
+  adds a whole number of 8-bit levels or covers (alpha 0 or 1), so overlapping particles blend
+  to the same bytes in any order: bubbles covered with a fractional alpha until #2550, and one
+  frame captured 89 times on a T4 came out 1 level apart at 3 overlapping-bubble pixels once.
+  `scripts/phone/seam.py`
   allows no pixel apart. It allowed 9 a tile 1 level apart for one glow pixel seen 1 level
   apart in 3 of the first 10 runs of the final rendering; on the emulator built from source
   that pixel came out identical in every later phone-test and in 60 app restarts in a row
@@ -1854,7 +1870,10 @@ a conductor that pings each VM and VMs that throw to each other, "thrower is bet
 
 A ring of N players, each a small CPU-only fcvm VM (`fleet/potato`: an alpine image holding
 one static program, 256 MiB, one vCPU, no GPU) at its own address,
-`<host prefix>::<0x1000 + player>` in fcvm's routed mode. The player program keeps three
+`<host prefix>::<0x1000 + player>` in fcvm's routed mode. An agent with no IPv6 prefix, such
+as one in a container without root, runs them rootless: each player's ball port is published
+at a port of the host's loopback, and the ball goes from one VM to the next through it. The
+player program keeps three
 things in guest RAM and nowhere else: its colour (an index into a ring of 12), a catch counter
 and a hash chain over every ball it caught. Every player of a host is a clone of one snapshot
 of an unassigned player; the agent gives a new clone its number over its ball port, and the
@@ -1872,7 +1891,9 @@ player then draws its first colour from the guest's random pool.
    with its colour on the trail. Nothing relays the ball: the agent and the coordinator only
    read reports. If the connection is refused or not answered, the thrower tries again every
    2 ms until the flight window has passed since the first try, then reports the ball
-   dropped. The window is `flight_ms` or the hold the thrower kept, whichever is shorter: a
+   dropped. An attempt that connects waits 10 ms for its answer, and twice as long after each
+   that got none: a rootless catcher's host accepts for it before it is awake, and the ball a
+   catcher gets twice is caught once. The window is `flight_ms` or the hold the thrower kept, whichever is shorter: a
    thrower that retried for 100 ms at a 10 ms hold would complete laps at a pace its throws
    did not keep.
    From the moment it throws until it is woken, a player refuses the ball: it is going to
@@ -2056,6 +2077,9 @@ disk step took 17 ms p50 and 192 ms p99 as a reflink against 193 ms and 1.8 s as
 snapshot, and fcvm now reflinks a clone's disk of at most 4096 extents while fewer than 8
 reflinks of that snapshot's disk are in flight (the fleet relaunches 8 tiles of one snapshot at
 once); a deeper queue takes subvolume snapshots, which do not wait on the source inode's lock.
+A clone that takes one holds a byte of the snapshot's mark file, drawn at random among 64, until
+100 ms after it, and while four or more of those bytes are held the next clone takes a
+subvolume snapshot too.
 
 A soak of the coordinator and one host shaped like staging (96 players, two phones, the
 ladder from 2 to 96, 2026-11-07) put a number on the host's side. Sleeps finished at up to
@@ -2406,7 +2430,8 @@ engines on workerd, each side on its own equal set of pinned CPUs. The protocol,
 coordinator's state and the `/live` view are in `fleet/PROTOCOL.md`, "Pages mode". The
 coordinator launches and terminates the host as a host group of its own ("Hosts and
 capacity" above) and names its frame socket `renders-<host>-<token>` in its subzone, from
-the addresses the host's hello gives. This section is the host's half. The fleet agent runs the
+the addresses the host's hello gives, while the host's reports do not say the socket is not
+serving (`serving: false`; the names go then, and come back under a new label). This section is the host's half. The fleet agent runs the
 module with `--renders` (below), and `fcvm fleet renders-bench` (`make fleet-renders-bench`)
 runs the same module without a coordinator or viewers, through the same function
 (`renders::session`), so the benchmark's reference figures and the live wall's come from one
@@ -2503,10 +2528,10 @@ Nothing the module starts is trusted to end itself. Before anything else it star
 (`fcvm fleet renders-reap`) that holds the read end of a pipe. When the module is gone, however
 it went, the reaper kills the three cgroups, waits until they are empty, removes them, runs
 fcvm's own sweeps for what killed clones leave (owner records, state files), removes the
-sockets of the snapshot's memory servers that are gone and the run directory, and writes what
-it found to `teardown.json` (what it found and removed, and what is still there: `cgroups_left`,
-`resources_left`, `sockets_left`, `run_dir_left`; a sweep is clean only when all of those are
-empty or zero). The same sweep runs when a module starts. The module ends every
+sockets of the snapshot's memory servers that are gone (a zombie counts as gone) and the run
+directory, and writes what it found to `teardown.json`. A sweep is clean only when it left no
+cgroup, owner resource, gone server's socket it could not remove (`sockets_left`) or run
+directory and the stale-state sweep ran (`state_unswept` is false). The same sweep runs when a module starts. The module ends every
 engine start that is under way before it lets the reaper go, and the reaper writes
 `cgroup.kill` again for as long as a cgroup is populated.
 
@@ -2519,6 +2544,11 @@ short, or that could not remove an entry, is finished by the next one. A directo
 files at a path nobody claimed is refused at start and never removed, and so is a lock file that
 holds anything else. A lock file removed while its directory holds a run's files leaves a
 directory the next start refuses until a person removes it.
+The lock is named for the run directory under its resolved parent, so two spellings of one path take
+one lock, and a `--run-dir` that is a symbolic link is refused; a start refused for
+someone's files removes the empty lock file it made. `fcvm fleet renders-reap` run by hand takes the
+lock itself and is refused while a module or another reaper holds it; the module's reaper is passed
+its own (`--lock-fd`).
 
 The module runs as a systemd service unit. Its children are ended by the reaper and, with the
 reaper gone too, by systemd stopping the unit: no child arms a parent-death signal, so under a
@@ -2649,7 +2679,7 @@ marker in the campaign's directory, or in the directory of a run the summary cit
 file: the generator and its check stop there, holding the directories' shared locks as
 `campaign_summary.py` does. Nothing in `fleet/web` reads the file yet.
 
-The campaign in the tree, `renders-20261125`, has these regimes:
+The campaign in the tree, `renders-20261212-2`, has these regimes:
 
 | label | what ran |
 |---|---|
@@ -2662,7 +2692,21 @@ The campaign in the tree, `renders-20261125`, has these regimes:
 Beside them: `teardown-check.json` (the stage kills, taken in the same session; the file names
 no kernel or commit), `transforms.json` (the mean
 pixel difference of Kitesurf's screenshots with each transform against its plain ones: which
-transforms it draws at that commit) and `kitesurf-bundles.txt` (the two bundles' digests).
+transforms it draws at that commit; taken in the campaign of 2026-11-25 at the same Kitesurf
+commit and carried over, since it reads nothing of fcvm or the host kernel),
+`kitesurf-bundles.txt` (the two bundles' digests) and `quiet-before.txt` (for each regime, the
+host's idle share over the 60 s before it started, with the load average, the leftover
+processes and the free huge pages: a regime started only after a minute that was 99% idle or
+more).
+
+`results/renders-20261128-ab` is not part of the campaign: four runs taken on the boot of the
+campaign before it (`renders-20261128`, host kernel 7.3.6, whose summary and runs have left the
+tree; its rows stay in the records repository) after that campaign's last regime, both sides
+held at 15 and 38 for 360 s, in the order `b1`, `a1`, `a2`, `b2`. `a1` and `a2` are that
+campaign's own fcvm (6bb1c47c7); `b1` and `b2` are fcvm at the source of the campaign of
+2026-11-25 (93e3fa093), with its own guest kernel, Firecracker and snapshot, on the same host
+kernel. Each run has its host record, and `renders_analyze.py RUN --skip-s 60` gives its
+figures.
 
 ### The renders host image
 
@@ -2672,8 +2716,9 @@ m8gd.metal-24xl. The image makes a host the configuration the recorded figures w
 
 - fcvm's arm64 host kernel (`make install-host-kernel`), booted with
   `kvm-arm.mode=nested numa=off arm64.nv2`. The three are `RENDERS_BOOT_PARAMS` in
-  `fleet/ami/renders/renders.conf`, which a test holds equal to the nested arm64 profile's
-  `boot_args`; the build and every validation boot fail on another kernel, on a missing one of the
+  `fleet/ami/renders/renders.conf`, which the build writes to GRUB after `make
+  install-host-kernel`, in place of the host kernel's own `boot_args` (which leave out
+  `numa=off`); the build and every validation boot fail on another kernel, on a missing one of the
   three, or on any parameter other than them and the base image's (`RENDERS_BOOT_BASE_KEYS`: the
   boot loader's and the cloud image's). A test holds every parameter the campaign's host record
   keeps to one of the three or refused, so none can be present without being recorded.

@@ -1,0 +1,85 @@
+From f25b4b9a637f2fe3056acf3736b03b660594983f Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:12:08 +0000
+Subject: [PATCH] KVM: arm64: nv: Treat S1PTW permission faults specially
+
+Port of Oliver Upton's "[PATCH v2 2/2] KVM: arm64: nv: Treat S1PTW
+permission faults specially" (kvmarm, 2026-06-24,
+<20260624202446.1698535-3-oupton@kernel.org>), with:
+
+  Fixes: fd276e71d1e7 ("KVM: arm64: nv: Handle shadow stage 2 page faults")
+
+It is not in torvalds master or kvmarm next as of 2026-12-11. The hunks
+apply to 7.3.6 and 7.3.8 unchanged apart from line offsets. Patch 1/2 of
+that series (kvm_is_write_fault() keyed on TCR.HA) is not carried: on
+7.3 kvm_is_write_fault() treats every S1PTW permission fault as a
+write, so this patch forwards such a fault when the guest hypervisor's
+stage-2 lacks read or write.
+
+kvm_s2_handle_perm_fault() checked an instruction abort against the
+guest hypervisor's stage-2 exec permission even when ESR_EL2.S1PTW was
+set. Such a fault is on the stage-1 walk, on the page holding the
+descriptor. When the walk must write the descriptor (hardware Access
+flag) and L1 maps that page read-only, the host found exec allowed, did
+not forward the fault, and relaxed the shadow entry to L1's
+permissions, R|X without W. Nothing changed and L2 faulted again,
+without returning to L1.
+
+fcvm #2476, on an m7g.metal host on 7.3.6 without this patch, L1 an
+NV2 Firecracker VM, L2 restored from a snapshot inside it: about 950k
+host exits per second from L1's vCPU threads with ESR 0x8200008f
+(IABT, level 3 permission fault, S1PTW) on five L1 IPAs, whose PCs in
+L2 are idle daemons' text. kvm_pgtable_stage2_relax_perms() ran 1.65M
+times in 3 s on those IPAs with prot R|X and returned 0 each time, and
+the host injected no instruction abort into L1 in that window. podman
+pull inside L2 took 128 s and then stalled for more than 300 s.
+---
+ arch/arm64/kvm/nested.c | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/kvm/nested.c b/arch/arm64/kvm/nested.c
+index f337cfc..59d2bbe 100644
+--- a/arch/arm64/kvm/nested.c
++++ b/arch/arm64/kvm/nested.c
+@@ -1070,6 +1070,7 @@ void kvm_vcpu_put_hw_mmu(struct kvm_vcpu *vcpu)
+  */
+ int kvm_s2_handle_perm_fault(struct kvm_vcpu *vcpu, struct kvm_s2_trans *trans)
+ {
++	bool write_fault = kvm_is_write_fault(vcpu);
+ 	bool forward_fault = false;
+ 
+ 	trans->esr = 0;
+@@ -1077,14 +1078,27 @@ int kvm_s2_handle_perm_fault(struct kvm_vcpu *vcpu, struct kvm_s2_trans *trans)
+ 	if (!kvm_vcpu_trap_is_permission_fault(vcpu))
+ 		return 0;
+ 
+-	if (kvm_vcpu_trap_is_iabt(vcpu)) {
++	/*
++	 * S1PTW permission faults do not provide sufficient syndrome information
++	 * to determine if the fault was for read or write permissions. Perform a
++	 * read permission check and an optional write permission check, relying
++	 * on the fact that:
++	 *
++	 *  - The table walker at minimum requires read permission
++	 *
++	 *  - The L1 hypervisor also needs to deal with the architecture and
++	 *    cannot directly infer the failing permission from the fault context
++	 */
++	if (kvm_vcpu_abt_iss1tw(vcpu)) {
++		forward_fault = !trans->readable;
++		if (write_fault)
++			forward_fault |= !trans->writable;
++	} else if (kvm_vcpu_trap_is_iabt(vcpu)) {
+ 		if (vcpu_mode_priv(vcpu))
+ 			forward_fault = !kvm_s2_trans_exec_el1(vcpu->kvm, trans);
+ 		else
+ 			forward_fault = !kvm_s2_trans_exec_el0(vcpu->kvm, trans);
+ 	} else {
+-		bool write_fault = kvm_is_write_fault(vcpu);
+-
+ 		forward_fault = ((write_fault && !trans->writable) ||
+ 				 (!write_fault && !trans->readable));
+ 	}
+-- 
+2.43.0
+

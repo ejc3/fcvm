@@ -243,7 +243,11 @@ fn run_make(fcvm_dir: &Path, target: &str) -> std::process::Output {
         // interleave other goals' output into the lines under assertion.
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS")
-        .env_remove("FUSE_BACKEND_RS_OVERRIDE");
+        .env_remove("FUSE_BACKEND_RS_OVERRIDE")
+        // The fixtures' only dependencies are path crates and git repositories in the
+        // scratch directory (file://), which Cargo's offline mode refuses to fetch: a suite
+        // started with CARGO_NET_OFFLINE=true failed the fixture build here (#2605).
+        .env_remove("CARGO_NET_OFFLINE");
     drop_priv(&mut cmd);
     // The test process may have written into the scratch since the last
     // chown; hand the whole tree back to the identity the children run as.
@@ -427,7 +431,8 @@ fn write_executable(path: &Path, body: &str) {
 
 /// Exercise the Makefile's Cargo command with a local Git remote, without
 /// network access or a sibling checkout. The dependency declaration comes
-/// from fuse-pipe's real manifest; only its remote URL changes for the fixture.
+/// from fuse-pipe's real manifest; only its remote URL and pinned commit change
+/// for the fixture.
 #[test]
 fn fuse_backend_dependency_resolves_without_a_sibling_checkout() {
     let scratch = tempfile::tempdir().unwrap();
@@ -453,8 +458,16 @@ fn fuse_backend_dependency_resolves_without_a_sibling_checkout() {
     let dependency = manifest
         .lines()
         .find(|line| line.starts_with("fuse-backend-rs = "))
-        .unwrap()
-        .replace("https://github.com/ejc3/fuse-backend-rs.git", &url);
+        .unwrap();
+    // The real manifest pins a commit of the fork; the fixture remote has its own.
+    let pinned = dependency
+        .split("rev = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("fuse-pipe/Cargo.toml pins fuse-backend-rs by rev");
+    let dependency = dependency
+        .replace("https://github.com/ejc3/fuse-backend-rs.git", &url)
+        .replace(pinned, &git(&remote, &["rev-parse", "HEAD"]));
     fs::write(
         checkout.join("Cargo.toml"),
         format!(
@@ -485,7 +498,11 @@ fn fuse_backend_dependency_resolves_without_a_sibling_checkout() {
         ),
     )
     .unwrap();
-    for name in ["cargo-target-run.sh", "cargo-target-lib.sh"] {
+    for name in [
+        "cargo-target-run.sh",
+        "cargo-target-lib.sh",
+        "ci-trust-class.sh",
+    ] {
         fs::copy(
             repo_root().join("scripts").join(name),
             checkout.join("scripts").join(name),

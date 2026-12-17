@@ -375,8 +375,10 @@ fn block_offset_of(image: &Path, file: &Path) -> Result<usize> {
     std::fs::File::open(file)?.read_exact(&mut needle)?;
     let bytes = std::fs::read(image)?;
     bytes
-        .chunks_exact(4096)
-        .position(|block| block == needle.as_slice())
+        .as_chunks::<4096>()
+        .0
+        .iter()
+        .position(|block| block[..] == needle[..])
         .map(|index| index * 4096)
         .with_context(|| {
             format!(

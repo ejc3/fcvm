@@ -3,10 +3,8 @@
    panel of an opened phone. Colours and controls come from wall.css. */
 
 .phones-page { position: fixed; inset: 0; z-index: 1; display: flex; flex-direction: column; pointer-events: none; }
-.phones-top { display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; padding: 14px 24px; min-height: 72px; background-image: linear-gradient(rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0)); }
-.phones-top .btn { pointer-events: auto; background: rgba(11, 13, 16, 0.55); }
 /* The room the phones are laid out in, measured by the page. */
-.phones-stage { flex: 1; min-height: 0; margin: 0 24px 24px; }
+.phones-stage { flex: 1; min-height: 0; margin: 0 24px 12px; }
 
 .phones-layer { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
 .phones-layer > * { position: absolute; }
@@ -35,7 +33,8 @@
 .phone-label span { padding: 2px 9px; border-radius: 6px; background: var(--plate); font: 500 14px var(--mono); color: var(--text); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
 .phones-banner, .phones-empty, .phones-notice { position: fixed; z-index: 4; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(560px, 92vw); padding: 10px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font-size: 15px; }
-.phones-banner { top: 76px; }
+/* In the page's flow under the top bar, so the stage is laid out below it. */
+.phones-banner { position: static; transform: none; align-self: center; flex: none; margin: 0 16px 8px; }
 .phones-empty { top: 40%; font-size: 17px; }
 /* Asleep or waking: the wall's card, over the bottom of the stage. */
 .phones-sleep { position: fixed; z-index: 4; left: 50%; bottom: 72px; transform: translateX(-50%); width: max-content; max-width: 92vw; }
@@ -44,7 +43,8 @@
 
 /* ---- one phone opened ---------------------------------------------------------------- */
 
-.phone-sheet { position: fixed; z-index: 5; top: 72px; right: 16px; bottom: 16px; width: 380px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; border-radius: 14px; background: rgba(13, 16, 20, 0.86); border: 1px solid rgba(255, 255, 255, 0.09); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
+/* It ends above the page's caption, which keeps its whole line. */
+.phone-sheet { position: fixed; z-index: 5; top: 72px; right: 16px; bottom: 72px; width: 380px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; border-radius: 14px; background: rgba(13, 16, 20, 0.86); border: 1px solid rgba(255, 255, 255, 0.09); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
 .phone-sheet-head { display: flex; padding: 10px 10px 4px; }
 .phone-sheet-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; padding: 4px 10px 10px; }
 .phone-sheet .card { background: rgba(255, 255, 255, 0.035); border-color: rgba(255, 255, 255, 0.08); padding: 10px 12px; gap: 8px; }
@@ -68,10 +68,7 @@
 
 /* Narrow screens: the phone on top, the panel a bottom sheet under it (its top is set inline). */
 .phone-sheet.narrow { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-width: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: env(safe-area-inset-bottom); }
-.phones-page .phones-top .brand h1 { font-size: 24px; }
 @media (max-width: 700px) {
-  .phones-top { padding: 10px 16px; min-height: 56px; }
-  .phones-page .phones-top .brand h1 { font-size: 20px; }
   .phones-stage { margin: 0 8px 8px; }
   .phone-label span { font-size: 12px; padding: 1px 4px; }
 }

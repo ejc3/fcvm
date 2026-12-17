@@ -20,6 +20,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -84,7 +85,8 @@ class Census(unittest.TestCase):
     def test_a_socket_the_reaper_left_is_counted(self):
         import argparse
         opts = argparse.Namespace(port=[], data_dir="", snapshot_tag="", run_dir="/nonexistent/run")
-        empty = {"processes": {}, "namespaces": set(), "states": set(), "vms": set(), "pages": 0}
+        empty = {"processes": {}, "namespaces": set(), "states": set(), "vms": set(),
+                 "runtime_vms": set(), "pages": 0}
         clean = {"cgroups_left": [], "resources_left": 0, "sockets_left": 0, "run_dir_left": False}
         left = check.census_of.leftovers(opts, empty, empty, clean, [])
         self.assertEqual(left["reaper"], [])
@@ -567,6 +569,67 @@ class Arguments(unittest.TestCase):
                     check.parse(self.BASE + ["--cases", "running,golden", "--", "x"])
             finally:
                 sys.stderr = stderr
+
+
+class Cleanup(unittest.TestCase):
+    """What the check does when an agent cannot be started or stopped."""
+
+    def check(self):
+        opts = check.parse(Arguments.BASE + ["--", sys.executable, "-c", "import time; time.sleep(60)"])
+        return check.Check(opts)
+
+    def test_a_hello_that_never_arrives_stops_the_agent(self):
+        c = self.check()
+        stopped = []
+        c.stop_agent = lambda agent: stopped.append(agent)
+        with mock.patch.object(check.Agent, "next", side_effect=TimeoutError("the hello: nothing")):
+            with self.assertRaises(TimeoutError):
+                c.start()
+        self.assertEqual(len(stopped), 1)
+        stopped[0].proc.kill()
+        stopped[0].proc.wait()
+
+    def test_a_stop_that_fails_fails_its_case_and_raises_nothing(self):
+        c = self.check()
+        agent = check.Agent([sys.executable, "-c", "pass"], subprocess.DEVNULL)
+        self.addCleanup(agent.proc.kill)
+        with mock.patch.object(check.Agent, "close", return_value=False), \
+                mock.patch.object(check.subprocess, "run"), \
+                mock.patch.object(check.census_of, "wait_for", side_effect=TimeoutError("the unit's end")):
+            row = None
+
+            def body():
+                try:
+                    return {"ok": True}
+                finally:
+                    c.stop_agent(agent)
+            with contextlib.redirect_stdout(io.StringIO()):
+                row = c.run_case("x", body)
+        self.assertFalse(row["ok"])
+        self.assertIn("stopping the agent", " ".join(row["problems"]))
+
+    def test_a_stop_after_the_last_case_is_a_row_of_its_own(self):
+        c = self.check()
+        c.stop_agent = lambda agent: c.stop_problems.append("stopping the agent: late")
+        with mock.patch.object(check.census_of, "census", return_value={}), \
+                mock.patch.object(c, "start", return_value=(mock.Mock(), {})), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rows = c.running_cases()
+        self.assertEqual(rows[-1]["case"], "stop-agent")
+        self.assertFalse(rows[-1]["ok"])
+
+    def test_a_unit_with_no_control_group_is_an_error(self):
+        c = self.check()
+        with mock.patch.object(check.census_of, "out", return_value="\n"):
+            with self.assertRaisesRegex(RuntimeError, "no ControlGroup"):
+                c.unit_cgroup()
+        with mock.patch.object(check.census_of, "out", return_value="/system.slice/u.service\n"):
+            self.assertEqual(c.unit_cgroup(), "/system.slice/u.service")
+
+    def test_a_run_with_no_case_fails(self):
+        argv = Arguments.BASE + ["--cases", "held", "--hold-stages", "", "--", "x"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check.main(argv), 1)
 
 
 class Launcher(unittest.TestCase):

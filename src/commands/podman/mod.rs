@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use fs2::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
@@ -59,6 +58,7 @@ use crate::cli::{NetworkMode, PodmanArgs, PodmanCommands, RunArgs};
 use crate::commands::common::{
     RuntimeConfig, VSOCK_OUTPUT_PORT, VSOCK_STATUS_PORT, VSOCK_TTY_PORT, VSOCK_VOLUME_PORT_BASE,
 };
+use crate::firecracker::error_text;
 use crate::network::{BridgedNetwork, NetworkManager, PastaNetwork, PortMapping, RoutedNetwork};
 use crate::paths;
 use crate::state::{generate_vm_id, truncate_id, validate_vm_name, StateManager, VmState};
@@ -107,7 +107,45 @@ fn resolve_image_mode(args: &RunArgs) -> crate::firecracker::ImageMode {
 /// A disk-only clone has the image in its captured container storage and
 /// exports nothing.
 fn exports_localhost_image(args: &RunArgs) -> bool {
-    args.image.starts_with("localhost/") && args.rootfs_override.is_none()
+    args.image.starts_with("localhost/")
+        && args.rootfs_override.is_none()
+        && args.image_disk_override.is_none()
+}
+
+/// The copy of the Docker archive `given` in the image cache `image_cache_dir`, under the name
+/// an archive of its digest has there. What is read from it and what a guest loads are the
+/// same bytes, whatever happens to `given`.
+pub(crate) fn cached_image_archive(
+    given: &std::path::Path,
+    image_cache_dir: &std::path::Path,
+) -> Result<PathBuf> {
+    let suffix = image_disk_suffix(crate::firecracker::ImageMode::Archive);
+    let name = |digest: &str| format!("{digest}{suffix}");
+    crate::setup::guest_files::copy_under_digest(given, image_cache_dir, name)
+        .with_context(|| format!("image {}", given.display()))
+}
+
+/// Take an image given as a file (`docker-archive:<path>`). Its copy in the image cache is
+/// attached and loaded in the guest, so the host needs no podman. From here on the image goes by the name its
+/// archive gives it.
+fn resolve_image_archive(args: &mut RunArgs, image_cache_dir: &std::path::Path) -> Result<()> {
+    let Some(given) = crate::image_archive::path_of(&args.image) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        !matches!(args.image_mode, Some(crate::cli::ImageMode::Overlay)),
+        "--image-mode overlay needs podman on the host to unpack {}",
+        args.image
+    );
+    let mode = match resolve_image_mode(args) {
+        crate::firecracker::ImageMode::Btrfs => crate::cli::ImageMode::Btrfs,
+        _ => crate::cli::ImageMode::Archive,
+    };
+    let disk = cached_image_archive(&given, image_cache_dir)?;
+    args.image = crate::image_archive::read(&disk)?.name;
+    args.image_mode = Some(mode);
+    args.image_disk_override = Some(disk);
+    Ok(())
 }
 
 /// Whether the guest of this run gets an image disk: one exported from a
@@ -336,6 +374,24 @@ fn validate_balloon_target(balloon: Option<u32>, mem: u32) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The guest's memory in MiB: `--mem`, else the kernel profile's `default_mem_mib`, else
+/// `DEFAULT_MEM_MIB`. Resolved before the snapshot key is made, so a run that names the
+/// profile's default and one that leaves it out share their snapshots.
+fn resolve_mem(flag: Option<u32>, kernel_profile: Option<&str>) -> Result<u32> {
+    if let Some(mem) = flag {
+        return Ok(mem);
+    }
+    let profile = crate::setup::get_kernel_profile(kernel_profile.unwrap_or("default"))?;
+    Ok(profile_default_mem(profile.as_ref()))
+}
+
+/// What `resolve_mem` gives a run with no `--mem` under `profile`.
+fn profile_default_mem(profile: Option<&crate::setup::rootfs::KernelProfile>) -> u32 {
+    profile
+        .and_then(|profile| profile.default_mem_mib)
+        .unwrap_or(crate::cli::args::DEFAULT_MEM_MIB)
 }
 
 /// Whether this invocation restores a pre-start snapshot it finds. A `podman run` does.
@@ -745,9 +801,16 @@ async fn verify_prepared_snapshot_in(
 ) -> Result<Option<PreparedSnapshot>> {
     let snapshot_key = target.name.as_str();
     let snapshot_dir = snapshot_root.join(snapshot_key);
-    tokio::fs::create_dir_all(snapshot_root)
+    // Looked up first: a mkdir of a directory that exists still takes its parent's lock for
+    // writing, and every launch comes through here.
+    if !tokio::fs::metadata(snapshot_root)
         .await
-        .context("creating snapshot directory")?;
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        crate::paths::ensure_dir_async(snapshot_root)
+            .await
+            .context("creating snapshot directory")?;
+    }
     let generation_lock = super::common::acquire_snapshot_dir_lock(&snapshot_dir, false).await?;
 
     let config_path = snapshot_dir.join("config.json");
@@ -974,6 +1037,23 @@ fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a `--drive-queues` that the VM could not have: more queues than vCPUs, which
+/// Firecracker refuses only once the VM is half configured, and more than one on Cloud
+/// Hypervisor. Checked before the snapshot cache is looked up, as the balloon is.
+fn validate_drive_queues(args: &RunArgs) -> Result<()> {
+    anyhow::ensure!(
+        args.drive_queues == 1 || args.drive_queues <= u16::from(args.cpu),
+        "--drive-queues {} is more than --cpu {}: a guest uses at most one queue per vCPU",
+        args.drive_queues,
+        args.cpu
+    );
+    anyhow::ensure!(
+        args.drive_queues == 1 || args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
+        "--drive-queues is not supported with --hypervisor cloud-hypervisor"
+    );
+    Ok(())
+}
+
 /// Refuse `--nfs` without bridged networking. The share is exported to the guest's IP.
 /// A rootless guest reaches the host through pasta, so the host's nfsd sees the mount
 /// come from pasta's host-side address and refuses it ("access denied by server"); a
@@ -1035,7 +1115,7 @@ async fn settle_balloon_check(ctx: &mut VmContext) -> Result<()> {
         return Ok(());
     }
     let client = crate::firecracker::FirecrackerClient::new(ctx.data_dir.join("firecracker.sock"))?;
-    crate::commands::common::require_active_balloon(&client, &ctx.disk_path).await?;
+    crate::commands::common::require_active_balloon(&client, &ctx.data_dir).await?;
     ctx.balloon_check_due = false;
     info!("the guest brought up its balloon device with free page reporting");
     Ok(())
@@ -1069,6 +1149,14 @@ fn run_host_ipv6(env: &[String]) -> Option<std::net::Ipv6Addr> {
     }
 }
 
+/// The read-only `HOST:GUEST:ro` specs among a run's `--map`.
+fn read_only_maps(maps: &[String]) -> Vec<String> {
+    maps.iter()
+        .filter(|spec| spec.split(':').nth(2) == Some("ro"))
+        .cloned()
+        .collect()
+}
+
 /// The `snapshot run` arguments that restore this run from a cached snapshot.
 ///
 /// `publish` is this run's own `--publish`, so the clone listens where this run asked,
@@ -1087,6 +1175,7 @@ fn snapshot_restore_args(
         pid: None,
         snapshot: Some(snapshot_key.to_string()),
         name: Some(args.name.clone()),
+        rootless_stack: args.rootless_stack,
         exec: None,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
         no_swap: args.no_swap,
@@ -1098,7 +1187,10 @@ fn snapshot_restore_args(
             args.publish.clone()
         },
         publish_limit_per_source: args.publish_limit_per_source,
-        map: Vec::new(),
+        // This run's read-only maps, which the pre-start key holds by guest path only: the
+        // clone serves each from this run's directory. A read-write map's host path is in
+        // the key, so the snapshot's is this run's.
+        map: read_only_maps(&args.map),
         ipv6_prefix: launch_ipv6_prefix(args),
         ipv6_address: args.ipv6_address,
         // This run's HOST_IPV6, which the snapshot key leaves out: the restored guest
@@ -1109,7 +1201,7 @@ fn snapshot_restore_args(
         startup_snapshot_base_key: startup_snapshot_base_key.filter(|_| args.gpu.is_empty()),
         cpu: Some(args.cpu),
         label: args.label.clone(),
-        mem: Some(args.mem),
+        mem: Some(args.mem_mib()),
         balloon: args.balloon,
         firecracker_bin,
         firecracker_args,
@@ -1121,6 +1213,7 @@ fn snapshot_restore_args(
         // mode may be another run's (neither is in the cache key). No mode is the
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
+        write_set_probe: false,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's
         // recorded check may be another run's (#953), and the timeout is in no key.
@@ -1158,17 +1251,22 @@ enum RestoreFault {
 /// - "image disk build changed" is `verify_image_disk_identity`'s marker: the snapshot names a
 ///   disk build that no longer exists at that path. "snapshot pmem image changed" is
 ///   `check_snapshot_pmem_images`', for the same reason: Firecracker reopens the recorded path.
+/// - `CH_SNAPSHOT_OF_ANOTHER_BUILD` is a Cloud Hypervisor restore refusing a snapshot another
+///   build wrote. The cache key holds the binary's path, which names the commit for the
+///   configured build but not for a binary given by `FCVM_CLOUD_HYPERVISOR_BIN` or found on
+///   PATH and replaced in place.
 const UNUSABLE_SNAPSHOT_MARKERS: &[&str] = &[
-    "Failed to load snapshot state from file",
-    "Invalid data version",
-    "An error occurred during bitcode serialization",
-    "Invalid snapshot state",
-    "Unknown Network Device",
-    "Unknown Vsock Device",
-    "Unknown Block Device",
-    "frequency not present in the given snapshot",
+    error_text::STATE_FILE_UNREADABLE,
+    error_text::INVALID_DATA_VERSION,
+    error_text::STATE_DOES_NOT_DECODE,
+    error_text::INVALID_SNAPSHOT_STATE,
+    error_text::UNKNOWN_NETWORK_DEVICE,
+    error_text::UNKNOWN_VSOCK_DEVICE,
+    error_text::UNKNOWN_BLOCK_DEVICE,
+    error_text::NO_TSC_FREQUENCY,
     "image disk build changed",
     "snapshot pmem image changed",
+    crate::commands::common::CH_SNAPSHOT_OF_ANOTHER_BUILD,
 ];
 
 /// Classify a failed restore of a cached snapshot.
@@ -1193,7 +1291,7 @@ fn classify_restore_failure(err: &anyhow::Error) -> RestoreFault {
     {
         return RestoreFault::UnusableSnapshot;
     }
-    if rendered.contains("Load snapshot error") {
+    if rendered.contains(error_text::LOAD_SNAPSHOT_ERROR) {
         return RestoreFault::LoadFailed;
     }
     RestoreFault::Other
@@ -1256,21 +1354,22 @@ async fn invalidate_unusable_snapshot(
 
 /// Best-effort removal of host state persisted during a failed `prepare_vm`.
 ///
-/// `prepare_vm` creates the per-VM data directory and (for rootless and routed modes
-/// with published ports) persists the VM state file with an allocated loopback IP
-/// before the VM is fully set up. When setup fails partway, remove both so failed
-/// runs don't leave phantom `fcvm ls` entries, allocated loopback IPs, or per-VM
-/// disk directories behind.
+/// `prepare_vm` creates the VM's runtime directory (`data_dir`) and disk directory
+/// (`disk_dir`) and (for rootless and routed modes with published ports) persists the VM
+/// state file with an allocated loopback IP before the VM is fully set up. When setup
+/// fails partway, remove them so failed runs don't leave phantom `fcvm ls` entries,
+/// allocated loopback IPs, or per-VM directories behind.
 pub(crate) async fn cleanup_failed_prepare(
     state_manager: &StateManager,
     vm_id: &str,
     data_dir: &std::path::Path,
+    disk_dir: &std::path::Path,
 ) {
     if let Err(e) = state_manager.delete_state(vm_id).await {
         warn!(vm_id = %vm_id, error = %e, "failed to delete VM state after setup error");
     }
-    if let Err(e) = tokio::fs::remove_dir_all(data_dir).await {
-        warn!(vm_id = %vm_id, error = %e, "failed to remove VM data directory after setup error");
+    if let Err(e) = crate::commands::common::remove_vm_dirs(data_dir, disk_dir).await {
+        warn!(vm_id = %vm_id, error = %format!("{e:#}"), "failed to remove VM directories after setup error");
     }
     if let Err(e) = crate::reclaim::complete(vm_id).await {
         warn!(vm_id = %vm_id, error = %format!("{e:#}"), "failed to reclaim the VM's resources after setup error");
@@ -1279,7 +1378,7 @@ pub(crate) async fn cleanup_failed_prepare(
 
 /// End the owner of a launch that a cache hit served, which made nothing of its own
 /// beyond what its record lists. A failure here does not fail the run that already
-/// finished: what remains stays recorded for the next launch.
+/// finished: what remains stays recorded for the next sweep.
 async fn complete_unused_owner(owner: crate::reclaim::Owner) {
     if let Err(e) = owner.complete().await {
         warn!(error = %format!("{e:#}"), "resources of a launch served from a snapshot remain");
@@ -1416,11 +1515,9 @@ fn lock_image_cache_entries_for(
         }
         Err(error) => return Err(error).context("creating image cache lock file"),
     };
-    if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+    if lock_file.try_lock().is_err() {
         failpoint::note("lock.wait", lock_path.display());
-        lock_file
-            .lock_exclusive()
-            .context("acquiring image cache lock")?;
+        lock_file.lock().context("acquiring image cache lock")?;
     }
     Ok(lock_file)
 }
@@ -1444,9 +1541,14 @@ async fn export_localhost_image_disk(
 
     // Use content-addressable cache: /mnt/fcvm-btrfs/image-cache/{digest}/
     let image_cache_dir = paths::image_cache_dir();
-    tokio::fs::create_dir_all(&image_cache_dir)
+    if !tokio::fs::metadata(&image_cache_dir)
         .await
-        .context("creating image-cache directory")?;
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        crate::paths::ensure_dir_async(&image_cache_dir)
+            .await
+            .context("creating image-cache directory")?;
+    }
 
     // Lock per-digest to prevent concurrent exports of the same image
     let lock_file = lock_image_cache_entries(&image_cache_dir, &digest)?;
@@ -1499,7 +1601,7 @@ async fn export_localhost_image_disk(
             anyhow::anyhow!("internal: localhost image id was not captured at inspect time")
         })?;
         // A UUID-keyed orphan is never overwritten by the next run, so the temp is
-        // recorded before it exists and a SIGKILLed export leaves it to the next launch
+        // recorded before it exists and a SIGKILLed export leaves it to the next sweep
         // to reclaim (crate::reclaim).
         let temps = image::temp_owner()?;
         temps.record(crate::reclaim::Resource::Temp {
@@ -1650,6 +1752,7 @@ async fn prepare_vm_for_lifecycle(
         firecracker_args: profile_firecracker_args(&args).as_deref(),
         unsupported: None,
         kernel_profile: args.kernel_profile.as_deref(),
+        passthrough_devices: args.gpu.len(),
     })?;
     info!(
         lifecycle = ?lifecycle,
@@ -1664,15 +1767,17 @@ async fn prepare_vm_for_lifecycle(
     validate_vm_name(&args.name).context("invalid VM name")?;
     crate::network::require_routed_for_address(args.network.into(), args.ipv6_address)?;
 
+    args.mem = Some(resolve_mem(args.mem, args.kernel_profile.as_deref())?);
     // Validate hugepages memory alignment (2MB pages require even MiB)
-    if args.hugepages && !args.mem.is_multiple_of(2) {
+    if args.hugepages && !args.mem_mib().is_multiple_of(2) {
         bail!(
             "--mem {} is not divisible by 2: hugepages requires 2MB-aligned memory size",
-            args.mem
+            args.mem_mib()
         );
     }
-    validate_balloon_target(args.balloon, args.mem)?;
+    validate_balloon_target(args.balloon, args.mem_mib())?;
     validate_free_page_reporting(&args)?;
+    validate_drive_queues(&args)?;
     validate_nfs_network(&args)?;
     // Refuse a bad --pmem before the snapshot cache is looked up, so a cache hit
     // and a cold boot refuse it the same way.
@@ -1698,6 +1803,7 @@ async fn prepare_vm_for_lifecycle(
     }
 
     let port_mappings = publish_mappings(&args)?;
+    resolve_image_archive(&mut args, &paths::image_cache_dir())?;
 
     // Parse the volume mappings (HOST:GUEST[:ro]) and refuse a mount point
     // inside a read-only map that does not have it. Done before the kernel,
@@ -1743,7 +1849,7 @@ async fn prepare_vm_for_lifecycle(
         args.cpu = host_cpus;
         info!("Using host CPUs (capped at 32): {}", args.cpu);
     }
-    info!("VM memory: {} MiB", args.mem);
+    info!("VM memory: {} MiB", args.mem_mib());
 
     // Build RuntimeConfig from kernel profile (replaces env var config passing)
     // Uses explicit --kernel-profile if given, otherwise falls back to "default" profile
@@ -1846,6 +1952,11 @@ async fn prepare_vm_for_lifecycle(
     // NOT require the original host image tag to still exist (or re-export it).
     let (image_identifier, localhost_image_id) = if args.rootfs_override.is_some() {
         (args.image.clone(), None)
+    } else if let Some(disk) = &args.image_disk_override {
+        // `resolve_image_archive` named the disk after its bytes.
+        let digest = disk.file_name().and_then(image_disk_name_digest);
+        let digest = digest.with_context(|| format!("{} is no image disk", disk.display()))?;
+        (digest.to_string(), None)
     } else {
         let image_ref = get_image_cache_ref(&args.image).await?;
         (image_ref.cache_key, image_ref.image_id)
@@ -1956,17 +2067,21 @@ async fn prepare_vm_for_lifecycle(
     let boot_inputs = GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config);
 
     // What VMs of processes killed without teardown left on the host goes first.
-    crate::reclaim::reclaim_abandoned().await;
+    crate::reclaim::reclaim_abandoned_if_due().await;
     // Generated before the snapshot key so the staging path of a read-only --disk-dir
-    // is in this VM's data directory, which teardown removes.
+    // is in this VM's disk directory, which teardown removes.
     let vm_id = generate_vm_id();
     let vm_name = args.name.clone();
-    // The data directory outlives this process unless teardown removes it, so it is
-    // recorded before anything creates it, and a SIGKILLed run leaves it to the next
+    // The VM's directories outlive this process unless teardown removes them, so they are
+    // recorded before anything creates them, and a SIGKILLed run leaves them to the next
     // launch to reclaim (crate::reclaim).
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
+    let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;
+    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
     reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: paths::vm_runtime_dir(&vm_id),
+        path: vm_dirs.runtime.clone(),
+    })?;
+    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
+        path: vm_dirs.disk.clone(),
     })?;
 
     // Resolve the extra disks for the snapshot key ONCE: the key carries each read-only
@@ -1977,7 +2092,11 @@ async fn prepare_vm_for_lifecycle(
     // file identity. Without the snapshot cache nothing is keyed or staged.
     let mut disk_dir_staging = None;
     if !no_snapshot && (!args.disk.is_empty() || !args.disk_dir.is_empty()) {
-        let root = paths::vm_runtime_dir(&vm_id).join("disk-dir-staging");
+        // The disk directory first, through the helper that makes its bucket with
+        // vm-disks' owner and mode: the staging below would otherwise make the bucket
+        // itself, with this process's owner and umask (root's, in a user's store).
+        paths::create_vm_disk_dir(&vm_id).await?;
+        let root = vm_dirs.disk.join("disk-dir-staging");
         let (disk, disk_dir) = (args.disk.clone(), args.disk_dir.clone());
         let (staging, resolved) = tokio::task::spawn_blocking(move || {
             crate::storage::disk_dir::DiskDirStaging::resolve(&root, &disk, &disk_dir)
@@ -2089,7 +2208,30 @@ async fn prepare_vm_for_lifecycle(
         }
 
         // Check for pre-start snapshot (container loaded but not initialized)
-        if restores_pre_start(&lifecycle) && check_podman_snapshot(&key).await.is_some() {
+        let pre_start = if restores_pre_start(&lifecycle) {
+            check_podman_snapshot(&key).await
+        } else {
+            None
+        };
+        // The pre-start key holds a read-only map by its guest path, and a hit serves it from
+        // this run's directory. If that directory lacks a file the snapshot's guest holds,
+        // the restore would answer EIO for it, so this run boots cold and takes no snapshot;
+        // the snapshot under the key stays (#2239).
+        let unservable = match &pre_start {
+            Some(snapshot) => snapshot
+                .memory_path
+                .parent()
+                .map(|generation| {
+                    super::snapshot::moved_volumes_missing_paths(
+                        &snapshot.metadata.volumes,
+                        &read_only_maps(&args.map),
+                        generation,
+                    )
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if pre_start.is_some() && unservable.is_empty() {
             info!(
                 snapshot_key = %key,
                 image = %args.image,
@@ -2113,7 +2255,7 @@ async fn prepare_vm_for_lifecycle(
                 // The startup snapshot of a restored VM is a diff on this pre-start snapshot.
                 target.free_at_start = check_snapshot_space_before_boot(
                     "podman prepare's startup snapshot",
-                    args.mem,
+                    args.mem_mib(),
                     true,
                     Some(target),
                 )
@@ -2145,37 +2287,62 @@ async fn prepare_vm_for_lifecycle(
             }
         }
 
-        info!(
-            snapshot_key = %key,
-            image = %args.image,
-            startup_snapshot_key = %startup_key,
-            "Snapshot miss, will create snapshot after image load"
-        );
-        failpoint::hit_async("cache.miss").await;
-        // A cold boot's first snapshot is a full one. A prepare fails without its startup
-        // snapshot and a --gpu run without its pre-start snapshot, so both are refused here
-        // when it cannot fit. Any other run only skips caching when its snapshot is refused.
-        if let Some(target) = prepare_target.as_mut() {
-            target.free_at_start = check_snapshot_space_before_boot(
-                "podman prepare's startup snapshot",
-                args.mem,
-                false,
-                Some(target),
-            )
-            .await?;
-        } else if !args.gpu.is_empty() {
-            check_snapshot_space_before_boot(
-                "the pre-start snapshot that --gpu restores with its devices attached",
-                args.mem,
-                false,
-                None,
-            )
-            .await?;
+        if let Some((volume, path)) = unservable.first() {
+            // A prepare is a snapshot, and a --gpu run restores its devices from one: neither
+            // can boot cold without it.
+            if lifecycle.is_prepare() || !args.gpu.is_empty() {
+                bail!(
+                    "the pre-start snapshot {key}'s guest holds {volume}/{path}, which this \
+                     run's read-only map of {volume} lacks; map a directory that holds it"
+                );
+            }
+            info!(
+                snapshot_key = %key,
+                volume = %volume,
+                path = %path,
+                missing = unservable.len(),
+                "the pre-start snapshot's guest holds a file this run's read-only map lacks; \
+                 booting cold and taking no snapshot"
+            );
+            on_disk_dir_staging(&mut disk_dir_staging, |s| s.stage()).await?;
         }
-        // The cold boot builds each read-only --disk-dir image from a private copy, and
-        // refuses one whose content is no longer what the key names.
-        on_disk_dir_staging(&mut disk_dir_staging, |s| s.stage()).await?;
-        (Some(config), Some(key), Some(startup_base), prepare_target)
+        if unservable.is_empty() {
+            info!(
+                snapshot_key = %key,
+                image = %args.image,
+                startup_snapshot_key = %startup_key,
+                "Snapshot miss, will create snapshot after image load"
+            );
+            failpoint::hit_async("cache.miss").await;
+            // A cold boot's first snapshot is a full one. A prepare fails without its startup
+            // snapshot and a --gpu run without its pre-start snapshot, so both are refused here
+            // when it cannot fit. Any other run only skips caching when its snapshot is refused.
+            if let Some(target) = prepare_target.as_mut() {
+                target.free_at_start = check_snapshot_space_before_boot(
+                    "podman prepare's startup snapshot",
+                    args.mem_mib(),
+                    false,
+                    Some(target),
+                )
+                .await?;
+            } else if !args.gpu.is_empty() {
+                check_snapshot_space_before_boot(
+                    "the pre-start snapshot that --gpu restores with its devices attached",
+                    args.mem_mib(),
+                    false,
+                    None,
+                )
+                .await?;
+            }
+            // The cold boot builds each read-only --disk-dir image from a private copy, and
+            // refuses one whose content is no longer what the key names.
+            on_disk_dir_staging(&mut disk_dir_staging, |s| s.stage()).await?;
+        }
+        if unservable.is_empty() {
+            (Some(config), Some(key), Some(startup_base), prepare_target)
+        } else {
+            (None, None, None, None)
+        }
     } else {
         if std::env::var("FCVM_NO_SNAPSHOT")
             .map(|v| !v.is_empty())
@@ -2212,8 +2379,10 @@ async fn prepare_vm_for_lifecycle(
     // the cause (observed as "VolumeServer failed to signal ready: channel
     // closed"), so refuse it here where the path can still be named.
     paths::check_socket_path_budget(&vm_id)?;
-    let data_dir = paths::vm_runtime_dir(&vm_id);
-    tokio::fs::create_dir_all(&data_dir)
+    let paths::VmDirs {
+        runtime: data_dir,
+        disk: disk_dir,
+    } = paths::create_vm_runtime_dir(&vm_id)
         .await
         .context("creating VM data directory")?;
 
@@ -2227,7 +2396,7 @@ async fn prepare_vm_for_lifecycle(
     // Create VM state
     // Note: env vars are NOT stored in state (they may contain secrets and state is world-readable)
     // Instead, env is passed directly to MMDS at VM start time
-    let mut vm_state = VmState::new(vm_id.clone(), args.image.clone(), args.cpu, args.mem);
+    let mut vm_state = VmState::new(vm_id.clone(), args.image.clone(), args.cpu, args.mem_mib());
     vm_state.name = Some(vm_name.clone());
     vm_state.confinement = decision.confinement().cloned();
     vm_state.config.volumes = args.map.clone();
@@ -2241,6 +2410,7 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.hugepages = args.hugepages;
     vm_state.config.balloon_mib = args.balloon;
     vm_state.config.balloon_free_page_reporting = args.free_page_reporting;
+    vm_state.config.drive_queues = args.several_drive_queues();
     vm_state.config.portable_volumes = args.portable_volumes;
     vm_state.config.port_mappings = port_mappings.clone();
     vm_state.config.published_guest_ports = Some(crate::network::GuestPort::of(&port_mappings));
@@ -2294,15 +2464,41 @@ async fn prepare_vm_for_lifecycle(
         );
     }
 
+    // A VM that publishes ports on a loopback address of its own leases the address
+    // before its first state is written, so that state carries it and no state of the VM
+    // is ever listed without the address its ports are on.
+    let leases_loopback_ip = match args.network {
+        NetworkMode::Rootless => true,
+        NetworkMode::Routed => RoutedNetwork::mappings_need_loopback_ip(&port_mappings),
+        NetworkMode::Bridged => false,
+    };
+    let loopback_lease = if leases_loopback_ip {
+        Some(
+            state_manager
+                .lease_loopback_ip_for_claim(&mut vm_state)
+                .context("allocating loopback IP")?,
+        )
+    } else {
+        None
+    };
+
     // The VM's first state is written here, under its name, and refused when a live
-    // VM already has that name. Every error from here on removes the state again.
+    // VM already has that name. Every error from here on removes the state again. It
+    // records the VM's runtime directory from the start: every reader of a running VM's
+    // directory (exec, health, the memory server's failure note) takes it from there.
+    vm_state.config.vm_runtime_dir = Some(data_dir.clone());
+    vm_state.config.vm_disk_dir = Some(disk_dir.clone());
     if let Err(e) = state_manager
         .claim_name(&mut vm_state)
         .await
         .context("claiming the VM name")
     {
-        cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+        cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
         return Err(e);
+    }
+    // The state holds the address now, and gives it back when it is deleted.
+    if let Some(lease) = loopback_lease {
+        lease.keep();
     }
 
     // Bridged and routed re-derive this from the namespace they reserve (see
@@ -2351,31 +2547,35 @@ async fn prepare_vm_for_lifecycle(
                 net.preflight_check()
                     .context("routed mode preflight check failed")?;
                 if net.needs_loopback_ip() {
-                    let loopback_ip = state_manager
-                        .allocate_loopback_ip(&mut vm_state)
-                        .await
-                        .context("allocating loopback IP for routed mode")?;
+                    let loopback_ip = vm_state.config.network.loopback_ip.clone().context(
+                        "a routed VM with a port on its loopback address has no address \
+                         leased before its name claim",
+                    )?;
                     net = net.with_loopback_ip(loopback_ip);
                 }
                 Box::new(net)
             }
             NetworkMode::Rootless => {
-                // For rootless mode, allocate loopback IP atomically with state persistence
-                // This prevents race conditions when starting multiple VMs concurrently
-                let loopback_ip = state_manager
-                    .allocate_loopback_ip(&mut vm_state)
-                    .await
-                    .context("allocating loopback IP")?;
+                // Leased before the name claim, whose state write carries it.
+                let loopback_ip = vm_state.config.network.loopback_ip.clone().context(
+                    "a rootless VM has no loopback address leased before its name claim",
+                )?;
 
                 // --dns reaches pasta as well as the guest: naming the pasta
                 // gateway as the resolver means "the service on host
                 // 127.0.0.1:53", and pasta must be told not to claim port 53 for
                 // the host's own resolver instead (see resolver_is_pasta_gateway).
-                Box::new(
+                let net =
                     PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                         .with_loopback_ip(loopback_ip)
-                        .with_dns_server(args.dns.clone()),
-                )
+                        .with_dns_server(args.dns.clone())
+                        .with_publish_limit_per_source(
+                            args.publish_limit_per_source.map(|n| n as usize),
+                        );
+                Box::new(match args.rootless_stack {
+                    crate::cli::RootlessStack::Pasta => net,
+                    crate::cli::RootlessStack::Tun => net.with_tun_stack(),
+                })
             }
         };
         Ok(network)
@@ -2384,7 +2584,7 @@ async fn prepare_vm_for_lifecycle(
     let mut network = match network {
         Ok(network) => network,
         Err(e) => {
-            cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+            cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
             return Err(e);
         }
     };
@@ -2401,7 +2601,7 @@ async fn prepare_vm_for_lifecycle(
                     cleanup_err
                 );
             }
-            cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+            cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
             return Err(e);
         }
     };
@@ -2427,7 +2627,7 @@ async fn prepare_vm_for_lifecycle(
             let absolute_dir = socket_path
                 .parent()
                 .expect("a custom vsock socket path always has a parent");
-            tokio::fs::create_dir_all(absolute_dir)
+            crate::paths::ensure_dir_async(absolute_dir)
                 .await
                 .with_context(|| format!("creating vsock dir: {:?}", absolute_dir))?;
             Ok(socket_path)
@@ -2442,7 +2642,7 @@ async fn prepare_vm_for_lifecycle(
                         cleanup_err
                     );
                 }
-                cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+                cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
                 return Err(e);
             }
         }
@@ -2490,7 +2690,7 @@ async fn prepare_vm_for_lifecycle(
                     cleanup_err
                 );
             }
-            cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+            cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
             return Err(e);
         }
     };
@@ -2608,7 +2808,7 @@ async fn prepare_vm_for_lifecycle(
     // Subscribed before the output listener starts, so no line is sent before there is a receiver.
     let container_log = lifecycle
         .is_prepare()
-        .then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &data_dir));
+        .then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
 
     // For non-TTY mode, use async output listener
     let output_reconnect = Arc::new(tokio::sync::Notify::new());
@@ -2662,7 +2862,8 @@ async fn prepare_vm_for_lifecycle(
             decision: decision.clone(),
             args: &args,
             vm_id: &vm_id,
-            data_dir: &data_dir,
+            disk_dir: &disk_dir,
+            runtime_dir: &data_dir,
             base_rootfs: &base_rootfs,
             socket_path: &socket_path,
             kernel_path: &kernel_path,
@@ -2733,7 +2934,7 @@ async fn prepare_vm_for_lifecycle(
         }
 
         // Remove the persisted state file and per-VM data directory
-        cleanup_failed_prepare(&state_manager, &vm_id, &data_dir).await;
+        cleanup_failed_prepare(&state_manager, &vm_id, &data_dir, &disk_dir).await;
         return Err(e);
     }
 
@@ -2754,7 +2955,7 @@ async fn prepare_vm_for_lifecycle(
         startup_tx,
     );
 
-    let disk_path = data_dir.join("disks/rootfs.raw");
+    let disk_path = disk_dir.join("disks/rootfs.raw");
 
     Ok(VmPreparation::Active(Box::new(VmContext {
         restore_from_cache: None,
@@ -2762,6 +2963,7 @@ async fn prepare_vm_for_lifecycle(
         vm_id,
         vm_name,
         data_dir,
+        disk_dir,
         vm_manager,
         holder_child,
         bootplan_handle,
@@ -3110,7 +3312,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
             _ = watchdog.expired() => {
                 warn!(
                     deadline_s = GUEST_POWEROFF_DEADLINE.as_secs(),
-                    log = %ctx.data_dir.join("firecracker.log").display(),
+                    log = ?ctx.vm_manager.vmm_log_path(),
                     "the guest did not power off after the container exited; killing the VMM and reporting the container's exit code"
                 );
                 watchdog
@@ -3243,7 +3445,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                         &ctx.args,
                         &ctx.network_config,
                         &mut ctx.vm_state,
-                        &ctx.data_dir,
+                        &ctx.disk_dir,
                         &ctx.vm_id,
                         &volume_mappings,
                         None,
@@ -3866,6 +4068,7 @@ pub async fn cleanup_vm_context(mut ctx: VmContext) {
             volume_server_handles: ctx.volume_servers.handles,
             volume_tables: ctx.volume_servers.tables,
             data_dir: ctx.data_dir,
+            disk_dir: ctx.disk_dir,
             health_cancel_token: Some(ctx.health_cancel_token),
             health_monitor_handle: Some(ctx.health_monitor_handle),
             output_listener_handle: ctx.output_handle,
@@ -3912,6 +4115,7 @@ async fn cleanup_vm_context_verified(mut ctx: VmContext) -> Result<()> {
             volume_server_handles: ctx.volume_servers.handles,
             volume_tables: ctx.volume_servers.tables,
             data_dir: ctx.data_dir,
+            disk_dir: ctx.disk_dir,
             health_cancel_token: Some(ctx.health_cancel_token),
             health_monitor_handle: Some(ctx.health_monitor_handle),
             output_listener_handle: ctx.output_handle,
@@ -4078,6 +4282,7 @@ pub async fn cmd_podman_prepare(args: crate::cli::PrepareArgs) -> Result<()> {
     let recording = Recording {
         timeout: ready_timeout,
         confine: args.run.confine,
+        rootless_stack: args.run.rootless_stack,
     };
     let lifecycle = PodmanLifecycle::Prepare(PrepareOptions {
         tag: args.tag,
@@ -4146,10 +4351,16 @@ struct Recording {
     timeout: std::time::Duration,
     /// The prepare's --confine, which the clone, another VMM start, asks for too.
     confine: bool,
+    /// The prepare's --rootless-stack, which the clone restores under too.
+    rootless_stack: crate::cli::RootlessStack,
 }
 
 async fn record_working_set(snapshot_key: &str, recording: &Recording, cancel: &CancellationToken) {
-    let Recording { timeout, confine } = *recording;
+    let Recording {
+        timeout,
+        confine,
+        rootless_stack,
+    } = *recording;
     let snapshot_dir = paths::snapshot_dir().join(snapshot_key);
     if recorded_pages(&snapshot_dir) > 0 {
         info!(
@@ -4159,7 +4370,7 @@ async fn record_working_set(snapshot_key: &str, recording: &Recording, cancel: &
         return;
     }
     let started = std::time::Instant::now();
-    match recording_restore(snapshot_key, timeout, confine, cancel).await {
+    match recording_restore(snapshot_key, timeout, confine, rootless_stack, cancel).await {
         Ok(()) if recorded_pages(&snapshot_dir) > 0 => info!(
             snapshot_key,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -4186,10 +4397,17 @@ async fn recording_restore(
     snapshot_key: &str,
     timeout: std::time::Duration,
     confine: bool,
+    rootless_stack: crate::cli::RootlessStack,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let exe = std::env::current_exe().context("locating the fcvm binary")?;
-    let mut command = recording_restore_command(&exe, snapshot_key, &recording_vm_name(), confine);
+    let mut command = recording_restore_command(
+        &exe,
+        snapshot_key,
+        &recording_vm_name(),
+        confine,
+        rootless_stack,
+    );
     run_recording(&mut command, timeout, cancel).await
 }
 
@@ -4210,9 +4428,9 @@ fn recording_vm_name() -> String {
     format!("record-{}", std::process::id())
 }
 
-/// Run the recording restore to its end, or stop it when `timeout` passes or the prepare is
+/// Run a recording restore to its end, or stop it when `timeout` passes or the caller is
 /// cancelled: SIGTERM, so the clone tears down, then SIGKILL after 10 s.
-async fn run_recording(
+pub(crate) async fn run_recording(
     command: &mut tokio::process::Command,
     timeout: std::time::Duration,
     cancel: &CancellationToken,
@@ -4245,6 +4463,29 @@ fn recording_restore_command(
     snapshot_key: &str,
     name: &str,
     confine: bool,
+    rootless_stack: crate::cli::RootlessStack,
+) -> tokio::process::Command {
+    let stack = match rootless_stack {
+        crate::cli::RootlessStack::Pasta => "pasta",
+        crate::cli::RootlessStack::Tun => "tun",
+    };
+    let mut command = restore_probe_command(exe, snapshot_key, name);
+    command
+        .args(["--rootless-stack", stack])
+        .args(["--exec", "true"])
+        .args(confine.then_some("--confine"))
+        .env("FCVM_FORCE_UFFD", "1");
+    command
+}
+
+/// `fcvm snapshot run --snapshot <key> --name <name>` of the binary `exe`, run for a create or
+/// a prepare that restores its own snapshot once (a working-set or write-set recording): stdin
+/// and stdout closed, so the caller's own record stays alone on its stdout, and killed when
+/// this process exits or drops the child.
+pub(crate) fn restore_probe_command(
+    exe: &std::path::Path,
+    snapshot_key: &str,
+    name: &str,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(exe);
     command
@@ -4256,11 +4497,12 @@ fn recording_restore_command(
             "--name",
             name,
         ])
-        .args(["--exec", "true"])
-        .args(confine.then_some("--confine"))
-        .env("FCVM_FORCE_UFFD", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
+        // The create and the prepare read back the unkeyed working set, which is the one
+        // `--inherit-working-set`, export and import carry, so the restore records into it
+        // whatever key the caller's environment names.
+        .env_remove(crate::uffd::WORKING_SET_KEY_ENV)
         .kill_on_drop(true);
     // SAFETY: getpid() before the fork; in the child only async-signal-safe calls (prctl,
     // getppid) run before exec.
@@ -4338,11 +4580,17 @@ mod tests {
     #[test]
     fn a_confined_prepare_records_with_a_confined_clone() {
         let args = |confine| -> Vec<String> {
-            recording_restore_command(Path::new("/bin/fcvm"), "snap", "record-1-snap", confine)
-                .as_std()
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect()
+            recording_restore_command(
+                Path::new("/bin/fcvm"),
+                "snap",
+                "record-1-snap",
+                confine,
+                crate::cli::RootlessStack::Pasta,
+            )
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
         };
         assert_eq!(args(true).last().map(String::as_str), Some("--confine"));
         assert!(!args(false).iter().any(|a| a == "--confine"));
@@ -4358,14 +4606,50 @@ mod tests {
         );
     }
 
+    /// A prepare's working-set recording clone restores under the prepare's rootless stack,
+    /// whether --rootless-stack or FCVM_ROOTLESS_STACK chose it.
+    #[test]
+    fn the_recording_clone_restores_under_the_prepares_rootless_stack() {
+        for (stack, name) in [
+            (crate::cli::RootlessStack::Pasta, "pasta"),
+            (crate::cli::RootlessStack::Tun, "tun"),
+        ] {
+            let command = recording_restore_command(
+                Path::new("/bin/fcvm"),
+                "snap",
+                "record-1-snap",
+                false,
+                stack,
+            );
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.windows(2).any(|w| w == ["--rootless-stack", name]),
+                "{args:?}"
+            );
+        }
+        let source = include_str!("mod.rs");
+        let prepare = &source[source.find("pub async fn cmd_podman_prepare(").unwrap()..];
+        let prepare = &prepare[..prepare.find("\n}\n").unwrap()];
+        assert!(prepare.contains("rootless_stack: args.run.rootless_stack,"));
+    }
+
     /// The recording restore is `snapshot run --snapshot <key> --exec true` of this binary
     /// through a memory server, with its stdout discarded, and a prepare runs it before it
     /// publishes, on a cache hit and after a cold or restored boot alike, unless told not
     /// to (#955).
     #[test]
     fn a_prepare_records_its_snapshots_working_set_before_it_publishes() {
-        let command =
-            recording_restore_command(Path::new("/bin/fcvm"), "snap", "record-1-snap", false);
+        let command = recording_restore_command(
+            Path::new("/bin/fcvm"),
+            "snap",
+            "record-1-snap",
+            false,
+            crate::cli::RootlessStack::Pasta,
+        );
         let std = command.as_std();
         let args: Vec<_> = std
             .get_args()
@@ -4380,6 +4664,8 @@ mod tests {
                 "snap",
                 "--name",
                 "record-1-snap",
+                "--rootless-stack",
+                "pasta",
                 "--exec",
                 "true"
             ]
@@ -4460,7 +4746,10 @@ mod tests {
         std::fs::write(snapshot.join("memory.bin"), vec![0u8; 64 * 4096]).unwrap();
         std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
         std::fs::write(
-            crate::uffd::WorkingSetStore::path_for(&snapshot.join("memory.bin")),
+            crate::uffd::WorkingSetStore::path_for(
+                &snapshot.join("memory.bin"),
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            ),
             b"not a working set",
         )
         .unwrap();
@@ -4511,11 +4800,74 @@ mod tests {
             .any(|p| p.ends_with("memory.bin.working-set.tmp")));
     }
 
+    /// The restore a create or a prepare runs to record its snapshot reads back the unkeyed
+    /// working set, so it records into that set whatever key the caller's environment names.
+    #[test]
+    fn a_restore_probe_records_the_unkeyed_working_set() {
+        let command = restore_probe_command(std::path::Path::new("fcvm"), "example", "probe");
+        assert!(
+            command.as_std().get_envs().any(|(name, value)| {
+                name == crate::uffd::WORKING_SET_KEY_ENV && value.is_none()
+            }),
+            "the probe passes {} through",
+            crate::uffd::WORKING_SET_KEY_ENV
+        );
+    }
+
+    /// An image given as a file is attached from the image cache, under the name its archive
+    /// gives it, and podman on the host is asked for nothing. The cache's name for it is the
+    /// digest of the attached bytes, which is the snapshot key's too, so a snapshot of one image
+    /// never answers for another at the same path, and `snapshot export` accepts the disk.
+    #[test]
+    fn a_docker_archive_is_attached_from_the_image_cache_without_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, cache) = (dir.path().join("image.tar"), dir.path().join("cache"));
+        let mut disks = vec![];
+        for tag in ["localhost/player:fleet", "example.com/player:1"] {
+            crate::image_archive::tests::tagged(&path, tag);
+            let mut args = test_args();
+            args.image = format!("docker-archive:{}", path.display());
+            resolve_image_archive(&mut args, &cache).unwrap();
+            assert_eq!(args.image, tag);
+            assert_eq!(
+                resolve_image_mode(&args),
+                crate::firecracker::ImageMode::Archive
+            );
+            assert!(attaches_image_disk(&args) && !exports_localhost_image(&args));
+            let disk = args.image_disk_override.unwrap();
+            let key = crate::commands::snapshot_export::image_of_disk(&cache, &disk, false);
+            let digest = crate::utils::image_disk_digest(&disk).unwrap();
+            assert_eq!(format!("sha256:{}", key.unwrap()), digest);
+            assert_eq!(std::fs::read(&disk).unwrap(), std::fs::read(&path).unwrap());
+            disks.push(disk);
+        }
+        assert!(disks[0] != disks[1] && disks[0].exists());
+
+        let mut args = test_args();
+        args.image = format!("docker-archive:{}", path.display());
+        args.image_mode = Some(crate::cli::ImageMode::Overlay);
+        let refused = resolve_image_archive(&mut args, &cache).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("--image-mode overlay"), "{refused}");
+    }
+
+    /// The launch takes the image from the archive before it asks podman for a cache key.
+    #[test]
+    fn a_docker_archive_answers_before_podman_is_asked() {
+        let source = include_str!("mod.rs");
+        let body = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
+        let resolved = body.find("resolve_image_archive(&mut args,").unwrap();
+        let named = body.find("and_then(image_disk_name_digest)").unwrap();
+        let podman = body.find("get_image_cache_ref(&args.image)").unwrap();
+        let volumes = body.find("attaches_image_disk(&args)").unwrap();
+        assert!(resolved < volumes && resolved < named && named < podman);
+    }
+
     fn test_args() -> RunArgs {
         RunArgs {
             name: "test".to_string(),
             cpu: 2,
-            mem: 2048,
+            mem: Some(2048),
             rootfs_size: "10G".to_string(),
             map: vec![],
             disk: vec![],
@@ -4529,7 +4881,9 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
+            drive_queues: 1,
             network: NetworkMode::Rootless,
+            rootless_stack: crate::cli::RootlessStack::Pasta,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
             health_check: None,
             startup_snapshot: false,
@@ -4672,6 +5026,21 @@ mod tests {
         let gpu = snapshot_restore_args(&args, "k", Some("k".to_string()), (None, None));
         assert_eq!(gpu.startup_snapshot_base_key, None);
         assert_eq!(gpu.gpu, ["0000:01:00.0"]);
+    }
+
+    /// A pre-start snapshot is shared by runs that map one guest path read-only from
+    /// different host directories (its key holds no read-only host path, #2239), so a hit
+    /// serves each read-only map from this run's own directory, through `snapshot run --map`.
+    /// A read-write map is not moved: its host path is in the key, so it is the snapshot's.
+    #[test]
+    fn a_pre_start_hit_serves_the_runs_own_read_only_maps() {
+        let mut args = test_args();
+        args.map = vec![
+            "/run/b/cfg:/root/.config/fcvm:ro".to_string(),
+            "/data:/data".to_string(),
+        ];
+        let restore = snapshot_restore_args(&args, "k", Some("k".to_string()), (None, None));
+        assert_eq!(restore.map, ["/run/b/cfg:/root/.config/fcvm:ro"]);
     }
 
     /// A cache hit restores through `snapshot run`, where a clone chooses where it
@@ -4851,10 +5220,11 @@ mod tests {
         );
     }
 
-    /// #1183: a launch records its runtime directory with its owner before anything in
-    /// it exists (the --disk-dir staging, then the directory itself), and reclaims what
-    /// killed launches left before it records anything. A launch killed in between
-    /// leaves the directory to the next launch only if the record comes first.
+    /// #1183: a launch records its runtime directory and its disk directory with its owner
+    /// before anything in them exists (the --disk-dir staging, then the directories
+    /// themselves), and reclaims what killed launches left before it records anything. A
+    /// launch killed in between leaves the directories to the next sweep only if the
+    /// records come first.
     #[test]
     fn a_launch_records_its_runtime_dir_before_creating_it() {
         let source = include_str!("mod.rs");
@@ -4865,18 +5235,28 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("prepare_vm_for_lifecycle has no {needle:?}"))
         };
-        let reclaimed = at("crate::reclaim::reclaim_abandoned().await");
-        let owned = at("crate::reclaim::Owner::begin(&vm_id)?");
-        let recorded = at("crate::reclaim::Resource::RuntimeDir {");
+        let reclaimed = at("crate::reclaim::reclaim_abandoned_if_due().await");
+        let owned = at("crate::reclaim::Owner::begin_vm(&vm_id)?");
+        let recorded = at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.runtime");
+        let recorded_disk =
+            at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.disk");
         let staged = at("DiskDirStaging::resolve(");
-        let created = at("tokio::fs::create_dir_all(&data_dir)");
+        let disk_created = at("paths::create_vm_disk_dir(&vm_id)");
+        let created = at("paths::create_vm_runtime_dir(&vm_id)");
         assert!(
-            reclaimed < owned && owned < recorded,
+            reclaimed < owned && owned < recorded && owned < recorded_disk,
             "the launch must reclaim, then begin its owner, then record"
         );
+        for record in [recorded, recorded_disk] {
+            assert!(
+                record < staged && record < disk_created && record < created,
+                "a VM directory is created before it is recorded"
+            );
+        }
         assert!(
-            recorded < staged && recorded < created,
-            "the runtime directory is created before it is recorded"
+            disk_created < staged,
+            "the --disk-dir staging makes the VM's bucket itself, with this process's owner \
+             and umask, unless the disk directory (and its bucket) is made first"
         );
 
         // The same order in a restore.
@@ -4888,14 +5268,45 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("cmd_snapshot_run_inner has no {needle:?}"))
         };
-        let reclaimed = at("crate::reclaim::reclaim_abandoned().await");
-        let owned = at("crate::reclaim::Owner::begin(&vm_id)?");
-        let recorded = at("crate::reclaim::Resource::RuntimeDir {");
-        let created = at("tokio::fs::create_dir_all(&data_dir)");
+        let reclaimed = at("crate::reclaim::reclaim_abandoned_if_due().await");
+        let owned = at("crate::reclaim::Owner::begin_vm(&vm_id)?");
+        let recorded = at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.runtime");
+        let recorded_disk =
+            at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.disk");
+        let created = at("paths::create_vm_runtime_dir(&vm_id)");
         assert!(
-            reclaimed < owned && owned < recorded && recorded < created,
-            "a restore must reclaim, begin its owner and record its runtime directory, in \
-             that order, before creating the directory"
+            reclaimed < owned
+                && owned < recorded
+                && owned < recorded_disk
+                && recorded < created
+                && recorded_disk < created,
+            "a restore must reclaim, begin its owner and record its directories, in that \
+             order, before creating them"
+        );
+    }
+
+    /// A VM leases its loopback address before it claims its name, so no state of it is
+    /// ever written without the address its ports are on. Nothing after the claim leases
+    /// one.
+    #[test]
+    fn a_vm_leases_its_loopback_address_before_its_name_claim() {
+        let source = include_str!("mod.rs");
+        let body = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
+        let lease = body
+            .find(".lease_loopback_ip_for_claim(&mut vm_state)")
+            .expect("podman run leases the VM's loopback address");
+        let claim = body
+            .find(".claim_name(&mut vm_state)")
+            .expect("podman run claims the VM's name");
+        let kept = body.find("lease.keep();").expect("the lease is kept");
+        assert!(lease < claim && claim < kept);
+        let end = claim
+            + body[claim..]
+                .find("\nasync fn ")
+                .unwrap_or(body.len() - claim);
+        assert!(
+            !body[claim..end].contains("allocate_loopback_ip("),
+            "an address leased after the name claim is in no state until the next write"
         );
     }
 
@@ -5495,6 +5906,38 @@ mod tests {
         )));
     }
 
+    /// A nested guest given no `--mem` has room for an inner VM of the default size and
+    /// for what it runs itself, on both architectures (#2490). At the default 1024 MiB its
+    /// kernel OOM-killed an inner VM of the default size that used most of its memory.
+    /// `NESTED_GUEST_OWN_MIB` bounds what the nested guest takes besides the inner VM: in
+    /// `test_nested_default_l2_fills_its_memory_in_a_default_l1` on arm64, a 2048 MiB guest
+    /// whose inner VM's Firecracker held 1023 MiB had 661 MiB available, so the kernel's
+    /// reservation and the guest's own processes took 364 MiB.
+    #[test]
+    fn a_nested_guest_without_mem_has_room_for_a_default_size_inner_vm() {
+        const NESTED_GUEST_OWN_MIB: u32 = 512;
+        use crate::cli::args::DEFAULT_MEM_MIB;
+        let plan: crate::setup::rootfs::Plan =
+            toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
+        for arch in ["arm64", "amd64"] {
+            let nested = &plan.kernel_profiles["nested"][arch];
+            let mem = profile_default_mem(Some(nested));
+            assert!(
+                mem >= DEFAULT_MEM_MIB + NESTED_GUEST_OWN_MIB,
+                "nested.{arch}: a guest with no --mem gets {mem} MiB, under an inner VM's \
+                 {DEFAULT_MEM_MIB} MiB plus its own {NESTED_GUEST_OWN_MIB} MiB"
+            );
+            let default = &plan.kernel_profiles["default"][arch];
+            assert_eq!(profile_default_mem(Some(default)), DEFAULT_MEM_MIB);
+        }
+        assert_eq!(profile_default_mem(None), DEFAULT_MEM_MIB);
+        // --mem wins, and is taken without reading any profile.
+        assert_eq!(
+            resolve_mem(Some(512), Some("no-such-profile")).unwrap(),
+            512
+        );
+    }
+
     /// A balloon target above the guest's memory is refused before the snapshot
     /// cache is looked up, so the run fails the same way on a hit and on a miss.
     /// Firecracker refuses it on both paths, but only once the network and the VMM
@@ -5522,7 +5965,7 @@ mod tests {
             .expect("prepare_vm_for_lifecycle has no end");
         let prepare = &source[start..start + end];
         let checked = prepare
-            .find("validate_balloon_target(args.balloon, args.mem)?;")
+            .find("validate_balloon_target(args.balloon, args.mem_mib())?;")
             .expect("the balloon target is never checked");
         let looked_up = prepare
             .find("check_podman_snapshot(")
@@ -5538,6 +5981,38 @@ mod tests {
             switch_checked < looked_up,
             "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --free-page-reporting"
         );
+        let queues_checked = prepare
+            .find("validate_drive_queues(&args)?;")
+            .expect("--drive-queues is never checked");
+        assert!(
+            queues_checked < looked_up,
+            "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --drive-queues"
+        );
+    }
+
+    /// `--drive-queues` is refused by name where the VM could not have the queues: more than
+    /// its vCPUs, and more than one on Cloud Hypervisor. One queue is every VM's default.
+    #[test]
+    fn more_drive_queues_than_vcpus_are_refused() {
+        let with = |drive_queues, cpu| {
+            let mut args = test_args();
+            args.drive_queues = drive_queues;
+            args.cpu = cpu;
+            args
+        };
+        validate_drive_queues(&with(8, 8)).expect("a queue for each vCPU");
+        validate_drive_queues(&with(1, 1)).expect("the default");
+        let error = validate_drive_queues(&with(8, 4)).unwrap_err().to_string();
+        assert!(
+            error.contains("--drive-queues 8") && error.contains("--cpu 4"),
+            "{error}"
+        );
+        let mut args = with(8, 8);
+        args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
+        let error = validate_drive_queues(&args).unwrap_err().to_string();
+        assert!(error.contains("cloud-hypervisor"), "{error}");
+        args.drive_queues = 1;
+        validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
     }
 
     /// A rootless or routed `--nfs` run is refused before it boots, by name (#1009: they
@@ -7603,9 +8078,16 @@ mod tests {
     async fn test_cleanup_failed_prepare_removes_state_and_data_dir() {
         let temp = tempfile::tempdir().unwrap();
         let state_dir = temp.path().join("state");
-        let data_dir = temp.path().join("vm-data");
+        let data_dir = temp.path().join("vm-runtime");
+        let disk_dir = temp.path().join("vm-disk");
         tokio::fs::create_dir_all(&data_dir).await.unwrap();
-        tokio::fs::write(data_dir.join("firecracker.log"), "log")
+        tokio::fs::write(data_dir.join("container-ready"), "")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(disk_dir.join("disks"))
+            .await
+            .unwrap();
+        tokio::fs::write(disk_dir.join("firecracker.log"), "log")
             .await
             .unwrap();
 
@@ -7620,20 +8102,20 @@ mod tests {
         state_manager.save_state(&vm_state).await.unwrap();
         assert!(state_manager.state_file("vm-test-cleanup").exists());
 
-        cleanup_failed_prepare(&state_manager, "vm-test-cleanup", &data_dir).await;
+        cleanup_failed_prepare(&state_manager, "vm-test-cleanup", &data_dir, &disk_dir).await;
 
         assert!(
             !state_manager.state_file("vm-test-cleanup").exists(),
             "state file should be removed after a failed prepare"
         );
         assert!(
-            !data_dir.exists(),
-            "data dir should be removed after a failed prepare"
+            !data_dir.exists() && !disk_dir.exists(),
+            "both VM directories should be removed after a failed prepare"
         );
 
         // Error paths can run before any state was persisted — calling the helper
         // again with nothing left to remove must not panic.
-        cleanup_failed_prepare(&state_manager, "vm-test-cleanup", &data_dir).await;
+        cleanup_failed_prepare(&state_manager, "vm-test-cleanup", &data_dir, &disk_dir).await;
     }
 
     /// A launch names an image's disk after the key `podman image inspect` gives the image
@@ -7729,11 +8211,13 @@ mod tests {
 
         let other = std::fs::File::open(&lock_path).unwrap();
         assert!(
-            fs2::FileExt::try_lock_exclusive(&other).is_err(),
+            other.try_lock().is_err(),
             "the lock that was returned is not the image's: another holder got it meanwhile"
         );
         drop(lock);
-        fs2::FileExt::try_lock_exclusive(&other).expect("the image's lock, once it was dropped");
+        other
+            .try_lock()
+            .expect("the image's lock, once it was dropped");
     }
 
     /// The lock file is opened in a directory a sudo run hands to its invoker, so a link at
@@ -7828,6 +8312,20 @@ mod restore_fault_classifier_tests {
         assert_eq!(classify("some other failure"), RestoreFault::Other);
     }
 
+    /// A cached Cloud Hypervisor snapshot that another build wrote (a binary named by
+    /// `FCVM_CLOUD_HYPERVISOR_BIN`, or on PATH, replaced in place: the key holds its path,
+    /// which did not change) is deleted and the run boots fresh. Unclassified, every later
+    /// run of that image failed on the same entry until someone deleted it by hand.
+    #[test]
+    fn a_cloud_hypervisor_snapshot_of_another_build_is_an_unusable_snapshot() {
+        let refusal = format!(
+            "this snapshot was written by `cloud-hypervisor v1` and this host runs \
+             `cloud-hypervisor v2` (/opt/ch): {}. Create the snapshot again",
+            crate::commands::common::CH_SNAPSHOT_OF_ANOTHER_BUILD
+        );
+        assert_eq!(classify(&refusal), RestoreFault::UnusableSnapshot);
+    }
+
     /// A format or version rejection is the artifact: it can never load with this binary.
     #[test]
     fn a_format_rejection_is_an_unusable_snapshot() {
@@ -7841,6 +8339,12 @@ mod restore_fault_classifier_tests {
              state from file: Failed to load snapshot state from file: CRC64 validation failed",
             "Load snapshot error: Failed to restore from snapshot: Invalid snapshot state: \
              No DRAM memory region defined.",
+            "Load snapshot error: Failed to restore from snapshot: Failed to get snapshot \
+             state from file: Failed to load snapshot state from file: Invalid data version: \
+             the snapshot has no layout mark, so another Firecracker build wrote it",
+            "Load snapshot error: Failed to restore from snapshot: Failed to get snapshot \
+             state from file: Failed to load snapshot state from file: Invalid data version: \
+             the snapshot's state has layout 2 and this build reads layout 1",
         ] {
             assert_eq!(classify(text), RestoreFault::UnusableSnapshot, "{text}");
         }

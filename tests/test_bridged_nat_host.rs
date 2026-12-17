@@ -185,12 +185,20 @@ fn bridged_nat_leaves_the_hosts_own_connections_on_their_route_source() -> Resul
         &["ip", "route", "add", "default", "via", "10.200.0.1"],
     )?;
 
-    // The rule fcvm installs, from the host's own default route.
-    let source = fcvm::network::portmap::parse_default_route_source(&in_ns(
-        &host,
-        &["ip", "-4", "route", "show", "default"],
-    )?);
-    let rule = fcvm::network::portmap::global_nat_rule("10.0.0.0/8", &uplink, source.as_deref());
+    // The rule fcvm installs, from the host's own default route as fcvm reads it.
+    let route = on_thread_in(&host, fcvm::network::portmap::read_default_route)
+        .join()
+        .map_err(|_| anyhow::anyhow!("the route reader panicked"))??;
+    assert_eq!(
+        (route.iface.as_str(), route.source.as_deref()),
+        (uplink.as_str(), Some(HOST_ROUTE_SOURCE)),
+        "the default route read over netlink"
+    );
+    let rule = fcvm::network::portmap::global_nat_rule(
+        "10.0.0.0/8",
+        &route.iface,
+        route.source.as_deref(),
+    );
     let mut add = vec!["iptables", "-t", "nat", "-A", "POSTROUTING"];
     add.extend(rule.iter().map(String::as_str));
     in_ns(&host, &add)?;

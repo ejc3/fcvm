@@ -98,7 +98,9 @@ impl Siteverify {
         Ok(Siteverify {
             secret,
             url: url.unwrap_or_else(|| SITEVERIFY.to_string()),
-            http: reqwest::Client::builder().timeout(timeout).build()?,
+            http: crate::tls_provider::client_builder()
+                .timeout(timeout)
+                .build()?,
         })
     }
 }

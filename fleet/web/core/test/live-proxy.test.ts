@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { forwardedRequest, isProxiedPath, liveProxy, pageDirectLiveUrl, pageLiveUrl, VIEWER_ADDRESS_HEADER } from "../live-proxy.ts";
+import {
+  forwardedRequest,
+  isProxiedPath,
+  isStartsProxiedPath,
+  liveProxy,
+  pageDirectLiveUrl,
+  pageDirectStartsUrl,
+  pageLiveUrl,
+  pageStartsUrl,
+  startsProxy,
+  VIEWER_ADDRESS_HEADER,
+} from "../live-proxy.ts";
 
 const env = { FLEET_COORD_URL: "wss://coord.example.test/live", FLEET_ACCESS_CLIENT_ID: "id-1", FLEET_ACCESS_CLIENT_SECRET: "secret-1" };
 
@@ -16,7 +27,14 @@ describe("liveProxy", () => {
   it("forwards the page's coordinator paths and nothing else", () => {
     expect(isProxiedPath("/live")).toBe(true);
     expect(isProxiedPath("/poster.jpg")).toBe(true);
-    for (const p of ["/agent", "/healthz", "/", "/live/", "/livex", "/media/wall-reel.mp4"]) expect(isProxiedPath(p)).toBe(false);
+    for (const p of ["/agent", "/healthz", "/", "/live/", "/livex", "/media/wall-reel.mp4", "/starts/v1", "/starts/audit"]) {
+      expect(isProxiedPath(p)).toBe(false);
+    }
+    expect(isStartsProxiedPath("/starts/v1")).toBe(true);
+    expect(isStartsProxiedPath("/starts/audit")).toBe(true);
+    for (const p of ["/live", "/poster.jpg", "/agent", "/starts/v2"]) {
+      expect(isStartsProxiedPath(p)).toBe(false);
+    }
   });
 });
 
@@ -90,5 +108,49 @@ describe("pageDirectLiveUrl", () => {
     for (const bad of ["", "https://direct.example.test/live", "wss://direct.example.test/agent", "wss://direct.example.test/live?x=1"]) {
       expect(pageDirectLiveUrl({ ...env, FLEET_DIRECT_COORD_URL: bad })).toBeNull();
     }
+  });
+});
+
+describe("startsProxy and pageStartsUrl", () => {
+  const startsEnv = {
+    ...env,
+    FLEET_STARTS_URL: "wss://starts.example.test/starts/v1",
+  };
+
+  it("never routes Starts to a remote fleet coord when FLEET_STARTS_URL is unset", () => {
+    expect(startsProxy(env)).toBeNull();
+    expect(pageStartsUrl(env, "stage.example.test", "https")).toBe("");
+    expect(pageStartsUrl({ FLEET_COORD_URL: env.FLEET_COORD_URL }, "stage.example.test", "https")).toBe("");
+    expect(pageDirectStartsUrl(env)).toBeNull();
+  });
+
+  it("routes Starts to FLEET_STARTS_URL and forwards through Worker when service token is present", () => {
+    expect(startsProxy(startsEnv)).toEqual({
+      upstream: "https://starts.example.test",
+      clientId: "id-1",
+      clientSecret: "secret-1",
+    });
+    expect(pageStartsUrl(startsEnv, "stage.example.test", "https")).toBe("wss://stage.example.test/starts/v1");
+    expect(pageStartsUrl({ FLEET_STARTS_URL: startsEnv.FLEET_STARTS_URL }, "stage.example.test", "https")).toBe(
+      startsEnv.FLEET_STARTS_URL,
+    );
+    expect(
+      pageDirectStartsUrl({ ...startsEnv, FLEET_DIRECT_STARTS_URL: "wss://starts-direct.example.test/starts/v1" }),
+    ).toBe("wss://starts-direct.example.test/starts/v1");
+    expect(
+      pageDirectStartsUrl({ ...startsEnv, FLEET_DIRECT_STARTS_URL: "wss://starts-direct.example.test/live" }),
+    ).toBeNull();
+  });
+
+  it("falls back to loopback FLEET_COORD_URL for local mock and dev servers", () => {
+    const localEnv = { FLEET_COORD_URL: "ws://127.0.0.1:24200/live" };
+    expect(pageStartsUrl(localEnv, "127.0.0.1:24201", "http")).toBe("ws://127.0.0.1:24200/starts/v1");
+    const localProxyEnv = {
+      FLEET_COORD_URL: "ws://127.0.0.1:24200/live",
+      FLEET_ACCESS_CLIENT_ID: "id-1",
+      FLEET_ACCESS_CLIENT_SECRET: "secret-1",
+    };
+    expect(startsProxy(localProxyEnv)?.upstream).toBe("http://127.0.0.1:24200");
+    expect(pageStartsUrl(localProxyEnv, "127.0.0.1:24201", "http")).toBe("ws://127.0.0.1:24201/starts/v1");
   });
 });

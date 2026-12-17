@@ -178,6 +178,7 @@ pub fn zone_of(state: &State, apex: &str) -> Zone {
         .hosts
         .values()
         .filter_map(|h| h.aggregate_published.as_ref())
+        .chain(f.hosts.values().filter_map(|h| h.starts_published.as_ref()))
         .chain(f.ec2_aggregate_published.as_ref())
         .chain(
             f.renders
@@ -1742,7 +1743,7 @@ mod tests {
 
     #[test]
     fn random_packets_never_panic_and_every_response_is_well_formed() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let cfg = cfg();
         let z = zone();
         let mut rng = rand::rngs::StdRng::seed_from_u64(1256);

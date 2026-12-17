@@ -24,25 +24,32 @@ pub const MAX_MESSAGE: usize = 4096;
 pub const GRANT_FDS: usize = 4;
 const _: () = assert!(GRANT_FDS <= crate::network::netns_agent::MAX_PACKET_FDS);
 
-/// The area of the data directory that holds each user's pool directory.
+/// The area of the runtime directory that holds each user's pool directory.
 const AREA: &str = "netpool";
 
-/// This user's pool directory, `<data_dir>/netpool/<user>/`, made if it is missing: mode
+/// This user's pool directory, `<runtime_dir>/netpool/<user>/`, made if it is missing: mode
 /// 0700 and refused when anyone else can write it, like the owner records' directory. Root
 /// and a user share a data directory and never a pool: their namespaces map different ids.
+///
+/// In the runtime directory (`crate::runtime_dir`), not on the store: the socket and the
+/// lock are objects of the pool process, and a clone's claim is a lookup there.
 pub fn dir() -> Result<PathBuf> {
-    crate::reclaim::owner_dir_under(&crate::paths::data_dir(), AREA)
+    crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Write)?;
+    crate::reclaim::owner_dir_under(&crate::paths::runtime_dir(), AREA)
 }
 
-/// The pool directory if some user's pool has ever run in this data directory, without
-/// making anything: a clone on a host with no pool pays one `stat`.
+/// The pool directory if some user's pool has ever run for this data directory since the
+/// host booted, without making anything: a clone on a host with no pool pays one `stat`.
 pub fn existing_dir() -> Result<Option<PathBuf>> {
-    let data_dir = crate::paths::data_dir();
-    match std::fs::symlink_metadata(data_dir.join(AREA)) {
+    if !crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read)? {
+        return Ok(None);
+    }
+    let runtime_dir = crate::paths::runtime_dir();
+    match std::fs::symlink_metadata(runtime_dir.join(AREA)) {
         Ok(_) => dir().map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
-            Err(error).with_context(|| format!("looking for {AREA} in the data directory"))
+            Err(error).with_context(|| format!("looking for {AREA} in the runtime directory"))
         }
     }
 }
@@ -91,8 +98,9 @@ pub struct Stats {
     /// Resets that ended with a matching fingerprint.
     pub resets: u64,
     /// How long those resets took, from the lease's end to the namespace being ready: the
-    /// sum in microseconds, and a histogram whose bucket `i` counts the resets that took
-    /// from 2^i to 2^(i+1) microseconds (the last bucket takes everything longer).
+    /// sum in microseconds (saturating at `u64::MAX`), and a histogram whose bucket `i`
+    /// counts the resets that took from 2^i to 2^(i+1) microseconds (the last bucket takes
+    /// everything longer).
     pub reset_us_total: u64,
     pub reset_us_log2: [u64; RESET_BUCKETS],
 }
@@ -104,7 +112,7 @@ impl Stats {
     /// Count one reset that took `micros`.
     pub fn record_reset(&mut self, micros: u64) {
         self.resets += 1;
-        self.reset_us_total += micros;
+        self.reset_us_total = self.reset_us_total.saturating_add(micros);
         let bucket = (63 - micros.max(1).leading_zeros() as usize).min(RESET_BUCKETS - 1);
         self.reset_us_log2[bucket] += 1;
     }
@@ -226,6 +234,11 @@ mod tests {
         assert_eq!(stats.reset_us_quantile(0.99), Some(131_072));
         stats.record_reset(u64::MAX);
         assert_eq!(stats.reset_us_log2[RESET_BUCKETS - 1], 1);
+        assert_eq!(
+            stats.reset_us_total,
+            u64::MAX,
+            "the total saturates rather than wrapping"
+        );
     }
 
     #[test]

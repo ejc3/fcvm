@@ -12,6 +12,8 @@
   --text: #e8eaed;
   --muted: #b7bec7;
   --dim: #a3acb6;
+  /* the row's quiet words: 4.5:1 on its scrim over a white sky */
+  --quiet: #d3d8de;
   --control: #6b7685;
   --fcvm: #7cc4ff;
   --fcvm-soft: #cfe8ff;
@@ -50,58 +52,88 @@ h1, h2, h3, p { margin: 0; }
 
 /* The rows over the image are on scrims (background-image, so the backdrop the
    contrast rule reads is the black ground) and let the pointer through except on
-   their controls. */
-.hud-top, .hud-bottom { position: fixed; left: 0; right: 0; z-index: 3; pointer-events: none; display: flex; gap: 12px 24px; padding: 14px 24px; }
-/* Only the controls take the pointer: the title, the lines and the gaps between buttons pass it to the image under them. */
+   their controls. The top scrim is dark for the row's own height, so its text reads
+   over a bright sky, and is gone above the halves' first tiles. */
+.hud-top, .hud-bottom { position: fixed; left: 0; right: 0; z-index: 3; pointer-events: none; }
+/* Only the controls take the pointer: the words and the gaps between buttons pass it to the image under them. */
 .hud-top button, .hud-bottom button, .hud-top a { pointer-events: auto; }
-.hud-top { top: 0; align-items: flex-start; justify-content: space-between; min-height: 132px; background-image: linear-gradient(rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0.4) 55%, rgba(0, 0, 0, 0)); }
-.hud-bottom { bottom: 0; flex-direction: column; align-items: stretch; padding-top: 40px; background-image: linear-gradient(rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.66) 50%); }
-.brand { flex: 1 0 auto; display: flex; align-items: baseline; gap: 4px 14px; min-width: 0; white-space: nowrap; text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6); }
-.brand .site { font: 600 15px var(--mono); color: var(--fcvm); }
-.brand h1 { font-size: 24px; font-weight: 600; line-height: 1.15; letter-spacing: -0.01em; }
-.live-badge { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: 4px; font: 600 14px var(--mono); letter-spacing: 0.08em; color: #ffd0d0; background: rgba(180, 20, 20, 0.55); text-shadow: none; }
-.live-badge .dot { width: 8px; height: 8px; border-radius: 4px; background: #ff5a5a; box-shadow: 0 0 8px #ff5a5a; }
-.masthead { flex: 1 0 auto; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; }
-.masthead .brand { flex: 0 0 auto; }
-.mode-switch { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; border: 1px solid var(--control); background: rgba(11, 13, 16, 0.55); text-shadow: none; pointer-events: auto; }
-.mode-link { min-height: 32px; display: inline-flex; align-items: center; padding: 0 12px; border-radius: 6px; font: 500 14px var(--sans); color: var(--muted); text-decoration: none; }
-.mode-link:hover { color: var(--text); }
-.mode-link[aria-current="page"] { color: var(--text); background: rgba(255, 255, 255, 0.12); }
-/* Five views: the links are tighter than the stream button so the switch stays as wide as it was
-   with four (at 1024 px it must end left of the wall's top-right tiles, or it hides their
-   clocks), and tighter again on a phone so it stays one line within the screen. */
-.mode-switch { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
-.mode-switch .mode-link { padding: 0 8px; }
-@media (max-width: 480px) { .mode-switch .mode-link { padding: 0 7px; } }
-.stream-mode { min-height: 32px; display: inline-flex; align-items: center; margin-left: 4px; padding: 0 10px; border: 0; border-left: 1px solid var(--control); border-radius: 0 6px 6px 0; background: none; font: 500 14px var(--sans); color: var(--muted); }
-button.stream-mode { cursor: pointer; }
-button.stream-mode:hover { color: var(--text); }
-.phone > .mode-switch { align-self: flex-start; margin: 0 16px; }
-/* Between the phone breakpoint and a wide window the title and the controls do not fit one
-   row: the controls wrap under it, right-aligned, rather than run off the screen. */
-.hud-top { flex-wrap: wrap; }
-.hud-top .actions { flex: 0 1 auto; margin-left: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-start; gap: 10px; }
-.hud-top .actions .viewers { align-self: center; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8); }
-.viewers { font-size: 14px; color: var(--text); margin-right: 4px; }
-.own-btn { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 2px; max-width: 260px; }
-.own-btn .note { font-size: 14px; color: var(--text); text-align: right; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8); }
-.icon-btn { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; border: 1px solid var(--control); background: rgba(11, 13, 16, 0.55); color: var(--text); cursor: pointer; }
-a.icon-btn { text-decoration: none; }
-.header-icons { display: flex; align-items: center; gap: 8px; }
-.icon-btn:hover { border-color: #9aa5b3; }
-.icon-btn[aria-pressed="true"] { background: #1d2a36; border-color: var(--fcvm); }
-.hud-top .btn { background: rgba(11, 13, 16, 0.55); }
-.fades { transition: opacity 500ms ease-out; }
-.wall.idle .fades { opacity: 0; }
-.strip { display: flex; align-items: center; gap: 10px 24px; flex-wrap: wrap; }
-.strip .fades { flex: none; }
+.hud-top { top: 0; padding-bottom: 72px; background-image: linear-gradient(rgba(0, 0, 0, 0.78), rgba(0, 0, 0, 0.66) 52px, rgba(0, 0, 0, 0)); }
+.hud-bottom .words { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+/* One block: the button, and beside it the caption over the line of facts. */
+.hud-bottom { bottom: 0; display: flex; align-items: center; gap: 24px; padding: 48px 24px 14px; background-image: linear-gradient(rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.66) 48px); }
+.hud-bottom .page-caption, .hud-bottom .landing-line { color: var(--text); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8); }
+
+/* The top row, the same on every page: the views at the left, the page's own controls at the right. */
+.hud-top, .top-bar { display: flex; align-items: center; justify-content: space-between; gap: 0 24px; padding-left: 24px; padding-right: 24px; white-space: nowrap; }
+.top-bar { flex: none; height: 56px; pointer-events: auto; }
+.hud-top > * { height: 56px; }
+.views { flex: none; display: flex; align-items: center; gap: 14px; }
+.site { font: 600 15px var(--mono); color: var(--fcvm); }
+.mode-switch { display: flex; }
+.mode-link { position: relative; min-height: 44px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 6px; font: 500 15px var(--sans); color: var(--quiet); text-decoration: none; pointer-events: auto; }
+.mode-link:hover, .mode-link[aria-current="page"] { color: #ffffff; }
+.mode-link[aria-current="page"]::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: 8px; height: 2px; border-radius: 1px; background: currentColor; }
+.actions { min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+/* What the fleet is doing, as words: not a control. */
+.status { display: flex; align-items: center; gap: 8px; margin-right: 10px; font-size: 14px; color: var(--quiet); }
+.live { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: var(--text); }
+.live::before { content: ""; width: 8px; height: 8px; border-radius: 4px; background: #ff5a5a; }
+.live + .viewers::before { content: "·"; margin-right: 8px; }
+.icon-btn { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; border: 0; background: none; color: var(--quiet); text-decoration: none; cursor: pointer; }
+.icon-btn:hover, .icon-btn[aria-expanded="true"] { color: #ffffff; }
+.icon-btn[aria-pressed="true"] { color: var(--fcvm); }
+/* A quiet control is its words; the one that asks for the click is filled. */
+.btn.quiet { border-color: transparent; background: none; color: var(--text); }
+.btn.quiet:disabled { color: var(--muted); }
+.btn.quiet[aria-pressed="true"] { color: var(--fcvm-soft); }
+.actions .btn { min-height: 40px; font-size: 15px; }
+.actions .btn.accent { margin-left: 8px; }
+@media (pointer: coarse) { .actions .btn { min-height: 44px; } }
+.play svg { display: none; }
+/* A control that cannot be used says why beside it, where the row has room; its tooltip says so everywhere. */
+.noted { display: inline-flex; align-items: center; gap: 4px; }
+.noted .note { font-size: 14px; color: var(--quiet); }
+@media (max-width: 1500px) { .noted .note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+/* One row at every width: what matters least goes first. */
+@media (max-width: 1180px) { .hud-top .viewers { display: none; } }
+@media (max-width: 1040px) {
+  .play { padding: 0 12px; }
+  .play svg { display: block; }
+  .play .word { display: none; }
+}
+@media (max-width: 1040px) {
+  .mode-link { padding: 0 7px; }
+  .mode-link[aria-current="page"]::after { left: 7px; right: 7px; }
+}
+@media (max-width: 940px) {
+  .hud-top .site, .hud-top a.icon-btn { display: none; }
+  .hud-top .status { margin-right: 0; }
+}
+/* The dot stands for Live before the row meets the views. */
+@media (max-width: 840px) { .hud-top .live { font-size: 0; gap: 0; } }
+@media (max-width: 860px) { .hud-top { gap: 0; padding-left: 12px; padding-right: 12px; } .top-bar { gap: 0 10px; padding-left: 12px; padding-right: 12px; } .mode-link { padding: 0 6px; font-size: 14px; } .mode-link[aria-current="page"]::after { left: 6px; right: 6px; } }
+@media (max-width: 750px) { .mode-link { padding: 0 5px; font-size: 14px; } .mode-link[aria-current="page"]::after { left: 5px; right: 5px; } }
+/* On a phone the views take a line of their own under the name and the controls. */
+@media (max-width: 700px) {
+  .top-bar { height: auto; flex-wrap: wrap; padding: 4px 8px 0 12px; }
+  .top-bar .views { display: contents; }
+  .top-bar .actions { min-height: 44px; margin-left: auto; }
+  .top-bar .mode-switch { order: 1; flex: 0 0 100%; margin-left: -4px; }
+  .phone .views .site { display: none; }
+  .phone > .views { margin: 0 8px; }
+}
+@media (max-width: 460px) { .mode-link { padding: 0 4px; font-size: 14px; letter-spacing: -0.01em; } .mode-link[aria-current="page"]::after { left: 4px; right: 4px; } }
+/* At rest both rows fade out, scrims and all, leaving the picture. The transition is on the idle
+   state alone, so they are back at once. Opacity only: a screen reader and the Tab key still reach them. */
+.wall.idle .hud-top, .wall.idle .hud-bottom { opacity: 0; transition: opacity 500ms ease-out; }
+.hud-bottom > .restart-box { flex: none; }
 .info { display: flex; align-items: baseline; gap: 6px 22px; flex-wrap: wrap; min-width: 0; font-size: 15px; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9); }
 .last-race { color: var(--text); font-weight: 500; }
 .out-of-rotation { color: var(--refused); }
 .next { color: var(--text); font-family: var(--mono); }
 .next .label { color: var(--muted); font-family: var(--sans); }
 .next .value { font-variant-numeric: tabular-nums; }
-.spec { font: 14px var(--mono); color: var(--muted); margin-left: auto; }
+.spec { font: 14px var(--mono); color: var(--muted); }
 .toast { position: fixed; left: 50%; bottom: 104px; transform: translateX(-50%); z-index: 3; padding: 8px 14px; border-radius: 8px; background: rgba(11, 13, 16, 0.86); border: 1px solid var(--line); font-size: 15px; color: var(--text); pointer-events: none; animation: toast 4000ms ease-out both; }
 @keyframes toast { 0% { opacity: 0; transform: translate(-50%, 6px); } 8% { opacity: 1; transform: translate(-50%, 0); } 85% { opacity: 1; } 100% { opacity: 0; } }
 .hint { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 3; padding: 10px 16px; border-radius: 10px; background: rgba(11, 13, 16, 0.86); border: 1px solid var(--line); font-size: 16px; pointer-events: none; }
@@ -164,6 +196,9 @@ a.icon-btn { text-decoration: none; }
 
 /* ---- over the image ------------------------------------------------------------ */
 
+/* What is drawn on the tiles and their edges stops short of the row and of the caption: no line or hatching runs through their words. */
+.lines { position: fixed; inset: 0; }
+.wall ~ .layer .lines { clip-path: inset(64px 0 88px); }
 .half-line { position: absolute; width: 2px; background: rgba(255, 255, 255, 0.4); }
 .side-tag { position: absolute; font-size: 14px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text); white-space: nowrap; text-shadow: 0 0 2px rgba(0, 0, 0, 0.9), 0 1px 10px rgba(0, 0, 0, 0.85); opacity: 0.85; }
 .side-tag b { font: 600 14px var(--mono); letter-spacing: 0.08em; }
@@ -215,7 +250,9 @@ a.icon-btn { text-decoration: none; }
 .btn.primary { background: var(--text); color: #0b0d10; border-color: var(--text); font-weight: 600; }
 .btn.primary:disabled { background: var(--panel); color: var(--muted); border-color: var(--control); }
 .btn.primary.big { min-height: 54px; padding: 0 24px; font-size: 18px; }
-.btn.accent { border-color: var(--fcvm); color: var(--fcvm-soft); }
+.btn.accent { border-color: var(--fcvm); background: var(--fcvm); color: #06121d; font-weight: 600; }
+.btn.accent:hover:not(:disabled) { border-color: var(--fcvm-soft); background: var(--fcvm-soft); }
+.btn.accent:disabled { border-color: transparent; background: rgba(255, 255, 255, 0.12); color: var(--muted); }
 .btn[aria-pressed="true"], .btn[aria-checked="true"] { background: #1d2a36; border-color: var(--fcvm); }
 .switch { width: 40px; height: 22px; border-radius: 11px; background: #2a303a; position: relative; display: inline-block; flex: none; }
 .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 8px; background: var(--muted); transition: left 140ms; }
@@ -350,30 +387,27 @@ a.icon-btn { text-decoration: none; }
 /* ---- phone, portrait ----------------------------------------------------------- */
 
 .phone { position: fixed; inset: 0; z-index: 1; display: flex; flex-direction: column; gap: 10px; overflow: auto; }
-.phone header { padding: 10px 16px 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.phone .brand h1 { font-size: 20px; }
+.phone header { padding: 6px 8px 0 16px; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.phone header .actions { margin-left: auto; gap: 0; }
+.phone h1 { font-size: 18px; font-weight: 600; }
+/* Under 390 px the name gives its room to Live, which would run under the icons; the title stays. */
+@media (max-width: 389px) { .phone header .site { display: none; } }
 .phone .stage { position: relative; inset: auto; flex: none; width: 100%; aspect-ratio: 16 / 9; }
 .phone .info { margin: 0 16px; flex-direction: column; gap: 4px; text-shadow: none; }
-.phone .spec { margin-left: 0; }
+.phone > .landing { margin: 0 16px; }
 .phone .rotate-hint { margin: 0 16px; font-size: 14px; color: var(--muted); }
 .phone .dock { position: sticky; bottom: 0; margin-top: auto; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); background: linear-gradient(rgba(0, 0, 0, 0), #000000 30%); }
 .phone .restart { flex-direction: column; align-items: stretch; gap: 6px; }
 .phone .restart .btn { justify-content: center; }
 @media (orientation: landscape) { .phone .rotate-hint { display: none; } }
 
-@media (max-width: 1100px) {
-  .brand .site, .hud-top .viewers { display: none; }
-  .hud-top .btn { padding: 0 12px; }
-  .spec { margin-left: 0; }
-}
 @media (max-height: 520px) {
-  .hud-top { padding-top: 8px; min-height: 88px; }
+  .hud-top { padding-bottom: 32px; }
   .hud-bottom { padding-bottom: 8px; padding-top: 24px; }
   .btn.primary.big { min-height: 44px; font-size: 16px; }
-  .brand h1 { font-size: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .seams, .poster, .switch::after, .fades, .relit .chip { transition: none; }
+  .seams, .poster, .switch::after, .wall.idle .hud-top, .wall.idle .hud-bottom, .relit .chip { transition: none; }
   .wall.arrive, .tick, .toast, .relit.fresh, .end-card { animation: none; }
 }
 
@@ -428,3 +462,7 @@ a.icon-btn { text-decoration: none; }
 .style-option.selected { border-color: var(--fcvm); background: #1d2a36; }
 .style-option:focus-within { outline: 2px solid var(--fcvm); outline-offset: 2px; }
 .phone .play-link { margin: 0 16px; }
+
+/* Phones, Windows and Minecraft without live video: the card over the dark stage. */
+.no-video { position: fixed; z-index: 4; left: 50%; top: 40%; transform: translate(-50%, -50%); width: max-content; max-width: min(480px, 92vw); padding: 18px 20px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 14px; align-items: center; text-align: center; font-size: 17px; line-height: 1.45; }
+.no-video p { margin: 0; }

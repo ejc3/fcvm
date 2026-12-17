@@ -332,15 +332,20 @@ grep -qx 'DefaultDependencies=no' "$su" &&
   no "fcvm-fleet-store.service must order itself after the network only (DefaultDependencies=no)"
 # The agent is enabled in the image, so a host whose boot wrote agent.env starts it as soon
 # as the store is restored, without waiting for the user data's `systemctl start`.
-sed -n '/^prep)/,/;;/p' fleet/ami/host/build.sh | grep -qE '^  systemctl enable .*fcvm-fleet-agent\.service' ||
+sed -n '/^prep)/,/;;/p' fleet/ami/host/build.sh | grep -qE '^  systemctl reenable fcvm-fleet-agent\.service$' ||
   no "host/build.sh prep does not enable fcvm-fleet-agent.service"
-# The prefetch must start before the network and the store (it competes with nothing that
-# waits on it), and the image must enable it.
-grep -qx 'DefaultDependencies=no' fleet/ami/host/fcvm-fleet-prefetch.service &&
-  grep -qx 'After=local-fs.target' fleet/ami/host/fcvm-fleet-prefetch.service ||
-  no "fcvm-fleet-prefetch.service must start once local file systems are up (DefaultDependencies=no)"
-sed -n '/^prep)/,/;;/p' fleet/ami/host/build.sh | grep -qE '^  systemctl enable .*fcvm-fleet-prefetch\.service' ||
-  no "host/build.sh prep does not enable fcvm-fleet-prefetch.service"
+# The boot's prefetch starts from init= (host/boot-init.c): the host boots without an
+# initramfs, so that is the first program the kernel runs from the root. The kernel panics when
+# init= cannot run: prep builds both static binaries before the boot line names boot-init.
+prep=$(sed -n '/^prep)/,/;;/p' fleet/ami/host/build.sh)
+gi=$(grep -n 'gcc .*-static .*-o /usr/local/lib/fcvm-fleet/boot-init .*boot-init\.c' <<<"$prep" | head -1 | cut -d: -f1)
+gp=$(grep -n 'gcc .*-static .*-o /usr/local/lib/fcvm-fleet/prefetch .*prefetch\.c' <<<"$prep" | head -1 | cut -d: -f1)
+gc=$(grep -n "init=/usr/local/lib/fcvm-fleet/boot-init\"' > /etc/default/grub.d/" <<<"$prep" | head -1 | cut -d: -f1)
+gu=$(grep -n '^  update-grub$' <<<"$prep" | head -1 | cut -d: -f1)
+[ -n "$gi" ] && [ -n "$gp" ] && [ -n "$gc" ] && [ -n "$gu" ] && [ "$gi" -lt "$gc" ] && [ "$gp" -lt "$gc" ] && [ "$gc" -lt "$gu" ] ||
+  no "host/build.sh prep must build boot-init and prefetch before the boot line names init=/usr/local/lib/fcvm-fleet/boot-init"
+grep -qF 'rm -f /etc/fcvm-fleet/boot-prefetch.list' <<<"$prep" ||
+  no "host/build.sh prep must remove the boot list, so the boot after it reads on its own"
 # warm-root.sh lists the prefetch from a launch that restores the snapshot (what a woken
 # host's slots run), not from the first launch, which also boots and exports the image.
 wr=fleet/ami/host/warm-root.sh
@@ -353,17 +358,14 @@ traced=$(grep -n '^launch trace ||' "$wr" | head -1 | cut -d: -f1)
   grep -qF "grep -q 'Pre-start snapshot hit' \"\$LOG.trace\" && ! grep -q 'Snapshot miss' \"\$LOG.trace\"" "$wr" &&
   grep -qE 'RUST_LOG=[^ ]*info[^ ]* +"\$\{trace\[@\]\}"|RUST_LOG=info' "$wr" ||
   no "warm-root.sh must list the prefetch from a second, traced launch that hits the first one's snapshot"
-# prefetch.sh reads every listed file in 1 MiB pieces (a file of 2 MiB and one byte is three
-# pieces) and skips a listed file the image lacks.
-pf=$(mktemp -d)
-head -c $((2 * 1048576 + 1)) /dev/zero > "$pf/a"
-printf '%s\n%s\n' "$pf/a" "$pf/missing" > "$pf/list"
-mkdir "$pf/bin"
-printf '#!/bin/sh\necho "$@" >> %s/dd.log\n' "$pf" > "$pf/bin/dd" && chmod +x "$pf/bin/dd"
-out=$(PATH="$pf/bin:$PATH" bash fleet/ami/host/prefetch.sh "$pf/list" 2>&1) || no "prefetch.sh failed: $out"
-[ "$(sort "$pf/dd.log" 2>/dev/null | grep -c "if=$pf/a ")" = 3 ] || no "prefetch.sh did not read 3 pieces of a 2 MiB + 1 byte file: $(cat "$pf/dd.log" 2>/dev/null)"
-grep -q missing "$pf/dd.log" 2>/dev/null && no "prefetch.sh read a file that does not exist"
-rm -rf "$pf"
+# boot-init.c compiles statically, and execs /sbin/init whatever happens to the prefetch.
+bi=$(mktemp -d)
+if gcc -O2 -Wall -Wextra -Werror -static -o "$bi/boot-init" fleet/ami/host/boot-init.c 2>"$bi/gcc.log"; then
+  grep -qF '#define INIT "/sbin/init"' fleet/ami/host/boot-init.c || no "boot-init.c does not exec /sbin/init"
+else
+  no "boot-init.c does not compile statically: $(cat "$bi/gcc.log")"
+fi
+rm -rf "$bi"
 
 # The tile reads its first boot's root volume pieces early (issue: a tile launched from the
 # AMI spent 35 s in systemd-modules-load and 14 s starting the container, each block fetched

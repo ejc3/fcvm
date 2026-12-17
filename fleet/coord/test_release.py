@@ -77,6 +77,21 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(smoke.describe(caught.exception), "the TLS handshake did not finish in time")
             self.assertEqual(near.fileno(), -1, "the TCP socket is closed")
 
+    def test_an_upgrade_that_never_answers_is_not_a_tcp_timeout(self):
+        # Run 49657349178 (#2606): a relaunched EC2 tile's IPv4 frame socket failed with
+        # "timed out" 20 s after its names were published, which is what a TCP connect timeout
+        # prints. A server that took the connection and never answered the upgrade printed the
+        # same text, so the line could not say which.
+        near, far = socket.socketpair()
+        self.addCleanup(far.close)
+        self.addCleanup(near.close)
+        near.settimeout(0.2)  # As create_connection leaves it, shorter.
+        with self.assertRaises(TimeoutError) as caught:
+            smoke.Socket("wss://x-v4.tiles.fcvm.dev/frames", opener=lambda host, port: near)
+        self.assertEqual(smoke.fixed(caught.exception),
+                         ("TimeoutError", "the WebSocket upgrade got no answer in time"))
+        self.assertIn(b"Upgrade: websocket", far.recv(4096), "the request was sent")
+
     def test_a_running_tile_without_ipv4_never_passes(self):
         tile = self.tile()
         tile["frame_url_v4"] = None
@@ -765,7 +780,8 @@ class ViewerPathTests(unittest.TestCase):
 
     def test_a_port_outside_the_declaration_fails_before_any_connection(self):
         with patch.object(smoke, "Socket", side_effect=AssertionError("connected")):
-            for mode, port in (("windows", 20205), ("wall", 20208), ("minecraft", 20216), ("phones", 20300)):
+            for mode, port in (("windows", 20205), ("wall", 20208), ("minecraft", 20216), ("phones", 20300),
+                               ("windows", 20212), ("wall", 20215)):
                 with self.subTest(mode=mode, port=port):
                     tile = {"id": "x:1", "slot": "x-1", "phase": "running",
                             "frame_url_v4": f"wss://x-1-abcdefgh-v4.tiles.fcvm.dev:{port}" + ("/view" if mode == "minecraft" else "/frames")}
@@ -784,6 +800,23 @@ class ViewerPathTests(unittest.TestCase):
         self.assertEqual(smoke.declared_ports("phones", "v4"), smoke.declared_ports("wall", "v4"))
         self.assertEqual(smoke.declared_ports("wall", "v4", "ec2"), {443})
         self.assertEqual(smoke.declared_ports("minecraft", "v6"), {443})
+        # A Minecraft server's IPv4 listener is local to its host (#2119): viewers reach it on
+        # the front, and on the ports an agent from before the move listens on (retired).
+        self.assertEqual(smoke.declared_ports("minecraft", "v4"), {443} | set(range(base + 12, base + 16)))
+
+    def test_a_minecraft_url_on_a_listener_port_fails_before_any_connection(self):
+        ports = json.loads((HERE.parent / "published-ports.json").read_text())
+        host = ports["gpu_host_ipv4"]
+        mc = {r["mode"]: r for r in host["ranges"]}["minecraft"]
+        local = host["base"] + mc["offset"]
+        with patch.object(smoke, "Socket", side_effect=AssertionError("connected")):
+            # The first and the last of Minecraft's host-local range, and the aggregator's port.
+            for port in (local, local + mc["count"] - 1, 20216):
+                with self.subTest(port=port):
+                    tile = {"id": "mc:1", "slot": "mc-1", "phase": "running",
+                            "frame_url_v4": f"wss://mc-1-abcdefgh-v4.tiles.fcvm.dev:{port}/view"}
+                    p = smoke.probe_tile("minecraft", "fcvm", tile, "v4", None, "v-1", [])
+                    self.assertEqual((p.ok, p.error[1]), (False, "a port outside fleet/published-ports.json for its mode and family"))
 
     def test_a_socket_whose_tls_handshake_never_answers_fails(self):
         # Windows over IPv6: the TCP connection opened and the TLS handshake never answered.
@@ -958,6 +991,20 @@ class ViewerPathTests(unittest.TestCase):
         self.assertTrue(smoke.settled({**state, "tiles": state["tiles"][:1]}, ("wall", "windows", "minecraft")))
         self.assertFalse(smoke.settled(state, ("potato",)))
 
+    def test_a_stopped_tile_line_says_its_phase_and_failure_kind_but_no_message(self):
+        state = {"tiles": [{"id": "fcvm:2", "half": "fcvm", "phase": "failed",
+                            "error": "host gpu-host-7 at 10.1.2.3 refused",
+                            "failure": {"kind": "start_failed", "message": "on gpu-host-7", "retry_at": 5}}]}
+        _, failed = smoke.sweep_jobs(state, ("wall",), "v4", None, "v-1", [])
+        line = failed[0].line()
+        self.assertEqual(line["seen"], {"phase": "failed", "failure": "start_failed", "error": True})
+        text = json.dumps(line)
+        for secret in ("gpu-host-7", "10.1.2.3"):
+            self.assertNotIn(secret, text)
+        # A word that is not a fixed word is dropped, not printed.
+        odd = smoke.tile_not_running({"phase": "Failed on host-1", "failure": {"kind": None}})
+        self.assertEqual(odd, {"phase": None, "failure": None, "error": False})
+
     def test_the_viewer_must_have_its_family_and_with_single_family_only_it(self):
         with patch.object(smoke, "reaches", lambda f: f == "v4"):
             smoke.prove_viewer("v4", single=True)
@@ -986,12 +1033,17 @@ class ViewerPathFlowTests(unittest.TestCase):
     """main() with modes: it waits for every mode to settle, probes every tile, borrows a
     Minecraft server and gives it back, and needs a potato catch it saw."""
 
-    def run_flow(self, claim="committed", catch=True, drop_claim=False):
+    def run_flow(self, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None):
+        """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
+        claim gets `claim`. `claimed_at` collects the clock at each claim sent."""
         clock, sent, probed, opened = [100.0], [], [], []
+        claims = list(claims or [])
         tile = lambda i, **k: {"id": f"t:{i}", "slot": f"s-{i}", "half": "fcvm", "phase": "running",
                                "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None, **k}
         state = {"tiles": [tile(1)], "phones": {"tiles": [tile(2)]}, "windows": {"tiles": [tile(3, phase="restoring")]},
-                 "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}}}
+                 "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}},
+                 "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}}
         class Live:
             def __init__(self, *a, **k):
                 opened.append(self)
@@ -1009,9 +1061,16 @@ class ViewerPathFlowTests(unittest.TestCase):
                     # leaves, and the probe claims again on a new connection.
                     raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
                 sent.append(m["name"])
-                self.queue.append({"type": "receipt", "id": m["id"],
-                                   "outcome": claim if m["name"] == "claim_minecraft" else "committed"})
-                if m["name"] == "claim_minecraft" and claim == "committed":
+                outcome, reason = "committed", None
+                if m["name"] == "claim_minecraft":
+                    outcome, reason = claims.pop(0) if claims else (claim, None)
+                    if claimed_at is not None:
+                        claimed_at.append(clock[0])
+                receipt = {"type": "receipt", "id": m["id"], "outcome": outcome}
+                if reason is not None:
+                    receipt["reason"] = reason
+                self.queue.append(receipt)
+                if m["name"] == "claim_minecraft" and outcome == "committed":
                     state["minecraft"]["tiles"][0]["borrowed"] = {"viewer": self.viewer}
                     self.queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
             def message(self, deadline):
@@ -1051,7 +1110,7 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_every_mode_is_probed_after_it_settles_and_the_borrow_is_returned(self):
         failed, sent, probed, lines = self.run_flow()
         self.assertEqual(failed, 0, lines)
-        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["t:1", "t:2", "t:3", "t:4"])
+        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["starts", "t:1", "t:2", "t:3", "t:4"])
         self.assertEqual([(m, i, a) for m, i, a, t in probed if t], [("minecraft", "t:4", "tok")])
         self.assertEqual(sent, ["claim_minecraft", "release_minecraft"])
         self.assertTrue(any(l.get("mode") == "potato" and l.get("ok") for l in lines))
@@ -1061,7 +1120,234 @@ class ViewerPathFlowTests(unittest.TestCase):
         self.assertEqual(failed, 2)
         self.assertEqual(sent, ["claim_minecraft"], "nothing was lent, so nothing is given back")
         errors = {l.get("error") for l in lines if l.get("ok") is False}
-        self.assertEqual(errors, {"the coordinator refused the take-over", "no verified catch while the smoke watched"})
+        self.assertEqual(errors, {"the coordinator refused the take-over: an unlisted reason",
+                                  "no verified catch while the smoke watched"})
+
+    def test_a_take_over_refused_for_the_borrow_cooldown_waits_it_out_and_claims_again(self):
+        # 45149219637 (2026-11-23): the IPv6 viewer claimed 49 s after the previous run's IPv6
+        # viewer, from another runner in the same /64, gave its server back. The coordinator's
+        # per-client cooldown refused it, and the smoke failed on its own previous run.
+        claimed_at = []
+        failed, sent, probed, lines = self.run_flow(
+            claims=[("refused", "your last server was returned 49 s ago; borrow again in 11 s")],
+            claimed_at=claimed_at)
+        self.assertEqual(failed, 0, lines)
+        self.assertEqual(sent, ["claim_minecraft", "claim_minecraft", "release_minecraft"])
+        # What the receipt said was left, plus the clock skew; and the passing line says so.
+        self.assertGreaterEqual(claimed_at[1] - claimed_at[0], 11 + smoke.CLOCK_SKEW_SECONDS)
+        self.assertLess(claimed_at[1] - claimed_at[0], smoke.minecraft_claim_cooldown_seconds())
+        self.assertEqual([(m, i) for m, i, a, t in probed if t], [("minecraft", "t:4")])
+        self.assertEqual([l.get("claimWaitedS") for l in lines if l.get("tile") == "t:4 take-over"],
+                         [11 + smoke.CLOCK_SKEW_SECONDS])
+
+    def test_a_cooldown_refusal_that_names_no_time_waits_the_whole_cooldown(self):
+        claimed_at = []
+        failed, sent, _, lines = self.run_flow(
+            claims=[("refused", "your last server was returned recently; borrow again in a while")],
+            claimed_at=claimed_at)
+        self.assertEqual(failed, 0, lines)
+        self.assertEqual(sent, ["claim_minecraft", "claim_minecraft", "release_minecraft"])
+        self.assertGreaterEqual(claimed_at[1] - claimed_at[0],
+                                smoke.minecraft_claim_cooldown_seconds() + smoke.CLOCK_SKEW_SECONDS)
+
+    def test_a_refused_take_over_says_why_and_claims_once_for_anything_but_the_cooldown(self):
+        failed, sent, _, lines = self.run_flow(
+            claims=[("refused", "1 of 1 servers are already lent; the next comes back in 40 s")])
+        self.assertEqual(failed, 1, lines)
+        self.assertEqual(sent, ["claim_minecraft"])
+        self.assertIn("the coordinator refused the take-over: every server that may be lent is lent",
+                      {l.get("error") for l in lines if l.get("ok") is False})
+
+    def test_a_take_over_still_refused_after_the_cooldown_fails_with_the_second_reason(self):
+        failed, sent, _, lines = self.run_flow(
+            claims=[("refused", "your last server was returned 49 s ago; borrow again in 11 s"),
+                    ("refused", "no server can be lent now: none is running and free")])
+        self.assertEqual(failed, 1, lines)
+        self.assertEqual(sent, ["claim_minecraft", "claim_minecraft"])
+        self.assertIn("the coordinator refused the take-over: no server is running and free",
+                      {l.get("error") for l in lines if l.get("ok") is False})
+
+    def test_every_claim_refusal_category_is_still_a_core_refusal(self):
+        # Each matched text is still what claim_minecraft, the asleep gate of the claims or
+        # spend::SPENT says; a text the core stopped using would fall to "an unlisted reason".
+        source = (Path(smoke.__file__).resolve().parent.parent / "core/src/apply.rs").read_text()
+        body = source.split("fn claim_minecraft(", 1)[1].split("\n}\n", 1)[0]
+        gate = source.split("| Intent::ClaimMinecraft { .. }\n            if state.fleet.power.state == \"asleep\" =>", 1)[1][:200]
+        spend = (Path(smoke.__file__).resolve().parent.parent / "core/src/spend.rs").read_text()
+        where = {"GPUs are asleep": gate, "budget is spent": spend}
+        for text, _ in smoke.CLAIM_REFUSALS:
+            self.assertIn(text, where.get(text, body), f"{text!r} is no longer a refusal of a claim")
+
+
+class FleetCauseTests(unittest.TestCase):
+    """A tile that is not running, or a mode with no tiles, carries the fleet-level cause its
+    snapshot names. On 2026-11-23 (45259946877) every fcvm tile failed "the tile is not
+    running" for 11 minutes while EC2 refused the staging GPU host for the account's G vCPU
+    quota, and on 2026-11-21 (44943869756) every prod mode reported no tiles while the spend
+    ceiling held the fleet asleep; both causes were in the snapshot and only the coordinator's
+    log said so."""
+
+    def lines(self, state):
+        _, failed = smoke.sweep_jobs(state, ("wall", "phones"), "v4", None, "v-1", [])
+        return [p.line() for p in failed]
+
+    def test_a_quota_refused_host_launch_is_the_cause_of_tiles_not_running(self):
+        state = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "restoring"}],
+                 "fleet": {"power": {"state": "waking"}},
+                 "failures": [{"kind": "coordinator_degraded", "component": "scale", "since": 1,
+                               "reason": "us-east-1 on-demand: VcpuLimitExceeded: You have requested more vCPU capacity"}]}
+        lines = self.lines(state)
+        self.assertEqual({(l["tile"], l["error"]) for l in lines},
+                         {("fcvm:1", "the tile is not running"), (None, "the coordinator reports no tiles of this mode")})
+        self.assertEqual({l.get("cause") for l in lines}, {"EC2 refused a GPU host launch for the account's quota"})
+
+    def test_the_spend_ceiling_is_the_cause_of_no_tiles(self):
+        lines = self.lines({"fleet": {"power": {"state": "asleep", "reason": "budget"}}})
+        self.assertEqual(len(lines), 2)
+        self.assertEqual({l.get("cause") for l in lines}, {"the day's spend ceiling holds the fleet asleep"})
+
+    def test_another_scale_failure_and_none_are_told_apart(self):
+        other = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "restoring"}],
+                 "failures": [{"kind": "coordinator_degraded", "component": "scale",
+                               "reason": "us-east-1: listing hosts: timed out VcpuLimitExceeded"},
+                              {"kind": "coordinator_degraded", "component": "text_check", "reason": "VcpuLimitExceeded"}]}
+        self.assertEqual({l.get("cause") for l in self.lines(other)}, {"the coordinator's GPU host scaling is degraded"})
+        plain = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "restoring"}]}
+        self.assertTrue(all("cause" not in l for l in self.lines(plain)))
+
+    def test_the_gpu_hosts_are_no_cause_for_an_ec2_tile_and_the_budget_is(self):
+        quota = {"kind": "coordinator_degraded", "component": "scale",
+                 "reason": "us-east-1 on-demand: VcpuLimitExceeded: You have requested more vCPU capacity"}
+        tiles = [{"id": "ec2:1", "half": "ec2", "phase": "starting"}, {"id": "phone:1", "phase": "restoring"}]
+        state = {"tiles": tiles[:1], "phones": {"tiles": tiles[1:]}, "failures": [quota]}
+        causes = {l["tile"]: l.get("cause") for l in self.lines(state)}
+        self.assertEqual(causes, {"ec2:1": None, "phone:1": "EC2 refused a GPU host launch for the account's quota"})
+        state["fleet"] = {"power": {"state": "asleep", "reason": "budget"}}
+        self.assertEqual({l.get("cause") for l in self.lines(state)}, {"the day's spend ceiling holds the fleet asleep"})
+
+    def test_the_quota_codes_are_the_coordinators(self):
+        self.assertEqual(smoke.quota_codes(), ("VcpuLimitExceeded", "MaxSpotInstanceCountExceeded"))
+
+    def test_the_job_summaries_show_the_cause(self):
+        root = Path(smoke.__file__).resolve().parent.parent.parent
+        for workflow in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            text = (root / ".github/workflows" / workflow).read_text()
+            rows = [l for l in text.splitlines() if "jq -r 'select(.ok == false" in l]
+            self.assertEqual(len(rows), 2, workflow)
+            for row in rows:
+                self.assertIn('\\(.cause // "-")', row, workflow)
+
+
+class QuotaHoldTests(unittest.TestCase):
+    """While the coordinator reports that EC2 refused a GPU host for the account's G vCPU quota,
+    the viewer path waits for the hold to clear before it probes. A terminated g4dn.metal counts
+    against the quota while it shuts down, so a wake within about 21 minutes of the hosts' sleep
+    is refused. On 2026-12-15 the prod promote smoke (49516600905) failed and rolled back a
+    release because prod's host was refused from 10:21:05 to 10:34:16 while its settle wait
+    ended at 10:32:17, and the staging deploy smoke (49480242514) failed Windows and Minecraft
+    because staging's host was refused from 07:00:54 to 07:08:45 and the tiles ran at 07:11:26,
+    after its wait ended at 07:10:51."""
+
+    QUOTA = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
+             "reason": "us-east-1 on-demand: VcpuLimitExceeded: You have requested more vCPU capacity"}
+    OTHER = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
+             "reason": "us-east-1 on-demand: InternalError: try again"}
+
+    def run_main(self, refused_until, running_at, failure=None, silent_after=None):
+        """main() over one wall tile: the snapshot carries `failure` (the quota refusal by
+        default) until `refused_until` seconds after the start and the tile runs from
+        `running_at` (None: never). From `silent_after` seconds /live sends nothing more.
+        Returns the result, the seconds the run took, and its lines."""
+        failure = failure or self.QUOTA
+        clock = [100.0]
+        start = clock[0]
+        def state():
+            t = clock[0] - start
+            running = running_at is not None and t >= running_at
+            s = {"tiles": [{"id": "fcvm:1", "slot": "s-1", "half": "fcvm",
+                            "phase": "running" if running else "waiting_capacity",
+                            "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None}],
+                 "fleet": {"power": {"state": "waking"}}}
+            if t < refused_until:
+                s["failures"] = [failure]
+            return s
+        class Live:
+            def __init__(self, *a, **k):
+                self.queue = [{"type": "hello", "viewer": "v-1"},
+                              {"type": "admission", "capacity": 500, "direct": {"value": "tok"}}]
+            def send(self, m): pass
+            def message(self, deadline):
+                clock[0] += 10
+                if clock[0] >= deadline or (silent_after is not None and clock[0] - start > silent_after):
+                    clock[0] = max(clock[0], deadline)
+                    raise TimeoutError("WebSocket response timeout")
+                if self.queue:
+                    return 1, json.dumps(self.queue.pop(0)).encode()
+                return 1, json.dumps({"type": "snapshot", "state": state()}).encode()
+            def close(self): pass
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+            p = smoke.Probe(mode, t["id"], family)
+            p.ok = True
+            return p
+        env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
+               "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
+        def get(url, headers=None):
+            return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
+                302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
+        out = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
+                patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "probe_tile", probe), \
+                patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
+            failed = smoke.main(family="v6", modes=("wall",), relaunch=False, settle_seconds=600)
+        return failed, clock[0] - start, [json.loads(l) for l in out.getvalue().splitlines()]
+
+    def test_tiles_that_run_after_a_quota_hold_longer_than_the_settle_wait_pass(self):
+        # The longest hold measured from a coordinator's log: refused 21 minutes, tiles running
+        # 2.5 minutes after the host was accepted.
+        failed, _, lines = self.run_main(refused_until=1260, running_at=1410)
+        self.assertEqual(failed, 0, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertEqual(hold[0]["family"], "v6")
+        self.assertGreaterEqual(hold[0]["refusedSeconds"], 1200)
+
+    def test_a_quota_hold_that_never_clears_fails_at_its_bound_with_its_cause(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None)
+        self.assertEqual(failed, 1, lines)
+        tile = next(l for l in lines if l.get("tile") == "fcvm:1")
+        self.assertEqual(tile["cause"], "EC2 refused a GPU host launch for the account's quota")
+        self.assertGreaterEqual(took, 600 + smoke.QUOTA_HOLD_SECONDS)
+        self.assertLess(took, 600 + smoke.QUOTA_HOLD_SECONDS + 120)
+
+    def test_a_quota_snapshot_read_again_does_not_extend_the_wait(self):
+        # /live sends its last snapshot at 30 s and nothing after. Each settle wait returns that
+        # same snapshot at its end; reading it again is no new refusal, so the wait ends 600 s
+        # after the last one /live sent and not at the bound.
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None, silent_after=30)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 60, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertLessEqual(hold[0]["refusedSeconds"], 30)
+
+    def test_another_scale_failure_does_not_extend_the_wait(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=900, failure=self.OTHER)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 120)
+        self.assertFalse(any(l.get("quotaHold") for l in lines))
+
+    def test_the_smoke_jobs_outlast_the_longest_wait(self):
+        # The run's own deadline with modes (main), held seat excluded.
+        need = (720 + 900 + smoke.QUOTA_HOLD_SECONDS) / 60
+        root = HERE.parent.parent / ".github/workflows"
+        for workflow in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            text = (root / workflow).read_text()
+            for job in ("ipv4", "ipv6"):
+                body = re.split(r"(?m)^  (?=[\w-]+:\n)", text.split(f"\n  {job}:\n", 1)[1])[0]
+                minutes = re.search(r"(?m)^    timeout-minutes: (.*)$", body)[1]
+                plain = re.fullmatch(r"[0-9]+", minutes)
+                unheld = int(minutes) if plain else int(re.search(r"\|\| ([0-9]+) \}\}$", minutes)[1])
+                self.assertGreaterEqual(unheld, need + 5, f"{workflow} {job}: {minutes}")
 
 
 class PotatoEvidenceTests(unittest.TestCase):
@@ -1367,8 +1653,92 @@ class AttributionTests(unittest.TestCase):
         # game's host is pinned by 33_potato.json's /view/potato/host checks: its final view is
         # after the host has gone.
         for kind in (("wall", "fcvm"), ("wall", "ec2"), ("wall", "lambda"), ("phones", "fcvm"),
-                     ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm")):
+                     ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm"), ("starts", "fcvm")):
             self.assertIn(kind, seen)
+
+    def test_starts_mode_is_discovered_and_probed_over_both_families(self):
+        self.assertIn("starts", smoke.MODES)
+        state = {
+            "starts": {
+                "host": "i-0example0host00a",
+                "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1",
+            }
+        }
+        tiles = smoke.tiles_of(state, "starts")
+        self.assertIsNotNone(tiles)
+        self.assertEqual(len(tiles), 1)
+        half, tile = tiles[0]
+        self.assertEqual(half, "fcvm")
+        self.assertEqual(smoke.tile_attribution(tile), (["i-0example0host00a"], []))
+        # Both v6 and v4 URLs pass endpoint() validation against fleet/published-ports.json.
+        smoke.endpoint(tile["frame_url"], "starts", "v6", "fcvm")
+        smoke.endpoint(tile["frame_url_v4"], "starts", "v4", "fcvm")
+        # sweep_jobs automatically includes Starts when present even if modes omits it.
+        for family in ("v6", "v4"):
+            jobs, failed = smoke.sweep_jobs(state, ("wall",), family, None, "v-1", [])
+            self.assertTrue(any(j[0] == "starts" for j in jobs), (family, jobs))
+            self.assertEqual([f.mode for f in failed], ["wall"])
+        # Explicitly requesting starts when absent fails the sweep.
+        jobs, failed = smoke.sweep_jobs({}, ("starts",), "v4", None, "v-1", [])
+        self.assertEqual(jobs, [])
+        self.assertEqual([f.mode for f in failed], ["starts"])
+        # prove_starts validates FSTR keyframe + sync_reply + verified tick record, and rejects bad magic.
+        keyframe = (
+            b"FSTR"
+            + bytes([1, 1, 0, 0])
+            + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 0)
+            + bytes(40 * 25 * 4)
+        )
+        rec = struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, 1, 1, 1, 0, 100, 50, 20, 10, 1, 1)
+        tick = b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, 2000, 1) + rec
+        sent = []
+        class FakeConn:
+            def __init__(self, msgs):
+                self._msgs = list(msgs)
+            def send(self, msg):
+                sent.append(msg)
+            def message(self, _deadline):
+                return self._msgs.pop(0)
+        detail = smoke.prove_starts(
+            FakeConn([
+                (2, keyframe),
+                (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
+                (2, tick),
+            ]),
+            time.monotonic() + 5,
+            smoke.Probe("starts", "starts", "v4"),
+        )
+        self.assertTrue(detail["verifiedRecords"] >= 1)
+        self.assertTrue(any(m.get("type") == "sync" for m in sent))
+        with self.assertRaises(smoke.InvalidViewerPayload):
+            smoke.prove_starts(
+                FakeConn([(2, b"BAD!" + bytes(32))]),
+                time.monotonic() + 5,
+                smoke.Probe("starts", "starts", "v4"),
+            )
+        # When admission is active, probe_tile must send {"admit": token} before prove_starts.
+        admit_sent = []
+        class AdmitSocket:
+            def __init__(self, url, opener=None):
+                self._msgs = [
+                    (2, keyframe),
+                    (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
+                    (2, tick),
+                ]
+            def send(self, msg):
+                admit_sent.append(msg)
+            def message(self, _deadline):
+                return self._msgs.pop(0)
+            def close(self):
+                pass
+        with patch.object(smoke, "Socket", AdmitSocket):
+            p = smoke.probe_tile("starts", "fcvm", tile, "v4", "direct-tok-1", "v-1", [])
+        self.assertTrue(p.ok, p.error)
+        self.assertTrue(
+            admit_sent and admit_sent[0] == {"admit": "direct-tok-1"},
+            f"expected first starts message to be admit token, got {admit_sent!r}",
+        )
 
     def test_the_summary_line_holds_digests_and_no_line_holds_an_id(self):
         clock, current = [0.0], [{"potato": {"capacity": 96, "host": "i-0example0host00b",
@@ -1498,7 +1868,10 @@ class SmokeHoldTests(unittest.TestCase):
             got = subprocess.run(["bash", "-c", 'echo "$((10#$HOLD_MINUTES * 60))"'], env={"HOLD_MINUTES": given},
                                  capture_output=True, text=True, check=True).stdout.strip()
             self.assertEqual(got, seconds, given)
-        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 90 || 45 }}", wf)
+        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 130 || 60 }}", wf)
+        # The run's deadline with a held seat: two viewer paths, each with its quota hold.
+        held = (720 + 2 * (900 + smoke.QUOTA_HOLD_SECONDS) + smoke.HOLD_SECONDS) / 60
+        self.assertGreaterEqual(130, held + 5)
         self.assertNotIn("${{ inputs.hold_minutes }}\n", wf.split("run: |", 1)[1].split("\n\n", 1)[0])
 
 
@@ -1731,6 +2104,57 @@ class ReleaseInvocationTests(unittest.TestCase):
         self.assertEqual(len(sleeps), 10)
 
 
+class FailureLineTests(unittest.TestCase):
+    """Issue 2540: nine staging deploys ended with {"status": "failed", "errorType": "RuntimeError"} and nothing else.
+    The final line repeats the message of this script's own failures and the release function's errorType, and
+    never an arbitrary exception's message."""
+
+    def final_line(self, exception=None, *, payload=None, env=None):
+        out = io.StringIO()
+        env = env or {"GITHUB_SHA": "a" * 40, "COORDINATOR_REPO": "111122223333.dkr.ecr.us-east-2.amazonaws.com/fcvm-fleet/coordinator",
+                      "COORDINATOR_RELEASE": "fcvm-coordinator-release"}
+        def command(args, body=None, env=None, allow_missing=False):
+            if args[1] == "ecr":
+                return json.dumps({"imageDetails": [{"imageDigest": "sha256:" + "c" * 64}]})
+            Path(args[-1]).write_text(json.dumps(payload))
+            return json.dumps({"StatusCode": 200, "FunctionError": "Unhandled"})
+        with patch.dict(os.environ, env), contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            if exception is not None:
+                with patch.object(publish, "main", side_effect=exception):
+                    publish.run([])
+            else:
+                with patch.object(publish, "command", command):
+                    publish.run([])
+        return json.loads(out.getvalue().splitlines()[-1])
+
+    def test_a_function_error_prints_the_functions_error_type(self):
+        line = self.final_line(payload={"errorType": "Sandbox.Timedout", "errorMessage": "secret", "stackTrace": ["x"]})
+        self.assertEqual(line, {"status": "failed", "errorType": "Failure", "error": "release function failed: Sandbox.Timedout"})
+
+    def test_a_function_error_type_that_is_not_a_token_is_not_printed(self):
+        line = self.final_line(payload={"errorType": "has spaces: secret"})
+        self.assertEqual(line["error"], "release function failed")
+
+    def test_a_release_that_stays_busy_says_so(self):
+        lane = ReleaseInvocationTests()
+        lane.DIGEST = ReleaseInvocationTests.DIGEST
+        printed, error, _ = ReleaseInvocationTests.run_publish(lane, [{"status": "busy"}] * 11)
+        self.assertEqual(str(error), "staging release did not complete (status busy)")
+
+    def test_a_staging_that_runs_a_descendant_names_the_commit(self):
+        line = self.final_line(publish.Failure("staging runs a descendant of " + "a" * 40 + ": this release was not made"))
+        self.assertEqual(line["error"], "staging runs a descendant of " + "a" * 40 + ": this release was not made")
+
+    def test_a_newer_lane_build_refusal_prints_its_message(self):
+        refusal = publish.lane_release().Refusal("no lane build pairs with " + "a" * 40 + ": keep-built holds a newer lane build")
+        self.assertEqual(self.final_line(refusal)["error"], str(refusal))
+
+    def test_other_exceptions_print_their_type_only(self):
+        # The lane module's git failure carries git's stderr; a subprocess error carries its output.
+        for error in (RuntimeError("git merge-base failed (128): fatal: /home/secret"), ValueError("secret")):
+            self.assertEqual(self.final_line(error), {"status": "failed", "errorType": type(error).__name__})
+
+
 class LaneReleaseTests(unittest.TestCase):
     """The staging release with the Lambda lane: off (FLEET_LAMBDA_LANE unset or off) it is exactly the release
     without a lane; on, it asks the release function which lane image the coordinator runs, selects the lane build
@@ -1743,7 +2167,7 @@ class LaneReleaseTests(unittest.TestCase):
     BEFORE = {"current": RUNNING, "previous": "sha256:" + "0" * 64, "next": RUNNING}
     OLDER, NEWER = "9" * 40, "e" * 40  # an ancestor and a descendant of the run's commit, "a" * 40
 
-    def run_publish(self, results, lane=None):
+    def run_publish(self, results, lane=None, real_select=None):
         results, events = list(results), []
         def command(args, body=None, env=None, allow_missing=False):
             if args[1] == "ecr":
@@ -1754,8 +2178,8 @@ class LaneReleaseTests(unittest.TestCase):
                 raise outcome
             Path(args[-1]).write_text(json.dumps(outcome))
             return json.dumps({"StatusCode": 200})
-        def select_lane(stack, running, commit):
-            events.append(("select", stack, running, commit))
+        def select_lane(stack, running, paired):
+            events.append(("select", stack, running, paired))
             return self.SELECTED, dict(self.BEFORE)
         def restore_lane(stack, before):
             events.append(("restore", stack, before))
@@ -1770,9 +2194,12 @@ class LaneReleaseTests(unittest.TestCase):
                "COORDINATOR_RELEASE": "fcvm-coordinator-release", "GITHUB_OUTPUT": github_output.name}
         if lane is not None:
             env["FLEET_LAMBDA_LANE"] = lane
+        env.setdefault("PAIRED_LANE_DIGEST", os.environ.get("PAIRED_LANE_DIGEST", self.SELECTED))
+        env.setdefault("LAMBDA_TILE_REPO", "111122223333.dkr.ecr.us-east-1.amazonaws.com/fcvm-fleet/lambda-tile")
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(publish, "command", command), \
-                patch.object(publish, "select_lane", select_lane), patch.object(publish, "restore_lane", restore_lane), \
+                patch.object(publish, "select_lane", select_lane if real_select is None else publish.select_lane), \
+                patch.object(publish, "restore_lane", restore_lane), \
                 patch.object(publish, "commit_is_ancestor", is_ancestor), \
                 patch.object(publish.time, "sleep", lambda s: None), contextlib.redirect_stdout(out):
             if lane is None:
@@ -1802,7 +2229,7 @@ class LaneReleaseTests(unittest.TestCase):
             {"status": "deployed", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on")
         self.assertIsNone(error)
         self.assertEqual(events, [("invoke", {"action": "lane"}), ("ancestry", "a" * 40, self.OLDER),
-                                  ("select", "stage", self.RUNNING, "a" * 40), ("invoke", self.release_payload())])
+                                  ("select", "stage", self.RUNNING, self.SELECTED), ("invoke", self.release_payload())])
 
     def test_a_release_of_an_ancestor_of_what_staging_runs_fails_the_release_step(self):
         # Invariant 1 again, under the release step: the order step decides the skip, so a descendant found here
@@ -1817,10 +2244,10 @@ class LaneReleaseTests(unittest.TestCase):
         events, error = self.run_publish([{"status": "ok", "lambda_digest": self.RUNNING, "commits": ["a" * 40]},
                                           {"status": "unchanged", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on")
         self.assertIsNone(error)
-        self.assertEqual(events, [("invoke", {"action": "lane"}), ("select", "stage", self.RUNNING, "a" * 40),
+        self.assertEqual(events, [("invoke", {"action": "lane"}), ("select", "stage", self.RUNNING, self.SELECTED),
                                   ("invoke", self.release_payload())])
 
-    def run_order(self, results, lane="on"):
+    def run_order(self, results, lane="on", stranded=None, refused=False, real=False):
         results, sent = list(results), []
         def invoke(function, payload):
             sent.append(payload)
@@ -1828,6 +2255,10 @@ class LaneReleaseTests(unittest.TestCase):
         def is_ancestor(older, newer):
             assert older != newer
             return (older, newer) in {("a" * 40, "e" * 40)}
+        def pair_lane(commit):
+            if refused:
+                raise publish.lane_release().Refusal("no lane build pairs with this commit")
+            return self.SELECTED
         github_output = tempfile.NamedTemporaryFile("r", delete=False)
         self.addCleanup(os.unlink, github_output.name)
         env = {"GITHUB_SHA": "a" * 40, "COORDINATOR_RELEASE": "fcvm-coordinator-release",
@@ -1837,12 +2268,15 @@ class LaneReleaseTests(unittest.TestCase):
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(publish, "invoke", invoke), \
                 patch.object(publish, "commit_is_ancestor", is_ancestor), \
+                patch.object(publish, "stranded_behind", publish.stranded_behind if real else (lambda commit: stranded)), \
+                patch.object(publish, "pair_lane", pair_lane, create=True) if not real else contextlib.nullcontext(), \
                 patch.object(publish, "command", side_effect=AssertionError("the order step pushes nothing")), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit:
             if lane is None:
                 os.environ.pop("FLEET_LAMBDA_LANE", None)
             publish.run(["--order"])
             raise SystemExit(0)
+        self.order_printed = out.getvalue()
         return exit.exception.code, sent, Path(github_output.name).read_text()
 
     def test_the_order_step_skips_the_release_of_an_ancestor_before_any_release_call(self):
@@ -1851,9 +2285,9 @@ class LaneReleaseTests(unittest.TestCase):
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.NEWER]}])
         self.assertEqual((code, sent, out), (0, [{"action": "lane"}], "skip=true\n"))
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}])
-        self.assertEqual((code, out), (0, "skip=false\n"))
+        self.assertEqual((code, out), (0, f"skip=false\nlane_digest={self.SELECTED}\n"))
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": ["a" * 40]}])
-        self.assertEqual((code, out), (0, "skip=false\n"))
+        self.assertEqual((code, out), (0, f"skip=false\nlane_digest={self.SELECTED}\n"))
         # Lane off: nothing is asked, nothing skipped.
         for lane in (None, "off"):
             code, sent, out = self.run_order([], lane=lane)
@@ -1861,6 +2295,102 @@ class LaneReleaseTests(unittest.TestCase):
         # An answer that cannot order fails the step: the release does not run.
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": []}])
         self.assertEqual((code, out), (1, ""))
+
+    def test_the_order_step_skips_a_commit_behind_a_newer_lane_build(self):
+        # Issue 2540: runs 49107451690 and 49113164513 reached the release step, whose paired_build refused
+        # because keep-built held a descendant's lane build, and ended red. That commit can never pair, and the
+        # descendant's own run releases staging past it, so the order step skips it (a skipped release step is
+        # not read as a release by prod_release.released; a release step that exited 0 would be).
+        newer = "f" * 40
+        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}],
+                                         stranded=newer, refused=True)
+        self.assertEqual((code, out), (0, "skip=true\n"))
+        # A refusal with no newer lane build to release past it fails the step.
+        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], refused=True)
+        self.assertEqual((code, out), (1, ""))
+
+    NEWER_LANE = "f" * 40
+
+    def pairing_lane(self, state):
+        """A lane module whose keep-built is `state["keep"]`: "pairs" (this commit's build) or "newer" (a descendant's)."""
+        real = publish.lane_release()
+        def paired_build(ecr, commit):
+            if state["keep"] == "newer":
+                raise real.Refusal(f"no lane build pairs with {commit}: keep-built holds a newer lane build")
+            return self.SELECTED
+        return types.SimpleNamespace(paired_build=paired_build, Refusal=real.Refusal,
+                                     newer_lane_build=lambda ecr, commit: self.NEWER_LANE if state["keep"] == "newer" else None,
+                                     snapshot=lambda ecr, stack: dict(self.BEFORE), select=lambda *a: {})
+
+    def test_a_lane_build_recorded_between_the_order_and_the_release_does_not_fail_the_run(self):
+        # Issue 2565: the order step found a pairing and said release; keep-built then moved to a descendant's
+        # lane build. The release step paired again and refused, so the run was red though that descendant's
+        # lane run releases staging past this commit. The order step now selects the pairing; the release uses it.
+        state = {"keep": "pairs"}
+        lane = self.pairing_lane(state)
+        with patch.object(publish, "lane_repository", lambda stack: (lane, None)):
+            code, _, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], real=True)
+            self.assertEqual((code, out), (0, f"skip=false\nlane_digest={self.SELECTED}\n"))
+            state["keep"] = "newer"
+            with patch.dict(os.environ, {"PAIRED_LANE_DIGEST": out.splitlines()[1].split("=", 1)[1]}):
+                events, error = self.run_publish([
+                    {"status": "ok", "lambda_digest": self.RUNNING, "commits": [self.OLDER]},
+                    {"status": "deployed", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on", real_select=True)
+        self.assertIsNone(error)
+        self.assertEqual(events[-1], ("invoke", self.release_payload()))
+
+    def test_a_newer_lane_build_found_by_the_order_step_skips_only_when_its_run_releases(self):
+        lane = self.pairing_lane({"keep": "newer"})
+        results = lambda: [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]
+        with patch.object(publish, "lane_repository", lambda stack: (lane, None)):
+            with patch.object(publish, "lane_run_will_release", lambda c: c == self.NEWER_LANE):
+                code, _, out = self.run_order(results(), real=True)
+                self.assertEqual((code, out), (0, "skip=true\n"))
+            # The descendant's lane run failed: nothing will release past this commit, so the run stays red.
+            with patch.object(publish, "lane_run_will_release", lambda c: False):
+                code, _, out = self.run_order(results(), real=True)
+                self.assertEqual((code, out), (1, ""))
+
+    def test_a_newer_lane_build_whose_run_failed_is_not_a_reason_to_skip(self):
+        # The record can move keep-built and then fail its read-back: the lane run fails and starts no deploy.
+        newer = "f" * 40
+        lane = types.SimpleNamespace(newer_lane_build=lambda ecr, commit: newer)
+        def stranded(runs):
+            with patch.object(publish, "lane_repository", lambda stack: (lane, None)), \
+                    patch.object(publish, "lane_run_will_release", lambda c: runs.get(c, False)):
+                return publish.stranded_behind("a" * 40)
+        self.assertEqual(stranded({newer: True}), newer)
+        self.assertIsNone(stranded({newer: False}))
+
+    def test_a_lane_run_releases_only_when_it_has_succeeded(self):
+        def answer(runs):
+            response = io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+            response.__enter__ = lambda self: self
+            response.__exit__ = lambda *a: None
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t"}), \
+                    patch("urllib.request.urlopen", lambda *a, **k: response):
+                return publish.lane_run_will_release("f" * 40)
+        good = {"status": "completed", "conclusion": "success", "head_branch": "main", "event": "push",
+                "head_repository": {"full_name": "o/r"}}
+        self.assertTrue(answer([good]))
+        self.assertTrue(answer([dict(good, event="workflow_dispatch")]))
+        # A run the deploy workflow's trigger ignores starts no release.
+        for other in ({"head_branch": "topic"}, {"event": "pull_request"}, {"head_repository": {"full_name": "x/r"}}):
+            self.assertFalse(answer([dict(good, **other)]), other)
+        self.assertFalse(answer([dict(good, status="in_progress", conclusion=None)]))  # it can still fail after recording
+        self.assertFalse(answer([dict(good, conclusion="failure")]))
+        self.assertFalse(answer([]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}, clear=False):
+            os.environ.pop("GITHUB_TOKEN", None)
+            self.assertFalse(publish.lane_run_will_release("f" * 40))
+
+    def test_the_order_step_names_the_newer_lane_build(self):
+        newer = "f" * 40
+        results = [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]
+        self.run_order(results, stranded=newer, refused=True)
+        line = json.loads(self.order_printed.splitlines()[0])
+        self.assertEqual(line, {"order": "skip", "commit": "a" * 40, "reason": "behind-a-newer-lane-build",
+                                "newer_lane_build": newer})
 
     def test_a_lane_answer_with_no_running_commit_releases_nothing(self):
         # A running image with no commit tag cannot be ordered: the gate fails closed.
@@ -1911,7 +2441,7 @@ class LaneReleaseTests(unittest.TestCase):
             {"status": "ok", "lambda_digest": None, "commits": [self.OLDER]},
             {"status": "deployed", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on")
         self.assertIsNone(error)
-        self.assertEqual(events[2], ("select", "stage", None, "a" * 40))
+        self.assertEqual(events[2], ("select", "stage", None, self.SELECTED))
 
     def test_a_lane_query_that_fails_releases_nothing(self):
         events, error = self.run_publish([{"status": "failed", "errorType": "ValueError", "step": "input"}], "on")
@@ -1957,19 +2487,20 @@ class LaneReleaseTests(unittest.TestCase):
         self.assertIsInstance(error, ValueError)
         self.assertEqual(events, [])
 
-    def test_the_lane_selection_takes_the_build_that_pairs_with_this_commit(self):
+    def test_the_lane_pairing_asks_for_the_build_that_pairs_with_this_commit_and_the_selection_takes_it(self):
         calls = []
         lane = publish.lane_release()
         with patch.dict(os.environ, {"LAMBDA_TILE_REPO": "111122223333.dkr.ecr.us-east-1.amazonaws.com/fcvm-fleet/lambda-tile"}), \
                 patch.object(lane, "paired_build", lambda ecr, commit: calls.append(("paired", ecr.registry, commit)) or self.SELECTED), \
                 patch.object(lane, "snapshot", lambda ecr, stack: calls.append(("snapshot", stack)) or dict(self.BEFORE)), \
                 patch.object(lane, "select", lambda ecr, stack, new, running: calls.append((stack, new, running)) or {}):
-            self.assertEqual(publish.select_lane("stage", self.RUNNING, "a" * 40), (self.SELECTED, self.BEFORE))
+            self.assertEqual(publish.pair_lane("a" * 40), self.SELECTED)
+            self.assertEqual(publish.select_lane("stage", self.RUNNING, self.SELECTED), (self.SELECTED, self.BEFORE))
         self.assertEqual(calls, [("paired", "111122223333", "a" * 40), ("snapshot", "stage"),
                                  ("stage", self.SELECTED, self.RUNNING)])
         with patch.dict(os.environ, {"LAMBDA_TILE_REPO": "registry.example/other"}):
             with self.assertRaises(ValueError):
-                publish.select_lane("stage", self.RUNNING, "a" * 40)
+                publish.select_lane("stage", self.RUNNING, self.SELECTED)
 
     def test_a_lane_repository_error_keeps_its_aws_code(self):
         lane = publish.lane_release()
@@ -2003,7 +2534,7 @@ class LaneReleaseTests(unittest.TestCase):
                              "github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && "
                              "(github.event_name != 'workflow_run' || (vars.FLEET_LAMBDA_LANE == 'on' && "
                              "github.event.workflow_run.conclusion == 'success' && "
-                             "github.event.workflow_run.event == 'push' && "
+                             "contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event.workflow_run.event) && "
                              "github.event.workflow_run.head_branch == 'main' && "
                              "github.event.workflow_run.head_repository.full_name == github.repository))", job)
         # Invariant 2: a lane-started run never shares the push deploys' group.
@@ -2165,7 +2696,7 @@ class ResolveRetransmitTests(unittest.TestCase):
         tile = dict(frame_url="wss://a.fcvm.dev/frames", frame_url_v4="wss://b.fcvm.dev:20200/frames")
         out = io.StringIO()
         with patch.object(smoke, "PUBLIC_RESOLVERS", (resolver,)), patch.object(smoke, "RESOLVE_WITHIN", 0.6), \
-                contextlib.redirect_stdout(out):
+                patch.object(smoke, "attribute_lookup", lambda host, qtype: None), contextlib.redirect_stdout(out):
             with self.assertRaises(TimeoutError):
                 smoke.prove_resolves(tile)
         self.assertEqual(json.loads(out.getvalue())["record"], "frame_url")
@@ -2180,13 +2711,168 @@ class ResolveRetransmitTests(unittest.TestCase):
         tile = dict(frame_url="wss://a.fcvm.dev/frames", frame_url_v4="wss://b.fcvm.dev:20200/frames")
         out = io.StringIO()
         with patch.object(smoke, "PUBLIC_RESOLVERS", (resolver,)), patch.object(smoke, "RESOLVE_WITHIN", 0.6), \
+                patch.object(smoke, "attribute_lookup", lambda host, qtype: [12]), \
                 contextlib.redirect_stdout(out), self.assertRaises(TimeoutError) as caught:
             smoke.prove_resolves(tile)
         self.assertIsNotNone(smoke.describe(caught.exception), "the failure line would print no error text")
         lines = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(lines, [{"resolve": "no answer", "record": "frame_url", "type": "AAAA",
-                                  "resolver": resolver, "sends": len(received), "within_s": 0.6}])
+                                  "resolver": resolver, "sends": len(received), "within_s": 0.6,
+                                  "nameserversMs": [12]}])
         self.assertNotIn("fcvm.dev", out.getvalue() + str(caught.exception))
+
+
+class ResolveFlowTests(unittest.TestCase):
+    """A viewer path that stops passing one UDP flow (ejc3/fcvm#2377): each retransmit goes
+    from a socket of its own, so the lookup does not die with the flow."""
+
+    def test_a_silent_flow_does_not_fail_the_lookup(self):
+        # A resolver on loopback that never answers the first source port it hears from and
+        # answers any other: what the GitHub-hosted runners showed, a flow whose datagrams
+        # were all lost while a new flow to the same resolver was answered.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        ports, stop = [], threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    query, peer = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                ports.append(peer[1])
+                if peer[1] == ports[0]:
+                    continue
+                question = query[12:len(query) - 11]
+                reply = query[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question
+                reply += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([192, 0, 2, 9])
+                sock.sendto(reply, peer)
+
+        thread = threading.Thread(target=loop)
+        thread.start()
+        self.addCleanup(lambda: (stop.set(), thread.join(), sock.close()))
+        found, sends = smoke.resolve("127.0.0.1:%d" % sock.getsockname()[1], "tile.example", 1, 2.0)
+        self.assertEqual([str(a) for a in found], ["192.0.2.9"])
+        self.assertGreaterEqual(sends, 2)
+        self.assertEqual(len(set(ports)), len(ports), "each send leaves from a port of its own")
+
+    def test_a_descriptor_past_1023_still_waits(self):
+        # select() refuses a descriptor numbered 1024 or more; the probes run one lookup per
+        # tile in threads that each also hold a TLS socket.
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 1100 if hard == resource.RLIM_INFINITY else min(hard, 1100)
+        self.assertGreaterEqual(want, 1100, "this test needs 1100 descriptors")
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        held = []
+        self.addCleanup(lambda: [os.close(fd) for fd in held])
+        while not held or held[-1] < 1030:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        resolver, _ = ResolveRetransmitTests.serve(self, drop=0)
+        found, _ = smoke.resolve(resolver, "tile.example", 1, 2.0)
+        self.assertEqual([str(a) for a in found], ["192.0.2.7"])
+
+    def test_a_send_that_fails_raises_its_error_at_once(self):
+        real = socket.socket
+
+        class Unreachable(real):
+            def send(self, data):
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+        start = time.monotonic()
+        with patch.object(smoke.socket, "socket", Unreachable), self.assertRaises(OSError) as caught:
+            smoke.resolve("127.0.0.1:53", "tile.example", 1, 2.0)
+        self.assertEqual(caught.exception.errno, errno.ENETUNREACH)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+
+class NameserverAttributionTests(unittest.TestCase):
+    """A public resolver's timeout says how fast the zone's own nameservers answer the viewer."""
+
+    def serve(self, answer):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    query, peer = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                reply = answer(query)
+                if reply is not None:
+                    sock.sendto(reply, peer)
+
+        thread = threading.Thread(target=loop)
+        thread.start()
+        self.addCleanup(lambda: (stop.set(), thread.join(), sock.close()))
+        return sock.getsockname()[1]
+
+    @staticmethod
+    def reply(query, records):
+        question = query[12:len(query) - 11]
+        out = query[:2] + struct.pack(">HHHHH", 0x8580, 1, len(records), 0, 0) + question
+        for kind, rdata in records:
+            out += b"\xc0\x0c" + struct.pack(">HHIH", kind, 1, 60, len(rdata)) + rdata
+        return out
+
+    def test_the_timeout_line_carries_the_nameservers_answers_and_no_name(self):
+        # One loopback server plays the public resolver (silent for the tile, answering the
+        # zone's NS and the nameserver's A) and the zone's nameserver (answering the tile).
+        def answer(query):
+            name, i = smoke.read_name(query, 12)
+            kind = struct.unpack(">H", query[i:i + 2])[0]
+            if name == "tiles.example.test" and kind == 2:
+                # Slower than the patched RESOLVE_WITHIN: the attribution has a bound of its own.
+                time.sleep(0.7)
+                target = b"\x03ns1\xc0\x0c"
+                return self.reply(query, [(2, target)])
+            if name == "ns1.tiles.example.test" and kind == 1:
+                return self.reply(query, [(1, bytes([127, 0, 0, 1]))])
+            if name.startswith("slot-1") and query[2] & 0x01 == 0:
+                rdata = bytes([192, 0, 2, 3]) if kind == 1 else socket.inet_pton(socket.AF_INET6, "2001:db8::3")
+                return self.reply(query, [(kind, rdata)])
+            return None
+        port = self.serve(answer)
+        tile = {"frame_url": "wss://slot-1-abcdefgh.tiles.example.test/frames",
+                "frame_url_v4": "wss://slot-1-abcdefgh-v4.tiles.example.test/frames"}
+        out = io.StringIO()
+        with patch.object(smoke, "DNS_PORT", port), patch.object(smoke, "PUBLIC_RESOLVERS", ("127.0.0.1",)), \
+                patch.object(smoke, "RESOLVE_WITHIN", 0.6), patch.object(smoke, "frame_host",
+                                                                         lambda url: url[6:].split("/")[0]), \
+                contextlib.redirect_stdout(out), self.assertRaises(TimeoutError):
+            smoke.prove_resolves(tile)
+        line = json.loads(out.getvalue())
+        self.assertEqual(line["resolver"], "127.0.0.1")
+        self.assertEqual(len(line["nameserversMs"]), 1)
+        self.assertIsInstance(line["nameserversMs"][0], int)
+        self.assertNotIn("example.test", out.getvalue())
+
+    def test_a_short_reply_to_the_ns_query_leaves_the_timeout_line(self):
+        # A reply of 6 bytes with the query's id: struct.unpack on it used to escape the
+        # attribution and replace the fixed-text timeout with an exception of its own.
+        port = self.serve(lambda query: query[:6] if query[-15:-13] == b"\x00\x02" else None)
+        tile = {"frame_url": "wss://slot-1-abcdefgh.tiles.example.test/frames",
+                "frame_url_v4": "wss://slot-1-abcdefgh-v4.tiles.example.test/frames"}
+        out = io.StringIO()
+        with patch.object(smoke, "DNS_PORT", port), patch.object(smoke, "PUBLIC_RESOLVERS", ("127.0.0.1",)), \
+                patch.object(smoke, "RESOLVE_WITHIN", 0.6), patch.object(smoke, "frame_host",
+                                                                         lambda url: url[6:].split("/")[0]), \
+                contextlib.redirect_stdout(out), self.assertRaises(TimeoutError) as caught:
+            smoke.prove_resolves(tile)
+        self.assertIsNotNone(smoke.describe(caught.exception))
+        self.assertIsNone(json.loads(out.getvalue())["nameserversMs"])
+
+    def test_a_compressed_name_is_read_and_a_pointer_loop_is_refused(self):
+        m = b"\x00" * 12 + b"\x05tiles\x07example\x00" + b"\x03ns1\xc0\x0c"
+        self.assertEqual(smoke.read_name(m, 27), ("ns1.tiles.example", 33))
+        with self.assertRaises(ValueError):
+            smoke.read_name(b"\x00" * 12 + b"\xc0\x0c", 12)
 
 
 class SettleBoundTests(unittest.TestCase):
@@ -2343,6 +3029,16 @@ class ProdDecideTests(unittest.TestCase):
             prod.decide()
 
     def test_a_smoke_that_started_before_the_web_release_finished_does_not_count(self):
+        self.gh.run("fleet-web-deploy.yml", "f" * 40, [release_job("Deploy fcvm-fleet-stage", "Deploy", 1050, 1200)])
+        self.skips("no staging smoke")
+
+    def test_a_smoke_whose_first_viewer_started_before_the_web_release_finished_does_not_count(self):
+        # The IPv6 viewer runs first (fleet-viewer-smoke.yml): the smoke starts when it does, and
+        # ends when the IPv4 viewer does.
+        self.gh.jobs[self.coordinator_run][1:] = [
+            {"name": "smoke / IPv6 viewer", "conclusion": "success", "started_at": ts(1100), "completed_at": ts(1300)},
+            {"name": "smoke / IPv4-only viewer", "conclusion": "success", "started_at": ts(1310), "completed_at": ts(1500)}]
+        self.assertEqual(prod.decide()[0]["smoke_run"], self.coordinator_run)
         self.gh.run("fleet-web-deploy.yml", "f" * 40, [release_job("Deploy fcvm-fleet-stage", "Deploy", 1050, 1200)])
         self.skips("no staging smoke")
 
@@ -3325,6 +4021,26 @@ class ProdWorkflowTests(unittest.TestCase):
         final = steps["fleet-prod-promote.yml"].split("      - name: The promotion failed\n", 1)[1]
         self.assertIn("if: ${{ always() }}", final)
 
+    def test_no_runner_wait_falls_between_the_two_viewers(self):
+        # The fleet sleeps 10 minutes after its last viewer leaves and terminates its GPU hosts;
+        # a g4dn.metal counts against the account's G quota for about 15 minutes more while it
+        # shuts down. With the IPv4 viewer first, the IPv6 job asked for a self-hosted runner
+        # only when the IPv4 viewer had left, and waited 10.9 to 18.2 minutes for one in the five
+        # IPv6 failures of 2026-11-21 to 11-28 (staging and prod). The fleet slept in between,
+        # the IPv6 viewer woke it again inside its old host's shutdown, and EC2 refused the new
+        # host (VcpuLimitExceeded) until after the smoke's 600 s wait: every fcvm tile was not
+        # running. So the viewer on the self-hosted runner runs first, and the viewer on the
+        # GitHub-hosted runner, which starts in seconds, follows it.
+        for name in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            with self.subTest(workflow=name):
+                jobs = self.jobs(name)
+                self.assertIn("runs-on: [self-hosted, Linux, ARM64]", jobs["ipv6"])
+                self.assertIn("runs-on: ubuntu-24.04", jobs["ipv4"])
+                self.assertNotRegex(jobs["ipv6"], r"(?m)^    needs:")
+                self.assertRegex(jobs["ipv4"], r"(?m)^    needs: ipv6$")
+                # The second viewer runs whatever the first found, as the IPv6 viewer did.
+                self.assertIn("!cancelled()", jobs["ipv4"])
+
     def test_the_prod_smoke_is_both_families_with_the_unverified_probe_and_its_callers_pass_secrets(self):
         jobs = self.jobs("fleet-prod-smoke.yml")
         for job, family in (("ipv4", "v4"), ("ipv6", "v6")):
@@ -3347,6 +4063,31 @@ class ProdWorkflowTests(unittest.TestCase):
         patterns = re.findall(r"^      - '([^']+)'", self.text("fleet-coordinator-deploy.yml"), re.M)
         for test in tests:
             self.assertTrue(any(fnmatch.fnmatchcase(f"tests/{test}.rs", p) for p in patterns), test)
+
+
+class NoBroadcastAnswerTest(unittest.TestCase):
+    """A playback request that brings no broadcast URL names what /live answered (#1988: a prod
+    promotion failed on "no broadcast to play" with nothing to say why)."""
+
+    def test_each_answer_is_told_apart(self):
+        self.assertEqual(smoke.no_broadcast_answer(None, ["a fresh playback token at most every 2 s"]), "error")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": None}, ["x"]), "error")
+        self.assertEqual(smoke.no_broadcast_answer(None, []), "silent")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": None}, []), "no token")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission"}, []), "no token")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": {"value": ""}}, []), "empty")
+
+    def test_each_answer_has_its_own_printed_message_and_errors_are_recorded(self):
+        source = (HERE / "stage-smoke.py").read_text()
+        step = source.split('step("broadcast: a fresh playback token")', 1)[1].split("prove_broadcast(", 1)[0]
+        self.assertIn("why = no_broadcast_answer(answered, errors[errors_before:])", step)
+        messages = [m for m in smoke.own_messages() if m.startswith("no broadcast to play: ")]
+        self.assertEqual(len(messages), 4)
+        for m in messages:
+            self.assertIn(f'raise AssertionError("{m}")', step)
+            self.assertEqual(smoke.describe(AssertionError(m)), m)
+        take = source.split("        def take(message):", 1)[1].split("        def reopen(", 1)[0]
+        self.assertIn('elif message.get("type") == "error":\n                errors.append(message.get("reason"))', take)
 
 
 if __name__ == "__main__":

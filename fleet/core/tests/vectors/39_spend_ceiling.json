@@ -320,7 +320,7 @@
         "id": "w1",
         "name": "wake",
         "outcome": "refused",
-        "summary": "today's GPU budget is spent; the fleet rests until 00:00 UTC",
+        "summary": "wake refused",
         "viewer": "v1"
       },
       {
@@ -329,7 +329,7 @@
         "id": "c2",
         "name": "claim_gpu",
         "outcome": "refused",
-        "summary": "today's GPU budget is spent; the fleet rests until 00:00 UTC",
+        "summary": "claim_gpu refused",
         "viewer": "v1"
       },
       {
@@ -338,7 +338,7 @@
         "id": "r2",
         "name": "restart_now",
         "outcome": "refused",
-        "summary": "today's GPU budget is spent; the fleet rests until 00:00 UTC",
+        "summary": "restart_now refused",
         "viewer": "v1"
       },
       {

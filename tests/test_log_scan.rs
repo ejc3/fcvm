@@ -2732,6 +2732,158 @@ fn review_gate_treats_a_status_block_walkthrough_with_additions_as_a_claim() {
     }
 }
 
+/// The head the reviewed range of the unit-tests walkthrough fixture ends at.
+const UNIT_TESTS_WALKTHROUGH_HEAD: &str = "3e5a7c9b1d2f4e6a8c0b2d4f6e8a1c3b5d7f9e02";
+
+/// CodeRabbit's summary comment as posted on #2442 (2026-12-10), whose Finishing Touches block
+/// holds one fold titled "Generate unit tests", without the "(beta)" the listed shape required.
+/// It needs no disposition and covers the head its reviewed range ends at, and only that head.
+///
+/// Before this the block failed its shapes, so the whole comment read as an unanswered finding
+/// on #2437 and #2442.
+#[test]
+fn review_gate_reads_a_coderabbit_walkthrough_with_a_plain_unit_tests_fold() {
+    require_jq();
+    let (code, out) = run_gate_on_comment(
+        "cr-unit-tests-walkthrough",
+        "coderabbitai",
+        "Bot",
+        &review_gate_fixture("cr-clean-walkthrough-unit-tests.md"),
+        UNIT_TESTS_WALKTHROUGH_HEAD,
+    );
+    assert!(
+        !out.contains("carry no disposition") && !out.contains("UNANSWERED"),
+        "a walkthrough reporting no actionable comments is not a finding.\n{out}"
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("HEAD COVERED"),
+        "a range that ends at the head covers it.\n{out}"
+    );
+
+    let (code, out) = run_gate_on_comment(
+        "cr-unit-tests-walkthrough-other-head",
+        "coderabbitai",
+        "Bot",
+        &review_gate_fixture("cr-clean-walkthrough-unit-tests.md"),
+        "deadbeef",
+    );
+    assert!(
+        !out.contains("carry no disposition") && !out.contains("UNANSWERED"),
+        "a walkthrough reporting no actionable comments is not a finding.\n{out}"
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("UNREVIEWED HEAD") && !out.contains("HEAD COVERED"),
+        "a range that ends elsewhere covers no head.\n{out}"
+    );
+}
+
+/// The unit-tests walkthrough with a notice, without its no-actionable line, or with anything
+/// added, is a claim, and only text added outside the status and recent-review blocks leaves
+/// the head covered. A walkthrough whose range ends at an older commit covers nothing even
+/// though the commit markers in its free regions still name the head: those regions are the
+/// bot's prose and are not read.
+#[test]
+fn review_gate_treats_a_unit_tests_walkthrough_with_a_notice_or_additions_as_a_claim() {
+    require_jq();
+    let text = std::fs::read_to_string(
+        repo_root().join("tests/fixtures/review-gate/cr-clean-walkthrough-unit-tests.md"),
+    )
+    .unwrap();
+    let clean = "No actionable comments were generated in the recent review.";
+    let stack_end = "<!-- review_stack_entry_end -->\n";
+    let notice = |kind: &str, payload: &str| {
+        text.replacen(
+            stack_end,
+            &format!(
+                "{stack_end}<!-- This is an auto-generated comment: {kind} by coderabbit.ai -->\n\n{payload}\n\n<!-- end of auto-generated comment: {kind} by coderabbit.ai -->\n"
+            ),
+            1,
+        )
+    };
+    // (what was changed, the body, whether it is a claim, whether the head is still covered)
+    let cases = [
+        (
+            "a rate-limit notice",
+            notice(
+                "rate limited",
+                "> [!WARNING]\n> ## Review limit reached\n> \n> **Next included review available in 17 minutes.**",
+            ),
+            true,
+            false,
+        ),
+        (
+            "an in-progress notice",
+            notice(
+                "review in progress",
+                "> [!NOTE]\n> ## Currently processing new changes in this PR. This may take a few minutes, please wait...",
+            ),
+            true,
+            false,
+        ),
+        (
+            "no no-actionable line",
+            text.replacen(&format!("{clean}\n"), "", 1),
+            true,
+            false,
+        ),
+        (
+            "findings in place of the clean line",
+            text.replacen(clean, "Actionable comments posted: 1", 1),
+            true,
+            false,
+        ),
+        (
+            "a finding in its fold title",
+            text.replacen(
+                "Generate unit tests</strong>",
+                "Generate unit tests: P1 drops the last row</strong>",
+                1,
+            ),
+            true,
+            true,
+        ),
+        (
+            "a finding appended",
+            format!("{text}\nP1: this drops the last row\n"),
+            true,
+            true,
+        ),
+        (
+            "a range that ends at an older commit",
+            text.replacen(
+                &format!(" and {UNIT_TESTS_WALKTHROUGH_HEAD}."),
+                " and eb7fa388b1685edcb70514be82f072d7d6525819.",
+                1,
+            ),
+            false,
+            false,
+        ),
+    ];
+    for (case, body, claim, covers) in cases {
+        assert_ne!(body, text, "{case}: the fixture edit did not apply");
+        let (code, out) = run_gate_on_comment(
+            "cr-unit-tests-walkthrough-claim",
+            "coderabbitai",
+            "Bot",
+            &serde_json::to_string(&body).unwrap(),
+            UNIT_TESTS_WALKTHROUGH_HEAD,
+        );
+        assert_eq!(code, Some(1), "{case}\n{out}");
+        assert_eq!(
+            out.contains("carry no disposition"),
+            claim,
+            "the walkthrough with {case}: claim must be {claim}.\n{out}"
+        );
+        assert_eq!(
+            out.contains("HEAD COVERED"),
+            covers,
+            "the walkthrough with {case}: head covered must be {covers}.\n{out}"
+        );
+    }
+}
+
 /// The head the range quoted in the review-limit notice fixture ends at.
 const LIMIT_NOTICE_HEAD: &str = "7e1f3a5c9b2d4f6081a3c5e7092b4d6f8a0c2e4b";
 

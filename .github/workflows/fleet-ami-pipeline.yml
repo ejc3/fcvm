@@ -60,7 +60,7 @@ jobs:
             || { echo "::error::$SOURCE_SHA does not build ENA into the host kernel (kernel/host-x86.conf); not requested (ejc3/aws#823)"; exit 1; }
           git show "$SOURCE_SHA:fleet/ami/pipeline_guest.py" 2>/dev/null | grep -q '^def launch_path_proof(' \
             || { echo "::error::$SOURCE_SHA has no launch-path acceptance (fleet/ami/pipeline_guest.py launch_path_proof); not requested (ejc3/aws#823)"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-west-1

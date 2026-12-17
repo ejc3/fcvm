@@ -400,7 +400,7 @@ Uses veth pairs + IPv6 routing for kernel line-rate networking without userspace
 - Requires root and a host with a global IPv6 /64 subnet (or `--ipv6-prefix` to specify one explicitly)
 - Native IPv6 routing through the kernel stack (no userspace L4 translation)
 - Each VM gets a unique IPv6 derived from the host's /64 prefix, or the address `--ipv6-address` names inside the prefix in use (not its address 0 or 1)
-- A VM leases its address before using it: an exclusive `flock` on `/run/fcvm/routed-ipv6/<address>.lock`, held until its network is torn down and released by the kernel if the process dies. Of two VMs that ask for one address together, exactly one gets it. If the lease is free but the host already has a /128 route for the address, in any routing table, the route belongs to something other than a live fcvm VM (the host itself, a VM that died without cleanup, another program), so a given address is refused and a derived one is re-derived
+- A VM leases its address before using it: an exclusive `flock` on `/run/fcvm/routed-ipv6/<address>.lock`, held until its network is torn down and released by the kernel if the process dies. A killed VM's lease file is removed by a sweep of the directory, which a start runs at most once per 5 s (`src/sweep.rs`); a start holds the directory's `flock` shared while it opens and locks its own file, and the sweep tries the files' locks only under that lock held exclusively. Of two VMs that ask for one address together, exactly one gets it. If the lease is free but the host already has a /128 route for the address, in any routing table, the route belongs to something other than a live fcvm VM (the host itself, a VM that died without cleanup, another program), so a given address is refused and a derived one is re-derived
 - Port forwarding via built-in TCP proxy (`setns` + tokio relay): a mapping listens on its HOSTIP, or on the VM's loopback IP (same allocation as rootless) when it names none
 - Parallel-safe: per-VM routes, proxy NDP, ip6tables rules
 
@@ -490,14 +490,15 @@ Each VM has:
 ├── initrd/
 │   └── fc-agent-{sha}.initrd  # fc-agent injection initrd (SHA of binary)
 ├── vm-disks/
-│   └── vm-{id}/
-│       └── disks/rootfs.raw   # CoW reflink copy per VM
+│   └── {bucket}/              # first byte of sha256(vm-id), two hex digits
+│       └── vm-{id}/
+│           └── disks/rootfs.raw   # CoW reflink copy per VM
 ├── snapshots/
 │   └── {snapshot-name}/
 │       ├── vmstate.snap       # VM memory snapshot
 │       ├── disk.snap          # Disk snapshot
 │       └── config.json        # VM configuration
-├── state/                     # VM state JSON files
+├── state/                     # markers: which runtime directory holds the VM states
 ├── image-cache/               # Container image layers (sha256:{digest}/)
 └── cache/                     # Downloaded cloud images
 ```
@@ -517,7 +518,7 @@ Each VM has:
 
 2. **btrfs reflinks** (current implementation)
    ```bash
-   cp --reflink=always /mnt/fcvm-btrfs/rootfs/layer2-{sha}.raw /mnt/fcvm-btrfs/vm-disks/{id}/disks/rootfs.raw
+   cp --reflink=always /mnt/fcvm-btrfs/rootfs/layer2-{sha}.raw /mnt/fcvm-btrfs/vm-disks/{bucket}/{id}/disks/rootfs.raw
    ```
 
 **Benefits**:
@@ -611,7 +612,7 @@ Which kernels carry that patch:
 | KVM that runs the restored guest | carries the patch |
 |---|---|
 | fcvm's x86_64 host kernel (`[kernel_profiles.nested.amd64.host_kernel]`, `kernel/patches-x86-host`), on the x64 runners and the fleet's GPU hosts once their images are rebuilt from a main that has it | yes |
-| KVM inside an fcvm guest, for a VM restored inside that guest: `nested.amd64` (6.18.60, a port in `kernel/patches-x86`), `phone.amd64` (7.3.3, a link to the host's patch in `kernel/patches-phone-7.3`) and the `mountinfo` pair (6.16.1, a port in `kernel/patches-mountinfo`, to which the control's `kernel/patches-mountinfo-base` links) | yes |
+| KVM inside an fcvm guest, for a VM restored inside that guest: `nested.amd64` and `phone.amd64` (7.3.8, links to the host's patch in `kernel/patches-x86` and `kernel/patches-phone-7.3`) and the `mountinfo` pair (6.16.1, a port in `kernel/patches-mountinfo`, to which the control's `kernel/patches-mountinfo-base` links) | yes |
 | a distribution's or any other kernel from 6.15 on that fcvm did not build | no |
 
 `every_x86_kernel_that_builds_kvm_carries_the_pv_kick_patch`
@@ -634,6 +635,70 @@ kick. It cannot tell whether a commit does. The fork's own tests do that
 and nothing at run time tells a kernel that keeps the kick from one that clears it. On
 x86_64 the direct snapshot run tests require the kick line in the clone's Firecracker log,
 which shows the `[firecracker]` build ran the step, not that the kick lasted.
+
+### Cloud Hypervisor: the build and its snapshots
+
+fcvm's Cloud Hypervisor is upstream's main branch at the commit `[cloud_hypervisor]` in
+`rootfs-config.toml` names, with no patch of fcvm's own. Until 2026-11 it was a fork branch
+49 commits past v52.0 carrying a restore mode of fcvm's (`memory_restore_mode=map`). Upstream
+has had the same mechanism since v54.0 as `copyonwrite`, and in the 2,412 commits between
+the two it fixed three defects in arm64 snapshot and restore that fcvm hit on the fork
+(#2155).
+
+- **One build.** `fcvm setup --cloud-hypervisor` clones the repository, checks out the
+  configured commit, refuses a checkout whose HEAD is anything else, and builds it with
+  `--locked` and the toolchain in fcvm's `rust-toolchain.toml`. It installs the binary only
+  if its `--version` ends in `-g` and the commit's first twelve digits, the form
+  `git describe` gives it. The binary is
+  `cloud-hypervisor-<hash>.bin` in the store, the hash over the repository, the commit, the
+  architecture and the libc. Launch computes that name from the config and runs that file.
+  When it is absent the launch fails and names the setup command: no other build in the
+  store and nothing on PATH stands in. `FCVM_CLOUD_HYPERVISOR_BIN` names another binary on
+  purpose.
+- **What a restore passes** (`ch_restore_args`, `src/commands/common.rs`):
+  - `memory_restore_mode=copyonwrite` maps the snapshot's memory file `MAP_PRIVATE` over
+    guest RAM, so clones of one snapshot share its clean pages through the page cache.
+    Upstream falls back to reading the whole file, with one line in its log, when it
+    judges the guest's RAM unsuitable. fcvm configures nothing that triggers it, and reads
+    the VMM's `/proc/<pid>/maps` after the resume: a restore whose VMM does not map the
+    memory file fails.
+  - `clock_restore_mode=preserve` resumes the guest's clock at its value when the source
+    was paused. Upstream's default (`advance`) adds the wall time since the snapshot, so a
+    clone of a day-old snapshot would start a day ahead on CLOCK_MONOTONIC with every armed
+    timer expired. The guest's wall clock is fcvm's to set: fc-agent's restore handler
+    steps it from the host's time, and a raw guest's agent sets it from the clock line its
+    namespace serves. `preserve` is on upstream's main (2026-11-23) and in no release.
+- **A snapshot belongs to the build that wrote it.** The snapshot's metadata records what
+  its VMM printed for `--version`, and a restore on a build that prints anything else, or of
+  a snapshot that records none, is refused before it creates anything, with both builds
+  named. A create whose VMM's build cannot be named (its binary was replaced after it
+  started) fails before the pause. Cloud Hypervisor's `state.json` is that build's device
+  state, and upstream promises compatibility for live migration from the two previous
+  releases only. The snapshot cache key holds the binary's path, which holds the commit for
+  the configured build, so a cached snapshot is taken again after the pin moves. A binary
+  named by `FCVM_CLOUD_HYPERVISOR_BIN` and replaced in place keeps its path: `podman run`
+  then meets the refusal, deletes the cached entry and boots fresh. The fleet's Windows gold
+  snapshot is keyed by the build too (`gold_key`, `src/fleet/agent/windows.rs`).
+- **The config section is `repo` and `commit`.** A config written by an older fcvm has
+  `branch` and no `commit` there and does not parse; `make build` and
+  `fcvm setup --generate-config --force` write the current one.
+- **A source resumed in place keeps the host's time.** `snapshot create` without `--stop`
+  pauses the VM, saves it and resumes it. On x86_64 the fork set the guest's clock back to
+  its value at the pause, so the guest fell behind by every pause; upstream sets it with
+  the wall time that passed. On arm64 the counter runs through the pause on both (#2173).
+  Measured in docs/fleet/windows-sandboxes.md, "The fork against upstream".
+- **A snapshot of a clone** is written by cloning the extents of the memory file the clone
+  maps (FICLONERANGE) and then writing the pages the clone changed. The result holds every
+  page: `test_cloud_hypervisor_snapshot_of_a_clone_outlives_its_parent_snapshot` deletes the
+  parent snapshot and reads back memory from both generations.
+- **`vm.create`** asks for the virtio-net offloads (checksum, TSO, UFO), which upstream
+  stopped offering by default in v54.0.
+
+**Moving the pin.** Change `commit`, read upstream's release notes and the commits since
+the old one for the options and defaults above, then run the Cloud Hypervisor tests
+(`make test-root FILTER="-E 'test(/cloud_hypervisor/) | test(/^gym_pairs_/)'"`) on arm64 and
+`fleet/windows/measure-restore.sh` on an x86_64 host. Every Cloud Hypervisor snapshot is
+created again afterwards.
 
 ### Disk-Only Snapshots & Cold-Boot Clones
 
@@ -806,12 +871,12 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 | | |
 |---|---|
 | Owner | One pool process per data directory and user (`<data_dir>/netpool/<user>/`, `pool.lock` held for life, `pool.sock`). Holders and pastas are its children with `PR_SET_PDEATHSIG`, forked from its main thread. |
-| Claim | `PastaNetwork::setup` of a restored clone with no published port connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. A pool whose key no clone asks for says so in its log, and whether the host has changed since it started. |
+| Claim | `PastaNetwork::setup` of a restored clone with no published port connects to `pool.sock` and sends the key of its network (`PastaNetwork::pool_key`: the links, pasta's command line with the host's IPv6 address, the ids the holder's user namespace maps with digests of `/etc/subuid` and `/etc/subgid`, which decide their layout, and a digest of `/etc/resolv.conf`, which pasta reads at its start; a TUN pool's key holds the links and the ids, since no pasta runs in its namespaces). The pool answers with the user and network namespace descriptors, a channel to the holder for sockets, the TAP's name, the slot and its generation. The claimer checks that the socket is served by its own user (`SO_PEERCRED`). A claim that fails in any way (no answer in 2 s, a pool that is stopping, a wrong reply) is logged and the clone builds its own namespace: a clone is never worse off because a pool exists. When a clone asks for another key, the pool probes the host again (at most once a second): if the host has changed since its namespaces were built (its IPv6 address, a resolver file, the invoking user), it builds for the host as it is now, destroying every ready namespace at once and every lent one when its lease ends. A pool whose key no clone asks for otherwise says so in its log. |
 | Lease | The connection. The VMM inherits it across its exec (`NamespaceParams::keep_fds`), so it reads end-of-file only when the clone and its VMM have both exited. |
-| TAP | The holder makes the VMM's TAP attached and keeps the queue open (`rtnl::add_attached_tap`): the device has a carrier from its build on. The grant carries a copy of the queue, the VMM inherits it beside the lease, and Firecracker uses the device through it (`host_dev_fd` in the snapshot load's network override and in `PUT /network-interfaces`; ejc3/firecracker builds whose version says `tap-fd`). No VMM attaches or detaches, so a clone's start and stop take no `rtnl_mutex` hold for a link event or a grace period (an attach and detach by name hold it 1.5 ms or more per clone life on a host with 2000 namespaces, `bench/start-rate/pieces/RESULTS.md`). The kernel purges a queue only when it is closed, so the holder empties it before each lessee (`rtnl::drain_tap`, at `adopt`). A clone whose VMM does not take a queue is not pooled (`vmm_takes_a_tap_queue`). |
+| TAP | The holder makes the VMM's TAP attached and keeps the queue open (`rtnl::add_attached_tap`): the device has a carrier from its build on. The grant carries a copy of the queue, the VMM inherits it beside the lease, and Firecracker uses the device through it (`host_dev_fd` in the snapshot load's network override and in `PUT /network-interfaces`; ejc3/firecracker builds whose version says `tap-fd`). No VMM attaches or detaches, so a clone's start and stop take no `rtnl_mutex` hold for a link event or a grace period (an attach and detach by name hold it 1.5 ms or more per clone life on a host with 2000 namespaces, `bench/start-rate/pieces/RESULTS.md`). The kernel purges a queue only when it is closed, so the holder empties it before each lessee (`rtnl::drain_queue`, at `adopt`), and a TUN namespace's TUN queue with it. A TUN namespace's forwarder runs in the clone, over the TUN it asks the holder for on its own channel, and holds a descriptor of the lease for as long as it runs, so the pool cannot lend the namespace again while a past clone's forwarder can read the TUN. A clone whose VMM does not take a queue is not pooled (`vmm_takes_a_tap_queue`). |
 | Reset | The lease's end is all that says the VMM is gone: the TAP stays attached by its holder, so its carrier says nothing, and the wait for it that a by-name TAP allowed is not made. The VMM alone is given the queue, with the lease, and both are close-on-exec everywhere else. pasta is told over its control socket to forget the guest (`src/network/pesto.rs`: every flow closed, the guest MAC and addresses it learned put back; a patch fcvm carries on passt, as is `--no-neigh-notify`, which these pastas run with), so pasta is not restarted and its TAP never changes carrier; the holder destroys every TCP socket, deletes every resolved neighbour and every address the bridge learned, and removes and re-adds the namespace's addresses, which makes their routes anew and drops a path MTU or redirect a guest's ICMP left on them (`netns_agent::reset`). No `/proc/sys` path is opened. |
 | Verify | The holder's fingerprint of the namespace (`src/network/fingerprint.rs`: links with their carrier, addresses, routes, policy rules, neighbours, bridge table, extra qdiscs, per-link settings, cached routes, nftables tables, sockets in use by protocol; its module doc lists what it does not read and why) must equal the one taken at build. It is retried for 2 s, for the state that trails a link change. A dump the kernel interrupted or failed is an error, never a shorter listing, and so is a fingerprint too long for one message. A namespace that still differs is destroyed and built again. |
-| Destroy | One namespace at a time, 50 ms apart. The kernel destroys the namespaces that died since its cleanup worker last ran as one batch under `rtnl_mutex`, and each bridge in a batch costs an `rcu_barrier()` under it on kernels before Linux 25ae123db10b (14 ms on 192 CPUs, measured). |
+| Destroy | While serving, one namespace at a time, 50 ms apart. The kernel destroys the namespaces that died since its cleanup worker last ran as one batch under `rtnl_mutex`, and each bridge in a batch costs an `rcu_barrier()` under it on kernels before Linux 25ae123db10b (14 ms on 192 CPUs, measured). A stopping pool starts no build and destroys its namespaces within its stop budget (`--stop-budget-secs`, 30 s by default): one batch every 50 ms, each an even share of what is left over the batches the budget still holds (14 at a time for 8000 namespaces), and the rest at once when the budget has passed. One at a time, a stop took 80 to 130 ms a namespace on a c9gd.metal-48xl, 11 to 18 minutes for 8000, and a supervisor that killed the pool sooner left the rest to the kernel in one batch. |
 | Not pooled | A clone with a published port, an isolated namespace, a cold boot, a clone whose network key is not the pool's, and any clone when no pool runs or no namespace is free. They build their own namespace through the same builder. |
 
 **Who is trusted with a pooled TAP's queue.** A TAP a VMM attached by name showed every process attached to it as its carrier, which the kernel keeps: the pool could wait for the carrier to drop, and destroy a namespace whose TAP still had one. With the queue kept open by the holder the TAP always has a carrier, and that check does not exist. What says the last tenant is gone is its lease reading end-of-file, and what makes that enough is where the queue goes: fcvm has it close-on-exec, and it is left open across one exec, the VMM's, together with the lease (`the_queue_is_kept_open_only_where_the_lease_is`; `clones_run_in_recycled_namespaces` walks the clone's process tree and finds the queue in fcvm and the VMM alone). The queue is therefore shared among the VMMs the pool's own user runs, one after another. A VMM that its guest has taken over, and that passes the descriptor to another process before it exits, is not detected: that process can read the next tenant's frames and write frames to it. The same VMM already runs as the pool's user on the host. No cheap check closes this: comparing the queue against every descriptor of the user's processes (`kcmp`) costs a walk of `/proc` per reset, and it misses a descriptor in flight in a Unix socket's queue or held in another PID namespace.
@@ -860,12 +925,16 @@ CLOSE frame when done                  ───→     Close TCP, cleanup
 - Single writer task serializes frame writes to vsock
 - Reader task routes incoming frames to per-stream channels via `DashMap`
 - Per-connection handler: accept → SO_ORIGINAL_DST → OPEN → relay DATA
+- An application that closes its socket before OPEN_OK gets its stream a RST. One that only
+  ended its sending side keeps its stream: a sock_diag lookup of the application's socket,
+  every 500 ms, tells the two apart
 
 **Host Side** (`src/network/egress_proxy.rs`):
 - Accepts vsock connections from guest
 - OPEN frames spawn TCP connections to real destinations
 - DATA frames relayed bidirectionally between vsock and TCP
 - CLOSE/RST frames trigger cleanup
+- A RST during the connect drops the connecting socket, so it stops sending SYNs
 
 **Snapshot Restore**: After `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, a `tokio::sync::Notify`
 signal breaks the stale mux session and triggers immediate vsock reconnection.
@@ -1286,14 +1355,14 @@ command runs, and every child (Firecracker, holder, pasta) and every in-process 
 
 | | |
 |---|---|
-| where | `fcvm.slice/fcvm-<pid>-<starttime>.scope` at the cgroup2 root, written to cgroupfs directly (`FCVM_CGROUP_PARENT` names another parent, `none` disables it) |
+| where | for root, `fcvm.slice/fcvm-<pid>-<starttime>.scope` at the cgroup2 root, written to cgroupfs directly (`FCVM_CGROUP_PARENT` names another parent, `none` disables it); unprivileged with `FCVM_CGROUP_PARENT` unset, `fcvm.slice` inside the cgroup delegated to the caller |
 | why not systemd | `systemd-run --scope` cannot place a running process; `StartTransientUnit` needs a bus client and a running systemd, which containers and nested guests do not all have. A caller that wants a systemd unit starts fcvm in one (`systemd-run --scope ... env FCVM_CGROUP_PARENT=none fcvm ...`) |
 | oomd | outside the user slice, so a rule that kills a session scope does not kill the VM; a slice oomd watches is one `FCVM_CGROUP_PARENT` away |
 | confined callers | a cgroup namespace still confines (the root is the namespace's); a root caller in a sandbox slice leaves it unless `FCVM_CGROUP_PARENT` names that slice |
-| unprivileged | stays in its own cgroup, one log line |
+| unprivileged | a scope inside the cgroup delegated to it: a system unit run for the user with `Delegate=yes` and `DelegateSubgroup=`, or a subtree handed to the user outside any systemd tree. The kernel lets a process move only inside a subtree whose root it can write, and systemd forbids cgroups below ones it manages unless delegated, so `user@<uid>.service` is never used, and a user manager unit counts only once systemd marks it (`user.delegate`, after systemd commit 70a8c5eb; systemd 255 to 262 mark none). Anywhere else (an SSH session, a service, a CI runner) it stays in its own cgroup, one log line |
 | `--no-swap` | `memory.swap.max=0` on the scope before the VMM starts; refused when there is no scope with a memory controller |
 | lifetime | pdeathsig is per process and survives the move: a VM dies with its launcher where the launcher armed it; a foreground fcvm dies with its terminal's SIGHUP; a detached one outlives the session |
-| removal | at exit fcvm moves back to the cgroup it came from and removes the scope; each entry sweeps scopes whose (pid, start time) is gone, and empty `fcvm-<pid>.scope`s of earlier releases, under an `flock` on the parent that covers the empty window between a scope's `mkdir` and its owner's entry. The name is the owner record, not a `reclaim` record, because reclaim records are per data_dir and per user and a cgroup is per kernel |
+| removal | at exit fcvm moves back to the cgroup it came from and removes the scope; a start sweeps the parent when a sweep is due (`src/sweep.rs`: at most once per 5 s and parent, behind a stamp under `<data_dir>/cgroup-sweep/`), removing the scopes whose (pid, start time) is gone and the empty `fcvm-<pid>.scope`s of earlier releases. A start holds the parent's `flock` shared across the empty window between its scope's `mkdir` and its entry, and a sweep removes only under that lock held exclusively, which it waits for at most 100 ms. The name is the owner record, not a `reclaim` record, because reclaim records are per data_dir and per user and a cgroup is per kernel |
 
 ---
 
@@ -1426,33 +1495,6 @@ async fn fetch_plan() -> Result<Plan> {
 }
 ```
 
-### Rootless Podman Support
-
-The guest is configured to support rootless Podman:
-
-1. **User setup** (`create-rootfs-debian.sh`):
-   ```bash
-   # Create podman user
-   useradd -m -s /bin/bash podman
-
-   # Setup subuid/subgid ranges
-   echo "podman:100000:65536" >> /etc/subuid
-   echo "podman:100000:65536" >> /etc/subgid
-   ```
-
-2. **Podman configuration**:
-   ```bash
-   # Enable unprivileged port binding
-   sysctl -w net.ipv4.ip_unprivileged_port_start=0
-
-   # Use crun runtime (faster than runc)
-   podman --runtime=crun
-   ```
-
-3. **fc-agent runs as**:
-   - Root: When `podman.rootless = false`
-   - podman user: When `podman.rootless = true`
-
 ---
 
 ## Exec Sessions, TTY & Interactive Mode
@@ -1567,6 +1609,7 @@ One async session per connection:
 | `fcvm exec` | Execute command in running VM/container |
 | `fcvm balloon` | Print a VM's balloon target and size; with MIB, set the target first |
 | `fcvm ls` | List running VMs |
+| `fcvm paths` | Print the state and data directories this binary uses |
 | `fcvm snapshot create` | Create snapshot from running VM |
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
 | `fcvm snapshot run` | Spawn clone from memory server |
@@ -1741,9 +1784,10 @@ The memory server:
 |------|---------|---------|--------|
 | `--uffd-mode copy\|minor` | `FCVM_UFFD_MODE` | `copy` | `copy` fills faults with `UFFDIO_COPY` (private per-clone pages); `minor` serves a sealed memfd with `UFFDIO_CONTINUE` (true page sharing) |
 | `--uffd-fault-around BYTES` | `FCVM_UFFD_FAULT_AROUND` | `0` (off) | Experimental. Copy mode only. A demand fault is served first exactly as without the option, then the rest of its granule is populated: `BYTES` aligned in snapshot file offsets and clipped to the region. A fault on a page the balloon gave back is answered with zeros and gets no fault-around. A fault on a hole in the memory file is answered with zeros and gets fault-around like any other. A given-back page or a hole inside a fault's granule is stepped over. `0`, or a power of two above the host page size through `2097152`. Each fault privately materialises the rest of its granule, bar pages the balloon gave back and holes, so memory per clone grows and clones per host drop. Measured once, on a 128 GiB guest at 64 KiB: the first real page after a restore went from 518.4 s to 336.2 s, restore to healthy went from 2m23s to 4m07s, and 17.5 million pages were installed beyond the demanded ones, 14.5 per fault. Limitation: with the option on, a page that fault-around installed is never recorded, so the recorded working set converges one demanded page per granule per clone, and replay never restores what fault-around would have installed. Record the working set with the option off. A non-zero value with `--uffd-mode minor` is an error |
-| `--uffd-replay-threads COUNT` | `FCVM_UFFD_REPLAY_THREADS` | `8`, or the host's core count if lower | Copy mode only. The threads a clone's working-set replay copies on; the handler keeps planning, stepping over given-back pages and holes, and serving demand faults. `1` through `64`. One thread took 15.3 s to replay a 128 GiB guest's 9.0 GiB recorded set of 1.00 M runs, during which the guest demand-faulted 479,129 pages replay had not reached |
+| `--uffd-replay-threads COUNT` | `FCVM_UFFD_REPLAY_THREADS` | `snapshot serve`: the host's core count, up to `64`. A restore's implicit server: `8`, or the core count if lower | Copy mode only. The threads of the server's one replay pool, started when the first clone replays and shared by every clone it serves; the handler keeps planning, stepping over given-back pages and holes, and serving demand faults. `1` through `64`. One thread took 15.3 s to replay a 128 GiB guest's 9.0 GiB recorded set of 1.00 M runs, during which the guest demand-faulted 479,129 pages replay had not reached |
 | `--uffd-prefetch on\|off` | `FCVM_UFFD_PREFETCH` | `on` | Working-set replay. `on` records faulted offsets to `<memory.bin>.working-set`, replays them into later clones, and in copy mode reads the recorded set into the page cache when the serve starts and when a clone connects; `off` is fully inert: no recording, no replay, no warm-up, no files |
 | `--uffd-prefetch-record-window SECS` | `FCVM_UFFD_PREFETCH_RECORD_WINDOW` | `300` | Seconds after a clone's UFFD handshake during which its demand faults are recorded into the working set. Later faults are served but not recorded. `0` records nothing; replay of an existing record is unaffected |
+| `--working-set-key NAME` | `FCVM_UFFD_WORKING_SET_KEY` | none | Record and replay this workload's own set, `<memory.bin>.working-set@NAME` with its own lock, instead of the set every unkeyed serve of the snapshot shares. NAME is `[a-z0-9][a-z0-9-]{0,62}`. A new key starts empty. The env var also keys the implicit server inside `snapshot run`. Keyed sets are not exported, inherited or imported |
 
 **Example**:
 ```bash
@@ -1798,6 +1842,17 @@ state file, or network exists. The clone's state (`config.port_mappings`) record
 mappings it uses, a disk-only clone sets its network up from the same list, and no
 snapshot key includes the flag. `fcvm podman run` restoring from its snapshot cache
 passes its own `--publish` through the same path.
+
+`--map HOST:GUEST:ro` moves the host side of a read-only volume the snapshot mapped
+(`clone_volumes`); a read-write one is refused, since the guest keeps its sizes, times and
+pages through the writeback cache. The moved directory must hold every file the snapshot's
+guest held in that volume (the paths in its inode table): a restore answers EIO for one it
+cannot find, so `snapshot run` refuses such a directory before anything starts. The
+pre-start snapshot key holds a read-only map by its guest path and mode only, and `fcvm
+podman run` restoring from it passes its own read-only maps through the same path, so runs
+that map one guest path from different directories share it (#2239). If the run's
+directory lacks a file the snapshot's guest held, the run boots cold and takes no snapshot.
+A startup snapshot's name keeps the host path: its container already read the files.
 
 **Examples**:
 ```bash
@@ -1895,14 +1950,29 @@ temporaries are left out.
 **Purpose**: Install the snapshot that an archive from `fcvm snapshot export` carries.
 
 ```bash
-fcvm snapshot import [--input <FILE>]
+fcvm snapshot import [--input <FILE> | --input-socket <SOCKET>]
 
 # Over a pipe
 ssh other-host 'fcvm snapshot export nginx-warm' | fcvm snapshot import
 ```
 
-The snapshot is installed under the tag it was exported from. Without `--input` the archive
-is read from stdin, and a terminal is refused.
+The snapshot is installed under the tag it was exported from. Without `--input` or
+`--input-socket` the archive is read from stdin, and a terminal is refused.
+
+**A pipe is read by one thread, and other inputs by several.** Each file of an archive has a
+SHA-256 of its own in the trailer, and one core computes about 1.4 GiB of it a second, so an
+archive read in order imports no faster than that. From a regular file (`--input`) or a
+server that answers for any offset (`--input-socket`), the import reads up to four files at
+once, each with a thread that reads, one that hashes and one that writes. The checks are the
+same as for a pipe, and nothing is installed before every file has passed them.
+
+`--input-socket` names a Unix socket. For each file it reads, the import connects, sends one
+HTTP/1.1 `GET /` with `Range: bytes=<offset>-`, and reads on until it has the file. The server
+answers `206` with a `Content-Range` that starts at that offset and a `Content-Length`. The
+import fails on any other answer, and on a connection that closes before that length. It
+closes the connection when it has the file, so a server has to expect a client that leaves
+early. It is for an archive that is stored in pieces, which the server fetches as they are
+asked for.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
@@ -2000,6 +2070,8 @@ later step failed stay: each is a whole, verified entry of its store.
   the manifest's record of the memory image, and writes the set into the staging directory
   under the key of the staged files. No file of it is written before the trailer has
   verified, and it is synced and renamed into place with the rest of the directory.
+  A working set recorded for one workload (`memory.bin.working-set@NAME`, `snapshot serve
+  --working-set-key`) is not in the archive: the export leaves it behind like a lock file.
 - A working set is a hint and never fails an import. An archive that carries none installs
   a snapshot without one, and the import says so at info level. An archive that carries
   one the import cannot use also installs a snapshot without one, with one warning that
@@ -2045,6 +2117,25 @@ NAME           PID     STATUS    HEALTH    NETWORK   IMAGE
 my-nginx       12345   running   healthy   bridged   nginx:alpine
 clone-1        12350   running   healthy   rootless  (clone)
 ```
+
+#### `fcvm paths`
+
+**Purpose**: Name the directories this binary keeps VM state and data in, for tools
+outside fcvm that read state files (the benchmark harnesses under `bench/`).
+
+**Usage**:
+```bash
+fcvm paths [--json]
+```
+
+With `--json` it prints one JSON object on one line, for example
+`{"state_dir":"/mnt/fcvm-btrfs/state","data_dir":"/mnt/fcvm-btrfs"}`; without, one
+`name<TAB>path` line per directory. Each value is what `paths::state_dir()` and
+`paths::data_dir()` return for this config and `FCVM_DATA_DIR`, so a tool that asks
+follows the binary wherever it keeps its state. Fields are added, never renamed or
+removed. It reads no VM state and creates nothing. A tool asks with the binary and
+environment its VMs run with: `sudo` without `-E` drops FCVM_DATA_DIR, and the answer
+under it is then the configured directory, as it is for the VMs.
 
 #### `fcvm balloon`
 
@@ -2183,6 +2274,7 @@ fcvm/
 │   │   ├── common.rs       # Shared utilities
 │   │   ├── exec.rs         # fcvm exec
 │   │   ├── ls.rs           # fcvm ls
+│   │   ├── paths.rs        # fcvm paths
 │   │   ├── podman.rs       # fcvm podman run
 │   │   ├── setup.rs        # fcvm setup
 │   │   ├── snapshot.rs     # fcvm snapshot {create,serve,run} + UFFD server
@@ -2342,10 +2434,9 @@ Override with `FCVM_BASE_DIR` environment variable.
 ├── initrd/            # fc-agent injection initrds
 │   └── fc-agent-{sha}.initrd
 ├── vm-disks/          # Per-VM CoW disk copies
-│   └── {vm-id}/disks/rootfs.raw
+│   └── {bucket}/{vm-id}/disks/rootfs.raw
 ├── snapshots/         # Firecracker snapshots
-├── state/             # VM state JSON files
-│   └── {vm-id}.json
+├── state/             # markers: layout, runtime (the directory that holds the VM states)
 └── cache/             # Downloaded images and packages
     ├── ubuntu-24.04-arm64-{sha}.img  # Cloud image cache
     └── packages-{sha}/               # Downloaded .deb files
@@ -2361,7 +2452,7 @@ This ensures automatic cache invalidation when any component changes.
 
 ### State Persistence
 
-**VM State** (`/mnt/fcvm-btrfs/state/vms/<b>/{vm-id}.json`, `<b>` the first hex digit of the vm-id's SHA-256):
+**VM State** (`<runtime_dir>/state/vms/<bb>/{vm-id}.json`, `<bb>` the first byte of the vm-id's SHA-256 as two hex digits; the runtime directory is `/run/fcvm-<uid>/<key of the data directory>/boot-<boot id>` when root has made that base (`sudo fcvm setup`) or the caller is root, else `<data_dir>/run/boot-<boot id>`, unless `paths.runtime_dir` names a base; the data directory records which one it is bound to in `state/runtime`, and `fcvm ls --runtime-dir` prints it):
 ```json
 {
   "schema_version": 1,
@@ -2760,8 +2851,9 @@ It is a separate profile, not the default, because module support and the
 Kconfig patch would change the default kernel's release identity and every
 default snapshot cache key for VMs that never see a GPU, and because GPU VMs
 need the device-passthrough Firecracker build and `--enable-pci`, which the
-profile carries (`firecracker_branch = "agent/vfio-passthrough-hotplug"`). No
-release is published for it yet; `make setup-gpu` builds it locally.
+profile carries (`firecracker_branch = "fcvm/gpu-phone-9b58cc99"`, the
+`[firecracker]` chain with the gpu commits on top). No release is published for
+it yet; `make setup-gpu` builds it locally.
 
 ### The NVIDIA driver image
 
@@ -3596,6 +3688,18 @@ still load):
   first cold boot of a VM with the switch checks that the guest brought the
   device up and fails the run if it did not
   (`test_free_page_reporting_run_fails_when_the_guest_leaves_the_balloon_inactive`).
+- **Drive queues** (`--drive-queues N`, default 1): Firecracker serves a drive's
+  queue on one thread, one request at a time, so with one queue a guest's
+  parallel reads wait for each other. With N, each drive has N queues and N
+  host threads (`fc_q0_rootfs` and so on), and the guest spreads its vCPUs over
+  them. A read that the guest serves from its own page cache gains nothing.
+  N may not exceed the vCPUs, and Firecracker is the only backend with it; both are checked before
+  the snapshot cache is looked up. The guest finds the queues at boot and the
+  saved device state holds them, so N is in the snapshot key (left out when it
+  is 1, which keeps older keys) and a restore cannot change it. It is recorded
+  as `drive_queues` in the VM's state and in snapshot metadata, and a clone
+  that boots from the disk gets the source's number, or its own vCPU count if
+  that is lower (`test_drive_queues_follow_the_vm_through_its_snapshots`).
   The check reads the balloon's statistics first. A balloon that holds
   memory was inflated by the guest's driver, and a device whose guest has
   sent its memory counters has served its statistics queue. Either shows an

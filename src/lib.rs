@@ -1,3 +1,4 @@
+pub mod cargo_layout;
 pub mod cgroup;
 pub mod cli;
 pub mod commands;
@@ -8,18 +9,25 @@ pub mod fleet;
 pub mod gpu;
 pub mod health;
 pub mod hypervisor;
+pub mod image_archive;
 pub mod kvm_trace;
 pub mod netpool;
 pub mod network;
 pub mod paths;
 pub mod reclaim;
+pub mod runtime_dir;
 pub mod setup;
 pub mod state;
 pub mod storage;
+pub mod store_buckets;
+pub mod sweep;
 #[cfg(test)]
 mod test_child;
 #[cfg(test)]
 mod test_env;
+#[cfg(test)]
+mod test_ports;
+pub mod tls_provider;
 pub mod uffd;
 pub mod utils;
 pub mod version_cache;
