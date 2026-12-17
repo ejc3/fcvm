@@ -2741,7 +2741,14 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   layout change sends a new header and a keyframe. A tile stream's own header can change
   mid-stream (a re-tile changes its height at `rect_from_frame`); the aggregator takes the
   new header and decodes the frames that follow at its size. Each generation subscribes
-  with `?h=` of its own tile height.
+  with `?h=` of its own tile height. A renderer reads that height under the rectangle it
+  draws at that moment, which for a new generation's streams is still the old one, and
+  keeps `full_height` when it moves ("Layout generations"). So when a stream's header has a
+  `full_height` other than the region's image (by more than rounding), the aggregator sends
+  `{"h": <height>}` with the height that makes them equal.
+- A tile whose `full_width x full_height` is the region's grid is copied pixel for pixel.
+  Any other is resampled (bilinear) onto the region's grid, so a tile covers its whole
+  place at whatever size it streams.
 - A layout of a newer `generation` (a re-tile) swaps the way the page does: the
   aggregator keeps composing the old layout up to the frame before `from_frame` and
   subscribes to the new layout's tiles, dropping their frames before `from_frame`. Once
