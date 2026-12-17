@@ -3843,6 +3843,12 @@ still load):
   in the VM's state and in snapshot metadata, and a clone that boots from the disk
   gets the source's number, or its own vCPU count if that is lower
   (`test_drive_queues_follow_the_vm_through_its_snapshots`).
+- **Free disk blocks**: a file deleted in the guest stays in the VM's disk file, and in every
+  snapshot of the VM, until the guest gives its blocks back. Every writable drive offers
+  discard to the guest when the Firecracker's `--version` is 1.17.0 or later (an earlier build
+  refuses the field), so `fstrim -v /` in the guest makes the free blocks holes in the file on
+  the host. Nothing runs `fstrim` for the guest. Discard is part of the device state in a
+  snapshot: a clone has it only if the VM at the start of its line was booted with it.
 - **Balloon target on a snapshot cache hit**: the snapshot key says whether a
   balloon device exists and not its target, so `podman run` invocations that
   differ only in the `--balloon` value share one pre-start snapshot. Whether
