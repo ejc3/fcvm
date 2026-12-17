@@ -1575,6 +1575,57 @@ mod tests {
         assert!(refuse < phones, "refused before the GPUs are split");
     }
 
+    /// A Python stand-in for starts-demo in `dir`: its command, and a file that keeps it alive.
+    /// It exits when that file is closed, by the test or by the kernel when the test dies.
+    ///
+    /// The parent-death signal and the kill in [`super::supervise_starts`] reach only the
+    /// process it starts. `python3` can be a launcher that runs the interpreter as a child of
+    /// its own, and then the server outlived the test. The command goes through a shell that
+    /// stays the interpreter's parent, so every host has such a launcher.
+    fn python_stand_in(dir: &std::path::Path, server: &str) -> (Vec<String>, std::fs::File) {
+        let alive = dir.join("alive");
+        nix::unistd::mkfifo(&alive, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Read and write, so that the open does not wait for the reader.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&alive)
+            .unwrap();
+        let script = dir.join("starts.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import os, threading
+alive = os.open({alive:?}, os.O_RDONLY | os.O_NONBLOCK)
+os.set_blocking(alive, True)
+def exit_with_the_test():
+    os.read(alive, 1)
+    os._exit(0)
+threading.Thread(target=exit_with_the_test, daemon=True).start()
+{server}"#
+            ),
+        )
+        .unwrap();
+        let command = ["sh", "-c", r#"python3 "$@"; exit $?"#, "launcher"]
+            .into_iter()
+            .chain(script.to_str())
+            .map(String::from)
+            .collect();
+        (command, held)
+    }
+
+    /// Fails unless the stand-in at `listen` stops answering once its supervisor is gone.
+    async fn assert_no_server_is_left(listen: std::net::SocketAddrV4) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::net::TcpStream::connect(listen).await.is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server at {listen} outlives its supervisor"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     #[tokio::test]
     async fn supervise_starts_pushes_admit_keys_and_retracts_on_exit() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1584,12 +1635,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let keys_file = dir.path().join("admit-keys.txt");
-        let script = dir.path().join("fake-starts.py");
-        std::fs::write(
-            &script,
-            format!(
-                r#"#!/usr/bin/env python3
-import http.server, os, sys, threading
+        let (command, alive) = python_stand_in(
+            dir.path(),
+            &format!(
+                r#"import http.server, os, sys, threading
 listen = sys.argv[sys.argv.index("--listen") + 1]
 host, port = listen.rsplit(":", 1)
 expected = "Bearer " + os.environ["FCVM_STARTS_ADMIT_TOKEN"]
@@ -1609,8 +1658,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
 "#,
                 keys_file = keys_file.to_string_lossy()
             ),
-        )
-        .unwrap();
+        );
 
         let scene = fleet_core::protocol::SharedScene {
             epoch_unix_ms: 0,
@@ -1630,7 +1678,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
         let s_c = stopped_count.clone();
 
         let sup = tokio::spawn(super::supervise_starts(
-            vec!["python3".into(), script.to_string_lossy().into_owned()],
+            command,
             listen_addr.to_string(),
             scene_rx,
             move || {
@@ -1646,7 +1694,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         sup.abort();
-        drop(scene_tx);
+        drop((scene_tx, alive));
 
         assert!(ready_count.load(Ordering::SeqCst) >= 1, "expected on_ready");
         assert!(
@@ -1658,6 +1706,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
             posted.contains("01020304"),
             "expected admit_keys posted, got {posted:?}"
         );
+        assert_no_server_is_left(listen_addr).await;
     }
 
     #[tokio::test]
@@ -1667,14 +1716,12 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
         let (_held, listen_addr) = crate::test_ports::reserved_port();
         let dir = tempfile::tempdir().unwrap();
         let count_file = dir.path().join("post-count.txt");
-        let script = dir.path().join("flaky-starts.py");
         // Fails the first POST /admit-keys with HTTP 500, then succeeds on attempt 2 (and any
         // later scene update).
-        std::fs::write(
-            &script,
-            format!(
-                r#"#!/usr/bin/env python3
-import http.server, os, sys
+        let (command, alive) = python_stand_in(
+            dir.path(),
+            &format!(
+                r#"import http.server, os, sys
 listen = sys.argv[sys.argv.index("--listen") + 1]
 host, port = listen.rsplit(":", 1)
 expected = "Bearer " + os.environ["FCVM_STARTS_ADMIT_TOKEN"]
@@ -1698,8 +1745,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
 "#,
                 count_file = count_file.to_string_lossy()
             ),
-        )
-        .unwrap();
+        );
 
         let scene = fleet_core::protocol::SharedScene {
             epoch_unix_ms: 0,
@@ -1720,7 +1766,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
         let cf_for_cb = count_file.clone();
 
         let sup = tokio::spawn(super::supervise_starts(
-            vec!["python3".into(), script.to_string_lossy().into_owned()],
+            command,
             listen_addr.to_string(),
             scene_rx,
             move || {
@@ -1739,7 +1785,8 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         sup.abort();
-        drop(scene_tx);
+        drop((scene_tx, alive));
+        assert_no_server_is_left(listen_addr).await;
 
         assert!(
             ready_flag.load(Ordering::SeqCst) >= 1,
