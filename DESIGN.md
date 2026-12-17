@@ -3791,6 +3791,23 @@ still load):
   content that changed under an unchanged key, which the pre-start snapshot holds
   too. `test_prepare_and_run_share_the_pre_start_snapshot_across_health_checks`
   covers a prepare and a run restoring a run's pre-start snapshot.
+- **A prepare's VM has no dirty log and huge pages** (`guest_memory_plan`,
+  `src/commands/podman/vm_config.rs`): it takes one full snapshot and ends, so nothing
+  reads the log, and with the log on KVM maps guest memory in 4 KiB pages whatever backs
+  it. Firecracker gets `track_dirty_pages: false` and `huge_pages: "Transparent"`
+  (`madvise(MADV_HUGEPAGE)`), which also works where the host's setting cannot be changed.
+  Not for `--hugepages`, an odd `--mem`, a host kernel without transparent huge pages, or
+  the `nested` profile (only the log is off there: a huge page collapse on the host can
+  drop the inner guest's stage-2 mappings). The snapshot key does not include either. A
+  full snapshot leaves each 4 KiB page of zeros as a hole, so huge pages do not make it
+  larger. The VMM's state records `Transparent`; the snapshot's metadata has `host_thp`,
+  and a restore of it loads with `"None"`. A `snapshot create` on the prepare's VM works: the first
+  is full, and a later one is a diff that takes every resident page.
+  Measured with a 96 GiB guest that writes all of its memory at boot (`init_on_free=1`),
+  from fcvm's start to the first guest program: 434 to 444 s with the log, 440 s without
+  it on 4 KiB pages, 1.7 to 11.0 s with huge pages. On a host whose page cache was full (2
+  of 235 GiB free in 2 MiB blocks) it was 339 s, 158 s after dropping the cache, and 3.2 s
+  after that with `defrag` set to `madvise` as well.
 - **Snapshot space before the boot** (#968): a `podman prepare` fails without
   its snapshot, and a cold `--gpu` run without its pre-start snapshot, so both
   check the snapshot filesystem before any VM process exists, with the
