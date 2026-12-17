@@ -22,6 +22,7 @@ class FakeLiveSocket {
   static instances: FakeLiveSocket[] = [];
   static seats: SentSeat[] = [];
   static openDelayMs = 10;
+  static admissionDelayMs = 0;
   static seatId: string | null = null;
 
   readyState = FakeLiveSocket.CONNECTING;
@@ -60,7 +61,12 @@ class FakeLiveSocket {
         capacity: null,
         verify: false,
       };
-      this.onmessage?.({ data: JSON.stringify(admission) });
+      const deliver = () => {
+        if (this.readyState !== FakeLiveSocket.OPEN) return;
+        this.onmessage?.({ data: JSON.stringify(admission) });
+      };
+      if (FakeLiveSocket.admissionDelayMs > 0) setTimeout(deliver, FakeLiveSocket.admissionDelayMs);
+      else deliver();
     }
   }
 
@@ -122,6 +128,7 @@ describe("WallClient browserId late resolution", () => {
     FakeLiveSocket.instances = [];
     FakeLiveSocket.seats = [];
     FakeLiveSocket.openDelayMs = 10;
+    FakeLiveSocket.admissionDelayMs = 0;
     FakeLiveSocket.seatId = null;
     vi.stubGlobal("WebSocket", FakeLiveSocket);
   });
@@ -173,6 +180,43 @@ describe("WallClient browserId late resolution", () => {
     expect(FakeLiveSocket.instances).toHaveLength(1);
     expect(FakeLiveSocket.seats).toHaveLength(1);
     expect(FakeLiveSocket.seats[0]?.browser).toBe("b-connecting-id");
+    client.stop();
+  });
+
+  it("waits for an in-flight admission before reconnecting and keeps the socket when seated", async () => {
+    FakeLiveSocket.seatId = "seat-in-flight";
+    FakeLiveSocket.admissionDelayMs = 800;
+    stubDelayedIndexedDb(1_500, "b-inflight-seated");
+    const client = new WallClient("ws://example-coordinator/live");
+    client.start();
+
+    // Socket opens at 1010 ms, IndexedDB answers at 1500 ms before admission arrives at 1810 ms.
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(client.browser).toBe("b-inflight-seated");
+    expect(FakeLiveSocket.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeLiveSocket.instances).toHaveLength(1);
+    expect(client.getState().admission?.seat).toBe("seat-in-flight");
+    client.stop();
+  });
+
+  it("waits for an in-flight admission and reconnects once it confirms no seat", async () => {
+    FakeLiveSocket.seatId = null;
+    FakeLiveSocket.admissionDelayMs = 800;
+    stubDelayedIndexedDb(1_500, "b-inflight-unseated");
+    const client = new WallClient("ws://example-coordinator/live");
+    client.start();
+
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(client.browser).toBe("b-inflight-unseated");
+    expect(FakeLiveSocket.instances).toHaveLength(1);
+
+    // Admission arrives at 1810 ms (unseated, movable: false) -> triggers reconnect with browser id.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(FakeLiveSocket.seats).toHaveLength(2);
+    expect(FakeLiveSocket.seats[1]?.browser).toBe("b-inflight-unseated");
+    expect(client.getState().admission?.movable).toBe(true);
     client.stop();
   });
 });
