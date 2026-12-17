@@ -571,7 +571,8 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
 
 /// The same for a clone restored with `--no-dirty-tracking`. Nothing records what it wrote, so
 /// its Diff is every page it has in memory. Its free memory left the memory server at the
-/// restore, and a page written there must be in the Diff too.
+/// restore, and a page written there must be in the Diff too. A Firecracker that takes the
+/// parent's memory file writes a whole file instead, with the same bytes.
 #[tokio::test]
 async fn test_untracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pages() -> Result<()>
 {
@@ -585,7 +586,20 @@ async fn test_full_snapshot_of_a_served_clone_holds_pages_the_clone_never_read()
     served_clone_snapshot_is_whole("served-full", Save::Full).await
 }
 
-/// How a served clone is restored and saved.
+/// A VM restored straight from the file is saved with `--full` as before: its memory maps the
+/// file, and Firecracker refuses to complete such a VM's memory from its parent's file.
+#[tokio::test]
+async fn test_full_snapshot_of_a_restore_from_the_file_is_whole() -> Result<()> {
+    served_clone_snapshot_is_whole("file-full", Save::FullOfFileRestore).await
+}
+
+/// The same for a clone of a memory server in minor mode, whose memory maps the server's memfd.
+#[tokio::test]
+async fn test_full_snapshot_of_a_minor_mode_clone_is_whole() -> Result<()> {
+    served_clone_snapshot_is_whole("minor-full", Save::FullOfMinorClone).await
+}
+
+/// How a clone is restored and saved.
 #[derive(Clone, Copy, PartialEq)]
 enum Save {
     /// Dirty tracking on, the default: a Diff of the pages written.
@@ -594,6 +608,16 @@ enum Save {
     UntrackedDiff,
     /// `--no-dirty-tracking`, and `snapshot create --full`.
     Full,
+    /// `Full`, of a VM restored from the file (`snapshot run --snapshot`).
+    FullOfFileRestore,
+    /// `Full`, of a clone of a memory server in minor mode.
+    FullOfMinorClone,
+}
+
+impl Save {
+    fn full(self) -> bool {
+        !matches!(self, Save::TrackedDiff | Save::UntrackedDiff)
+    }
 }
 
 /// Snapshot a clone of a served parent as `save` says, and read in a clone of the result what the
@@ -651,10 +675,14 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     );
     stop(parent_pid, &mut parent).await;
 
-    // --uffd-mode copy: the path under test is anonymous memory filled by UFFDIO_COPY, and
-    // FCVM_UFFD_MODE in the environment would otherwise choose the server's mode.
+    // --uffd-mode: a clone of a server in copy mode has anonymous memory filled by UFFDIO_COPY,
+    // and FCVM_UFFD_MODE in the environment would otherwise choose the server's mode.
+    let mode = match save {
+        Save::FullOfMinorClone => "minor",
+        _ => "copy",
+    };
     let (mut serve, serve_pid) = common::spawn_fcvm_with_logs(
-        &["snapshot", "serve", &parent_tag, "--uffd-mode", "copy"],
+        &["snapshot", "serve", &parent_tag, "--uffd-mode", mode],
         &format!("{parent_tag}-serve"),
     )
     .await
@@ -662,14 +690,11 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     common::poll_serve_ready(&parent_tag, serve_pid, 30).await?;
     // A served clone tracks dirty pages unless told not to.
     let serve_pid_arg = serve_pid.to_string();
-    let mut run = vec![
-        "snapshot",
-        "run",
-        "--pid",
-        &serve_pid_arg,
-        "--name",
-        &clone_name,
-    ];
+    let (from, from_arg) = match save {
+        Save::FullOfFileRestore => ("--snapshot", &parent_tag),
+        _ => ("--pid", &serve_pid_arg),
+    };
+    let mut run = vec!["snapshot", "run", from, from_arg, "--name", &clone_name];
     if save != Save::TrackedDiff {
         run.push("--no-dirty-tracking");
     }
@@ -680,7 +705,7 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     let parent_read = sum("parent");
     // A Full save must hold pages the clone never asked its server for, so that clone does not
     // read them.
-    if save != Save::Full {
+    if !save.full() {
         assert_eq!(
             common::exec_in_container(clone_pid, &[parent_read.as_str()])
                 .await?
@@ -699,20 +724,36 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
         64,
         "expected a sha256 of the clone's 8 MiB, got {clone_sum:?}"
     );
-    let (create, kind): (&[&str], &str) = match save {
-        Save::Full => (&["--full"], "creating full snapshot"),
-        _ => (&[], "creating diff snapshot"),
-    };
+    let create: &[&str] = if save.full() { &["--full"] } else { &[] };
     let output = snapshot_create(&fcvm_path, clone_pid, &child_tag, create).await?;
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     anyhow::ensure!(
         output.status.success(),
         "the served clone's snapshot failed: {stderr}"
     );
+    // A Firecracker that does not say how the memory is backed is asked to complete it from the
+    // parent's file, and refuses before it writes anything.
+    let refused = stderr.contains("saving the VM's memory without its parent's file");
+    let as_before = stderr.contains("not completing the VM's memory file from its parent's");
+    let whole = stderr.contains("writing a whole memory file");
+    let kind = if save.full() || whole {
+        "creating full snapshot"
+    } else {
+        "creating diff snapshot"
+    };
     assert!(
         stderr.contains(kind),
-        "the snapshot of a served clone did not log {kind:?}: {stderr}"
+        "the snapshot of the clone did not log {kind:?}: {stderr}"
     );
+    match save {
+        Save::TrackedDiff => assert!(!whole && !as_before, "{stderr}"),
+        Save::UntrackedDiff | Save::Full => {
+            assert!(whole != as_before && !refused, "{stderr}")
+        }
+        Save::FullOfFileRestore | Save::FullOfMinorClone => {
+            assert!(whole != as_before && whole == refused, "{stderr}")
+        }
+    }
     assert!(
         !stderr.contains("diff snapshot too small"),
         "the diff was retried as a Full snapshot: {stderr}"
@@ -774,16 +815,20 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
 
 /// A VM whose parent snapshot another VM replaced is saved without that parent.
 ///
-/// The first VM writes a file to its memory and is saved, and does not touch the file again. The
-/// second VM is saved under the same tag. The next snapshot of the first VM holds its file: a
-/// difference over the snapshot that now has the tag would hold the second VM's memory there.
+/// The first VM is restored from a snapshot that holds a file in its memory, and does not write
+/// to the file. Then the second VM is saved under that snapshot's tag. A snapshot of the first VM
+/// holds the file: a difference over the snapshot that now has the tag would hold the second
+/// VM's memory there.
 #[tokio::test]
 async fn test_snapshot_after_another_vm_replaced_its_parent_holds_its_own_memory() -> Result<()> {
     const FILE: &str = "/dev/shm/fcvm-own-memory";
-    let (first_name, clone_name, shared_tag, own_tag) = common::unique_names("replaced-parent");
-    let second_name = format!("{first_name}-second");
+    let (source_name, clone_name, shared_tag, own_tag) = common::unique_names("replaced-parent");
+    let first_name = format!("{source_name}-first");
+    let second_name = format!("{source_name}-second");
     let _remove_shared = RemoveSnapshotOnDrop(snapshot_dir().join(&shared_tag));
     let _remove_own = RemoveSnapshotOnDrop(snapshot_dir().join(&own_tag));
+    let next_tag = format!("{own_tag}-next");
+    let _remove_next = RemoveSnapshotOnDrop(snapshot_dir().join(&next_tag));
     let fcvm_path = common::find_fcvm_binary()?;
     let run = |name: String| async move {
         let (child, pid) = common::spawn_fcvm(&[
@@ -804,47 +849,60 @@ async fn test_snapshot_after_another_vm_replaced_its_parent_holds_its_own_memory
         let fcvm_path = fcvm_path.clone();
         async move {
             let output = snapshot_create(&fcvm_path, pid, &tag, &[]).await?;
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             anyhow::ensure!(
                 output.status.success(),
-                "snapshot create --tag {tag} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "snapshot create --tag {tag} failed: {stderr}"
             );
-            anyhow::Ok(())
+            anyhow::Ok(stderr)
         }
     };
     let sum = |pid: u32| async move {
         common::exec_in_vm(pid, &[&format!("/usr/bin/sha256sum {FILE}")]).await
     };
 
-    let (mut first, first_pid) = run(first_name).await.context("the first VM")?;
+    let restore = |tag: String, name: String| async move {
+        let (child, pid) =
+            common::spawn_fcvm(&["snapshot", "run", "--snapshot", &tag, "--name", &name]).await?;
+        common::poll_health_by_pid(pid, 180).await?;
+        anyhow::Ok((child, pid))
+    };
+
+    let (mut source, source_pid) = run(source_name).await.context("the source VM")?;
     common::exec_in_vm(
-        first_pid,
+        source_pid,
         &[&format!("/usr/bin/head -c 64M /dev/urandom > {FILE}")],
     )
     .await?;
-    let written = sum(first_pid).await?;
-    save(first_pid, shared_tag.clone()).await?;
+    let written = sum(source_pid).await?;
+    save(source_pid, shared_tag.clone()).await?;
+    stop(source_pid, &mut source).await;
+    // The restore tracks the pages it writes, so its difference leaves the file to the parent.
+    let (mut first, first_pid) = restore(shared_tag.clone(), first_name)
+        .await
+        .context("the first VM")?;
     let (mut second, second_pid) = run(second_name).await.context("the second VM")?;
     save(second_pid, shared_tag.clone()).await?;
     stop(second_pid, &mut second).await;
-    save(first_pid, own_tag.clone()).await?;
+    let first_save = save(first_pid, own_tag.clone()).await?;
+    // That snapshot is the VM's own, so the next one is a difference over it again.
+    let second_save = save(first_pid, next_tag).await?;
     stop(first_pid, &mut first).await;
 
-    let (mut clone, clone_pid) = common::spawn_fcvm(&[
-        "snapshot",
-        "run",
-        "--snapshot",
-        &own_tag,
-        "--name",
-        &clone_name,
-    ])
-    .await?;
-    common::poll_health_by_pid(clone_pid, 180)
+    let (mut clone, clone_pid) = restore(own_tag, clone_name)
         .await
-        .context("a clone of the first VM's second snapshot")?;
+        .context("a clone of the first VM's snapshot")?;
     let read = sum(clone_pid).await?;
     stop(clone_pid, &mut clone).await;
     assert_eq!(read, written, "the file the first VM did not touch again");
+    assert!(
+        first_save.contains("saving the VM without a parent"),
+        "{first_save}"
+    );
+    assert!(
+        second_save.contains("creating diff snapshot"),
+        "{second_save}"
+    );
     Ok(())
 }
 

@@ -226,13 +226,16 @@ impl FirecrackerClient {
         }))
     }
 
-    /// Whether the VM tracks the pages its guest writes, and whether it has a balloon device,
-    /// from one `GET /vm/config`.
+    /// What decides how the VM's memory is saved, from one `GET /vm/config`.
     pub async fn memory_facts(&self) -> Result<MemoryFacts> {
         let config: VmConfig = self.get("/vm/config").await?;
         Ok(MemoryFacts {
             tracks_dirty_pages: config.machine_config.track_dirty_pages,
             balloon: config.balloon.is_some(),
+            anonymous: config
+                .machine_config
+                .mem_backend
+                .is_none_or(|backend| backend.backend_type == "Uffd"),
         })
     }
 
@@ -669,6 +672,15 @@ struct VmConfig {
 struct VmConfigMachine {
     #[serde(default)]
     track_dirty_pages: bool,
+    #[serde(default)]
+    mem_backend: Option<VmConfigMemBackend>,
+}
+
+/// Where the VM's memory came from. `GET /vm/config` leaves it out for a VM that was booted, and
+/// older builds leave it out for every VM.
+#[derive(Debug, Deserialize)]
+struct VmConfigMemBackend {
+    backend_type: String,
 }
 
 /// What decides how a VM's memory is saved. See [`FirecrackerClient::memory_facts`].
@@ -676,6 +688,10 @@ struct VmConfigMachine {
 pub struct MemoryFacts {
     pub tracks_dirty_pages: bool,
     pub balloon: bool,
+    /// Whether the memory is anonymous, as far as the VMM says: the VM was booted, or a memory
+    /// server copies pages to it. The memory of a restore from the file, or of a server in minor
+    /// mode, maps a file.
+    pub anonymous: bool,
 }
 
 /// A balloon device as `GET /vm/config` reports it.

@@ -251,7 +251,7 @@ pub struct VmConfig {
     /// The `generation_id` that snapshot had when this VM was restored from it or saved to it.
     /// Another VM can replace the snapshot of that name, and then its memory is not this VM's
     /// (`commands::common::parent_generation_matches`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_generation: Option<uuid::Uuid>,
     /// Process type: vm (podman run), serve (snapshot serve), clone (snapshot run)
     pub process_type: Option<ProcessType>,

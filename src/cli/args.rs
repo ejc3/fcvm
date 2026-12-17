@@ -2083,9 +2083,9 @@ pub struct SnapshotCreateArgs {
     /// its Firecracker can, such a VM is saved whole without this option too, if the store has
     /// room.
     /// The new snapshot shares no memory extents with the parent. Pages the VM never touched
-    /// are read from the parent's memory file. With a Firecracker that cannot do that, or a VM
-    /// with a balloon, they are read from the memory server during the save, with the VM
-    /// paused, and stay in the VM's memory after it.
+    /// are read from the parent's memory file. With a Firecracker that cannot do that, a VM
+    /// with a balloon, or one restored from the file or from a memory server in minor mode,
+    /// they are read through the VM's own memory during the save, with the VM paused.
     /// Cloud Hypervisor snapshots are always whole.
     #[arg(long, conflicts_with = "disk_only")]
     pub full: bool,

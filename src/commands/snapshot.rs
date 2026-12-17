@@ -2108,8 +2108,10 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         break (
             generation_locks,
             vm_lock,
-            expected_parent_dir
-                .filter(|dir| super::common::parent_generation_matches(dir, generation)),
+            // A disk-only snapshot has no use for a parent.
+            expected_parent_dir.filter(|dir| {
+                args.disk_only || super::common::parent_generation_matches(dir, generation)
+            }),
             vsock_socket_path,
         );
     };

@@ -8557,7 +8557,8 @@ pub(crate) fn parent_generation_matches(dir: &Path, recorded: Option<uuid::Uuid>
             parent = %dir.display(),
             ?installed,
             ?recorded,
-            "the VM's parent snapshot was replaced or removed; saving the VM without a parent"
+            "the VM's parent snapshot was replaced or removed, or the VM's state does not say \
+             which one it was; saving the VM without a parent"
         );
     }
     matches
@@ -8595,38 +8596,60 @@ pub enum ParentMemory<'a> {
 /// save took 116 to 119 s, 35 of them waiting for btrfs to reserve metadata. The same bytes in
 /// file order in a new file took 16 to 22 s to write.
 ///
-/// A VM that tracks its writes keeps the difference, which can be small. So does one with a
-/// balloon: a page it gave back is not in its memory and must not be read from the parent. So
-/// does a create whose store has no room for a whole file.
+/// A VM that tracks its writes keeps the difference, which can be small. These are saved as
+/// before, by a difference or by a whole file from the VM's memory alone, and the log says why:
+/// - a VM with a balloon: a page it gave back is not in its memory and must not come from the
+///   parent;
+/// - a VM whose memory maps a file (a restore from the file, or from a memory server in minor
+///   mode): Firecracker refuses to complete it from another one. A build that does not report
+///   how the memory is backed is asked, and refuses then ([`refused_the_parents_memory`]);
+/// - a VM whose Firecracker does not take `base_mem_file_path`, or does not say.
+///
+/// A difference is also what a create gets whose store has no room for a whole file.
 async fn whole_file_from_parent(
     client: &crate::firecracker::FirecrackerClient,
     parent: ParentMemory<'_>,
     memory_bytes: u64,
-    room_for_a_whole_file: bool,
-) -> Result<Option<PathBuf>> {
+    room_for_a_whole_file: impl std::future::Future<Output = bool>,
+) -> Option<PathBuf> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused => return Ok(None),
+        ParentMemory::Unused => return None,
         ParentMemory::DiffBase(dir) => (dir, false),
         ParentMemory::Source(dir) => (dir, true),
     };
     let memory = dir.join("memory.bin");
     let fits = std::fs::symlink_metadata(&memory)
         .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == memory_bytes);
-    if !fits || !(asked || room_for_a_whole_file) {
-        return Ok(None);
+    if !fits {
+        return None;
     }
-    let version = client
-        .version()
-        .await
-        .context("reading the version of the VM's Firecracker")?;
-    if !parse_firecracker_version(&version)?.save_base {
-        return Ok(None);
-    }
-    let facts = client
-        .memory_facts()
-        .await
-        .context("reading how the VM's memory is set up")?;
-    Ok((!facts.balloon && (asked || !facts.tracks_dirty_pages)).then_some(memory))
+    let facts = async {
+        let version = client.version().await?;
+        let takes_a_base = parse_firecracker_version(&version)?.save_base;
+        anyhow::Ok((takes_a_base, client.memory_facts().await?))
+    };
+    let as_before = match facts.await {
+        Err(error) => format!("its Firecracker did not say what it can do: {error:#}"),
+        Ok((_, facts)) if facts.tracks_dirty_pages && !asked => return None,
+        Ok((false, _)) => "its Firecracker cannot do it".to_string(),
+        Ok((_, facts)) if facts.balloon => "it has a balloon".to_string(),
+        Ok((_, facts)) if !facts.anonymous => "its memory maps a file".to_string(),
+        // last, because a store that is short waits for deleted snapshots to free their space
+        Ok(_) if asked || room_for_a_whole_file.await => return Some(memory),
+        Ok(_) => "the store has no room for a whole file".to_string(),
+    };
+    info!(
+        parent = %dir.display(),
+        reason = %as_before,
+        "not completing the VM's memory file from its parent's; saving it as before"
+    );
+    None
+}
+
+/// Whether Firecracker refused to complete the memory file from the parent's. It does so before
+/// it writes anything (`CreateSnapshotError::Base`), so the VM can still be saved without it.
+fn refused_the_parents_memory(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Cannot take absent pages from base_mem_file_path")
 }
 
 /// Begin the reclaim owner of a memory file `--memory-dir` is about to create at `target`,
@@ -8756,11 +8779,13 @@ pub async fn create_snapshot_core(
     // A memory file in --memory-dir takes its space there (a tmpfs's size limit).
     let space_dir = memory_dir.unwrap_or(snapshot_dir);
     let whole_bytes = snapshot_space_required(snapshot_config.metadata.memory_mib, false);
-    let room_for_a_whole_file = snapshot_space_available(space_dir, whole_bytes)
-        .await
-        .is_none_or(|available| available >= whole_bytes);
+    let room_for_a_whole_file = async {
+        snapshot_space_available(space_dir, whole_bytes)
+            .await
+            .is_none_or(|available| available >= whole_bytes)
+    };
     let whole_file_base =
-        whole_file_from_parent(client, parent_memory, memory_bytes, room_for_a_whole_file).await?;
+        whole_file_from_parent(client, parent_memory, memory_bytes, room_for_a_whole_file).await;
     if let Some(base) = &whole_file_base {
         info!(
             snapshot = %snapshot_config.name,
@@ -9103,17 +9128,23 @@ pub async fn create_snapshot_core(
             // failpoint: hold between the read of the balloon and the save, where a
             // target set by `fcvm balloon` must not land.
             failpoint::hit_async("snapshot.post_balloon_read_pre_save").await;
-            snapshot_client
-                .create_snapshot(SnapshotCreate {
+            let save = |base: Option<&PathBuf>| {
+                snapshot_client.create_snapshot(SnapshotCreate {
                     snapshot_type: Some(snapshot_type.to_string()),
                     snapshot_path: temp_vmstate_path.display().to_string(),
                     mem_file_path: temp_memory_path.display().to_string(),
-                    base_mem_file_path: whole_file_base
-                        .as_ref()
-                        .map(|base| base.display().to_string()),
+                    base_mem_file_path: base.map(|base| base.display().to_string()),
                 })
-                .await
-                .context("creating Firecracker snapshot")
+            };
+            let saved = match save(whole_file_base.as_ref()).await {
+                Err(error) if whole_file_base.is_some() && refused_the_parents_memory(&error) => {
+                    warn!(snapshot = %snapshot_config.name, error = %format!("{error:#}"),
+                        "saving the VM's memory without its parent's file");
+                    save(None).await
+                }
+                saved => saved,
+            };
+            saved.context("creating Firecracker snapshot")
         }
         Err(error) => Err(error),
     };
@@ -13265,7 +13296,10 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(parent_generation_matches(dir.path(), Some(own)));
         assert!(!parent_generation_matches(dir.path(), None), "not recorded");
         install(other);
-        assert!(!parent_generation_matches(dir.path(), Some(own)), "replaced");
+        assert!(
+            !parent_generation_matches(dir.path(), Some(own)),
+            "replaced"
+        );
     }
 
     /// A parent whose memory file --memory-dir put elsewhere is not a diff base: the next
@@ -15107,14 +15141,18 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     }
 
     /// A whole new file is completed from the parent's for a VM that cannot say what it changed,
-    /// and for `--full`. A balloon, a Firecracker without the field and a parent file that is
-    /// not the store's own or has another length each rule it out, and a difference is what a
-    /// full store gets.
+    /// and for `--full`. A balloon, memory that maps a file (a restore from the file, or from a
+    /// memory server in minor mode), a Firecracker without the field or without an answer, and a
+    /// parent file that is not the store's own or has another length each rule it out, and a
+    /// difference is what a full store gets.
     #[tokio::test]
     async fn a_whole_file_is_completed_from_the_parent_when_nothing_rules_it_out() {
         const TRACKED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":true}}"#;
         const UNTRACKED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false}}"#;
         const BALLOON: &str = r#"{"balloon":{"amount_mib":0,"free_page_reporting":false},"machine-config":{"track_dirty_pages":false}}"#;
+        const SERVED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/s","backend_type":"Uffd"}}}"#;
+        const FILE: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/m","backend_type":"File"}}}"#;
+        const MINOR: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/s","backend_type":"UffdMinor"}}}"#;
         const NEW: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides.save-base"}"#;
         const OLD: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides"}"#;
         const BYTES: u64 = 8192;
@@ -15152,6 +15190,14 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             (NEW, UNTRACKED, source, BYTES, false, true),
             (NEW, BALLOON, source, BYTES, true, false),
             (OLD, TRACKED, source, BYTES, true, false),
+            (NEW, SERVED, diff, BYTES, true, true),
+            (NEW, SERVED, source, BYTES, true, true),
+            (NEW, FILE, diff, BYTES, true, false),
+            (NEW, FILE, source, BYTES, true, false),
+            (NEW, MINOR, diff, BYTES, true, false),
+            (NEW, MINOR, source, BYTES, true, false),
+            ("not json", UNTRACKED, source, BYTES, true, false),
+            (NEW, "not json", source, BYTES, true, false),
         ]
         .into_iter()
         .enumerate()
@@ -15169,12 +15215,27 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
-            let from = whole_file_from_parent(&client, parent, bytes, room)
-                .await
-                .unwrap();
+            let from =
+                whole_file_from_parent(&client, parent, bytes, std::future::ready(room)).await;
             server.abort();
             assert_eq!(from, whole.then(|| memory.clone()), "row {row}");
         }
+    }
+
+    /// Firecracker's refusal of the parent's file is told from a save that failed: only after
+    /// the refusal is the VM saved without the file.
+    #[test]
+    fn a_refusal_of_the_parents_memory_is_not_a_failed_save() {
+        let refused = anyhow::anyhow!(
+            "Create snapshot error: Cannot take absent pages from base_mem_file_path: guest \
+             memory is not all anonymous memory of the boot"
+        );
+        assert!(refused_the_parents_memory(
+            &refused.context("creating Firecracker snapshot")
+        ));
+        assert!(!refused_the_parents_memory(&anyhow::anyhow!(
+            "Create snapshot error: Cannot write memory file: No space left on device"
+        )));
     }
 
     /// A memory snapshot is not taken of a VM whose guest left its balloon device
