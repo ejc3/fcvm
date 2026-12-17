@@ -197,12 +197,17 @@ archives = [
 #   its interrupts masked (#2179). A guest with EL2 gets the hypervisor
 #   virtual timer's interrupt in its device tree. Upstream documents nested
 #   virtualization as unsupported.
+# - on arm64 a snapshot holds the input line of every SPI
+#   (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), written last at a load: a user read of
+#   GICD_ISPENDR returns the latch alone, so without it a level-triggered interrupt
+#   asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
+#   No device of fcvm's guests raises a level-triggered interrupt today.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
 # +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
-# with a mark of its own layout (5 at this commit), checked before anything is
+# with a mark of its own layout (6 at this commit), checked before anything is
 # decoded. A file
 # without the mark, which is every file an earlier build wrote (formats 10, 12
 # and the nested builds' 13), and a file of another layout are refused with
@@ -210,9 +215,9 @@ archives = [
 # (SnapshotMetadata::firecracker_bin) while that file exists. A snapshot whose
 # binary is gone, or that records none, is loaded with this build, is refused,
 # and the error says to re-create it or pass --firecracker-bin. An earlier
-# build refuses a file of this one: the chain on 2a8d0138c (layout 4) by its
-# mark, and the v1.17.0-based builds, default and nested, when the decode fails
-# ("bitcode error").
+# build refuses a file of this one: the builds of this base before the SPI lines
+# (layout 5) and the chain on 2a8d0138c (layout 4) by its mark, and the
+# v1.17.0-based builds, default and nested, when the decode fails ("bitcode error").
 # `fcvm setup` builds this automatically; `find_firecracker()` uses it.
 # `commit` is required. Setup keeps a binary already built for it without
 # contacting the remote. Otherwise it fetches the commit by its hash, which
@@ -224,15 +229,18 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/base-9b58cc99-topology-local"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+branch = "fcvm/base-9b58cc99-level-info"
+commit = "61b3175b83530558a78e684618b33fda5c3a4e37"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
-# a42bc5231d44 (v55.0 plus 750 commits) with one patch of fcvm's own, on the branch
-# `fcvm-pause-freezes-counter` of ejc3/cloud-hypervisor: on arm64 a pause and resume in place
-# sets the guest's counter back to its value at the pause, so a snapshot's source does not
-# count the pause (#2173). The restore options fcvm passes are upstream's
+# a42bc5231d44 (v55.0 plus 750 commits) with two patches of fcvm's own, on the branch
+# `fcvm-vgic-level-info` of ejc3/cloud-hypervisor, both for arm64 (#2173): a pause and resume
+# in place sets the guest's counter back to its value at the pause, so a snapshot's source
+# does not count the pause; and a snapshot holds the input line of every SPI
+# (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), so a level-triggered interrupt asserted and not yet
+# acknowledged at the pause is pending in the clone. The restore options fcvm passes are
+# upstream's
 # (memory_restore_mode=copyonwrite since v54.0, and clock_restore_mode=preserve, which is on
 # main and in no release yet).
 # `commit` is required. The binary's name is a hash of the repo, the commit, the
@@ -241,7 +249,7 @@ commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
 # it, so moving this pin means every Cloud Hypervisor snapshot is created again.
 [cloud_hypervisor]
 repo = "ejc3/cloud-hypervisor"
-commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
+commit = "acca62afd7ccc52316525208303a91284ec387ee"
 
 # Published builds of the pinned VMMs above (src/setup/vmm_artifacts.rs). vmm.yml builds each
 # Firecracker pin of a published kernel profile and the Cloud Hypervisor pin from source, per
@@ -584,8 +592,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 #   (prefilled hugepages, crate::storage::hugepage_spares) MAP_SHARED.
 # The rest of VFIO passthrough is upstream's own on this base.
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fcvm/gpu-phone-9b58cc99"
-firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
+firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -633,8 +641,8 @@ patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
 # The gpu.arm64 build (see there).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fcvm/gpu-phone-9b58cc99"
-firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
+firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -685,8 +693,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # nested virtualization state in a snapshot and gives every runnable vCPU a paravirtual kick
 # at a snapshot load (#2131).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fcvm/gpu-phone-9b58cc99"
-firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
+firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
 boot_args = "net.ifnames=0"
 

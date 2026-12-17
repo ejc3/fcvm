@@ -102,6 +102,10 @@ make: Linux tolerates the jump, and it is what every KVM pause does. In order of
 write it last on the restore. No device under fcvm holds a level line today (`BREAKS.md`, 3), so
 this is for a device that would.
 
+Done in both forks and pinned (#2173): ejc3/firecracker 61b3175b8 and 2a793a34d,
+ejc3/cloud-hypervisor acca62afd. Each saves the SPIs only: KVM recomputes the line of the
+timer PPIs at every vCPU load, and neither VMM has another PPI with a line.
+
 ## 5. A guest hypervisor's `ICH_*_EL2` registers
 
 `Rules.nestedIcc := true`. In the fork's vGIC save and restore, for a VM whose vCPUs have
