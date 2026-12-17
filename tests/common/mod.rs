@@ -3219,3 +3219,47 @@ pub async fn get_host_ipv6() -> anyhow::Result<String> {
 
     anyhow::bail!("No global IPv6 address found on host")
 }
+
+/// The 4 KiB pages that a file has data for.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct StoredPages {
+    /// Pages of zeros. A full memory snapshot writes them where they are fewer than 16 in a
+    /// row between two others, and leaves a hole for a longer run.
+    pub zero: u64,
+    pub other: u64,
+    pub longest_zero_run: u64,
+}
+
+#[allow(dead_code)]
+pub fn stored_pages(path: &std::path::Path) -> anyhow::Result<StoredPages> {
+    use anyhow::Context;
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+    let file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let len = file.metadata()?.len();
+    // The next data or hole at or after `from`; `len` when there is none.
+    let seek = |from: u64, whence| {
+        let at = unsafe { libc::lseek(file.as_raw_fd(), from as libc::off_t, whence) };
+        u64::try_from(at).unwrap_or(len)
+    };
+    let mut pages = StoredPages::default();
+    let mut page = [0u8; 4096];
+    let mut at = seek(0, libc::SEEK_DATA);
+    while at < len {
+        let end = seek(at, libc::SEEK_HOLE);
+        let mut run = 0;
+        for offset in (at..end).step_by(page.len()) {
+            file.read_exact_at(&mut page, offset)?;
+            if page.iter().all(|byte| *byte == 0) {
+                pages.zero += 1;
+                run += 1;
+                pages.longest_zero_run = pages.longest_zero_run.max(run);
+            } else {
+                pages.other += 1;
+                run = 0;
+            }
+        }
+        at = seek(end, libc::SEEK_DATA);
+    }
+    Ok(pages)
+}

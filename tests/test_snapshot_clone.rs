@@ -6031,8 +6031,8 @@ async fn guest_sha256s(pid: u32, paths: &[&str]) -> Result<Vec<String>> {
 ///
 /// The source boots with `--no-snapshot`, so its user snapshot is Full. A snapshot over a
 /// cached parent is a Diff, whose dirty zero pages are written as data. This needs a
-/// Firecracker whose Full dump leaves all-zero pages as holes. With one that writes them as
-/// data, memory.bin has no holes and the count is zero.
+/// Firecracker whose Full dump leaves runs of 64 KiB of zeros and more as holes. With one that
+/// writes them all as data, memory.bin has no holes and the count is zero.
 #[tokio::test]
 async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
     const MEM_MIB: &str = "2048";
@@ -6176,6 +6176,16 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         })
         .await?;
         let zero_pages = ZERO_BYTES / page;
+        // The pages of the zero file that memory.bin has as zeros, not as holes: at most all
+        // the zero pages it has data for. Every other page of the file is a hole.
+        let stored = common::stored_pages(&snapshot_path.join("memory.bin"))?;
+        println!("  memory.bin: {stored:?}");
+        if stored.longest_zero_run >= 16 {
+            wrong.push(format!(
+                "64 KiB of zeros or more is data in memory.bin: {stored:?}"
+            ));
+        }
+        let hole_pages = zero_pages.saturating_sub(stored.zero);
         let first_vm = faults_by_vm(&log)[0].0.clone();
         match hole_zero_fills_for(&log, &first_vm) {
             None => wrong.push(
@@ -6193,11 +6203,11 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
                          guest's zero pages as data, or the server did not map its holes"
                             .to_string(),
                     );
-                } else if fills < zero_pages {
+                } else if fills < hole_pages {
                     wrong.push(format!(
                         "the memory server answered {fills} faults from holes, fewer than the \
-                         {zero_pages} pages of the zero file the clone read, so part of that \
-                         file was served from memory.bin as data"
+                         {hole_pages} pages of the zero file the clone read that are holes, so \
+                         part of them was served from memory.bin as data"
                     ));
                 }
             }
@@ -6264,9 +6274,9 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             None => wrong.push(
                 "the replaying clone has no replay line with hole_zero_filled_pages".to_string(),
             ),
-            Some(pages) if pages < zero_pages => wrong.push(format!(
-                "replay filled {pages} pages of holes with zeros, fewer than the {zero_pages} \
-                 pages of the zero file the first clone read"
+            Some(pages) if pages < hole_pages => wrong.push(format!(
+                "replay filled {pages} pages of holes with zeros, fewer than the {hole_pages} \
+                 pages of the zero file that are holes and the first clone read"
             )),
             Some(_) => {}
         }
