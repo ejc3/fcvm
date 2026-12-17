@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::cli::RunArgs;
 use crate::hypervisor::firecracker::FirecrackerBackend;
@@ -441,6 +441,11 @@ pub async fn create_podman_snapshot(
     let parent_write_set = parent_dir
         .as_deref()
         .and_then(|parent| crate::commands::snapshot::read_parent_write_set(parent, snapshot_key));
+    // The save resets the VM's dirty pages, so a create that fails after it must not leave the
+    // old parent recorded: the next difference over that parent would miss them.
+    crate::commands::snapshot::record_diff_parent(&state_manager, &vm_state.vm_id, None)
+        .await
+        .context("clearing the VM's diff parent before the snapshot")?;
     let published_memory = match client {
         Some(client) => Some(
             crate::commands::common::create_snapshot_core(
@@ -487,6 +492,18 @@ pub async fn create_podman_snapshot(
             &snapshot_dir.join("memory.bin"),
             snapshot_key,
         );
+    }
+
+    // Under the VM's lock: a `snapshot create` that waits for it reads this parent. The snapshot
+    // is published, so a failed write is not the create's failure: with no parent recorded, the
+    // VM's next snapshot is a full one.
+    let parent = (snapshot_key.to_string(), generation);
+    if let Err(error) =
+        crate::commands::snapshot::record_diff_parent(&state_manager, &vm_state.vm_id, Some(parent))
+            .await
+    {
+        warn!(%snapshot_key, error = %format!("{error:#}"),
+            "the snapshot is not recorded as the VM's diff parent");
     }
 
     // The VM is saved and the snapshot published. Give the locks back before the memory
