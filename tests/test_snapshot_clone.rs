@@ -6023,23 +6023,53 @@ async fn guest_sha256s(pid: u32, paths: &[&str]) -> Result<Vec<String>> {
     Ok(sums)
 }
 
+/// The bytes of `path` in holes of at least `long` bytes, and in shorter ones.
+fn hole_bytes(path: &std::path::Path, long: u64) -> Result<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let end = i64::try_from(file.metadata()?.len())?;
+    let seek = |from: i64, whence| -> Result<i64> {
+        // SAFETY: lseek on an open file has no memory preconditions.
+        match unsafe { libc::lseek(file.as_raw_fd(), from, whence) } {
+            at if at >= 0 => Ok(at),
+            // No data after `from`: the rest is one hole.
+            _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) => Ok(end),
+            _ => Err(std::io::Error::last_os_error()).context("seeking in the memory file"),
+        }
+    };
+    let (mut at, mut long_bytes, mut short_bytes) = (0, 0, 0);
+    while at < end {
+        let hole = seek(at, libc::SEEK_HOLE)?;
+        at = if hole < end {
+            seek(hole, libc::SEEK_DATA)?
+        } else {
+            end
+        };
+        let len = u64::try_from(at - hole)?;
+        *(if len >= long {
+            &mut long_bytes
+        } else {
+            &mut short_bytes
+        }) += len;
+    }
+    Ok((long_bytes, short_bytes))
+}
+
 /// HOLES IN THE MEMORY FILE, END TO END. A Full snapshot stores the guest's all-zero pages
-/// as holes in memory.bin, and a copy-mode memory server answers a fault on a hole with the
-/// kernel's zero page without reading the file. The source writes a file of zeros and a
-/// control file of random bytes to /dev/shm before the snapshot. A copy-mode clone reads both
-/// back with the checksums the source took, and the server's exit line counts at least one
-/// fault answered from a hole for every page of the zero file.
+/// as holes in memory.bin. A copy-mode memory server gives the holes of 64 KiB and more to the
+/// kernel, which answers a touch there with zeros and tells nobody, and answers a fault on a
+/// shorter one with the kernel's zero page. Neither reads the file. The source writes a file of
+/// zeros and a control file of random bytes to /dev/shm before the snapshot. Two clones read
+/// both back with the checksums the source took, the second after replay of what the first
+/// asked for.
 ///
-/// Those faults are recorded. The serve records for an hour after each clone's handshake, so
-/// the first clone's reads, which come after it is healthy, fall inside the window however
-/// slowly it boots. A second clone replays them, so its replay fills at least the zero file's
-/// pages with zeros, it reads both files back with the same checksums, and it takes fewer
-/// faults on holes than the zero file has pages.
+/// For each clone the server says how much it gave away, which is what the long holes of
+/// memory.bin add up to, and it answers no more faults on holes than the short ones have pages.
+/// Each clone takes fewer faults in all than the zero file has pages: with its pages stored as
+/// data, or served one by one, reading it would take that many.
 ///
 /// The source boots with `--no-snapshot`, so its user snapshot is Full. A snapshot over a
-/// cached parent is a Diff, whose dirty zero pages are written as data. This needs a
-/// Firecracker whose Full dump leaves runs of 64 KiB of zeros and more as holes. With one that
-/// writes them all as data, memory.bin has no holes and the count is zero.
+/// cached parent is a Diff, whose dirty zero pages are written as data.
 #[tokio::test]
 async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
     const MEM_MIB: &str = "2048";
@@ -6112,6 +6142,50 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         common::create_snapshot_by_pid(source_pid, &snapshot_name)
             .await
             .context("creating the snapshot")?;
+        let (long_holes, short_holes) = hole_bytes(&snapshot_path.join("memory.bin"), 64 << 10)?;
+        println!(
+            "  memory.bin: {} MiB in holes of 64 KiB and more, {} pages in shorter ones",
+            long_holes >> 20,
+            short_holes / page
+        );
+        // The most a clone may ask the server for: fewer faults in all than the zero file has
+        // pages, and no more on holes than the short ones have.
+        let zero_pages = ZERO_BYTES / page;
+        let checks = |log: &str, vm: &str, faults: u64| -> Vec<String> {
+            let mut wrong = Vec::new();
+            let handed = log
+                .lines()
+                .filter(|line| line.contains("handed the clone's free memory to the kernel"))
+                .find(|line| field(line, "vm_id=").as_deref() == Some(vm));
+            let mib = handed.and_then(|line| field(line, " mib=")?.parse().ok());
+            let refused = handed.and_then(|line| field(line, "refused=")?.parse().ok());
+            let on_holes = hole_zero_fills_for(log, vm);
+            println!(
+                "  {vm}: {mib:?} MiB given to the kernel ({refused:?} holes refused), {faults} \
+                 faults, {on_holes:?} of them on holes; the zero file is {zero_pages} pages"
+            );
+            if mib != Some(long_holes >> 20) || refused != Some(0u64) {
+                wrong.push(format!(
+                    "the server gave {mib:?} MiB of {vm} to the kernel ({refused:?} holes \
+                     refused), and the long holes of memory.bin are {} MiB",
+                    long_holes >> 20
+                ));
+            }
+            if on_holes.is_none_or(|pages| pages > short_holes / page) {
+                wrong.push(format!(
+                    "the server answered {on_holes:?} faults of {vm} on holes, and the holes it \
+                     keeps have {} pages",
+                    short_holes / page
+                ));
+            }
+            if faults >= zero_pages {
+                wrong.push(format!(
+                    "{vm} took {faults} faults, not fewer than the {zero_pages} pages of the \
+                     zero file it read"
+                ));
+            }
+            wrong
+        };
 
         let serve_args = [
             "snapshot",
@@ -6182,47 +6256,11 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             !faults_by_vm(log).is_empty()
         })
         .await?;
-        let zero_pages = ZERO_BYTES / page;
-        // The pages of the zero file that memory.bin has as zeros, not as holes: at most all
-        // the zero pages it has data for. Every other page of the file is a hole.
-        let stored = common::stored_pages(&snapshot_path.join("memory.bin"))?;
-        println!("  memory.bin: {stored:?}");
-        if stored.longest_zero_run >= 16 {
-            wrong.push(format!(
-                "64 KiB of zeros or more is data in memory.bin: {stored:?}"
-            ));
-        }
-        let hole_pages = zero_pages.saturating_sub(stored.zero);
-        let first_vm = faults_by_vm(&log)[0].0.clone();
-        match hole_zero_fills_for(&log, &first_vm) {
-            None => wrong.push(
-                "the memory server's exit line for the clone has no hole_zero_filled field"
-                    .to_string(),
-            ),
-            Some(fills) => {
-                println!(
-                    "  copy-mode clone: {fills} faults answered from holes; the zero file is \
-                     {zero_pages} pages"
-                );
-                if fills == 0 {
-                    wrong.push(
-                        "the memory server answered no fault from a hole: memory.bin stored the \
-                         guest's zero pages as data, or the server did not map its holes"
-                            .to_string(),
-                    );
-                } else if fills < hole_pages {
-                    wrong.push(format!(
-                        "the memory server answered {fills} faults from holes, fewer than the \
-                         {hole_pages} pages of the zero file the clone read that are holes, so \
-                         part of them was served from memory.bin as data"
-                    ));
-                }
-            }
-        }
+        let (first_vm, faults) = faults_by_vm(&log)[0].clone();
+        wrong.extend(checks(&log, &first_vm, faults));
 
-        // The first clone's faults on the zero file's holes were recorded. Once they are
-        // merged into the working set, a second clone's replay fills those pages with zeros,
-        // so its reads of the zero file take no fault.
+        // Once the first clone's faults are merged into the working set, a second clone replays
+        // them beside the memory that was given to the kernel.
         serve_log_until(
             &serve_log,
             60,
@@ -6268,36 +6306,10 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             faults_by_vm(log).len() >= 2
         })
         .await?;
-        let replay_vm = faults_by_vm(&log)[1].0.clone();
-        let replayed = replayed_by_vm(&log, "hole_zero_filled_pages=")
-            .into_iter()
-            .find_map(|(vm, pages)| (vm == replay_vm).then_some(pages));
-        let replay_fills = hole_zero_fills_for(&log, &replay_vm);
-        println!(
-            "  replaying clone: replay filled {replayed:?} pages of holes with zeros, and \
-             {replay_fills:?} faults were answered from holes"
-        );
-        match replayed {
-            None => wrong.push(
-                "the replaying clone has no replay line with hole_zero_filled_pages".to_string(),
-            ),
-            Some(pages) if pages < hole_pages => wrong.push(format!(
-                "replay filled {pages} pages of holes with zeros, fewer than the {hole_pages} \
-                 pages of the zero file that are holes and the first clone read"
-            )),
-            Some(_) => {}
-        }
-        match replay_fills {
-            None => wrong.push(
-                "the memory server's exit line for the replaying clone has no hole_zero_filled \
-                 field"
-                    .to_string(),
-            ),
-            Some(fills) if fills >= zero_pages => wrong.push(format!(
-                "the replaying clone still took {fills} faults on holes, not fewer than the \
-                 {zero_pages} pages of the zero file its replay should have filled"
-            )),
-            Some(_) => {}
+        let (replay_vm, faults) = faults_by_vm(&log)[1].clone();
+        wrong.extend(checks(&log, &replay_vm, faults));
+        if prefetched_pages_for_vm(&prefetched_by_vm(&log), &replay_vm).unwrap_or(0) == 0 {
+            wrong.push("the second clone replayed nothing".to_string());
         }
         anyhow::Ok(())
     }
