@@ -239,6 +239,20 @@ impl Viewer {
         v
     }
 
+    /// A tab of `browser` (the id its storage holds) behind the address `ip`. `waits`: a page of a
+    /// mode with no broadcast.
+    async fn connect_tab(url: &str, ip: &str, browser: &str, waits: bool) -> Viewer {
+        let mut v = Viewer::connect_raw(url, Some(ip)).await;
+        v.send(json!({"type": "seat", "ticket": null, "browser": browser, "waits": waits}))
+            .await;
+        v
+    }
+
+    async fn visible(&mut self, visible: bool) {
+        self.send(json!({"type": "visibility", "visible": visible}))
+            .await;
+    }
+
     async fn connect_raw(url: &str, ip: Option<&str>) -> Viewer {
         let headers: Vec<(&str, &str)> =
             ip.map(|ip| ("cf-connecting-ip", ip)).into_iter().collect();
@@ -336,6 +350,25 @@ impl Viewer {
             }
             self.recv().await;
         }
+    }
+
+    /// The next admission `f` accepts that arrives from here on, within 10 s.
+    async fn next_admission(&mut self, f: impl Fn(&Value) -> bool) -> Value {
+        let read = self.other.len();
+        let next = async {
+            loop {
+                let new = self.other[read..]
+                    .iter()
+                    .find(|m| m["type"] == "admission" && f(m));
+                if let Some(m) = new {
+                    return m.clone();
+                }
+                self.recv().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the admission within 10 s")
     }
 
     /// Read until a snapshot at or past `version` arrives; returns its state.
@@ -10318,7 +10351,7 @@ async fn a_viewer_past_the_direct_capacity_gets_the_broadcast_and_no_direct_toke
         Value::Null,
         "a late viewer holds no direct token"
     );
-    assert_eq!(a["reason"], admission::LATE_REASON);
+    assert_eq!(a["reason"], "All 2 places for live video are taken.");
     assert_eq!(
         a["broadcast"]["value"],
         "https://playback.example/channel.m3u8"
@@ -10414,6 +10447,140 @@ async fn a_closed_seat_is_kept_for_its_ticket_then_freed_without_promoting_anyon
     // A reload is a new connection, admitted afresh.
     let mut reload = Viewer::connect(&c.url).await;
     assert_eq!(reload.message("admission").await["locked"], false);
+}
+
+const OFFICE: &str = "198.51.100.7";
+const ANN: &str = "ann-0123456789abcdef";
+const BOB: &str = "bob-0123456789abcdef";
+
+/// A coordinator with `seats` seats: its `/live` URL and its gate.
+async fn with_seats(seats: usize, grace: Duration) -> (String, Arc<admission::Gate>) {
+    let gate = test_gate(seats, grace);
+    let c = coordinator_with(Opts {
+        gate: Some(gate.clone()),
+        trust_cf: true,
+        ..Opts::default()
+    })
+    .await;
+    (c.url, gate)
+}
+
+/// The people of one office share an address. With the default 500 seats, 50 of their pages are
+/// seated, and the next is told why it is not.
+#[tokio::test]
+async fn an_office_behind_one_address_is_seated_up_to_a_tenth_of_the_seats() {
+    let (url, _) = with_seats(500, Duration::from_secs(60)).await;
+    let mut pages = Vec::new();
+    for i in 1..=50 {
+        let mut v = Viewer::connect_from(&url, Some(OFFICE)).await;
+        let a = v.message("admission").await;
+        assert_eq!(a["locked"], false, "page {i} of the office: {a}");
+        pages.push(v);
+    }
+    let mut next = Viewer::connect_from(&url, Some(OFFICE)).await;
+    let a = next.message("admission").await;
+    assert_eq!(a["locked"], true, "one address took more than its share");
+    assert_eq!(
+        a["reason"],
+        "50 pages on your network are showing live video, the most one network may have."
+    );
+    let mut elsewhere = Viewer::connect_from(&url, Some("198.51.100.8")).await;
+    assert_eq!(elsewhere.message("admission").await["locked"], false);
+}
+
+/// A hidden page gives its seat back after the grace though its socket stays open, and takes a
+/// seat again when it is shown. Hidden for less than the grace, it keeps the one it had.
+#[tokio::test]
+async fn a_hidden_page_gives_its_seat_back_and_takes_one_when_it_is_shown() {
+    let (url, gate) = with_seats(1, Duration::from_millis(400)).await;
+    let mut ann = Viewer::connect_tab(&url, OFFICE, ANN, false).await;
+    let first = ann.message("admission").await;
+    assert_eq!(first["locked"], false);
+    let mut bob = Viewer::connect_tab(&url, OFFICE, BOB, true).await;
+    assert_eq!(bob.message("admission").await["locked"], true);
+    // A quick look at another tab: hers when she is back, and bob is not seated.
+    ann.visible(false).await;
+    ann.visible(true).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(gate.seats.held(Instant::now()), 1);
+    assert!(gate
+        .seats
+        .holds(first["seat"].as_str().unwrap(), Instant::now()));
+    // Hidden past the grace: bob, whose page waits, is seated without a reload.
+    ann.visible(false).await;
+    let a = bob.next_admission(|m| m["locked"] == false).await;
+    assert!(a["direct"]["value"].is_string());
+    // Shown again while bob watches: she is told why, and is seated once he is gone.
+    ann.visible(true).await;
+    let a = ann.next_admission(|m| m["locked"] == true).await;
+    assert_eq!(a["reason"], "All 1 places for live video are taken.");
+    assert_eq!(a["movable"], false, "bob's seat is not hers to move");
+}
+
+/// "Watch here instead": with every place held, a page takes the seat of its own browser's other
+/// tab, which is told at once; another person behind the same address keeps theirs, and one who
+/// holds none gets nothing.
+#[tokio::test]
+async fn take_seat_moves_a_seat_between_tabs_of_one_browser_only() {
+    let (url, gate) = with_seats(2, Duration::from_secs(60)).await;
+    let mut bob = Viewer::connect_tab(&url, OFFICE, BOB, false).await;
+    let bobs = bob.message("admission").await["seat"].clone();
+    let mut old = Viewer::connect_tab(&url, OFFICE, ANN, false).await;
+    assert_eq!(old.message("admission").await["locked"], false);
+
+    let mut eve = Viewer::connect_tab(&url, OFFICE, "eve-0123456789abcdef", true).await;
+    let a = eve.message("admission").await;
+    assert_eq!((&a["locked"], &a["movable"]), (&json!(true), &json!(false)));
+    eve.send(json!({"type": "take_seat"})).await;
+    assert_eq!(
+        eve.message("admission").await["locked"],
+        true,
+        "a stranger took a seat"
+    );
+
+    let mut new = Viewer::connect_tab(&url, OFFICE, ANN, true).await;
+    let a = new.message("admission").await;
+    assert_eq!((&a["locked"], &a["movable"]), (&json!(true), &json!(true)));
+    assert_eq!(
+        a["reason"],
+        "2 pages on your network are showing live video, the most one network may have. \
+         One of them is another tab of yours."
+    );
+    new.send(json!({"type": "take_seat"})).await;
+    let a = new.next_admission(|m| m["locked"] == false).await;
+    assert!(a["direct"]["value"].is_string());
+    let told = old.next_admission(|m| m["locked"] == true).await;
+    assert_eq!(told["reason"], admission::MOVED_REASON);
+    assert_eq!(told["direct"], Value::Null);
+    assert_eq!(told["movable"], true, "and it can be moved back");
+    assert!(
+        gate.seats.holds(bobs.as_str().unwrap(), Instant::now()),
+        "another person's seat was taken"
+    );
+    assert_eq!(gate.seats.held(Instant::now()), 2);
+}
+
+/// Switching between two tabs of one browser with every place held: the tab on screen has the
+/// live video, whichever of the two messages (one shown, one hidden) comes first, and the hidden
+/// one is told at once to close its streams, which its seat no longer covers.
+#[tokio::test]
+async fn the_live_video_follows_the_visible_tab_of_a_browser() {
+    let (url, gate) = with_seats(1, Duration::from_secs(60)).await;
+    let mut a = Viewer::connect_tab(&url, OFFICE, ANN, true).await;
+    assert_eq!(a.message("admission").await["locked"], false);
+    let mut b = Viewer::connect_tab(&url, OFFICE, ANN, true).await;
+    assert_eq!(b.message("admission").await["locked"], true);
+    a.visible(false).await;
+    b.next_admission(|m| m["locked"] == false).await;
+    tokio::time::timeout(Duration::from_secs(10), a.message("pause"))
+        .await
+        .expect("the hidden tab is told to close its streams within 10 s");
+    // Back to the first tab, and its message is the first to arrive.
+    a.visible(true).await;
+    a.next_admission(|m| m["locked"] == true).await;
+    b.visible(false).await;
+    a.next_admission(|m| m["locked"] == false).await;
+    assert_eq!(gate.seats.held(Instant::now()), 1);
 }
 
 /// A client whose first message is not a seat message is admitted without a ticket at once,

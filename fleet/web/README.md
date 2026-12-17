@@ -294,11 +294,19 @@ so and when to try again.
 a Turnstile check (in the Play drawer, or beside the button pressed), then goes. The
 script loads only then.
 
-**A hidden tab.** After `HIDDEN_PAUSE_MS` (5 minutes, `core/store.ts`) hidden, judged
+**A hidden tab.** After `HIDDEN_PAUSE_MS` (45 s, `core/store.ts`) hidden, judged
 from the visibilitychange time so a throttled timer still decides right, the page closes
 every frame stream and stops decoding; the coordinator socket stays. Shown again, the
 last picture stays up while the streams reopen, and the live image fades in over it once
-every region has a frame at one t (the mode switch's rule, with its 4 s limit).
+every region has a frame at one t (the mode switch's rule, with its 4 s limit). The
+coordinator gives a hidden tab's place for live video to the next viewer after 60 s, and the
+tab takes one again when it is shown.
+
+**No live video.** Phones, Windows and Minecraft have no broadcast to fall back on. A page
+there without a place for live video (`fleet/PROTOCOL.md`, `admission`) shows one card over
+the dark stage: why, and either "Watch here instead", which moves the live video from another
+tab of the same browser (the tabs share a random id in IndexedDB), or that it starts by
+itself once there is room.
 
 **Accessibility.** Text is 14 px or larger at 4.5:1 or better against what is behind it
 (a test reads every visible text element), controls are at least 44 px, a Pause button

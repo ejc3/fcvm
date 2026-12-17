@@ -462,3 +462,7 @@ h1, h2, h3, p { margin: 0; }
 .style-option.selected { border-color: var(--fcvm); background: #1d2a36; }
 .style-option:focus-within { outline: 2px solid var(--fcvm); outline-offset: 2px; }
 .phone .play-link { margin: 0 16px; }
+
+/* Phones, Windows and Minecraft without live video: the card over the dark stage. */
+.no-video { position: fixed; z-index: 4; left: 50%; top: 40%; transform: translate(-50%, -50%); width: max-content; max-width: min(480px, 92vw); padding: 18px 20px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 14px; align-items: center; text-align: center; font-size: 17px; line-height: 1.45; }
+.no-video p { margin: 0; }

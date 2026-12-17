@@ -44,8 +44,9 @@ import { McField } from "./minecraft-field.ts";
 import { McSweep } from "./minecraft-sweep.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
-import { boxOf, sameBox, useMedia } from "./hooks.ts";
+import { boxOf, sameBox, useMedia, useTabVisibility } from "./hooks.ts";
 import "./windows.css";
 import "./minecraft.css";
 
@@ -289,7 +290,7 @@ function Sheet({
 export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   // No frame streams: each tile is drawn from its own view socket.
   // This page shows Minecraft mode: it asks for the servers' status rows with its visibility.
-  const client = useMemo(() => new WallClient(coordUrl, (st) => st.minecraft?.tiles ?? [], directUrl, true), [coordUrl, directUrl]);
+  const client = useMemo(() => new WallClient(coordUrl, (st) => st.minecraft?.tiles ?? [], directUrl, { minecraft: true, waits: true }), [coordUrl, directUrl]);
   const fieldPainter = useMemo(() => new McField(), []);
   /** Each server's world from above, read in turn; made in the browser alone (it draws). */
   const sweep = useRef<McSweep | null>(null);
@@ -389,10 +390,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
     };
   }, [tiles]);
 
-  // Hidden tabs do not count as viewers, and hold nothing on the GPU.
+  useTabVisibility(client);
+  // A hidden tab holds nothing on the GPU.
   useEffect(() => {
     const send = () => {
-      client.setVisible(document.visibilityState === "visible");
       if (document.visibilityState !== "visible") {
         stage3d.current?.release();
         sweep.current?.stop();
@@ -401,7 +402,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
     send();
     document.addEventListener("visibilitychange", send);
     return () => document.removeEventListener("visibilitychange", send);
-  }, [client]);
+  }, []);
 
   // Screen size and the stage.
   useEffect(() => {
@@ -811,6 +812,7 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
         </div>
       ) : null}
+      {view.noVideo ? <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} /> : null}
       {view.empty ? (
         <p className="win-empty" role="status" data-testid="mc-empty">
           {view.empty}

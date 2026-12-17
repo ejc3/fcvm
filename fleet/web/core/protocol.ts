@@ -848,6 +848,8 @@ export interface Admission {
   broadcast: Token | null;
   /** A late viewer: a new connection would get a seat now. */
   seat_free: boolean;
+  /** A late viewer: another tab of this browser holds a seat, which `take_seat` moves here. */
+  movable: boolean;
   capacity: number | null;
   /**
    * The connection must pass Turnstile before it is seated: until then it has no seat and no
@@ -880,7 +882,12 @@ export interface ErrorMsg {
   reason: string;
 }
 
-export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | MinecraftStatusMsg;
+/** To a hidden page whose seat another tab of its browser now holds: close the direct streams. */
+export interface PauseMsg {
+  type: "pause";
+}
+
+export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg;
 
 export const DEFAULT_IMAGE_ASPECT = 16 / 9;
 
@@ -920,6 +927,15 @@ export interface SeatMsg {
   type: "seat";
   ticket: string | null;
   returning: boolean;
+  /** A random id every tab of this browser shares: a seat moves only between tabs with the same one. */
+  browser: string | null;
+  /** This page has no broadcast to show instead, so it is seated as soon as there is room. */
+  waits: boolean;
+}
+
+/** The viewer asked for the live video in this tab: a free seat, or its other tab's. */
+export interface TakeSeatMsg {
+  type: "take_seat";
 }
 
 /**
@@ -930,7 +946,7 @@ export interface PlaybackMsg {
   type: "playback";
 }
 
-export type ClientMsg = IntentMsg | PingMsg | VerifyMsg | VisibilityMsg | SeatMsg | PlaybackMsg;
+export type ClientMsg = IntentMsg | PingMsg | VerifyMsg | VisibilityMsg | SeatMsg | TakeSeatMsg | PlaybackMsg;
 
 export function playbackMessage(): string {
   const m: PlaybackMsg = { type: "playback" };
@@ -941,8 +957,13 @@ export function playbackMessage(): string {
  * The first message on /live, with the seat ticket this tab holds, if any. A URL would carry
  * the ticket into proxy and access logs.
  */
-export function seatMessage(seat: string | null, returning: boolean): string {
-  const m: SeatMsg = { type: "seat", ticket: seat, returning };
+export function seatMessage(seat: string | null, returning: boolean, browser: string | null, waits: boolean): string {
+  const m: SeatMsg = { type: "seat", ticket: seat, returning, browser, waits };
+  return JSON.stringify(m);
+}
+
+export function takeSeatMessage(): string {
+  const m: TakeSeatMsg = { type: "take_seat" };
   return JSON.stringify(m);
 }
 
@@ -1705,6 +1726,7 @@ function parseAdmission(v: Obj): AdmissionMsg {
     direct: parseToken(v, "direct", w),
     broadcast: parseToken(v, "broadcast", w),
     seat_free: v["seat_free"] === true,
+    movable: v["movable"] === true,
     capacity: typeof capacity === "number" ? capacity : null,
     verify: v["verify"] === true,
   };
@@ -1730,6 +1752,8 @@ export function parseServerMsg(text: string): ServerMsg {
       return { type: "claim", claim: parseClaim(obj(v, "claim", "claim")) };
     case "admission":
       return parseAdmission(v);
+    case "pause":
+      return { type: "pause" };
     case "receipt": {
       const r: ReceiptMsg = {
         type: "receipt",

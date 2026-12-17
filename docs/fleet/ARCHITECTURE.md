@@ -521,21 +521,29 @@ browser: IVS web player; the overlay drawn from the state in effect at the shown
 - **A seat** is taken by a `/live` connection admitted while fewer than N are held. The
   admission message gives it a direct token (below) and a seat ticket. The seat is held while
   the connection is open and for 60 s after it closes, so a page that reconnects with its
-  ticket (its first `/live` message) keeps it. A hidden tab keeps its seat while its socket is
-  open.
+  ticket (its first `/live` message) keeps it. A hidden tab gives its seat back the same way
+  and takes one again when it is shown.
+- **One client** (an IPv4 address or an IPv6 /64) holds at most a tenth of the seats, 50 of
+  500. Two, the limit until 2026-12-16, locked out the third tab of one person and the third
+  person of an office. A seat streams once from every tile, so 50 are 50 of the 500 viewers a
+  tile was measured to serve, and it takes ten addresses to fill the fleet.
+- **"Watch here instead"** moves a seat between two tabs of one browser. The tabs are known to
+  be one person's by a random id in the browser's storage, never by the address.
 - **Every viewer has a broadcast toggle.** A seated viewer may switch to the broadcast and
   back; switching does not give up the seat.
 - **A late viewer**, one that connects while all N seats are held, is admitted to the
-  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("Direct
-  streams are full.") and the page's "You are watching the broadcast." The reason names no
+  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("All
+  500 places for live video are taken.") and the page's "You are watching the broadcast." The reason names no
   broadcast because Phones, Windows and Minecraft have none; those pages say their streams stay
   dark until a seat is free. It never receives a direct token, and
   `claim_gpu` (a private GPU, also a direct stream) is refused to it.
-- **No promotion mid-session.** A late viewer stays on the broadcast for as long as its
+- **No promotion mid-session on the wall.** A late viewer of the wall stays on the broadcast for as long as its
   connection lasts. When a seat is free the coordinator says so in the admission message and
   the page offers a reload; the new connection is admitted afresh. Promoting a viewer in the
   middle of a session would swap its picture for the direct tiles while it watched, and two
   late viewers would race for one seat; a reload makes the order the order of connections.
+  Phones, Windows and Minecraft show such a viewer nothing, so there the coordinator seats a
+  visible page as soon as there is room (`waits` in its first message).
 
 **Enforcement is server side.** A renderer's or aggregator's `GET /frames` needs a direct
 token as the socket's first message once it holds an admission key (never in the URL, which

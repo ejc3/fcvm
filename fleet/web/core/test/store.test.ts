@@ -1,6 +1,7 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseServerMsg, ProtocolError } from "../protocol.ts";
-import { CLAIM_DROPPED, HIDDEN_PAUSE_MS, initialState, intentsToResend, makeIntent, reduce, cameraTargets, streamsSuspended, type ClientState } from "../store.ts";
+import { CLAIM_DROPPED, HIDDEN_CHECK_MS, HIDDEN_PAUSE_MS, initialState, intentsToResend, makeIntent, reduce, cameraTargets, streamsSuspended, type ClientState } from "../store.ts";
 import { EPOCH, fleet, snapshotText } from "./fixtures.ts";
 import { wallView } from "../view.ts";
 
@@ -414,7 +415,10 @@ describe("the coordinator's documented snapshot (fleet/PROTOCOL.md)", () => {
 
 describe("a hidden tab", () => {
   it("closes the streams after five minutes hidden, judged from when it was hidden", () => {
-    expect(HIDDEN_PAUSE_MS).toBe(300_000);
+    // The streams close before the coordinator gives a hidden tab's seat to someone else.
+    const rust = readFileSync("../../src/fleet/coord/admission.rs", "utf8");
+    const grace = Number(/SEAT_GRACE: Duration = Duration::from_secs\((\d+)\)/.exec(rust)![1]) * 1000;
+    expect(HIDDEN_PAUSE_MS + HIDDEN_CHECK_MS).toBeLessThan(grace);
     const hidden = EPOCH;
     expect(streamsSuspended(null, EPOCH + 10 * HIDDEN_PAUSE_MS)).toBe(false);
     expect(streamsSuspended(hidden, hidden + HIDDEN_PAUSE_MS - 1)).toBe(false);
@@ -436,6 +440,19 @@ describe("a hidden tab", () => {
   });
 });
 
+describe("pause", () => {
+  it("closes a hidden tab's streams at once and until it is shown; a tab on screen keeps them", () => {
+    const paused = (s: ClientState) => reduce(s, { type: "message", text: JSON.stringify({ type: "pause" }), at: EPOCH });
+    const shown = feed(initialState(), snapshotText(1, fleet()));
+    expect(paused(shown).ui.suspended).toBe(false);
+    const hidden = paused(reduce(shown, { type: "ui", patch: { hiddenSince: EPOCH } }));
+    expect(hidden.ui.suspended).toBe(true);
+    // the page's own check, a moment later, does not open them again
+    expect(streamsSuspended(hidden.ui.hiddenSince, EPOCH + 1000)).toBe(true);
+    expect(hidden.protocolErrors).toBe(0);
+  });
+});
+
 describe("admission", () => {
   it("keeps the coordinator's admission: a seat with its token, or the broadcast alone", () => {
     let s = feed(initialState(), snapshotText(1, fleet()));
@@ -445,10 +462,11 @@ describe("admission", () => {
         type: "admission",
         seat: null,
         locked: true,
-        reason: "Direct streams are full.",
+        reason: "All 500 places for live video are taken.",
         direct: null,
         broadcast: { value: "https://playback.example/c.m3u8?token=x", expires_at: 2 },
         seat_free: false,
+        movable: false,
         capacity: 500,
       }),
     );
@@ -456,10 +474,11 @@ describe("admission", () => {
     expect(s.admission).toEqual({
       seat: null,
       locked: true,
-      reason: "Direct streams are full.",
+      reason: "All 500 places for live video are taken.",
       direct: null,
       broadcast: { value: "https://playback.example/c.m3u8?token=x", expires_at: 2 },
       seat_free: false,
+      movable: false,
       capacity: 500,
       verify: false,
     });
