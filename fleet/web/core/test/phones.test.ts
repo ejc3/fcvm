@@ -660,6 +660,14 @@ describe("where the GPU mirror draws", () => {
     expect(m.box.w / m.box.h).toBeCloseTo(720 / 1272, 2);
   });
 
+  it("closes with the video when the tab stops streaming or loses its place", () => {
+    const url = (s: ClientState) => phonesView(input(s, { openId: "phone:1", takeover: "both" })).mirror!.url;
+    const told = (s: ClientState, msg: object) => reduce(s, { type: "message", text: JSON.stringify(msg), at: EPOCH });
+    expect(url(held())).not.toBeNull();
+    expect(url(told(reduce(held(), { type: "ui", patch: { hiddenSince: EPOCH } }), { type: "pause" }))).toBeNull();
+    expect(url(told(held(), { type: "admission", seat: null, locked: true, reason: "You moved the live video to another tab.", direct: null, broadcast: null, seat_free: false }))).toBeNull();
+  });
+
   it("draws a screen with no band (Settings, an app's own interface) whole, in its box", () => {
     const v = phonesView(input(held(), { openId: "phone:1", takeover: "mirror", mirrorPicture: { id: "phone:1", w: 720, h: 1280, banded: false } }));
     const m = v.mirror!;

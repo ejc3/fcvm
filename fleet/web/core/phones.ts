@@ -963,7 +963,9 @@ export function phonesView(inp: PhonesInput): PhonesView {
   let mirror: MirrorPlacement | null = null;
   const heldBox = heldTile ? placed.get(heldTile.id)?.box : undefined;
   if (mirrorView !== null && heldTile !== null && heldBox && opened !== null) {
-    const base = streamUrl(heldTile, s.net.family);
+    // it closes with the video: a paused tab's place may be another's already
+    const closed = s.ui.suspended || s.admission?.locked === true;
+    const base = closed ? null : streamUrl(heldTile, s.net.family);
     const pic = mp && mp.id === heldTile.id && mp.banded && shown(mp) > 0 ? mp : null;
     mirror = {
       tileId: heldTile.id,
