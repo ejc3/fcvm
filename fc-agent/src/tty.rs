@@ -127,16 +127,49 @@ pub async fn run_with_pty(
 ///
 /// The connection is closed when this returns.
 pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
+    let log_end = spec.kill_on_disconnect && !spec.detach;
+    let end = run_session_counted(conn, spec).await;
+    if log_end {
+        if let Some(forwarded) = end.forwarded {
+            eprintln!("{}", end_line(end.exit_code, forwarded));
+        }
+    }
+    end.exit_code
+}
+
+/// What a session ended with.
+struct SessionEnd {
+    exit_code: i32,
+    /// The bytes of output and of stderr handed to the host before the Exit frame, for a
+    /// command that ran to its exit with the host connected; None otherwise.
+    forwarded: Option<[u64; 2]>,
+}
+
+/// The line an `fcvm exec` session logs when its command exits (#2447). With the
+/// accept line before it, it says whether a command whose output never reached the host
+/// wrote any: a count of zero puts the loss before fc-agent, a count above zero after it.
+fn end_line(exit_code: i32, [stdout, stderr]: [u64; 2]) -> String {
+    format!(
+        "[fc-agent] exec: command exited {exit_code}, forwarded {stdout} bytes of output \
+         and {stderr} of stderr"
+    )
+}
+
+async fn run_session_counted(conn: OwnedFd, spec: SessionSpec) -> SessionEnd {
+    let ended = |exit_code: i32| SessionEnd {
+        exit_code,
+        forwarded: None,
+    };
     // The command must not inherit the connection: the host would never see it close.
     if let Err(e) = set_cloexec(conn.as_raw_fd()) {
         eprintln!("[fc-agent] exec: cannot set close-on-exec on the connection: {e}");
-        return 1;
+        return ended(1);
     }
     let conn = match AsyncFdStream::new(conn) {
         Ok(conn) => conn,
         Err(e) => {
             eprintln!("[fc-agent] exec: cannot register the connection: {e}");
-            return 1;
+            return ended(1);
         }
     };
     let (writer, writer_task) = FrameWriter::start(conn.handle());
@@ -144,7 +177,7 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
     if spec.detach {
         let code = run_detached(&spec, &writer).await;
         writer.finish(writer_task).await;
-        return code;
+        return ended(code);
     }
 
     // The window is the first frame of every interactive session, ahead of
@@ -182,7 +215,7 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
             let _ = send(&writer, &frame).await;
             let _ = send(&writer, &Message::Exit(code)).await;
             writer.finish(writer_task).await;
-            return code;
+            return ended(code);
         }
     };
     debug_assert_eq!(stdin.is_some(), spec.interactive);
@@ -209,14 +242,16 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
     let pumps: Vec<_> = outputs
         .into_iter()
         .map(|output| {
-            tokio::spawn(pump(
+            let stream = output.stream;
+            let pump = tokio::spawn(pump(
                 output,
                 writer.clone(),
                 exited_rx.clone(),
                 // The console's command runs on without a host. Keep reading
                 // its output so it never blocks on a full pipe or PTY.
                 !spec.kill_on_disconnect,
-            ))
+            ));
+            (stream, pump)
         })
         .collect();
 
@@ -264,7 +299,7 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 remove_record(record);
-                for pump in pumps {
+                for (_, pump) in pumps {
                     pump.abort();
                     let _ = pump.await;
                 }
@@ -273,7 +308,7 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
                 // the task releases its handle on the connection.
                 writer_task.abort();
                 let _ = writer_task.await;
-                return EXIT_CANNOT_RUN;
+                return ended(EXIT_CANNOT_RUN);
             }
             // The console: the host is gone and the container is not ours to stop.
             child.wait().await
@@ -285,8 +320,13 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
     // PTY. The pumps forward that and stop; they do not wait for a background
     // process that inherited the output.
     let _ = exited_tx.send(true);
-    for pump in pumps {
-        let _ = pump.await;
+    let mut forwarded = [0u64; 2];
+    for (stream, pump) in pumps {
+        let index = match stream {
+            OutputStream::Data => 0,
+            OutputStream::Stderr => 1,
+        };
+        forwarded[index] += pump.await.unwrap_or(0);
     }
     stop_helpers(helpers).await;
 
@@ -301,7 +341,10 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
     };
     let _ = send(&writer, &Message::Exit(exit_code)).await;
     writer.finish(writer_task).await;
-    exit_code
+    SessionEnd {
+        exit_code,
+        forwarded: Some(forwarded),
+    }
 }
 
 /// The one writer of the connection. Everything bound for the host is handed
@@ -740,12 +783,14 @@ const PTY_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 ///
 /// With `keep_reading`, a host that stopped listening does not stop the pump:
 /// output is read and dropped, so the command never blocks on it.
+///
+/// Returns how many bytes it handed to the writer.
 async fn pump(
     output: Output,
     writer: FrameWriter,
     mut exited: watch::Receiver<bool>,
     keep_reading: bool,
-) {
+) -> u64 {
     let Output {
         mut source,
         stream,
@@ -753,35 +798,40 @@ async fn pump(
     } = output;
     let mut buf = vec![0u8; exec_proto::IO_CHUNK];
     let mut host_listening = true;
+    let mut sent = 0u64;
     // Checked on every pass, so a source that is never empty cannot keep the
     // pump from noticing that the command has exited.
     while !*exited.borrow() {
         tokio::select! {
             read = source.read(&mut buf) => match read {
                 // End of output. A PTY master reports EIO once every slave fd is closed.
-                Ok(0) => return,
+                Ok(0) => return sent,
                 Ok(n) => {
-                    if host_listening && send(&writer, &stream.frame(&buf[..n])).await.is_err() {
-                        if !keep_reading {
-                            return;
+                    if host_listening {
+                        if send(&writer, &stream.frame(&buf[..n])).await.is_ok() {
+                            sent += n as u64;
+                        } else {
+                            if !keep_reading {
+                                return sent;
+                            }
+                            host_listening = false;
                         }
-                        host_listening = false;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return,
+                Err(_) => return sent,
             },
             // The block drops wait_for's guard, which is not Send, before the next await.
             () = async { let _ = exited.wait_for(|exited| *exited).await; } => {}
         }
     }
     if !host_listening {
-        return;
+        return sent;
     }
-    if is_pty {
-        drain_pty(&mut source, stream, &writer, &mut buf).await;
+    sent + if is_pty {
+        drain_pty(&mut source, stream, &writer, &mut buf).await
     } else {
-        drain(source.as_raw_fd(), stream, &writer, &mut buf).await;
+        drain(source.as_raw_fd(), stream, &writer, &mut buf).await
     }
 }
 
@@ -791,12 +841,14 @@ async fn pump(
 /// exit covers everything the command wrote. A background process that
 /// inherited the pipe may keep writing; that is not this session's output, and
 /// following it would never end. Reads go straight to the fd, because tokio's
-/// readiness can lag behind bytes written just before the exit.
-async fn drain(fd: RawFd, stream: OutputStream, writer: &FrameWriter, buf: &mut [u8]) {
+/// readiness can lag behind bytes written just before the exit. Returns how many
+/// bytes it handed to the writer.
+async fn drain(fd: RawFd, stream: OutputStream, writer: &FrameWriter, buf: &mut [u8]) -> u64 {
     let mut buffered: libc::c_int = 0;
     if unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut buffered) } < 0 {
-        return;
+        return 0;
     }
+    let mut sent = 0u64;
     let mut remaining = buffered.max(0) as usize;
     while remaining > 0 {
         let want = remaining.min(buf.len());
@@ -805,16 +857,18 @@ async fn drain(fd: RawFd, stream: OutputStream, writer: &FrameWriter, buf: &mut 
         if n > 0 {
             let n = n as usize;
             if send(writer, &stream.frame(&buf[..n])).await.is_err() {
-                return;
+                return sent;
             }
+            sent += n as u64;
             remaining -= n;
             continue;
         }
         if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        return;
+        return sent;
     }
+    sent
 }
 
 /// Forward a PTY's output until it hangs up.
@@ -823,24 +877,26 @@ async fn drain(fd: RawFd, stream: OutputStream, writer: &FrameWriter, buf: &mut 
 /// a byte count nor an empty read proves the command's last output has
 /// arrived. The hangup does: it follows the flush once every slave fd is
 /// closed. A background process that holds the PTY open is cut off after
-/// [`PTY_DRAIN_WAIT`].
+/// [`PTY_DRAIN_WAIT`]. Returns how many bytes it handed to the writer.
 async fn drain_pty(
     source: &mut Box<dyn Source>,
     stream: OutputStream,
     writer: &FrameWriter,
     buf: &mut [u8],
-) {
+) -> u64 {
     let deadline = tokio::time::Instant::now() + PTY_DRAIN_WAIT;
+    let mut sent = 0u64;
     loop {
         match tokio::time::timeout_at(deadline, source.read(buf)).await {
             Ok(Ok(n)) if n > 0 => {
                 if send(writer, &stream.frame(&buf[..n])).await.is_err() {
-                    return;
+                    return sent;
                 }
+                sent += n as u64;
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
             // Hung up (EIO or end of file), or still held open after the wait.
-            _ => return,
+            _ => return sent,
         }
     }
 }
