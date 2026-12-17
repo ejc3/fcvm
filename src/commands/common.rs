@@ -3277,6 +3277,72 @@ enum LoadOverrides {
     Everything,
 }
 
+/// Start to record what the clone uses of its disks (`storage::disk_reads`): the root disk and
+/// the `--disk-dir` disks in `vm_dir`, and the image disk `image`. That one is shared with
+/// every VM of the image, so the clone gets it at a path of its own, a symbolic link, beside
+/// which its table lies, and `overrides` gets the entry that names the link.
+fn record_the_disk_reads(
+    list: &Path,
+    vm_dir: &Path,
+    extra_disks: &[crate::storage::SnapshotExtraDisk],
+    image: Option<&Path>,
+    vmstate: &[u8],
+    overrides: &mut Vec<crate::firecracker::api::DriveOverride>,
+) -> Result<crate::storage::disk_reads::DiskReads> {
+    use crate::storage::disk_reads::{DiskReads, RecordedDisk};
+    let archived = |name: &str| {
+        crate::storage::snapshot::snapshot_disk_dir(Path::new("snapshot"))
+            .join(name)
+            .display()
+            .to_string()
+    };
+    let mut disks = vec![RecordedDisk {
+        name: archived(crate::storage::snapshot::SNAPSHOT_DISK_FILE),
+        path: vm_dir.join("rootfs.raw"),
+    }];
+    disks.extend(extra_disks.iter().map(|disk| RecordedDisk {
+        name: archived(&disk.filename),
+        path: vm_dir.join(&disk.filename),
+    }));
+    if let Some(image) = image {
+        let drive_id = image_drive_id(vmstate, extra_disks.len())?;
+        let link = vm_dir.join("image.raw");
+        std::os::unix::fs::symlink(image, &link)
+            .with_context(|| format!("linking {} to {}", link.display(), image.display()))?;
+        overrides.push(crate::firecracker::api::DriveOverride {
+            drive_id,
+            path_on_host: link.display().to_string(),
+        });
+        disks.push(RecordedDisk {
+            // An archive's first external file is the image disk (`recorded_externals`).
+            name: "external/0".to_string(),
+            path: link,
+        });
+    }
+    DiskReads::start(list, &disks)
+}
+
+/// The drive of the image disk: the one after the `--disk` and `--disk-dir` disks
+/// (`configure_vm`). The snapshot's metadata does not list `--disk` disks, and with one of
+/// those the number is higher than `extra_disks`, so the vmstate must not name a drive after it.
+fn image_drive_id(vmstate: &[u8], extra_disks: usize) -> Result<String> {
+    let names = |id: &str| {
+        vmstate
+            .windows(id.len())
+            .any(|window| window == id.as_bytes())
+    };
+    let (id, next) = (
+        format!("disk{extra_disks}"),
+        format!("disk{}", extra_disks + 1),
+    );
+    anyhow::ensure!(
+        names(&id) && !names(&next),
+        "the snapshot does not say which drive its image disk is (a VM with --disk disks), so \
+         its disk reads cannot be recorded"
+    );
+    Ok(id)
+}
+
 /// The drives a restored clone's load opens from the clone's own files, when the binary
 /// takes `drive_overrides`, the load also overrides the vsock path, and the vmstate names
 /// nothing under the source VMs' directories (`source_dirs`) but those drives and the
@@ -3676,6 +3742,8 @@ pub struct RestoreParams<'a> {
     /// for a Linux guest, whose fc-agent takes its generation and clock from the restore
     /// epoch. Cloud Hypervisor only.
     pub raw_ns_helper: Option<&'a mut Option<crate::commands::vm::NsHelper>>,
+    /// The file that gets what the VM uses of its disks (`storage::disk_reads`).
+    pub record_disk_reads: Option<&'a Path>,
 }
 
 /// What a restored guest takes from the host that restores it, not the one that
@@ -4792,6 +4860,7 @@ pub async fn restore_from_snapshot(
         gpus,
         identity,
         raw_ns_helper,
+        record_disk_reads,
     } = params;
     if raw_ns_helper.is_some() {
         bail!("a raw VM restores on Cloud Hypervisor, not Firecracker");
@@ -4836,7 +4905,7 @@ pub async fn restore_from_snapshot(
             restore_config.vmstate_path.display()
         )
     })?;
-    let drive_overrides = snapshot_load_drive_overrides(
+    let mut drive_overrides = snapshot_load_drive_overrides(
         firecracker_version,
         vsock_override.is_some(),
         &vmstate,
@@ -4845,6 +4914,13 @@ pub async fn restore_from_snapshot(
         &restore_config.extra_disks,
         &vm_dir,
     );
+    if record_disk_reads.is_some() {
+        anyhow::ensure!(
+            firecracker_version.disk_arrival && drive_overrides.is_some(),
+            "recording disk reads needs a Firecracker whose --version says disk-arrival and \
+             drive-overrides, and a snapshot whose disks it can be given at other paths"
+        );
+    }
     let load_overrides = overrides_of(drive_overrides.is_some(), vsock_override.is_some());
     let firecracker_args = runtime_config.effective_firecracker_args();
 
@@ -4873,6 +4949,30 @@ pub async fn restore_from_snapshot(
             vm_dir.join("rootfs.raw").display()
         );
     }
+    let disk_reads = match (record_disk_reads, &mut drive_overrides) {
+        (Some(list), Some(overrides)) => {
+            let started = record_the_disk_reads(
+                list,
+                &vm_dir,
+                &restore_config.extra_disks,
+                vm_state.config.image_disk_path.as_deref(),
+                &vmstate,
+                overrides,
+            );
+            match started {
+                Ok(reads) => Some(reads),
+                Err(error) => {
+                    cleanup_failed_clone_holder(
+                        &mut substrate.holder_child,
+                        "recording disk reads",
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
+        }
+        _ => None,
+    };
     let holder_pid_for_post_start = substrate.holder_pid_for_post_start;
 
     let mut vm_manager = VmManager::with_log(
@@ -4881,6 +4981,9 @@ pub async fn restore_from_snapshot(
         firecracker_log,
         decision.clone(),
     );
+    if let Some(reads) = disk_reads {
+        vm_manager.record_disk_reads(reads);
+    }
     vm_manager.set_vm_name(vm_name.to_string());
     // Apply the substrate's namespace/mount isolation to the Firecracker VmManager (the
     // #608 coverage check ran at the top of this function, before any side effects).
@@ -5547,7 +5650,11 @@ pub async fn restore_from_snapshot_ch(
         gpus,
         identity: _, // delivered by the caller's boot-plan vsock listener
         raw_ns_helper,
+        record_disk_reads,
     } = params;
+    if record_disk_reads.is_some() {
+        bail!("only a Firecracker VM's disk reads can be recorded, and this one is Cloud Hypervisor's");
+    }
     // Only the Firecracker restore attaches passthrough devices; `snapshot run` and
     // `podman run` refuse --gpu for this backend before getting here.
     if !gpus.is_empty() {
@@ -16037,6 +16144,48 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
 
     /// Only an ejc3/firecracker build that says so in its build metadata takes drive
     /// overrides; upstream 1.17.0 rejects the field.
+    #[test]
+    fn every_disk_of_a_recorded_clone_gets_a_table_and_the_image_a_path_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (disks, image) = (dir.path().join("disks"), dir.path().join("image.img"));
+        std::fs::create_dir(&disks).unwrap();
+        for file in [
+            &disks.join("rootfs.raw"),
+            &disks.join("disk-dir-0.raw"),
+            &image,
+        ] {
+            std::fs::write(file, "disk").unwrap();
+        }
+        let extra = [crate::storage::SnapshotExtraDisk {
+            filename: "disk-dir-0.raw".to_string(),
+            mount_path: "/data".to_string(),
+            read_only: true,
+            drive_id: "disk0".to_string(),
+        }];
+        let mut overrides = Vec::new();
+        let list = dir.path().join("list");
+        let start = |vmstate: &[u8], overrides: &mut Vec<_>| {
+            record_the_disk_reads(&list, &disks, &extra, Some(&image), vmstate, overrides)
+        };
+        // With a --disk disk before it, the image disk is disk2.
+        let refused = start(b"disk0 disk1 disk2", &mut overrides).map(drop);
+        assert!(format!("{:#}", refused.unwrap_err()).contains("--disk"));
+        let reads = start(b"rootfs disk0 disk1", &mut overrides).unwrap();
+        let link = disks.join("image.raw");
+        assert_eq!(std::fs::read_link(&link).unwrap(), image);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].drive_id, "disk1");
+        assert_eq!(overrides[0].path_on_host, link.display().to_string());
+        for disk in ["rootfs.raw", "disk-dir-0.raw", "image.raw"] {
+            assert!(
+                crate::storage::arrival::is_incomplete(&disks.join(disk)).unwrap(),
+                "{disk}"
+            );
+        }
+        assert!(!crate::storage::arrival::table_of(&image).exists());
+        drop(reads);
+    }
+
     #[test]
     fn the_version_says_whether_the_load_takes_drive_overrides() {
         let fork = parse_firecracker_version("Firecracker v1.17.0+fcvm.drive-overrides\n").unwrap();

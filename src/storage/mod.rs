@@ -5,6 +5,7 @@ pub mod compact;
 pub mod creates_in_flight;
 pub mod disk;
 pub mod disk_dir;
+pub mod disk_reads;
 pub mod extents;
 pub mod fs_handle;
 pub mod hugepage_spares;

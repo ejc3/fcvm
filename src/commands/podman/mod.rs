@@ -1215,6 +1215,7 @@ fn snapshot_restore_args(
         inherit_recorded_hook: false,
         write_set_probe: false,
         memory_from: None,
+        record_disk_reads: None,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's
         // recorded check may be another run's (#953), and the timeout is in no key.
