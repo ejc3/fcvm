@@ -3449,6 +3449,7 @@ async fn boot_vm_for_setup(
             cpu_template: None,
             track_dirty_pages: None,
             huge_pages: None,
+            prefault_memory: None,
         })
         .await?;
 

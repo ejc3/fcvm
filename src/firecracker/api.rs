@@ -355,6 +355,9 @@ pub struct MachineConfig {
     /// Guest memory backing: "2M" (hugetlbfs), "Transparent" (MADV_HUGEPAGE), or None (4 KiB)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huge_pages: Option<String>,
+    /// Allocate and map all guest memory before the vCPUs start (`prefault` in the version)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefault_memory: Option<bool>,
 }
 
 /// Where Firecracker serves a drive's queue.
