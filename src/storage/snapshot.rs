@@ -409,7 +409,7 @@ pub struct SnapshotMetadata {
     /// device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
-    /// Queues of each drive when the source was booted with more than one (--drive-queues). A
+    /// Queues of each drive when the source was booted with more than one. A
     /// memory restore gets them back with the devices, and nothing can change them there. A
     /// cold boot of the disk attaches its drives with as many. None for one queue, which is
     /// also what a snapshot without the field has.

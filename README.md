@@ -602,7 +602,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --guest-thp <MODE>    Guest transparent huge pages: always, madvise or never (default: the guest kernel's); applied at boot and at every restore, not in the snapshot key, inherited by `snapshot run`
 --balloon <MIB>       Balloon device target; runs that differ only in the target share the pre-start snapshot
 --free-page-reporting Guest reports freed memory and the host takes it back (needs --balloon, Firecracker only, not with --hugepages; the run fails if the guest refuses it; in the snapshot key)
---drive-queues <N>    Queues of each drive, each served by a host thread (default: 1; at most --cpu; Firecracker only; in the snapshot key)
+--drive-queues <N>    Queues of each drive, each served by a host thread (default: one per vCPU; at most --cpu; Firecracker only, 1 elsewhere; in the snapshot key)
 --privileged          Allow device access and mknod in container
 --image-mode <MODE>   overlay (default), btrfs, or archive
 --portable-volumes    Path-hash inode numbers in the guest (snapshots restore held inodes by path either way)
