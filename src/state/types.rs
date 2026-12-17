@@ -470,6 +470,13 @@ impl VmConfig {
         self.host_loopback_ports = limit;
     }
 
+    /// Record that the VM's guest booted the fc-agent that ships with this fcvm: it applies a
+    /// restore's huge page mode, and speaks this fcvm's protocols.
+    pub fn booted_this_fcvms_agent(&mut self) {
+        self.guest_thp_restore = true;
+        self.guest_protocols = Some(crate::guest_protocols::ours());
+    }
+
     /// The guest ports this VM's guest was set up to publish: the recorded set, or the guest
     /// side of `port_mappings` when none is recorded.
     pub fn guest_ports(&self) -> Vec<crate::network::GuestPort> {

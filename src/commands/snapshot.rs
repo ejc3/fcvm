@@ -6230,9 +6230,7 @@ async fn cmd_snapshot_run_inner(
                                     // boot from the host time it stamps. Owned here so the
                                     // exit path aborts it like the restore's.
                                     bootplan_handle = relaunch_bootplan;
-                                    // The relaunch booted this fcvm's fc-agent, which
-                                    // applies a restore's huge page mode.
-                                    vm_state.config.guest_thp_restore = true;
+                                    vm_state.config.booted_this_fcvms_agent();
                                     // The rebooted guest set up the ports of the
                                     // clone's own mappings when it booted.
                                     let rebooted_ports =
@@ -6241,7 +6239,7 @@ async fn cmd_snapshot_run_inner(
                                         Some(rebooted_ports.clone());
                                     let _ = state_manager
                                         .update_state(&vm_id, |state| {
-                                            state.config.guest_thp_restore = true;
+                                            state.config.booted_this_fcvms_agent();
                                             state.config.published_guest_ports = Some(rebooted_ports.clone());
                                         })
                                         .await;
@@ -8455,9 +8453,24 @@ mod tests {
         let after =
             &source[relaunched..relaunched + source[relaunched..].find("continue;").unwrap()];
         assert_eq!(
-            after.matches("guest_thp_restore = true;").count(),
+            after.matches("config.booted_this_fcvms_agent();").count(),
             2,
             "the relaunch must mark the clone, in memory and in its state file: {after}"
+        );
+        // What a clone of an older snapshot without maps can hold.
+        let mut state = crate::state::VmState::new("vm-1".into(), "alpine".into(), 1, 512);
+        state.config.guest_thp_restore = false;
+        state
+            .config
+            .guest_protocols
+            .as_mut()
+            .unwrap()
+            .insert("volumes".to_string(), 1);
+        state.config.booted_this_fcvms_agent();
+        assert!(state.config.guest_thp_restore);
+        assert_eq!(
+            state.config.guest_protocols,
+            Some(crate::guest_protocols::ours())
         );
     }
 
