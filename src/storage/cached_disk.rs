@@ -18,13 +18,16 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use tracing::{info, warn};
 
 /// What a restore needs to take its snapshot's disk file.
 #[derive(Debug)]
 pub struct CachedDisk {
-    /// The snapshot's lock, held shared: a second descriptor of the restore's own.
-    lock: File,
+    /// The snapshot's lock, held shared: a second descriptor of the restore's own, so the
+    /// lock is held until both are closed. `take` closes this one, because the restore gives
+    /// the lock back while its VM runs.
+    lock: Mutex<Option<File>>,
     config_path: PathBuf,
     /// `config.json` as the restore read it.
     config: Vec<u8>,
@@ -35,9 +38,10 @@ impl CachedDisk {
     pub fn new(lock: &File, snapshot_dir: &Path) -> Result<Self> {
         let config_path = snapshot_dir.join("config.json");
         Ok(Self {
-            lock: lock
-                .try_clone()
-                .context("duplicating the snapshot's lock")?,
+            lock: Mutex::new(Some(
+                lock.try_clone()
+                    .context("duplicating the snapshot's lock")?,
+            )),
             config: std::fs::read(&config_path)
                 .with_context(|| format!("reading {}", config_path.display()))?,
             config_path,
@@ -46,15 +50,22 @@ impl CachedDisk {
 
     /// Trade `base`, the snapshot's disk, for `disk`, the copy of it that a VM which has not
     /// started is to run on. When the trade is refused, the VM keeps its copy and a warning
-    /// says why. An error means the snapshot was replaced meanwhile.
+    /// says why. An error means the snapshot was replaced meanwhile. Works once, and can wait
+    /// for a command that is replacing the snapshot, so not on a thread that runs tasks.
     pub fn take(&self, base: &Path, disk: &Path) -> Result<bool> {
-        let refused = match self.refusal(base, disk) {
+        let lock = self
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .context("the snapshot's disk was asked for twice")?;
+        let refused = match self.refusal(&lock, base, disk) {
             Ok(refused) => refused,
             Err(error) => Some(format!("{error:#}")),
         };
         // Changing the kind of an flock lets it go for a moment, so another command can
         // have had the snapshot since.
-        flock(&self.lock, libc::LOCK_SH).context("locking the snapshot again")?;
+        flock(&lock, libc::LOCK_SH).context("locking the snapshot again")?;
         self.ensure_unchanged()?;
         match refused {
             None => {
@@ -73,13 +84,13 @@ impl CachedDisk {
     }
 
     /// Trades the two files, or says why not.
-    fn refusal(&self, base: &Path, disk: &Path) -> Result<Option<String>> {
+    fn refusal(&self, lock: &File, base: &Path, disk: &Path) -> Result<Option<String>> {
         let (ours, theirs) = (std::fs::metadata(disk)?, std::fs::metadata(base)?);
         if (ours.uid(), ours.gid()) != (theirs.uid(), theirs.gid()) {
             return Ok(Some("another user owns the snapshot's disk".to_string()));
         }
         std::fs::set_permissions(disk, theirs.permissions())?;
-        if let Err(error) = flock(&self.lock, libc::LOCK_EX | libc::LOCK_NB) {
+        if let Err(error) = flock(lock, libc::LOCK_EX | libc::LOCK_NB) {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 return Ok(Some("another command is using the snapshot".to_string()));
             }
@@ -218,7 +229,24 @@ mod tests {
         drop(other);
         let creator = crate::utils::open_shared_lock_file(&f.dir.path().join("s.lock")).unwrap();
         assert!(creator.try_lock().is_err(), "the restore lost its lock");
+        let cached_disk = CachedDisk::new(&f.lock, &f.dir.path().join("s")).unwrap();
         assert!(cached_disk.take(&f.base, &f.disk).unwrap());
+    }
+
+    /// The restore keeps its `CachedDisk` as long as the VM runs, and gives the snapshot's
+    /// lock back much earlier. A create or a delete of the snapshot can then have it.
+    #[test]
+    fn a_restore_that_gave_the_lock_back_does_not_hold_it_for_as_long_as_its_vm_runs() {
+        let f = fixture();
+        let cached_disk = CachedDisk::new(&f.lock, &f.dir.path().join("s")).unwrap();
+        assert!(cached_disk.take(&f.base, &f.disk).unwrap());
+        drop(f.lock);
+        let creator = crate::utils::open_shared_lock_file(&f.dir.path().join("s.lock")).unwrap();
+        assert!(
+            creator.try_lock().is_ok(),
+            "the snapshot stays locked while the VM runs"
+        );
+        drop(cached_disk);
     }
 
     /// A create that gets the lock while its kind changes replaces the directory. The

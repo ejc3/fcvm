@@ -2849,13 +2849,14 @@ fn cached_disk_of(
     wanted: bool,
     lock: &std::fs::File,
     snapshot_dir: &Path,
-) -> Option<crate::storage::cached_disk::CachedDisk> {
+) -> Option<std::sync::Arc<crate::storage::cached_disk::CachedDisk>> {
     if !wanted {
         return None;
     }
     crate::storage::cached_disk::CachedDisk::new(lock, snapshot_dir)
         .inspect_err(|error| warn!(error = %format!("{error:#}"), "--take-cached-disk is not used"))
         .ok()
+        .map(std::sync::Arc::new)
 }
 
 /// Refuse the `snapshot run` flags a disk-only clone cannot honour, so the cold-boot
