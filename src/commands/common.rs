@@ -5973,6 +5973,7 @@ pub fn build_snapshot_config(
         generation_id: uuid::Uuid::new_v4(),
         network_boundary_version: crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
         container_start_version,
+        volume_messages_version: vm_state.config.volume_messages_version,
         original_vsock_vm_id: Some(original_vsock_vm_id),
         source_vsock_socket_path,
         parent_snapshot: None, // Set by create_snapshot_core after determining diff base
@@ -12021,6 +12022,32 @@ mod tests {
             config.container_start_version,
             crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION
         );
+    }
+
+    /// The snapshot records the version its VM's fc-agent speaks, not that of the fcvm that takes
+    /// the snapshot: `snapshot create` can be a newer binary than the VM's own.
+    #[test]
+    fn a_snapshot_records_the_volume_messages_of_the_vm_it_was_taken_from() {
+        const OURS: u32 = fuse_pipe::protocol::VOLUME_MESSAGES_VERSION;
+        let recorded = |state: &VmState| {
+            build_snapshot_config(
+                state,
+                "test-key",
+                SnapshotType::User,
+                Path::new("/tmp/snap"),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()
+            .volume_messages_version
+        };
+        let mut state = make_vm_state("vm-1", None);
+        assert_eq!(recorded(&state), Some(OURS));
+        for older in [Some(OURS - 1), None] {
+            state.config.volume_messages_version = older;
+            assert_eq!(recorded(&state), older);
+        }
     }
 
     /// A snapshot of a clone carries the clone's pmem devices, so a clone of that
