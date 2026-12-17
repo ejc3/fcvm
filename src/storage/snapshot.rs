@@ -154,6 +154,11 @@ pub struct SnapshotConfig {
     /// [`SNAPSHOT_LIMITED_CONTAINER_START_VERSION`] with `metadata.host_loopback_ports`).
     /// Required: a snapshot without it is refused, see the first constant.
     pub container_start_version: u32,
+    /// The version of the messages the captured fc-agent sends for a `--map` directory
+    /// (`fuse_pipe::protocol::VOLUME_MESSAGES_VERSION`). A memory snapshot with mapped
+    /// directories is refused when this is missing or is not this fcvm's version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_messages_version: Option<u32>,
     /// Original VM lineage retained for disk redirects and diagnostics.
     /// When a VM is restored from cache/snapshot, its vmstate still references
     /// the original VM's paths. When snapshotting such a VM, we preserve this
@@ -927,7 +932,34 @@ pub(crate) fn parse_snapshot_config(name: &str, metadata_json: &[u8]) -> Result<
             SNAPSHOT_NETWORK_BOUNDARY_VERSION
         );
     }
+    check_volume_messages(name, &config)?;
     Ok(config)
+}
+
+/// Fail when `config` holds a running fc-agent whose mapped directories this fcvm cannot serve.
+/// The agent and the host each decode the other's messages with their own types and no version
+/// passes between them, so the restored guest would come up and then wait forever for its first
+/// directory listing, reconnecting each time.
+fn check_volume_messages(name: &str, config: &SnapshotConfig) -> Result<()> {
+    const OURS: u32 = fuse_pipe::protocol::VOLUME_MESSAGES_VERSION;
+    let Some(volume) = config.metadata.volumes.first() else {
+        return Ok(());
+    };
+    // Without a memory image the clone boots this fcvm's own fc-agent.
+    if config.kind != SnapshotKind::Full || config.volume_messages_version == Some(OURS) {
+        return Ok(());
+    }
+    let theirs = match config.volume_messages_version {
+        Some(version) => format!("speaks version {version} of the messages"),
+        None => "is from an fcvm that did not record its version of the messages".to_string(),
+    };
+    anyhow::bail!(
+        "snapshot '{name}' cannot be restored by this fcvm: the fc-agent in its memory {theirs} \
+         for mapped directories (--map, here {}), and this fcvm serves version {OURS} only, so the \
+         guest would hang on them; restore it with the fcvm that made it, or delete and recreate \
+         it with this one",
+        volume.guest_path
+    );
 }
 
 #[cfg(test)]
@@ -1190,6 +1222,71 @@ mod tests {
         manager.load_snapshot("current").await.unwrap();
     }
 
+    /// The fc-agent in a memory snapshot serves its mapped directories with the messages it was
+    /// built with, so a snapshot that records another version, or none, is refused when it is
+    /// loaded or imported, with the reason. Restored, its guest never got an answer to its first
+    /// directory listing and never became healthy.
+    #[test]
+    fn a_snapshot_whose_agent_speaks_other_volume_messages_is_refused() {
+        const OURS: u32 = fuse_pipe::protocol::VOLUME_MESSAGES_VERSION;
+        let load = |version: Option<u32>, kind: &str, mapped: bool| {
+            let volumes = if mapped {
+                serde_json::json!([{
+                    "host_path": "/host/data", "guest_path": "/guest/data",
+                    "read_only": true, "vsock_port": 5000
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let mut config = serde_json::json!({
+                "name": "app",
+                "vm_id": "vm-1",
+                "generation_id": uuid::Uuid::nil(),
+                "network_boundary_version": SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version": SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "memory_path": "/memory.bin",
+                "vmstate_path": "/vmstate.bin",
+                "disk_path": "/disk.raw",
+                "created_at": "2026-12-16T00:00:00Z",
+                "snapshot_type": "User",
+                "kind": kind,
+                "metadata": {
+                    "image": "alpine",
+                    "vcpu": 1,
+                    "memory_mib": 256,
+                    "network_config": {"tap_device": "tap", "guest_mac": "02:00:00:00:00:01"},
+                    "volumes": volumes
+                }
+            });
+            if let Some(version) = version {
+                config["volume_messages_version"] = version.into();
+            }
+            parse_snapshot_config("app", &serde_json::to_vec(&config).unwrap())
+        };
+        for (version, said) in [
+            (None, "did not record its version".to_string()),
+            (Some(OURS - 1), format!("speaks version {}", OURS - 1)),
+            (Some(OURS + 1), format!("speaks version {}", OURS + 1)),
+        ] {
+            let error = load(version, "Full", true)
+                .expect_err("a snapshot with other volume messages was loaded");
+            let message = format!("{error:#}");
+            for part in [
+                "snapshot 'app'",
+                &said,
+                "/guest/data",
+                "with the fcvm that made it",
+            ] {
+                assert!(message.contains(part), "{part:?} is not in: {message}");
+            }
+            // Nothing of the snapshot's agent runs, or it has no directory to serve.
+            load(version, "DiskOnly", true).unwrap();
+            load(version, "Full", false).unwrap();
+        }
+        load(Some(OURS), "Full", true).unwrap();
+    }
+
     #[test]
     fn test_snapshot_config_json_roundtrip() {
         let config = SnapshotConfig {
@@ -1198,6 +1295,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            volume_messages_version: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1422,6 +1520,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            volume_messages_version: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1529,6 +1628,7 @@ mod tests {
                 generation_id: uuid::Uuid::new_v4(),
                 network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
                 container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+                volume_messages_version: None,
                 original_vsock_vm_id: None,
                 source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
                 parent_snapshot: None,
@@ -1623,6 +1723,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            volume_messages_version: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1842,6 +1943,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            volume_messages_version: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,

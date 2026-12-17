@@ -96,6 +96,7 @@ fn vm_state(vm_id: &str, pid: u32, network: NetworkConfig, health_check_url: &st
             drive_queues: None,
             gpus: Vec::new(),
             container_start_version: None,
+            volume_messages_version: None,
             guest: Default::default(),
             firmware: None,
             health_port: None,

@@ -408,6 +408,11 @@ pub struct VmConfig {
     /// file, and `snapshot create` refuses it.
     #[serde(default)]
     pub container_start_version: Option<u32>,
+    /// The version of the messages this VM's fc-agent sends for a `--map` directory
+    /// (`fuse_pipe::protocol::VOLUME_MESSAGES_VERSION`). A snapshot of the VM carries it.
+    /// None is a VM started by an fcvm that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_messages_version: Option<u32>,
     /// What runs in the guest: a Linux guest with fc-agent (every VM `podman run` starts),
     /// or a raw guest such as Windows (`fcvm vm run`), which runs no fc-agent. Linux for
     /// state files written before this field existed. Always written, so `fcvm ls --json`
@@ -584,6 +589,7 @@ impl VmState {
                 container_start_version: Some(
                     crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
                 ),
+                volume_messages_version: Some(fuse_pipe::protocol::VOLUME_MESSAGES_VERSION),
                 guest: Guest::Linux,
                 firmware: None,
                 health_port: None,
