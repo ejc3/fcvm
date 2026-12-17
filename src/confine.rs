@@ -200,17 +200,17 @@ const SECCOMP_POLICY: &str = include_str!("../resources/seccomp/firecracker-conf
 /// from (resources/seccomp/confined-changes.json); `[firecracker] commit` in
 /// rootfs-config.toml must be this commit. A VMM built from another commit is not confined:
 /// its syscalls were never checked against the policy.
-pub const CONFINED_FIRECRACKER_COMMIT: &str = "61b3175b83530558a78e684618b33fda5c3a4e37";
+pub const CONFINED_FIRECRACKER_COMMIT: &str = "61253de1595b11bb60f457bf516d856729d374c6";
 
 /// The environment a confined VMM starts with, on top of fcvm's own.
 ///
 /// `MALLOC_ARENA_MAX=1`: the policy is the filter of a musl-built Firecracker, and fcvm runs
 /// a glibc build. musl's allocator grows the heap with brk and mmap, which every thread
-/// class lists. glibc gives each thread but the first an arena of its own and grows it with
-/// mprotect, which the api and vcpu classes do not list: a boot plan of 22 KB grew the
-/// API thread's arena while Firecracker parsed it, and under the policy that call stops the
-/// VMM. With one arena every thread allocates from the first, which grows with brk, as
-/// musl's heap does.
+/// class lists. glibc gives each thread but the first an arena of its own. It grows one with
+/// mprotect, which every class lists now, but reserves the address space for one, and for
+/// each further heap of a full one, with an mmap of MAP_NORESERVE, which the api, vcpu and
+/// blk_worker classes do not list: under the policy that call stops the VMM. With one arena
+/// every thread allocates from the first, which grows with brk, as musl's heap does.
 ///
 /// `TZ=<UTC>0`: glibc reads the zone file (`/etc/localtime`) at the first log line of a
 /// process, with fstat, read and lseek, where musl maps it. At Firecracker's Warning and

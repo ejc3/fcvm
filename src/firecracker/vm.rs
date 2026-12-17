@@ -1577,9 +1577,9 @@ mod tests {
     }
 
     /// The launch that hands a VMM the confined filter also gives it the confined
-    /// environment: one malloc arena. Without it glibc grows a thread's own arena with
-    /// mprotect, which the policy's api and vcpu classes do not list: a large boot plan
-    /// stopped the VMM (tests/test_sanity.rs, test_large_boot_plan_rootless).
+    /// environment: one malloc arena. Without it glibc reserves a thread's own arena with an
+    /// mmap of MAP_NORESERVE, which three of the policy's thread classes do not list
+    /// (`confine::CONFINED_VMM_ENV`).
     #[test]
     fn a_confined_launch_sets_the_confined_environment() {
         let source = include_str!("vm.rs");
@@ -3472,16 +3472,45 @@ mod tests {
         );
     }
 
-    /// Trap, exit and report, end to end with the real Firecracker: a copy of the default
-    /// build runs under the confined policy less `accept4` for its API thread, compiled by
-    /// the store's `seccompiler-bin` and installed with its digest, so the launch verifies
-    /// it and hands it over as it does the real one. The first connection to the API socket
-    /// makes the API thread call `accept4`: the kernel traps it, Firecracker's handler logs
-    /// the syscall and exits, and the reap reports the thread and the syscall at ERROR.
-    /// Needs `fcvm setup` (the Firecracker of the policy's commit and its compiler).
+    /// The first connection to the API socket makes the API thread call `accept4`, which the
+    /// policy of this test does not list ([`trap_stops_the_vmm_and_is_reported`]).
     #[cfg(feature = "integration-fast")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_trapped_syscall_stops_the_vmm_and_is_reported() {
+        trap_stops_the_vmm_and_is_reported("accept4", libc::SYS_accept4, None).await;
+    }
+
+    /// The same for a syscall that is trapped in the middle of a log line. Firecracker logs
+    /// errors only, so its first line is the API thread's, for a request whose body has the
+    /// wrong type. glibc looks for a time zone file at the first line, with `openat`, and holds
+    /// its time zone lock meanwhile. A handler that logged through the logger waited for that
+    /// lock on the thread that held it: the VMM stayed and nothing was reported.
+    #[cfg(feature = "integration-fast")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_syscall_trapped_in_a_log_line_stops_the_vmm_and_is_reported() {
+        let body = r#"{"vcpu_count": "x"}"#;
+        let request = format!(
+            "PUT /machine-config HTTP/1.1\r\nHost: localhost\r\nContent-Type: \
+             application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        trap_stops_the_vmm_and_is_reported("openat", libc::SYS_openat, Some(&request)).await;
+    }
+
+    /// Trap, exit and report, end to end with the real Firecracker: a copy of the default
+    /// build runs under the confined policy less `syscall` for its API thread, compiled by
+    /// the store's `seccompiler-bin` and installed with its digest, so the launch verifies
+    /// it and hands it over as it does the real one. When the API thread makes the syscall,
+    /// at the first connection or, with `request`, when it logs the error of that request,
+    /// the kernel traps it, Firecracker's handler logs the syscall and exits, and the reap
+    /// reports the thread and the syscall at ERROR.
+    /// Needs `fcvm setup` (the Firecracker of the policy's commit and its compiler).
+    #[cfg(feature = "integration-fast")]
+    async fn trap_stops_the_vmm_and_is_reported(
+        syscall: &str,
+        number: libc::c_long,
+        request: Option<&str>,
+    ) {
         use crate::confine::{SeccompMode, TrappedSyscall};
         let profile = crate::setup::get_kernel_profile("default")
             .unwrap()
@@ -3498,8 +3527,8 @@ mod tests {
             serde_json::from_str(&crate::confine::seccomp_policy(SeccompMode::Enforce)).unwrap();
         let api = policy["api"]["filter"].as_array_mut().unwrap();
         let before = api.len();
-        api.retain(|rule| rule["syscall"] != "accept4");
-        assert!(api.len() < before, "the api class does not list accept4");
+        api.retain(|rule| rule["syscall"] != syscall);
+        assert!(api.len() < before, "the api class does not list {syscall}");
         let policy_path = dir.path().join("policy.json");
         std::fs::write(&policy_path, policy.to_string()).unwrap();
         let compiled = dir.path().join("compiled.bpf");
@@ -3544,9 +3573,23 @@ mod tests {
             confined_enforce(),
         );
         vm.set_user_namespace_path(format!("/proc/{holder_pid}/ns/user").into());
-        // The launch's own probe of the API socket is the connection that traps, so the
-        // start may see the socket answer first or the process exit first.
+        if request.is_some() {
+            vm.firecracker_log_level = Some("Error".to_string());
+        }
+        // Without a request, the launch's own probe of the API socket is the connection that
+        // traps, so the start may see the socket answer first or the process exit first.
         let started = vm.start(&firecracker, None, None).await;
+        // Open until the VMM is gone: Firecracker drops a request whose client has closed.
+        let mut client = None;
+        if let Some(request) = request {
+            use tokio::io::AsyncWriteExt as _;
+            started.as_ref().expect("nothing traps before the request");
+            let mut stream = tokio::net::UnixStream::connect(dir.path().join("api.sock"))
+                .await
+                .expect("connecting to the API socket");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            client = Some(stream);
+        }
         let status = match &started {
             Ok(()) => Some(
                 tokio::time::timeout(std::time::Duration::from_secs(30), vm.wait())
@@ -3556,6 +3599,7 @@ mod tests {
             ),
             Err(_) => None,
         };
+        drop(client);
         vm.reap().await;
         drop_holder(holder_child, holder_pid).await;
 
@@ -3565,7 +3609,7 @@ mod tests {
             trapped,
             Some(TrappedSyscall {
                 thread: "fc_api".into(),
-                number: libc::SYS_accept4 as u64,
+                number: number as u64,
             }),
             "start: {started:?}; Firecracker's log: {firecracker_log}"
         );
@@ -3574,8 +3618,7 @@ mod tests {
         }
         let reported = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
         let expected = format!(
-            "Firecracker was stopped by its confinement policy: its fc_api thread made syscall {}",
-            libc::SYS_accept4
+            "Firecracker was stopped by its confinement policy: its fc_api thread made syscall {number}"
         );
         assert_eq!(
             reported.matches(&expected).count(),
