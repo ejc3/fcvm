@@ -3831,6 +3831,12 @@ still load):
   2.3 s and 1.1 s, and rewriting it once the guest had reported it took
   18.7 s and 19.4 s. Use the switch where giving memory back matters more
   than that.
+- **Free disk blocks**: a file deleted in the guest stays in the VM's disk file, and in every
+  snapshot of the VM, until the guest gives its blocks back. Every writable drive offers
+  discard to the guest when the Firecracker's `--version` is 1.17.0 or later (an earlier build
+  refuses the field), so `fstrim -v /` in the guest makes the free blocks holes in the file on
+  the host. Nothing runs `fstrim` for the guest. Discard is part of the device state in a
+  snapshot: a clone has it only if the VM at the start of its line was booted with it.
 - **Balloon target on a snapshot cache hit**: the snapshot key says whether a
   balloon device exists and not its target, so `podman run` invocations that
   differ only in the `--balloon` value share one pre-start snapshot. Whether
