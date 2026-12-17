@@ -9,7 +9,8 @@
 #
 # Every value from the metadata service is checked before it is used, and written in its
 # canonical form: the MAC address (it goes into a URL path), the prefix (a global unicast IPv6
-# /80, the length EC2 delegates), the private IPv4 address, and the interface name (the
+# /80, the length EC2 delegates), the private IPv4 address (RFC 1918 or the shared address
+# space of RFC 6598, both of which a VPC may use), and the interface name (the
 # kernel's rules: 1 to 15 characters, no '/', no whitespace, not '.' or '..'). Anything else
 # fails the unit, writing nothing, and so keeps the agent from starting; so do no prefix, no
 # private address and no default IPv6 route.
@@ -40,7 +41,9 @@ except ValueError as e:
     sys.exit(f"IMDS gives no usable prefix and private address: {e}")
 if net.prefixlen != 80 or not net.network_address.is_global or net.network_address.is_multicast:
     sys.exit(f"the delegated prefix {net} is not a global unicast /80")
-if not v4.is_private or v4.is_loopback or v4.is_link_local or v4.is_unspecified:
+# A VPC's CIDR may also be in the shared address space (RFC 6598), which is not is_private.
+in_vpc = v4.is_private or v4 in ipaddress.IPv4Network("100.64.0.0/10")
+if not in_vpc or v4.is_loopback or v4.is_link_local or v4.is_unspecified:
     sys.exit(f"the private address {v4} is not a private unicast address")
 print(net.network_address + 1, v4)
 PY

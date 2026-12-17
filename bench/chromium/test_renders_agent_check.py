@@ -555,6 +555,47 @@ class FramesServing(unittest.TestCase):
             self.assertEqual(victim.wait(timeout=5), -9)
 
 
+class WsClient(unittest.TestCase):
+    """The host check's WebSocket client against frames written to a socket by hand."""
+
+    @staticmethod
+    def frame(op, payload, fin=True):
+        n = len(payload)
+        head = bytes([(0x80 if fin else 0) | op])
+        if n < 126:
+            head += bytes([n])
+        elif n < 1 << 16:
+            head += bytes([126]) + struct.pack(">H", n)
+        else:
+            head += bytes([127]) + struct.pack(">Q", n)
+        return head + payload
+
+    def client(self):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        ws = check.Ws.__new__(check.Ws)
+        ws.sock, ws.buf, ws.fragments = ours, b"", b""
+        return ws, theirs
+
+    def test_a_timeout_in_the_middle_of_a_frame_keeps_the_frames_place(self):
+        """A frame cut by a timeout after its header, or after a first fragment, is read whole
+        by the next call: the client must not take its payload for a header (#2160)."""
+        ws, peer = self.client()
+        body = json.dumps({"type": "stats", "at": 1, "pad": "x" * 300}).encode()
+        whole = self.frame(1, body)
+        peer.sendall(whole[:6])
+        self.assertIsNone(ws.recv(0.05))
+        peer.sendall(whole[6:])
+        self.assertEqual(ws.recv(1.0)["at"], 1)
+        first, rest = body[:100], body[100:]
+        cont = self.frame(0, rest)
+        peer.sendall(self.frame(1, first, fin=False) + cont[:4])
+        self.assertIsNone(ws.recv(0.05))
+        peer.sendall(cont[4:])
+        self.assertEqual(ws.recv(1.0)["at"], 1)
+
+
 class StandInAgent(unittest.TestCase):
     def agent(self, early=False):
         command = [sys.executable, "-c", STAND_IN, json.dumps(HELLO), json.dumps(REPORT),

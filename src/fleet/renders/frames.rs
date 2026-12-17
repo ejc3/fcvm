@@ -640,6 +640,17 @@ pub async fn run<R: AsyncBufRead + Unpin>(
         serving.spawn(async move { frames.serve(l, tls, proxied).await });
     }
     ready(&addrs);
+    apply_feed(lines, &frames, &mut serving).await
+}
+
+/// Apply the feed's lines to `frames` until the feed ends (the module is gone: `Ok`) or one of
+/// `serving`'s listeners stops, by returning or by a panic (an error: the frame process then
+/// exits and the module starts it again).
+async fn apply_feed<R: AsyncBufRead + Unpin>(
+    mut lines: tokio::io::Lines<R>,
+    frames: &Frames,
+    serving: &mut tokio::task::JoinSet<()>,
+) -> Result<()> {
     loop {
         tokio::select! {
             line = lines.next_line() => match line? {
@@ -813,6 +824,50 @@ pub(crate) mod tests {
             store,
             p,
         )
+    }
+
+    /// The feed is applied until it ends (`Ok`), and a listener that stops, by returning or by
+    /// a panic, ends the frame process with an error while the feed is still open.
+    #[tokio::test]
+    async fn the_frame_process_ends_when_its_feed_ends_or_a_listener_stops() {
+        let (frames, _store, p) = frames(1, LIMITS);
+        let line = serde_json::to_string(&Feed::Render {
+            n: 1,
+            render: render(0, &p[0], 7, true),
+        })
+        .unwrap();
+        // the feed ends: Ok, its lines applied, with the listeners still serving
+        let mut serving = tokio::task::JoinSet::new();
+        serving.spawn(std::future::pending::<()>());
+        let feed = format!("{line}\n");
+        apply_feed(feed.as_bytes().lines(), &frames, &mut serving)
+            .await
+            .unwrap();
+        let tile = frames.board.lock().unwrap().tiles[0].clone();
+        assert_eq!(tile.map(|(n, r)| (n, r.seq)), Some((1, 7)));
+        // a listener stops while the feed stays open: an error that says so
+        for stop in [false, true] {
+            let mut serving = tokio::task::JoinSet::new();
+            serving.spawn(std::future::pending::<()>());
+            serving.spawn(async move {
+                if stop {
+                    panic!("the listener's task panicked");
+                }
+            });
+            let (_keep, feed) = tokio::io::duplex(64);
+            let e = tokio::time::timeout(
+                Duration::from_secs(60),
+                apply_feed(
+                    tokio::io::BufReader::new(feed).lines(),
+                    &frames,
+                    &mut serving,
+                ),
+            )
+            .await
+            .expect("a stopped listener ends the frame process")
+            .unwrap_err();
+            assert!(e.to_string().starts_with("a listener stopped"), "{e}");
+        }
     }
 
     /// The hello names the module's pages in the wall's order, the two sides and the path

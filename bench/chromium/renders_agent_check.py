@@ -195,7 +195,7 @@ class Ws:
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                            "Sec-WebSocket-Version: 13\r\n\r\n").encode())
-        self.buf = b""
+        self.buf, self.fragments = b"", b""
         while b"\r\n\r\n" not in self.buf:
             chunk = self.sock.recv(65536)
             if not chunk:
@@ -218,37 +218,45 @@ class Ws:
             self.sock.close()
             raise Refused(status, self.buf[:length].decode(errors="replace"))
 
-    def _read(self, n):
+    def _need(self, n):
+        """Read until the buffer holds `n` bytes. Takes nothing from it."""
         while len(self.buf) < n:
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise ConnectionError("the frame socket closed")
             self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
+
+    def _frame(self):
+        """The next frame as (fin, opcode, payload), taken from the buffer only once the whole
+        of it has arrived: a timeout part way through a frame leaves the buffer as it was."""
+        self._need(2)
+        b0, n, at = self.buf[0], self.buf[1] & 0x7F, 2
+        if n == 126:
+            self._need(4)
+            (n,), at = struct.unpack(">H", self.buf[2:4]), 4
+        elif n == 127:
+            self._need(10)
+            (n,), at = struct.unpack(">Q", self.buf[2:10]), 10
+        self._need(at + n)
+        payload, self.buf = self.buf[at:at + n], self.buf[at + n:]
+        return bool(b0 & 0x80), b0 & 0x0F, payload
 
     def recv(self, timeout):
-        """The next text message as JSON, or None when none arrives within `timeout`."""
+        """The next text message as JSON, or None when none arrives within `timeout`. A message
+        cut by the timeout is kept: its whole frames, and the buffer holding the rest."""
         self.sock.settimeout(timeout)
         try:
-            data = b""
             while True:
-                b0, b1 = self._read(2)
-                n = b1 & 0x7F
-                if n == 126:
-                    (n,) = struct.unpack(">H", self._read(2))
-                elif n == 127:
-                    (n,) = struct.unpack(">Q", self._read(8))
-                payload = self._read(n)
-                op = b0 & 0x0F
+                fin, op, payload = self._frame()
                 if op == 8:
                     raise ConnectionError("the frame socket sent a close")
                 if op == 9:
                     self._send(0xA, payload)
                     continue
                 if op in (1, 0):
-                    data += payload
-                    if b0 & 0x80:
+                    self.fragments += payload
+                    if fin:
+                        data, self.fragments = self.fragments, b""
                         return json.loads(data)
         except socket.timeout:
             return None

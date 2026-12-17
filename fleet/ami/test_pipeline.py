@@ -2359,8 +2359,14 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertEqual(log, "-6 addr replace 2600:1f00:aaaa:bbbb:cccc::1/128 dev ens5 nodad\n")
         self.assertEqual(out, 'RENDERS_ADDRESS_ARGS="--publish-ip 10.20.30.40 --public-ipv4-from-imds'
                               ' --frames-ipv6 2600:1f00:aaaa:bbbb:cccc::1"\n')
+        # a VPC's address may be in the shared address space (RFC 6598), which AWS allows for
+        # a VPC's CIDR and Python does not count as private (#2160)
+        done, out, log = self.address_script({**files, "local-ipv4": "100.64.1.2"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--publish-ip 100.64.1.2 ", out)
         # anything else fails, writes nothing and adds no address
         hostile = [
+            ({**files, "local-ipv4": "100.128.0.1"}, None),
             ({**files, key: ""}, None), ({**files, "local-ipv4": ""}, None), (files, ""),
             ({**files, "local-ipv4": "10.20.30.40\" --dial x"}, None),
             ({**files, "local-ipv4": "10.20.30.40\nRENDERS_ADDRESS_ARGS=x"}, None),
