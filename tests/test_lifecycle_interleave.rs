@@ -1105,7 +1105,7 @@ async fn test_lifecycle_interleave_healthy_means_live_dataplane() -> Result<()> 
     }
 
     // FIRST observation of Healthy → immediately one single-shot curl.
-    let curl = tokio::process::Command::new("curl")
+    let curl = tokio::process::Command::from(common::direct_curl())
         .args([
             "-sS",
             "--max-time",

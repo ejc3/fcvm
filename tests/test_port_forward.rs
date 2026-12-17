@@ -113,7 +113,7 @@ fn test_port_forward_bridged() -> Result<()> {
     let mut direct_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args(["-s", "--max-time", "2", &format!("http://{}:80", guest_ip)])
             .output()
             .context("curl to guest")?;
@@ -146,7 +146,7 @@ fn test_port_forward_bridged() -> Result<()> {
     let mut forward_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args([
                 "-s",
                 "--max-time",
@@ -283,7 +283,7 @@ fn test_port_forward_rootless() -> Result<()> {
         "Testing access via loopback IP {}:{}...",
         loopback_ip, host_port
     );
-    let output = Command::new("curl")
+    let output = common::direct_curl()
         .args([
             "-s",
             "--max-time",
@@ -307,7 +307,7 @@ fn test_port_forward_rootless() -> Result<()> {
         println!("Loopback access: FAIL");
     }
 
-    let ipv6 = Command::new("curl")
+    let ipv6 = common::direct_curl()
         .args([
             "-s",
             "--max-time",
@@ -443,7 +443,7 @@ fn test_port_forward_routed() -> Result<()> {
     let mut loopback_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args([
                 "-s",
                 "--max-time",
@@ -477,7 +477,7 @@ fn test_port_forward_routed() -> Result<()> {
     let mut addressed_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args([
                 "-s",
                 "--max-time",
@@ -497,7 +497,7 @@ fn test_port_forward_routed() -> Result<()> {
 
     // Test: nothing listens for that mapping on the VM's loopback IP. curl exits 7
     // when the connection is refused.
-    let stray = Command::new("curl")
+    let stray = common::direct_curl()
         .args([
             "-s",
             "--max-time",

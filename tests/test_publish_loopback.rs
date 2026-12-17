@@ -177,7 +177,7 @@ fn run_publish_loopback_case(network: &str) -> Result<()> {
         );
 
         // 1. THE FEATURE.
-        let curl = Command::new("curl")
+        let curl = common::direct_curl()
             .args([
                 "-sS",
                 "--max-time",
@@ -295,7 +295,7 @@ fn run_loopback_client_case(network: &str) -> Result<()> {
         let fetch = |port: u16| -> Result<String> {
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             loop {
-                let out = Command::new("curl")
+                let out = common::direct_curl()
                     .args(["-sS", "--max-time", "5", &format!("http://{ip}:{port}/")])
                     .output()
                     .context("curl the published port")?;

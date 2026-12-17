@@ -4142,7 +4142,10 @@ separately.
   `prefetched_pages`, and `VM exited` with `fault_count`. Compare a recording clone against a
   replaying one; `--uffd-prefetch off` (or `FCVM_UFFD_PREFETCH=off`) gives an inert baseline
   arm — no recording, no replay, no files. In minor mode the replay line's
-  `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled.
+  `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled. On a
+  host whose `transparent_hugepage/shmem_enabled` is not `never`, one touch of a hole fills up
+  to 2 MiB of the memfd, so a recording clone's later touches there are faults it records and
+  the count is above zero from the second clone on.
 - **Replay trades memory for latency.** A replaying clone materialises the recorded set at
   restore instead of faulting it in as it runs. The set is a union over the recording
   windows of a generation's first few clones (above). With the guest's 120 s boot burst gone
