@@ -34,6 +34,8 @@ fn machine_config(vmm: u32) -> Result<serde_json::Value> {
 #[derive(Debug)]
 struct GuestMapping {
     size_kib: u64,
+    /// With a host page.
+    rss_kib: u64,
     /// In 2 MiB pages.
     anon_huge_kib: u64,
     /// MADV_HUGEPAGE: the `hg` flag.
@@ -50,12 +52,15 @@ fn guest_mapping(vmm: u32) -> Result<GuestMapping> {
     let mut mappings = Vec::new();
     let mut current = GuestMapping {
         size_kib: 0,
+        rss_kib: 0,
         anon_huge_kib: 0,
         advised: false,
     };
     for line in smaps.lines() {
         if let Some(value) = line.strip_prefix("Size:") {
             current.size_kib = kib(value)?;
+        } else if let Some(value) = line.strip_prefix("Rss:") {
+            current.rss_kib = kib(value)?;
         } else if let Some(value) = line.strip_prefix("AnonHugePages:") {
             current.anon_huge_kib = kib(value)?;
         } else if let Some(flags) = line.strip_prefix("VmFlags:") {
@@ -166,34 +171,50 @@ async fn test_prepare_runs_untracked_on_huge_pages_and_its_snapshot_restores() -
         !mode.contains("[never]"),
         "this test needs a host whose transparent huge pages are madvise or always: {mode}"
     );
-    check(false).await?;
-    check(true).await
+    check(false, false).await?;
+    check(true, false).await
+}
+
+/// `--prefault-memory`: the guest has all of its memory on the host although it wrote little of
+/// it, and its snapshot and clones are those of any other prepare.
+#[tokio::test]
+async fn test_prepare_with_prefaulted_memory_restores() -> Result<()> {
+    check(false, true).await
 }
 
 /// `snapshot_first`: take a snapshot of the prepare's VM before the prepare takes its own.
-async fn check(snapshot_first: bool) -> Result<()> {
+/// `prefault`: pass `--prefault-memory`.
+async fn check(snapshot_first: bool, prefault: bool) -> Result<()> {
     let (name, clone_name, tag, _) = common::unique_names("prepare-mem");
     let (early_tag, diff_tag) = (format!("{tag}-early"), format!("{tag}-diff"));
     let mem = MEM_MIB.to_string();
+    let prefault_flag: &[&str] = if prefault {
+        &["--prefault-memory"]
+    } else {
+        &[]
+    };
     // Prepare refuses to run under the SnapshotDisabled lane's FCVM_NO_SNAPSHOT.
     let (mut prepare, pid, log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
         &[
-            "podman",
-            "prepare",
-            "--name",
-            &name,
-            "--tag",
-            &tag,
-            "--mem",
-            &mem,
-            "--no-record-working-set",
-            "--ready-timeout",
-            "600",
-            // 404 until the test makes the file, so the VM waits for the test.
-            "--health-check",
-            "http://localhost/ready",
-            common::TEST_IMAGE,
-        ],
+            &["podman", "prepare"][..],
+            prefault_flag,
+            &[
+                "--name",
+                &name,
+                "--tag",
+                &tag,
+                "--mem",
+                &mem,
+                "--no-record-working-set",
+                "--ready-timeout",
+                "600",
+                // 404 until the test makes the file, so the VM waits for the test.
+                "--health-check",
+                "http://localhost/ready",
+                common::TEST_IMAGE,
+            ],
+        ]
+        .concat(),
         &[],
     )
     .await?;
@@ -201,6 +222,13 @@ async fn check(snapshot_first: bool) -> Result<()> {
         .await
         .with_context(|| format!("log {}", log.display()))?;
     let vmm = common::firecracker_child_of(pid).context("the prepare has no VMM")?;
+    let mapping = guest_mapping(vmm)?;
+    println!("  prepare, before the test writes: {mapping:?}");
+    assert_eq!(
+        mapping.rss_kib == mapping.size_kib,
+        prefault,
+        "all of the guest's memory is on the host: {mapping:?}"
+    );
 
     // Data that stays, and as much again that is freed: pages that are not zero, in memory only.
     let write = format!(

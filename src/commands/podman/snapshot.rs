@@ -569,6 +569,7 @@ pub(super) fn build_firecracker_config(
             } else {
                 None
             },
+            prefault_memory: false,
         },
         drives: vec![Drive {
             drive_id: "rootfs".to_string(),

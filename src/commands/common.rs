@@ -1964,6 +1964,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
         tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
         block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
+        prefault: build.first() == Some(&"fcvm") && build.contains(&"prefault"),
     })
 }
 
@@ -1988,6 +1989,8 @@ pub(crate) struct FirecrackerVersion {
     /// Whether a drive takes a queue count (`block-queues` after `+fcvm.`), which puts the
     /// drive's queue on a worker thread of its own. A build without it refuses the field.
     pub block_queues: bool,
+    /// Whether the machine config takes `prefault_memory` (`prefault` after `+fcvm.`).
+    pub prefault: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -2002,6 +2005,22 @@ pub(crate) fn firecracker_takes_numa_window(bin: &Path) -> bool {
         .ok()
         .and_then(|out| parse_firecracker_version(&out).ok())
         .is_some_and(|version| version.numa_window)
+}
+
+/// Fails unless the Firecracker at `bin` can allocate and map a guest's memory before the
+/// guest starts (`prefault_memory`). The caller asked for it, so it is not left out quietly.
+pub(crate) fn firecracker_must_prefault(bin: &Path) -> Result<()> {
+    ensure_prefault(bin, &crate::version_cache::version_output(bin)?)
+}
+
+fn ensure_prefault(bin: &Path, version: &str) -> Result<()> {
+    anyhow::ensure!(
+        parse_firecracker_version(version)?.prefault,
+        "{} does not take --prefault-memory: its version ({}) does not say `prefault`",
+        bin.display(),
+        version.lines().next().unwrap_or_default()
+    );
+    Ok(())
 }
 
 /// Where the Firecracker at `bin` serves a drive's queue: on a worker thread of the drive's
@@ -15351,6 +15370,24 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    /// `--prefault-memory` is refused for a build that would refuse the field, not left out.
+    #[test]
+    fn a_firecracker_without_prefault_is_refused() {
+        let bin = Path::new("/bin/firecracker");
+        ensure_prefault(bin, "Firecracker v1.17.0+fcvm.block-queues.prefault\n\n").unwrap();
+        for version in [
+            "Firecracker v1.17.0",
+            "Firecracker v1.17.0+fcvm.block-queues",
+            "Firecracker v1.17.0+other.prefault",
+        ] {
+            let error = ensure_prefault(bin, version).unwrap_err().to_string();
+            assert!(
+                error.contains("--prefault-memory") && error.contains(version),
+                "{error}"
+            );
+        }
+    }
+
     /// Only an ejc3/firecracker build that says so in its build metadata takes drive
     /// overrides; upstream 1.17.0 rejects the field.
     #[test]
@@ -15532,6 +15569,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             write_set: false,
             tap_fd: false,
             block_queues: false,
+            prefault: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];

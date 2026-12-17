@@ -211,6 +211,13 @@ sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
 echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
 ```
 
+`--prefault-memory` needs neither setting: the VMM allocates all of the VM's memory and maps
+it before the guest starts, with one thread per vCPU, whatever pages the host has. The VM then
+takes all of `--mem` from the start, and a small guest that touches little of its memory only
+gets slower. It needs a Firecracker whose `--version` has `prefault` in it, and a `prepare`
+that is given another one fails before the guest starts. A `prepare` that restores a cached
+pre-start snapshot ignores it.
+
 A `prepare` whose image import is already in the cache, from a `podman run` of the same
 image and VM shape, restores that pre-start snapshot instead of booting cold, then waits
 for healthy as a cold `prepare` does. `--health-check` is not part of that snapshot's

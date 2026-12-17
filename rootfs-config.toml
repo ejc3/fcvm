@@ -185,10 +185,13 @@ archives = [
 #   its interrupts masked (#2179). A guest with EL2 gets the hypervisor
 #   virtual timer's interrupt in its device tree. Upstream documents nested
 #   virtualization as unsupported.
+# - /machine-config takes prefault_memory: one thread per vCPU allocates all guest
+#   memory (MADV_POPULATE_WRITE) and maps it (KVM_PRE_FAULT_MEMORY, x86_64) before
+#   the vCPUs start (`podman prepare --prefault-memory`).
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.prefault.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (5 at this commit), checked before anything is
 # decoded. A file
@@ -212,8 +215,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/base-9b58cc99-topology-local"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+branch = "fcvm/prefault-9b58cc99"
+commit = "59362be4695443b08db590bbfc818063258cc186"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
