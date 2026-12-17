@@ -2162,9 +2162,9 @@ coordinator built before the field ignores it.
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
   now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;
   `backed_off`, the last step back (`from`, `cause` one of `render_time`, `cpu_pressure`,
-  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding`,
-  when the hold ends and the side probes the level above (Unix ms; a hold starts at a back-off
-  and again after a probe that held); `limit`, the highest level that
+  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding`
+  below the most the side may run, when the hold ends and the side probes the level above (Unix
+  ms; a hold starts at a back-off and again after a probe that held); `limit`, the highest level that
   held, absent before a side has found one; `curve`, what each level last measured. The rest
   is over the host's window: `renders_per_s`, `render_ms` (the mean over the pages of each
   page's median render time, as in a `curve` point), `cpus_busy` of the side's set, the mean `cpu_ms_per_render`, `done` and `failed` since `since`, and for

@@ -453,7 +453,9 @@ impl LimitSearch {
                 Phase::Holding => SearchPhase::Holding,
             },
             backed_off: self.backed_off.clone(),
-            hold_until: (self.phase == Phase::Holding).then_some(self.hold_until_ms),
+            // A side held at the most it may run renews its hold and never probes higher.
+            hold_until: (self.phase == Phase::Holding && self.level < self.params.max_in_flight)
+                .then_some(self.hold_until_ms),
             limit: self.limit,
             curve: self
                 .curve
@@ -949,6 +951,29 @@ mod tests {
         let until = v.hold_until.unwrap();
         assert!(until > v.backed_off.as_ref().unwrap().at + hold, "{v:?}");
         assert!(now < until && until <= now + hold, "{until} at {now}");
+    }
+
+    /// A side held at the most it may run renews its hold there and never probes higher, so
+    /// its report names no end of a hold (the page would read one as a probe to come).
+    #[test]
+    fn a_side_held_at_its_cap_names_no_end_of_a_hold() {
+        let mut s = LimitSearch::new(
+            SearchParams {
+                max_in_flight: 3,
+                ..Default::default()
+            },
+            2,
+        );
+        let mut now = 0;
+        s.step(now, Some(0));
+        for _ in 0..400 {
+            feed(&mut s, 2, 3, 100.0);
+            now += 1000;
+            s.step(now, Some(0));
+        }
+        let v = s.view();
+        assert_eq!((v.phase, v.in_flight), (SearchPhase::Holding, 3), "{v:?}");
+        assert_eq!(v.hold_until, None, "{v:?}");
     }
 
     #[test]
