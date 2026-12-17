@@ -534,6 +534,16 @@ describe("a server's words", () => {
     // the family is probed over the servers' view sockets, and the page asks for the servers' status rows
     expect(page).toMatch(/new WallClient\(coordUrl, \(st\) => st\.minecraft\?\.tiles \?\? \[\], directUrl, \{ minecraft: true, waits: true \}\)/);
   });
+
+  it("re-measures the stage before paint when flow siblings above or below it appear", () => {
+    // On the first snapshot `mc-stats` (.win-top) mounts above `stageRef`, shifting the stage down
+    // by ~20 px; ResizeObserver fires after paint and leaves `.mc-tile` overlapping `mc-stats`.
+    const mc = readFileSync(new URL("../../app/_wall/Minecraft.tsx", import.meta.url), "utf8");
+    expect(mc).toMatch(/useLayoutEffect\(\(\) => \{[\s\S]*?boxOf\(stageRef\.current\)[\s\S]*?\}, \[stageKey\]\)/);
+    expect(mc).toContain("Boolean(view.header && !view.field)");
+    const win = readFileSync(new URL("../../app/_wall/Windows.tsx", import.meta.url), "utf8");
+    expect(win).toMatch(/useLayoutEffect\(\(\) => \{[\s\S]*?boxOf\(stageRef\.current\)[\s\S]*?\}, \[stageKey\]\)/);
+  });
 });
 
 describe("the header", () => {

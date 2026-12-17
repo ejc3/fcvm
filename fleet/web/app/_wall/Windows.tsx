@@ -7,7 +7,7 @@
 // model core/windows.ts computes; every word on it comes from there.
 
 import { PageCaption } from "./Landing.tsx";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   WINDOWS_ACTION_INTERVAL_MS,
   windowsView,
@@ -154,6 +154,11 @@ export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: 
     [state, now, dpr, stage, narrow, reducedMotion, canDecode],
   );
   viewRef.current = view;
+  const stageKey = `${Boolean(view.header)}:${Boolean(view.banner)}:${Boolean(view.header?.warning)}:${Boolean(view.header?.refused)}:${Boolean(view.header?.gold)}:${narrow}`;
+  useLayoutEffect(() => {
+    const next = boxOf(stageRef.current);
+    setStage((a) => (sameBox(a, next) ? a : next));
+  }, [stageKey]);
 
   // The frame worker gets the canvas once, then plans.
   useEffect(() => {
