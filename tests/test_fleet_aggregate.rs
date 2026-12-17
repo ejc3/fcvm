@@ -703,6 +703,209 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
     cancel.cancel();
 }
 
+/// A renderer across a re-tile (fleet/PROTOCOL.md, "Layout generations"): it reads a height
+/// under the rectangle it draws at that moment, and at frame `k` moves to its new rectangle
+/// keeping the whole image as tall as it was.
+#[derive(Clone)]
+struct MovingTile {
+    from: Rect,
+    to: Rect,
+    k: i64,
+    id_u: u8,
+    epoch: u64,
+    /// The newest header sent on each stream, in the order the streams were opened.
+    sent: Arc<Mutex<Vec<Option<Header>>>>,
+}
+
+impl MovingTile {
+    fn header(&self, rect: Rect, h: u32) -> Header {
+        let full_height = (h as f64 / rect.h).round() as u32;
+        let full_width = (full_height as f64 * 16.0 / 9.0).round() as u32;
+        Header {
+            codec: "raw".into(),
+            width: ((rect.w * full_width as f64).round() as u32 + 1) & !1,
+            height: h,
+            full_width,
+            full_height,
+            x0: (rect.x * full_width as f64).round() as u32,
+            y0: (rect.y * full_height as f64).round() as u32,
+            fps: FPS,
+            crop: Crop::default(),
+        }
+    }
+}
+
+async fn moving_tile_ws(
+    ws: WebSocketUpgrade,
+    Query(q): Query<HashMap<String, String>>,
+    State(t): State<MovingTile>,
+) -> impl IntoResponse {
+    let h: u32 = q["h"].parse().unwrap();
+    ws.on_upgrade(move |s| serve_moving_tile(s, t, h))
+}
+
+async fn serve_moving_tile(s: WebSocket, t: MovingTile, mut h: u32) {
+    let (mut tx, mut rx) = s.split();
+    let mut k = ((now_ms() - t.epoch) as f64 * FPS as f64 / 1000.0).ceil() as i64;
+    let mut moved = k >= t.k;
+    let mut shown: Option<Header> = None;
+    let stream = {
+        let mut sent = t.sent.lock().unwrap();
+        sent.push(None);
+        sent.len() - 1
+    };
+    loop {
+        let due = t.epoch as f64 + k as f64 * 1000.0 / FPS as f64;
+        let wait = Duration::from_micros(((due - now_ms() as f64).max(0.0) * 1000.0) as u64);
+        let slot = tokio::time::sleep(wait);
+        tokio::pin!(slot);
+        loop {
+            tokio::select! {
+                m = rx.next() => match m {
+                    Some(Ok(AxMessage::Text(m))) => {
+                        let m: serde_json::Value = serde_json::from_str(&m).unwrap();
+                        h = m["h"].as_u64().unwrap() as u32;
+                    }
+                    Some(Ok(_)) => {}
+                    _ => return,
+                },
+                () = &mut slot => break,
+            }
+        }
+        if k >= t.k && !moved {
+            moved = true;
+            let full = t.header(t.from, h).full_height;
+            h = ((full as f64 * t.to.h).round() as u32 + 1) & !1;
+        }
+        let header = t.header(if moved { t.to } else { t.from }, h);
+        if shown.as_ref() != Some(&header) {
+            let text = serde_json::to_string(&header).unwrap();
+            if tx.send(AxMessage::Text(text.into())).await.is_err() {
+                return;
+            }
+            t.sent.lock().unwrap()[stream] = Some(header.clone());
+            shown = Some(header.clone());
+        }
+        let f = Frame {
+            key: true,
+            width: header.width as u16,
+            height: header.height as u16,
+            t: k as f64 / FPS as f64,
+            number: k as u32,
+            au: tile_picture(&header, t.id_u, k).data,
+        };
+        if tx.send(AxMessage::Binary(f.encode().into())).await.is_err() {
+            return;
+        }
+        k += 1;
+    }
+}
+
+/// A new layout's streams are opened while the renderers still draw the old one, so the
+/// height in the URL is read under the old rectangle. Each stream still ends at its tile's
+/// size in the region's image, and the new composite has every tile over its whole cell from
+/// its first frame, whether its rectangle grew or shrank.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_tile_leaves_every_tile_at_the_size_of_its_cell() {
+    let epoch = now_ms() - 10_000;
+    let f = ((now_ms() - epoch) as f64 * FPS as f64 / 1000.0) as i64 + 45;
+    let rect = |y: f64, h: f64| Rect {
+        x: 0.0,
+        y,
+        w: 0.5,
+        h,
+    };
+    let (top, bottom) = (rect(0.0, 0.5), rect(0.5, 0.5));
+    let mut tiles = Vec::new();
+    let mut sent = Vec::new();
+    for (id, from, to, id_u) in [
+        ("slot-a", rect(0.0, 1.0 / 3.0), top, 60),
+        ("slot-b", rect(1.0 / 3.0, 2.0 / 3.0), bottom, 90),
+    ] {
+        let t = MovingTile {
+            from,
+            to,
+            k: f,
+            id_u,
+            epoch,
+            sent: Arc::default(),
+        };
+        sent.push(t.sent.clone());
+        let app = Router::new()
+            .route("/frames", get(moving_tile_ws))
+            .with_state(t);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        tiles.push((id, from, to, format!("ws://{a}/frames")));
+    }
+    let layout = |generation: u64, from_frame: i64, new: bool| Layout {
+        epoch_unix_ms: epoch,
+        image_aspect: 16.0 / 9.0,
+        region: rect(0.0, 1.0),
+        tiles: tiles
+            .iter()
+            .map(|(id, from, to, url)| TileSpec {
+                id: (*id).into(),
+                rect: if new { *to } else { *from },
+                url: Some(url.clone()),
+            })
+            .collect(),
+        generation,
+        from_frame,
+        admit_keys: Vec::new(),
+    };
+    let shared = Shared::new();
+    shared.set_layout(layout(1, 0, false));
+    let cancel = CancellationToken::new();
+    let opts = Options {
+        image_height: 72,
+        encode: EncodeParams {
+            keyint: 15,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    tokio::spawn(run(shared.clone(), Arc::new(Raw), opts, cancel.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let s2 = shared.clone();
+    tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
+        .await
+        .unwrap();
+    assert!(matches!(next_msg(&mut ws).await, Message::Text(_)));
+    shared.set_layout(layout(2, f, true));
+    while let Message::Binary(_) = next_msg(&mut ws).await {}
+    for n in 0..30 {
+        let Message::Binary(bytes) = next_msg(&mut ws).await else {
+            panic!("a frame of the new composite")
+        };
+        let pic = Picture {
+            width: 64,
+            height: 72,
+            data: Frame::parse(&bytes).unwrap().au,
+        };
+        for y in 0..72 {
+            for x in 0..64 {
+                let want = if y < 36 { 60 } else { 90 };
+                assert_eq!(pic.get(x, y)[1], want, "frame {n} at ({x},{y})");
+            }
+        }
+    }
+    for (s, (id, ..)) in sent.iter().zip(&tiles) {
+        let sent = s.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{id}: a stream for each layout");
+        let h = sent[1].clone().expect("a header");
+        assert_eq!(
+            (h.width, h.height, h.full_height),
+            (64, 36, 72),
+            "{id} streams at its cell's size"
+        );
+    }
+    cancel.cancel();
+}
+
 /// A self-signed certificate for `name`, as the agent's `tls.json` holds it, and the
 /// certificate alone (PEM) for a client to trust.
 fn cert_file(name: &str) -> (String, String) {
