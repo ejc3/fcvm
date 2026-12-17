@@ -208,7 +208,12 @@ pub fn chain_rules(plan: &Plan, current: Ipv6Addr) -> String {
     rules
 }
 
-fn run(program: &str, args: &[&str], input: Option<&str>) -> Result<std::process::Output> {
+/// Run `program` with `input` on its standard input, and give its output.
+pub(crate) fn run(
+    program: &str,
+    args: &[&str],
+    input: Option<&str>,
+) -> Result<std::process::Output> {
     use std::io::Write;
     let mut command = std::process::Command::new(program);
     command
