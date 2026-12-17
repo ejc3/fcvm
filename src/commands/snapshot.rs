@@ -2360,15 +2360,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     let recorded = if args.disk_only {
         Ok(Some(()))
     } else {
-        let recorded_snapshot_name = snapshot_name.clone();
-        let generation = snapshot_config.generation_id;
-        state_manager
-            .update_state(&vm_state.vm_id, |state| {
-                state.config.snapshot_name = Some(recorded_snapshot_name);
-                state.config.snapshot_generation = Some(generation);
-            })
-            .await
-            .map(|opt| opt.map(|_| ()))
+        let parent = (snapshot_name.clone(), snapshot_config.generation_id);
+        record_diff_parent(&state_manager, &vm_state.vm_id, Some(parent)).await
     }
     .context("saving snapshot name to VM state")?;
     if recorded.is_none() {
@@ -6387,14 +6380,6 @@ async fn cmd_snapshot_run_inner(
                                             info!(snapshot_key = %startup_key, "Startup snapshot created successfully");
                                             vm_state.config.snapshot_name = Some(startup_key.clone());
                                             vm_state.config.snapshot_generation = Some(generation);
-                                            // Locked read-modify-write: only update snapshot_name so the
-                                            // health monitor's concurrent writes are not clobbered.
-                                            let _ = state_manager
-                                                .update_state(&vm_state.vm_id, |state| {
-                                                    state.config.snapshot_name = Some(startup_key.clone());
-                                                    state.config.snapshot_generation = Some(generation);
-                                                })
-                                                .await;
                                         }
                                         SnapshotOutcome::Failed(e) => {
                                             warn!(snapshot_key = %startup_key, error = %e, "Failed to create startup snapshot");
@@ -7649,13 +7634,17 @@ pub(crate) fn keep_baked_resolver(
 
 /// Record `parent` as the snapshot the VM's next diff is written over, or none. Returns None when
 /// the VM's state file no longer exists.
-async fn record_diff_parent(
+pub(crate) async fn record_diff_parent(
     state_manager: &StateManager,
     vm_id: &str,
-    parent: Option<String>,
+    parent: Option<(String, uuid::Uuid)>,
 ) -> Result<Option<()>> {
+    let (name, generation) = parent.unzip();
     state_manager
-        .update_state(vm_id, |state| state.config.snapshot_name = parent)
+        .update_state(vm_id, |state| {
+            state.config.snapshot_name = name;
+            state.config.snapshot_generation = generation;
+        })
         .await
         .map(|opt| opt.map(|_| ()))
 }
@@ -7893,24 +7882,50 @@ mod tests {
     ///
     /// RED BEFORE THE FIX: the parent stayed recorded through the save, and a failed create
     /// returned with it unchanged.
+    ///
+    /// The automatic snapshots of `podman run` (`create_podman_snapshot`) hold to it too, and
+    /// record the new parent before they give the VM's lock back: a `snapshot create` that waits
+    /// for the lock would otherwise read the old one.
     #[test]
     fn the_diff_parent_is_cleared_before_the_save_and_a_failed_clear_stops_the_create() {
-        let source = include_str!("snapshot.rs");
-        let code = source.split("#[cfg(test)]").next().unwrap();
-        let body = &code[code.find("async fn cmd_snapshot_create(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let cleared = body
-            .find("record_diff_parent(&state_manager, &vm_state.vm_id, None)")
-            .expect("cmd_snapshot_create does not clear the diff parent");
-        let saved = body
-            .find("create_snapshot_core(")
-            .expect("the memory snapshot");
-        assert!(cleared < saved, "the diff parent is cleared after the save");
-        let clear = &body[cleared..saved];
-        assert!(
-            clear.contains(".context(\"clearing the VM's diff parent before the snapshot\")?"),
-            "a failed clear does not stop the create"
-        );
+        for (source, function) in [
+            (include_str!("snapshot.rs"), "async fn cmd_snapshot_create("),
+            (
+                include_str!("podman/snapshot.rs"),
+                "pub async fn create_podman_snapshot(",
+            ),
+        ] {
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            let body = &code[code.find(function).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let cleared = body
+                .find("record_diff_parent(&state_manager, &vm_state.vm_id, None)")
+                .unwrap_or_else(|| panic!("{function} does not clear the diff parent"));
+            let saved = body
+                .find("create_snapshot_core(")
+                .expect("the memory snapshot");
+            assert!(
+                cleared < saved,
+                "{function}: the diff parent is cleared after the save"
+            );
+            assert!(
+                body[cleared..saved]
+                    .contains(".context(\"clearing the VM's diff parent before the snapshot\")?"),
+                "{function}: a failed clear does not stop the create"
+            );
+            let recorded = body.rfind("record_diff_parent(").expect("the clear above");
+            assert!(
+                saved < recorded,
+                "{function} does not record the new parent"
+            );
+            let unlocked = body[saved..]
+                .find("drop(_vm_lock)")
+                .map_or(body.len(), |at| saved + at);
+            assert!(
+                recorded < unlocked,
+                "{function}: the new parent is recorded after the VM's lock is given back"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7926,6 +7941,7 @@ mod tests {
         );
         state.config.snapshot_name = Some("old".to_string());
         manager.save_state(&state).await.unwrap();
+        let generation = uuid::Uuid::new_v4();
         record_diff_parent(&manager, "vm-lineage", None)
             .await
             .unwrap();
@@ -7938,18 +7954,23 @@ mod tests {
                 .snapshot_name,
             None
         );
-        record_diff_parent(&manager, "vm-lineage", Some("new".to_string()))
+        record_diff_parent(
+            &manager,
+            "vm-lineage",
+            Some(("new".to_string(), generation)),
+        )
+        .await
+        .unwrap();
+        let config = manager.load_state("vm-lineage").await.unwrap().config;
+        assert_eq!(config.snapshot_name.as_deref(), Some("new"));
+        assert_eq!(config.snapshot_generation, Some(generation));
+        record_diff_parent(&manager, "vm-lineage", None)
             .await
             .unwrap();
+        let config = manager.load_state("vm-lineage").await.unwrap().config;
         assert_eq!(
-            manager
-                .load_state("vm-lineage")
-                .await
-                .unwrap()
-                .config
-                .snapshot_name
-                .as_deref(),
-            Some("new")
+            (config.snapshot_name, config.snapshot_generation),
+            (None, None)
         );
     }
 
@@ -10037,7 +10058,7 @@ mod tests {
             "a failed source recovery returns before the snapshot is recorded"
         );
         let kept = at("gpu_recovery_failure = warm.recovery;");
-        let recorded = at("state.config.snapshot_name = Some(recorded_snapshot_name);");
+        let recorded = at("record_diff_parent(&state_manager, &vm_state.vm_id, Some(parent))");
         let returned = at("Some(error) => Err(error),");
         assert!(kept < recorded && recorded < returned);
     }
