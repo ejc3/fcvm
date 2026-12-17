@@ -17,6 +17,7 @@ import {
   serverNow,
   SHOW_SCENES,
   sleepView,
+  startsWaitText,
   verifyView,
   type ClientState,
   type StartsHudSnapshot,
@@ -169,6 +170,14 @@ export function Starts({
     }
     return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
   }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
+
+  const waitText = startsWaitText({
+    connected: fleetState?.connection === "open",
+    hasState: fleetState?.accepted != null,
+    locked: fleetAdmission?.locked === true,
+    seatFree: fleetAdmission?.seat_free === true,
+    verifyNeeded: fleetAdmission?.verify === true && directToken === null,
+  });
 
   const effectiveAdmitToken = startsUrl === null ? directToken : null;
   const admitTokenRef = useRef<string | null>(effectiveAdmitToken);
@@ -701,27 +710,9 @@ export function Starts({
                       <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
                     ) : (
                       <div className="starts-wait-card" role="status">
-                        <span className="starts-wait-title">
-                          {fleetState?.connection !== "open"
-                            ? "Connecting to fleet coordinator…"
-                            : fleetAdmission?.locked
-                              ? fleetAdmission.seat_free
-                                ? "A live seat is now open"
-                                : "All live seats are full"
-                              : fleetAdmission?.verify && directToken === null
-                                ? "Verification required for live stream"
-                                : "Starting microVM board on fleet host…"}
-                        </span>
-                        <span className="starts-wait-sub">
-                          {fleetAdmission?.locked
-                            ? fleetAdmission.seat_free
-                              ? "A new connection is required to take the open seat on the live microVM board."
-                              : "All direct seats are currently held. A new connection is required when one frees up; a reload prompt will appear here."
-                            : fleetAdmission?.verify && directToken === null
-                              ? "Complete the check to connect to the live dual-stack microVM board."
-                              : "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready."}
-                        </span>
-                        {fleetAdmission?.locked && fleetAdmission.seat_free ? (
+                        <span className="starts-wait-title">{waitText.title}</span>
+                        <span className="starts-wait-sub">{waitText.sub}</span>
+                        {waitText.reload ? (
                           <button
                             type="button"
                             className="starts-btn"
