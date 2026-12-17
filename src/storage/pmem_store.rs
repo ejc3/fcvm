@@ -1993,7 +1993,7 @@ impl StreamDigest {
 }
 
 /// Whether `bytes` are all zero, 16 at a time where it can.
-fn is_zero(bytes: &[u8]) -> bool {
+pub(super) fn is_zero(bytes: &[u8]) -> bool {
     let (words, rest) = bytes.as_chunks::<16>();
     words.iter().all(|word| u128::from_ne_bytes(*word) == 0) && rest.iter().all(|byte| *byte == 0)
 }
