@@ -2098,8 +2098,8 @@ pub enum SnapshotCommands {
     ///
     /// Exits 0 when it can. Otherwise it exits 1 and says why: the snapshot's fc-agent speaks
     /// other versions of the protocols between guest and host, the snapshot is in another
-    /// format, or it needs another host kernel. Nothing else of the snapshot is read, so a
-    /// host can ask this before it fetches an archive.
+    /// format, or it needs another host kernel or another Cloud Hypervisor build. Nothing else
+    /// of the snapshot is read, so a host can ask this before it fetches an archive.
     Check(SnapshotCheckArgs),
     /// Internal: undoes what a memory snapshot create changed on its source VM if the create
     /// stops before reopening the source (`commands::snapshot_guard`)

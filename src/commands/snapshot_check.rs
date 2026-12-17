@@ -6,6 +6,7 @@ use std::io::Read;
 use anyhow::{Context, Result};
 
 use crate::cli::SnapshotCheckArgs;
+use crate::hypervisor::Backend;
 use crate::storage::snapshot::parse_snapshot_config;
 use crate::storage::{SnapshotConfig, SnapshotKind};
 
@@ -23,13 +24,21 @@ pub(crate) fn cmd_snapshot_check(args: SnapshotCheckArgs) -> Result<()> {
         &json,
         &args.require_vmm_feature,
         &crate::setup::rootfs::host_kernel_release()?,
+        |recorded| crate::commands::common::cloud_hypervisor_for_snapshot(recorded).map(drop),
     )?;
     println!("this fcvm can restore snapshot '{}'", config.name);
     Ok(())
 }
 
 /// The checks of a restore that need nothing but the snapshot's config and this host.
-fn check_config(json: &[u8], features: &[String], host_kernel: &str) -> Result<SnapshotConfig> {
+/// `cloud_hypervisor` says whether this host runs the Cloud Hypervisor build a snapshot
+/// records.
+fn check_config(
+    json: &[u8],
+    features: &[String],
+    host_kernel: &str,
+    cloud_hypervisor: impl FnOnce(Option<&str>) -> Result<()>,
+) -> Result<SnapshotConfig> {
     let name = serde_json::from_slice::<serde_json::Value>(json)
         .context("the snapshot's config is not JSON")?
         .get("name")
@@ -40,6 +49,10 @@ fn check_config(json: &[u8], features: &[String], host_kernel: &str) -> Result<S
     crate::guest_protocols::check(&name, &config)?;
     if config.kind == SnapshotKind::Full {
         config.metadata.check_host_kernel(&name, host_kernel)?;
+        if config.metadata.hypervisor == Backend::CloudHypervisor {
+            cloud_hypervisor(config.metadata.cloud_hypervisor_version.as_deref())
+                .with_context(|| format!("snapshot '{name}'"))?;
+        }
     }
     for feature in features {
         crate::guest_protocols::check_firecracker_feature(&name, &config, feature)?;
@@ -74,6 +87,13 @@ mod tests {
                 &serde_json::to_vec(config).unwrap(),
                 &features,
                 "example-kernel-b",
+                |recorded| {
+                    crate::commands::common::ensure_ch_snapshot_written_by(
+                        recorded,
+                        "cloud-hypervisor v2",
+                        std::path::Path::new("/example/cloud-hypervisor"),
+                    )
+                },
             )
             .map(|config| config.name)
             .map_err(|error| format!("{error:#}"))
@@ -85,9 +105,23 @@ mod tests {
         let mut other = config.clone();
         other.metadata.host_kernel = Some("example-kernel-a".to_string());
         assert!(check(&other, &[]).unwrap_err().contains("example-kernel-a"));
+
+        let mut ch = config.clone();
+        ch.metadata.hypervisor = Backend::CloudHypervisor;
+        let refused = check(&ch, &[]).unwrap_err();
+        assert!(
+            refused.contains("records no Cloud Hypervisor build"),
+            "{refused}"
+        );
+        ch.metadata.cloud_hypervisor_version = Some("cloud-hypervisor v1".to_string());
+        let refused = check(&ch, &[]).unwrap_err();
+        assert!(refused.contains("cloud-hypervisor v1"), "{refused}");
+        ch.metadata.cloud_hypervisor_version = Some("cloud-hypervisor v2".to_string());
+        assert_eq!(check(&ch, &[]).unwrap(), "app");
+
         config.guest_protocols.as_mut().unwrap().remove("exec");
         let refused = check(&config, &[]).unwrap_err();
         assert!(refused.contains("exec (snapshot no version"), "{refused}");
-        assert!(check_config(b"{}", &[], "k").is_err());
+        assert!(check_config(b"{}", &[], "k", |_| Ok(())).is_err());
     }
 }

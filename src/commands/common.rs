@@ -5498,7 +5498,7 @@ fn ch_restore_launch_error(error: anyhow::Error, ch_bin: &std::path::Path) -> an
 pub(crate) const CH_SNAPSHOT_OF_ANOTHER_BUILD: &str =
     "a Cloud Hypervisor snapshot restores only on the build that wrote it";
 
-fn ensure_ch_snapshot_written_by(
+pub(crate) fn ensure_ch_snapshot_written_by(
     recorded: Option<&str>,
     running: &str,
     ch_bin: &std::path::Path,
@@ -5518,6 +5518,16 @@ fn ensure_ch_snapshot_written_by(
             ch_bin.display()
         ),
     }
+}
+
+/// This host's Cloud Hypervisor, or an error when it is not the build that wrote the snapshot
+/// (`recorded`, see [`ensure_ch_snapshot_written_by`]).
+pub(crate) fn cloud_hypervisor_for_snapshot(recorded: Option<&str>) -> Result<std::path::PathBuf> {
+    let ch_bin = find_cloud_hypervisor()?;
+    let running = cloud_hypervisor_version(&ch_bin)
+        .with_context(|| format!("{} failed `--version`", ch_bin.display()))?;
+    ensure_ch_snapshot_written_by(recorded, &running, &ch_bin)?;
+    Ok(ch_bin)
 }
 
 /// Whether `maps` (the text of a `/proc/<pid>/maps`) has a mapping of the file with inode
@@ -5585,7 +5595,7 @@ fn memory_file_inode(path: &Path) -> Result<u64> {
 /// before [`Hypervisor::resume`], mirroring Firecracker.
 ///
 /// A snapshot restores only on the Cloud Hypervisor build that wrote it
-/// ([`ensure_ch_snapshot_written_by`]), and the restore fails if the VMM copied the memory
+/// ([`cloud_hypervisor_for_snapshot`]), and the restore fails if the VMM copied the memory
 /// file instead of mapping it ([`ensure_ch_mapped_the_memory_file`]). Mapped against copied,
 /// measured on 4 GiB Windows clones: first desktop frame 2.2 to 2.6 s against 4.2 to 4.6 s
 /// for one, 3.0 s against 8.7 s for eight at once, 845 MiB PSS each against 4,097 MiB.
@@ -5649,14 +5659,7 @@ pub async fn restore_from_snapshot_ch(
         );
     }
     // Before any side effect: a snapshot another build wrote is refused, not loaded.
-    let ch_bin = find_cloud_hypervisor()?;
-    let running = cloud_hypervisor_version(&ch_bin)
-        .with_context(|| format!("{} failed `--version`", ch_bin.display()))?;
-    ensure_ch_snapshot_written_by(
-        restore_config.cloud_hypervisor_version.as_deref(),
-        &running,
-        &ch_bin,
-    )?;
+    let ch_bin = cloud_hypervisor_for_snapshot(restore_config.cloud_hypervisor_version.as_deref())?;
 
     // #608 guard (CH analogue of assert_vmstate_rootfs_covered): CH opens the disk paths
     // embedded in config.json directly (no patch_drive), so validate they are covered by the
@@ -13289,7 +13292,7 @@ mod tests {
             "restore_from_snapshot_ch",
             body_of(source, "pub async fn restore_from_snapshot_ch("),
             &[
-                "ensure_ch_snapshot_written_by(",
+                "cloud_hypervisor_for_snapshot(",
                 "prepare_clone_substrate(",
                 ".spawn(&spec)",
             ],
