@@ -3019,7 +3019,7 @@ async fn test_clone_port_forward_bridged() -> Result<()> {
         "  Testing port forwarding via veth IP {}:{}...",
         veth_host_ip, host_port
     );
-    let forward_result = tokio::process::Command::new("curl")
+    let forward_result = tokio::process::Command::from(common::direct_curl())
         .args([
             "-s",
             "--max-time",
@@ -4847,6 +4847,25 @@ fn filled_holes_by_vm(log: &str) -> Vec<(String, u64)> {
     replayed_by_vm(log, "filled_holes_mapped=")
 }
 
+/// How many 4 KiB pages of `runs`, each an (offset, length), are all zeros in the memory image at `mem_path`. A MINOR
+/// server leaves exactly those pages of its backing memfd as holes.
+fn zero_pages_in(
+    mem_path: &std::path::Path,
+    runs: impl Iterator<Item = (u64, u64)>,
+) -> Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let image = std::fs::File::open(mem_path)?;
+    let mut page = [0u8; 4096];
+    let mut zero = 0;
+    for (start, len) in runs {
+        for offset in (start..start + len).step_by(page.len()) {
+            image.read_exact_at(&mut page, offset)?;
+            zero += u64::from(page.iter().all(|byte| *byte == 0));
+        }
+    }
+    Ok(zero)
+}
+
 /// Prefetched page count for one exact clone. A serve log can contain entries for several
 /// clones, so callers must never infer clone identity from log ordering.
 fn prefetched_pages_for_vm(prefetched: &[(String, u64)], vm_id: &str) -> Option<u64> {
@@ -5326,15 +5345,17 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
         let mut generation_lock_name = snapshot_dir_name.to_os_string();
         generation_lock_name.push(".lock");
         let generation_lock_path = snapshot_dir.with_file_name(generation_lock_name);
-        let recorded_pages = fcvm::uffd::WorkingSetStore::open(
+        let recorded = fcvm::uffd::WorkingSetStore::open(
             &mem_path,
             mem_len,
             &snapshot_dir.join("config.json"),
             &generation_lock_path,
             &fcvm::uffd::WorkingSetKey::UNKEYED,
         )?
-        .to_prefetch()
-        .len();
+        .to_prefetch();
+        let recorded_pages = recorded.len();
+        let recorded_holes =
+            zero_pages_in(&mem_path, recorded.runs().map(|run| (run.offset, run.len)))?;
         anyhow::ensure!(
             recorded_pages > 0,
             "the recorded working set must not be empty"
@@ -5384,20 +5405,26 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
             100.0 - (replay_faults as f64 / recorder_faults as f64) * 100.0
         );
 
-        // MINOR only. Clone 1 filled every hole it touched without a fault, so its recording
-        // holds no hole and clone 2's replay maps none. Clone 2's touches of those filled
-        // holes were MINOR faults, which it recorded, so once its faults are merged the next
-        // clone's replay asks the memfd about them and maps them.
+        // MINOR only. A clone fills a hole it touches without a fault, so the page it touched
+        // is not in its recording. The kernel decides how much one such touch fills. With 4 KiB
+        // pages it is that page, and clone 1's recording holds no hole. With large shmem pages
+        // (`transparent_hugepage/shmem_enabled` other than `never`) it is up to 2 MiB, and
+        // clone 1's later touch of a page filled that way is a MINOR fault, which it records.
+        // So on every host clone 2's replay maps exactly the holes the recording names. Clone
+        // 2's touches of filled holes are MINOR faults, which it records, so once its faults
+        // are merged the next clone's replay asks the memfd about them and maps them.
         let minor = uffd_mode == "minor";
         if minor {
             let replay_filled = filled_holes_by_vm(&log)
                 .into_iter()
                 .find_map(|(vm, pages)| (vm == *replay_vm_id).then_some(pages));
             anyhow::ensure!(
-                replay_filled == Some(0),
-                "clone 2 replays clone 1's recording, which holds no hole clone 1 filled, yet \
-                 its replay reported filled_holes_mapped={replay_filled:?}"
+                replay_filled == Some(recorded_holes),
+                "clone 1's recording names {recorded_holes} holes of the memory image, all of \
+                 them filled by clone 1, yet clone 2's replay reported \
+                 filled_holes_mapped={replay_filled:?}"
             );
+            println!("  ✓ clone 2's replay mapped the {recorded_holes} recorded holes");
             serve_log_until(&serve_log, 60, "clone 2's faults to be merged", |log| {
                 log.lines().any(|line| {
                     line.contains("merged this clone's faults into the snapshot's working set")
@@ -7808,22 +7835,18 @@ const ASYNC_PF_NMI_SOURCE: &str = include_str!("data/async_pf_nmi.c");
 /// Without the fix the clone panicked within seconds in every run, after about 19,000 of the 262,144
 /// page faults 1 GiB takes.
 ///
-/// The NMIs come from the guest's PMU, and only an AMD host gives a Firecracker guest one: the Intel
-/// CPUID normalization (`update_performance_monitoring_entry`) zeroes leaf 0xA, so an Intel guest has
-/// no hardware events and cannot take this panic from perf. On Intel the test therefore asserts that
-/// precondition instead, so a Firecracker change that starts exposing the PMU there turns it red.
+/// The NMIs come from the guest's hardware counters, so the test covers the race only in a guest that
+/// has some. The pinned Firecracker gives no x86 guest any: on Intel the CPUID normalization
+/// (`update_performance_monitoring_entry`) zeroes leaf 0xA, and on AMD `KvmVm::new` turns the PMU off
+/// in KVM and denies its MSRs (upstream 3cab6eaa93). The test asks the guest. With a `cpu` event source
+/// the reproducer must sample on every thread. Without one it must open no event, and perf in that
+/// guest cannot raise the NMI.
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
 async fn test_async_pf_inside_nmi_does_not_panic_a_restored_guest() -> Result<()> {
     const FILL_MIB: u32 = 1024;
     const THREADS: u32 = 4;
     const READ_SECS: u64 = 20;
-    let host_is_intel = std::fs::read_to_string("/proc/cpuinfo")
-        .context("reading /proc/cpuinfo")?
-        .lines()
-        .find(|line| line.starts_with("vendor_id"))
-        .context("no vendor_id in /proc/cpuinfo")?
-        .ends_with("GenuineIntel");
     let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("apfnmi");
     let snapshot_path = fcvm::paths::snapshot_dir().join(&snapshot_name);
     let mut baseline: Option<(tokio::process::Child, u32)> = None;
@@ -7942,25 +7965,34 @@ async fn test_async_pf_inside_nmi_does_not_panic_a_restored_guest() -> Result<()
             }
             let out = common::exec_in_vm(clone_pid, &["cat /tmp/apfnmi.out"]).await.unwrap_or_default();
             if out.contains("survived") {
-                if host_is_intel {
-                    // An Intel guest has no PMU (see the doc comment), so the race is unreachable.
-                    anyhow::ensure!(
-                        out.contains("perf_event_open: No such file or directory")
-                            && out.contains(&format!("sampling events opened: 0 of {THREADS}")),
-                        "an Intel guest opened hardware sampling events, so Firecracker now \
-                         exposes the PMU there and this host must run the full check: {out:?}"
-                    );
-                    println!("  ✓ Intel guest has no hardware PMU, so perf cannot raise the NMIs");
-                } else {
-                    // Without sampling events the reads prove nothing: the race needs the NMIs.
-                    anyhow::ensure!(
-                        out.contains(&format!("sampling events opened: {THREADS} of {THREADS}")),
-                        "the reproducer could not open a hardware sampling event on every \
-                         thread: {out:?}"
-                    );
-                    println!(
-                        "  ✓ clone survived {READ_SECS} s of async page faults under call-chain sampling"
-                    );
+                let has_counters = common::exec_in_vm(
+                    clone_pid,
+                    &["if [ -e /sys/bus/event_source/devices/cpu ]; then echo yes; else echo no; fi"],
+                )
+                .await?;
+                match has_counters.trim() {
+                    "yes" => {
+                        // Without sampling events the reads prove nothing: the race needs the NMIs.
+                        anyhow::ensure!(
+                            out.contains(&format!("sampling events opened: {THREADS} of {THREADS}")),
+                            "the guest has hardware counters, but the reproducer could not open a \
+                             sampling event on every thread: {out:?}"
+                        );
+                        println!(
+                            "  ✓ clone survived {READ_SECS} s of async page faults under \
+                             call-chain sampling"
+                        );
+                    }
+                    "no" => {
+                        anyhow::ensure!(
+                            out.contains("perf_event_open: No such file or directory")
+                                && out.contains(&format!("sampling events opened: 0 of {THREADS}")),
+                            "the guest has no hardware counters, yet the reproducer opened \
+                             sampling events: {out:?}"
+                        );
+                        println!("  ✓ the guest has no hardware counters: the race is NOT covered here");
+                    }
+                    other => anyhow::bail!("unexpected answer about the guest's counters: {other:?}"),
                 }
                 break;
             }
