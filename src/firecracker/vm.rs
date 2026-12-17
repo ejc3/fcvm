@@ -412,6 +412,9 @@ pub struct VmManager {
     /// its page cache alone. It belongs to the VMM process, not to fcvm: it is dropped when
     /// that process exits or is reaped, and when [`Self::start`] launches another one.
     memory_in_use: Option<std::fs::File>,
+    /// The recorder of what the VM uses of its disks. A VMM that this manager starts again after
+    /// a guest reboot waits for the pieces of the same tables, so it lives as long as this.
+    disk_reads: Option<crate::storage::disk_reads::DiskReads>,
     /// Repeats the running VMM's ERROR lines from its log ([`FirecrackerLogFollower`]); stopped
     /// with the process, after one last read.
     log_follower: Option<(
@@ -449,6 +452,7 @@ impl VmManager {
             console_lines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             client: None,
             memory_in_use: None,
+            disk_reads: None,
             log_follower: None,
         }
     }
@@ -474,6 +478,11 @@ impl VmManager {
             .with_context(|| format!("marking {} in use", memory_path.display()))?;
         self.memory_in_use = Some(file);
         Ok(())
+    }
+
+    /// Record what the VM uses of its disks for as long as this manager lives.
+    pub fn record_disk_reads(&mut self, reads: crate::storage::disk_reads::DiskReads) {
+        self.disk_reads = Some(reads);
     }
 
     /// Counter of guest serial console lines seen since the Firecracker child

@@ -3846,6 +3846,10 @@ async fn cmd_snapshot_run_inner(
     // memory-restore setup runs (and hand off the dir lock so the reflink is
     // protected against a concurrent re-create of the tag).
     if snapshot_config.kind == crate::storage::SnapshotKind::DiskOnly {
+        anyhow::ensure!(
+            args.record_disk_reads.is_none(),
+            "--record-disk-reads needs a snapshot with memory, and '{snapshot_name}' has only a disk"
+        );
         return cmd_snapshot_run_disk_only(
             snapshot_name,
             snapshot_config,
@@ -5174,6 +5178,7 @@ async fn cmd_snapshot_run_inner(
         gpus: &gpus,
         identity: &restore_identity,
         raw_ns_helper: None,
+        record_disk_reads: args.record_disk_reads.as_deref(),
     };
     // Restore via the backend that created the snapshot. Both are boxed as `dyn Hypervisor`
     // so the downstream health/exit/cleanup handling is backend-agnostic.
@@ -7281,6 +7286,7 @@ async fn cmd_snapshot_run_raw(
             gpus: &[],
             identity: &super::common::RestoreIdentity::default(),
             raw_ns_helper: Some(&mut ns_helper),
+            record_disk_reads: args.record_disk_reads.as_deref(),
         },
         &mut network,
         &state_manager,
@@ -9948,6 +9954,7 @@ mod tests {
             inherit_recorded_hook: true,
             write_set_probe: false,
             memory_from: None,
+            record_disk_reads: None,
             guest_thp: None,
             health_check: None,
             prepare: None,
@@ -10681,6 +10688,7 @@ mod tests {
             inherit_recorded_hook: true,
             write_set_probe: false,
             memory_from: None,
+            record_disk_reads: None,
             guest_thp: None,
             health_check: None,
             prepare: None,
