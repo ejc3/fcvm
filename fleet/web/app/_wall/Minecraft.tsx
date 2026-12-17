@@ -9,7 +9,7 @@
 // and draws the view model core/minecraft.ts computes; every word on it comes from there.
 
 import { PageCaption, RELEASE_HELD_EVENT } from "./Landing.tsx";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   cellAt,
   cellText,
@@ -448,6 +448,11 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
     [state, now, dpr, stage, narrow, touch, live, samples, refused, released, renderer, opened, lost, reduced, reducedMotion, pins],
   );
   viewRef.current = view;
+  const stageKey = `${Boolean(view.header && !view.field)}:${Boolean(view.banner)}:${Boolean(view.header?.note)}:${narrow}`;
+  useLayoutEffect(() => {
+    const next = boxOf(stageRef.current);
+    setStage((a) => (sameBox(a, next) ? a : next));
+  }, [stageKey]);
   sample.current = view.field?.slots ?? [];
   const resetAt = state.accepted?.minecraft?.last_reset_all?.clicked_at ?? null;
   const kept = view.field?.wave?.frozen ?? null;
