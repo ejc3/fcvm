@@ -3118,6 +3118,20 @@ fn serve_prefilled_backing(
     }))
 }
 
+/// The `huge_pages` a snapshot load asks for, or `None` for the setting the snapshot
+/// recorded. A prefilled backing is 2 MiB hugetlbfs pages. A snapshot of a VM that ran on the
+/// host's transparent huge pages records `Transparent`, and a load that reused it would advise
+/// the clone's memory with MADV_HUGEPAGE; the load asks for "None", so its clones restore as
+/// clones of a 4 KiB VM do. Any other load sends no value, because a Firecracker without the
+/// field (an older snapshot's recorded binary) refuses a load that names it.
+fn load_huge_pages(backend: &MemoryBackend, host_thp: bool) -> Option<String> {
+    match backend {
+        MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
+        _ if host_thp => Some("None".to_string()),
+        _ => None,
+    }
+}
+
 /// Configuration for restoring a VM from a snapshot
 pub struct SnapshotRestoreConfig {
     /// VM state path (vmstate.bin)
@@ -3146,6 +3160,9 @@ pub struct SnapshotRestoreConfig {
     pub snapshot_vm_id: Option<String>,
     /// Whether this VM uses hugepages
     pub hugepages: bool,
+    /// Whether the snapshot's VM had its memory advised for the host's transparent huge pages
+    /// (`load_huge_pages`)
+    pub host_thp: bool,
     /// Extra disk images to copy from snapshot directory
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
@@ -5147,10 +5164,7 @@ pub async fn restore_from_snapshot(
             } => Some(serve_prefilled_backing(socket_path, backing.clone())?),
             _ => None,
         };
-        let huge_pages = match &restore_config.memory_backend {
-            MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
-            _ => None,
-        };
+        let huge_pages = load_huge_pages(&restore_config.memory_backend, restore_config.host_thp);
 
         // Timing instrumentation: measure snapshot load operation
         let load_start = std::time::Instant::now();
@@ -6209,14 +6223,22 @@ pub fn build_snapshot_config(
     // A VM started by an fcvm from before the container start notification has an
     // fc-agent that never reports its container's start after a restore. Its snapshot
     // would restore clones that are never healthy, and loading it would be refused.
-    let container_start_version = vm_state.config.container_start_version.ok_or_else(|| {
-        anyhow::anyhow!(
+    // A limited VM's state records its limit in place of the version, so one with neither
+    // may also be a limited VM's that an older fcvm rewrote without the limit.
+    let container_start_version = match (
+        &vm_state.config.host_loopback_ports,
+        vm_state.config.container_start_version,
+    ) {
+        (Some(_), _) => crate::storage::snapshot::SNAPSHOT_LIMITED_CONTAINER_START_VERSION,
+        (None, Some(version)) => version,
+        (None, None) => anyhow::bail!(
             "VM {} was started by an fcvm whose fc-agent does not report its container's \
              start, so clones restored from a snapshot of it would never be reported \
-             healthy; restart it with this fcvm and snapshot it then",
+             healthy, or an older fcvm rewrote its state and dropped its \
+             --host-loopback-ports; restart it with this fcvm and snapshot it then",
             vm_state.vm_id
-        )
-    })?;
+        ),
+    };
 
     Ok(crate::storage::SnapshotConfig {
         name: snapshot_key.to_string(),
@@ -6259,6 +6281,7 @@ pub fn build_snapshot_config(
             guest_thp_restore: vm_state.config.guest_thp_restore,
             dns_override: vm_state.config.dns_override.clone(),
             hugepages: vm_state.config.hugepages,
+            host_thp: vm_state.config.host_thp,
             extra_disks,
             pmem_devices: vm_state.config.pmem_devices.clone(),
             nfs_shares: vm_state.config.nfs_shares.clone(),
@@ -6267,6 +6290,7 @@ pub fn build_snapshot_config(
             port_mappings: vm_state.config.port_mappings.clone(),
             published_guest_ports: Some(vm_state.config.guest_ports()),
             forward_localhost: vm_state.config.forward_localhost.clone(),
+            host_loopback_ports: vm_state.config.host_loopback_ports.clone(),
             network_mode: vm_state.config.network_mode,
             ipv6_prefix: vm_state.config.ipv6_prefix.clone(),
             tty: vm_state.config.tty,
@@ -12650,6 +12674,54 @@ mod tests {
         );
     }
 
+    /// An fcvm from before --host-loopback-ports drops the limit from every file it rewrites.
+    /// It must not make a restorable snapshot of a limited VM, and this fcvm must not take
+    /// what such a rewrite left for a VM without a limit. That fcvm refuses to snapshot a VM
+    /// whose state has no `container_start_version`, and to load a snapshot whose version is
+    /// not 1, so those are what a limited VM's files hold. An unlimited VM's say 1, as before.
+    #[test]
+    fn a_limit_an_older_fcvm_dropped_is_never_restored_as_no_limit() {
+        let build = |state: &VmState| {
+            let (snapshot, dir) = (SnapshotType::User, Path::new("/tmp/snap"));
+            build_snapshot_config(state, "test-key", snapshot, dir, vec![], vec![], None)
+        };
+        let parse = |config: &serde_json::Value| {
+            let json = serde_json::to_vec(config).unwrap();
+            crate::storage::snapshot::parse_snapshot_config("test-key", &json)
+        };
+        let mut state = make_vm_state("vm-LIM", None);
+        let unlimited = serde_json::to_value(&state).unwrap();
+        assert_eq!(unlimited["config"]["container_start_version"], 1);
+        assert!(unlimited["config"].get("host_loopback_ports").is_none());
+        let config = serde_json::to_value(build(&state).unwrap()).unwrap();
+        assert!(config["metadata"].get("host_loopback_ports").is_none());
+        assert_eq!(config["container_start_version"], 1);
+        parse(&config).unwrap();
+
+        for ports in ["", "8080"] {
+            let limit = ports.parse().unwrap();
+            state.config.limit_host_loopback_ports(Some(limit));
+            let mut written = serde_json::to_value(&state).unwrap();
+            assert!(written["config"]["container_start_version"].is_null());
+            let mut config = serde_json::to_value(build(&state).unwrap()).unwrap();
+            assert_eq!(config["container_start_version"], 2);
+            assert_eq!(
+                parse(&config).unwrap().metadata.host_loopback_ports,
+                state.config.host_loopback_ports
+            );
+
+            let object = written["config"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let rewritten: VmState = serde_json::from_value(written).unwrap();
+            let error = build(&rewritten).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+            let object = config["metadata"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let error = parse(&config).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+        }
+    }
+
     /// A snapshot of a clone carries the clone's pmem devices, so a clone of that
     /// snapshot attaches the same images and checks them against the same identity.
     #[test]
@@ -16525,21 +16597,32 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!socket.exists(), "the backing socket outlived the handover");
     }
 
-    /// A prefilled load asks Firecracker for 2 MiB pages; others send no page size, so a
-    /// Firecracker without the field never sees it.
+    /// A prefilled load asks for 2 MiB pages, a load of a snapshot whose VM ran on transparent
+    /// huge pages for 4 KiB memory, and any other load sends no value, so a Firecracker without
+    /// the field never sees it.
     #[test]
-    fn only_a_prefilled_load_names_a_page_size() {
-        let code = include_str!("common.rs");
-        let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
-        let start = code
-            .find("let huge_pages = match &restore_config.memory_backend {")
-            .unwrap();
-        let body = &code[start..start + code[start..].find("};").unwrap()];
-        assert!(
-            body.contains(r#"MemoryBackend::Prefilled { .. } => Some("2M".to_string())"#),
-            "{body}"
-        );
-        assert!(body.contains("_ => None"), "{body}");
+    fn a_snapshot_of_a_vm_on_transparent_huge_pages_loads_with_4k_pages() {
+        let uffd = MemoryBackend::Uffd {
+            socket_path: "/tmp/uffd.sock".into(),
+        };
+        let file = MemoryBackend::File {
+            memory_path: "/tmp/memory.bin".into(),
+            write_set: None,
+        };
+        let prefilled = MemoryBackend::Prefilled {
+            socket_path: "/tmp/prefilled.sock".into(),
+            backing: std::sync::Arc::new(tempfile::tempfile().unwrap()),
+        };
+        for (backend, host_thp, asked) in [
+            (&uffd, true, Some("None")),
+            (&file, true, Some("None")),
+            (&uffd, false, None),
+            (&file, false, None),
+            (&prefilled, false, Some("2M")),
+            (&prefilled, true, Some("2M")),
+        ] {
+            assert_eq!(load_huge_pages(backend, host_thp).as_deref(), asked);
+        }
     }
 
     #[test]

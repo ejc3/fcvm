@@ -307,6 +307,10 @@ pub struct VmConfig {
     /// from snapshots so forwarding is re-established after restore.
     #[serde(default)]
     pub forward_localhost: Vec<u16>,
+    /// The host loopback ports this VM is limited to (--host-loopback-ports). None: no limit.
+    /// Set with [`VmConfig::limit_host_loopback_ports`]. Absent from a state file while None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
     /// User-defined labels for tagging/filtering VMs
     #[serde(default)]
     pub labels: HashMap<String, String>,
@@ -330,6 +334,11 @@ pub struct VmConfig {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
+    /// Whether this VM was cold-booted with its memory advised for the host's transparent
+    /// huge pages (a `podman prepare`). Its snapshots record it, and their restores ask for
+    /// 4 KiB memory instead of the huge page setting the snapshot holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_thp: bool,
     /// Whether FUSE volumes use portable inode numbering (RemapFs)
     #[serde(default)]
     pub portable_volumes: bool,
@@ -393,8 +402,10 @@ pub struct VmConfig {
     pub gpus: Vec<String>,
     /// The container start notification version this VM's fc-agent speaks
     /// (`storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION`). Every VM this fcvm starts
-    /// has it; None is a VM started by an fcvm from before the notification, which
-    /// `snapshot create` refuses to snapshot.
+    /// has it or, in its place, `host_loopback_ports`
+    /// ([`VmConfig::limit_host_loopback_ports`]). A VM with neither was started by an fcvm
+    /// from before the notification, or lost its limit to an older fcvm's rewrite of this
+    /// file, and `snapshot create` refuses it.
     #[serde(default)]
     pub container_start_version: Option<u32>,
     /// What runs in the guest: a Linux guest with fc-agent (every VM `podman run` starts),
@@ -443,6 +454,18 @@ impl Guest {
 }
 
 impl VmConfig {
+    /// Set the VM's `--host-loopback-ports`. A limited VM's state has no
+    /// `container_start_version`, so an fcvm from before the option, which drops the limit
+    /// when it rewrites the file, refuses to snapshot the VM; and a state with neither,
+    /// which such a rewrite leaves, is refused by this one
+    /// (`commands::common::build_snapshot_config`).
+    pub fn limit_host_loopback_ports(&mut self, limit: Option<crate::network::HostLoopbackPorts>) {
+        if limit.is_some() {
+            self.container_start_version = None;
+        }
+        self.host_loopback_ports = limit;
+    }
+
     /// The guest ports this VM's guest was set up to publish: the recorded set, or the guest
     /// side of `port_mappings` when none is recorded.
     pub fn guest_ports(&self) -> Vec<crate::network::GuestPort> {
@@ -537,11 +560,13 @@ impl VmState {
                 port_mappings: Vec::new(),
                 published_guest_ports: None,
                 forward_localhost: Vec::new(),
+                host_loopback_ports: None,
                 network_mode: crate::firecracker::FcNetworkMode::default(),
                 tty: false,
                 interactive: false,
                 labels: HashMap::new(),
                 hugepages: false,
+                host_thp: false,
                 portable_volumes: false,
                 user: None,
                 username: None,

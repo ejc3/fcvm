@@ -785,8 +785,12 @@ fn spawn_forwarder(
     tun: std::os::fd::OwnedFd,
     cancel: tokio_util::sync::CancellationToken,
     lease: Option<std::os::fd::OwnedFd>,
+    host_loopback_ports: Option<super::HostLoopbackPorts>,
 ) -> tokio::task::JoinHandle<Result<()>> {
-    let config = super::tun_forward::ForwarderConfig::default();
+    let config = super::tun_forward::ForwarderConfig {
+        host_loopback_ports,
+        ..Default::default()
+    };
     tokio::spawn(async move {
         let _lease = lease;
         super::tun_forward::run(tun, config, cancel).await
@@ -923,6 +927,8 @@ pub struct PastaNetwork {
     // No pasta: the namespace's way out is a TUN device fcvm's forwarder reads
     // (`with_tun_stack`, `--rootless-stack tun`).
     tun: bool,
+    // `--host-loopback-ports`, for that forwarder.
+    host_loopback_ports: Option<super::HostLoopbackPorts>,
     // The host's IPv6 address to build with, when the builder probed it itself
     // (`with_host_ipv6`); otherwise this process's first answer (`detect_host_ipv6`).
     host_ipv6_given: Option<Option<String>>,
@@ -1057,6 +1063,7 @@ impl PastaNetwork {
             pooling: false,
             lease: None,
             tun: false,
+            host_loopback_ports: None,
             host_ipv6_given: None,
             forwarder: None,
             forwarder_cancel: None,
@@ -1075,6 +1082,14 @@ impl PastaNetwork {
     /// socket. The guest's addresses, gateways and MTU are the ones pasta gives it.
     pub fn with_tun_stack(mut self) -> Self {
         self.tun = true;
+        self
+    }
+
+    /// The VM's `--host-loopback-ports`, which the TUN stack's forwarder applies
+    /// ([`super::host_access`]). pasta applies none, so a limited VM is refused on it
+    /// (`host_access::require_enforceable`).
+    pub fn with_host_loopback_ports(mut self, limit: Option<super::HostLoopbackPorts>) -> Self {
+        self.host_loopback_ports = limit;
         self
     }
 
@@ -2151,7 +2166,12 @@ impl PastaNetwork {
             .transpose()
             .context("duplicating the lease's descriptor for the forwarder")?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.forwarder = Some(spawn_forwarder(tun, cancel.clone(), lease));
+        self.forwarder = Some(spawn_forwarder(
+            tun,
+            cancel.clone(),
+            lease,
+            self.host_loopback_ports.clone(),
+        ));
         self.forwarder_cancel = Some(cancel);
         info!(
             holder_pid = holder_pid,
@@ -3944,7 +3964,7 @@ mod tests {
         let (tun, _guest_side) = UnixDatagram::pair().unwrap();
         let (lease, pools_end) = UnixStream::pair().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let forwarder = spawn_forwarder(tun.into(), cancel.clone(), Some(lease.into()));
+        let forwarder = spawn_forwarder(tun.into(), cancel.clone(), Some(lease.into()), None);
         drop(forwarder);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
@@ -3973,7 +3993,7 @@ mod tests {
             .find("Lease::try_clone_connection")
             .expect("the lease is not duplicated");
         let spawned = body
-            .find("spawn_forwarder(tun, cancel.clone(), lease)")
+            .find("spawn_forwarder(\n            tun,\n            cancel.clone(),\n            lease,")
             .expect("the forwarder is not spawned with the lease");
         assert!(cloned < spawned, "{body}");
     }

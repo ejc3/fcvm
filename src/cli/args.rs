@@ -232,6 +232,9 @@ pub enum FleetCommand {
     /// Wait for a pages-mode module to go, then remove everything it made
     #[command(hide = true)]
     RendersReap(FleetRendersReapArgs),
+    /// Serve a pages-mode module's renders and screenshots to viewers, fed on standard input
+    #[command(hide = true)]
+    RendersFrames(FleetRendersFramesArgs),
     /// Run the `?mode=starts` Solari split-flap demo server (serves /starts/v1 and /starts/audit)
     StartsDemo(Box<FleetStartsDemoArgs>),
 }
@@ -247,9 +250,26 @@ pub struct FleetStartsDemoArgs {
     pub rate: u32,
 
     /// Base snapshot tag containing `starts-guest` listening on vsock port 5000.
-    /// Omit with `--sim-unix-sock` to run against a host `starts-guest` Unix socket in tests.
+    /// Omit with `--image` (builds `starts-base` on first start) or `--sim-unix-sock` (tests).
     #[arg(long)]
     pub snapshot: Option<String>,
+
+    /// OCI image containing `starts-guest` (`make starts-image`); when `--snapshot` is omitted,
+    /// starts-demo boots one VM on startup to create the `starts-base` snapshot in the store
+    #[arg(long)]
+    pub image: Option<String>,
+
+    /// Pause microVM launches while zero WebSocket viewers are connected to `/starts/v1`
+    #[arg(long, default_value_t = false)]
+    pub idle_pause: bool,
+
+    /// Fleet wildcard TLS certificate JSON (`tls.json`: `{"cert","key"}`), reloaded every 2 s
+    #[arg(long)]
+    pub tls_file: Option<std::path::PathBuf>,
+
+    /// Public TLS listen address(es) serving `/starts/v1`, `/starts/audit`, and `/healthz`
+    #[arg(long = "tls-listen")]
+    pub tls_listen: Vec<String>,
 
     /// Comma-separated FCVM_DATA_DIR btrfs stores to shard clones across
     #[arg(long, value_delimiter = ',')]
@@ -1135,6 +1155,40 @@ pub struct FleetAgentArgs {
     /// the agent the coordinator's orders say when to render and what overlay to serve.
     #[arg(long = "renders-arg", allow_hyphen_values = true, requires = "renders")]
     pub renders_args: Vec<String>,
+
+    /// Pages mode: the frame socket's IPv6 address, already on one of the host's interfaces
+    /// (a unit run as root puts it there before the agent). The agent only binds it, so it may
+    /// run as an unprivileged user; without this (and without --frames-ipv6-from-imds) an
+    /// agent with an IPv6 prefix serves on the prefix's ::1, which it puts on the host itself
+    #[arg(long, requires_all = ["renders", "tls"], conflicts_with_all = ["frames_ipv6_from_imds", "ipv6_prefix", "ipv6_prefix_from_imds"])]
+    pub frames_ipv6: Option<std::net::Ipv6Addr>,
+
+    /// Pages mode: the frame socket's IPv6 address is `<prefix>::1` of the IPv6 prefix IMDS
+    /// gives the instance's primary interface, already on the host, as --frames-ipv6
+    #[arg(long, requires_all = ["renders", "tls"], conflicts_with_all = ["ipv6_prefix", "ipv6_prefix_from_imds"])]
+    pub frames_ipv6_from_imds: bool,
+
+    /// Starts mode: OCI image containing `starts-guest` (`make starts-image`). When set, the
+    /// agent supervises `fcvm fleet starts-demo` behind the host's IPv4 SNI front and IPv6
+    /// address, pausing VM launches whenever zero viewers are connected.
+    #[arg(long)]
+    pub starts_image: Option<String>,
+
+    /// Starts mode: target verified starts/s on this shared host when a viewer is connected
+    #[arg(long, default_value_t = 200)]
+    pub starts_rate: u32,
+
+    /// Starts mode: host-local HTTP health port (`starts-demo --listen`)
+    #[arg(long, default_value_t = 20310)]
+    pub starts_port: u16,
+
+    /// Starts mode: tmpfs directory for Remember mode snapshot memory (`--remember-memory-dir`)
+    #[arg(
+        long,
+        default_value = "/dev/shm/fcvm-starts",
+        value_parser = path_or_empty()
+    )]
+    pub starts_memory_dir: std::path::PathBuf,
 }
 
 /// `fcvm fleet phone-web-proxy`: the phones' web proxy on its own (a warm phone's bake and
@@ -1255,6 +1309,21 @@ pub struct FleetRendersBenchArgs {
     /// Values for the Setup lists that the module cannot read itself (`side.name=value`)
     #[arg(long = "setup")]
     pub setup: Vec<String>,
+    /// Serve the frame socket (fleet/PROTOCOL.md, "The frame socket") without TLS on this
+    /// address: for host-local readers and the host checks (repeatable)
+    #[arg(long)]
+    pub frames_listen: Vec<String>,
+    /// Serve the frame socket with TLS on this address (repeatable), with the certificate in
+    /// --frames-tls-file (`tls.json`, the renderers' file)
+    #[arg(long = "frames-tls-listen", requires = "frames_tls_file")]
+    pub frames_tls_listen: Vec<String>,
+    /// Serve the frame socket with TLS on this address behind the host's IPv4 front: only this
+    /// host's own connections, each beginning with a PROXY protocol v2 header naming its viewer
+    /// (repeatable)
+    #[arg(long = "frames-proxied-listen", requires = "frames_tls_file")]
+    pub frames_proxied_listen: Vec<String>,
+    #[arg(long)]
+    pub frames_tls_file: Option<std::path::PathBuf>,
     /// Wait at this stage until the module is ended: the host checks' option
     /// (renders_teardown_check.py, renders_agent_check.py). Under the agent, an order to stop
     /// or the end of the connection ends a module held at a stage of its start (`cgroups` to
@@ -1284,6 +1353,27 @@ pub struct FleetRendersReapArgs {
     pub deadline_ms: u64,
     #[arg(long)]
     pub report: Option<std::path::PathBuf>,
+}
+
+/// `fcvm fleet renders-frames`: started by a pages-mode module, which feeds it on standard
+/// input and whose end of input ends it
+#[derive(Args, Debug)]
+pub struct FleetRendersFramesArgs {
+    /// The module's image store (`<run dir>/shots`)
+    #[arg(long)]
+    pub store: std::path::PathBuf,
+    /// Serve without TLS on this address (repeatable)
+    #[arg(long)]
+    pub listen: Vec<String>,
+    /// Serve with TLS on this address (repeatable)
+    #[arg(long = "tls-listen", requires = "tls_file")]
+    pub tls_listen: Vec<String>,
+    /// Serve with TLS on this address behind the IPv4 front (repeatable)
+    #[arg(long = "proxied-listen", requires = "tls_file")]
+    pub proxied_listen: Vec<String>,
+    /// The certificate file (`tls.json`), read again every 2 s
+    #[arg(long)]
+    pub tls_file: Option<std::path::PathBuf>,
 }
 
 /// `fcvm fleet lambda-tile`: a Lambda tile's runtime (fleet/PROTOCOL.md, "Lambda tile").
@@ -1825,6 +1915,18 @@ pub struct RunArgs {
     #[arg(long, value_delimiter = ',')]
     pub forward_localhost: Vec<u16>,
 
+    /// Limit the guest to these ports of the host's loopback, TCP and UDP, comma-separated
+    /// (e.g. 8080,9000; an empty string allows none). It reaches them at 10.0.2.2 and
+    /// fd00::2 as before; every other port there, and every other address of this host's
+    /// network namespace, is refused, whatever the guest's root sends. Addresses outside it
+    /// stay reachable, a containerized host's parent machine and its other containers too.
+    /// Without the option nothing is refused. Needs --rootless-stack tun. Name a
+    /// --forward-localhost port here too, and 53 for --dns 10.0.2.2. A snapshot of the VM
+    /// records the limit, and `snapshot run` applies it; it is not part of the pre-start
+    /// snapshot's key.
+    #[arg(long, value_name = "PORTS")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
+
     /// Run container in privileged mode (allows mknod, device access, etc.)
     /// Use for POSIX compliance tests that need full filesystem capabilities
     #[arg(long)]
@@ -2321,6 +2423,14 @@ pub struct SnapshotRunArgs {
     /// under. Ignored for a snapshot that is not rootless.
     #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
+
+    /// Limit the clone to these ports of the host's loopback, as `podman run
+    /// --host-loopback-ports` does, in place of the limit the snapshot recorded: this list is
+    /// what the clone gets, wider or narrower. Without the option the clone gets the
+    /// snapshot's limit, so a restore never drops or widens it unasked; the limit cannot be
+    /// lifted. Needs --rootless-stack tun, for a recorded limit too.
+    #[arg(long, value_name = "PORTS")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
 
     /// Execute command in container after clone is healthy (like fcvm exec -c)
     #[arg(long)]

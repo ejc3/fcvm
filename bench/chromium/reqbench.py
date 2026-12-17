@@ -4487,6 +4487,9 @@ def _drive_clone(args, rep, op, endpoint, deadline, fcvm_pid, rec):
             # (cdpdrive --viewport). reqbench's own arms set none, and the
             # WebKit driver above takes none.
             viewport=getattr(args, "viewport", ""),
+            # Pages mode's worker keeps the screenshot's bytes for the frame socket and
+            # writes them after the answer; nothing else asks for them.
+            keep_image=getattr(args, "keep_image", False),
         )
         result = cdpdrive.drive(drive_args)
     return result

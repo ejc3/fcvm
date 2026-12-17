@@ -320,6 +320,7 @@ impl Coord {
             spot_notice_url: None,
             spot_poll: Duration::from_secs(5),
             aggregate: None,
+            starts: None,
             store_ready_file: None,
             boot: Default::default(),
             ipv4_front: None,

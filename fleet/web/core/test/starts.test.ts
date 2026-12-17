@@ -1,7 +1,8 @@
+import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { describe, expect, it } from "vitest";
-import { WebSocketServer } from "ws";
+import { WebSocket as NodeWebSocket, WebSocketServer } from "ws";
 import { StartsAudioEngine } from "../../app/_wall/starts-audio.ts";
 import { startsAuditUrl, StartsClient, startsSocketUrl } from "../../app/_wall/starts-client.ts";
 import {
@@ -1528,5 +1529,113 @@ describe("starts binary protocol", () => {
     expect([state.tiles[7]!.r, state.tiles[7]!.g, state.tiles[7]!.b]).toEqual([235, 75, 65]);
     expect(state.tiles[7]!.lastReceipt?.vmSeq).toBe(1);
     expect([state.tiles[8]!.r, state.tiles[8]!.g, state.tiles[8]!.b]).toEqual([46, 196, 134]);
+  });
+
+  it("sends the direct admission token as the very first message when configured", async () => {
+    const received: string[] = [];
+    const server: Server = createServer((_req, res) => res.writeHead(404).end());
+    const wss = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (data) => {
+          received.push(typeof data === "string" ? data : Buffer.from(data as Buffer).toString("utf8"));
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    const prevWs = globalThis.WebSocket;
+    globalThis.WebSocket = NodeWebSocket as unknown as typeof WebSocket;
+    try {
+      const client = new (StartsClient as unknown as new (
+        c: string | null,
+        d: string | null,
+        o?: number,
+        admit?: string | null,
+      ) => StartsClient)(`ws://127.0.0.1:${addr.port}/starts/v1`, null, 1000, "direct-tok-xyz");
+      client.start();
+      const deadline = Date.now() + 2000;
+      while (received.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      client.stop();
+      expect(received.length).toBeGreaterThanOrEqual(1);
+      expect(JSON.parse(received[0]!)).toEqual({ admit: "direct-tok-xyz" });
+    } finally {
+      globalThis.WebSocket = prevWs;
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("reapplies audio settings on client replacement and keeps WakeCard visible while asleep with an endpoint", () => {
+    const src = readFileSync(new URL("../../app/_wall/Starts.tsx", import.meta.url), "utf8");
+    // Audio settings effect must depend on `client` so a newly instantiated StartsAudioEngine
+    // receives the viewer's enabled sound/mode/scene settings.
+    expect(src).toMatch(/audio\.btOffsetMs = btOffsetMs;[\s\S]*?\[client,\s*soundOn/);
+    // WakeCard must also be rendered when fleetSleep is active alongside a published endpoint.
+    expect(src).toContain("starts-sleep-bar");
+  });
+
+  it("updates admission tokens in place via setAdmitToken without rebuilding the live client", async () => {
+    const received: string[] = [];
+    const sockets: NodeWebSocket[] = [];
+    const server: Server = createServer((_req, res) => res.writeHead(404).end());
+    const wss = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        sockets.push(ws);
+        ws.on("message", (data) => {
+          received.push(typeof data === "string" ? data : Buffer.from(data as Buffer).toString("utf8"));
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    const prevWs = globalThis.WebSocket;
+    globalThis.WebSocket = NodeWebSocket as unknown as typeof WebSocket;
+    const client = new StartsClient(`ws://127.0.0.1:${addr.port}/starts/v1`, null, 1000, "tok-v1");
+    try {
+      client.start();
+      const waitFor = async (pred: () => boolean) => {
+        const deadline = Date.now() + 2500;
+        while (!pred() && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+      await waitFor(() => received.length >= 1);
+      expect(JSON.parse(received[0]!)).toEqual({ admit: "tok-v1" });
+      client.state.totalVerified = 42;
+      // Rotate admission token while connected: socket stays open and counters stay intact.
+      client.setAdmitToken("tok-v2");
+      expect(client.connected).toBe(true);
+      expect(client.state.totalVerified).toBe(42);
+      // Force a reconnect; the next handshake must present the rotated token.
+      const prevCount = received.length;
+      sockets[0]!.close();
+      await waitFor(() => received.length > prevCount && received.slice(prevCount).some((m) => m.includes("tok-v2")));
+      const afterReconnect = received.slice(prevCount).map((m) => JSON.parse(m) as Record<string, unknown>);
+      expect(afterReconnect[0]).toEqual({ admit: "tok-v2" });
+    } finally {
+      client.stop();
+      for (const s of sockets) s.terminate();
+      globalThis.WebSocket = prevWs;
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    const src = readFileSync(new URL("../../app/_wall/Starts.tsx", import.meta.url), "utf8");
+    const memoMatch = src.match(/new StartsClient\([\s\S]*?\),\s*\[([^\]]*)\]/);
+    expect(memoMatch).not.toBeNull();
+    expect(memoMatch![1]).not.toContain("directToken");
+    expect(src).toContain("client.setAdmitToken(");
+  });
+
+  it("offers reload when seat_free opens after a locked admission instead of claiming automatic retry", () => {
+    const src = readFileSync(new URL("../../app/_wall/Starts.tsx", import.meta.url), "utf8");
+    expect(src).not.toContain("Retrying automatically as soon as a direct stream seat opens.");
+    expect(src).toContain("seat_free");
+    expect(src).toContain("starts-seat-reload");
+    expect(src).toContain("window.location.reload()");
   });
 });

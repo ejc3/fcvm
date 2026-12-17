@@ -103,8 +103,9 @@ prep)
   usermod -aG kvm "$U"
   loginctl enable-linger "$U"
   # The recorded campaign's host settings (AGENTS.md "Fresh Bare-Metal Box Quickstart", steps 1b,
-  # 1c and 4): the module's replays listen on ports 80, 443 and 53 of loopback as this user, and
-  # its engines and clones open many files and watches.
+  # 1c and 4): the module's replays listen on ports 80, 443 and 53 of loopback as this user (and
+  # the agent's frame socket and IPv4 front on 443 of the host's addresses, with no capability),
+  # and its engines and clones open many files and watches.
   cat > /etc/sysctl.d/99-fcvm.conf <<'X'
 kernel.unprivileged_userns_clone=1
 kernel.apparmor_restrict_unprivileged_userns=0
@@ -139,16 +140,24 @@ X
   printf '[Unit]\nAfter=systemd-modules-load.service\n' > /etc/systemd/system/cloud-init-local.service.d/10-fcvm-fleet-nic.conf
   install -d /usr/local/lib/fcvm-fleet /var/lib/fcvm-fleet /etc/fcvm-fleet
   install -m 0644 "$HERE/renders.conf" /etc/fcvm-fleet/renders.conf
-  install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" /usr/local/lib/fcvm-fleet/
+  install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
-    "$HERE/fcvm-fleet-renders-agent.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
+    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
   systemctl daemon-reload
   # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
   # agent.env.
-  systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service
+  systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service \
+    fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
   # reenable: the store wants the agent, and a builder from a base image still holds the
   # multi-user.target symlink an older image enabled.
   systemctl reenable fcvm-fleet-renders-agent.service
+  # irqbalance would move the NIC's interrupts off the harness's CPUs (fcvm-fleet-renders-nic.service):
+  # the image runs none, whether or not the base image carries it.
+  if systemctl cat irqbalance.service >/dev/null 2>&1; then
+    systemctl disable --now irqbalance.service
+    systemctl mask irqbalance.service
+  fi
   # Units a host does not use (host/build.sh prep's list).
   unused=(podman.service podman.socket podman-auto-update.timer podman-auto-update.service \
     podman-restart.service podman-clean-transient.service udisks2.service ModemManager.service \
@@ -227,9 +236,10 @@ bake)
   systemctl stop fcvm-renders.service 2>/dev/null || true
   pkill -TERM -x fcvm || true; sleep 2
   install -m 0644 "$HERE/renders.conf" /etc/fcvm-fleet/renders.conf
-  install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" /usr/local/lib/fcvm-fleet/
+  install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
-    "$HERE/fcvm-fleet-renders-agent.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
+    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
   systemctl daemon-reload
   [ -s /etc/fcvm-fleet/renders.env ] || { echo "no /etc/fcvm-fleet/renders.env: run the build phase"; exit 1; }
   [ -s /etc/fcvm-fleet/renders-build.json ] || { echo "no /etc/fcvm-fleet/renders-build.json: run the build phase"; exit 1; }

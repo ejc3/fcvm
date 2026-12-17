@@ -669,8 +669,13 @@ RENDERS_FAILURES_MAX = 40
 RENDERS_UNIT = Path("/etc/systemd/system/fcvm-fleet-renders-agent.service")
 # The transient unit the cold boot starts the image's agent unit's words in.
 RENDERS_UNIT_CHECK = "fcvm-fleet-renders-unit-check"
-# renders_agent_check.py's running case (Check.running_cases), in its order.
+# renders_agent_check.py's running case (Check.running_cases), in its order: without the frame
+# socket (the unit proof, which runs the check itself), and with it (make
+# test-fleet-renders-agent, whose renders_bench.sh serves it on a loopback port by default).
 AGENT_RUNNING_CASES = ("hello", "renders", "overlay", "stop")
+AGENT_CHECK_RUNNING_CASES = ("hello", "renders", "overlay", "frames", "stop")
+# The frame socket's loopback listener in the agent check (renders_bench.sh's FRAMES default).
+AGENT_CHECK_FRAMES = "127.0.0.1:28790"
 
 
 def plain(items):
@@ -729,7 +734,7 @@ def agent_check_cases(check_py):
     for entry in filter(None, opts.stages.split(",")):
         stage, _, signame = entry.partition(":")
         kills.append(f"kill:{stage}:{signame or 'KILL'}")
-    return [*AGENT_RUNNING_CASES, *("stop:" + s for s in filter(None, opts.hold_stages.split(","))), *kills]
+    return [*AGENT_CHECK_RUNNING_CASES, *("stop:" + s for s in filter(None, opts.hold_stages.split(","))), *kills]
 
 
 def check_verdict(code, path, expected):
@@ -843,7 +848,7 @@ def unit_census(conf, name, paths):
     for address in ("127.0.0.1", "127.0.0.3"):
         for port in (80, 443):
             args += ["--port", f"{address}:{port}"]
-    args += ["--port", "127.0.0.1:53"]
+    args += ["--port", "127.0.0.1:53", "--port", AGENT_CHECK_FRAMES]
     args += [arg for n in range(int(conf["RENDERS_MAX_ENGINES"])) for arg in ("--port", f"127.0.0.1:{28800 + n}")]
     return args
 

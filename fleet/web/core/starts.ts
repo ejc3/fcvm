@@ -692,3 +692,60 @@ export function visualCellToTile(col: number, row: number, portrait: boolean): n
   if (!portrait) return row * BOARD_COLS + col;
   return col * BOARD_COLS + row;
 }
+
+/** What the board's overlay says while the page has no Starts stream to connect to. */
+export interface StartsWaitInput {
+  /** The coordinator's `/live` socket is open. */
+  connected: boolean;
+  /** The page has the coordinator's state (its first snapshot arrived). */
+  hasState: boolean;
+  /** The admission locked this page out of a live seat, and whether one is free now. */
+  locked: boolean;
+  seatFree: boolean;
+  /** The admission asks for the human check and the page has no direct token yet. */
+  verifyNeeded: boolean;
+}
+
+export interface StartsWaitText {
+  title: string;
+  sub: string;
+  /** Offer the reload that takes a free seat. */
+  reload: boolean;
+}
+
+export function startsWaitText(i: StartsWaitInput): StartsWaitText {
+  if (!i.connected || !i.hasState) {
+    return {
+      title: "Connecting to fleet coordinator…",
+      sub: "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready.",
+      reload: false,
+    };
+  }
+  if (i.locked) {
+    return i.seatFree
+      ? {
+          title: "A live seat is now open",
+          sub: "A new connection is required to take the open seat on the live microVM board.",
+          reload: true,
+        }
+      : {
+          title: "All live seats are full",
+          sub: "All direct seats are currently held. A new connection is required when one frees up; a reload prompt will appear here.",
+          reload: false,
+        };
+  }
+  if (i.verifyNeeded) {
+    return {
+      title: "Verification required for live stream",
+      sub: "Complete the check to connect to the live dual-stack microVM board.",
+      reload: false,
+    };
+  }
+  // The fleet is awake (asleep and waking draw the wake card) and no host has published Starts.
+  // Nothing says one will: a host on an image without the Starts service never does.
+  return {
+    title: "No host runs the Starts board now.",
+    sub: "The board appears here when a fleet host starts serving it.",
+    reload: false,
+  };
+}

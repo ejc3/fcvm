@@ -141,7 +141,7 @@
 }
 @media (max-width: 700px) {
   .potato-page { padding: 0 16px 24px; }
-  .potato-page .top-bar { padding: 4px 0 0; margin-right: -8px; }
+  .potato-page .top-bar { padding: 4px 0 0; margin: 0 -8px; }
   /* The longest labels ("Restart requested") still share the first line, so the ring never moves. */
   .potato-page .actions { gap: 0; }
   .potato-page .actions .btn { padding: 0 8px; }
