@@ -409,7 +409,7 @@ test("windows: at 360 by 640 with the line at four lines, the page's main contro
 });
 
 
-test("a page with no direct seat says so on each dark desktop, offers no Take over, and its banner sits under the mode tabs", async ({ page }, info) => {
+test("a page with no live video says why over the dark desktops, and offers no Take over", async ({ page }, info) => {
   // 2026-12-16 on staging: a page whose network already held two direct streams showed each
   // sandbox as a black box with Take over enabled (there is no broadcast of the desktops), and on
   // a phone the banner covered the mode tabs.
@@ -417,16 +417,14 @@ test("a page with no direct seat says so on each dark desktop, offers no Take ov
   try {
     if (info.project.name === "phone") await page.setViewportSize({ width: 390, height: 664 });
     await page.goto("/?mode=windows&debug=1");
-    await expect(page.getByTestId("win-banner")).toContainText("direct seat");
+    await expect(page.getByTestId("no-video")).toHaveText("All 500 places for live video are taken. It starts here by itself as soon as there is room.");
     for (const slot of SLOTS) {
-      await expect(page.getByTestId(`sandbox-link-${slot}`)).toHaveText("No direct seat for this page: this desktop stays dark until one is free.");
+      await expect(page.getByTestId(`sandbox-link-${slot}`)).toHaveText("No live video in this tab.");
       await expect(page.getByTestId(`sandbox-take-${slot}`)).toBeDisabled();
     }
     const bar = (await page.locator(".top-bar").boundingBox())!;
-    const banner = (await page.getByTestId("win-banner").boundingBox())!;
-    const first = (await hit(page, SLOTS[0]!).boundingBox())!;
-    expect(banner.y, "the banner starts under the top bar").toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
-    expect(first.y, "the desktops start under the banner").toBeGreaterThanOrEqual(banner.y + banner.height - 0.5);
+    const card = (await page.getByTestId("no-video").boundingBox())!;
+    expect(card.y, "the card starts under the top bar").toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
   } finally {
     await admin("/mock/broadcast", { url: null });
   }

@@ -131,7 +131,7 @@ const INTENT_ARG_KEYS: Record<string, readonly string[]> = {
 /** Why a claim_gpu without the page's token is refused (src/fleet/coord/live.rs CLAIM_TOKEN_REFUSAL). */
 const CLAIM_TOKEN_REFUSAL = "claim_gpu needs args.token: 32 to 128 letters, digits, - or _, made by the page";
 /** Why a late viewer's claim_gpu, resume_claim or claim_phone is refused (src/fleet/coord/live.rs LATE_CLAIM). */
-const LATE_CLAIM = "this page has no direct seat, and direct streams are full";
+const LATE_CLAIM = "this page has no live video now, and a turn needs it";
 
 export const NUDGE_TARGETS: { id: string; label: string; x: number; y: number; zoom: number }[] = [
   { id: "planet", label: "the ringed planet", x: 0.35, y: -0.05, zoom: 1.6 },
@@ -153,6 +153,12 @@ interface Client {
   claim: ClaimRuntime | null;
   /** Connected while the broadcast took late viewers only: admitted to the broadcast alone. */
   late: boolean;
+  /** With `/mock/seats`: the seat it holds and since when, and what its first message said. */
+  seat: { since: number } | null;
+  /** Another tab of its browser took its seat. */
+  moved: boolean;
+  browser: string | null;
+  waits: boolean;
   /** Its visibility said `minecraft`: it is sent the servers' status rows. */
   minecraft?: boolean;
 }
@@ -325,6 +331,8 @@ export class MockCoordinator {
    * no admission message, as before the coordinator ran one.
    */
   private broadcast: { url: string; late: boolean } | null = null;
+  /** How many pages hold a seat at once (`/mock/seats`), all behind one address; null: everyone. */
+  private seats: number | null = null;
   private restoresTotal = 0;
   private scrubsTotal = 0;
   /** Unix ms of each restore in the last hour. */
@@ -614,13 +622,14 @@ export class MockCoordinator {
 
   private connect(ws: WebSocket): void {
     const k = this.nextViewer++;
-    const client: Client = { ws, visible: true, viewer: `v-${k + 1}`, verified: this.sitekey === null, returning: false, claim: null, late: this.broadcast?.late ?? false };
+    const client: Client = { ws, visible: true, viewer: `v-${k + 1}`, verified: this.sitekey === null, returning: false, claim: null, late: this.broadcast?.late ?? false, seat: null, moved: false, browser: null, waits: false };
     this.clients.add(client);
     this.sendTo(client, { type: "hello", viewer: client.viewer, ...(this.sitekey ? { turnstile: this.sitekey } : {}) });
     // The coordinator sends every connection its admission; the mock sends one when a test asks
     // for a broadcast, when it runs Minecraft servers, whose view sockets take only a direct token,
-    // and with Turnstile on, where a connection is seated only once it passes.
-    if (this.sendsAdmission()) this.sendTo(client, this.admissionFor(client));
+    // and with Turnstile on, where a connection is seated only once it passes. With limited seats
+    // it comes after the seat message, which says whose browser this is.
+    if (this.sendsAdmission() && this.seats === null) this.sendTo(client, this.admissionFor(client));
     // Publish now, to everyone: a change made since the last snapshot belongs to
     // the next version, so the newcomer must not get it under the current one.
     this.dirty = true;
@@ -646,10 +655,23 @@ export class MockCoordinator {
         client.visible = m["visible"] === true;
         client.minecraft = m["minecraft"] === true;
         this.markDirty();
+        if (this.seats !== null) {
+          // The mock gives a hidden page's seat back at once; the coordinator holds it for 60 s.
+          if (!client.visible) client.seat = null;
+          this.seatWaiting();
+        }
+      } else if (m["type"] === "take_seat") {
+        if (this.seats !== null) this.takeSeat(client);
       } else if (m["type"] === "seat") {
         // The mock seats every verified page; the ticket is not checked. A page with neither a
         // ticket nor a reconnect to report arrives, once it is verified.
         client.returning = typeof m["ticket"] === "string" || m["returning"] === true;
+        client.browser = typeof m["browser"] === "string" ? m["browser"] : null;
+        client.waits = m["waits"] === true;
+        if (this.seats !== null) {
+          if (client.verified && this.seated().length < this.seats) this.seat(client);
+          this.sendTo(client, this.admissionFor(client));
+        }
         if (!client.returning && client.verified) {
           this.lastArrivalAt = this.now();
           this.markDirty();
@@ -681,9 +703,47 @@ export class MockCoordinator {
       this.phones?.left(client.viewer);
       this.windows?.left(client.viewer);
       this.minecraft?.left(client.viewer);
+      this.seatWaiting();
       this.markDirty();
     });
     ws.on("error", () => {});
+  }
+
+  private seated(): Client[] {
+    return [...this.clients].filter((c) => c.seat !== null);
+  }
+
+  private seat(c: Client): void {
+    c.seat = { since: this.now() };
+    c.moved = false;
+  }
+
+  /** Free seats go to the visible pages that wait for one, as the coordinator's tick gives them. */
+  private seatWaiting(): void {
+    if (this.seats === null) return;
+    for (const c of this.clients) {
+      if (this.seated().length >= this.seats) return;
+      if (c.seat !== null || !c.visible || !c.verified || !c.waits) continue;
+      this.seat(c);
+      this.sendTo(c, this.admissionFor(c));
+    }
+  }
+
+  /** The coordinator's `take_seat`: a free seat, or the one the same browser has held longest. */
+  private takeSeat(c: Client): void {
+    if (c.seat === null && this.seated().length >= this.seats!) {
+      const own = this.seated().filter((x) => x.browser !== null && x.browser === c.browser).sort((a, b) => a.seat!.since - b.seat!.since)[0];
+      if (own === undefined) {
+        this.sendTo(c, this.admissionFor(c));
+        return;
+      }
+      own.seat = null;
+      own.moved = true;
+      this.seat(c);
+      this.sendTo(own, this.admissionFor(own));
+    }
+    if (c.seat === null) this.seat(c);
+    this.sendTo(c, this.admissionFor(c));
   }
 
   private sendsAdmission(): boolean {
@@ -693,15 +753,24 @@ export class MockCoordinator {
   /** The admission message (PROTOCOL.md, "admission"): a seat and a direct token, or for a late viewer the broadcast alone. */
   private admissionFor(c: Client): Record<string, unknown> {
     const expires = this.now() + 600_000;
-    const unseated = c.late || !c.verified;
+    const unseated = c.late || !c.verified || (this.seats !== null && c.seat === null);
+    const movable = unseated && c.verified && c.browser !== null && this.seated().some((x) => x.browser === c.browser);
+    const reason = !c.verified
+      ? "One check first, then the live video."
+      : c.late
+        ? "All 500 places for live video are taken."
+        : c.moved
+          ? "You moved the live video to another tab."
+          : `${this.seats} pages on your network are showing live video, the most one network may have.${movable ? " One of them is another tab of yours." : ""}`;
     return {
       type: "admission",
       seat: unseated ? null : `mock-seat-${c.viewer}`,
       locked: unseated,
-      reason: !c.verified ? "One check first, then the direct streams." : c.late ? "Direct streams are full." : null,
+      reason: unseated ? reason : null,
       direct: unseated ? null : { value: `v1.${Math.floor(expires / 1000)}.${c.viewer}.mock`, expires_at: expires },
       broadcast: this.broadcast ? { value: this.playbackUrl(this.broadcast.url), expires_at: expires } : null,
       seat_free: false,
+      movable,
       capacity: null,
       verify: !c.verified,
     };
@@ -1845,6 +1914,13 @@ export class MockCoordinator {
           this.broadcast = typeof b["url"] === "string" ? { url: b["url"], late: b["late"] === true } : null;
           // Connected pages hear of it at once; each keeps the admission it connected with.
           for (const c of this.clients) this.sendTo(c, this.admissionFor(c));
+          return { ok: true };
+        });
+        return;
+      case "/mock/seats":
+        body((b) => {
+          // For pages that connect from here on. Null: everyone is seated again.
+          this.seats = typeof b["seats"] === "number" ? b["seats"] : null;
           return { ok: true };
         });
         return;

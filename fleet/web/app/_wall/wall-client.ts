@@ -28,6 +28,7 @@ import {
   reduce,
   seatMessage,
   shouldPing,
+  takeSeatMessage,
   type ClientEvent,
   type ClientState,
   type DrawPlan,
@@ -62,6 +63,25 @@ function saveSeat(seat: string | null): void {
     else window.sessionStorage.setItem(SEAT_KEY, seat);
   } catch {
     // Not kept: a reconnect is admitted afresh.
+  }
+}
+
+/**
+ * A random id every tab of this browser reads from localStorage, made on first use. With it the
+ * coordinator moves the live video between two tabs of one person, and never takes it from
+ * someone else behind the same address. Null without storage: nothing can be moved.
+ */
+const BROWSER_KEY = "fleet-wall.browser";
+
+function browserId(): string | null {
+  try {
+    const kept = window.localStorage.getItem(BROWSER_KEY);
+    if (kept !== null) return kept;
+    window.localStorage.setItem(BROWSER_KEY, newId());
+    // Read back, and read again at every connect: another tab may have stored its own meanwhile.
+    return window.localStorage.getItem(BROWSER_KEY);
+  } catch {
+    return null;
   }
 }
 
@@ -146,17 +166,25 @@ export class WallClient {
 
   /**
    * `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility.
-   * `link`: how its streams' budget follows the link.
+   * `link`: how its streams' budget follows the link. `waits`: this page has no broadcast, so the
+   * coordinator seats it as soon as there is room.
    */
-  constructor(url: string, probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles, directUrl: string | null = null, minecraft = false, link: LinkPolicy = WALL_LINK) {
+  constructor(
+    url: string,
+    probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles,
+    directUrl: string | null = null,
+    { minecraft = false, link = WALL_LINK, waits = false }: { minecraft?: boolean; link?: LinkPolicy; waits?: boolean } = {},
+  ) {
     this.link = new LinkBudget(link);
     this.linkBudgetBps = this.link.budgetBps;
     this.urls = directUrl === null ? [url] : [directUrl, url];
     this.probeTiles = probeTiles;
     this.minecraft = minecraft;
+    this.waits = waits;
   }
 
   private readonly minecraft: boolean;
+  private readonly waits: boolean;
 
   /** The visibility message: a page that shows Minecraft mode says so, and only then (an older coordinator ignores it). */
   private visibilityText(): string {
@@ -326,6 +354,11 @@ export class WallClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(playbackMessage());
   }
 
+  /** Show the live video in this tab: a free place, or the one another tab of this browser holds. */
+  takeSeat(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(takeSeatMessage());
+  }
+
   /** Tell the coordinator whether this tab is visible (also sent on every connect). */
   setVisible(visible: boolean): void {
     this.visible = visible;
@@ -378,7 +411,7 @@ export class WallClient {
       this.attempt = 0;
       this.live = { index: this.live.index, failedInRow: 0 };
       this.dispatch({ type: "socket", status: "open", at: now() });
-      ws.send(seatMessage(savedSeat(), this.opened));
+      ws.send(seatMessage(savedSeat(), this.opened, browserId(), this.waits));
       this.opened = true;
       ws.send(this.visibilityText());
       for (const intent of intentsToResend(this.state)) ws.send(JSON.stringify(intent));

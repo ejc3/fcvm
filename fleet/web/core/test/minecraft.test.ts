@@ -325,7 +325,7 @@ describe("the view socket's first message", () => {
   it("is the admission's direct token; with no admission at all the coordinator's viewer; nothing for a late viewer", () => {
     expect(JSON.parse(viewFirstMessage(stateWith(minecraftOf(1)))!)).toEqual({ admit: TOKEN });
     expect(JSON.parse(viewFirstMessage(stateWith(minecraftOf(1), "v-4", null))!)).toEqual({ viewer: "v-4" });
-    const late = stateWith(minecraftOf(1), "v-4", { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false });
+    const late = stateWith(minecraftOf(1), "v-4", { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false });
     expect(viewFirstMessage(late)).toBeNull();
     expect(viewFirstMessage(initialState())).toBeNull();
   });
@@ -506,9 +506,13 @@ describe("a server's words", () => {
     expect(v.cards[0]!.socket).toEqual({ url: "wss://mc-1.example.test/view", first: JSON.stringify({ admit: TOKEN }), key: "wss://mc-1.example.test/view#3" });
     const next = viewOf(with1(minecraftOf(2), 0, { generation: 4 }));
     expect(next.cards[0]!.socket!.key).not.toBe(v.cards[0]!.socket!.key);
-    const none = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false })));
+    const none = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false })));
     expect(none.cards.every((c) => c.socket === null)).toBe(true);
-    expect(none.banner).toMatch(/only to viewers with a direct seat/);
+    expect(none.banner).toBeNull();
+    expect(none.noVideo).toEqual({ text: "All 500 places for live video are taken. It starts here by itself as soon as there is room.", button: null });
+    // hidden for HIDDEN_PAUSE_MS: the coordinator gives this tab's seat away, so it holds no socket
+    const s = stateWith(minecraftOf(2));
+    expect(minecraftView(input({ ...s, ui: { ...s.ui, suspended: true } })).cards.every((c) => c.socket === null)).toBe(true);
   });
 
   it("opens each socket over the family the page's probe chose, and none before it has", () => {
@@ -528,7 +532,7 @@ describe("a server's words", () => {
     // The probe tries the Minecraft servers' own sockets: without them it never settles.
     const page = readFileSync(new URL("../../app/_wall/Minecraft.tsx", import.meta.url), "utf8");
     // the family is probed over the servers' view sockets, and the page asks for the servers' status rows
-    expect(page).toMatch(/new WallClient\(coordUrl, \(st\) => st\.minecraft\?\.tiles \?\? \[\], directUrl, true\)/);
+    expect(page).toMatch(/new WallClient\(coordUrl, \(st\) => st\.minecraft\?\.tiles \?\? \[\], directUrl, \{ minecraft: true, waits: true \}\)/);
   });
 });
 
@@ -735,11 +739,11 @@ describe("a tile whose view is not coming in", () => {
     m.tiles[0]!.frame_url = null;
     const c = viewOf(m, { live: {} }).cards[0]!;
     expect([c.socket, c.stream, c.streamFailed]).toEqual([null, "mc-1 has no IPv6 address yet.", false]);
-    // no direct seat: the banner says so, and the tile does not blame the network
-    const locked = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false }), { live: {} })).cards[0]!;
+    // no live video: the card says why, and the tile does not blame the network
+    const locked = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false }), { live: {} })).cards[0]!;
     expect(locked.socket).toBeNull();
     expect(locked.streamFailed).toBe(false);
-    expect(locked.stream).not.toMatch(/address/);
+    expect(locked.stream).toBe("No live video in this tab.");
   });
 
   it("cannot be taken over while this page is not connected to it: the turn would run with nothing to drive", () => {

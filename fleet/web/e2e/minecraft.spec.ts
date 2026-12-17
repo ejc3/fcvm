@@ -1365,3 +1365,72 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
   });
 });
+
+/** How many of the page's servers show their world. */
+const worlds = async (page: Page) => Object.values(await tilesNow(page)).filter((t) => t.open && t.worldSeq !== null).length;
+
+test("three tabs, two places: the third says why it is dark, and one press moves the live video there from the visitor's own tab", async ({ browser }) => {
+  await admin("/mock/seats", { seats: 2 });
+  const mine = await browser.newContext({ viewport: { width: 1024, height: 640 } });
+  const colleague = await browser.newContext({ viewport: { width: 1024, height: 640 } });
+  try {
+    const other = await colleague.newPage();
+    await openMinecraft(other);
+    const first = await mine.newPage();
+    await openMinecraft(first);
+    const third = await mine.newPage();
+    await third.goto("/?mode=minecraft&debug=1");
+    await expect(third.getByTestId("no-video")).toContainText("2 pages on your network are showing live video, the most one network may have. One of them is another tab of yours.");
+    await expect(third.getByTestId("mc-stream-mc-1")).toHaveText("No live video in this tab.");
+    expect(await third.locator("body").innerText()).not.toMatch(/\bseat/i);
+    // someone else behind the same address, with no tab of their own to take from, is offered no button
+    const stranger = await (await browser.newContext()).newPage();
+    await stranger.goto("/?mode=minecraft&debug=1");
+    await expect(stranger.getByTestId("no-video")).toContainText("It starts here by itself as soon as there is room.");
+    await expect(stranger.getByTestId("watch-here")).toHaveCount(0);
+    await stranger.context().close();
+
+    await third.getByRole("button", { name: "Watch here instead" }).click();
+    await expect.poll(() => worlds(third), { timeout: 20_000 }).toBe(SLOTS.length);
+    await expect(third.getByTestId("no-video")).toHaveCount(0);
+    await expect(first.getByTestId("no-video")).toContainText("You moved the live video to another tab.");
+    await expect(first.getByTestId("no-video")).not.toContainText("One of them");
+    await expect.poll(() => worlds(first)).toBe(0);
+    expect(await worlds(other), "the colleague keeps watching").toBe(SLOTS.length);
+    // and back
+    await first.getByTestId("watch-here").click();
+    await expect.poll(() => worlds(first), { timeout: 20_000 }).toBe(SLOTS.length);
+    await expect(third.getByTestId("watch-here")).toBeVisible();
+    expect(await worlds(other)).toBe(SLOTS.length);
+  } finally {
+    await mine.close();
+    await colleague.close();
+    await admin("/mock/seats", { seats: null });
+  }
+});
+
+test("a hidden tab gives its place back, and the tab that waits for it starts by itself", async ({ context }) => {
+  await admin("/mock/seats", { seats: 1 });
+  try {
+    const first = await context.newPage();
+    // headless pages are always visible: this one says what the test sets
+    await first.addInitScript(() => {
+      let state: DocumentVisibilityState = "visible";
+      Object.defineProperty(document, "visibilityState", { get: () => state });
+      (window as unknown as { __show(on: boolean): void }).__show = (on) => {
+        state = on ? "visible" : "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+    });
+    const show = (on: boolean) => first.evaluate((v) => (window as unknown as { __show(on: boolean): void }).__show(v), on);
+    await openMinecraft(first);
+    const second = await context.newPage();
+    await second.goto("/?mode=minecraft&debug=1");
+    await expect(second.getByTestId("no-video")).toBeVisible();
+    await show(false);
+    await expect.poll(() => worlds(second), { timeout: 20_000 }).toBe(SLOTS.length);
+    await expect(second.getByTestId("no-video")).toHaveCount(0);
+  } finally {
+    await admin("/mock/seats", { seats: null });
+  }
+});

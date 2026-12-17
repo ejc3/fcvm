@@ -1,6 +1,7 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseServerMsg, ProtocolError } from "../protocol.ts";
-import { CLAIM_DROPPED, HIDDEN_PAUSE_MS, initialState, intentsToResend, makeIntent, reduce, cameraTargets, streamsSuspended, type ClientState } from "../store.ts";
+import { CLAIM_DROPPED, HIDDEN_CHECK_MS, HIDDEN_PAUSE_MS, initialState, intentsToResend, makeIntent, reduce, cameraTargets, streamsSuspended, type ClientState } from "../store.ts";
 import { EPOCH, fleet, snapshotText } from "./fixtures.ts";
 import { wallView } from "../view.ts";
 
@@ -414,7 +415,10 @@ describe("the coordinator's documented snapshot (fleet/PROTOCOL.md)", () => {
 
 describe("a hidden tab", () => {
   it("closes the streams after five minutes hidden, judged from when it was hidden", () => {
-    expect(HIDDEN_PAUSE_MS).toBe(300_000);
+    // The streams close before the coordinator gives a hidden tab's seat to someone else.
+    const rust = readFileSync("../../src/fleet/coord/admission.rs", "utf8");
+    const grace = Number(/SEAT_GRACE: Duration = Duration::from_secs\((\d+)\)/.exec(rust)![1]) * 1000;
+    expect(HIDDEN_PAUSE_MS + HIDDEN_CHECK_MS).toBeLessThan(grace);
     const hidden = EPOCH;
     expect(streamsSuspended(null, EPOCH + 10 * HIDDEN_PAUSE_MS)).toBe(false);
     expect(streamsSuspended(hidden, hidden + HIDDEN_PAUSE_MS - 1)).toBe(false);
@@ -445,10 +449,11 @@ describe("admission", () => {
         type: "admission",
         seat: null,
         locked: true,
-        reason: "Direct streams are full.",
+        reason: "All 500 places for live video are taken.",
         direct: null,
         broadcast: { value: "https://playback.example/c.m3u8?token=x", expires_at: 2 },
         seat_free: false,
+        movable: false,
         capacity: 500,
       }),
     );
@@ -456,10 +461,11 @@ describe("admission", () => {
     expect(s.admission).toEqual({
       seat: null,
       locked: true,
-      reason: "Direct streams are full.",
+      reason: "All 500 places for live video are taken.",
       direct: null,
       broadcast: { value: "https://playback.example/c.m3u8?token=x", expires_at: 2 },
       seat_free: false,
+      movable: false,
       capacity: 500,
       verify: false,
     });

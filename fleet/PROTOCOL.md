@@ -45,36 +45,54 @@ key when the connection must `verify` before it is a viewer (`null` when it need
 {"type": "admission", "seat": "<ticket>", "locked": false, "reason": null,
  "direct": {"value": "v1.1761135000.v-17.<mac>", "expires_at": 1761135000000},
  "broadcast": {"value": "https://<playback host>/<channel>.m3u8?token=<jwt>", "expires_at": 1761134760000},
- "seat_free": false, "capacity": 500, "verify": false}
+ "seat_free": false, "movable": false, "capacity": 500, "verify": false}
 ```
 
 `verify` is true while the connection has not passed Turnstile: it then has no `seat` and no
-`direct` token, `locked` is true, `reason` is "One check first, then the direct streams.", and
+`direct` token, `locked` is true, `reason` is "One check first, then the live video.", and
 it watches the broadcast when the fleet runs one (asleep, the page shows the wake reel). Once
 it passes, a new `admission` follows its `verified` and admits it as below.
 
-Second on every connection, then again every 5 minutes with fresh tokens, and to a late
-viewer whenever `seat_free` changes (docs/fleet/ARCHITECTURE.md, "Broadcast mode"). A
+Second on every connection, then again every 5 minutes with fresh tokens, and whenever the
+connection gets a seat, loses it, or what a late page is told changes
+(docs/fleet/ARCHITECTURE.md, "Broadcast mode"). A
 connection admitted while fewer than `capacity` seats are held gets a `seat` ticket and a
 `direct` token, which every frame socket it opens sends as its first message
 (`{"admit": "<value>"}`, renderer `GET /frames`); the renderers and aggregators require it
-with or without a broadcast (without one every connection is seated); one admitted
-with every seat held is late: `locked`, `seat` and `direct` null, `reason` the sentence the
-page shows, and `seat_free` true once a new connection would be seated (the page offers a
-reload; a late connection is never promoted). One client (as counted for the limits below)
-holds at most 2 seats: its further connections are admitted like late ones, with `reason`
-"Your network already has 2 direct streams open, so this page watches the broadcast." and
-`seat_free` always false, since a reload would not seat them while its seats are held. The
-limit is checked before the capacity, and a late connection's `seat_free` is true only when a
-seat is free and its client holds fewer than 2. This
-applies only while `capacity` is set (there is a broadcast to watch). A page sends `{"type": "seat", "ticket":
-"<ticket>", "returning": false}` (`null` without one) as its first message, so one that reconnects keeps its seat
-if the ticket's connection closed less than 60 s before. `returning` is true when the page
-had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
+with or without a broadcast (without one every connection is seated). One admitted
+with every seat held is late: `locked`, `seat` and `direct` null, and `reason` the sentence the
+page shows ("All 500 places for live video are taken."). One client (as counted for the limits
+below) holds at most a tenth of the seats, and never fewer than 2: 50 of 500, so that an office
+or a carrier's address is served and still ten addresses are needed to take them all. Its
+further connections are late too, with `reason` "50 pages on your network are showing live
+video, the most one network may have." When `movable`, the sentence "One of them is another tab
+of yours." follows. The client's limit is checked before the capacity. Both
+apply only while `capacity` is set (there is a broadcast to watch). `seat_free` is true once a
+new connection of this page would be seated (the wall offers a reload), and `movable` while
+another tab of the same browser holds a seat.
+
+A page sends `{"type": "seat", "ticket": "<ticket>", "returning": false, "browser": "<id>",
+"waits": false}` as its first message (`ticket` null without one), so one that reconnects keeps
+its seat if the ticket's connection closed less than 60 s before. `returning` is true when the
+page had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
 first message with a ticket or `returning` true is a reconnect, not an arrival
 (`fleet.power`); the viewer joins once the first message is read. The coordinator waits up to 2 s for
 that first message; any other first message is admitted without a ticket and handled as
-usual. A ticket is never read from the URL, which proxies and access logs keep. `broadcast` is the playback URL (signed for a private channel, bound to the page's
+usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything else counts as
+none) that every tab of one browser reads from its localStorage; it says which seats are one
+person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
+broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
+as there is room, without a reload.
+
+A seat is given up in three ways. A page that reports `visibility` false gives its seat back as
+a closed one does: it is held for the page for 60 s, then anyone's, and the page is admitted
+again when it reports true. A seat no visible page holds goes at once to a page of the same
+`browser` that would otherwise be late. And `{"type": "take_seat"}` ("Watch here instead" on the
+page) seats this connection: a free seat, or the one its `browser` has held longest in another
+tab, whose page gets an `admission` with `reason` "You moved the live video to another tab." A
+seat of another browser is never moved, whatever its address.
+
+A ticket is never read from the URL, which proxies and access logs keep. `broadcast` is the playback URL (signed for a private channel, bound to the page's
 `Origin`), null without a broadcast or, on a private channel, for a
 connection that sent no `Origin`. A private channel's token starts one playback: it carries
 `aws:single-use-uuid` (a new UUID in every token, so IVS refuses it once it has fetched the
@@ -182,13 +200,15 @@ A message the coordinator could not read; nothing was applied.
 {"type": "intent", "id": "<client uuid>", "name": "nudge", "args": {"target": "coast"}}
 {"type": "ping", "client_unix_ms": 1761134400100.5}
 {"type": "playback"}
+{"type": "take_seat"}
 ```
 
-`playback` asks for a fresh `admission` (a new single-use playback token, see `admission`).
+`take_seat` asks for the live video in this tab (see `admission`). `playback` asks for a fresh `admission` (a new single-use playback token, see `admission`).
 
 `visibility` says whether the page is visible. A connection counts as an active viewer
-until it reports `visible: false` (the page sends that when its tab has been hidden long
-enough to pause its streams) and again once it reports `true`.
+until it reports `visible: false` (the page sends that when its tab is hidden) and again once it
+reports `true`. A hidden page also gives its seat back (see `admission`), and closes its streams
+after 45 s, before the seat can go to someone else.
 
 **Turnstile.** With Turnstile configured (`hello.turnstile` is the site key), a connection
 is not a viewer until it has sent a token that Cloudflare's siteverify accepts (the answer is
@@ -1149,9 +1169,8 @@ restores what it can and releases what was bound to the old process:
   the coordinator's own (`Origin` naming the request's `Host`) nor one given with
   `--allowed-origin`. A request without `Origin` (not a browser) is served.
 - `/live` refuses a socket with `503` (`Retry-After: 30`, body `too many connections from this
-  network` or `the coordinator is full`) while its client holds 8 open sockets if it is an
-  IPv6 /64 (one subscriber) or 64 if it is an IPv4 address (carrier-grade NAT puts many
-  subscribers behind one), or the coordinator holds 5,000 in all (about its memory's worth at
+  network` or `the coordinator is full`) while its client holds 64 open sockets (an IPv4 address
+  under carrier-grade NAT and an office's IPv6 /64 are both many people), or the coordinator holds 5,000 in all (about its memory's worth at
   about 160 KB a socket, docs/fleet/ARCHITECTURE.md), which is what bounds memory. A page
   holds one. The
   page does not read the status: a browser's WebSocket reports a refused handshake as a failed
