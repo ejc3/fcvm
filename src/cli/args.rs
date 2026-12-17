@@ -2447,6 +2447,17 @@ pub struct SnapshotRunArgs {
     #[arg(long)]
     pub no_dirty_tracking: bool,
 
+    /// Run the VM on the snapshot's own disk file, and leave the snapshot the copy. Reads
+    /// then find what is already in this host's memory of that file, which after a
+    /// `snapshot import` is the whole disk; a copy starts with nothing in memory. For a host
+    /// that restores a snapshot once: a later restore gets the file that is not in memory.
+    /// The VM keeps a copy, with a warning, while another command uses the snapshot, when
+    /// another user owns the disk, or where the store cannot exchange the two files (btrfs
+    /// with the snapshot in a subvolume of its own, where fcvm puts it when it can; overlayfs
+    /// has none).
+    #[arg(long, conflicts_with = "pid")]
+    pub take_cached_disk: bool,
+
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
     /// enters before it starts anything (see `FCVM_CGROUP_PARENT`). Guest memory is then
     /// never swapped; under pressure the kernel evicts file cache instead. Needs root, or an
@@ -3353,6 +3364,26 @@ mod tests {
             panic!("expected `snapshot run` command");
         };
         *run
+    }
+
+    /// A clone of a memory server shares the snapshot with the server, which holds its lock
+    /// for as long as it runs, so the disk could never be taken.
+    #[test]
+    fn take_cached_disk_is_off_and_not_for_a_served_clone() {
+        assert!(!parse_snapshot_run(&[]).take_cached_disk);
+        assert!(parse_snapshot_run(&["--take-cached-disk"]).take_cached_disk);
+        let served = [
+            "fcvm",
+            "snapshot",
+            "run",
+            "--pid",
+            "42",
+            "--take-cached-disk",
+        ];
+        assert_eq!(
+            Cli::try_parse_from(served).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     #[test]

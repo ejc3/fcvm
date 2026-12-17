@@ -1208,6 +1208,7 @@ fn snapshot_restore_args(
         // limit may be another run's.
         host_loopback_ports: args.host_loopback_ports.clone(),
         exec: None,
+        take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
         no_swap: args.no_swap,
         confine: args.confine,
