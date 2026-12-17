@@ -2147,12 +2147,31 @@ pub(crate) fn tap_queue_needs_its_capability(
     Ok(())
 }
 
-/// Refuse the snapshot of a VM whose root disk `disk_path` is still arriving, or whose disk
-/// reads are recorded.
+/// Refuse the snapshot of a VM while a disk beside its root disk `disk_path`, or that one, is
+/// still arriving, and that of a VM whose disk reads are recorded.
 pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
     let disks = disk_path.parent().context("a disk path has a directory")?;
     crate::storage::disk_reads::ensure_not_recorded(disks)?;
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    crate::storage::arrival::ensure_all_whole(disks, "snapshot its VM")
+}
+
+/// Take the snapshot's disk at `source` for the clone, to `dest`, if it is still arriving, as
+/// `create_cow_disk` takes the root disk. Whether it did. What is at `dest` then is a copy that
+/// a btrfs snapshot of the disks' directory made, and nobody fills it.
+fn take_arriving_disk(source: &Path, dest: &Path) -> Result<bool> {
+    use crate::storage::arrival;
+    if !arrival::is_incomplete(source)? {
+        return Ok(false);
+    }
+    arrival::discard_incomplete(dest)?;
+    arrival::take(source, dest, |from, to| std::fs::rename(from, to)).with_context(|| {
+        format!(
+            "taking the arriving disk {} (another clone may have taken it)",
+            source.display()
+        )
+    })?;
+    Ok(true)
 }
 
 /// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
@@ -2162,9 +2181,20 @@ fn arriving_disk_needs_a_vmm_that_waits(
     image_disk: Option<&Path>,
     waits: bool,
 ) -> Result<()> {
-    for disk in std::iter::once(disk).chain(image_disk) {
-        anyhow::ensure!(
-            waits || !crate::storage::arrival::is_incomplete(disk)?,
+    if waits {
+        return Ok(());
+    }
+    let disks = disk
+        .parent()
+        .context("the snapshot's disk has no directory")?;
+    let mut arriving = crate::storage::arrival::incomplete_in(disks)?;
+    if let Some(image) = image_disk {
+        if crate::storage::arrival::is_incomplete(image)? {
+            arriving.push(image.to_path_buf());
+        }
+    }
+    if let Some(disk) = arriving.first() {
+        bail!(
             "the disk {} is still arriving, and only a Firecracker whose --version says \
              disk-arrival waits for what has not arrived",
             disk.display()
@@ -3304,14 +3334,17 @@ enum LoadOverrides {
     Everything,
 }
 
-/// Refuse to record the disk reads of a clone of a snapshot with the root disk `root` and the
-/// image disk `image` while one of them is still arriving. A disk has one table, and that of the
+/// Refuse to record the disk reads of a clone of a snapshot with the root disk `root`, the disks
+/// beside it and the image disk `image` while one of them is still arriving. A disk has one table, and that of the
 /// recording would say that a piece is there which has not come. This comes before the clone is
 /// made, because a clone takes an arriving disk out of its snapshot.
 fn ensure_disk_reads_can_be_recorded(root: &Path, image: Option<&Path>) -> Result<()> {
-    std::iter::once(root).chain(image).try_for_each(|disk| {
-        crate::storage::arrival::ensure_whole(disk, "record the disk reads of its VM")
-    })
+    let act = "record the disk reads of its VM";
+    std::iter::once(root)
+        .chain(image)
+        .try_for_each(|disk| crate::storage::arrival::ensure_whole(disk, act))?;
+    let disks = root.parent().context("a disk path has a directory")?;
+    crate::storage::arrival::ensure_all_whole(disks, act)
 }
 
 /// Start to record what the clone uses of its disks (`storage::disk_reads`): the root disk and
@@ -4813,6 +4846,9 @@ async fn prepare_clone_substrate(
             for extra_disk in &restore_config.extra_disks {
                 let source = snap_disk_dir.join(&extra_disk.filename);
                 let dest = vm_dir.join(&extra_disk.filename);
+                if take_arriving_disk(&source, &dest)? {
+                    continue;
+                }
                 if tokio::fs::try_exists(&dest).await.with_context(|| {
                     format!("checking the clone's extra disk {}", extra_disk.filename)
                 })? {
@@ -16402,8 +16438,11 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     #[test]
     fn a_restore_on_an_arriving_disk_needs_a_vmm_that_waits() {
         let dir = tempfile::tempdir().unwrap();
-        let (root, image) = (dir.path().join("disk.raw"), dir.path().join("image"));
-        for arriving in [&root, &image] {
+        let disks = dir.path().join("disk");
+        std::fs::create_dir(&disks).unwrap();
+        let (root, image) = (disks.join("disk.raw"), dir.path().join("image"));
+        let small = disks.join("disk-dir-0.raw");
+        for arriving in [&root, &small, &image] {
             arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false).unwrap();
             let table = crate::storage::arrival::table_of(arriving);
             std::fs::write(&table, "table").unwrap();
@@ -16425,6 +16464,51 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             let taken = body.find("prepare_clone_substrate(");
             assert!(asked.is_some() && asked < taken, "{restore}");
         }
+    }
+
+    /// Whoever fills the disk goes on writing to the file it has open, so the clone gets that
+    /// file, also where a copy of the disks' directory put another one.
+    #[test]
+    fn a_clone_takes_an_arriving_disk_and_leaves_a_whole_one() {
+        use crate::storage::arrival::{table_of, PRESENT};
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (source, dest) = (dir.path().join("snapshot"), dir.path().join("clone"));
+        let table = |state: u32| [4u32 << 20, state].map(u32::to_ne_bytes).concat();
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        std::fs::write(&source, "disk").unwrap();
+        std::fs::write(table_of(&source), table(PRESENT)).unwrap();
+        assert!(!take_arriving_disk(&source, &dest).unwrap());
+        assert!(source.exists() && !dest.exists());
+        for copied in [false, true] {
+            std::fs::write(&source, "disk").unwrap();
+            std::fs::write(table_of(&source), table(0)).unwrap();
+            if copied {
+                std::fs::write(&dest, "copy").unwrap();
+                std::fs::write(table_of(&dest), table(0)).unwrap();
+            }
+            let filled = (inode(&source), inode(&table_of(&source)));
+            assert!(take_arriving_disk(&source, &dest).unwrap());
+            assert_eq!((inode(&dest), inode(&table_of(&dest))), filled);
+            assert!(!source.exists() && !table_of(&source).exists());
+        }
+    }
+
+    /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
+    #[test]
+    fn a_vm_with_an_arriving_disk_beside_its_root_disk_is_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, small) = (
+            dir.path().join("rootfs.raw"),
+            dir.path().join("disk-dir-0.raw"),
+        );
+        for disk in [&root, &small] {
+            std::fs::write(disk, "disk").unwrap();
+        }
+        ensure_the_vms_disks_are_whole(&root).unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&small), [0; 8]).unwrap();
+        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        assert!(refused.to_string().contains("disk-dir-0.raw"), "{refused}");
     }
 
     #[test]
@@ -16503,11 +16587,14 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     #[test]
     fn an_image_disk_that_is_still_arriving_is_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let (root, image) = (dir.path().join("disk.raw"), dir.path().join("image.img"));
-        for file in [&root, &image] {
+        let disks = dir.path().join("disk");
+        std::fs::create_dir(&disks).unwrap();
+        let (root, image) = (disks.join("disk.raw"), dir.path().join("image.img"));
+        let small = disks.join("disk-dir-0.raw");
+        for file in [&root, &small, &image] {
             std::fs::write(file, "disk").unwrap();
         }
-        for disk in [&root, &image] {
+        for disk in [&root, &small, &image] {
             ensure_disk_reads_can_be_recorded(&root, Some(&image)).unwrap();
             let table = crate::storage::arrival::table_of(disk);
             std::fs::write(&table, [4096u32, 0].map(u32::to_ne_bytes).concat()).unwrap();

@@ -1992,18 +1992,17 @@ copied and not moved. A pmem image is, because its store names images by content
 import copies and hashes it. A `memory.bin` on btrfs is, unless it is nodatacow (`chattr +C` on
 the directory it is unpacked into), because btrfs may have compressed it.
 
-**A disk can arrive after the import.** The process that unpacks the archive into DIR may still
-be filling the root disk (`snapshot/disk/disk.raw`) and the image disk, if that is a storage image,
-when the import runs. It says so with a table beside the file, at its path with `.arriving` added:
-32-bit words in the host's byte order, the piece size and then one state per piece (0 missing,
-1 present, 2 failed, 3 missing and waited for). The process checks a piece, writes it, stores 1,
-and never writes it
-again. Firecracker's block device holds each request of the VM until the pieces it touches are
-present, so nothing overwrites what the VM wrote, and the VM reads no byte that was not checked.
-A piece that failed, or does not come within 60 s, is an I/O error in the VM: whoever fills the
-disk then has to stop the VM and start over. The process never removes a table, because by then
-its path can belong to another file. A table in which every piece is present means nothing, and
-the disk is whole. Until that moment:
+**A disk can arrive after the import.** The process that unpacks the archive into DIR may still be
+filling the snapshot's disks (`snapshot/disk/disk.raw` and those of `--disk-dir` beside it) and the
+image disk, if that is a storage image, when the import runs. It says so with a table beside the
+file, at its path with `.arriving` added: 32-bit words in the host's byte order, the piece size and
+then one state per piece (0 missing, 1 present, 2 failed, 3 missing and waited for). The process
+checks a piece, writes it, stores 1, and never writes it again. Firecracker's block device holds
+each request of the VM until the pieces it touches are present, so nothing overwrites what the VM
+wrote, and the VM reads no byte that was not checked. A piece that failed, or does not come within
+60 s, is an I/O error in the VM: whoever fills the disk then has to stop the VM and start over. The
+process never removes a table, because by then its path can belong to another file. A table in which
+every piece is present means nothing, and the disk is whole. Until that moment:
 
 - the first clone takes the disk itself, with its table, because a copy would lack what comes
   later. The snapshot has no disk for a second clone.
@@ -2034,7 +2033,7 @@ its image, so the clone opens it through a symbolic link in its own directory, a
 beside the link. An image disk that is still arriving is refused, because the table beside the link
 would hide which of its pieces are missing. `snapshot create` refuses a clone with such a link, because
 Firecracker would write the link's path into the snapshot, and any other recorded clone until every
-piece of its root disk was used, as it refuses one whose disk is arriving.
+piece of its disks was used, as it refuses one whose disks are arriving.
 
 **Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
 `snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG

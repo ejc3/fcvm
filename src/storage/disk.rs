@@ -650,8 +650,7 @@ pub(crate) fn refresh_imported_snapshot_disk_extents(
 
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
     // The shards would lack what arrives later, and the count would be wrong by then.
-    let disk = disk_dir.join(crate::storage::snapshot::SNAPSHOT_DISK_FILE);
-    if super::arrival::is_incomplete(&disk).unwrap_or(true) {
+    if !super::arrival::incomplete_in(&disk_dir).is_ok_and(|disks| disks.is_empty()) {
         return None;
     }
     let clone_limit = clone_reflink_max_extents(
