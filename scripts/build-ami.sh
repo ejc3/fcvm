@@ -445,7 +445,7 @@ apt_get install -y build-essential bc bison flex libssl-dev \
   dwarves xz-utils \
   podman uidmap passt fuse-overlayfs containernetworking-plugins \
   fuse3 libfuse3-dev libclang-dev clang musl-tools \
-  iproute2 iptables dnsmasq qemu-utils e2fsprogs parted \
+  iproute2 iptables dnsmasq qemu-utils e2fsprogs squashfs-tools parted \
   skopeo busybox-static cpio zstd autoconf automake libtool \
   nfs-kernel-server libseccomp-dev python3 util-linux
 

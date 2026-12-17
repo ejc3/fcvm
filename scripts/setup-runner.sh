@@ -69,7 +69,7 @@ apt-get update
 apt-get install -y curl wget git jq build-essential \
   podman uidmap passt fuse-overlayfs containernetworking-plugins \
   fuse3 libfuse3-dev libclang-dev clang musl-tools \
-  iproute2 iptables dnsmasq qemu-utils e2fsprogs parted \
+  iproute2 iptables dnsmasq qemu-utils e2fsprogs squashfs-tools parted \
   skopeo busybox-static cpio zstd autoconf automake libtool libseccomp-dev python3 util-linux
 
 # Node.js 22.x
