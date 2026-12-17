@@ -4447,7 +4447,9 @@ async fn cmd_snapshot_run_inner(
     let boot_inputs = super::podman::GuestBootInputs::resolve(
         snapshot_config.metadata.source_dns_override(),
         &runtime_config,
-    );
+        network_mode,
+    )
+    .await;
     let resolvers = restore_resolvers(
         network_mode,
         snapshot_config.metadata.source_dns_override(),
@@ -6101,6 +6103,13 @@ async fn cmd_snapshot_run_inner(
                         let reboot_plan = if !gpus.is_empty() {
                             None
                         } else {
+                            // The host's name servers of now, not of the restore.
+                            let boot_inputs = super::podman::GuestBootInputs::resolve(
+                                snapshot_config.metadata.source_dns_override(),
+                                &runtime_config,
+                                network_mode,
+                            )
+                            .await;
                             match build_clone_reboot_plan(
                                 &snapshot_config.metadata,
                                 &port_mappings,
@@ -6118,7 +6127,7 @@ async fn cmd_snapshot_run_inner(
                                 &clone_vsock_base,
                                 // The clone's own mode, which may be its run's override.
                                 vm_state.config.guest_thp.clone(),
-                                boot_inputs.clone(),
+                                boot_inputs,
                             )
                             .await
                             {
@@ -8393,6 +8402,18 @@ mod tests {
         let round: crate::storage::SnapshotConfig =
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         restorable_thp_mode(&never, round.metadata.guest_thp_restore, "new").unwrap();
+    }
+
+    /// A clone can run for days before it reboots, and its host's name servers can change
+    /// meanwhile. The reboot reads them again instead of using those of the restore. Pinned
+    /// at the source, because the reboot path launches a VMM.
+    #[test]
+    fn a_rebooted_clone_is_given_the_name_servers_its_host_has_then() {
+        let source = include_str!("snapshot.rs");
+        let plan = source.find("let reboot_plan = if").unwrap();
+        let end = source.find("match build_clone_reboot_plan(").unwrap();
+        let before = &source[plan..end];
+        assert!(before.contains("GuestBootInputs::resolve("), "{before}");
     }
 
     /// A clone that reboots in place cold-boots this fcvm's fc-agent in the clone's own

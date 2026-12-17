@@ -208,7 +208,7 @@ pub struct FirecrackerConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_search: Vec<String>,
     /// The resolvers and search domains the guest is given when a server of
-    /// `host_dns` did not answer this launch. Not in the key: a restore gives its
+    /// `host_dns` did not answer this launch or is out of its reach. Not in the key: a restore gives its
     /// guest the servers that answer then (`GuestBootInputs::answering`).
     #[serde(skip)]
     pub given_dns: Option<crate::network::ResolverGroup>,

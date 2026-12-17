@@ -1365,11 +1365,11 @@ pub(crate) struct GuestBootInputs {
     /// resolver that was selected (CWE-200). Grouped, a narrowing cannot drop
     /// a server without dropping its domains.
     pub dns: Vec<crate::network::ResolverGroup>,
-    /// The servers of `dns` that did not answer this launch, which the guest is not
-    /// given (`answering`). They stay in `dns` and so in the snapshot key: a restore
+    /// The servers of `dns` that did not answer this launch or that the guest cannot
+    /// reach. The guest is not given them (`answering`). They stay in `dns` and so in the snapshot key: a restore
     /// gives its guest the servers that answer then, and one late answer must not
     /// make another snapshot.
-    pub silent_dns: Vec<String>,
+    pub withheld_dns: Vec<String>,
     pub fuse_readers: Option<String>,
     pub fuse_trace_rate: Option<String>,
     pub fuse_max_write: Option<String>,
@@ -1384,17 +1384,49 @@ impl GuestBootInputs {
     /// emitted (neither the nameservers nor the search list), and hashing the
     /// host state anyway would only fragment cache keys between hosts whose
     /// guests boot identically.
-    pub(crate) fn resolve(
+    pub(crate) async fn resolve(
         dns_override: Option<&str>,
         runtime_config: &crate::commands::common::RuntimeConfig,
+        network_mode: crate::firecracker::FcNetworkMode,
     ) -> Self {
         // Read each resolv.conf source once and derive both the nameservers and
         // the search domains from that one snapshot: two reads could disagree
         // mid-launch, and the key hashes what this launch saw (#821).
         let sources = crate::network::RESOLV_CONF_SOURCES.map(crate::network::ResolvSource::read);
         let mut inputs = Self::from_sources(dns_override, &sources, runtime_config);
-        inputs.silent_dns = crate::network::silent_nameservers(&inputs.host_dns());
-        inputs
+        // Off the runtime's thread: it waits for the servers' answers.
+        tokio::task::spawn_blocking(move || {
+            inputs.withhold_dns(network_mode, crate::network::silent_nameservers);
+            inputs
+        })
+        .await
+        .expect("asking the host's name servers panicked")
+    }
+
+    /// Set `withheld_dns` for a guest of `network_mode`. `silent` says which of the servers
+    /// it is given do not answer. It is asked about those the guest can reach: a routed
+    /// guest reaches no IPv4 server and a bridged one no IPv6 server, so the quick answer
+    /// of one must not cut short the wait for a server of use. The others are withheld
+    /// too, except when the host has no server that the guest can reach.
+    pub(super) fn withhold_dns(
+        &mut self,
+        network_mode: crate::firecracker::FcNetworkMode,
+        silent: impl Fn(&[String]) -> Vec<String>,
+    ) {
+        use crate::firecracker::FcNetworkMode;
+        let (reachable, others): (Vec<_>, Vec<_>) =
+            self.host_dns()
+                .into_iter()
+                .partition(|server| match network_mode {
+                    FcNetworkMode::Bridged => server.parse::<std::net::Ipv4Addr>().is_ok(),
+                    FcNetworkMode::Routed => server.parse::<std::net::Ipv6Addr>().is_ok(),
+                    FcNetworkMode::Rootless => true,
+                });
+        self.withheld_dns = if reachable.is_empty() {
+            Vec::new()
+        } else {
+            [silent(&reachable), others].concat()
+        };
     }
 
     /// The resolution above, over a named set of sources.
@@ -1434,7 +1466,7 @@ impl GuestBootInputs {
         };
         Self {
             dns,
-            silent_dns: Vec::new(),
+            withheld_dns: Vec::new(),
             fuse_readers: runtime_config
                 .fuse_readers
                 .map(|r| r.to_string())
@@ -1459,12 +1491,12 @@ impl GuestBootInputs {
         servers
     }
 
-    /// These inputs with only the resolvers that answered, for the guest.
+    /// These inputs with only the resolvers that the guest is given.
     pub(crate) fn answering(&self) -> Self {
         let mut given = self.clone();
-        let silent = std::mem::take(&mut given.silent_dns);
+        let withheld = std::mem::take(&mut given.withheld_dns);
         for group in &mut given.dns {
-            group.servers.retain(|server| !silent.contains(server));
+            group.servers.retain(|server| !withheld.contains(server));
         }
         given.dns.retain(|group| !group.servers.is_empty());
         given
@@ -1475,7 +1507,7 @@ impl GuestBootInputs {
         &self,
         network_mode: crate::firecracker::FcNetworkMode,
     ) -> Option<crate::network::ResolverGroup> {
-        if self.silent_dns.is_empty() {
+        if self.withheld_dns.is_empty() {
             return None;
         }
         let given = self.answering().for_launch(network_mode, &[]);
@@ -2619,8 +2651,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_prefers_runtime_config_fuse_readers_and_drops_fallback_on_dns_override() {
+    #[tokio::test]
+    async fn resolve_prefers_runtime_config_fuse_readers_and_drops_fallback_on_dns_override() {
         let runtime_config = crate::commands::common::RuntimeConfig {
             firecracker_bin: None,
             firecracker_args: None,
@@ -2628,7 +2660,12 @@ mod tests {
             fuse_readers: Some(8),
             gpu_driver_image: None,
         };
-        let inputs = GuestBootInputs::resolve(Some("10.0.2.2"), &runtime_config);
+        let inputs = GuestBootInputs::resolve(
+            Some("10.0.2.2"),
+            &runtime_config,
+            crate::firecracker::FcNetworkMode::Rootless,
+        )
+        .await;
         assert_eq!(inputs.fuse_readers.as_deref(), Some("8"));
         assert!(
             inputs.host_dns().is_empty(),

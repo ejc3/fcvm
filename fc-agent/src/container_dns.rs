@@ -98,56 +98,76 @@ fn podmans_resolv_conf(config: &str, id: &str) -> Result<Option<PathBuf>> {
         .map(PathBuf::from))
 }
 
-/// Whether the container's file names the servers and search domains of a list that the
-/// guest had before this restore.
+/// Whether the container's file says what a list says that the guest had before this
+/// restore.
 fn came_from_the_guest(container: &str, guest: &GuestResolvers) -> bool {
     [&guest.before, &guest.booted]
         .into_iter()
         .flatten()
-        .any(|list| resolvers(list) == resolvers(container))
+        .any(|list| settings(list) == settings(container))
 }
 
-/// The servers and the search domains a resolv.conf names. podman writes the search line
-/// first and drops comments, so the files are not compared as text.
-fn resolvers(body: &str) -> (Vec<&str>, Vec<&str>) {
-    let (mut servers, mut search) = (Vec::new(), Vec::new());
+/// What a resolv.conf sets: the servers, the search domains and the options. podman writes
+/// the lines in an order of its own and drops comments, so the files are not compared as
+/// text.
+fn settings(body: &str) -> [Vec<&str>; 3] {
+    let (mut servers, mut search, mut options) = (Vec::new(), Vec::new(), Vec::new());
     for line in body.lines() {
         let mut words = line.split_whitespace();
         match words.next() {
             Some("nameserver") => servers.extend(words.next()),
+            // The last of these two lines is the one in force.
             Some("search") => search = words.collect(),
+            Some("domain") => search = words.take(1).collect(),
+            Some("options") => options.extend(words),
             _ => {}
         }
     }
-    (servers, search)
+    [servers, search, options]
 }
 
-/// Open `path` for reading and writing, and read it. None when it does not exist.
+/// Open `path` for reading and writing, and read it. None when there is no file that
+/// podman can have made.
 ///
 /// A container user's podman keeps these files where that user can write, and the file
 /// podman mounts can belong to a subordinate uid, so only root can write it. No symbolic
 /// link is followed anywhere in the path and only a regular file is read, so the user
-/// cannot lead the agent to another file.
+/// cannot lead the agent to another file. What else stands there is the user's own, and
+/// is left as it is: it must not keep the VM from being restored.
 fn read(path: &Path) -> Result<Option<(File, String)>> {
-    let opened = open_without_links(path);
-    let file = match opened {
+    let left = |what: &str| {
+        let path = path.display();
+        eprintln!("[fc-agent] {path} is {what} and is left as it is");
+        Ok(None)
+    };
+    let file = match open_without_links(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return left("reached through a symbolic link")
+        }
+        // A directory and a socket cannot be opened for writing.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EISDIR | libc::ENXIO)) => {
+            return left("no regular file")
+        }
         Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
     };
     let what = || format!("reading {}", path.display());
     if !file.metadata().with_context(what)?.is_file() {
-        bail!("{} is not a regular file", path.display());
+        return left("no regular file");
     }
-    let mut body = String::new();
+    let mut body = Vec::new();
     (&file)
         .take(LIMIT)
-        .read_to_string(&mut body)
+        .read_to_end(&mut body)
         .with_context(what)?;
     if body.len() as u64 == LIMIT {
-        bail!("{} is {LIMIT} bytes or more", path.display());
+        return left("too large");
     }
-    Ok(Some((file, body)))
+    match String::from_utf8(body) {
+        Ok(body) => Ok(Some((file, body))),
+        Err(_) => left("no text"),
+    }
 }
 
 fn open_without_links(path: &Path) -> std::io::Result<File> {
@@ -252,6 +272,9 @@ mod tests {
             // One of the guest's two, and the guest's two with another search domain.
             "search a.example\nnameserver 2001:db8::a\n",
             "search b.example\nnameserver 169.254.1.1\nnameserver 2001:db8::a\n",
+            // The guest's lines, and one that sets another domain or an option.
+            "search a.example\nnameserver 169.254.1.1\nnameserver 2001:db8::a\ndomain b.example\n",
+            "search a.example\nnameserver 169.254.1.1\nnameserver 2001:db8::a\noptions ndots:5\n",
         ] {
             assert_eq!(container(own, None).restored(BAKED, BAKED), own);
         }
@@ -260,21 +283,51 @@ mod tests {
         assert_eq!(mounted.restored(BAKED, BAKED), BAKED);
     }
 
+    /// The container's user can put anything where podman keeps its file. The restore goes
+    /// on, and neither that nor what a link leads to is written.
     #[test]
-    fn a_link_in_the_users_directory_is_not_followed() {
-        let container_ = container(BAKED, None);
-        let secret = container_.dir.path().join("secret");
-        std::fs::write(&secret, BAKED).unwrap();
-        std::fs::remove_file(&container_.resolv_conf).unwrap();
-        std::os::unix::fs::symlink(&secret, &container_.resolv_conf).unwrap();
-        let guest = GuestResolvers {
-            before: Some(BAKED.to_string()),
-            booted: None,
-            now: HERE.to_string(),
+    fn what_the_user_put_in_podmans_place_is_left_as_it_is() {
+        let restore = |container: &Container| {
+            let guest = GuestResolvers {
+                before: Some(BAKED.to_string()),
+                booted: None,
+                now: HERE.to_string(),
+            };
+            let root = container.dir.path().canonicalize().unwrap();
+            replace(&root, &container.id, &guest).unwrap();
         };
-        let root = container_.dir.path().canonicalize().unwrap();
-        assert!(replace(&root, &container_.id, &guest).is_err());
-        assert_eq!(std::fs::read_to_string(&secret).unwrap(), BAKED);
+        // A link to a file with the guest's own list, in place of the file and of its folder.
+        let linked = container(BAKED, None);
+        let secret = linked.dir.path().join("secret");
+        std::fs::create_dir(&secret).unwrap();
+        std::fs::write(secret.join("resolv.conf"), BAKED).unwrap();
+        std::fs::remove_file(&linked.resolv_conf).unwrap();
+        std::os::unix::fs::symlink(secret.join("resolv.conf"), &linked.resolv_conf).unwrap();
+        restore(&linked);
+        let userdata = linked.resolv_conf.parent().unwrap();
+        std::fs::remove_dir_all(userdata).unwrap();
+        std::os::unix::fs::symlink(&secret, userdata).unwrap();
+        restore(&linked);
+        let kept = std::fs::read_to_string(secret.join("resolv.conf")).unwrap();
+        assert_eq!(kept, BAKED);
+
+        let fifo = container(BAKED, None);
+        std::fs::remove_file(&fifo.resolv_conf).unwrap();
+        nix::unistd::mkfifo(&fifo.resolv_conf, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        restore(&fifo);
+
+        let directory = container(BAKED, None);
+        std::fs::remove_file(&directory.resolv_conf).unwrap();
+        std::fs::create_dir(&directory.resolv_conf).unwrap();
+        restore(&directory);
+
+        let binary = container(BAKED, None);
+        std::fs::write(&binary.resolv_conf, b"nameserver \xff\n").unwrap();
+        restore(&binary);
+        assert_eq!(
+            std::fs::read(&binary.resolv_conf).unwrap(),
+            b"nameserver \xff\n"
+        );
     }
 
     #[test]

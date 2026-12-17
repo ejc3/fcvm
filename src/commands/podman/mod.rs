@@ -2120,7 +2120,8 @@ async fn prepare_vm_for_lifecycle(
     // key (via fc_config or the fallback launch config) and the bridged
     // network's guest DNS below, so the hashed value and the guest-visible
     // value cannot diverge on a mid-launch resolv.conf change (#863).
-    let boot_inputs = GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config);
+    let boot_inputs =
+        GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config, args.network.into()).await;
     let given_inputs = boot_inputs.answering();
 
     // What VMs of processes killed without teardown left on the host goes first.
@@ -6512,7 +6513,7 @@ mod tests {
             )
         };
         let one_silent = || GuestBootInputs {
-            silent_dns: vec!["169.254.1.1".to_string()],
+            withheld_dns: vec!["169.254.1.1".to_string()],
             ..all()
         };
         assert_eq!(boot_inputs_key(all()), boot_inputs_key(one_silent()));
@@ -6536,6 +6537,33 @@ mod tests {
                 "2001:db8::a"
             );
         }
+    }
+
+    /// A routed guest reaches no IPv4 server and a bridged one no IPv6 server. The quick
+    /// answer of one does not take a server of use from the guest, and none is given to
+    /// it in the place of one.
+    #[test]
+    fn a_guest_is_given_the_name_servers_its_network_mode_reaches() {
+        // The first server asked is so quick that the others count as silent.
+        let given = |network: NetworkMode, servers: &[&str]| {
+            let mut inputs = resolvers(servers, &["a.example"]);
+            inputs.withhold_dns(network.into(), |asked| {
+                asked.iter().skip(1).cloned().collect()
+            });
+            inputs.answering().host_dns()
+        };
+        let (v4, v6) = (["192.0.2.1", "192.0.2.2"], ["2001:db8::a", "2001:db8::b"]);
+        let mixed = [v4[0], v6[0], v4[1], v6[1]];
+        assert_eq!(given(NetworkMode::Bridged, &mixed), [v4[0]]);
+        assert_eq!(given(NetworkMode::Routed, &mixed), [v6[0]]);
+        assert_eq!(given(NetworkMode::Rootless, &mixed), [v4[0]]);
+        // The first IPv4 server is silent: not the IPv6 one after it.
+        let mut inputs = resolvers(&mixed, &["a.example"]);
+        inputs.withhold_dns(NetworkMode::Bridged.into(), |_| vec![v4[0].to_string()]);
+        assert_eq!(inputs.answering().host_dns(), [v4[1]]);
+        // No server of use: the list stays, and routed mode looks for another one.
+        assert_eq!(given(NetworkMode::Bridged, &v6), v6);
+        assert_eq!(given(NetworkMode::Routed, &v4), v4);
     }
 
     /// #863: bridged mode forwards exactly one resolver to the guest
