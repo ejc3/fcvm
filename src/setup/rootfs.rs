@@ -3391,7 +3391,6 @@ mod tests {
         }
     }
 
-
     /// Regenerating the config (`make build` runs `fcvm setup --generate-config --force`)
     /// keeps a host's required confinement and otherwise writes the embedded config.
     #[test]
@@ -4309,7 +4308,7 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "59362be4695443b08db590bbfc818063258cc186",
+        "a87ef3629082ddebd4082a9a6f5c874db651810d",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
         "1e71936faf981e61f78c0718ff7565143475b775",
     ];
@@ -4323,7 +4322,7 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "59362be4695443b08db590bbfc818063258cc186",
+        "a87ef3629082ddebd4082a9a6f5c874db651810d",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
         "1e71936faf981e61f78c0718ff7565143475b775",
     ];

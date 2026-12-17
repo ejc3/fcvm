@@ -108,11 +108,15 @@
             },
             {
                 "syscall": "lseek",
-                "comment": "Used by the block device"
+                "comment": "Used by the block device to find the size of its backing file"
             },
             {
                 "syscall": "preadv",
-                "comment": "Used by the imago VMDK disk image backend"
+                "comment": "Used by the block device to read into guest memory, and by the imago VMDK disk image backend"
+            },
+            {
+                "syscall": "pwritev",
+                "comment": "Used by the block device to write from guest memory"
             },
             {
                 "syscall": "readlinkat",
@@ -1936,7 +1940,11 @@
             },
             {
                 "syscall": "preadv",
-                "comment": "Used by imago to read VMDK extents"
+                "comment": "Used by SyncFileEngine to read into guest memory, and by imago to read VMDK extents"
+            },
+            {
+                "syscall": "pwritev",
+                "comment": "Used by SyncFileEngine to write from guest memory"
             },
             {
                 "syscall": "epoll_ctl"
@@ -1946,7 +1954,7 @@
             },
             {
                 "syscall": "lseek",
-                "comment": "SyncFileEngine seeks to the request offset before each read/write"
+                "comment": "Used to find the size of the new backing file during drive patch"
             },
             {
                 "syscall": "futex",

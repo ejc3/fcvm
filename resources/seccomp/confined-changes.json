@@ -1,7 +1,7 @@
 {
     "fork": {
         "repo": "ejc3/firecracker",
-        "commit": "59362be4695443b08db590bbfc818063258cc186",
+        "commit": "a87ef3629082ddebd4082a9a6f5c874db651810d",
         "files": "resources/seccomp/fork-<arch>-unknown-linux-musl.json, the fork's resources/seccomp/<arch>-unknown-linux-musl.json at that commit"
     },
     "remove": [
@@ -236,10 +236,6 @@
                 "val": 32785
             },
             "why": "a virtio device attached to a running Nitro Enclave: fcvm never asks Firecracker for an enclave (no_request_asks_for_an_enclave_or_a_vmdk_image). MAP_SHARED | MAP_FIXED | MAP_POPULATE over the enclave's memory."
-        },
-        {
-            "syscall": "preadv",
-            "why": "the imago VMDK disk backend and its descriptor paths: a drive is a VMDK image only when its request says so, and fcvm's requests never name an image format (no_request_asks_for_an_enclave_or_a_vmdk_image). Its vectored reads."
         },
         {
             "syscall": "readlink",
