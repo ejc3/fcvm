@@ -809,7 +809,17 @@ fn resolv_conf_for(
     Ok(body)
 }
 
-/// Give a restored guest the restoring host's resolvers.
+/// The guest's resolv.conf around a restore, for what the guest gave a copy of it.
+pub struct GuestResolvers {
+    /// What it held until this restore, None when it could not be read.
+    pub before: Option<String>,
+    /// What the boot command line gave it, None when that names no server.
+    pub booted: Option<String>,
+    pub now: String,
+}
+
+/// Give a restored guest the restoring host's resolvers, and the container that has the
+/// guest's (`container_dns`).
 ///
 /// The guest's resolv.conf was written at boot from the preparing host's
 /// resolvers and search domains. The restore document carries the ones the
@@ -831,7 +841,9 @@ pub async fn apply_restore_dns(dns: &crate::types::RestoreDns) -> anyhow::Result
         move || {
             let cmdline =
                 std::fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
-            apply_restore_dns_at(std::path::Path::new("/etc/resolv.conf"), &dns, &cmdline)
+            let guest =
+                apply_restore_dns_at(std::path::Path::new("/etc/resolv.conf"), &dns, &cmdline)?;
+            crate::container_dns::follow_guest(&guest).context("the container's resolv.conf")
         },
     )
     .await
@@ -845,17 +857,22 @@ fn apply_restore_dns_at(
     path: &std::path::Path,
     dns: &crate::types::RestoreDns,
     cmdline: &str,
-) -> anyhow::Result<()> {
-    let current = std::fs::read_to_string(path).ok();
-    if let Some(body) = restore_resolv_conf(current.as_deref(), dns, cmdline) {
-        std::fs::write(path, &body).with_context(|| format!("writing {}", path.display()))?;
+) -> anyhow::Result<GuestResolvers> {
+    let before = std::fs::read_to_string(path).ok();
+    let rewritten = restore_resolv_conf(before.as_deref(), dns, cmdline);
+    if let Some(body) = &rewritten {
+        std::fs::write(path, body).with_context(|| format!("writing {}", path.display()))?;
         eprintln!(
             "[fc-agent] wrote {}: {}",
             path.display(),
             body.trim().replace('\n', " ; ")
         );
     }
-    Ok(())
+    Ok(GuestResolvers {
+        now: rewritten.or_else(|| before.clone()).unwrap_or_default(),
+        before,
+        booted: resolv_conf_from_cmdline(cmdline).ok(),
+    })
 }
 
 /// The resolv.conf body a restore writes, or None when the current file already
