@@ -2120,10 +2120,12 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         } else {
             None
         };
+        let generation = fresh_state.config.snapshot_generation;
         break (
             generation_locks,
             vm_lock,
-            expected_parent_dir,
+            expected_parent_dir
+                .filter(|dir| super::common::parent_generation_matches(dir, generation)),
             vsock_socket_path,
         );
     };
@@ -2357,9 +2359,11 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         Ok(Some(()))
     } else {
         let recorded_snapshot_name = snapshot_name.clone();
+        let generation = snapshot_config.generation_id;
         state_manager
             .update_state(&vm_state.vm_id, |state| {
                 state.config.snapshot_name = Some(recorded_snapshot_name);
+                state.config.snapshot_generation = Some(generation);
             })
             .await
             .map(|opt| opt.map(|_| ()))
@@ -4019,6 +4023,7 @@ async fn cmd_snapshot_run_inner(
 
     // Save snapshot tracking info in clone state
     vm_state.config.snapshot_name = Some(snapshot_name.clone());
+    vm_state.config.snapshot_generation = Some(snapshot_config.generation_id);
     vm_state.config.process_type = Some(crate::state::ProcessType::Clone);
     vm_state.config.serve_pid = serve_pid; // Track which serve spawned us (None for direct mode)
     vm_state.config.labels = super::podman::parse_labels(&args.label);
@@ -6376,14 +6381,16 @@ async fn cmd_snapshot_run_inner(
                                                  not recorded as this VM's diff parent"
                                             );
                                         }
-                                        SnapshotOutcome::Created => {
+                                        SnapshotOutcome::Created(generation) => {
                                             info!(snapshot_key = %startup_key, "Startup snapshot created successfully");
                                             vm_state.config.snapshot_name = Some(startup_key.clone());
+                                            vm_state.config.snapshot_generation = Some(generation);
                                             // Locked read-modify-write: only update snapshot_name so the
                                             // health monitor's concurrent writes are not clobbered.
                                             let _ = state_manager
                                                 .update_state(&vm_state.vm_id, |state| {
                                                     state.config.snapshot_name = Some(startup_key.clone());
+                                                    state.config.snapshot_generation = Some(generation);
                                                 })
                                                 .await;
                                         }
