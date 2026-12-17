@@ -520,6 +520,22 @@ async fn test_localhost_overlay_snapshot_export_delete_import_restores() -> Resu
             String::from_utf8_lossy(&out.stderr)
         );
 
+        // The save writes a hole of less than 64 KiB as zeros, and the export has to leave them
+        // out again: a clone whose memory comes from the archive holds a private page for each
+        // page that is in it.
+        let image = fcvm::paths::snapshot_dir()
+            .join(&snapshot)
+            .join("memory.bin");
+        let (zero, other) = pages_with_data(&image)?;
+        let archived = archived_memory(&archive)?;
+        println!("memory.bin has {zero} zero pages and {other} others; {archived} bytes archived");
+        anyhow::ensure!(zero > 0, "the save wrote no zero page as data");
+        anyhow::ensure!(
+            archived == other * PAGE,
+            "{archived} bytes of the memory image are in the archive, and {other} pages of it \
+             are not all zeros"
+        );
+
         // The importing host: no snapshot and no storage image.
         common::delete_snapshot(&snapshot).await?;
         std::fs::remove_file(&disk)
@@ -603,6 +619,48 @@ async fn test_localhost_overlay_snapshot_export_delete_import_restores() -> Resu
         std::fs::remove_file(disk).ok();
     }
     result
+}
+
+const PAGE: u64 = 4096;
+
+/// How many pages of `image` are data and all zeros, and how many are not all zeros.
+fn pages_with_data(image: &std::path::Path) -> Result<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(image).with_context(|| image.display().to_string())?;
+    let len = file.metadata()?.len();
+    // Safe: `lseek` on an open descriptor. It fails with ENXIO after the last data.
+    let seek = |at: u64, whence| unsafe { libc::lseek(file.as_raw_fd(), at as i64, whence) };
+    let (mut zero, mut other, mut at) = (0, 0, 0);
+    let mut page = vec![0u8; PAGE as usize];
+    while at < len {
+        let Ok(start) = u64::try_from(seek(at, libc::SEEK_DATA)) else {
+            break;
+        };
+        let end = u64::try_from(seek(start, libc::SEEK_HOLE))?;
+        for offset in (start / PAGE * PAGE..end).step_by(PAGE as usize) {
+            file.read_exact_at(&mut page, offset)?;
+            match page.iter().all(|byte| *byte == 0) {
+                true => zero += 1,
+                false => other += 1,
+            }
+        }
+        at = end.next_multiple_of(PAGE);
+    }
+    Ok((zero, other))
+}
+
+/// The bytes of the guest's memory image that the archive at `path` holds.
+fn archived_memory(path: &std::path::Path) -> Result<u64> {
+    use fcvm::storage::snapshot_archive::{ArchiveReader, EntryName};
+    let mut archive = ArchiveReader::new(std::fs::File::open(path)?)?;
+    let memory = EntryName::Snapshot("memory.bin".into());
+    while let Some(entry) = archive.next_entry()? {
+        if entry.name == memory {
+            return Ok(entry.data_len);
+        }
+    }
+    anyhow::bail!("{} holds no memory image", path.display())
 }
 
 /// Get the immutable image ID (`sha256:…`) of a localhost image via podman.
