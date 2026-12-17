@@ -4869,6 +4869,10 @@ pub async fn restore_from_snapshot(
         };
         let huge_pages = match &restore_config.memory_backend {
             MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
+            // The memory server gives the guest's long stretches of free memory to the kernel
+            // (`uffd::handover`), which fills them with 2 MiB pages if it was asked to. With
+            // dirty tracking KVM maps 4 KiB of them at a time, and they would only cost memory.
+            MemoryBackend::Uffd { .. } if !track_dirty_pages => Some("Transparent".to_string()),
             _ => None,
         };
 
