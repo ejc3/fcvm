@@ -1816,8 +1816,8 @@ pub struct RunArgs {
     pub image_mode: Option<ImageMode>,
 
     /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
-    /// one saved to a file, or podman-store:FILE for an ext4 image of a podman store that holds
-    /// one image. The two files need no podman on the host
+    /// one saved to a file, or podman-store:FILE for an ext4 or squashfs image of a podman store
+    /// that holds one image. The two files need no podman on the host
     pub image: String,
 
     /// Command and arguments to run in container (alternative to --cmd)

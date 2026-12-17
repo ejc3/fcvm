@@ -1,8 +1,8 @@
 //! A container image given as a file, so a host without podman can run it.
 //!
 //! `docker-archive:<path>` is what `podman save` and `skopeo copy` write. A run attaches the
-//! file and the guest loads it. `podman-store:<path>` is an ext4 image of a podman store
-//! (`overlay/`, `overlay-images/` and `overlay-layers/`) that holds one image. A run attaches
+//! file and the guest loads it. `podman-store:<path>` is an ext4 or squashfs image of a
+//! podman store (`overlay/`, `overlay-images/` and `overlay-layers/`) that holds one image. A run attaches
 //! it, the guest mounts it, and podman runs the image from there with nothing to load.
 
 use std::collections::BTreeMap;
@@ -96,15 +96,40 @@ struct StoredImage {
     names: Option<Vec<String>>,
 }
 
-/// The name of the image in the store at `store`, an ext4 image. debugfs reads it, which
-/// needs no mount and no root.
+/// The first bytes of a squashfs image.
+const SQUASHFS_MAGIC: &[u8; 4] = b"hsqs";
+
+/// The program and arguments that print the image list of the store at `store`. Neither
+/// program needs a mount or root.
+fn print_store_images(store: &Path) -> Result<std::process::Command> {
+    use std::io::Read;
+    let mut magic = [0; SQUASHFS_MAGIC.len()];
+    std::fs::File::open(store)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .with_context(|| format!("reading the image store {}", store.display()))?;
+    let mut print;
+    if &magic == SQUASHFS_MAGIC {
+        print = std::process::Command::new("unsquashfs");
+        print.arg("-cat").arg(store).arg(STORE_IMAGES);
+    } else {
+        print = std::process::Command::new("debugfs");
+        print
+            .arg("-R")
+            .arg(format!("cat {STORE_IMAGES}"))
+            .arg(store);
+    }
+    Ok(print)
+}
+
+/// The name of the image in the store at `store`, an ext4 or squashfs image.
 pub fn name_in_store(store: &Path) -> Result<String> {
-    let output = std::process::Command::new("debugfs")
-        .arg("-R")
-        .arg(format!("cat {STORE_IMAGES}"))
-        .arg(store)
-        .output()
-        .context("running debugfs to read the image store")?;
+    let mut print = print_store_images(store)?;
+    let output = print.output().with_context(|| {
+        format!(
+            "running {} to read the image store",
+            print.get_program().display()
+        )
+    })?;
     // debugfs exits 0 for a file that is not there and says so only on stderr.
     let images: Vec<StoredImage> = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
@@ -127,29 +152,45 @@ pub(crate) mod tests {
 
     /// An ext4 image at `path` whose store lists `images`, or lists nothing for `None`.
     pub(crate) fn write_store(path: &Path, images: Option<&str>) {
+        write_store_as("ext4", path, images);
+    }
+
+    /// `write_store` for an image of the filesystem `format`.
+    fn write_store_as(format: &str, path: &Path, images: Option<&str>) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(images) = images {
             std::fs::create_dir(dir.path().join("overlay-images")).unwrap();
             std::fs::write(dir.path().join(&STORE_IMAGES[1..]), images).unwrap();
         }
-        std::fs::File::create(path)
-            .unwrap()
-            .set_len(4 << 20)
-            .unwrap();
-        let made = std::process::Command::new("mkfs.ext4")
-            .args(["-q", "-F", "-d"])
-            .args([dir.path(), path])
-            .output()
-            .unwrap();
+        let mut make;
+        if format == "squashfs" {
+            make = std::process::Command::new("mksquashfs");
+            make.args([dir.path(), path])
+                .args(["-noappend", "-comp", "zstd"]);
+        } else {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(4 << 20)
+                .unwrap();
+            make = std::process::Command::new("mkfs.ext4");
+            make.args(["-q", "-F", "-d"]).args([dir.path(), path]);
+        }
+        let made = make.output().unwrap();
         assert!(made.status.success(), "{made:?}");
     }
 
     #[test]
     fn a_store_names_its_one_image_or_says_why_it_cannot_run() {
+        for format in ["ext4", "squashfs"] {
+            names_its_one_image_or_says_why_it_cannot_run(format);
+        }
+    }
+
+    fn names_its_one_image_or_says_why_it_cannot_run(format: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store.ext4");
+        let path = dir.path().join(format);
         let named = |images: Option<&str>| {
-            write_store(&path, images);
+            write_store_as(format, &path, images);
             name_in_store(&path).map_err(|error| format!("{error:#}"))
         };
         assert_eq!(
@@ -166,7 +207,7 @@ pub(crate) mod tests {
             (Some(r#"[{"id":"1"}]"#), "has no name"),
         ] {
             let error = named(images).unwrap_err();
-            assert!(error.contains(why), "{images:?}: {error}");
+            assert!(error.contains(why), "{format} {images:?}: {error}");
         }
     }
 

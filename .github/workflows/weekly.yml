@@ -117,7 +117,7 @@ jobs:
         run: |
           ./fcvm/scripts/ci-apt-get.sh update
           ./fcvm/scripts/ci-apt-get.sh install -y fuse3 libfuse3-dev libclang-dev clang musl-tools \
-            iproute2 iptables passt dnsmasq qemu-utils e2fsprogs parted patch \
+            iproute2 iptables passt dnsmasq qemu-utils e2fsprogs squashfs-tools parted patch \
             podman skopeo busybox-static cpio zstd autoconf automake libtool cmake \
             libseccomp-dev
       - name: Build passt from source
@@ -219,7 +219,7 @@ jobs:
         run: |
           ./fcvm/scripts/ci-apt-get.sh update
           ./fcvm/scripts/ci-apt-get.sh install -y fuse3 libfuse3-dev libclang-dev clang musl-tools \
-            iproute2 iptables passt dnsmasq qemu-utils e2fsprogs parted patch \
+            iproute2 iptables passt dnsmasq qemu-utils e2fsprogs squashfs-tools parted patch \
             podman skopeo busybox-static cpio zstd autoconf automake libtool cmake \
             libseccomp-dev
       - name: Build passt from source

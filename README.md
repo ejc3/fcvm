@@ -489,11 +489,12 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 **Dependencies:**
 - Rust 1.100 (pinned by `rust-toolchain.toml`) with musl target: `rustup target add $(uname -m)-unknown-linux-musl`
 - Firecracker binary in PATH (default backend)
-- Cloud Hypervisor (only if using `--hypervisor cloud-hypervisor`): `fcvm setup --cloud-hypervisor` builds the upstream commit that `[cloud_hypervisor]` in `rootfs-config.toml` pins, and fcvm runs that build and no other. `FCVM_CLOUD_HYPERVISOR_BIN` names another binary instead; it has to take the restore options fcvm passes (`memory_restore_mode=copyonwrite`, in releases from v54.0, and `clock_restore_mode=preserve`, on upstream's main since 2026-11-23 and in no release up to v55.0). `cloud-hypervisor` on PATH is used only with a config that has no `[cloud_hypervisor]` section. A snapshot restores only on the Cloud Hypervisor build that wrote it
+- Cloud Hypervisor (only if using `--hypervisor cloud-hypervisor`): `fcvm setup --cloud-hypervisor` builds the commit that `[cloud_hypervisor]` in `rootfs-config.toml` pins (upstream main with one patch, on a branch of ejc3/cloud-hypervisor), and fcvm runs that build and no other. `FCVM_CLOUD_HYPERVISOR_BIN` names another binary instead; it has to take the restore options fcvm passes (`memory_restore_mode=copyonwrite`, in releases from v54.0, and `clock_restore_mode=preserve`, on upstream's main since 2026-11-23 and in no release up to v55.0). `cloud-hypervisor` on PATH is used only with a config that has no `[cloud_hypervisor]` section. A snapshot restores only on the Cloud Hypervisor build that wrote it
 - For rootless: `passt` package (provides `pasta`)
 - For bridged: sudo, iptables, iproute2
 - For routed: sudo, iproute2, host with global IPv6 /64 (ip6tables also needed unless `--ipv6-prefix` is set), and `net.ipv6.conf.all.forwarding=1` (fcvm refuses routed mode without it)
 - For rootfs build: qemu-utils, e2fsprogs
+- For a `podman-store:FILE` in squashfs: squashfs-tools
 - `fcvm setup` builds the static libseccomp pinned in `[libseccomp]` for the Firecracker build to link, into the assets directory; nothing is installed on the host
 
 **Storage:** btrfs at `/mnt/fcvm-btrfs` (auto-created as loopback on non-btrfs hosts)
@@ -505,7 +506,7 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 # Install dependencies
 sudo apt-get update && sudo apt-get install -y \
     fuse3 libfuse3-dev libclang-dev clang musl-tools \
-    iproute2 iptables passt qemu-utils e2fsprogs uidmap
+    iproute2 iptables passt qemu-utils e2fsprogs squashfs-tools uidmap jq
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -516,6 +517,7 @@ sudo chmod 666 /dev/kvm
 sudo sysctl -w vm.unprivileged_userfaultfd=1
 echo "user_allow_other" | sudo tee -a /etc/fuse.conf
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # Ubuntu 24.04+
+sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"  # guest ping through the TUN forwarder
 sudo sysctl -w net.ipv4.conf.all.forwarding=1
 # Routed networking. If the kernel itself takes the uplink's IPv6 default route from
 # router advertisements (accept_ra=1), turning forwarding on makes it ignore them and
@@ -600,7 +602,7 @@ Run `fcvm --help` or `fcvm <command> --help` for full options.
 | `FCVM_SWEEP_EVERY_MS` | unset | How often a start sweeps for what killed fcvm processes left, as `name=milliseconds` pairs separated by commas. The sweeps are `state` (VM states, 60 s), `reclaim` (owner records, 1 s), `cgroup-scopes` (per-VM cgroups, 5 s) and `routed-leases` (routed IPv6 address leases, 5 s); `*` names every sweep not named. `0` makes every start sweep, which costs each start a pass over every VM running |
 | `FCVM_CGROUP_PARENT` | `fcvm.slice` | Parent, below the cgroup2 root, of the cgroup each VM and memory server runs in; `none` keeps fcvm in the cgroup it was started in. Unset, an unprivileged fcvm puts `fcvm.slice` inside the cgroup delegated to it. See [A VM's own cgroup](#a-vms-own-cgroup) |
 | `FCVM_CLOUD_HYPERVISOR_BIN` | unset | Path to a `cloud-hypervisor` binary to run instead of the build `[cloud_hypervisor]` pins |
-| `FCVM_FIRECRACKER_LOG_LEVEL` | `Info` | Level of Firecracker's own per-VM `firecracker.log`: `Error`, `Warning`, `Info` or `Debug`. `Debug` adds one line per vsock packet, which is gigabytes an hour under FUSE-over-vsock volumes. With `FCVM_KEEP_FIRECRACKER_LOG` set, teardown copies the log's last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
+| `FCVM_FIRECRACKER_LOG_LEVEL` | `Info` | Level of Firecracker's own per-VM `firecracker.log`: `Error`, `Warning`, `Info` or `Debug`. Below `Debug` the log is in the VM's runtime directory (tmpfs) and fcvm keeps its last 1 MiB. `Debug` adds one line per vsock packet, which is gigabytes an hour under FUSE-over-vsock volumes, so at `Debug` the log is in the VM's disk directory on the store and kept whole. With `FCVM_KEEP_FIRECRACKER_LOG` set, teardown copies the log's last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
 | `FCVM_FIRECRACKER_RESOLVE_TTL_SECS` | `3600` | How long a cached firecracker-fork resolution stays valid before a launch re-queries the remote; `0` forces a query every launch |
 | `FCVM_CONFINE` | config | `required` confines every VMM this host starts (see [Confining the VMM](#confining-the-vmm---confine)); it can tighten the config's `[confine] mode`, never loosen it |
 | `FCVM_CONFINE_SECCOMP` | `enforce` | `log` allows a confined VMM the syscalls its allowlist does not list and has the kernel record each one, to check a workload before enforcing. It restricts nothing, so `fcvm ls` shows the layer as `seccomp-log`, every such start warns, and a host whose config has `[confine] mode = "required"` refuses it unless the config also has `allow_seccomp_log = true` |
@@ -759,9 +761,10 @@ or on a host without cgroup2.
 | **Archive** | `--image-mode archive` | Docker tar archive, `podman load` at boot (slowest) |
 
 An image can also be given as a file, and then the host needs no podman. `docker-archive:FILE`
-is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 image of
-a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one image; the guest
-mounts it, as in overlay mode, and loads nothing.
+is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 or
+squashfs image of a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one
+image; the guest mounts it, as in overlay mode, and loads nothing. A squashfs image is compressed:
+www's 30 GB store is 10 GB as squashfs with zstd.
 
 Btrfs mode requires a btrfs kernel profile: `./fcvm setup --kernel-profile btrfs --build-kernels`
 
