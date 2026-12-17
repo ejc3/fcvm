@@ -2259,10 +2259,13 @@ pub struct SnapshotCreateArgs {
     /// parent's extents. That is less to write when few pages changed, but each changed page
     /// goes to its own place in a shared extent, so a VM that changed many scattered pages can
     /// take longer to save that way than whole. A VM restored with `--no-dirty-tracking` has
-    /// no record of what it changed, and its difference is every page it has in memory.
-    /// The new snapshot shares no memory extents with the parent. Pages the VM never asked its
-    /// memory server for are read from the server during the save, with the VM paused, and stay
-    /// in the VM's memory after it.
+    /// no record of what it changed, and its difference is every page it has in memory. Where
+    /// its Firecracker can, such a VM is saved whole without this option too, if the store has
+    /// room.
+    /// The new snapshot shares no memory extents with the parent. Pages the VM never touched
+    /// are read from the parent's memory file. With a Firecracker that cannot do that, a VM
+    /// that is confined or has a balloon, or one restored from the file or from a memory server in minor mode,
+    /// they are read through the VM's own memory during the save, with the VM paused.
     /// Cloud Hypervisor snapshots are always whole.
     #[arg(long, conflicts_with = "disk_only")]
     pub full: bool,

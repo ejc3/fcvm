@@ -1708,7 +1708,16 @@ which on btrfs shares the parent's extents, so a child keeps its parent's holes.
 place when the store allows it. The VM's state names that snapshot and its `generation_id`. The VM is saved as a full
 snapshot instead when that snapshot is gone, when the snapshot of that name now has another id (another VM was saved
 under the name, or it was deleted and made again, and its memory is not the VM's), and when the state has no id (an
-older fcvm started the VM): `parent_generation_matches`, `src/commands/common.rs`. The two ways to write a diff:
+older fcvm started the VM): `parent_generation_matches`, `src/commands/common.rs`.
+
+A VM without dirty tracking cannot say what it changed, so its diff is every page it has, in millions of short runs.
+Such a VM, and any VM with `--full`, is saved as one new file: Firecracker writes the pages the VM has from its memory
+and reads the others from the parent's `memory.bin`. Without `--full` this needs a VM that has at least an eighth of
+the parent's data in memory, and room for a whole file. A confined VM, one with a balloon, one whose
+memory maps a file, and one whose Firecracker does not name `save-base` are saved without the parent's file:
+`whole_file_from_parent`, `src/commands/common.rs`.
+
+The two ways to write a diff:
 
 - **In place.** Before the pause, fcvm clones the parent's `memory.bin` into the new snapshot with FICLONE
   (`clone_base_for_in_place_diff`, `src/commands/common.rs`), and Firecracker writes the dirty pages into that clone:
@@ -3896,7 +3905,8 @@ still load):
   full snapshot leaves each 4 KiB page of zeros as a hole, so huge pages do not make it
   larger. The VMM's state records `Transparent`; the snapshot's metadata has `host_thp`,
   and a restore of it loads with `"None"`. A `snapshot create` on the prepare's VM works: the first
-  is full, and a later one is a diff that takes every resident page.
+  is full, and a later one is a whole file again, or a diff that takes every resident page where
+  Firecracker cannot complete a file from the parent's.
   Measured with a 96 GiB guest that writes all of its memory at boot (`init_on_free=1`),
   from fcvm's start to the first guest program: 434 to 444 s with the log, 440 s without
   it on 4 KiB pages, 1.7 to 11.0 s with huge pages. On a host whose page cache was full (2
