@@ -62,6 +62,7 @@ export function startsAuditUrl(coordUrl: string, secUnix: number): string {
 export class StartsClient {
   readonly state: StartsEngineState = createStartsState();
   private readonly candidates: readonly string[];
+  private admitToken: string | null;
   private tryState: LiveTry = FIRST_LIVE_TRY;
   private readonly openDeadlineMs: number;
   url: string;
@@ -85,13 +86,31 @@ export class StartsClient {
   private hudListeners = new Set<() => void>();
   private hudCache: StartsHudSnapshot;
 
-  constructor(coordUrl: string, directUrl: string | null, openDeadlineMs = LIVE_OPEN_DEADLINE_MS) {
-    this.candidates = directUrl && directUrl !== coordUrl ? [directUrl, coordUrl] : [coordUrl];
+  constructor(
+    coordUrl: string | null,
+    directUrl: string | null,
+    openDeadlineMs = LIVE_OPEN_DEADLINE_MS,
+    admitToken: string | null = null,
+  ) {
+    this.admitToken = admitToken;
+    if (coordUrl === null && directUrl === null) {
+      this.candidates = [];
+      this.auditBaseCoordUrl = "";
+      this.url = "";
+    } else {
+      const a = directUrl ?? coordUrl!;
+      const b = coordUrl && coordUrl !== a ? coordUrl : null;
+      this.candidates = b ? [a, b] : [a];
+      this.auditBaseCoordUrl = a;
+      this.url = startsSocketUrl(a);
+    }
     this.openDeadlineMs = openDeadlineMs;
-    const primary = this.candidates[0]!;
-    this.auditBaseCoordUrl = primary;
-    this.url = startsSocketUrl(primary);
     this.hudCache = buildHudSnapshot(this.state);
+  }
+
+  /** Update the direct admission token used on subsequent connections without closing the live socket. */
+  setAdmitToken(token: string | null): void {
+    this.admitToken = token;
   }
 
   start(): void {
@@ -190,7 +209,7 @@ export class StartsClient {
   }
 
   private connect(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.candidates.length === 0) return;
     const activeCoord = this.candidates[this.tryState.index] ?? this.candidates[0]!;
     this.auditBaseCoordUrl = activeCoord;
     this.url = startsSocketUrl(activeCoord);
@@ -250,6 +269,9 @@ export class StartsClient {
       this.hasConnectedOnce = true;
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.bestRttMs = Number.POSITIVE_INFINITY;
+      if (this.admitToken !== null) {
+        this.sendJson({ admit: this.admitToken });
+      }
       this.sendSync();
       this.syncTimer = setInterval(() => this.sendSync(), 2000);
       this.emitHud();
