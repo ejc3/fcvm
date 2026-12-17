@@ -922,6 +922,9 @@ CLOSE frame when done                  ───→     Close TCP, cleanup
 
 **Guest Side** (`fc-agent/src/proxy.rs`):
 - iptables REDIRECT captures outbound TCP (excluding local, link-local, MMDS)
+- The agent installs a family's rules in one transaction, with one program that reads the nat
+  table and one `iptables-restore`, then connects. The container starts after the first
+  connection, or the launch fails after 30 s (`FIRST_CONNECT_LIMIT`)
 - Single writer task serializes frame writes to vsock
 - Reader task routes incoming frames to per-stream channels via `DashMap`
 - Per-connection handler: accept → SO_ORIGINAL_DST → OPEN → relay DATA
