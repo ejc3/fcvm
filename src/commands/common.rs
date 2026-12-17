@@ -1966,6 +1966,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
         disk_arrival: build.first() == Some(&"fcvm") && build.contains(&"disk-arrival"),
         prefault: build.first() == Some(&"fcvm") && build.contains(&"prefault"),
+        save_base: build.first() == Some(&"fcvm") && build.contains(&"save-base"),
     })
 }
 
@@ -1996,6 +1997,9 @@ pub(crate) struct FirecrackerVersion {
     pub disk_arrival: bool,
     /// Whether the machine config takes `prefault_memory` (`prefault` after `+fcvm.`).
     pub prefault: bool,
+    /// Whether a Full snapshot takes `base_mem_file_path` (`save-base` after `+fcvm.`). A
+    /// build without it refuses the field.
+    pub save_base: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -8540,6 +8544,64 @@ fn parent_memory_is_a_diff_base(parent_memory: &Path) -> bool {
     std::fs::symlink_metadata(parent_memory).is_ok_and(|m| m.file_type().is_file())
 }
 
+/// What a create may do with the memory file of the VM's parent snapshot, named by the parent's
+/// directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentMemory<'a> {
+    /// The VM has no parent, or its file is not to be used.
+    Unused,
+    /// Save the pages the VM changed over a copy of it that shares its extents, or write a whole
+    /// new file where that is the better way ([`whole_file_from_parent`]).
+    DiffBase(&'a Path),
+    /// Write a whole new file (`--full`), and read the pages the VM does not have from it.
+    Source(&'a Path),
+}
+
+/// The parent's memory file, when the snapshot is a whole new file that Firecracker completes
+/// from it: pages in the VM's memory come from there, and the others from the parent's file.
+///
+/// A clone of a memory server has only the pages it touched. Without this, a save in one file
+/// asks the server for all others, one fault at a time with the VM paused, and they stay in the
+/// VM's memory. A difference avoids most of that, but it writes each run of pages to its own
+/// place in extents the parent shares. A VM without dirty tracking cannot say what it changed,
+/// so its difference is every page it has. One of 96 GiB had 32 GiB in 2 million runs, and the
+/// save took 116 to 119 s, 35 of them waiting for btrfs to reserve metadata. The same bytes in
+/// file order in a new file took 16 to 22 s to write.
+///
+/// A VM that tracks its writes keeps the difference, which can be small. So does one with a
+/// balloon: a page it gave back is not in its memory and must not be read from the parent. So
+/// does a create whose store has no room for a whole file.
+async fn whole_file_from_parent(
+    client: &crate::firecracker::FirecrackerClient,
+    parent: ParentMemory<'_>,
+    memory_bytes: u64,
+    room_for_a_whole_file: bool,
+) -> Result<Option<PathBuf>> {
+    let (dir, asked) = match parent {
+        ParentMemory::Unused => return Ok(None),
+        ParentMemory::DiffBase(dir) => (dir, false),
+        ParentMemory::Source(dir) => (dir, true),
+    };
+    let memory = dir.join("memory.bin");
+    let fits = std::fs::symlink_metadata(&memory)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == memory_bytes);
+    if !fits || !(asked || room_for_a_whole_file) {
+        return Ok(None);
+    }
+    let version = client
+        .version()
+        .await
+        .context("reading the version of the VM's Firecracker")?;
+    if !parse_firecracker_version(&version)?.save_base {
+        return Ok(None);
+    }
+    let facts = client
+        .memory_facts()
+        .await
+        .context("reading how the VM's memory is set up")?;
+    Ok((!facts.balloon && (asked || !facts.tracks_dirty_pages)).then_some(memory))
+}
+
 /// Begin the reclaim owner of a memory file `--memory-dir` is about to create at `target`,
 /// with the file recorded as a plain temporary: until the snapshot is published, every build's
 /// reclaim removes it.
@@ -8595,7 +8657,7 @@ pub async fn create_snapshot_core(
     mut snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket_path: &Path,
-    parent_snapshot_dir: Option<&Path>,
+    parent_memory: ParentMemory<'_>,
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
@@ -8663,15 +8725,36 @@ pub async fn create_snapshot_core(
     };
     let memory_dir = memory_dir.as_deref();
 
+    let memory_bytes = (snapshot_config.metadata.memory_mib as u64) * 1024 * 1024;
+    // A memory file in --memory-dir takes its space there (a tmpfs's size limit).
+    let space_dir = memory_dir.unwrap_or(snapshot_dir);
+    let whole_bytes = snapshot_space_required(snapshot_config.metadata.memory_mib, false);
+    let room_for_a_whole_file = snapshot_space_available(space_dir, whole_bytes)
+        .await
+        .is_none_or(|available| available >= whole_bytes);
+    let whole_file_base =
+        whole_file_from_parent(client, parent_memory, memory_bytes, room_for_a_whole_file).await?;
+    if let Some(base) = &whole_file_base {
+        info!(
+            snapshot = %snapshot_config.name,
+            parent = %base.display(),
+            "writing a whole memory file, with the pages the VM does not have from its parent's"
+        );
+    }
+
     // Determine base memory for diff snapshot support.
     //
     // Firecracker resets the dirty bitmap after each snapshot, so the diff only
     // contains pages dirtied since the LAST snapshot (not the original restore).
     // The merge base MUST be the immediate parent — skipping levels corrupts memory.
     //
-    // The caller provides parent_snapshot_dir from VmState.config.snapshot_name,
+    // The caller provides the parent's directory from VmState.config.snapshot_name,
     // which tracks the last snapshot created from (or restored into) this VM.
     // This is always the correct diff base.
+    let parent_snapshot_dir = match parent_memory {
+        ParentMemory::DiffBase(dir) if whole_file_base.is_none() => Some(dir),
+        _ => None,
+    };
     let (has_base, base_memory_source, diff_parent_name) =
         if let Some(parent_dir) = parent_snapshot_dir {
             let parent_memory = parent_dir.join("memory.bin");
@@ -8701,14 +8784,11 @@ pub async fn create_snapshot_core(
         let _ = crate::storage::disk::remove_snapshot_dir(snapshot_dir).await;
     }
 
-    let memory_bytes = (snapshot_config.metadata.memory_mib as u64) * 1024 * 1024;
     let snapshot_type = if has_base { "Diff" } else { "Full" };
 
     // Check available disk space before attempting snapshot.
     // Failing ENOSPC mid-snapshot corrupts the VM (Firecracker can't resume properly).
     {
-        // A memory file in --memory-dir takes its space there (a tmpfs's size limit).
-        let space_dir = memory_dir.unwrap_or(snapshot_dir);
         let required_bytes = snapshot_space_required(snapshot_config.metadata.memory_mib, has_base);
         if let Some(available_bytes) = snapshot_space_available(space_dir, required_bytes).await {
             if available_bytes < required_bytes {
@@ -9001,6 +9081,9 @@ pub async fn create_snapshot_core(
                     snapshot_type: Some(snapshot_type.to_string()),
                     snapshot_path: temp_vmstate_path.display().to_string(),
                     mem_file_path: temp_memory_path.display().to_string(),
+                    base_mem_file_path: whole_file_base
+                        .as_ref()
+                        .map(|base| base.display().to_string()),
                 })
                 .await
                 .context("creating Firecracker snapshot")
@@ -9073,6 +9156,7 @@ pub async fn create_snapshot_core(
                                 snapshot_type: Some("Full".to_string()),
                                 snapshot_path: temp_vmstate_path.display().to_string(),
                                 mem_file_path: full_memory_path.display().to_string(),
+                                base_mem_file_path: None,
                             })
                             .await
                     }
@@ -14977,6 +15061,77 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
     }
 
+    /// A whole new file is completed from the parent's for a VM that cannot say what it changed,
+    /// and for `--full`. A balloon, a Firecracker without the field and a parent file that is
+    /// not the store's own or has another length each rule it out, and a difference is what a
+    /// full store gets.
+    #[tokio::test]
+    async fn a_whole_file_is_completed_from_the_parent_when_nothing_rules_it_out() {
+        const TRACKED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":true}}"#;
+        const UNTRACKED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false}}"#;
+        const BALLOON: &str = r#"{"balloon":{"amount_mib":0,"free_page_reporting":false},"machine-config":{"track_dirty_pages":false}}"#;
+        const NEW: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides.save-base"}"#;
+        const OLD: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides"}"#;
+        const BYTES: u64 = 8192;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        let memory = parent.join("memory.bin");
+        std::fs::write(&memory, vec![1u8; BYTES as usize]).unwrap();
+        std::os::unix::fs::symlink(&memory, linked.join("memory.bin")).unwrap();
+        let (diff, source) = (
+            ParentMemory::DiffBase(&parent),
+            ParentMemory::Source(&parent),
+        );
+
+        for (row, (version, config, parent, bytes, room, whole)) in [
+            (NEW, UNTRACKED, diff, BYTES, true, true),
+            (NEW, UNTRACKED, diff, BYTES, false, false),
+            (NEW, TRACKED, diff, BYTES, true, false),
+            (NEW, BALLOON, diff, BYTES, true, false),
+            (OLD, UNTRACKED, diff, BYTES, true, false),
+            (NEW, UNTRACKED, diff, BYTES * 2, true, false),
+            (
+                NEW,
+                UNTRACKED,
+                ParentMemory::DiffBase(&linked),
+                BYTES,
+                true,
+                false,
+            ),
+            (NEW, UNTRACKED, ParentMemory::Unused, BYTES, true, false),
+            (NEW, TRACKED, source, BYTES, true, true),
+            (NEW, UNTRACKED, source, BYTES, false, true),
+            (NEW, BALLOON, source, BYTES, true, false),
+            (OLD, TRACKED, source, BYTES, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let socket = dir.path().join(format!("api-{row}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/version",
+                    axum::routing::get(move || async move { version }),
+                )
+                .route(
+                    "/vm/config",
+                    axum::routing::get(move || async move { config }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
+            let from = whole_file_from_parent(&client, parent, bytes, room)
+                .await
+                .unwrap();
+            server.abort();
+            assert_eq!(from, whole.then(|| memory.clone()), "row {row}");
+        }
+    }
+
     /// A memory snapshot is not taken of a VM whose guest left its balloon device
     /// inactive. `snapshot_balloon_device` is the read `create_snapshot_core` makes
     /// with the VM paused. It reads the statistics of a device with free page
@@ -16080,6 +16235,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             block_queues: false,
             disk_arrival: false,
             prefault: false,
+            save_base: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];

@@ -431,7 +431,10 @@ pub async fn create_podman_snapshot(
                 snapshot_config,
                 disk_path,
                 &vsock_socket_path,
-                parent_dir.as_deref(),
+                parent_dir.as_deref().map_or(
+                    crate::commands::common::ParentMemory::Unused,
+                    crate::commands::common::ParentMemory::DiffBase,
+                ),
                 Some(&extra_files),
                 source_disposition,
                 None,

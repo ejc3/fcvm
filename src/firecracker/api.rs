@@ -226,6 +226,27 @@ impl FirecrackerClient {
         }))
     }
 
+    /// Whether the VM tracks the pages its guest writes, and whether it has a balloon device,
+    /// from one `GET /vm/config`.
+    pub async fn memory_facts(&self) -> Result<MemoryFacts> {
+        let config: VmConfig = self.get("/vm/config").await?;
+        Ok(MemoryFacts {
+            tracks_dirty_pages: config.machine_config.track_dirty_pages,
+            balloon: config.balloon.is_some(),
+        })
+    }
+
+    /// The version of the VMM that runs the VM, which can be an older build than the binary at
+    /// its path.
+    pub async fn version(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Version {
+            firecracker_version: String,
+        }
+        let version: Version = self.get("/version").await?;
+        Ok(version.firecracker_version)
+    }
+
     /// Target of the VM's balloon device in MiB, or None when the VM has no balloon
     /// device. See `balloon_device`.
     pub async fn balloon_target_mib(&self) -> Result<Option<u32>> {
@@ -470,6 +491,11 @@ pub struct SnapshotCreate {
     pub mem_file_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_type: Option<String>, // "Full" or "Diff"
+    /// A file of the guest's memory that holds every page the VMM does not have, for a Full
+    /// snapshot of a VM a memory server backs: the VMM reads those pages from it and not
+    /// through the userfaultfd. Only a build whose version says `save-base` takes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_mem_file_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -634,6 +660,22 @@ struct VmConfig {
     /// a build that leaves the member out means the same: both read as None.
     #[serde(default)]
     balloon: Option<VmConfigBalloon>,
+    #[serde(default, rename = "machine-config")]
+    machine_config: VmConfigMachine,
+}
+
+/// The machine configuration as `GET /vm/config` reports it.
+#[derive(Debug, Default, Deserialize)]
+struct VmConfigMachine {
+    #[serde(default)]
+    track_dirty_pages: bool,
+}
+
+/// What decides how a VM's memory is saved. See [`FirecrackerClient::memory_facts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryFacts {
+    pub tracks_dirty_pages: bool,
+    pub balloon: bool,
 }
 
 /// A balloon device as `GET /vm/config` reports it.
