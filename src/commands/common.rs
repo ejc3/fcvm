@@ -2147,6 +2147,32 @@ pub(crate) fn tap_queue_needs_its_capability(
     Ok(())
 }
 
+/// Refuse the snapshot of a VM while a disk beside its root disk `disk_path`, or that one, is
+/// still arriving.
+pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    let disks = disk_path.parent().context("a disk path has a directory")?;
+    crate::storage::arrival::ensure_all_whole(disks, "snapshot its VM")
+}
+
+/// Take the snapshot's disk at `source` for the clone, to `dest`, if it is still arriving, as
+/// `create_cow_disk` takes the root disk. Whether it did. What is at `dest` then is a copy that
+/// a btrfs snapshot of the disks' directory made, and nobody fills it.
+fn take_arriving_disk(source: &Path, dest: &Path) -> Result<bool> {
+    use crate::storage::arrival;
+    if !arrival::is_incomplete(source)? {
+        return Ok(false);
+    }
+    arrival::discard_incomplete(dest)?;
+    arrival::take(source, dest, |from, to| std::fs::rename(from, to)).with_context(|| {
+        format!(
+            "taking the arriving disk {} (another clone may have taken it)",
+            source.display()
+        )
+    })?;
+    Ok(true)
+}
+
 /// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
 /// a request back until its pieces are there. Any other would read zeros for them.
 fn arriving_disk_needs_a_vmm_that_waits(
@@ -2154,9 +2180,20 @@ fn arriving_disk_needs_a_vmm_that_waits(
     image_disk: Option<&Path>,
     waits: bool,
 ) -> Result<()> {
-    for disk in std::iter::once(disk).chain(image_disk) {
-        anyhow::ensure!(
-            waits || !crate::storage::arrival::is_incomplete(disk)?,
+    if waits {
+        return Ok(());
+    }
+    let disks = disk
+        .parent()
+        .context("the snapshot's disk has no directory")?;
+    let mut arriving = crate::storage::arrival::incomplete_in(disks)?;
+    if let Some(image) = image_disk {
+        if crate::storage::arrival::is_incomplete(image)? {
+            arriving.push(image.to_path_buf());
+        }
+    }
+    if let Some(disk) = arriving.first() {
+        bail!(
             "the disk {} is still arriving, and only a Firecracker whose --version says \
              disk-arrival waits for what has not arrived",
             disk.display()
@@ -4712,6 +4749,9 @@ async fn prepare_clone_substrate(
             for extra_disk in &restore_config.extra_disks {
                 let source = snap_disk_dir.join(&extra_disk.filename);
                 let dest = vm_dir.join(&extra_disk.filename);
+                if take_arriving_disk(&source, &dest)? {
+                    continue;
+                }
                 if tokio::fs::try_exists(&dest).await.with_context(|| {
                     format!("checking the clone's extra disk {}", extra_disk.filename)
                 })? {
@@ -7384,7 +7424,7 @@ pub async fn create_disk_only_snapshot_core(
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
 
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // One token per create: its freeze and the thaw of its guard order themselves by it.
     let freeze_token = uuid::Uuid::new_v4().simple().to_string();
@@ -8626,7 +8666,7 @@ pub async fn create_snapshot_core(
     // First, before the permit and before anything is staged: a source an earlier
     // create left gated is asked once more, and refused if it stays closed.
     refuse_a_source_left_gated(vsock_socket_path, &snapshot_config.vm_id).await?;
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // Acquire snapshot concurrency permit BEFORE pausing the VM.
     // This prevents dirty_ratio throttling when many VMs snapshot simultaneously.
@@ -9575,7 +9615,7 @@ pub async fn create_snapshot_ch(
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // CH snapshots are always self-contained (no diff base / parent chain).
     snapshot_config.parent_snapshot = None;
@@ -15142,7 +15182,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 signature,
                 body_of(source, signature),
                 &[
-                    "ensure_whole(disk_path,",
+                    "ensure_the_vms_disks_are_whole(disk_path)?;",
                     "let _staging = record_snapshot_staging(",
                     "clear_staging(",
                     "create_dir_or_subvolume(",
@@ -16094,8 +16134,11 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     #[test]
     fn a_restore_on_an_arriving_disk_needs_a_vmm_that_waits() {
         let dir = tempfile::tempdir().unwrap();
-        let (root, image) = (dir.path().join("disk.raw"), dir.path().join("image"));
-        for arriving in [&root, &image] {
+        let disks = dir.path().join("disk");
+        std::fs::create_dir(&disks).unwrap();
+        let (root, image) = (disks.join("disk.raw"), dir.path().join("image"));
+        let small = disks.join("disk-dir-0.raw");
+        for arriving in [&root, &small, &image] {
             arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false).unwrap();
             let table = crate::storage::arrival::table_of(arriving);
             std::fs::write(&table, "table").unwrap();
@@ -16117,6 +16160,51 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             let taken = body.find("prepare_clone_substrate(");
             assert!(asked.is_some() && asked < taken, "{restore}");
         }
+    }
+
+    /// Whoever fills the disk goes on writing to the file it has open, so the clone gets that
+    /// file, also where a copy of the disks' directory put another one.
+    #[test]
+    fn a_clone_takes_an_arriving_disk_and_leaves_a_whole_one() {
+        use crate::storage::arrival::{table_of, PRESENT};
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (source, dest) = (dir.path().join("snapshot"), dir.path().join("clone"));
+        let table = |state: u32| [4u32 << 20, state].map(u32::to_ne_bytes).concat();
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        std::fs::write(&source, "disk").unwrap();
+        std::fs::write(table_of(&source), table(PRESENT)).unwrap();
+        assert!(!take_arriving_disk(&source, &dest).unwrap());
+        assert!(source.exists() && !dest.exists());
+        for copied in [false, true] {
+            std::fs::write(&source, "disk").unwrap();
+            std::fs::write(table_of(&source), table(0)).unwrap();
+            if copied {
+                std::fs::write(&dest, "copy").unwrap();
+                std::fs::write(table_of(&dest), table(0)).unwrap();
+            }
+            let filled = (inode(&source), inode(&table_of(&source)));
+            assert!(take_arriving_disk(&source, &dest).unwrap());
+            assert_eq!((inode(&dest), inode(&table_of(&dest))), filled);
+            assert!(!source.exists() && !table_of(&source).exists());
+        }
+    }
+
+    /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
+    #[test]
+    fn a_vm_with_an_arriving_disk_beside_its_root_disk_is_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, small) = (
+            dir.path().join("rootfs.raw"),
+            dir.path().join("disk-dir-0.raw"),
+        );
+        for disk in [&root, &small] {
+            std::fs::write(disk, "disk").unwrap();
+        }
+        ensure_the_vms_disks_are_whole(&root).unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&small), [0; 8]).unwrap();
+        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        assert!(refused.to_string().contains("disk-dir-0.raw"), "{refused}");
     }
 
     #[test]
