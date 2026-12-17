@@ -232,6 +232,9 @@ pub enum FleetCommand {
     /// Wait for a pages-mode module to go, then remove everything it made
     #[command(hide = true)]
     RendersReap(FleetRendersReapArgs),
+    /// Serve a pages-mode module's renders and screenshots to viewers, fed on standard input
+    #[command(hide = true)]
+    RendersFrames(FleetRendersFramesArgs),
     /// Run the `?mode=starts` Solari split-flap demo server (serves /starts/v1 and /starts/audit)
     StartsDemo(Box<FleetStartsDemoArgs>),
 }
@@ -1153,6 +1156,18 @@ pub struct FleetAgentArgs {
     #[arg(long = "renders-arg", allow_hyphen_values = true, requires = "renders")]
     pub renders_args: Vec<String>,
 
+    /// Pages mode: the frame socket's IPv6 address, already on one of the host's interfaces
+    /// (a unit run as root puts it there before the agent). The agent only binds it, so it may
+    /// run as an unprivileged user; without this (and without --frames-ipv6-from-imds) an
+    /// agent with an IPv6 prefix serves on the prefix's ::1, which it puts on the host itself
+    #[arg(long, requires_all = ["renders", "tls"], conflicts_with_all = ["frames_ipv6_from_imds", "ipv6_prefix", "ipv6_prefix_from_imds"])]
+    pub frames_ipv6: Option<std::net::Ipv6Addr>,
+
+    /// Pages mode: the frame socket's IPv6 address is `<prefix>::1` of the IPv6 prefix IMDS
+    /// gives the instance's primary interface, already on the host, as --frames-ipv6
+    #[arg(long, requires_all = ["renders", "tls"], conflicts_with_all = ["ipv6_prefix", "ipv6_prefix_from_imds"])]
+    pub frames_ipv6_from_imds: bool,
+
     /// Starts mode: OCI image containing `starts-guest` (`make starts-image`). When set, the
     /// agent supervises `fcvm fleet starts-demo` behind the host's IPv4 SNI front and IPv6
     /// address, pausing VM launches whenever zero viewers are connected.
@@ -1294,6 +1309,21 @@ pub struct FleetRendersBenchArgs {
     /// Values for the Setup lists that the module cannot read itself (`side.name=value`)
     #[arg(long = "setup")]
     pub setup: Vec<String>,
+    /// Serve the frame socket (fleet/PROTOCOL.md, "The frame socket") without TLS on this
+    /// address: for host-local readers and the host checks (repeatable)
+    #[arg(long)]
+    pub frames_listen: Vec<String>,
+    /// Serve the frame socket with TLS on this address (repeatable), with the certificate in
+    /// --frames-tls-file (`tls.json`, the renderers' file)
+    #[arg(long = "frames-tls-listen", requires = "frames_tls_file")]
+    pub frames_tls_listen: Vec<String>,
+    /// Serve the frame socket with TLS on this address behind the host's IPv4 front: only this
+    /// host's own connections, each beginning with a PROXY protocol v2 header naming its viewer
+    /// (repeatable)
+    #[arg(long = "frames-proxied-listen", requires = "frames_tls_file")]
+    pub frames_proxied_listen: Vec<String>,
+    #[arg(long)]
+    pub frames_tls_file: Option<std::path::PathBuf>,
     /// Wait at this stage until the module is ended: the host checks' option
     /// (renders_teardown_check.py, renders_agent_check.py). Under the agent, an order to stop
     /// or the end of the connection ends a module held at a stage of its start (`cgroups` to
@@ -1323,6 +1353,27 @@ pub struct FleetRendersReapArgs {
     pub deadline_ms: u64,
     #[arg(long)]
     pub report: Option<std::path::PathBuf>,
+}
+
+/// `fcvm fleet renders-frames`: started by a pages-mode module, which feeds it on standard
+/// input and whose end of input ends it
+#[derive(Args, Debug)]
+pub struct FleetRendersFramesArgs {
+    /// The module's image store (`<run dir>/shots`)
+    #[arg(long)]
+    pub store: std::path::PathBuf,
+    /// Serve without TLS on this address (repeatable)
+    #[arg(long)]
+    pub listen: Vec<String>,
+    /// Serve with TLS on this address (repeatable)
+    #[arg(long = "tls-listen", requires = "tls_file")]
+    pub tls_listen: Vec<String>,
+    /// Serve with TLS on this address behind the IPv4 front (repeatable)
+    #[arg(long = "proxied-listen", requires = "tls_file")]
+    pub proxied_listen: Vec<String>,
+    /// The certificate file (`tls.json`), read again every 2 s
+    #[arg(long)]
+    pub tls_file: Option<std::path::PathBuf>,
 }
 
 /// `fcvm fleet lambda-tile`: a Lambda tile's runtime (fleet/PROTOCOL.md, "Lambda tile").

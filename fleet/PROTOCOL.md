@@ -1726,7 +1726,8 @@ replay on two sides at once, each on its own equal set of pinned CPUs: `fcvm` (e
 restores a new microVM running Chromium and discards it) and `kitesurf` (Kitesurf engines on
 workerd). Each side searches for the number of renders in flight its CPUs carry. Every figure
 is measured on the host from completed renders. Screenshots and per-render events go from the
-host to the page on the host's frame socket; the coordinator carries the summary below.
+host to the page on the host's frame socket ("The frame socket", below); the coordinator carries
+the summary below.
 
 `state.renders` is absent while no host runs the mode. With one:
 
@@ -1778,6 +1779,215 @@ In the recent-actions list a pages intent shows what was parsed and committed an
 a committed `renders_overlay` its text as kept, a committed `renders_transform` its `name`, and
 `{}` for a `renders_clear` and for any of the three that was refused. Its args as sent can hold
 text nobody checked.
+
+#### The frame socket
+
+A renders host serves one endpoint for viewers (version 1), over TLS with the fleet's wildcard
+certificate, from `fcvm fleet renders-frames`, a process of its own that the host module starts
+in `renders-harness/frames` and feeds on its standard input (`src/fleet/renders/frames.rs`):
+
+- `state.renders.frame_url`: the WebSocket `wss://renders-<host>-<token>.<subzone>/frames`, on
+  port 443 of the host's address `<prefix>::1` (the address a GPU host's aggregator takes; on a
+  renders host a unit run as root puts it there, see below).
+- `state.renders.frame_url_v4`: the same socket by its IPv4-only name, through the host's IPv4
+  front ("The IPv4 front"), which routes `renders-<host>-<token>-v4` to the socket's port in the
+  `renders` range of `fleet/published-ports.json`.
+- Images are fetched over HTTPS from the same host name and port as the socket the page is
+  connected to: `wss:` becomes `https:` and the path the image's path.
+
+The coordinator carries no frames. Everything a viewer needs when it cannot reach the host (the
+roster, the URLs, the last report and its age) is in `/live` `state.renders`. The socket runs
+while the host's module runs (an order to run, up to the order to stop).
+
+Messages are JSON text frames, each an object with a `type`. Either end ignores a `type` it does
+not know and fields it does not know. Host to viewer:
+
+- `hello`, once, first. `pages` is the roster in the wall's order, the same as
+  `state.renders.pages`; `shot` is the path template of an image.
+
+  ```json
+  {"type":"hello","v":1,"pages":[{"id":"example.com","url":"https://example.com/"}],"sides":["fcvm","kitesurf"],"shot":"/shot/{side}/{page}/{sha256}.jpg"}
+  ```
+
+- `render`, one per completed render this connection is sent. `seq` counts the side's renders;
+  `at` is when the answer arrived (Unix ms, the host's clock); `ms` is the render's time; `level`
+  is the side's renders in flight then; `sha256` and `bytes` are the screenshot's (absent when
+  `ok` is false, which carries `error`, a short text, instead); `skipped` is how many renders of
+  this tile completed since the last one this connection was sent. Right after the hello, each
+  tile that has rendered is sent its latest render, with `skipped` 0.
+
+  ```json
+  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","bytes":17377,"level":15,"skipped":0}
+  ```
+
+- `stats`, about once a second (and once right after the hello): `report` has the shape of
+  `state.renders.report` (sides, tiles, search state, `overlay_seq`).
+
+  ```json
+  {"type":"stats","at":1795623531000,"report":{"at":1795623531000,"sides":{"fcvm":{"search":{"in_flight":15,"phase":"adding"},"renders_per_s":41.5,"cpus_busy":38.2,"done":1200,"failed":0,"since":1795623400000}},"tiles":[{"page":"example.com","side":"fcvm","state":"rendering","renders_per_s":3.1,"last_ms":288.8,"last_at":1795623530696,"done":90,"failed":0}]}}
+  ```
+
+Viewer to host:
+
+- `want`: the least time between two `render` messages of one tile on this connection. Default
+  500; a smaller value is raised to 100 (and a larger one lowered to an hour). A viewer that
+  shows fewer or smaller tiles asks for a larger value. Any other message is ignored; one over
+  4 KiB closes the connection.
+
+  ```json
+  {"type":"want","per_tile_ms":500}
+  ```
+
+`GET /shot/<side>/<page>/<sha256>.jpg` answers `200`, `Content-Type: image/jpeg`,
+`Cache-Control: public, max-age=31536000, immutable`: the screenshot as the renderer returned it
+(1280x720, JPEG quality 80; 17 to 160 KB a page in the recorded campaign). Each tile keeps its four
+most recent distinct images: an image the tile no longer shows is there until the tile has moved
+on four images further (four other images have been its latest since), and answers `404` after
+that. The same image again is not a further one. Any other path answers `404`; a path with `..`,
+an empty part, or a `sha256` that is not 64 hex digits is `400`. There is no thumbnail in version
+1: the page fetches an image only when a tile's `sha256` changes, and no more often than its own
+cap for the tile.
+
+The host never waits on a viewer. The module publishes each completed render into a latest-value
+cell (per tile, the latest render and the count of the tile's renders) and a task of its own
+writes the changes to the frame process, which keeps the latest render of each tile and the
+latest stats. A connection holds, per tile, the count of the last render it was sent and when: a
+newer render of the tile replaces the pending one and adds to `skipped`, so memory per connection
+is bounded by the roster's size, never by the renders. A message not sent within 20 s ends the
+connection.
+
+Limits. A viewer holds one WebSocket and at most six image connections (a browser's parallel
+HTTP/1.1 connections to one host): 7 connections. A source is an IPv4 address or an IPv6 /64.
+
+| limit | number | why | over it |
+|---|---|---|---|
+| WebSockets in all | 256 | the viewers the socket serves | `503`, `Cache-Control: no-store`, `{"error":"the frame socket is full"}`, before the upgrade |
+| WebSockets from one source | 8 | | `503`, `{"error":"too many connections from this address"}` |
+| connections of any kind in all | 2048 | 256 x 7 = 1792, with a margin for handshakes in progress and a reloading page's old connections | closed at accept, before any TLS: no response |
+| connections of any kind from one source | 64 | 8 x 7 = 56, with the same margin | closed at accept |
+| new connections from one source | a burst of 64, then 16 a second | eight viewers reconnecting their seven connections at once; the page reconnects after 0.5 s, doubling to 10 s, under 6 a second for eight at the cap | closed at accept |
+
+The same limits apply on both paths, to the viewer's own address. Over IPv6 a viewer connects
+straight to the socket. Over IPv4 it connects through the host's IPv4 front, which connects from
+the host's own address and begins each connection with a PROXY protocol v2 header naming the
+viewer. The socket serves the front on a listener of its own (the agent's `--publish-ip` and the
+`renders` port, `--frames-proxied-listen`): there it closes a connection from any other address,
+one without a header and one whose header names no viewer, counts each connection against the
+total at accept, and applies the per-source limits and the rate to the address the header names
+once it is read. Its other listeners close a connection that begins with a header. The header and
+the TLS handshake share the handshake's 10 s. The front also relays at most 64 connections from
+one IPv4 address to the socket, as a coarse guard, and 2048 in all ("The IPv4 front"). Private and link-local sources
+(10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10, 0/8) are not counted per source;
+loopback is (nothing relays viewers to the socket over it). Image requests count as connections,
+not as WebSockets.
+A page turns a refusal of either kind, a `503` or a closed connection, into the tile text `Cannot
+reach this tile. Trying again.` and retries, as it does a failed connect or fetch.
+
+Every phase of a connection has a deadline (`src/fleet/renders/wire.rs`):
+
+| phase | deadline | then |
+|---|---|---|
+| the PROXY header (behind the front) and the TLS handshake | 10 s from accept, for both together | closed |
+| a request's head, and a kept-alive connection's wait for its next request | 10 s (hyper's header timer; a head is at most 16 KiB) | closed |
+| a write that makes no progress (a response, an image, a WebSocket message) | 20 s | the connection closes |
+| a viewer's message, from its first byte (at most 4 KiB, a frame declaring more is refused at its header) | 10 s | closed |
+| a message to a viewer | 20 s | closed |
+
+An image is read and written in 16 KiB pieces, so a response nobody reads holds one piece. Each
+accepted socket's buffers are fixed (SO_SNDBUF 128 KiB, SO_RCVBUF 16 KiB, which the kernel
+doubles), so a viewer that reads fast and then stops cannot grow its send buffer, and requests it
+pipelines wait in hyper's 16 KiB buffer and the receive buffer (hyper reads no further while it
+answers one). The frame process's cgroup (`renders-harness/frames`) has `memory.max` 1280 MiB and
+no swap, which counts the kernel's socket buffers: a connection holds at most about 130 KiB in the
+process (hyper's read buffer, rustls's buffers, a piece of an image) and 288 KiB of socket
+buffers, and a WebSocket up to 260 KiB more, so 2048 connections of which 256 are WebSockets hold
+about 901 MiB. At the limit the kernel kills the process and the module starts it again (below).
+The process needs a descriptor a connection and 256 more; it raises its soft open-file limit to
+its hard one and does not start when that is less. It runs under `SCHED_IDLE`: it shares the
+harness's CPUs with the replays and the drivers, which serve every measured render, and runs only
+when none of them wants a CPU. On the renders image the NIC's interrupts and its receive and
+transmit steering are on the harness's CPUs too (`fcvm-fleet-renders-nic.service`, checked queue
+by queue by `host-check.py host`; the image runs no irqbalance), so the softirq work viewers cause
+never runs on a side's CPUs.
+
+Over IPv4 the front's two sockets of each connection are the agent's memory, so the front treats a
+relay to the frame socket apart from every other place's (`src/fleet/agent/sni.rs`): both sockets'
+buffers are fixed, the viewer's as the frame socket's own (SO_SNDBUF 128 KiB, SO_RCVBUF 16 KiB) and
+the socket's side the mirror, a write that makes no progress for 20 s either way ends the relay,
+and so does a viewer that has not taken all the relay sent it 20 s after the frame socket closed,
+however steadily it reads; such a relay is reset at both ends, so nothing stays queued in the kernel. It relays at
+most 2048 such connections at once. On a renders host that serves viewers the agent's own cgroup
+(the unit's `agent` subgroup, which holds the agent and the module's reaper and none of the
+module's cgroups) has `memory.max` 3072 MiB and no swap. It counts 2048 relays, each with
+2 x (128 + 16 + 16 + 128) KiB of socket buffers, 32 KiB of relay buffers, 32 KiB of ClientHello and
+up to 128 KiB the viewer sent past its hello before the buffers were fixed (the kernel's default
+receive buffer, `net.ipv4.tcp_rmem`'s middle value; the place is known only once the hello is
+read): 1536 MiB. It counts the front's other 6144 connections in their ClientHello, each with
+that default receive buffer and 32 KiB of hello: 960 MiB. With 256 MiB assumed for the agent
+itself, not yet measured (`renders_agent_check.py` records the cgroup's `memory.peak`), that is
+2752 MiB, 320 MiB under the limit. Such an agent refuses to start with anything else for its front
+to relay (GPU slots, phones, Windows sandboxes, Minecraft servers, an aggregator). GPU hosts set no
+limit on the agent, and their places' relays keep the kernel's sockets.
+
+No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator):
+every response the socket's router makes carries `Access-Control-Allow-Origin: *`, the `101` and
+the router's own rejections included. A connection closed at accept, at a deadline, or by hyper
+for a head it cannot parse gets no such response.
+
+A frame process that exits (a certificate it cannot load, its port taken, its memory limit) is
+started again after 1 s, doubling to 30 s; the module renders on meanwhile, counts the starts in
+its samples and `report.json` (`frames_restarts`), and logs the process's last line of standard
+error with each. The module's reports carry the plain listener's `frame_url` only while the process
+says it serves (its `renders frames serving on` line, until it exits). The names the coordinator
+mints from the hello's addresses stay published meanwhile. The agent binds every address and port
+the socket will listen on once at its start, and does not start, naming the address and the OS's
+reason, when one cannot be bound. A certificate the module's user cannot read
+stops the module at its start with the file and the user named (`withheld` in the agent's reports).
+The images are under the module's run directory and the process is in the module's harness cgroup,
+so the module's reaper removes both however the module ends.
+
+Running as an unprivileged user (a renders host's agent runs as `ubuntu`): the agent writes the
+certificate it fetches (`--tls-secret`) to `--tls-dir`, a directory of its own (the unit's
+`RuntimeDirectory=`), mode 0600 as its user, which the frame process (the same user) reads. The
+IPv6 address is put on the host by a unit run as root before the agent (`<prefix>::1` of the
+prefix IMDS gives the primary interface), and the agent is given it with `--frames-ipv6
+<address>` or `--frames-ipv6-from-imds`, binds it, and adds nothing; it refuses to start, naming
+the address and the command that adds it, when the address is not on the host. The options are
+refused without a certificate (`--tls-secret` or `--tls-file`). Port 443 needs no
+capability on the renders image: its `net.ipv4.ip_unprivileged_port_start=0` (for the replays'
+ports 80, 443 and 53) covers both families. On the image the root unit is
+`fcvm-fleet-renders-address.service` (`fleet/ami/renders/renders-address.sh`), which the agent's
+unit requires: it adds the address and writes the agent's `--publish-ip <private IPv4 address>
+--public-ipv4-from-imds --frames-ipv6 <address>`, checking each value the metadata service gives (a
+MAC address, a global unicast IPv6 /80, a private IPv4 address, an interface name the kernel
+allows) and writing nothing on any other. The agent's unit checks the user data's options before
+the agent starts (`host-check.py user-data`): the user data gives only `--dial`, `--access-secret`,
+`--tls-secret`, `--secret-region`, `--spot-notice-url` and `--store-ready-file`, and any other is
+refused with a message that says the image gives it. The IPv4 front and the frame socket's IPv4 port
+bind the host's private address, not `0.0.0.0`: a wildcard listener on 443 would take the port
+from the module's replays on 127.0.0.1 and 127.0.0.3.
+
+What the page does with it:
+
+- A tile shows the image of its last `render` with `ok`, the render's `ms`, and one mark per
+  `render` in its strip. `skipped` renders are drawn as skipped marks, never as fewer renders.
+- Every figure (renders a second, CPU per render, in flight, the search's state, failed counts)
+  comes from `stats.report` or, without the socket, from `state.renders.report` with its age. The
+  page never counts messages to make a figure.
+- Without the socket: each tile says `Cannot reach this tile. Trying again.` and shows the last
+  report's numbers with their age. Nothing is blank.
+- A tile's image, state by state:
+  - no `render` with `ok` for the tile yet: `Waiting for the first render` with the clock;
+  - a `render` arrived and its image is being fetched for the first time: the tile keeps
+    `Waiting for the first render` with the clock until the image has loaded, then shows it. The
+    render's time and its mark on the strip show at once (they need no image);
+  - a later image is being fetched: the tile keeps showing the image it has until the new one has
+    loaded, then swaps. It never shows an empty frame between two images;
+  - a fetch fails (a network error, or `404` because the tile has moved four images on): the tile
+    keeps the image it has, if any, and fetches the image of the tile's newest `render` at its
+    next turn under the cap. With no image yet, or after three fetches in a row have failed, the
+    tile says `Cannot reach this tile. Trying again.` over what it has, and goes on trying at the
+    cap; the text goes when a fetch succeeds.
 
 ## Agent
 
@@ -2388,7 +2598,9 @@ is 8 base32 characters), and a place of this host reports `<id>`: a GPU slot or 
 (`slot-<n>`, `phone-<n>`), a Windows sandbox (`win-<n>`), a Minecraft server's view socket
 (`mc-<n>`) or the host's aggregator (`agg-<host>`). Every other connection is closed without a
 byte sent: bytes that are not a ClientHello, a hello with no server name, any other name, a
-hello not complete within 10 s or over 16 KiB, and connections past 8192 at once. Every place
+hello not complete within 10 s or over 16 KiB, and connections past 8192 at once (past 2048 to a
+renders host's frame socket, whose relays alone have fixed buffers and a 20 s deadline on write
+progress: "The frame socket"). Every place
 sees the front's connections come from the host's own address, so the front also counts them
 by source (an IPv4 address; `src/fleet/agent/sni.rs`) and closes, without a byte and before
 it dials the place, a connection whose source already has 32 connections in their

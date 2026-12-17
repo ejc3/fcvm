@@ -2835,7 +2835,11 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
             .as_deref()
             .context("--tls-listen needs --tls-file")?;
         let certs = crate::fleet::aggregate::tls::CertFile::load(file)?;
-        tokio::spawn(certs.clone().watch(crate::fleet::aggregate::tls::RELOAD));
+        tokio::spawn(
+            certs
+                .clone()
+                .watch(crate::fleet::aggregate::tls::RELOAD, "starts"),
+        );
         for addr in &args.tls_listen {
             let l = crate::fleet::aggregate::tls::TlsListener::bind(addr, certs.clone()).await?;
             info!(local = %l.address(), "starts-demo serving TLS");

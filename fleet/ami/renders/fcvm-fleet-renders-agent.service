@@ -3,7 +3,14 @@
 # only where a host's boot (the launch template's user data in ejc3/aws) wrote the host's own
 # arguments to /etc/fcvm-fleet/agent.env (FLEET_AGENT_ARGS: the coordinator, the access token).
 # /etc/fcvm-fleet/renders.env, written at build by host-check.py from renders.conf, holds the
-# mode's (RENDERS_AGENT_ARGS) and a place for the frame server's (RENDERS_FRAME_ARGS).
+# mode's (RENDERS_AGENT_ARGS) and the frame socket's that are the same on every host
+# (RENDERS_FRAME_ARGS). /run/fcvm-fleet-renders/address.env, written at boot by
+# fcvm-fleet-renders-address.service as root, holds the frame socket's addresses
+# (RENDERS_ADDRESS_ARGS): this unit requires that one, so it does not start without them; a
+# validation boot, which runs neither, starts this unit's words without the file. The agent
+# writes the certificate it fetches to its runtime directory, /run/fcvm-fleet-tls, 0600 as its
+# user, which the frame process (the same user) reads. Port 443 needs no capability: the image's
+# net.ipv4.ip_unprivileged_port_start=0, for the replays' ports, covers it.
 #
 # The unit's properties are bench/chromium/renders_bench.sh's (unit_props), the unit the
 # recorded campaign's module ran in, and test_pipeline.py compares the two: the module puts each
@@ -13,8 +20,8 @@
 # build user, as that module did; the user's runtime directory exists from boot (lingering).
 [Unit]
 Description=fcvm fleet agent: pages mode's host module
-Requires=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service
-After=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service user@1000.service network-online.target
+Requires=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
+After=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service user@1000.service network-online.target
 Wants=network-online.target user@1000.service
 ConditionPathExists=/etc/fcvm-fleet/agent.env
 # The pool unit, skipped by its own condition, still satisfies Requires=, so a damaged
@@ -25,9 +32,15 @@ AssertPathExists=/etc/fcvm-fleet/renders.conf
 User=ubuntu
 EnvironmentFile=/etc/fcvm-fleet/agent.env
 EnvironmentFile=/etc/fcvm-fleet/renders.env
+EnvironmentFile=-/run/fcvm-fleet-renders/address.env
 Environment=HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1000 RUST_LOG=info
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS
+# The user data gives only what names the stack: anything else is the image's, and refused here
+# with a message that says so, before the agent parses its arguments.
+ExecStartPre=/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py user-data $FLEET_AGENT_ARGS
+ExecStart=/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS $RENDERS_ADDRESS_ARGS
+RuntimeDirectory=fcvm-fleet-tls
+RuntimeDirectoryMode=0700
 Delegate=yes
 DelegateSubgroup=agent
 LimitNOFILE=1048576

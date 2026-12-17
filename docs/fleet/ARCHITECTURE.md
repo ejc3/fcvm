@@ -2479,6 +2479,44 @@ is left.
 - **The kernel rule.** The module refuses to run on a kernel without the bridge teardown fix
   (`kernel_has_bridge_fix`).
 
+### The frame socket
+
+With `--frames-listen` or `--frames-tls-listen` (the agent passes the TLS one; see "In the fleet
+agent") the module serves each completed render and the screenshots to viewers, as
+fleet/PROTOCOL.md, "The frame socket", describes. Nothing on a render's clock changes: the
+worker asks the driver for the bytes it already decoded and writes them to its staging file once
+the answer is in hand, before the line that answers.
+
+| who | owns | ends it |
+|---|---|---|
+| a worker | its staging file (`<run dir>/shots-incoming/<side>-<index>.jpg`), written after each answer | the module's rename |
+| the module's loop | the image store (`<run dir>/shots/<side>/<page>/<sha256>.jpg`): it renames a staged image in on the line that answers, and removes a tile's images past its four most recent; and the feed cell (per tile the latest render and its count, and the latest report), which it writes without waiting | the reaper, with the run directory |
+| the frames task (`renders::feed::supervise`, spawned by `run`) | the frame process (`fcvm fleet renders-frames`, in `renders-harness/frames`), which it starts again after 1 s, doubling to 30 s, when it exits, and feeds from the cell on its standard input | `run` aborts and awaits it before the reaper is let go; the process is killed with its handle, reads end of input when the module is gone, and is in a cgroup the reaper kills |
+| the frame process | its listeners and one task per viewer: the latest render of each tile, the latest stats, and per viewer the count and time of the last render sent of each tile | end of input, or the reaper |
+
+The module's loop never writes to a socket or a pipe, and a viewer that stops reading waits in its
+own send: the frame process holds one render per tile, not a queue, and counts what a viewer was
+not sent (`skipped`) from the tile's count. A frame process that cannot start (no certificate, the
+port taken) is retried while the module renders on; the retries are counted as `frames_restarts`
+in the samples and `report.json`.
+
+What a viewer can make the frame process hold is bounded by caps on connections of any kind,
+taken at accept before any TLS (2048 in all, 64 from one source: the WebSocket limits, 256 and 8,
+times a viewer's seven connections), a rate of new connections per source (a burst of 64, then 16
+a second), fixed socket buffers, a deadline on every phase of a connection (handshake, request
+head and kept-alive idle, any write, a viewer's message), and the frames cgroup's `memory.max`
+(1280 MiB, from those caps with the socket buffers; at the limit the process is killed and started
+again). Over IPv4 the front names each viewer in a PROXY protocol v2 header on a listener that
+takes nothing else, so the per-source limits apply to the viewer's address on both paths. The
+front's relays to the socket have fixed socket buffers, a 20 s deadline on write progress each way
+and a cap of 2048, and the agent's own cgroup is confined to the harness's CPUs (`cpuset.cpus`)
+and a `memory.max` of 3072 MiB that covers them.
+The numbers and their arithmetic are fleet/PROTOCOL.md's, "The frame socket". The process runs
+under `SCHED_IDLE` on the harness's CPUs, so it runs only when the replays and the drivers leave a
+CPU idle. It is not given a `cpu.max`: that needs the `cpu` controller enabled in the unit and the
+harness, which would make the sides and the harness's other parts scheduling groups of their own,
+a change to how the reference was measured.
+
 ### Start and end
 
 Stages, written to `--status-file` as the module reaches each: `start` (the reaper is
@@ -2569,7 +2607,11 @@ starts nothing of the mode.
   census): the hello and no report before the first order; renders on both sides; an overlay
   order end to end (the report's `overlay_seq`, each side's injected file); `run: false` while
   rendering and while held at `HOLD_STAGES` (nothing left, the agent up and rendering again);
-  SIGKILL of the agent at each stage and SIGTERM while rendering (nothing left). One line per
+  SIGKILL of the agent at each stage and SIGTERM while rendering (nothing left, the frame
+  process, its port and the image store included); and with the frame socket on a plain loopback
+  listener (`FRAMES`, default `127.0.0.1:28790`), the `frames` case: the hello, a `render` with
+  `ok` for every tile, each tile's image a JPEG of the viewport, a larger `want` lowering the rate,
+  and a ninth connection from one source refused with 503. One line per
   case, all of them in `<OUT>.agent-check.json`; the exit status is 1 when any fails.
 - **Reports** go only after the connection's first `renders` order (the dialing agent keeps
   that rule per connection), about every 5 s: the module's own while its loop runs (every
@@ -2578,6 +2620,24 @@ starts nothing of the mode.
   `withheld` with its error, and is started again after 60 s while the order says run, or at
   once on any new order. An agent started again right after it was killed reports `withheld`
   (the run directory's lock) until the killed module's reaper has finished its sweep.
+- **The frame socket.** With a certificate (`--tls-secret` or `--tls-file`) the agent has the
+  module serve its frame socket with TLS: on port 443 of `<prefix>::1` with an IPv6 prefix (the
+  address the agent puts on the host, as for a GPU host's aggregator; `--renders` therefore
+  refuses `--aggregate-tls-port` beside a prefix), and with `--tls-publish-base` on the
+  `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
+  and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
+  as it records the route `renders-<host>`; the coordinator names both from them. The front
+  relays at most 64 connections from one source to the socket (eight viewers behind one
+  address, each with its WebSocket and six image connections), 2048 in all, and sends each
+  one's address first, in a PROXY protocol v2 header, to a listener of the socket's that takes
+  only such connections (`--frames-proxied-listen`), so the socket's own per-source limits
+  apply to it. On a renders host the agent runs as `ubuntu`: a unit run as root puts
+  `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
+  (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
+  agent's own. On the renders image that unit is `fcvm-fleet-renders-address.service`, which also
+  gives the agent the host's private IPv4 address as `--publish-ip` (a wildcard 443 would collide
+  with the replays' 443 on loopback); renders.conf's `RENDERS_FRAME_ARGS` holds the options that
+  are the same on every host, and the user data only what names the stack.
 - **Records are bounded** under the agent, which runs as long as its host (`AGENT_BOUNDS`):
   `renders.jsonl` is rotated at 64 MiB and `samples.jsonl` at 16 MiB, each keeping one
   previous file (`.1`), and only the newest 50 failed clones' logs are kept (a log is counted

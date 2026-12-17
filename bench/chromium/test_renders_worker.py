@@ -21,6 +21,7 @@ import renders_worker  # noqa: E402
 
 STAND_IN_REQBENCH = textwrap.dedent('''
     calls = []
+    kept = []
     def become_child_subreaper():
         calls.append("subreaper")
     def fcvm_state_dir(fcvm):
@@ -38,6 +39,7 @@ STAND_IN_REQBENCH = textwrap.dedent('''
             raise RuntimeError("no clone")
         if "interrupt" in args.url:
             raise KeyboardInterrupt()
+        kept.append(getattr(args, "keep_image", False))
         if "survive" in args.url:
             error = SurvivedTeardown("firecracker outlived the kill")
             error.record = {"teardown": {"survivors": ["firecracker"]}}
@@ -45,6 +47,8 @@ STAND_IN_REQBENCH = textwrap.dedent('''
         rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "log": None,
                "render": {"image_sha256": "abc", "image_bytes": 7, "viewport": args.viewport,
                           "width": 1280, "height": 720}}
+        if getattr(args, "keep_image", False):
+            rec["render"]["image"] = b"\\xff\\xd8 fcvm"
         if not rec["ok"]:
             rec["error"] = "render failed"
             rec["failure_stage"] = "navigate"
@@ -60,17 +64,36 @@ STAND_IN_CDPDRIVE = textwrap.dedent('''
     def parse_viewport(text):
         if text and "x" not in text:
             raise ValueError(f"--viewport wants WIDTHxHEIGHT, got {text!r}")
+    kept = []
     def drive(ns):
+        kept.append(getattr(ns, "keep_image", False))
         if "explode" in ns.url:
             raise OSError("refused")
-        return {"ok": True, "image_sha256": "def", "image_bytes": 9, "width": 1280, "height": 720,
-                "viewport": ns.viewport, "stages": {"navigate_ms": 3.0}}
+        out = {"ok": True, "image_sha256": "def", "image_bytes": 9, "width": 1280, "height": 720,
+               "viewport": ns.viewport, "stages": {"navigate_ms": 3.0}}
+        if getattr(ns, "keep_image", False):
+            out["image"] = b"\\xff\\xd8 kite"
+        return out
 ''')
 
 
-def run(argv, jobs):
+class Lines(io.StringIO):
+    """The worker's output, noting at each line whether the shot file was there then."""
+
+    def __init__(self, shot=None):
+        super().__init__()
+        self.shot = shot
+        self.shot_there = []
+
+    def write(self, text):
+        if self.shot and text.strip():
+            self.shot_there.append(os.path.exists(self.shot))
+        return super().write(text)
+
+
+def run(argv, jobs, stdout=None):
     stdin = io.StringIO("".join(json.dumps(j) + "\n" for j in jobs))
-    stdout = io.StringIO()
+    stdout = stdout if stdout is not None else io.StringIO()
     status = renders_worker.main(argv, stdin=stdin, stdout=stdout)
     return status, [json.loads(line) for line in stdout.getvalue().splitlines()]
 
@@ -215,6 +238,56 @@ class WorkerProtocol(unittest.TestCase):
                 stdin=io.StringIO('{"seq": 1, "page": 0, "url": "https://a.test/"}\n'),
                 stdout=stdout)
         self.assertEqual(stdout.getvalue(), "")
+
+    def test_without_a_shot_file_no_image_is_kept_and_the_rows_are_as_before(self):
+        _, lines = self.fcvm([{"seq": 1, "page": 0, "url": "https://a.test/", "level": 4}])
+        _, kite = run(["--side", "kitesurf", "--index", "0", "--bench", self.dir.name],
+                      [{"seq": 7, "page": 2, "url": "https://a.test/", "level": 3, "address": "x:1"}])
+        import cdpdrive
+        import reqbench
+        self.assertEqual(reqbench.kept + cdpdrive.kept, [False, False])
+        for row in lines + kite:
+            self.assertNotIn("shot", row)
+        self.assertEqual(sorted(lines[1]), ["answered", "error", "ms", "ok", "seq"])
+
+    def test_with_a_shot_file_the_image_is_written_before_the_line_that_answers(self):
+        shot = os.path.join(self.dir.name, "fcvm-3.jpg")
+        out = Lines(shot)
+        status, lines = run(["--side", "fcvm", "--index", "3", "--bench", self.dir.name,
+                             "--run-id", "r", "--out-dir", self.dir.name, "--fcvm", "/bin/true",
+                             "--serve-pid", "42", "--data-root", self.dir.name,
+                             "--cgroup-procs", "/sys/fs/cgroup/x/cgroup.procs", "--shot-file", shot],
+                            [{"seq": 1, "page": 0, "url": "https://a.test/", "level": 4},
+                             {"seq": 2, "page": 0, "url": "https://fail.test/", "level": 4}], out)
+        self.assertEqual(status, 0)
+        answered, row = lines[1], lines[2]
+        self.assertEqual((answered["shot"], answered["sha256"], answered["bytes"]), (True, "abc", 7))
+        # the file is there when the answer is written, and not before the render
+        self.assertEqual(out.shot_there[:2], [False, True])
+        with open(shot, "rb") as handle:
+            self.assertEqual(handle.read(), b"\xff\xd8 fcvm")
+        # the row after the teardown is the record's, without the image or the flag
+        self.assertNotIn("shot", row)
+        self.assertEqual(row["sha256"], "abc")
+        # a failed render writes nothing and says nothing of a shot
+        self.assertEqual([("shot" in r) for r in lines[3:]], [False, False])
+        import reqbench
+        self.assertEqual(reqbench.kept, [True, True])
+
+        kite_shot = os.path.join(self.dir.name, "kitesurf-0.jpg")
+        out = Lines(kite_shot)
+        _, kite = run(["--side", "kitesurf", "--index", "0", "--bench", self.dir.name,
+                       "--shot-file", kite_shot],
+                      [{"seq": 7, "page": 2, "url": "https://a.test/", "level": 3, "address": "x:1"},
+                       {"seq": 8, "page": 2, "url": "https://explode.test/", "level": 3, "address": "x:1"}], out)
+        self.assertEqual((kite[1]["shot"], kite[1]["sha256"]), (True, "def"))
+        self.assertEqual(out.shot_there[:2], [False, True])
+        with open(kite_shot, "rb") as handle:
+            self.assertEqual(handle.read(), b"\xff\xd8 kite")
+        self.assertNotIn("shot", kite[2])
+        for row in lines + kite:
+            self.assertNotIn("image", row)
+            self.assertNotIn("image", row.get("detail") or {})
 
     def test_the_fcvm_side_refuses_to_start_without_its_arguments(self):
         with self.assertRaises(SystemExit):

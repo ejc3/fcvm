@@ -1224,7 +1224,7 @@ pub async fn cmd(args: FleetAggregateArgs) -> Result<()> {
             .as_deref()
             .context("--tls-listen needs --tls-file")?;
         let certs = tls::CertFile::load(file)?;
-        tokio::spawn(certs.clone().watch(tls::RELOAD));
+        tokio::spawn(certs.clone().watch(tls::RELOAD, "aggregator"));
         for addr in &args.tls_listen {
             let l = tls::TlsListener::bind(addr, certs.clone()).await?;
             eprintln!(

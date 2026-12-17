@@ -27,7 +27,8 @@ KERNEL = Path("/etc/fcvm-fleet/renders-kernel")
 ENV = Path("/etc/fcvm-fleet/renders.env")
 POOL = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")
 SNAPSHOTS = Path("/mnt/fcvm-btrfs/snapshots")
-UNITS = ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service")
+UNITS = ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service",
+         "fcvm-fleet-renders-address.service", "fcvm-fleet-renders-nic.service")
 
 RECORD_FIELDS = ("fcvm_commit", "kitesurf_commit", "bundle_sha256", "kernel_release", "boot_params", "hugepages")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -158,15 +159,130 @@ def agent_args(conf, record, urls):
     return words
 
 
+def frame_args(conf):
+    """renders.conf's RENDERS_FRAME_ARGS, checked as words a systemd environment file can hold."""
+    words = conf["RENDERS_FRAME_ARGS"].split()
+    for word in words:
+        if re.search(r"[\s\"'$`\\]", word):
+            raise ValueError(f"frame argument {word!r} cannot go in a systemd environment file")
+    return " ".join(words)
+
+
+# What the user data's agent.env may give the agent: what names the stack. Everything else is the
+# image's (renders.env, or fcvm-fleet-renders-address.service). --stdio is a validation boot's own
+# connection (pipeline_guest.py's renders unit proof).
+USER_DATA_OPTIONS = ("--dial", "--access-secret", "--tls-secret", "--secret-region", "--spot-notice-url",
+                     "--store-ready-file", "--stdio")
+
+
+def user_data_problems(words):
+    """What in the user data's FLEET_AGENT_ARGS (`words`) is not the user data's to give."""
+    problems = []
+    for word in words:
+        if word.startswith("--") and word.split("=", 1)[0] not in USER_DATA_OPTIONS:
+            problems.append(f"{word.split('=', 1)[0]} in the user data's agent.env is the image's to give "
+                            "(renders.env, or fcvm-fleet-renders-address.service); the user data gives only "
+                            + ", ".join(USER_DATA_OPTIONS[:-1]))
+    return problems
+
+
+def cpu_list(text):
+    """A kernel CPU list (`0-3,8`) as a set of CPUs."""
+    cpus = set()
+    for part in filter(None, text.strip().split(",")):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def cpu_mask(cpus):
+    """A set of CPUs as the kernel's mask text: 32-bit hex words, highest first, comma separated."""
+    value = sum(1 << c for c in cpus)
+    words = []
+    while True:
+        words.append(f"{value & 0xffffffff:08x}")
+        value >>= 32
+        if not value:
+            break
+    return ",".join(reversed(words))
+
+
+def mask_cpus(text):
+    """The kernel's mask text as a set of CPUs."""
+    value = int(text.strip().replace(",", "") or "0", 16)
+    return {c for c in range(value.bit_length()) if value >> c & 1}
+
+
+def nic_queues(iface, sys_root):
+    """The default route's interface's interrupts (its PCI device's MSI vectors) and its receive and
+    transmit queues' steering files."""
+    net = Path(sys_root, "class/net", iface)
+    irqs = sorted(int(p.name) for p in Path(net, "device/msi_irqs").iterdir()) if Path(net, "device/msi_irqs").is_dir() else []
+    rps = sorted(net.glob("queues/rx-*/rps_cpus"))
+    xps = sorted(net.glob("queues/tx-*/xps_cpus"))
+    return irqs, rps, xps
+
+
+def default_iface(route):
+    """The interface of the default IPv4 route (`route`: /proc/net/route's text), or ""."""
+    for line in route.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == "00000000":
+            return fields[0]
+    return ""
+
+
+def pin_nic(conf, proc_root=Path("/proc"), sys_root=Path("/sys")):
+    """Put the NIC's interrupts and its receive and transmit steering on the harness's CPUs
+    (RENDERS_CPUS_HARNESS), so the softirq work viewers cause never runs on a side's CPUs.
+    Returns what could not be written."""
+    harness = cpu_list(conf["RENDERS_CPUS_HARNESS"])
+    iface = default_iface(Path(proc_root, "net/route").read_text())
+    if not iface:
+        return ["the host has no default route, so no NIC to pin"]
+    irqs, rps, xps = nic_queues(iface, sys_root)
+    problems = [] if irqs else [f"{iface} has no MSI interrupts to pin"]
+    writes = [(Path(proc_root, "irq", str(n), "smp_affinity_list"), conf["RENDERS_CPUS_HARNESS"]) for n in irqs]
+    writes += [(path, cpu_mask(harness)) for path in rps + xps]
+    for path, value in writes:
+        try:
+            path.write_text(value + "\n")
+        except OSError as e:
+            problems.append(f"{path}: {e.strerror}")
+    return problems
+
+
+def nic_problems(conf, proc_root=Path("/proc"), sys_root=Path("/sys")):
+    """Every NIC queue whose interrupt or steering is outside the harness's CPUs, by name."""
+    harness = cpu_list(conf["RENDERS_CPUS_HARNESS"])
+    iface = default_iface(Path(proc_root, "net/route").read_text())
+    if not iface:
+        return ["the host has no default route, so no NIC was pinned"]
+    irqs, rps, xps = nic_queues(iface, sys_root)
+    problems = [] if irqs else [f"{iface} has no MSI interrupts"]
+    for n in irqs:
+        try:
+            cpus = cpu_list(Path(proc_root, "irq", str(n), "smp_affinity_list").read_text())
+        except OSError:
+            cpus = set()
+        if not cpus or not cpus <= harness:
+            problems.append(f"{iface} interrupt {n} is not on the harness's CPUs")
+    for path in rps + xps:
+        cpus = mask_cpus(path.read_text())
+        if not cpus or not cpus <= harness:
+            problems.append(f"{iface} {path.parent.name} {path.name} is not the harness's CPUs")
+    return problems
+
+
 def agent_env(conf, record, urls):
     """/etc/fcvm-fleet/renders.env, read by fcvm-fleet-renders-agent.service."""
     return ("# Written at build by fleet/ami/renders/build.sh (host-check.py agent-env) from renders.conf.\n"
             "# The host's own arguments (the coordinator, the access token) are in agent.env, which the\n"
             "# instance's user data writes.\n"
             'RENDERS_AGENT_ARGS="' + " ".join(agent_args(conf, record, urls)) + '"\n'
-            "# The frame server's options for viewers. Empty until the frame server exists; its change adds\n"
-            "# them here.\n"
-            "RENDERS_FRAME_ARGS=\n")
+            "# The frame socket's options that are the same on every host (renders.conf). Its addresses are\n"
+            "# fcvm-fleet-renders-address.service's, in /run/fcvm-fleet-renders/address.env.\n"
+            'RENDERS_FRAME_ARGS="' + frame_args(conf) + '"\n')
 
 
 def build_record(*, fcvm_commit, kitesurf_commit, index_js, release, conf):
@@ -254,6 +370,9 @@ def check_host(conf):
     for unit in UNITS:
         if run(["systemctl", "is-enabled", unit]).stdout.strip() != "enabled":
             problems.append(f"{unit} is not enabled")
+    problems += nic_problems(conf)
+    if run(["systemctl", "is-active", "irqbalance.service"]).stdout.strip() == "active":
+        problems.append("irqbalance is running and moves the NIC's interrupts off the harness's CPUs")
     if run(["systemctl", "is-active", UNITS[0]]).stdout.strip() != "active":
         problems.append(f"{UNITS[0]} did not reserve the pool this boot")
     user = conf["RENDERS_USER"]
@@ -326,8 +445,20 @@ def main(argv):
         record = json.loads(RECORD.read_text())
         sys.stdout.write(agent_env(conf, record, campaign_urls(Path(conf["RENDERS_SRC"], "bench/chromium/corpus_campaign.sh"))))
         return 0
+    if mode == "user-data":
+        # The agent unit's ExecStartPre, with the user data's FLEET_AGENT_ARGS as its arguments.
+        problems = user_data_problems(argv[2:])
+        for problem in problems:
+            print("renders agent: " + problem, file=sys.stderr)
+        return 1 if problems else 0
+    if mode == "nic-pin":
+        # fcvm-fleet-renders-nic.service, as root before the agent.
+        problems = pin_nic(conf)
+        for problem in problems:
+            print("renders NIC: " + problem, file=sys.stderr)
+        return 1 if problems else 0
     if mode not in ("boot", "host"):
-        raise SystemExit("usage: host-check.py boot|host|record|agent-env")
+        raise SystemExit("usage: host-check.py boot|host|record|agent-env|user-data|nic-pin")
     problems = check_boot(conf) if mode == "boot" else check_host(conf)
     for problem in problems:
         print("renders host check: " + problem, file=sys.stderr)

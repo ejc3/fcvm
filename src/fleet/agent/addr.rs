@@ -125,6 +125,20 @@ pub async fn add_host_address(addr: Ipv6Addr) -> Result<()> {
     Ok(())
 }
 
+/// Whether the frame socket can listen on `addr`, which binding it (and letting it go) tells
+/// before the module starts. The error names the address and the OS's reason, and for an
+/// address that is not on the host, what puts it there.
+pub fn probe_listen(addr: std::net::SocketAddr) -> Result<()> {
+    match std::net::TcpListener::bind(addr) {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => bail!(
+            "the frame socket cannot listen on {addr} ({e}): the address is not on this host; the unit run as root before the agent puts it there (ip -6 addr replace {}/128 dev <the default IPv6 route's interface> nodad)",
+            addr.ip()
+        ),
+        Err(e) => bail!("the frame socket cannot listen on {addr}: {e}"),
+    }
+}
+
 /// fcvm's routed mode needs root, so an agent given a prefix must run as root; refusing at
 /// start beats every VM failing (and being retried) with the same configuration error.
 pub fn check_routed_user(routed: bool, root: bool) -> Result<()> {
@@ -151,6 +165,25 @@ pub fn vm_args(prefix: &Prefix, addr: Ipv6Addr) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame socket's addresses and ports are bound before the module starts: one not on
+    /// the host says what puts it there, a port taken says so, with the address.
+    #[test]
+    fn the_frame_sockets_addresses_and_ports_are_probed() {
+        assert!(probe_listen("[::1]:0".parse().unwrap()).is_ok());
+        let e = probe_listen("[2001:db8:ffff::1]:20217".parse().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ip -6 addr replace 2001:db8:ffff::1/128"), "{e}");
+        assert!(e.contains("[2001:db8:ffff::1]:20217"), "{e}");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = taken.local_addr().unwrap();
+        let e = probe_listen(at).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("cannot listen on {at}")) && e.contains("in use"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn a_routed_agent_must_be_root() {

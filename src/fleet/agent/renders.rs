@@ -18,6 +18,7 @@
 
 use crate::cli::FleetRendersBenchArgs;
 use crate::fleet::renders::{Bounds, Signals};
+use anyhow::Context as _;
 use fleet_core::protocol::AgentMsg;
 use fleet_core::renders::{RendersHost, RendersOrder, RendersReport};
 use fleet_core::renders_search::SearchParams;
@@ -42,6 +43,126 @@ pub const AGENT_BOUNDS: Bounds = Bounds {
     samples_bytes: 16 << 20,
     failed_clone_logs: 50,
 };
+
+/// The memory limit (`memory.max`, no swap) of the agent's own cgroup, the unit's
+/// `DelegateSubgroup`, on a renders host that serves viewers: the agent process (its IPv4
+/// front among it) and the module's reaper, never the module's cgroups beside it. What the
+/// front can hold:
+///
+/// - [`super::sni::MAX_RENDERS_RELAYED`] (2048) relays to the frame socket, each with two sockets of
+///   fixed buffers, 2 x (128 + 16 + 16 + 128) KiB as the kernel doubles what is set, two
+///   16 KiB relay buffers, a ClientHello buffer of up to 32 KiB, and what the viewer sent past
+///   its hello before the buffers were fixed (the name is known only once the hello is read),
+///   up to the kernel's default receive buffer, 128 KiB: 768 KiB, 1536 MiB in all;
+/// - the rest of its [`super::sni::MAX_CONNECTIONS`] (6144) in their ClientHello, each with the
+///   kernel's default receive buffer (the middle value of `net.ipv4.tcp_rmem`, 128 KiB, which
+///   does not grow while the front reads only the hello) and the hello's 32 KiB: 960 MiB.
+///
+/// That is 2496 MiB. The agent's own working set is not measured yet: 256 MiB is assumed for
+/// the agent process and the reaper (`renders_agent_check.py` records the cgroup's
+/// `memory.peak` on a host). 3072 MiB leaves 320 MiB over the sum. It holds because such an
+/// agent relays nothing but the frame socket ([`relays_only_the_frame_socket`]). Hosts that run
+/// GPU places (`fleet/ami/host`) set no limit.
+pub const AGENT_MEMORY_MAX: u64 = 3072 << 20;
+
+/// Confine the agent's own cgroup (the unit's `DelegateSubgroup`) to the harness's CPUs
+/// (`--cpus-harness`), so the IPv4 front's relay tasks never schedule on either measured
+/// rendering side's CPUs. The measured sides live in sibling cgroups under `unit`, so confining
+/// `unit.own()` leaves their CPU sets untouched.
+pub fn confine_agent_cpus(
+    unit: &crate::fleet::cpuset::Unit,
+    harness_cpus: &[u32],
+) -> anyhow::Result<crate::fleet::cpuset::CpuCgroup> {
+    let dir = unit.dir().join(unit.own());
+    let uid = nix::unistd::geteuid();
+    crate::fleet::cpuset::CpuCgroup::create(unit, unit.own(), harness_cpus).map_err(|e| {
+        anyhow::anyhow!(
+            "confining the agent's CPUs in {} as uid {uid}: {e}",
+            dir.display()
+        )
+    })
+}
+
+/// Turn the memory controller on for the unit's children and give the agent's own cgroup
+/// [`AGENT_MEMORY_MAX`]. Returns that cgroup. An error names the cgroup, this process's uid and
+/// the OS error.
+pub fn limit_agent_memory(unit: &crate::fleet::cpuset::Unit) -> anyhow::Result<PathBuf> {
+    let dir = unit.dir().join(unit.own());
+    let uid = nix::unistd::geteuid();
+    unit.enable("memory").map_err(|e| {
+        anyhow::anyhow!(
+            "limiting the agent's memory in {} as uid {uid}: {e}",
+            dir.display()
+        )
+    })?;
+    crate::fleet::renders::feed::limit_memory(&dir, AGENT_MEMORY_MAX).with_context(|| {
+        format!(
+            "limiting the agent's memory in {} as uid {uid} (an agent subgroup left from a stop that did not finish may belong to another user)",
+            dir.display()
+        )
+    })?;
+    Ok(dir)
+}
+
+/// What a renders agent that serves viewers may run beside the module: nothing its IPv4 front
+/// would relay to, since [`AGENT_MEMORY_MAX`] counts only the frame socket's relays.
+pub fn relays_only_the_frame_socket(
+    gpu_slots: usize,
+    phones: usize,
+    windows: bool,
+    minecraft: bool,
+    aggregator: bool,
+) -> anyhow::Result<()> {
+    let others: Vec<&str> = [
+        (gpu_slots > 0, "GPU slots"),
+        (phones > 0, "phones"),
+        (windows, "Windows sandboxes"),
+        (minecraft, "Minecraft servers"),
+        (aggregator, "an aggregator"),
+    ]
+    .into_iter()
+    .filter_map(|(on, what)| on.then_some(what))
+    .collect();
+    anyhow::ensure!(
+        others.is_empty(),
+        "--renders with a certificate runs only pages mode, whose agent's memory limit counts only the frame socket's relays; this agent was also given {}",
+        others.join(", ")
+    );
+    Ok(())
+}
+
+/// Have the module serve its frame socket with TLS (`tls_file`, the renderers' certificate),
+/// and say where in the hello: on port 443 of `ipv6` (the host's address in its prefix), and on
+/// `v4_port` of `publish_ip`, whose public address is `ipv4`. The hello carries `ipv4` and
+/// `v4_port` only together; the IPv4 front reports the port as its own (`sni.rs`).
+pub fn serve_frames(
+    module: &mut FleetRendersBenchArgs,
+    host: &mut RendersHost,
+    tls_file: PathBuf,
+    ipv6: Option<std::net::Ipv6Addr>,
+    publish_ip: &str,
+    v4_port: Option<u16>,
+    ipv4: Option<String>,
+) {
+    if let Some(a) = ipv6 {
+        module
+            .frames_tls_listen
+            .push(format!("[{a}]:{}", super::tls::PORT));
+        host.ipv6 = Some(a.to_string());
+    }
+    if let Some(port) = v4_port {
+        module
+            .frames_proxied_listen
+            .push(format!("{}:{port}", super::bracket(publish_ip)));
+        if let Some(ip) = ipv4 {
+            host.ipv4 = Some(ip);
+            host.v4_port = Some(port);
+        }
+    }
+    if !module.frames_tls_listen.is_empty() || !module.frames_proxied_listen.is_empty() {
+        module.frames_tls_file = Some(tls_file);
+    }
+}
 
 /// The time between two of the agent's own summaries.
 pub const REPORT_EVERY: Duration = Duration::from_secs(5);
@@ -223,6 +344,165 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    /// The agent's own cgroup gets the stated limit and no swap, on a renders host that serves
+    /// viewers only; the limit covers what the front can hold and the assumed working set.
+    #[test]
+    fn the_agents_own_cgroup_is_limited_on_a_renders_host_that_serves_viewers() {
+        use crate::fleet::agent::sni;
+        use crate::fleet::cpuset::{tests::tree, tests::OWN, Unit};
+        let root = tree("cpuset cpu memory\n", "0-95\n", &[]);
+        let leaf = root.path().join(OWN);
+        std::fs::write(leaf.join("memory.max"), "max").unwrap();
+        std::fs::write(leaf.join("memory.swap.max"), "max").unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        assert_eq!(limit_agent_memory(&unit).unwrap(), leaf);
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            (3072u64 << 20).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.swap.max")).unwrap(),
+            "0"
+        );
+        assert!(
+            std::fs::read_to_string(unit.dir().join("cgroup.subtree_control"))
+                .unwrap()
+                .contains("+memory")
+        );
+        // the arithmetic of the doc comment, from the constants
+        let (v, p) = (sni::RENDERS_VIEWER_BUFFERS, sni::RENDERS_PLACE_BUFFERS);
+        // a relay: its fixed buffers, its relay buffers, its hello, and what the viewer sent
+        // past the hello at the kernel's default receive buffer before the buffers were fixed
+        let relay = 2 * (v.0 + v.1 + p.0 + p.1) + 2 * sni::RELAY_BUFFER + (32 << 10) + (128 << 10);
+        assert_eq!(relay, 768 << 10);
+        let hello = (128 << 10) + (32 << 10);
+        let front = sni::MAX_RENDERS_RELAYED * relay
+            + (sni::MAX_CONNECTIONS - sni::MAX_RENDERS_RELAYED) * hello;
+        assert_eq!(front, 2496 << 20);
+        assert_eq!(AGENT_MEMORY_MAX as usize - front - (256 << 20), 320 << 20);
+        // set only where the agent runs pages mode with a certificate
+        let agent = include_str!("mod.rs");
+        let at = agent.find("renders::limit_agent_memory(&unit)").unwrap();
+        let guard = &agent[..at];
+        assert!(guard[guard.rfind("if ").unwrap()..].starts_with("if args.renders && tls_on {"));
+        assert_eq!(agent.matches("limit_agent_memory").count(), 1);
+        // and only for an agent that relays nothing else
+        let checked = agent
+            .find("renders::relays_only_the_frame_socket(")
+            .unwrap();
+        assert!(guard.rfind("if args.renders && tls_on {").unwrap() < checked && checked < at);
+    }
+
+    /// On a renders host that serves viewers, the agent's own cgroup (which runs the IPv4
+    /// front's relay tasks) is confined to the harness CPUs (`--cpus-harness`), never the
+    /// measured rendering sides' CPUs, while the sibling side cgroups keep their own CPUs.
+    #[test]
+    fn the_agents_own_cgroup_is_confined_to_the_harness_cpus_on_a_renders_host() {
+        use crate::fleet::cpuset::{
+            cpu_list, parse_cpu_list, tests::tree, tests::OWN, CpuCgroup, Unit,
+        };
+        let harness = parse_cpu_list("80-95").unwrap();
+        let fcvm = parse_cpu_list("0-39").unwrap();
+        let engines = parse_cpu_list("40-79").unwrap();
+        let root = tree(
+            "cpuset cpu memory\n",
+            "0-95\n",
+            &[("renders-fcvm", "0-39\n"), ("renders-engines", "40-79\n")],
+        );
+        let leaf = root.path().join(OWN);
+        std::fs::write(leaf.join("cpuset.cpus.effective"), "80-95\n").unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        let confined = confine_agent_cpus(&unit, &harness).unwrap();
+        assert_eq!(confined.dir(), leaf);
+        assert_eq!(confined.cpus(), &harness[..]);
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpuset.cpus")).unwrap(),
+            cpu_list(&harness)
+        );
+        // Sibling cgroups for the measured rendering sides still take their own CPUs.
+        assert_eq!(
+            CpuCgroup::create(&unit, "renders-fcvm", &fcvm)
+                .unwrap()
+                .cpus(),
+            &fcvm[..]
+        );
+        assert_eq!(
+            CpuCgroup::create(&unit, "renders-engines", &engines)
+                .unwrap()
+                .cpus(),
+            &engines[..]
+        );
+
+        // Refused when the kernel leaves the agent subgroup on other CPUs, naming cgroup and uid.
+        let root = tree("cpuset\n", "0-95\n", &[]);
+        std::fs::write(
+            root.path().join(OWN).join("cpuset.cpus.effective"),
+            "0-95\n",
+        )
+        .unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        let e = format!("{:#}", confine_agent_cpus(&unit, &harness).unwrap_err());
+        assert!(
+            e.contains(&root.path().join(OWN).display().to_string()),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("uid {}", nix::unistd::geteuid())),
+            "{e}"
+        );
+        assert!(e.contains("asked for"), "{e}");
+
+        // Wired in agent::run under `if args.renders && tls_on`, after verifying the host
+        // relays only the frame socket.
+        let agent = include_str!("mod.rs");
+        let at = agent
+            .find("renders::confine_agent_cpus(&unit")
+            .expect("agent::run must confine the renders agent's own cgroup to the harness CPUs");
+        let guard = &agent[..at];
+        assert!(guard[guard.rfind("if ").unwrap()..].starts_with("if args.renders && tls_on {"));
+        let checked = agent
+            .find("renders::relays_only_the_frame_socket(")
+            .unwrap();
+        assert!(guard.rfind("if args.renders && tls_on {").unwrap() < checked && checked < at);
+        assert_eq!(agent.matches("confine_agent_cpus").count(), 1);
+    }
+
+    /// A renders agent with a certificate refuses to run anything else its front would relay.
+    #[test]
+    fn a_renders_agent_relays_nothing_but_the_frame_socket() {
+        relays_only_the_frame_socket(0, 0, false, false, false).unwrap();
+        for (args, what) in [
+            ((1, 0, false, false, false), "GPU slots"),
+            ((0, 1, false, false, false), "phones"),
+            ((0, 0, true, false, false), "Windows sandboxes"),
+            ((0, 0, false, true, false), "Minecraft servers"),
+            ((0, 0, false, false, true), "an aggregator"),
+        ] {
+            let e = relays_only_the_frame_socket(args.0, args.1, args.2, args.3, args.4)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(what), "{e}");
+        }
+    }
+
+    /// A limit that cannot be written names the cgroup, the uid and the OS error.
+    #[test]
+    fn a_limit_that_cannot_be_written_names_the_cgroup_the_uid_and_the_error() {
+        use crate::fleet::cpuset::{tests::tree, tests::OWN, Unit};
+        let root = tree("cpuset cpu memory\n", "0-95\n", &[]);
+        let leaf = root.path().join(OWN);
+        // a directory where the file is: no write can succeed
+        std::fs::create_dir(leaf.join("memory.max")).unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        let e = format!("{:#}", limit_agent_memory(&unit).unwrap_err());
+        assert!(e.contains(&leaf.display().to_string()), "{e}");
+        assert!(
+            e.contains(&format!("uid {}", nix::unistd::geteuid())),
+            "{e}"
+        );
+        assert!(e.contains("os error"), "{e}");
+    }
+
     use super::*;
     use fleet_core::renders::{OrderOverlay, RendersPage};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -614,6 +894,65 @@ mod tests {
         }
     }
 
+    /// With a certificate the module serves its frame socket on the host's IPv6 address and the
+    /// declared IPv4 port, and the hello names the addresses the coordinator mints the names
+    /// for; without an address the hello names none.
+    #[test]
+    fn the_agent_serves_frames_where_its_hello_says() {
+        let argv = [
+            "--out=o",
+            "--run-dir=r",
+            "--bench=b",
+            "--corpus=c",
+            "--urls=https://a.test/",
+            "--snapshot-tag=t",
+        ]
+        .map(String::from);
+        let mut module = crate::fleet::renders::agent_args(&argv).unwrap();
+        let mut h = host();
+        serve_frames(
+            &mut module,
+            &mut h,
+            "/run/x/tls.json".into(),
+            Some("2001:db8:1:2:3::1".parse().unwrap()),
+            "0.0.0.0",
+            Some(20217),
+            Some("192.0.2.10".into()),
+        );
+        assert_eq!(module.frames_tls_listen, ["[2001:db8:1:2:3::1]:443"]);
+        // the IPv4 port is the front's: its connections carry PROXY headers
+        assert_eq!(module.frames_proxied_listen, ["0.0.0.0:20217"]);
+        assert_eq!(module.frames_tls_file, Some("/run/x/tls.json".into()));
+        assert!(crate::fleet::renders::serves_frames(&module));
+        assert_eq!(h.ipv6.as_deref(), Some("2001:db8:1:2:3::1"));
+        assert_eq!(
+            (h.ipv4.as_deref(), h.v4_port),
+            (Some("192.0.2.10"), Some(20217))
+        );
+        // no public IPv4 address: the port is served, the hello names no IPv4 path
+        let mut module = crate::fleet::renders::agent_args(&argv).unwrap();
+        let mut h = host();
+        serve_frames(
+            &mut module,
+            &mut h,
+            "f".into(),
+            None,
+            "0.0.0.0",
+            Some(20217),
+            None,
+        );
+        assert_eq!(module.frames_proxied_listen, ["0.0.0.0:20217"]);
+        assert!(module.frames_tls_listen.is_empty());
+        assert_eq!((h.ipv6, h.ipv4, h.v4_port), (None, None, None));
+        // no address at all: no frame socket
+        let mut module = crate::fleet::renders::agent_args(&argv).unwrap();
+        let mut h = host();
+        serve_frames(&mut module, &mut h, "f".into(), None, "0.0.0.0", None, None);
+        assert!(!crate::fleet::renders::serves_frames(&module));
+        assert_eq!(module.frames_tls_file, None);
+        assert_eq!(h, host());
+    }
+
     /// The agent's module leaves SIGTERM and SIGINT to the process (the session's source
     /// test pins that the agent passes this constant).
     #[test]
@@ -678,6 +1017,94 @@ mod tests {
         assert_eq!(module.bench, PathBuf::from("b"));
         assert!(parse(&["--renders"]).is_err());
         assert!(parse(&["--renders-arg=--out=o"]).is_err());
+        // the frame socket's address as a root unit put it there: no prefix, no root
+        let mode = [
+            "--renders",
+            "--renders-arg=--out=o",
+            "--tls-file=/run/x/tls.json",
+        ];
+        let with = |extra: &[&str]| parse(&[&mode[..], extra].concat());
+        let args = with(&["--frames-ipv6=2001:db8::1"]).unwrap();
+        assert_eq!(args.frames_ipv6, Some("2001:db8::1".parse().unwrap()));
+        assert!(
+            with(&["--frames-ipv6-from-imds"])
+                .unwrap()
+                .frames_ipv6_from_imds
+        );
+        for refused in [
+            &["--frames-ipv6=2001:db8::1", "--frames-ipv6-from-imds"][..],
+            &["--frames-ipv6-from-imds", "--ipv6-prefix-from-imds"],
+            &["--frames-ipv6=2001:db8::1", "--ipv6-prefix=2001:db8::/80"],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
+        assert!(
+            parse(&["--frames-ipv6-from-imds"]).is_err(),
+            "without --renders"
+        );
+        // without a certificate there is no frame socket to give an address
+        for alone in ["--frames-ipv6=2001:db8::1", "--frames-ipv6-from-imds"] {
+            let e = parse(&["--renders", "--renders-arg=--out=o", alone])
+                .expect_err("refused without a certificate")
+                .to_string();
+            assert!(e.contains("--tls"), "{alone}: {e}");
+        }
+    }
+
+    /// The renders image's unit gives the agent the user data's words, then renders.env's
+    /// (RENDERS_AGENT_ARGS, RENDERS_FRAME_ARGS from renders.conf), then the address unit's
+    /// (RENDERS_ADDRESS_ARGS): together they parse, with the frame socket's options as the
+    /// image means them, and an option given twice is refused.
+    #[test]
+    fn the_renders_images_agent_words_parse_together() {
+        use clap::Parser;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fleet/ami/renders");
+        let conf = std::fs::read_to_string(root.join("renders.conf")).unwrap();
+        let frame = conf
+            .lines()
+            .find_map(|l| l.strip_prefix("RENDERS_FRAME_ARGS=\""))
+            .and_then(|l| l.strip_suffix('"'))
+            .expect("renders.conf sets RENDERS_FRAME_ARGS");
+        let script = std::fs::read_to_string(root.join("renders-address.sh")).unwrap();
+        let template = script
+            .split("RENDERS_ADDRESS_ARGS=\"")
+            .nth(1)
+            .and_then(|t| t.split('"').next())
+            .expect("renders-address.sh writes RENDERS_ADDRESS_ARGS");
+        let address = template
+            .replacen("%s", "192.0.2.5", 1)
+            .replacen("%s", "2001:db8::1", 1);
+        // the user data's words, in the shape the infrastructure writes them
+        let user_data =
+            "--dial wss://coord.example.test/agent --access-secret example/agent-token \
+            --tls-secret example/tls --secret-region example-region \
+            --spot-notice-url http://169.254.169.254 \
+            --store-ready-file /var/lib/fcvm-fleet/store-ready";
+        let agent =
+            "--renders --image unused --base-port 1 --host-from-imds --renders-arg=--out=o \
+                     --renders-arg=--run-dir=r --renders-arg=--bench=b --renders-arg=--corpus=c \
+                     --renders-arg=--urls=https://a.test/ --renders-arg=--snapshot-tag=t";
+        let words = |extra: &str| {
+            let line = format!("fcvm fleet agent {user_data} {agent} {frame} {address} {extra}");
+            crate::cli::Cli::try_parse_from(line.split_whitespace().collect::<Vec<_>>())
+        };
+        let cli = words("").unwrap();
+        let crate::cli::Commands::Fleet(fleet) = cli.cmd else {
+            panic!("not the fleet command");
+        };
+        let crate::cli::FleetCommand::Agent(args) = fleet.cmd else {
+            panic!("not the agent");
+        };
+        assert_eq!(args.tls_dir, PathBuf::from("/run/fcvm-fleet-tls"));
+        assert_eq!(args.tls_publish_base, Some(20200));
+        assert_eq!(args.publish_ip, "192.0.2.5");
+        assert!(args.public_ipv4_from_imds && args.renders);
+        assert_eq!(args.frames_ipv6, Some("2001:db8::1".parse().unwrap()));
+        assert!(
+            args.ipv6_prefix.is_none() && !args.ipv6_prefix_from_imds,
+            "no root needed"
+        );
+        assert!(words("--tls-dir /x").is_err(), "an option given twice");
     }
 
     /// The agent over one connection: the hello says the host runs the mode, the order

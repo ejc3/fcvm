@@ -690,8 +690,12 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
+    let mut renders_ipv6 = None;
+    let mut renders_harness_cpus: Vec<u32> = Vec::new();
+    let mut frames_probe: Vec<std::net::SocketAddr> = Vec::new();
     let renders = if args.renders {
-        let module = crate::fleet::renders::agent_args(&args.renders_args)?;
+        let mut module = crate::fleet::renders::agent_args(&args.renders_args)?;
+        renders_harness_cpus = crate::fleet::renders::harness_cpus(&module)?;
         // Only a host that reads its instance id from the metadata service is on EC2.
         let instance_type = if args.host_from_imds {
             match crate::fleet::coord::aws::imds("instance-type").await {
@@ -704,7 +708,45 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         } else {
             None
         };
-        let host = crate::fleet::renders::this_host(&module, instance_type.as_deref())?;
+        let mut host = crate::fleet::renders::this_host(&module, instance_type.as_deref())?;
+        // With a certificate the module serves its frame socket to viewers: on the host's side
+        // of its IPv6 prefix, port 443, and on the declared IPv4 port behind the front.
+        if tls_on {
+            // An address a root unit put on the host (the agent only binds it), or the
+            // prefix's ::1, which the agent adds itself and so needs root for.
+            let given = match (args.frames_ipv6, args.frames_ipv6_from_imds) {
+                (Some(a), _) => Some(a),
+                (None, true) => Some(addr::from_imds().await?.aggregator_address()),
+                (None, false) => None,
+            };
+            renders_ipv6 = ipv6_prefix.as_ref().map(addr::Prefix::aggregator_address);
+            anyhow::ensure!(
+                renders_ipv6.is_none() || args.aggregate_tls_port.is_none(),
+                "--renders serves its frame socket on port 443 of the prefix's ::1, which --aggregate-tls-port takes too: a renders host runs no aggregator"
+            );
+            let v4_port = args
+                .tls_publish_base
+                .map(|b| ports::port(b, ports::Mode::Renders, 0))
+                .transpose()?;
+            renders::serve_frames(
+                &mut module,
+                &mut host,
+                args.tls_dir.join(tls::FILE),
+                given.or(renders_ipv6),
+                &args.publish_ip,
+                v4_port,
+                public_ipv4.clone(),
+            );
+            frames_probe = module
+                .frames_tls_listen
+                .iter()
+                .chain(&module.frames_proxied_listen)
+                .map(|a| {
+                    a.parse::<std::net::SocketAddr>()
+                        .with_context(|| format!("the frame socket's listener {a}"))
+                })
+                .collect::<Result<_>>()?;
+        }
         // The module runs this binary, as `fcvm fleet renders-bench` does: its reaper is
         // `fleet renders-reap` of the same build.
         let exe = std::env::current_exe().context("locating this fcvm binary")?;
@@ -712,6 +754,28 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
+    // A renders host that serves viewers confines the agent's own cgroup, which holds the IPv4
+    // front's connections, to the harness's CPUs (`--cpus-harness`) and [`renders::AGENT_MEMORY_MAX`].
+    if args.renders && tls_on {
+        renders::relays_only_the_frame_socket(
+            gpus.len(),
+            phones.len(),
+            windows.is_some(),
+            minecraft.is_some(),
+            args.aggregate_port.is_some(),
+        )?;
+        let unit = crate::fleet::cpuset::Unit::for_this_process()
+            .map_err(anyhow::Error::msg)
+            .context("the renders agent's limits need its delegated unit")?;
+        let cpus = renders::confine_agent_cpus(&unit, &renders_harness_cpus)?;
+        let cgroup = renders::limit_agent_memory(&unit)?;
+        tracing::info!(
+            cgroup = %cgroup.display(),
+            cpus = ?cpus.cpus(),
+            memory_max = renders::AGENT_MEMORY_MAX,
+            "the agent's own cgroup is confined to the harness CPUs and its memory limit"
+        );
+    }
     let starts = if !args.renders {
         if let Some(image) = args.starts_image.as_ref() {
             let mut argv = vec![
@@ -835,6 +899,15 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         .and_then(|p| p.ipv6)
     {
         addr::add_host_address(a).await?;
+    }
+    // So does the renders module's frame socket.
+    if let Some(a) = renders_ipv6 {
+        addr::add_host_address(a).await?;
+    }
+    // Every address and port the frame socket listens on, bound once before anything starts,
+    // so an agent that could not serve viewers says so at its start.
+    for a in &frames_probe {
+        addr::probe_listen(*a)?;
     }
     // The starts server listens on its own IPv6 address, so the host must hold it first.
     if let Some(a) = agent
