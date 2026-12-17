@@ -1177,7 +1177,51 @@ pub(super) struct VmSetupParams<'a> {
     /// (snapshots disabled) the fallback launch config is built from this
     /// same copy instead of reading the host again mid-launch.
     pub boot_inputs: GuestBootInputs,
+    /// Whether this is a `podman prepare`'s VM: it takes one full snapshot and ends.
+    pub prepare: bool,
 }
+
+/// How the VMM backs a cold-booted VM's memory.
+#[derive(Debug, PartialEq, Eq)]
+struct GuestMemoryPlan {
+    /// Keep KVM's dirty log, which a diff snapshot of this VM reads.
+    track_dirty_pages: bool,
+    /// Advise the memory for the host's transparent huge pages.
+    host_thp: bool,
+}
+
+/// The memory plan of a cold boot. `snapshots` is whether the run may take one.
+///
+/// A `podman prepare`'s VM takes one full snapshot of its whole memory and ends, so nothing
+/// reads its dirty log. The log makes KVM map guest memory in 4 KiB pages, so each first write
+/// to one is a fault of its own, and huge pages under it gain nothing. Without it the memory
+/// is advised for the host's transparent huge pages: a first write then maps 2 MiB. A guest
+/// that writes all of its memory while it boots (`init_on_free=1`) waits for those faults.
+///
+/// The advice is left out where it cannot apply or could cost more than it gains:
+/// `--hugepages` memory is on huge pages already, Firecracker refuses it for a `--mem` that is
+/// not a whole number of 2 MiB pages, a host kernel without transparent huge pages fails the
+/// madvise, and on the `nested` (NV2) profile a change of the host's mapping (khugepaged
+/// collapsing pages) can drop the inner guest's stage-2 mappings.
+fn guest_memory_plan(
+    snapshots: bool,
+    prepare: bool,
+    args: &RunArgs,
+    nv2: bool,
+    host_has_thp: bool,
+) -> GuestMemoryPlan {
+    GuestMemoryPlan {
+        track_dirty_pages: snapshots && !prepare,
+        host_thp: prepare
+            && host_has_thp
+            && !nv2
+            && !args.hugepages
+            && args.mem_mib().is_multiple_of(2),
+    }
+}
+
+/// The host's transparent huge page setting; absent from a kernel built without them.
+const HOST_THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
 
 /// Helper function that runs VM setup and returns VmManager on success.
 /// This allows the caller to cleanup network resources on error.
@@ -1897,6 +1941,7 @@ async fn run_vm_setup_inner(
         fc_config,
         runtime_config,
         boot_inputs,
+        prepare,
     } = params;
     // Setup storage - just need CoW copy (fc-agent is injected via initrd at boot)
     let vm_dir = disk_dir.join("disks");
@@ -2019,12 +2064,18 @@ async fn run_vm_setup_inner(
     // Use fc_config from cache check if available, otherwise build fresh.
     // IMPORTANT: fc_config uses content-addressed base_rootfs path for cache key,
     // but launch must use per-instance CoW copy path (rootfs_path).
-    //
-    // Enable dirty page tracking only when snapshots are enabled (fc_config is Some).
-    // With hugepages, dirty tracking splits 2MB Stage 2 block mappings to 4K,
-    // so we avoid it when snapshots are disabled (--no-snapshot / FCVM_NO_SNAPSHOT).
-    let track_dirty_pages = fc_config.is_some();
-    let launch_config = fc_config
+    let host_thp_mode = std::fs::read_to_string(HOST_THP).ok();
+    let nv2 = vmm_extra_args
+        .as_deref()
+        .is_some_and(crate::setup::firecracker_args_enable_nv2);
+    let memory = guest_memory_plan(
+        fc_config.is_some(),
+        prepare,
+        args,
+        nv2,
+        host_thp_mode.is_some(),
+    );
+    let mut launch_config = fc_config
         .map(|config| config.with_rootfs_path(rootfs_path.to_path_buf()))
         .unwrap_or_else(|| {
             build_launch_config(
@@ -2038,6 +2089,18 @@ async fn run_vm_setup_inner(
                 volume_mappings,
             )
         });
+    if memory.host_thp {
+        // Set on the launch config only: the snapshot key is taken from the config before it.
+        launch_config.machine_config.huge_pages =
+            Some(crate::firecracker::TRANSPARENT_HUGE_PAGES.to_string());
+        vm_state.config.host_thp = true;
+    }
+    info!(
+        track_dirty_pages = memory.track_dirty_pages,
+        host_thp = memory.host_thp,
+        host_thp_mode = host_thp_mode.as_deref().map_or("absent", str::trim),
+        "guest memory"
+    );
 
     let mut runtime_boot_args = build_runtime_boot_args(network_config, &launch_config);
     if bootplan_over_vsock {
@@ -2056,7 +2119,7 @@ async fn run_vm_setup_inner(
         fc_args: vmm_extra_args,
         launch_config,
         boot_args: runtime_boot_args,
-        track_dirty_pages,
+        track_dirty_pages: memory.track_dirty_pages,
         image_disk_path: image_disk_path.map(|p| p.to_path_buf()),
         image_disk_identity,
         vsock_socket_path: vsock_socket_path.to_path_buf(),
@@ -2092,6 +2155,45 @@ async fn run_vm_setup_inner(
 
 #[cfg(test)]
 mod tests {
+    /// A prepare's VM keeps no dirty log and is advised for huge pages, where the advice can
+    /// apply. A run keeps its log while it may take a snapshot, and is never advised.
+    #[test]
+    fn only_a_prepares_vm_runs_untracked_on_transparent_huge_pages() {
+        use crate::cli::args::{Cli, Commands, PodmanCommands};
+        use clap::Parser as _;
+        let args = |extra: &[&str]| {
+            let mut argv = vec!["fcvm", "podman", "run", "--name", "t"];
+            argv.extend_from_slice(extra);
+            argv.push("nginx");
+            match Cli::try_parse_from(argv).unwrap().cmd {
+                Commands::Podman(podman) => match podman.cmd {
+                    PodmanCommands::Run(args) => args,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        };
+        let plain = args(&["--mem", "2048"]);
+        let plan = |snapshots, prepare, args: &_, nv2, thp| {
+            let plan = super::guest_memory_plan(snapshots, prepare, args, nv2, thp);
+            (plan.track_dirty_pages, plan.host_thp)
+        };
+        assert_eq!(plan(true, true, &plain, false, true), (false, true));
+        assert_eq!(plan(true, false, &plain, false, true), (true, false));
+        assert_eq!(plan(false, false, &plain, false, true), (false, false));
+        // No advice: nested virtualization, a host kernel without huge pages, hugetlbfs
+        // memory, and an odd size.
+        assert_eq!(plan(true, true, &plain, true, true), (false, false));
+        assert_eq!(plan(true, true, &plain, false, false), (false, false));
+        for extra in [&["--hugepages", "--mem", "2048"][..], &["--mem", "2049"]] {
+            assert_eq!(
+                plan(true, true, &args(extra), false, true),
+                (false, false),
+                "{extra:?}"
+            );
+        }
+    }
+
     /// A proxy the host reaches on its loopback address is, inside a guest, the guest's
     /// own loopback, so every pull through it failed with "proxyconnect tcp: dial tcp
     /// 127.0.0.1:<port>: connection refused" (#1461). A rootless guest reaches the host's
