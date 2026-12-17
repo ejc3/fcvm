@@ -36,6 +36,8 @@ pub struct FirecrackerBackend {
     /// The launch config has Firecracker prefault guest memory, which it does before it
     /// answers `InstanceStart`.
     prefault_memory: bool,
+    /// The spawned binary takes a drive's `discard`, read from its version at spawn.
+    drive_discard: bool,
 }
 
 /// How long a boot that prefaults guest memory may take. On a host that has to write back and
@@ -57,6 +59,7 @@ impl FirecrackerBackend {
             drive_queue: api::DriveQueue::VmmThread,
             binary: PathBuf::new(),
             prefault_memory: false,
+            drive_discard: false,
         }
     }
 
@@ -71,6 +74,7 @@ impl FirecrackerBackend {
             drive_queue: api::DriveQueue::VmmThread,
             binary: PathBuf::new(),
             prefault_memory: false,
+            drive_discard: false,
         }
     }
 
@@ -130,6 +134,7 @@ impl Hypervisor for FirecrackerBackend {
         self.pci_transport = crate::gpu::pci_transport_enabled(spec.extra_args.as_deref());
         self.drive_queue = crate::commands::common::firecracker_drive_queue(&spec.binary);
         self.binary = spec.binary.clone();
+        self.drive_discard = crate::commands::common::firecracker_takes_discard(&spec.binary);
         self.vm
             .start(&spec.binary, None, spec.extra_args.as_deref())
             .await
@@ -185,6 +190,7 @@ impl Hypervisor for FirecrackerBackend {
                 track_dirty,
                 self.pci_transport,
                 self.drive_queue,
+                self.drive_discard,
             )
             .await
     }
@@ -200,6 +206,7 @@ impl Hypervisor for FirecrackerBackend {
                     drive.is_root_device,
                     drive.is_read_only,
                     self.drive_queue,
+                    self.drive_discard,
                 ),
             )
             .await
