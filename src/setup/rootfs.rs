@@ -3241,6 +3241,7 @@ async fn boot_vm_for_setup(
             cpu_template: None,
             track_dirty_pages: None,
             huge_pages: None,
+            prefault_memory: None,
         })
         .await?;
 
@@ -4308,7 +4309,7 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "59362be4695443b08db590bbfc818063258cc186",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
         "1e71936faf981e61f78c0718ff7565143475b775",
     ];
@@ -4322,7 +4323,7 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "59362be4695443b08db590bbfc818063258cc186",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
         "1e71936faf981e61f78c0718ff7565143475b775",
     ];

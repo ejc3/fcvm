@@ -359,6 +359,10 @@ pub struct MachineConfig {
     /// Guest memory backing: "2M" (hugetlbfs), [`TRANSPARENT_HUGE_PAGES`], or None (4 KiB)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huge_pages: Option<String>,
+    /// Allocate and map all guest memory before the vCPUs start. Set on a launch config
+    /// only, never on the one a snapshot key is taken from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefault_memory: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -599,6 +603,7 @@ impl FirecrackerConfig {
                 cpu_template: None,
                 track_dirty_pages: Some(track_dirty_pages),
                 huge_pages: self.machine_config.huge_pages.clone(),
+                prefault_memory: self.machine_config.prefault_memory.then_some(true),
             })
             .await?;
 

@@ -200,7 +200,7 @@ const SECCOMP_POLICY: &str = include_str!("../resources/seccomp/firecracker-conf
 /// from (resources/seccomp/confined-changes.json); `[firecracker] commit` in
 /// rootfs-config.toml must be this commit. A VMM built from another commit is not confined:
 /// its syscalls were never checked against the policy.
-pub const CONFINED_FIRECRACKER_COMMIT: &str = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7";
+pub const CONFINED_FIRECRACKER_COMMIT: &str = "59362be4695443b08db590bbfc818063258cc186";
 
 /// The environment a confined VMM starts with, on top of fcvm's own.
 ///
