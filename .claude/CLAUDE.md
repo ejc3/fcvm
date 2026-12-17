@@ -3836,7 +3836,9 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     L1 answers `SEEK_HOLE` from what it has written back. A local filesystem answers it
     from the page cache and is not flushed. Once the map is published, a fault on a hole,
     or on a page the clone's balloon gave back, is answered with zeros and the file is
-    not read. A
+    not read. Long holes leave the userfaultfd at that moment (`src/uffd/handover.rs`), so
+    the kernel answers a touch of them, with 2 MiB pages for a clone without dirty
+    tracking. In what stays, a
     read fault gets `UFFDIO_ZEROPAGE`: the kernel's shared zero page, read-only, so it
     costs the clone no memory until the guest writes it, and that write is a
     copy-on-write fault the server never sees. A write fault gets a private copy of

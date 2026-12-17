@@ -560,15 +560,7 @@ fn restore_map_count_shortfall(
     metadata: &crate::storage::SnapshotMetadata,
     memory_mib: u32,
 ) -> Result<Option<MapCountShortfall>> {
-    restore_map_count_shortfall_with(metadata, memory_mib, read_max_map_count)
-}
-
-fn read_max_map_count() -> Result<u64> {
-    const PATH: &str = "/proc/sys/vm/max_map_count";
-    let text = std::fs::read_to_string(PATH).with_context(|| format!("reading {PATH}"))?;
-    text.trim()
-        .parse()
-        .with_context(|| format!("parsing {PATH}: {:?}", text.trim()))
+    restore_map_count_shortfall_with(metadata, memory_mib, crate::utils::read_max_map_count)
 }
 
 /// The UFFD mode an implicit server runs for a restore that cannot take a minor-mode split
@@ -5036,6 +5028,7 @@ async fn cmd_snapshot_run_inner(
         snapshot_vm_id,
         hugepages,
         host_thp: snapshot_config.metadata.host_thp,
+        memory_mib: snapshot_config.metadata.memory_mib,
         extra_disks: snapshot_config.metadata.extra_disks.clone(),
         snapshot_dir: Some(snapshot_dir),
         cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
@@ -7281,6 +7274,7 @@ async fn cmd_snapshot_run_raw(
             .then(|| snapshot_config.vm_id.clone()),
         hugepages: false,
         host_thp: false,
+        memory_mib: meta.memory_mib,
         extra_disks: meta.extra_disks.clone(),
         snapshot_dir: Some(paths::snapshot_dir().join(&snapshot_name)),
         cloud_hypervisor_version: meta.cloud_hypervisor_version.clone(),

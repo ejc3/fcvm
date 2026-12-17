@@ -4162,6 +4162,28 @@ gives an NV2 clone and hugetlb memory private copies of zeros instead. Fault-aro
 over holes, and still runs after a fault on one, since a page of zeros among data says
 nothing about its neighbours.
 
+Long holes leave the userfaultfd as soon as the map is published (`src/uffd/handover.rs`,
+`UFFDIO_UNREGISTER`), before the first fault is answered when the map is there by then. The
+guest's touch of one is then an ordinary anonymous fault: no vCPU sleeps until a server thread
+has run, and the server spends nothing. They are the longest holes that `vm.max_map_count`
+leaves room for, because each splits a mapping of the VMM. Replay steps over them, and what the
+balloon gives back in one raises no REMOVE event and reads zeros. A clone restored with
+`--no-dirty-tracking` also asks Firecracker for transparent huge pages (`huge_pages:
+Transparent` in the load), so one fault fills 2 MiB of such a hole. With dirty tracking KVM maps
+4 KiB of it at a time whatever the host has, so those clones do not ask. 32 guest threads that
+wrote 8 GiB of free memory took 38 to 39 s with every hole in the userfaultfd, 31 to 32 s with
+the long ones out of it, and 1.3 to 1.8 s with 2 MiB pages too (three runs each, on a host that
+is itself a VM). Holes stay in the userfaultfd for an NV2 clone, whose reads would map the zero
+page (below), for hugetlb memory, and for `snapshot create`'s probe, whose writes the server
+counts.
+
+`UFFDIO_UNREGISTER` wakes the threads that sleep in the range, but a thread whose fault is under
+way during the call can fall asleep on a page that is not registered any more, with its event
+queued. No populate call wakes it, because each fails with ENOENT there. So the server answers
+ENOENT with `UFFDIO_WAKE`, after it has checked that the page is one it handed over: on any
+other page the kernel would hand the guest zeros in place of what it kept there, and the clone
+is stopped.
+
 The kind of zero answer depends on the fault. A read fault, on a hole or on a page the
 balloon gave back, gets `UFFDIO_ZEROPAGE`, which maps the kernel's shared zero page
 read-only: the read costs the clone no memory, and the guest's first write is a

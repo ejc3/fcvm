@@ -3183,6 +3183,15 @@ pub fn ensure_sbin_on_path() {
     }
 }
 
+/// How many mappings this host lets a process have (`vm.max_map_count`).
+pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
+    const PATH: &str = "/proc/sys/vm/max_map_count";
+    let text = std::fs::read_to_string(PATH).with_context(|| format!("reading {PATH}"))?;
+    text.trim()
+        .parse()
+        .with_context(|| format!("parsing {PATH}: {:?}", text.trim()))
+}
+
 /// Build identity of a cached image-delivery artifact (an overlay storage image or the
 /// NVIDIA driver image): the SHA-256 of its bytes, as `sha256:<hex>`.
 ///

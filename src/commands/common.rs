@@ -3118,18 +3118,56 @@ fn serve_prefilled_backing(
     }))
 }
 
+/// What decides on the pages under a clone's memory.
+#[derive(Clone, Copy, Default)]
+struct GuestPages {
+    /// KVM tracks the pages the guest writes.
+    tracked: bool,
+    /// The snapshot's memory is hugetlb pages.
+    hugetlb: bool,
+    /// The guest has a virtual EL2 (ARM64 NV2).
+    nv2: bool,
+    /// The snapshot's VM ran on the host's transparent huge pages, and the snapshot records it.
+    host_thp: bool,
+    /// The guest's memory is an odd number of MiB.
+    odd_mib: bool,
+}
+
 /// The `huge_pages` a snapshot load asks for, or `None` for the setting the snapshot
-/// recorded. A prefilled backing is 2 MiB hugetlbfs pages. A snapshot of a VM that ran on the
-/// host's transparent huge pages records `Transparent`, and a load that reused it would advise
-/// the clone's memory with MADV_HUGEPAGE; the load asks for "None", so its clones restore as
-/// clones of a 4 KiB VM do. Any other load sends no value, because a Firecracker without the
-/// field (an older snapshot's recorded binary) refuses a load that names it.
-fn load_huge_pages(backend: &MemoryBackend, host_thp: bool) -> Option<String> {
-    match backend {
-        MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
-        _ if host_thp => Some("None".to_string()),
-        _ => None,
-    }
+/// recorded. A prefilled backing is 2 MiB hugetlbfs pages.
+///
+/// The copy-mode memory server gives long stretches of the guest's free memory to the kernel
+/// (`uffd::handover`), which fills them with 2 MiB pages if the load asks for `Transparent`.
+/// A clone whose writes are tracked does not ask, because KVM then maps 4 KiB of them at a
+/// time. The server keeps the free memory of a hugetlb and of an NV2 clone, so those do not ask
+/// either, and a hugetlb snapshot would lose its pages if they did. Firecracker refuses
+/// `Transparent` for a guest with an odd number of MiB.
+///
+/// A snapshot of a VM that ran on the host's transparent huge pages records `Transparent`, and a
+/// load that reused it would advise the memory of a tracked clone too. The load asks for "None"
+/// there, so that clone restores as a clone of a 4 KiB VM does.
+///
+/// Any other load sends no value, because a Firecracker without the field (an upstream one, or
+/// an older snapshot's recorded binary) refuses a load that names it. ejc3/firecracker took the
+/// field before its version named `drive-overrides`, so a build that names that has it. A clone
+/// on another build starts as before, with 4 KiB pages.
+fn load_huge_pages(
+    backend: &MemoryBackend,
+    pages: GuestPages,
+    firecracker: FirecrackerVersion,
+) -> Option<String> {
+    let asked = match backend {
+        MemoryBackend::Prefilled { .. } => "2M",
+        MemoryBackend::Uffd { .. }
+            if firecracker.drive_overrides
+                && !(pages.tracked || pages.hugetlb || pages.nv2 || pages.odd_mib) =>
+        {
+            crate::firecracker::TRANSPARENT_HUGE_PAGES
+        }
+        _ if pages.host_thp => "None",
+        _ => return None,
+    };
+    Some(asked.to_string())
 }
 
 /// Configuration for restoring a VM from a snapshot
@@ -3163,6 +3201,8 @@ pub struct SnapshotRestoreConfig {
     /// Whether the snapshot's VM had its memory advised for the host's transparent huge pages
     /// (`load_huge_pages`)
     pub host_thp: bool,
+    /// The guest's memory in MiB
+    pub memory_mib: u32,
     /// Extra disk images to copy from snapshot directory
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
@@ -5140,7 +5180,23 @@ pub async fn restore_from_snapshot(
             } => Some(serve_prefilled_backing(socket_path, backing.clone())?),
             _ => None,
         };
-        let huge_pages = load_huge_pages(&restore_config.memory_backend, restore_config.host_thp);
+        let huge_pages = load_huge_pages(
+            &restore_config.memory_backend,
+            GuestPages {
+                tracked: track_dirty_pages,
+                hugetlb: restore_config.hugepages,
+                nv2: firecracker_args
+                    .as_deref()
+                    .is_some_and(crate::setup::firecracker_args_enable_nv2),
+                host_thp: restore_config.host_thp,
+                odd_mib: !restore_config.memory_mib.is_multiple_of(2),
+            },
+            firecracker_version,
+        );
+
+        // This VM's own snapshots hold the setting it is loaded with, and their restores have to
+        // know it (`load_huge_pages`).
+        let host_thp = huge_pages.as_deref() == Some(crate::firecracker::TRANSPARENT_HUGE_PAGES);
 
         // Timing instrumentation: measure snapshot load operation
         let load_start = std::time::Instant::now();
@@ -5169,6 +5225,7 @@ pub async fn restore_from_snapshot(
                 }
             })?;
         let load_duration = load_start.elapsed();
+        vm_state.config.host_thp = host_thp;
         // The load built the VM and left it paused. A confined VMM's threads are checked
         // here, before the guest is resumed, so a clone never runs unfiltered: a failure
         // leaves this block, whose error path kills the VMM.
@@ -16660,11 +16717,15 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!socket.exists(), "the backing socket outlived the handover");
     }
 
-    /// A prefilled load asks for 2 MiB pages, a load of a snapshot whose VM ran on transparent
-    /// huge pages for 4 KiB memory, and any other load sends no value, so a Firecracker without
-    /// the field never sees it.
+    /// A clone whose free memory goes to the kernel asks for transparent huge pages, a prefilled
+    /// load for 2 MiB pages, another load of a snapshot whose VM ran on transparent huge pages
+    /// for 4 KiB pages, and any other load sends no value. A Firecracker without the field never
+    /// sees it.
     #[test]
-    fn a_snapshot_of_a_vm_on_transparent_huge_pages_loads_with_4k_pages() {
+    fn a_load_asks_for_the_pages_its_memory_needs() {
+        let fork =
+            parse_firecracker_version("Firecracker v1.17.0-dev+fcvm.drive-overrides").unwrap();
+        let upstream = parse_firecracker_version("Firecracker v1.17.0").unwrap();
         let uffd = MemoryBackend::Uffd {
             socket_path: "/tmp/uffd.sock".into(),
         };
@@ -16676,15 +16737,95 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             socket_path: "/tmp/prefilled.sock".into(),
             backing: std::sync::Arc::new(tempfile::tempfile().unwrap()),
         };
-        for (backend, host_thp, asked) in [
-            (&uffd, true, Some("None")),
-            (&file, true, Some("None")),
-            (&uffd, false, None),
-            (&file, false, None),
-            (&prefilled, false, Some("2M")),
-            (&prefilled, true, Some("2M")),
-        ] {
-            assert_eq!(load_huge_pages(backend, host_thp).as_deref(), asked);
+        let untracked = GuestPages::default();
+        for (row, (backend, pages, asked)) in [
+            (&uffd, untracked, Some("Transparent")),
+            (
+                &uffd,
+                GuestPages {
+                    tracked: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    hugetlb: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    nv2: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    odd_mib: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (&file, untracked, None),
+            (
+                &uffd,
+                GuestPages {
+                    host_thp: true,
+                    ..untracked
+                },
+                Some("Transparent"),
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    host_thp: true,
+                    tracked: true,
+                    ..untracked
+                },
+                Some("None"),
+            ),
+            (
+                &file,
+                GuestPages {
+                    host_thp: true,
+                    ..untracked
+                },
+                Some("None"),
+            ),
+            (
+                &prefilled,
+                GuestPages {
+                    hugetlb: true,
+                    ..untracked
+                },
+                Some("2M"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                load_huge_pages(backend, pages, fork).as_deref(),
+                asked,
+                "row {row}"
+            );
+            // A build that does not know the field gets it only with a prefilled backing or a
+            // snapshot on transparent huge pages, which such a build does not make either.
+            let without = match asked {
+                Some("Transparent") => pages.host_thp.then_some("None"),
+                other => other,
+            };
+            assert_eq!(
+                load_huge_pages(backend, pages, upstream).as_deref(),
+                without,
+                "row {row}, upstream"
+            );
         }
     }
 
