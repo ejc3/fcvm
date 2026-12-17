@@ -17,6 +17,8 @@ export interface HelloFrame {
   sides: string[];
   /** The path template of an image: `/shot/{side}/{page}/{sha256}.jpg`. */
   shot: string;
+  /** When the host sent it (Unix ms, the host's clock); null from a host that does not say. */
+  at: number | null;
 }
 
 export interface RenderFrame {
@@ -92,6 +94,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
         }),
         sides: known,
         shot: str(v, "shot", w),
+        at: typeof v["at"] === "number" && Number.isFinite(v["at"]) ? v["at"] : null,
       };
     }
     case "render": {
@@ -209,17 +212,31 @@ function isRepeat(prev: TileFrames | undefined, m: RenderFrame): boolean {
 }
 
 /**
+ * A report or render made this long before its connection's hello was sent is one the host kept
+ * (it sends its latest to every new connection, whatever its age), not news: a page that has kept
+ * nothing would otherwise take a stalled host's old report for news once. The host makes a report
+ * about once a second.
+ */
+export const KEPT_BEFORE_HELLO_MS = 5000;
+
+function keptBeforeHello(s: FramesState, at: number): boolean {
+  const sent = s.hello?.at ?? null;
+  return sent !== null && at < sent - KEPT_BEFORE_HELLO_MS;
+}
+
+/**
  * Whether a message is news from the host: a report at a time other than the kept one's, or a render of a
- * roster tile that is not a repeat. Only news keeps a socket alive and counts toward a stable one.
+ * roster tile that is not a repeat, made no more than KEPT_BEFORE_HELLO_MS before the connection's
+ * hello. Only news keeps a socket alive and counts toward a stable one.
  */
 export function frameIsFresh(s: FramesState, m: FrameMsg, roster: ReadonlySet<string> | null): boolean {
   switch (m.type) {
     case "hello":
       return false;
     case "stats":
-      return s.stats === null || m.report.at !== s.stats.at;
+      return (s.stats === null || m.report.at !== s.stats.at) && !keptBeforeHello(s, m.report.at);
     case "render":
-      return (roster === null || roster.has(tileKey(m.side, m.page))) && !isRepeat(s.tiles[tileKey(m.side, m.page)], m);
+      return (roster === null || roster.has(tileKey(m.side, m.page))) && !isRepeat(s.tiles[tileKey(m.side, m.page)], m) && !keptBeforeHello(s, m.at);
   }
 }
 
@@ -370,8 +387,8 @@ export interface LinkUrls {
  * | opens, fresh messages for STABLE_OPEN_MS, then closes         | the same name at once                            | starts at 0  | open from the first fresh message, then connecting |
  * | opens, fresh messages for STABLE_OPEN_MS, then silent         | the same name at once                            | starts at 0  | as above                                        |
  *
- * Fresh: a report at a time other than the one kept, or a render that is not a repeat
- * (frameIsFresh). linkReach: "open" only for an open socket that has delivered a fresh message;
+ * Fresh: a report at a time other than the one kept, or a render that is not a repeat, made no
+ * more than KEPT_BEFORE_HELLO_MS before the connection's hello (frameIsFresh). linkReach: "open" only for an open socket that has delivered a fresh message;
  * "connecting" for an attempt before any round has failed; "unreachable" once a round has failed,
  * through every following attempt, until a fresh message arrives (the round stays above 0 until a
  * socket has been stable, and only news makes one stable). Tiles and the centre read it:

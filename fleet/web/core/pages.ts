@@ -17,8 +17,8 @@ import { sleepView, verifyView, type SleepView } from "./view.ts";
 export const FILLED_PERCENT = 10;
 /**
  * After a back-off a side holds its level this long before it tries one more render in flight
- * (fleet/core/src/renders_search.rs, `SearchParams::default().hold_ms`). The report says when a
- * side backed off, not when its hold ends, so the page adds this to `backed_off.at`.
+ * (fleet/core/src/renders_search.rs, `SearchParams::default().hold_ms`). A report says when the
+ * hold ends (`search.hold_until`); for a host that does not, the page adds this to `backed_off.at`.
  */
 export const SEARCH_HOLD_MS = 300_000;
 /**
@@ -346,8 +346,9 @@ function stateLine(sd: RendersSide | undefined, hostNow: number | null): string 
   if (s.phase === "adding") return T.ADDING;
   if (s.phase !== "holding") return null;
   const b = s.backed_off;
-  if (b !== null && hostNow !== null && hostNow < b.at + SEARCH_HOLD_MS) {
-    const m = Math.max(1, Math.ceil((b.at + SEARCH_HOLD_MS - hostNow) / 60_000));
+  const end = s.hold_until ?? (b !== null ? b.at + SEARCH_HOLD_MS : null);
+  if (end !== null && hostNow !== null && hostNow < end) {
+    const m = Math.max(1, Math.ceil((end - hostNow) / 60_000));
     return T.holdLine(n0(s.in_flight), n0(s.in_flight + 1), String(m));
   }
   return T.holdingAt(n0(s.in_flight));

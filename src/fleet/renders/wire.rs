@@ -51,6 +51,17 @@ pub const MAX_HEAD_BUFFER: usize = 16 * 1024;
 /// at 100 ms round trip, an image of 160 KiB in about a tenth of a second more.
 pub const SEND_BUFFER: usize = 128 * 1024;
 pub const RECEIVE_BUFFER: usize = 16 * 1024;
+/// TCP keepalive on each accepted socket: the first probe after 30 s with nothing received,
+/// then one every 10 s, and the connection is closed after 3 unanswered. A viewer that went
+/// away without a FIN (a laptop closed, a network gone) then holds its slot under
+/// [`MAX_OPEN`] and [`MAX_OPEN_PER_SOURCE`] for about 60 s even when nothing is being sent to
+/// it. [`USER_TIMEOUT`] bounds a connection with data sent and not acknowledged the same way.
+pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const KEEPALIVE_PROBES: u32 = 3;
+/// TCP_USER_TIMEOUT: data unacknowledged this long closes the connection (and, set, it is
+/// also the bound the kernel gives keepalive).
+pub const USER_TIMEOUT: Duration = Duration::from_secs(60);
 /// New connections from one source: a burst of 64 (eight viewers behind one address each opening
 /// its seven connections) and 16 a second after it. The page opens at most 7 connections and
 /// reconnects after 0.5 s, doubling to 10 s, so eight viewers reconnecting at once need the
@@ -344,10 +355,63 @@ pub fn set_buffers(fd: std::os::fd::BorrowedFd<'_>, send: usize, receive: usize)
     Ok(())
 }
 
-/// Fix an accepted socket's buffers at [`SEND_BUFFER`] and [`RECEIVE_BUFFER`].
+/// Set an int socket option.
+fn set_int(
+    fd: std::os::fd::BorrowedFd<'_>,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: u64,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let value = libc::c_int::try_from(value).map_err(io::Error::other)?;
+    // SAFETY: an int option of the size given, on a descriptor the caller holds open.
+    let r = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            option,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Fix an accepted socket's buffers at [`SEND_BUFFER`] and [`RECEIVE_BUFFER`], and turn on
+/// keepalive ([`KEEPALIVE_IDLE`], [`KEEPALIVE_INTERVAL`], [`KEEPALIVE_PROBES`]) and
+/// [`USER_TIMEOUT`].
 fn fix_buffers(tcp: &TcpStream) -> io::Result<()> {
     use std::os::fd::AsFd;
-    set_buffers(tcp.as_fd(), SEND_BUFFER, RECEIVE_BUFFER)
+    let fd = tcp.as_fd();
+    set_buffers(fd, SEND_BUFFER, RECEIVE_BUFFER)?;
+    set_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+    set_int(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPIDLE,
+        KEEPALIVE_IDLE.as_secs(),
+    )?;
+    set_int(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPINTVL,
+        KEEPALIVE_INTERVAL.as_secs(),
+    )?;
+    set_int(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPCNT,
+        KEEPALIVE_PROBES.into(),
+    )?;
+    set_int(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_USER_TIMEOUT,
+        USER_TIMEOUT.as_millis() as u64,
+    )
 }
 
 /// The connection's viewer and the bytes read past any PROXY header, which the connection is
@@ -1296,23 +1360,39 @@ mod tests {
         let _c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
         let (s, _) = l.accept().await.unwrap();
         fix_buffers(&s).unwrap();
-        let get = |option| {
+        let get_at = |level, option| {
             let mut v: libc::c_int = 0;
             let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             // SAFETY: an int option into an int of the length given.
-            unsafe {
+            let r = unsafe {
                 libc::getsockopt(
                     s.as_raw_fd(),
-                    libc::SOL_SOCKET,
+                    level,
                     option,
                     (&mut v as *mut libc::c_int).cast(),
                     &mut len,
                 )
             };
+            assert_eq!(r, 0, "{}", io::Error::last_os_error());
             v as usize
         };
+        let get = |option| get_at(libc::SOL_SOCKET, option);
         assert_eq!(get(libc::SO_SNDBUF), 2 * SEND_BUFFER);
         assert_eq!(get(libc::SO_RCVBUF), 2 * RECEIVE_BUFFER);
+        // a viewer gone without a FIN is found by keepalive, not only by a send that stalls
+        // (#2160)
+        assert_eq!(get(libc::SO_KEEPALIVE), 1);
+        let tcp = |option| get_at(libc::IPPROTO_TCP, option);
+        assert_eq!(tcp(libc::TCP_KEEPIDLE) as u64, KEEPALIVE_IDLE.as_secs());
+        assert_eq!(
+            tcp(libc::TCP_KEEPINTVL) as u64,
+            KEEPALIVE_INTERVAL.as_secs()
+        );
+        assert_eq!(tcp(libc::TCP_KEEPCNT) as u32, KEEPALIVE_PROBES);
+        assert_eq!(
+            tcp(libc::TCP_USER_TIMEOUT) as u128,
+            USER_TIMEOUT.as_millis()
+        );
         // the accept loop fixes them before it admits anything
         let source = include_str!("wire.rs");
         let serve = &source[source.find("pub async fn serve(").unwrap()..];
