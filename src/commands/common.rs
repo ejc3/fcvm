@@ -2147,6 +2147,14 @@ pub(crate) fn tap_queue_needs_its_capability(
     Ok(())
 }
 
+/// Refuse the snapshot of a VM whose root disk `disk_path` is still arriving, or whose disk
+/// reads are recorded.
+pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
+    let disks = disk_path.parent().context("a disk path has a directory")?;
+    crate::storage::disk_reads::ensure_not_recorded(disks)?;
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")
+}
+
 /// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
 /// a request back until its pieces are there. Any other would read zeros for them.
 fn arriving_disk_needs_a_vmm_that_waits(
@@ -3309,6 +3317,10 @@ fn record_the_disk_reads(
     overrides: &mut Vec<crate::firecracker::api::DriveOverride>,
 ) -> Result<crate::storage::disk_reads::DiskReads> {
     use crate::storage::disk_reads::{DiskReads, RecordedDisk};
+    // The table beside the link would say that a piece is there which the image still lacks.
+    if let Some(image) = image {
+        crate::storage::arrival::ensure_whole(image, "record the disk reads of its VM")?;
+    }
     let archived = |name: &str| {
         crate::storage::snapshot::snapshot_disk_dir(Path::new("snapshot"))
             .join(name)
@@ -3325,7 +3337,7 @@ fn record_the_disk_reads(
     }));
     if let Some(image) = image {
         let drive_id = image_drive_id(vmstate, extra_disks.len())?;
-        let link = vm_dir.join("image.raw");
+        let link = vm_dir.join(crate::storage::disk_reads::IMAGE_LINK);
         std::os::unix::fs::symlink(image, &link)
             .with_context(|| format!("linking {} to {}", link.display(), image.display()))?;
         overrides.push(crate::firecracker::api::DriveOverride {
@@ -7425,7 +7437,7 @@ pub async fn create_disk_only_snapshot_core(
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
 
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // One token per create: its freeze and the thaw of its guard order themselves by it.
     let freeze_token = uuid::Uuid::new_v4().simple().to_string();
@@ -8667,7 +8679,7 @@ pub async fn create_snapshot_core(
     // First, before the permit and before anything is staged: a source an earlier
     // create left gated is asked once more, and refused if it stays closed.
     refuse_a_source_left_gated(vsock_socket_path, &snapshot_config.vm_id).await?;
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // Acquire snapshot concurrency permit BEFORE pausing the VM.
     // This prevents dirty_ratio throttling when many VMs snapshot simultaneously.
@@ -9616,7 +9628,7 @@ pub async fn create_snapshot_ch(
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
-    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // CH snapshots are always self-contained (no diff base / parent chain).
     snapshot_config.parent_snapshot = None;
@@ -15231,7 +15243,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 signature,
                 body_of(source, signature),
                 &[
-                    "ensure_whole(disk_path,",
+                    "ensure_the_vms_disks_are_whole(disk_path)?;",
                     "let _staging = record_snapshot_staging(",
                     "clear_staging(",
                     "create_dir_or_subvolume(",
@@ -16231,8 +16243,6 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
-    /// Only an ejc3/firecracker build that says so in its build metadata takes drive
-    /// overrides; upstream 1.17.0 rejects the field.
     #[test]
     fn every_disk_of_a_recorded_clone_gets_a_table_and_the_image_a_path_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
@@ -16275,6 +16285,50 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         drop(reads);
     }
 
+    /// The clone's own table would stand in for that of the image, whose missing pieces the
+    /// guest would then read as zeros.
+    #[test]
+    fn an_image_disk_that_is_still_arriving_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (disks, image) = (dir.path().join("disks"), dir.path().join("image.img"));
+        std::fs::create_dir(&disks).unwrap();
+        for file in [&disks.join("rootfs.raw"), &image] {
+            std::fs::write(file, "disk").unwrap();
+        }
+        let table = crate::storage::arrival::table_of(&image);
+        let states = |last: u32| [4096, last].map(u32::to_ne_bytes).concat();
+        let record = |list: &str| {
+            let list = dir.path().join(list);
+            record_the_disk_reads(&list, &disks, &[], Some(&image), b"disk0", &mut Vec::new())
+        };
+        std::fs::write(&table, states(0)).unwrap();
+        let refused = record("one").map(drop).unwrap_err();
+        assert!(refused.to_string().contains("still arriving"), "{refused}");
+        assert!(!disks.join("image.raw").is_symlink());
+        std::fs::write(&table, states(crate::storage::arrival::PRESENT)).unwrap();
+        record("two").unwrap();
+    }
+
+    /// Its vmstate would name the clone's own link to the image disk.
+    #[test]
+    fn a_vm_whose_disk_reads_are_recorded_is_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, image) = (dir.path().join("rootfs.raw"), dir.path().join("image.img"));
+        for file in [&root, &image] {
+            std::fs::write(file, "disk").unwrap();
+        }
+        ensure_the_vms_disks_are_whole(&root).unwrap();
+        let link = dir.path().join(crate::storage::disk_reads::IMAGE_LINK);
+        std::os::unix::fs::symlink(&image, link).unwrap();
+        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        assert!(
+            refused.to_string().contains("--record-disk-reads"),
+            "{refused}"
+        );
+    }
+
+    /// Only an ejc3/firecracker build that says so in its build metadata takes drive
+    /// overrides; upstream 1.17.0 rejects the field.
     #[test]
     fn the_version_says_whether_the_load_takes_drive_overrides() {
         let fork = parse_firecracker_version("Firecracker v1.17.0+fcvm.drive-overrides\n").unwrap();
