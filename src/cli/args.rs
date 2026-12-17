@@ -2374,6 +2374,14 @@ pub struct SnapshotRunArgs {
     #[arg(long, value_name = "SOCK", requires = "snapshot")]
     pub memory_from: Option<std::path::PathBuf>,
 
+    /// Write to the new file FILE which 4 MiB pieces of its disks the VM uses, one line of JSON
+    /// for each piece at its first use: the disk as an archive of the snapshot names it, the
+    /// piece's offset and length in it, and the time in milliseconds since 1970. At most 8,192
+    /// pieces of a disk are listed. Whoever sends the snapshot to another host can send these
+    /// pieces first. The VM cannot be snapshotted before it has used all of its disk.
+    #[arg(long, value_name = "FILE", conflicts_with = "memory_from")]
+    pub record_disk_reads: Option<std::path::PathBuf>,
+
     // ========================================================================
     // Internal fields - not exposed via CLI, used for startup snapshot support
     // ========================================================================
