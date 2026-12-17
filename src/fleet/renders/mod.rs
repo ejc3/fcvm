@@ -26,14 +26,20 @@
 //! clone reserves its memory in 2 MiB pages when it starts, so the side starts one only
 //! while the pool has room for it and counts the times it had to wait.
 
+pub mod feed;
+pub mod frames;
 pub mod overlay;
 pub mod reap;
+pub mod shots;
+pub mod wire;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -798,6 +804,8 @@ struct WorkerSpec {
     /// The fcvm side's: the binary, the memory server, the store, where a clone joins.
     fcvm: Option<(PathBuf, u32, PathBuf, PathBuf)>,
     run_id: String,
+    /// The image store's staging directory, when the module serves frames.
+    staging: Option<PathBuf>,
 }
 
 fn spawn_worker(
@@ -822,6 +830,10 @@ fn spawn_worker(
         .args(["--timeout", &spec.timeout_s.to_string()])
         .args(["--viewport", &spec.viewport])
         .env(crate::cgroup::PARENT_ENV, "none");
+    if let Some(dir) = &spec.staging {
+        cmd.arg("--shot-file")
+            .arg(shots::staging_file(dir, side, index));
+    }
     if let Some((fcvm, serve_pid, data_root, procs)) = &spec.fcvm {
         cmd.args(["--run-id", &spec.run_id])
             .arg("--out-dir")
@@ -929,9 +941,55 @@ struct Module {
     inject_files: Vec<PathBuf>,
     /// Where each report written to `report.json` also goes (the agent's connection).
     reports: Option<mpsc::UnboundedSender<RendersReport>>,
+    /// The frame socket's feed and its image store, when the module serves frames.
+    frames: Option<Arc<feed::Cell>>,
+    shots: Option<shots::ShotStore>,
+    /// Times the frame process was started again.
+    frames_restarts: Arc<AtomicU64>,
+    /// Whether the frame process serves now: the reports name its URL only then.
+    frames_serving: Arc<std::sync::atomic::AtomicBool>,
+    /// The frame socket's plain listener as a URL, for the reports.
+    frame_url: Option<String>,
     /// Set when a worker reported a clone that outlived its teardown: no render starts
     /// after it, and the run ends and fails once its records are written.
     survivor: Option<String>,
+}
+
+/// What a render's answering line says of its screenshot.
+struct Image {
+    sha256: String,
+    bytes: Option<u64>,
+    /// The worker wrote it to its staging file.
+    staged: bool,
+}
+
+/// The image a render publishes: one the store now holds, moved there from the worker's
+/// staging file. An image the worker did not write, or the store could not take, is published
+/// as none, so no viewer is sent to a path that answers 404.
+fn stored_image(
+    store: Option<&mut shots::ShotStore>,
+    side: usize,
+    index: usize,
+    page: usize,
+    image: Option<Image>,
+) -> Option<Image> {
+    let (store, image) = (store?, image.filter(|i| i.staged)?);
+    let staged = store.staging(side, index);
+    match store.put(side, page, &image.sha256, &staged) {
+        Ok(()) => Some(image),
+        Err(e) => {
+            tracing::warn!(target: "renders", side = SIDES[side], index, "the screenshot is not in the store: {e:#}");
+            None
+        }
+    }
+}
+
+fn image_of(row: &Value) -> Option<Image> {
+    Some(Image {
+        sha256: row["sha256"].as_str()?.to_string(),
+        bytes: row["bytes"].as_u64(),
+        staged: row["shot"] == json!(true),
+    })
 }
 
 impl Module {
@@ -1059,13 +1117,22 @@ impl Module {
         }
     }
 
-    /// Tell the wall a render's answer, once.
-    fn answer(&mut self, side: usize, index: usize, ok: bool, ms: f64, error: Option<String>) {
+    /// Tell the wall a render's answer, once, and the frame socket when the module serves one.
+    fn answer(
+        &mut self,
+        side: usize,
+        index: usize,
+        ok: bool,
+        ms: f64,
+        error: Option<String>,
+        image: Option<Image>,
+    ) {
         let s = &mut self.sides[side];
         let Some(job) = s.workers[index].job.as_mut().filter(|j| !j.answered) else {
             return;
         };
         job.answered = true;
+        let (page, level, seq, epoch) = (job.page, job.level, job.seq, job.epoch);
         let at = now_ms();
         job.answered_at = Some(at);
         s.in_flight = s.in_flight.saturating_sub(1);
@@ -1077,15 +1144,35 @@ impl Module {
                 s.wait_until = Some(Instant::now() + WAIT_AFTER_FAILURES);
             }
         }
+        let error = (!ok).then(|| error.unwrap_or_else(|| "failed".to_string()));
         self.wall.render(&Completed {
             side,
-            page: job.page,
+            page,
             at,
             ms,
-            level: job.level,
-            epoch: job.epoch,
-            error: (!ok).then(|| error.unwrap_or_else(|| "failed".to_string())),
+            level,
+            epoch,
+            error: error.clone(),
         });
+        let Some(cell) = &self.frames else {
+            return;
+        };
+        let image = stored_image(self.shots.as_mut(), side, index, page, image.filter(|_| ok));
+        cell.render(
+            side * self.pages.len() + page,
+            frames::Render {
+                side: SIDES[side].to_string(),
+                page: self.pages[page].id.clone(),
+                seq,
+                at,
+                ms,
+                ok,
+                bytes: image.as_ref().and_then(|i| i.bytes),
+                sha256: image.map(|i| i.sha256),
+                level,
+                error,
+            },
+        );
     }
 
     fn record(&mut self, side: usize, job: &Job, row: &Value) {
@@ -1124,7 +1211,7 @@ impl Module {
             }
             let ms = row["ms"].as_f64().unwrap_or(0.0);
             let error = row["error"].as_str().map(str::to_string);
-            self.answer(side, index, ok, ms, error);
+            self.answer(side, index, ok, ms, error, image_of(&row));
             if row["answered"] != json!(true) {
                 if let Some(job) = self.sides[side].workers[index].job.take() {
                     self.record(side, &job, &row);
@@ -1151,6 +1238,7 @@ impl Module {
             false,
             0.0,
             Some("the worker exited".to_string()),
+            None,
         );
         if let Some(job) = self.sides[side].workers[index].job.take() {
             let row = json!({"ok": false, "error": "the worker exited"});
@@ -1328,6 +1416,13 @@ impl Module {
                 self.harness_pressure.pop_front();
             }
         }
+        if let Some(cell) = &self.frames {
+            sample["frames_restarts"] = json!(self.frames_restarts.load(Ordering::Relaxed));
+            match serde_json::to_value(self.wall_report()) {
+                Ok(report) => cell.stats(now, report),
+                Err(e) => tracing::warn!(target: "renders", "the report for the frame socket: {e}"),
+            }
+        }
         sample["engines_up"] = json!(up);
         sample["recycles"] = json!(self.recycles);
         sample["restarts"] = json!(self.restarts);
@@ -1404,6 +1499,10 @@ impl Module {
     fn wall_report(&self) -> RendersReport {
         let mut report = self.wall.report(now_ms(), None, None);
         report.harness = Some(self.harness_health());
+        report.frame_url = self
+            .frame_url
+            .clone()
+            .filter(|_| self.frames_serving.load(Ordering::Relaxed));
         report
     }
 
@@ -1429,6 +1528,9 @@ impl Module {
             "respawns": {SIDES[0]: self.sides[0].respawns, SIDES[1]: self.sides[1].respawns},
             "levels": {SIDES[0]: self.sides[0].level, SIDES[1]: self.sides[1].level},
         });
+        if self.frames.is_some() {
+            doc["module"]["frames_restarts"] = json!(self.frames_restarts.load(Ordering::Relaxed));
+        }
         doc
     }
 
@@ -1518,6 +1620,12 @@ fn split_harness(cpus: &[u32], each: usize) -> Result<[Vec<u32>; 3]> {
         cpus[each..2 * each].to_vec(),
         cpus[2 * each..].to_vec(),
     ])
+}
+
+/// The harness CPUs of `--cpus-harness`, validated alongside the two sides' CPU sets.
+pub fn harness_cpus(args: &FleetRendersBenchArgs) -> Result<Vec<u32>> {
+    let [_, _, harness] = cpu_sets(args)?;
+    Ok(harness)
 }
 
 /// The three CPU sets of `--cpus-fcvm`, `--cpus-engines` and `--cpus-harness`. The sides'
@@ -1804,6 +1912,11 @@ pub async fn session(
         kernel_has_bridge_fix(&release),
         "kernel {release} lacks the bridge teardown fix: no figure is recorded on it"
     );
+    // A frame socket whose certificate this user cannot read is a configuration to fix, said
+    // before anything is made (under the agent, as the report's `withheld`).
+    if let Some(file) = args.frames_tls_file.as_deref() {
+        frames::load_certificate(file)?;
+    }
     let [cpus_fcvm, cpus_engines, cpus_harness] = cpu_sets(args)?;
     let fixed = match args.levels.as_deref() {
         Some([f, k]) => Some([*f, *k]),
@@ -1914,6 +2027,7 @@ async fn run(
         mut serve,
         mut replays,
         addrs,
+        frames,
     } = tokio::select! {
         started = &mut start => started?,
         why = stop_ordered(orders) => {
@@ -1921,6 +2035,30 @@ async fn run(
             return Ok(());
         }
     };
+    // Under the agent no handler is registered: one stays for the life of the process, and
+    // the agent's SIGTERM must end the agent. Registered before the frame socket's task, so
+    // no early return leaves that task running.
+    let mut signals = if signals == Signals::EndTheModule {
+        use tokio::signal::unix::{signal, SignalKind};
+        Some((
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    } else {
+        None
+    };
+    // The frame socket: a task of the run's own, ended below before the reaper is let go.
+    // Held in a guard that aborts it however `run` ends (a panic included); the normal path
+    // also awaits it below, before the reaper is let go.
+    let mut frames_task = AbortOnDrop(match (frames, module.frames.clone()) {
+        (Some(spec), Some(cell)) => Some(tokio::spawn(feed::supervise(
+            spec,
+            cell,
+            module.frames_restarts.clone(),
+            module.frames_serving.clone(),
+        ))),
+        _ => None,
+    });
     // One request a second to each side's replay, timed from this side of the socket.
     for (side, addr) in addrs.iter().enumerate() {
         let addr = SocketAddr::from((*addr, args.replay_http_port));
@@ -1938,17 +2076,6 @@ async fn run(
         });
     }
 
-    // Under the agent no handler is registered: one stays for the life of the process, and
-    // the agent's SIGTERM must end the agent.
-    let mut signals = if signals == Signals::EndTheModule {
-        use tokio::signal::unix::{signal, SignalKind};
-        Some((
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::interrupt())?,
-        ))
-    } else {
-        None
-    };
     let mut every = tokio::time::interval(Duration::from_secs(1));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let started = Instant::now();
@@ -2007,8 +2134,13 @@ async fn run(
         })
     }
     .await;
-    // Whatever ended the loop: no engine start goes on past this line.
+    // Whatever ended the loop: no engine start goes on past this line, and no start of the
+    // frame process.
     module.starting.shutdown().await;
+    if let Some(task) = frames_task.0.take() {
+        task.abort();
+        let _ = task.await;
+    }
     let ended = ended?;
     tracing::info!(target: "renders", "ending at {ended}");
     module.records.flush();
@@ -2045,6 +2177,8 @@ struct Started {
     serve: Option<Child>,
     replays: Vec<Child>,
     addrs: [Ipv4Addr; 2],
+    /// How the frame process is started, when the module serves frames.
+    frames: Option<feed::Spec>,
 }
 
 /// The start: the cgroups, the replays, the snapshot when it is absent, the memory server,
@@ -2093,6 +2227,19 @@ async fn start(
         .map_err(anyhow::Error::msg)?;
     let drivers = drivers_group.join(None).map_err(anyhow::Error::msg)?;
     let fcvm_join = fcvm_group.join(None).map_err(anyhow::Error::msg)?;
+    // The frame socket's process, in a cgroup of the harness's own, and its image store.
+    let frames_group = if serves_frames(args) {
+        // Memory is counted below the harness for the frame process's limit; the replays and
+        // the drivers get no limit.
+        harness.enable("memory").map_err(anyhow::Error::msg)?;
+        let group = harness
+            .child("frames", &cpus_harness)
+            .map_err(anyhow::Error::msg)?;
+        feed::limit_memory(group.dir(), feed::MEMORY_MAX)?;
+        Some(group)
+    } else {
+        None
+    };
     status.set("cgroups").await;
 
     let want_fcvm = args.max_fcvm > 0;
@@ -2353,6 +2500,11 @@ async fn start(
     // The workers. The fcvm side has half as many again as its most renders in flight,
     // and two more: a clone's teardown outlasts its answer.
     let run_id = format!("{:x}", now_ms() % 0xff_ffff);
+    let store = match &frames_group {
+        Some(_) => Some(shots::ShotStore::create(run_dir, &pages)?),
+        None => None,
+    };
+    let staging = store.as_ref().map(|s| s.staging_dir().to_path_buf());
     let worker_spec = |fcvm| WorkerSpec {
         bench: args.bench.clone(),
         logs: logs.to_path_buf(),
@@ -2360,6 +2512,7 @@ async fn start(
         viewport: args.viewport.clone(),
         fcvm,
         run_id: run_id.clone(),
+        staging: staging.clone(),
     };
     let counts = [
         if want_fcvm { fcvm_workers(max_fcvm) } else { 0 },
@@ -2444,11 +2597,24 @@ async fn start(
         wall.setup(side, values);
     }
     let [replay_fcvm, replay_engines] = replay_groups;
-    let harness_parts = vec![
+    let mut harness_parts = vec![
         ("replay-fcvm", replay_fcvm),
         ("replay-engines", replay_engines),
         ("drivers", drivers_group),
     ];
+    let frames = match (&frames_group, &store) {
+        (Some(group), Some(store)) => Some(feed::Spec {
+            exe: exe.to_path_buf(),
+            args: frames_args(args, store.dir()),
+            join: Some(group.join(None).map_err(anyhow::Error::msg)?),
+            log: logs.join("frames.log"),
+            pages: pages.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(group) = frames_group {
+        harness_parts.push(("frames", group));
+    }
     let module = Module {
         pages,
         wall,
@@ -2483,6 +2649,13 @@ async fn start(
         served: Served::default(),
         inject_files,
         reports,
+        frames: frames
+            .as_ref()
+            .map(|s| feed::Cell::new(SIDES.len() * s.pages.len())),
+        shots: store,
+        frames_restarts: Arc::new(AtomicU64::new(0)),
+        frames_serving: Default::default(),
+        frame_url: frame_url(args),
         survivor: None,
     };
     Ok(Started {
@@ -2492,7 +2665,54 @@ async fn start(
         serve,
         replays,
         addrs,
+        frames,
     })
+}
+
+/// A task aborted when this is dropped: on every way out of the scope that holds it.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Whether the module serves the frame socket.
+pub fn serves_frames(args: &FleetRendersBenchArgs) -> bool {
+    !args.frames_listen.is_empty()
+        || !args.frames_tls_listen.is_empty()
+        || !args.frames_proxied_listen.is_empty()
+}
+
+/// `fcvm fleet renders-frames`' options for the module run with `args`.
+fn frames_args(args: &FleetRendersBenchArgs, store: &Path) -> Vec<String> {
+    let mut out = vec!["--store".to_string(), store.display().to_string()];
+    for addr in &args.frames_listen {
+        out.push("--listen".into());
+        out.push(addr.clone());
+    }
+    for addr in &args.frames_tls_listen {
+        out.push("--tls-listen".into());
+        out.push(addr.clone());
+    }
+    for addr in &args.frames_proxied_listen {
+        out.push("--proxied-listen".into());
+        out.push(addr.clone());
+    }
+    if let Some(file) = &args.frames_tls_file {
+        out.push("--tls-file".into());
+        out.push(file.display().to_string());
+    }
+    out
+}
+
+/// The plain listener's WebSocket URL, for the reports, when its address names a host.
+fn frame_url(args: &FleetRendersBenchArgs) -> Option<String> {
+    let addr: SocketAddr = args.frames_listen.first()?.parse().ok()?;
+    (!addr.ip().is_unspecified()).then(|| format!("ws://{addr}/frames"))
 }
 
 #[cfg(test)]
@@ -2709,9 +2929,19 @@ mod tests {
             reqbench.contains("viewport=getattr(args, \"viewport\""),
             "reqbench.py forwards no viewport to a clone's driver"
         );
+        // the frame socket's images: the driver keeps the bytes it decoded when asked, and
+        // reqbench asks for them on a clone's driver when its caller does
+        assert!(
+            reqbench.contains("keep_image=getattr(args, \"keep_image\", False)"),
+            "reqbench.py forwards no keep_image to a clone's driver"
+        );
+        assert!(
+            read("cdpdrive.py").contains("if getattr(args, \"keep_image\", False):"),
+            "cdpdrive.py keeps no image"
+        );
         // and the worker asks for each of them
         let worker = read("renders_worker.py");
-        for used in ["on_answer", "viewport=opts.viewport"] {
+        for used in ["on_answer", "viewport=opts.viewport", "\"--shot-file\""] {
             assert!(
                 worker.contains(used),
                 "renders_worker.py does not use {used}"
@@ -2814,6 +3044,98 @@ mod tests {
             .expect("the starts are ended");
         let returned = run.find("let ended = ended?;").unwrap();
         assert!(stop < returned, "ended before an error leaves run()");
+    }
+
+    /// The frame process is started by a task of `run`, never of the start, and the task is
+    /// ended before `run` returns, with the engine starts: a start of the process that ran on
+    /// would put it into a cgroup the reaper is removing.
+    #[test]
+    fn the_frame_process_is_ended_before_the_reaper_is_let_go() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let run = &source[source.find("\nasync fn run(\n").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        let spawned = run
+            .find("tokio::spawn(feed::supervise(")
+            .expect("run starts it");
+        let shutdown = run.find("module.starting.shutdown().await;").unwrap();
+        assert!(run.contains("let mut frames_task = AbortOnDrop("));
+        let abort = run.find("task.abort();").expect("run ends it");
+        let awaited = run.find("let _ = task.await;").unwrap();
+        let returned = run.find("let ended = ended?;").unwrap();
+        assert!(spawned < shutdown && shutdown < abort && abort < awaited && awaited < returned);
+        assert_eq!(source.matches("feed::supervise(").count(), 1);
+        // nothing between the spawn and the loop's own block returns early: an error there
+        // would leave the task running
+        let looped = run.find("let ended: Result<&str> = async {").unwrap();
+        let between = &run[spawned..looped];
+        assert!(
+            !between.contains("?;")
+                && !between.contains(")?")
+                && !between.contains("return Ok")
+                && !between.contains("return Err")
+                && !between.contains("bail!("),
+            "an early return between the frame socket's spawn and its abort:\n{between}"
+        );
+        assert!(run.find("signal(SignalKind::terminate())").unwrap() < spawned);
+    }
+
+    /// A render publishes the image only once the store holds it: a staged image moved in is
+    /// published, one the worker did not write or the store could not take is not.
+    #[test]
+    fn a_render_publishes_only_an_image_the_store_holds() {
+        let run = tempfile::tempdir().unwrap();
+        let mut store = shots::ShotStore::create(run.path(), &two_pages()).unwrap();
+        let image = |staged| Image {
+            sha256: "cd".repeat(32),
+            bytes: Some(9),
+            staged,
+        };
+        std::fs::write(store.staging(1, 2), "jpeg").unwrap();
+        let held = stored_image(Some(&mut store), 1, 2, 0, Some(image(true)));
+        assert_eq!(held.map(|i| i.sha256), Some("cd".repeat(32)));
+        // the worker said it wrote no file
+        assert!(stored_image(Some(&mut store), 1, 2, 0, Some(image(false))).is_none());
+        // it said it did, and there is none: the store cannot take it
+        assert!(stored_image(Some(&mut store), 0, 3, 1, Some(image(true))).is_none());
+        // no store: the module serves no frames
+        assert!(stored_image(None, 0, 0, 0, Some(image(true))).is_none());
+    }
+
+    /// The certificate is read before anything is made: a file this user cannot read stops
+    /// the session at its start with the file named.
+    #[test]
+    fn the_frame_sockets_certificate_is_read_before_the_lock() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let session = &source[source.find("pub async fn session(").unwrap()..];
+        let checked = session.find("frames::load_certificate(file)?;").unwrap();
+        let locked = session.find("reap::RunLock::take(").unwrap();
+        assert!(checked < locked);
+    }
+
+    /// A panic in the scope that holds the frame socket's task aborts the task.
+    #[tokio::test]
+    async fn the_frame_task_is_aborted_however_its_scope_ends() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let watch = task.abort_handle();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = AbortOnDrop(Some(task));
+            panic!("the loop failed");
+        }));
+        assert!(panicked.is_err());
+        tokio::task::yield_now().await;
+        assert!(watch.is_finished());
+    }
+
+    /// The reports name the plain listener's URL only while the frame process serves.
+    #[test]
+    fn the_reports_name_the_frame_socket_only_while_it_serves() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let report = &source[source.find("fn wall_report(&self)").unwrap()..];
+        let report = &report[..report.find("\n    }\n").unwrap()];
+        assert!(report.contains(".filter(|_| self.frames_serving.load(Ordering::Relaxed))"));
     }
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's
@@ -2990,7 +3312,7 @@ mod tests {
         let record = &record[..record.find("\n    }\n").unwrap()];
         assert!(record.contains("job.recorded_at(now_ms())"), "{record}");
         assert!(!record.contains("\"at\": now_ms()"), "{record}");
-        let answer = &source[source.find("    fn answer(&mut self").unwrap()..];
+        let answer = &source[source.find("    fn answer(").unwrap()..];
         let answer = &answer[..answer.find("\n    }\n").unwrap()];
         assert!(answer.contains("job.answered_at = Some(at)"), "{answer}");
         let mut job = Job {
@@ -3089,6 +3411,40 @@ mod tests {
         .chain(extra)
         .map(|s| s.to_string())
         .collect()
+    }
+
+    /// The frame process gets each listener under its kind: plain, TLS, and TLS behind the
+    /// IPv4 front, which it serves as the front's (`wire::serve`'s `proxied`).
+    #[test]
+    fn the_frame_process_gets_each_listener_under_its_kind() {
+        let args = agent_args(&agent_argv(&[
+            "--frames-listen=127.0.0.1:28790",
+            "--frames-tls-listen=[2001:db8::1]:443",
+            "--frames-proxied-listen=0.0.0.0:20217",
+            "--frames-tls-file=/run/x/tls.json",
+        ]))
+        .unwrap();
+        assert!(serves_frames(&args));
+        let argv = frames_args(&args, Path::new("/run/x/shots"));
+        #[derive(clap::Parser)]
+        #[command(no_binary_name = true)]
+        struct Argv {
+            #[command(flatten)]
+            args: crate::cli::FleetRendersFramesArgs,
+        }
+        use clap::Parser as _;
+        let got = Argv::try_parse_from(&argv).unwrap().args;
+        assert_eq!(got.listen, ["127.0.0.1:28790"]);
+        assert_eq!(got.tls_listen, ["[2001:db8::1]:443"]);
+        assert_eq!(got.proxied_listen, ["0.0.0.0:20217"]);
+        assert_eq!(got.tls_file, Some("/run/x/tls.json".into()));
+        // a proxied listener alone is a frame socket too
+        let only = agent_args(&agent_argv(&[
+            "--frames-proxied-listen=0.0.0.0:20217",
+            "--frames-tls-file=/run/x/tls.json",
+        ]))
+        .unwrap();
+        assert!(serves_frames(&only));
     }
 
     /// Under the agent the module takes renders-bench's options, and refuses the benchmark's

@@ -94,17 +94,18 @@ impl CertFile {
         Ok(true)
     }
 
-    /// Reload every `every` for as long as the process runs.
-    pub async fn watch(self: Arc<Self>, every: Duration) {
+    /// Reload every `every` for as long as the process runs; `what` names the server in the
+    /// log ("aggregator", "frame socket").
+    pub async fn watch(self: Arc<Self>, every: Duration, what: &'static str) {
         loop {
             tokio::time::sleep(every).await;
             match self.reload() {
                 Ok(true) => {
-                    tracing::info!(file = %self.path.display(), "aggregator certificate updated")
+                    tracing::info!(file = %self.path.display(), "{what} certificate updated")
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "aggregator certificate not reloaded; keeping the previous one")
+                    tracing::warn!(error = %format!("{e:#}"), "{what} certificate not reloaded; keeping the previous one")
                 }
             }
         }

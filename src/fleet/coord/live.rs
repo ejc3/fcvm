@@ -18,7 +18,7 @@
 //! ticket this coordinator still holds, or a request the [`RequestProof`] accepts (a valid
 //! Cloudflare Access JWT, [`super::access_jwt`]), counts as verified from the start.
 
-use super::admission::{Admitted, Gate};
+use super::admission::{browser_id, Admitted, Change, Gate, Place, Who};
 use super::poster::Poster;
 use super::text_check::{check_text, TextChecker};
 use super::turnstile::{RequestProof, Verifier, SITEVERIFY_ERROR_MARKER};
@@ -51,10 +51,10 @@ pub const WORDS_WAITING: usize = 8;
 pub const WORDS_WAITING_REFUSAL: &str =
     "too many words from this page wait for the state to be stored; send it again later";
 
-/// `/live` sockets one IPv6 /64 may hold open at once. A /64 is one subscriber, and a page
-/// holds one socket (fleet/web wall-client.ts opens the next only after the last has closed);
-/// eight lets one household watch on several devices.
-pub const SOCKETS_PER_IPV6_64: usize = 8;
+/// `/live` sockets one IPv6 /64 may hold open at once. An office network is commonly one /64, so
+/// it is given what an IPv4 address is: enough for the pages past its share of the seats to
+/// connect and say why they show no live video.
+pub const SOCKETS_PER_IPV6_64: usize = 64;
 /// `/live` sockets one IPv4 address may hold open at once. Mobile carriers and many ISPs put
 /// many subscribers behind one IPv4 address (carrier-grade NAT), so a cap of a household's
 /// size would refuse the next visitor on that carrier outright. A socket costs only memory,
@@ -546,7 +546,7 @@ pub const SEAT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// `claim_minecraft` is refused: a private GPU is a direct stream too (a resumed one as much
 /// as a new one), a borrowed phone or sandbox is shown from its direct stream, and a borrowed
 /// server is driven over its tile's view socket, which needs a direct token.
-pub const LATE_CLAIM: &str = "this page has no direct seat, and direct streams are full";
+pub const LATE_CLAIM: &str = "this page has no live video now, and a turn needs it";
 
 /// The intents a late viewer is refused with [`LATE_CLAIM`].
 pub const LATE_REFUSED: [&str; 5] = [
@@ -556,6 +556,26 @@ pub const LATE_REFUSED: [&str; 5] = [
     "claim_windows",
     "claim_minecraft",
 ];
+
+/// Apply `change` to a connection's admission and queue what its page must hear. Queued under
+/// the lock: two changes at once reach the page in the order they were made. `Err` when the
+/// queue is full; the next change then says it again.
+fn change_place(
+    gate: &Gate,
+    place: &Mutex<Place>,
+    change: Change,
+    viewer: &str,
+    who: Who,
+    origin: Option<&str>,
+    direct: &mpsc::Sender<ServerMsg>,
+) -> Result<(), ()> {
+    let mut place = place.lock().unwrap();
+    let now = std::time::Instant::now();
+    let Some(msg) = gate.update(&mut place, change, viewer, who, origin, now_ms(), now) else {
+        return Ok(());
+    };
+    direct.try_send(msg).map_err(|_| place.unsent())
+}
 
 async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let Client {
@@ -586,30 +606,41 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     // Then how it receives the image. A seat ticket comes in the first message; any other
     // first message is handled below like the ones after it.
     let mut pending: Option<Message> = None;
-    let (seat, returning) = match tokio::time::timeout(SEAT_WAIT, stream.next()).await {
+    let mut seat = None;
+    let mut returning = false;
+    let mut browser = None;
+    let mut waits = false;
+    match tokio::time::timeout(SEAT_WAIT, stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ClientMsg>(&t) {
-            Ok(ClientMsg::Seat { ticket, returning }) => {
-                let returning = returning || ticket.is_some();
-                (ticket, returning)
+            Ok(ClientMsg::Seat {
+                ticket,
+                returning: said,
+                browser: id,
+                waits: w,
+            }) => {
+                returning = said || ticket.is_some();
+                seat = ticket;
+                browser = browser_id(id);
+                waits = w;
             }
-            _ => {
-                pending = Some(Message::Text(t));
-                (None, false)
-            }
+            _ => pending = Some(Message::Text(t)),
         },
-        Ok(Some(Ok(m))) => {
-            pending = Some(m);
-            (None, false)
-        }
-        _ => (None, false),
+        Ok(Some(Ok(m))) => pending = Some(m),
+        _ => {}
+    }
+    let who = Who {
+        client: &client,
+        browser: browser.as_deref(),
     };
     // A seat is held from admission until the connection ends. A connection that has not
     // proved itself is admitted only when it brings a seat ticket this coordinator still holds
     // (given to a connection that had verified); otherwise it waits for `verify`.
     let gate = app.cfg.gate.clone();
+    // Before the admission, so no change to this browser's seats is missed after it.
+    let mut bell = browser.as_deref().map(|b| gate.seats.bell(b));
     let first = if page.proven {
         gate.seats
-            .admit(seat.as_deref(), &client, std::time::Instant::now())
+            .admit(seat.as_deref(), who, std::time::Instant::now())
     } else {
         seat.as_deref()
             .and_then(|t| gate.seats.resume(t, std::time::Instant::now()))
@@ -630,78 +661,97 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
             })
             .await;
     }
-    let admission = gate.message(
-        &first,
+    let mut first = Place::new(first, waits, std::time::Instant::now());
+    let admission = gate.tell(
+        &mut first,
         &viewer,
-        &client,
+        who,
         page.origin.as_deref(),
         now_ms(),
         std::time::Instant::now(),
     );
-    let admitted = Arc::new(Mutex::new(first));
+    let place = Arc::new(Mutex::new(first));
     // The seat back and the viewer gone, once the connection ends.
-    let leave = |gate: &Gate, admitted: &Mutex<Admitted>, verified: &AtomicBool| {
-        if let Admitted::Seat { ticket } = &*admitted.lock().unwrap() {
-            gate.seats.release(ticket, std::time::Instant::now());
-        }
+    let leave = |gate: &Gate, place: &Mutex<Place>, verified: &AtomicBool| {
+        place
+            .lock()
+            .unwrap()
+            .leave(&gate.seats, std::time::Instant::now());
         verified.load(Ordering::SeqCst).then(|| Event::ViewerLeft {
             at: 0,
             viewer: viewer.clone(),
         })
     };
     if sink
-        .send(Message::Text(
-            text(&ServerMsg::Admission(admission.clone())).into(),
-        ))
+        .send(Message::Text(text(&ServerMsg::Admission(admission)).into()))
         .await
         .is_err()
     {
-        if let Some(left) = leave(&gate, &admitted, &verified) {
+        if let Some(left) = leave(&gate, &place, &verified) {
             app.handle.send(left).await;
         }
         return;
     }
     let (direct, mut direct_rx) = mpsc::channel::<ServerMsg>(DIRECT_QUEUE);
-    // Fresh tokens before the old ones expire, and a late viewer told when a seat frees.
+    // Fresh tokens before the old ones expire, and a page told when it lost its seat to another
+    // tab, got one, or could have one.
     let renew = {
         let gate = gate.clone();
-        let admitted = admitted.clone();
+        let place = place.clone();
         let viewer = viewer.clone();
         let client = client.clone();
+        let browser = browser.clone();
         let origin = page.origin.clone();
         let direct = direct.clone();
         tokio::spawn(async move {
-            let mut last = admission;
-            let mut sent_at = std::time::Instant::now();
             loop {
-                tokio::time::sleep(gate.tick).await;
-                let now = std::time::Instant::now();
-                let admitted = admitted.lock().unwrap().clone();
-                // Only a viewer late for the capacity is told of a free seat: one whose client
-                // holds its seats would be late again after a reload.
-                let free_changed =
-                    admitted == Admitted::Late && gate.seats.free(&client, now) != last.seat_free;
-                if !free_changed && now.duration_since(sent_at) < super::admission::DIRECT_REFRESH {
-                    continue;
+                let rung = async {
+                    // An error is a bell that never rings again.
+                    let rang = match &mut bell {
+                        Some(b) => b.changed().await.is_ok(),
+                        None => false,
+                    };
+                    if !rang {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(gate.tick) => {}
+                    _ = rung => {}
                 }
-                last = gate.message(
-                    &admitted,
+                let who = Who {
+                    client: &client,
+                    browser: browser.as_deref(),
+                };
+                let queued = change_place(
+                    &gate,
+                    &place,
+                    Change::Look,
                     &viewer,
-                    &client,
+                    who,
                     origin.as_deref(),
-                    now_ms(),
-                    now,
+                    &direct,
                 );
-                sent_at = now;
-                if direct
-                    .send(ServerMsg::Admission(last.clone()))
-                    .await
-                    .is_err()
-                {
+                if queued.is_err() && direct.is_closed() {
                     return;
                 }
             }
         })
+    };
+    let change = |change: Change| {
+        let queued = change_place(
+            &gate,
+            &place,
+            change,
+            &viewer,
+            who,
+            page.origin.as_deref(),
+            &direct,
+        );
+        if queued.is_err() {
+            tracing::info!(%viewer, "viewer is not reading; closing");
+        }
+        queued.is_ok()
     };
     let mut snapshots = app.handle.snapshot.clone();
     // Minecraft status rows, for a page whose `visibility` asks for them.
@@ -858,15 +908,10 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                     })
                 } else {
                     last_playback = Some(now);
-                    let admitted = admitted.lock().unwrap().clone();
-                    Some(ServerMsg::Admission(gate.message(
-                        &admitted,
-                        &viewer,
-                        &client,
-                        page.origin.as_deref(),
-                        now_ms(),
-                        now,
-                    )))
+                    if !change(Change::Asked) {
+                        break;
+                    }
+                    None
                 }
             }
             // An unverified connection is not a viewer, so it is neither active nor hidden.
@@ -882,6 +927,15 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                             visible,
                         })
                         .await;
+                }
+                if !change(Change::Visible(visible)) {
+                    break;
+                }
+                None
+            }
+            Ok(ClientMsg::TakeSeat {}) => {
+                if !change(Change::Take) {
+                    break;
                 }
                 None
             }
@@ -927,15 +981,11 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                             .await;
                     }
                     verified.store(true, Ordering::SeqCst);
-                    let now = std::time::Instant::now();
-                    let a = gate.seats.admit(None, &client, now);
-                    let msg =
-                        gate.message(&a, &viewer, &client, page.origin.as_deref(), now_ms(), now);
-                    *admitted.lock().unwrap() = a;
-                    Some(ServerMsg::Admission(msg))
-                } else {
-                    None
+                    if !change(Change::Verified) {
+                        break;
+                    }
                 }
+                None
             }
             Ok(ClientMsg::Intent { id, name, args }) => {
                 if id.is_empty() || id.len() > 128 {
@@ -944,7 +994,9 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                     })
                 } else if !verified.load(Ordering::SeqCst) {
                     Some(unrecorded_refusal(id, "verify first"))
-                } else if admitted.lock().unwrap().late() && LATE_REFUSED.contains(&name.as_str()) {
+                } else if place.lock().unwrap().admitted.late()
+                    && LATE_REFUSED.contains(&name.as_str())
+                {
                     Some(unrecorded_refusal(id, LATE_CLAIM))
                 } else if name == "word" || name == "renders_overlay" {
                     let admitted = {
@@ -1067,7 +1119,7 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     forward.abort();
     renew.abort();
     writer.abort();
-    if let Some(left) = leave(&gate, &admitted, &verified) {
+    if let Some(left) = leave(&gate, &place, &verified) {
         app.handle.send(left).await;
     }
 }

@@ -18,9 +18,10 @@ import * as fmt from "./format.ts";
 import { frameSocketUrl, mirrorSocketUrl, streamUrl } from "./net.ts";
 import { PHONES_LINK } from "./linkbudget.ts";
 import { megabytes, mbits } from "./meter.ts";
-import { sameViewer, type Admission, type GpuInfo, type VmStats, type PhoneTile, type Phones, type Tile } from "./protocol.ts";
+import { sameViewer, type GpuInfo, type VmStats, type PhoneTile, type Phones, type Tile } from "./protocol.ts";
 import { serverNow } from "./clock.ts";
 import type { ClientState, Notice } from "./store.ts";
+import { noVideo, type NoVideo } from "./novideo.ts";
 import {
   COLORS,
   noneListedText,
@@ -846,8 +847,8 @@ export interface PhonesView {
   taps: TapView | null;
   /** Asleep or waking, with the Wake button while asleep (the wall's card). */
   sleep: SleepView | null;
-  /** Over the stage of a page with no direct seat: the phones have no broadcast, so their screens stay dark. */
-  dark: string | null;
+  /** Over the stage while this page has no live video, with phones running. */
+  noVideo: NoVideo | null;
 }
 
 export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
@@ -870,20 +871,6 @@ export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
   atT: 0,
 });
 
-/** Over the stage of a page with no direct seat: no stream comes, and the phones have no broadcast. */
-export const UNSEATED_PHONES = "No direct seat for this page: the phones' screens stay dark until one is free.";
-
-/**
- * The banner of a viewer who came when every direct seat was held. The wall shows such a viewer
- * the broadcast; phones have none, and their streams admit only a direct seat's token.
- */
-function seatsFull(a: Admission): string {
-  const why = a.reason ?? "Direct streams are full.";
-  return a.seat_free
-    ? `${why} A direct seat is free now: reload the page to take it and see the phones.`
-    : `${why} Phones stream only to viewers with a direct seat, so they stay dark on this page until one is free.`;
-}
-
 export function phonesView(inp: PhonesInput): PhonesView {
   const s = inp.state;
   const phones = s.accepted?.phones ?? null;
@@ -901,8 +888,6 @@ export function phonesView(inp: PhonesInput): PhonesView {
   const zoom = { label: zoomOut ? "Zoom in" : "Zoom out", out: zoomOut, disabled: !online || phones === null };
   const banner = !inp.canDecode
     ? "This browser cannot decode H.264 with WebCodecs, so the picture stays still. Chrome, Edge and Safari 16.4 or later can."
-    : s.admission?.locked === true
-      ? seatsFull(s.admission)
     : s.accepted !== null && !online
       ? `${RECONNECTING_NOTE} The picture still streams straight from the phones; the controls are paused until it is back.`
       : null;
@@ -911,7 +896,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
       ...common,
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : noneListedText(s.accepted, NO_PHONES, "phones"),
       banner,
-      dark: null,
+      noVideo: null,
       zoom,
       layout: null,
       cards: [],
@@ -978,7 +963,9 @@ export function phonesView(inp: PhonesInput): PhonesView {
   let mirror: MirrorPlacement | null = null;
   const heldBox = heldTile ? placed.get(heldTile.id)?.box : undefined;
   if (mirrorView !== null && heldTile !== null && heldBox && opened !== null) {
-    const base = streamUrl(heldTile, s.net.family);
+    // it closes with the video: a paused tab's place may be another's already
+    const closed = s.ui.suspended || s.admission?.locked === true;
+    const base = closed ? null : streamUrl(heldTile, s.net.family);
     const pic = mp && mp.id === heldTile.id && mp.banded && shown(mp) > 0 ? mp : null;
     mirror = {
       tileId: heldTile.id,
@@ -1029,7 +1016,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
     ...common,
     empty: null,
     banner,
-    dark: inp.canDecode && s.admission?.locked === true && phones.tiles.some((t) => t.phase === "running") ? UNSEATED_PHONES : null,
+    noVideo: inp.canDecode && common.sleep === null && phones.tiles.some((t) => t.phase === "running") ? noVideo(s) : null,
     zoom,
     layout,
     cards,

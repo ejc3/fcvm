@@ -1176,6 +1176,9 @@ fn snapshot_restore_args(
         snapshot: Some(snapshot_key.to_string()),
         name: Some(args.name.clone()),
         rootless_stack: args.rootless_stack,
+        // This run's own: the pre-start key does not hold it, so the snapshot's recorded
+        // limit may be another run's.
+        host_loopback_ports: args.host_loopback_ports.clone(),
         exec: None,
         take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
@@ -1215,6 +1218,7 @@ fn snapshot_restore_args(
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
         write_set_probe: false,
+        memory_from: None,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's
         // recorded check may be another run's (#953), and the timeout is in no key.
@@ -1483,6 +1487,21 @@ pub(crate) fn lock_image_cache_entries(
     lock_image_cache_entries_for(image_cache_dir, digest, crate::setup::sudo_invoker())
 }
 
+/// The lock of the image whose disk `disk` is, unless the disk is there and whole, for a restore
+/// to hold until its VMM has the disk open: an import or a launch replaces a disk that lacks
+/// pieces, with its table, under this lock. Nobody replaces a whole one.
+pub(crate) fn lock_incomplete_image_disk(disk: &Path) -> Result<Option<std::fs::File>> {
+    if crate::storage::arrival::is_whole(disk)? {
+        return Ok(None);
+    }
+    let parts = disk
+        .parent()
+        .zip(disk.file_name().and_then(|name| name.to_str()));
+    let (dir, name) = parts.with_context(|| format!("{} names no disk", disk.display()))?;
+    let digest = name.split('.').next().unwrap_or(name);
+    lock_image_cache_entries(dir, digest).map(Some)
+}
+
 /// [`lock_image_cache_entries`] for the sudo invoker `invoker`.
 fn lock_image_cache_entries_for(
     image_cache_dir: &std::path::Path,
@@ -1636,6 +1655,8 @@ async fn export_localhost_image_disk(
             // Guest mounts this as additionalImageStore — no podman load needed.
             let storage_img_path =
                 expected_image_disk_path(&digest, crate::firecracker::ImageMode::Overlay);
+            // One that an import left incomplete is built anew.
+            crate::storage::arrival::discard_incomplete(&storage_img_path)?;
             if !storage_img_path.exists() {
                 info!(image = %args.image, digest = %digest, "Building overlay storage image");
                 build_storage_image(&archive_path, &storage_img_path).await?;
@@ -1661,6 +1682,18 @@ async fn export_localhost_image_disk(
     drop(lock_file);
 
     Ok(disk_path)
+}
+
+/// Refuse a `--host-loopback-ports` this run could not keep, and a `--forward-localhost` port
+/// it leaves out.
+fn validate_host_loopback_ports(args: &RunArgs) -> Result<()> {
+    let limit = args.host_loopback_ports.as_ref();
+    crate::network::host_access::require_enforceable(
+        limit,
+        args.network.into(),
+        args.rootless_stack,
+    )?;
+    crate::network::host_access::check_forwarded(limit, &args.forward_localhost, "drop")
 }
 
 /// The `--publish` mappings of a run, parsed before anything else reads the specs.
@@ -1802,6 +1835,7 @@ async fn prepare_vm_for_lifecycle(
              (supported modes: rootless, routed)"
         );
     }
+    validate_host_loopback_ports(&args)?;
 
     let port_mappings = publish_mappings(&args)?;
     resolve_image_archive(&mut args, &paths::image_cache_dir())?;
@@ -1980,7 +2014,9 @@ async fn prepare_vm_for_lifecycle(
     let image_disk_path: Option<PathBuf> = if exports_localhost_image(&args) {
         let resolved_mode = resolve_image_mode(&args);
         let expected = expected_image_disk_path(&image_identifier, resolved_mode);
-        if resolved_mode == crate::firecracker::ImageMode::Overlay && expected.exists() {
+        if resolved_mode == crate::firecracker::ImageMode::Overlay
+            && crate::storage::arrival::is_whole(&expected)?
+        {
             // Warm-cache fast path: stat-only, preserves clone hot-path
             // latency. Non-overlay modes attach the archive itself and keep
             // the full path for its validation/re-export logic.
@@ -1999,6 +2035,9 @@ async fn prepare_vm_for_lifecycle(
     } else {
         args.image_disk_override.clone()
     };
+    if let Some(disk) = &image_disk_path {
+        crate::storage::arrival::ensure_whole(disk, "boot a VM with it")?;
+    }
 
     // Build identity (SHA-256, `utils::image_disk_digest`) of the exact file that
     // will be attached; a rebuild at the same path is a different identity. Overlay
@@ -2066,6 +2105,10 @@ async fn prepare_vm_for_lifecycle(
     // network's guest DNS below, so the hashed value and the guest-visible
     // value cannot diverge on a mid-launch resolv.conf change (#863).
     let boot_inputs = GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config);
+    if let Some(limit) = &args.host_loopback_ports {
+        let dns = guest_dns(args.dns.as_deref(), &boot_inputs.host_dns(), &[]);
+        limit.check_resolvers(&dns.servers)?;
+    }
 
     // What VMs of processes killed without teardown left on the host goes first.
     crate::reclaim::reclaim_abandoned_if_due().await;
@@ -2143,6 +2186,7 @@ async fn prepare_vm_for_lifecycle(
             args.balloon,
             run_host_ipv6(&args.env),
             host_proxy_identity().as_deref(),
+            args.host_loopback_ports.as_ref(),
         );
 
         let mut prepare_target = None;
@@ -2416,6 +2460,9 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.port_mappings = port_mappings.clone();
     vm_state.config.published_guest_ports = Some(crate::network::GuestPort::of(&port_mappings));
     vm_state.config.forward_localhost = args.forward_localhost.clone();
+    vm_state
+        .config
+        .limit_host_loopback_ports(args.host_loopback_ports.clone());
     vm_state.config.network_mode = args.network.into();
     vm_state.config.hypervisor = args.hypervisor.into();
     vm_state.config.ipv6_prefix = launch_ipv6_prefix(&args);
@@ -2570,6 +2617,7 @@ async fn prepare_vm_for_lifecycle(
                     PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                         .with_loopback_ip(loopback_ip)
                         .with_dns_server(args.dns.clone())
+                        .with_host_loopback_ports(args.host_loopback_ports.clone())
                         .with_publish_limit_per_source(
                             args.publish_limit_per_source.map(|n| n as usize),
                         );
@@ -2804,12 +2852,12 @@ async fn prepare_vm_for_lifecycle(
     // Broadcast channel for container output (used by VmHandle::subscribe_logs())
     let (log_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1000);
 
+    let prepare = lifecycle.is_prepare();
     // `podman prepare` forwards none of the container's output, so keep it in the VM's directory;
     // teardown stops the writer, waits for it, and copies the file out (listeners::CONTAINER_LOG).
     // Subscribed before the output listener starts, so no line is sent before there is a receiver.
-    let container_log = lifecycle
-        .is_prepare()
-        .then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
+    let container_log =
+        prepare.then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
 
     // For non-TTY mode, use async output listener
     let output_reconnect = Arc::new(tokio::sync::Notify::new());
@@ -2829,7 +2877,7 @@ async fn prepare_vm_for_lifecycle(
                 log_tx_clone,
                 reconnect,
                 non_blocking_output,
-                !lifecycle.is_prepare(),
+                !prepare,
                 None,
                 drain,
             )
@@ -2850,8 +2898,9 @@ async fn prepare_vm_for_lifecycle(
     // Services use mutual TLS with client certs, not source IP matching.
     let egress_proxy_handle = if matches!(args.network, NetworkMode::Rootless) {
         let socket_path = vsock_socket_path.clone();
+        let limit = args.host_loopback_ports.clone();
         Some(crate::companion::spawn_task("egress proxy", async move {
-            crate::network::egress_proxy::run_egress_proxy(&socket_path).await
+            crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
         }))
     } else {
         None
@@ -2877,6 +2926,7 @@ async fn prepare_vm_for_lifecycle(
             fc_config,
             runtime_config: &runtime_config,
             boot_inputs,
+            prepare,
         },
         network.as_mut(),
         &state_manager,
@@ -3657,6 +3707,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             ctx.args.balloon,
                             run_host_ipv6(&ctx.args.env),
                             host_proxy_identity().as_deref(),
+                            ctx.args.host_loopback_ports.as_ref(),
                         );
 
                     // Skip if startup snapshot already exists
@@ -4902,6 +4953,7 @@ mod tests {
             no_snapshot: true,
             user: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             hugepages: false,
             portable_volumes: false,
             image_mode: None,
@@ -5436,7 +5488,7 @@ mod tests {
             let mut args = test_args();
             args.balloon = balloon;
             let key = key_for(&args, GuestBootInputs::default());
-            let startup = startup_snapshot_key(&key, args.balloon, None, None);
+            let startup = startup_snapshot_key(&key, args.balloon, None, None, None);
             (key, startup)
         };
         let (key_64, startup_64) = names(Some(64));
@@ -5462,7 +5514,7 @@ mod tests {
             "a run without --balloon keeps the startup name it had"
         );
         assert_eq!(
-            startup_snapshot_key("abc123def456", None, None, None),
+            startup_snapshot_key("abc123def456", None, None, None, None),
             "abc123def456-startup"
         );
     }
@@ -5479,7 +5531,8 @@ mod tests {
                 .map(|a| vec![format!("HOST_IPV6={a}")])
                 .unwrap_or_default();
             let key = key_for(&args, GuestBootInputs::default());
-            let startup = startup_snapshot_key(&key, args.balloon, run_host_ipv6(&args.env), None);
+            let address = run_host_ipv6(&args.env);
+            let startup = startup_snapshot_key(&key, args.balloon, address, None, None);
             (key, startup)
         };
         let (key_a, startup_a) = names(Some("2001:db8:a::1"));
@@ -5501,6 +5554,7 @@ mod tests {
             Some(u32::MAX),
             Some("2001:db8:a::1".parse().unwrap()),
             proxy_identity(|_| Some("http://203.0.113.9:3128".to_string())).as_deref(),
+            Some(&"1,2".parse().unwrap()),
         ))
         .expect("the longest startup name is a valid snapshot name");
 
@@ -5512,15 +5566,15 @@ mod tests {
         };
         let podman = code(include_str!("mod.rs"));
         for call in [
-            "startup_snapshot_key(&startup_base,args.balloon,run_host_ipv6(&args.env),host_proxy_identity().as_deref(),)",
-            "startup_snapshot_key(base,ctx.args.balloon,run_host_ipv6(&ctx.args.env),host_proxy_identity().as_deref(),)",
+            "startup_snapshot_key(&startup_base,args.balloon,run_host_ipv6(&args.env),host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),)",
+            "startup_snapshot_key(base,ctx.args.balloon,run_host_ipv6(&ctx.args.env),host_proxy_identity().as_deref(),ctx.args.host_loopback_ports.as_ref(),)",
         ] {
             assert!(podman.contains(call), "podman run no longer calls {call}");
         }
         assert_eq!(podman.matches("startup_snapshot_key(").count(), 2);
         assert!(
             code(include_str!("../snapshot.rs"))
-                .contains("startup_snapshot_key(base_key,args.balloon,args.host_ipv6,crate::commands::podman::host_proxy_identity().as_deref(),)"),
+                .contains("startup_snapshot_key(base_key,args.balloon,args.host_ipv6,crate::commands::podman::host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),)"),
             "a clone saves the startup snapshot under the address and proxies it restored with"
         );
     }
@@ -5541,16 +5595,75 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 12);
         let key = key_for(&test_args(), GuestBootInputs::default());
-        let startup_a = startup_snapshot_key(&key, None, None, Some(&a));
+        let startup_a = startup_snapshot_key(&key, None, None, Some(&a), None);
         assert_eq!(startup_a, format!("{key}-proxy{a}-startup"));
         assert!(
             !startup_a.contains("203.0.113"),
             "the name holds a proxy URL: {startup_a}"
         );
-        assert_ne!(startup_a, startup_snapshot_key(&key, None, None, Some(&b)));
+        assert_ne!(
+            startup_a,
+            startup_snapshot_key(&key, None, None, Some(&b), None)
+        );
         assert_eq!(
-            startup_snapshot_key(&key, None, None, None),
+            startup_snapshot_key(&key, None, None, None, None),
             format!("{key}-startup")
+        );
+    }
+
+    /// A startup snapshot holds a workload that ran while it could reach what its run's
+    /// --host-loopback-ports allowed, so runs with different limits share the pre-start
+    /// snapshot, which is taken before the workload starts, and have a startup snapshot each.
+    /// A restore of either gets its own run's limit, not the one the snapshot recorded.
+    #[test]
+    fn two_host_loopback_limits_share_the_pre_start_snapshot_and_not_the_startup_one() {
+        let names = |limit: Option<&str>| {
+            let mut args = test_args();
+            args.host_loopback_ports = limit.map(|ports| ports.parse().unwrap());
+            let key = key_for(&args, GuestBootInputs::default());
+            let limit = args.host_loopback_ports.as_ref();
+            let startup = startup_snapshot_key(&key, None, None, None, limit);
+            let restore = snapshot_restore_args(&args, &key, None, (None, None));
+            assert_eq!(restore.host_loopback_ports.as_ref(), limit);
+            assert!(!restore.inherit_recorded_hook);
+            (key, startup)
+        };
+        let all = [None, Some(""), Some("80"), Some("80,81")].map(names);
+        for (i, (key, startup)) in all.iter().enumerate() {
+            assert_eq!(*key, all[0].0);
+            assert!(
+                all[..i].iter().all(|(_, other)| other != startup),
+                "{startup}"
+            );
+        }
+        assert_eq!(all[0].1, format!("{}-startup", all[0].0));
+    }
+
+    /// `podman run` refuses a limit it could not keep before it sets anything up: under pasta
+    /// or outside rootless networking, and with a --forward-localhost port left out of it.
+    #[test]
+    fn a_host_loopback_limit_the_run_cannot_keep_is_refused() {
+        let mut args = test_args();
+        args.host_loopback_ports = Some("8080".parse().unwrap());
+        args.network = NetworkMode::Rootless;
+        let refusal = |args: &RunArgs| validate_host_loopback_ports(args).unwrap_err().to_string();
+        assert!(refusal(&args).contains("--rootless-stack tun"));
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        args.forward_localhost = vec![8080];
+        validate_host_loopback_ports(&args).unwrap();
+        args.forward_localhost = vec![8080, 9099];
+        assert!(refusal(&args).contains("Add 9099 to the list or drop --forward-localhost 9099"));
+        args.network = NetworkMode::Routed;
+        assert!(refusal(&args).contains("is not supported with"));
+        args.host_loopback_ports = None;
+        validate_host_loopback_ports(&args).unwrap();
+        let source = include_str!("mod.rs");
+        let prepare = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
+        assert!(
+            prepare
+                .find("validate_host_loopback_ports(&args)?")
+                .unwrap()
+                < prepare.find("GuestBootInputs::resolve(").unwrap()
         );
     }
 
@@ -8193,6 +8306,47 @@ mod tests {
                 "{name} was taken as the disk of an image"
             );
         }
+    }
+
+    /// A disk that lacks pieces and its table are two files, which are replaced under the lock of
+    /// the image. A restore that opened the disk of one and the table of the other would read
+    /// zeros, so it holds the lock from its check until the VMM has both open.
+    #[test]
+    fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
+        let cache = tempfile::tempdir().unwrap();
+        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        std::fs::write(&disk, "pieces").unwrap();
+        assert!(lock_incomplete_image_disk(&disk).unwrap().is_none());
+        std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
+        let held = lock_incomplete_image_disk(&disk).unwrap();
+        let other = std::fs::File::open(cache.path().join("0123456789abcdef.lock")).unwrap();
+        assert!(other.try_lock().is_err(), "the lock is not held");
+        drop(held);
+        other.try_lock().unwrap();
+
+        let restore = include_str!("../snapshot.rs");
+        let at = |what: &str| {
+            let found: Vec<_> = restore.match_indices(what).map(|(at, _)| at).collect();
+            assert_eq!(found.len(), 1, "{what}");
+            found[0]
+        };
+        let order = [
+            at("image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;"),
+            at("crate::utils::verify_image_disk_identity(disk, expected)?;"),
+            at("super::common::restore_from_snapshot(\n                restore_params"),
+            at("    drop(image_disk_lock);"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        let launch = include_str!("mod.rs");
+        let locked = launch
+            .find("let lock_file = lock_image_cache_entries(")
+            .unwrap();
+        let discarded = launch.find("arrival::discard_incomplete(&storage_img_path)?;");
+        assert!(discarded.is_some_and(|at| at > locked));
+        // A disk named by a disk-only snapshot is not replaced, so the boot refuses it.
+        let asked = launch.find("arrival::ensure_whole(disk, \"boot a VM with it\")?;");
+        let hashed = launch.find("crate::utils::image_disk_digest(p)");
+        assert!(asked.is_some() && asked < hashed);
     }
 
     /// The lock of an image is a flock, which needs no write access to the lock file. A

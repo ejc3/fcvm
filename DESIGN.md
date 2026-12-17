@@ -922,6 +922,9 @@ CLOSE frame when done                  ───→     Close TCP, cleanup
 
 **Guest Side** (`fc-agent/src/proxy.rs`):
 - iptables REDIRECT captures outbound TCP (excluding local, link-local, MMDS)
+- The agent installs a family's rules in one transaction, with one program that reads the nat
+  table and one `iptables-restore`, then connects. The container starts after the first
+  connection, or the launch fails after 30 s (`FIRST_CONNECT_LIMIT`)
 - Single writer task serializes frame writes to vsock
 - Reader task routes incoming frames to per-stream channels via `DashMap`
 - Per-connection handler: accept → SO_ORIGINAL_DST → OPEN → relay DATA
@@ -1950,14 +1953,14 @@ temporaries are left out.
 **Purpose**: Install the snapshot that an archive from `fcvm snapshot export` carries.
 
 ```bash
-fcvm snapshot import [--input <FILE> | --input-socket <SOCKET>]
+fcvm snapshot import [--input <FILE> | --input-socket <SOCKET> | --input-dir <DIR> [--memory-arrives]]
 
 # Over a pipe
 ssh other-host 'fcvm snapshot export nginx-warm' | fcvm snapshot import
 ```
 
-The snapshot is installed under the tag it was exported from. Without `--input` or
-`--input-socket` the archive is read from stdin, and a terminal is refused.
+The snapshot is installed under the tag it was exported from. Without one of the
+three options the archive is read from stdin, and a terminal is refused.
 
 **A pipe is read by one thread, and other inputs by several.** Each file of an archive has a
 SHA-256 of its own in the trailer, and one core computes about 1.4 GiB of it a second, so an
@@ -1973,6 +1976,83 @@ import fails on any other answer, and on a connection that closes before that le
 closes the connection when it has the file, so a server has to expect a client that leaves
 early. It is for an archive that is stored in pieces, which the server fetches as they are
 asked for.
+
+`--input-dir` names a directory where the archive is unpacked already: `manifest.json`,
+`trailer.json`, and every other file under its name in the archive. The import moves the
+files into the snapshot, so DIR has to be on the snapshot store's filesystem and serves one
+import. A move is a rename, or on btrfs, where the snapshot is a subvolume that no rename
+enters, a reflink. It checks that each file of the trailer is there, a regular file of the recorded
+length, and it does not compute the digests: whoever unpacked the archive answers for the
+bytes. A caller that fetches an archive in pieces it has checked can write them with any
+number of threads, and a file then arrives faster than one thread hashes it. Two files can be
+copied and not moved. A pmem image is, because its store names images by content, so the
+import copies and hashes it. A `memory.bin` on btrfs is, unless it is nodatacow (`chattr +C` on
+the directory it is unpacked into), because btrfs may have compressed it.
+
+**A disk can arrive after the import.** The process that unpacks the archive into DIR may still
+be filling the root disk (`snapshot/disk/disk.raw`) and the image disk, if that is a storage image,
+when the import runs. It says so with a table beside the file, at its path with `.arriving` added:
+32-bit words in the host's byte order, the piece size and then one state per piece (0 missing,
+1 present, 2 failed, 3 missing and waited for). The process checks a piece, writes it, stores 1,
+and never writes it
+again. Firecracker's block device holds each request of the VM until the pieces it touches are
+present, so nothing overwrites what the VM wrote, and the VM reads no byte that was not checked.
+A piece that failed, or does not come within 60 s, is an I/O error in the VM: whoever fills the
+disk then has to stop the VM and start over. The process never removes a table, because by then
+its path can belong to another file. A table in which every piece is present means nothing, and
+the disk is whole. Until that moment:
+
+- the first clone takes the disk itself, with its table, because a copy would lack what comes
+  later. The snapshot has no disk for a second clone.
+- a restore is refused unless Firecracker's `--version` says `disk-arrival`. Another build would
+  read zeros.
+- the VM is not snapshotted, the snapshot is not exported, and no VM boots on the disk without
+  a memory image.
+- nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
+  crash of the host. The image disk's build is the one its archive names
+  (`<disk>.arriving.sha256`), and a snapshot that recorded another build does not take it.
+- the image disk, which lies in the host's image cache, counts as one that this host does not
+  have, because whoever fills it may be gone. The next import, or a launch that needs the disk,
+  replaces it. It does so under the lock of the image. A restore holds that lock until
+  Firecracker has the disk open, and a VM that has it open keeps the one it has.
+
+**Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
+`snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
+--memory-from SOCK`, and the process that has the memory, the sender, sends it to SOCK while the
+VM runs. It goes straight into the guest, so the image is never a file on this host. The server is
+`src/uffd/arriving.rs`.
+
+`memory.runs` is little-endian: the bytes `FCVMRUN1`, the image's length as a 64-bit number, then
+the offset and the length of each run of data. Runs are whole pages of 4,096 bytes, in order, and
+do not touch. The rest of the image is zeros.
+
+fcvm makes SOCK, for its own user only, once Firecracker is there. A connection says with its
+first byte what it is for: `C` for the one control connection, `D` for one of up to 64 data
+connections.
+
+- On the control connection each side writes lines of JSON. The sender begins with
+  `{"hello":1}`. fcvm says `{"want":[OFFSET,...]}` for pages that the VM waits for, each once,
+  and `{"done":true}` when every page of every run is in the guest. The sender says
+  `{"failed":"REASON"}` when it cannot get a part.
+- On a data connection the sender writes frames: the number of runs (1 to 65,536) and the number
+  of bytes (up to 64 MiB) as 32-bit numbers, the offset and the length of each run as 64-bit
+  numbers, then the bytes of the runs in that order. A run lies inside one run of `memory.runs`
+  and may begin and end inside a page. Every byte is sent once, in any order, on any connection.
+
+A page of a run is answered only with the bytes that came for it. A vCPU that touches it earlier
+sleeps until then. A page outside the runs, or one the balloon gave back, is zeros. The sender
+answers for the bytes: it checks each part before it sends any of it. fcvm checks that a frame
+stays inside the runs, that no byte comes twice, and that every page came before it says `done`.
+
+The memory cannot arrive whole when the sender says `failed`, when the control connection closes
+before `done`, when a data connection closes inside a frame, when a frame or a line breaks a rule
+above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm then kills the VM
+and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
+sender may close everything.
+
+`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` refuse such a
+snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
+pages, without nested virtualization and without GPUs.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
@@ -3791,6 +3871,23 @@ still load):
   content that changed under an unchanged key, which the pre-start snapshot holds
   too. `test_prepare_and_run_share_the_pre_start_snapshot_across_health_checks`
   covers a prepare and a run restoring a run's pre-start snapshot.
+- **A prepare's VM has no dirty log and huge pages** (`guest_memory_plan`,
+  `src/commands/podman/vm_config.rs`): it takes one full snapshot and ends, so nothing
+  reads the log, and with the log on KVM maps guest memory in 4 KiB pages whatever backs
+  it. Firecracker gets `track_dirty_pages: false` and `huge_pages: "Transparent"`
+  (`madvise(MADV_HUGEPAGE)`), which also works where the host's setting cannot be changed.
+  Not for `--hugepages`, an odd `--mem`, a host kernel without transparent huge pages, or
+  the `nested` profile (only the log is off there: a huge page collapse on the host can
+  drop the inner guest's stage-2 mappings). The snapshot key does not include either. A
+  full snapshot leaves each 4 KiB page of zeros as a hole, so huge pages do not make it
+  larger. The VMM's state records `Transparent`; the snapshot's metadata has `host_thp`,
+  and a restore of it loads with `"None"`. A `snapshot create` on the prepare's VM works: the first
+  is full, and a later one is a diff that takes every resident page.
+  Measured with a 96 GiB guest that writes all of its memory at boot (`init_on_free=1`),
+  from fcvm's start to the first guest program: 434 to 444 s with the log, 440 s without
+  it on 4 KiB pages, 1.7 to 11.0 s with huge pages. On a host whose page cache was full (2
+  of 235 GiB free in 2 MiB blocks) it was 339 s, 158 s after dropping the cache, and 3.2 s
+  after that with `defrag` set to `madvise` as well.
 - **Snapshot space before the boot** (#968): a `podman prepare` fails without
   its snapshot, and a cold `--gpu` run without its pre-start snapshot, so both
   check the snapshot filesystem before any VM process exists, with the

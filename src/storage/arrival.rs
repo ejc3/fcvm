@@ -1,0 +1,222 @@
+//! A disk file that another process is still filling.
+//!
+//! Beside such a file, at its path with `.arriving` added, lies a table of 32-bit words in the
+//! host's byte order: the piece size in bytes, then one state per piece. Firecracker's block
+//! device waits for the pieces a request touches, so a VM can start on such a disk. The process
+//! that fills it checks each piece before it stores [`PRESENT`]. It never removes the table: by
+//! then the path can be another file's. A table in which every piece is present means nothing.
+//! What fcvm does with the file until then:
+//!
+//! - a clone takes the file and its table (a copy would lack what arrives later);
+//! - nothing reads it whole, to hash or to sync it;
+//! - a VM on it is not snapshotted, its snapshot is not exported, and no VM boots on it without
+//!   a memory image ([`ensure_whole`]);
+//! - it is the root disk of a snapshot or a storage image, no other file;
+//! - an image disk in this state counts as one that this host does not have: whoever filled it
+//!   may be gone. It is replaced under the lock of its image, and a restore holds that lock from
+//!   its check of the disk until the VMM has it open.
+
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// The state of a piece that has arrived.
+pub const PRESENT: u32 = 1;
+
+/// The table of the file at `path`, whether it has one or not.
+pub fn table_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".arriving");
+    PathBuf::from(name)
+}
+
+/// Whether the file at `path` lacks pieces.
+pub fn is_incomplete(path: &Path) -> Result<bool> {
+    let table = table_of(path);
+    let words = match std::fs::read(&table) {
+        Ok(words) => words,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", table.display())),
+    };
+    Ok(words
+        .chunks(4)
+        .skip(1)
+        .any(|word| word != PRESENT.to_ne_bytes()))
+}
+
+/// Whether the file at `path` is there and has all its pieces. It stays so: only a file that
+/// lacks pieces is replaced.
+pub fn is_whole(path: &Path) -> Result<bool> {
+    is_whole_with(path, is_incomplete)
+}
+
+/// [`is_whole`] with the look at the table passed in, for the test.
+fn is_whole_with(path: &Path, is_incomplete: impl Fn(&Path) -> Result<bool>) -> Result<bool> {
+    // A replacement removes the file, then its table, and then links another file. So where the
+    // same file is there before and after the look, the table was its own.
+    let inode = || std::fs::metadata(path).ok().map(|found| found.ino());
+    let before = inode();
+    Ok(before.is_some() && !is_incomplete(path)? && inode() == before)
+}
+
+/// Refuse to `act` on the disk at `path` while it lacks pieces: whoever copies it, reads it as a
+/// whole or gives it to a VMM that was not asked whether it waits gets zeros for them.
+pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
+    if is_whole(path)? {
+        return Ok(());
+    }
+    std::fs::metadata(path).with_context(|| format!("looking for the disk {}", path.display()))?;
+    anyhow::bail!(
+        "the disk {} is still arriving from the archive its snapshot came in; {act} once it is \
+         whole",
+        path.display()
+    )
+}
+
+/// Take the arriving file at `from` to `to`, a path of the caller's own, and its table after
+/// it. Of two that take it at the same time one gets the file and the other an error: while
+/// the file is at `from`, so is its table, so nobody finds it there without one.
+pub fn take(
+    from: &Path,
+    to: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    rename(from, to)?;
+    move_table(from, to, rename).map(drop)
+}
+
+/// Where [`declare`] keeps the digest of the file at `path`.
+fn declared_at(path: &Path) -> PathBuf {
+    let mut name = table_of(path).into_os_string();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+/// Record the digest that the file at `path` will have when it is whole. Nobody can compute it
+/// before then, and it means nothing afterwards.
+pub fn declare(path: &Path, digest: &str) -> std::io::Result<()> {
+    std::fs::write(declared_at(path), digest)
+}
+
+/// The digest that the file at `path`, which is still arriving, will have.
+pub fn declared(path: &Path) -> Result<String> {
+    let at = declared_at(path);
+    std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))
+}
+
+/// Remove the file at `path` if it lacks pieces, and its table. Whether it did. For an image
+/// disk the caller holds the lock of its image.
+pub fn discard_incomplete(path: &Path) -> Result<bool> {
+    if !is_incomplete(path)? {
+        return Ok(false);
+    }
+    // A table without its file is the state that a kill leaves here, and it is removed the
+    // next time.
+    for file in [path.to_path_buf(), table_of(path)] {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            removed => removed.with_context(|| format!("removing {}", file.display()))?,
+        }
+    }
+    Ok(true)
+}
+
+/// Move the table of the file at `from` to where the table of `to` belongs, before the file
+/// itself moves there: at a path that others look at, a file without its table would pass for a
+/// whole one. Whether there was a table.
+pub fn move_table(
+    from: &Path,
+    to: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    match rename(&table_of(from), &table_of(to)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_incomplete_until_every_piece_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.raw");
+        let write = |states: &[u32]| {
+            let words: Vec<u8> = std::iter::once(&(4u32 << 20))
+                .chain(states)
+                .flat_map(|word| word.to_ne_bytes())
+                .collect();
+            std::fs::write(table_of(&disk), words).unwrap();
+        };
+        assert!(!is_incomplete(&disk).unwrap());
+        assert!(!is_whole(&disk).unwrap(), "no file is there");
+        std::fs::write(&disk, "disk").unwrap();
+        for (states, incomplete) in [
+            (&[PRESENT, 0][..], true),
+            (&[PRESENT, 2], true),
+            (&[PRESENT, 3], true),
+            (&[PRESENT, PRESENT], false),
+        ] {
+            write(states);
+            assert_eq!(is_incomplete(&disk).unwrap(), incomplete, "{states:?}");
+            assert_eq!(ensure_whole(&disk, "copy it").is_err(), incomplete);
+        }
+    }
+
+    /// A look at the table that falls between the two halves of a replacement finds none.
+    #[test]
+    fn a_file_that_is_replaced_meanwhile_does_not_pass_for_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, next) = (dir.path().join("disk"), dir.path().join("next"));
+        std::fs::write(&disk, "abandoned").unwrap();
+        std::fs::write(table_of(&disk), "table").unwrap();
+        std::fs::write(&next, "arriving").unwrap();
+        let whole = is_whole_with(&disk, |disk| {
+            assert!(discard_incomplete(disk)?);
+            let incomplete = is_incomplete(disk)?;
+            assert!(!incomplete);
+            std::fs::write(table_of(disk), "table").unwrap();
+            std::fs::hard_link(&next, disk).unwrap();
+            Ok(incomplete)
+        });
+        assert!(!whole.unwrap());
+    }
+
+    /// A second clone that comes between the two renames of the first gets nothing: a disk
+    /// without its table would give its guest zeros for what has not arrived.
+    #[test]
+    fn of_two_that_take_an_arriving_file_one_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("disk"), dir.path().join("first"));
+        std::fs::write(&from, "disk").unwrap();
+        std::fs::write(table_of(&from), "table").unwrap();
+        let second = dir.path().join("second");
+        let tried = std::cell::Cell::new(0);
+        take(&from, &to, |a, b| {
+            std::fs::rename(a, b)?;
+            if tried.replace(tried.get() + 1) == 0 {
+                take(&from, &second, |a, b| std::fs::rename(a, b)).unwrap_err();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(tried.get(), 2);
+        assert!(to.exists() && table_of(&to).exists());
+        assert!(!second.exists() && !table_of(&second).exists());
+    }
+
+    #[test]
+    fn a_table_moves_to_the_new_path_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        assert!(!move_table(&from, &to, |a, b| std::fs::rename(a, b)).unwrap());
+        std::fs::write(table_of(&from), "table").unwrap();
+        assert!(move_table(&from, &to, |a, b| std::fs::rename(a, b)).unwrap());
+        assert_eq!(std::fs::read(table_of(&to)).unwrap(), b"table");
+        assert!(!table_of(&from).exists());
+    }
+}

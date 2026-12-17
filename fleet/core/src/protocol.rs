@@ -45,7 +45,18 @@ pub enum ClientMsg {
         ticket: Option<String>,
         #[serde(default)]
         returning: bool,
+        /// A random id kept in the browser's own storage, the same in all its tabs: a seat moves
+        /// between two tabs only when it is the same (`take_seat`).
+        #[serde(default)]
+        browser: Option<String>,
+        /// The page has no broadcast to show instead of the direct streams, so it is seated as
+        /// soon as there is room.
+        #[serde(default)]
+        waits: bool,
     },
+    /// The viewer asked for the live video in this tab: a free seat, or the one another tab of
+    /// the same browser holds, which loses it.
+    TakeSeat {},
     /// The page's broadcast player needs a playback token it has not used: a playback token is
     /// single use, so a player that loads again (after an error, or a switch back to the
     /// broadcast) asks for a fresh `admission`.
@@ -101,16 +112,19 @@ pub enum ServerMsg {
     /// mode"): after the hello, again with fresh tokens before they expire, and to a late
     /// viewer whenever a seat frees or fills.
     Admission(Admission),
+    /// To a hidden page whose seat another tab of its browser now holds: close the direct
+    /// streams now rather than once it has been hidden for long.
+    Pause {},
 }
 
 /// A connection's admission: a seat (direct streams, and the broadcast if the viewer
 /// switches to it) or the broadcast alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Admission {
-    /// The seat ticket, to present again as `/live?seat=<ticket>` after a reconnect; null
-    /// for a late viewer.
+    /// The seat ticket, to present again in the first message after a reconnect; null for a
+    /// late viewer.
     pub seat: Option<String>,
-    /// The broadcast is forced on: every seat was held when this connection arrived.
+    /// The broadcast is forced on: this connection holds no seat.
     pub locked: bool,
     /// Why it is locked, for the page to show beside the disabled toggle.
     pub reason: Option<String>,
@@ -120,6 +134,10 @@ pub struct Admission {
     pub broadcast: Option<Token>,
     /// For a late viewer: a new connection would get a seat now (the page offers a reload).
     pub seat_free: bool,
+    /// For a late viewer: another tab of the same browser holds a seat, which `take_seat` moves
+    /// here (the page offers a button).
+    #[serde(default)]
+    pub movable: bool,
     /// Seats in all; null when every viewer is seated.
     pub capacity: Option<usize>,
     /// The connection must pass Turnstile (`verify`) before it is seated: until then it has no
@@ -394,6 +412,22 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v4_port: Option<u16>,
     },
+    /// The host's Starts split-flap demo is serving `/starts/v1` (and `/starts/audit`) at
+    /// `stream_url`, and, when it serves browsers with TLS, at these public addresses: its
+    /// own IPv6 address (port 443) and the host's IPv4 address on `v4_port` (relayed through
+    /// the IPv4 SNI front on 443). The coordinator names them under `starts-<host>-<token>`.
+    Starts {
+        stream_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv6: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv4: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v4_port: Option<u16>,
+    },
+    /// The host's Starts split-flap demo exited or failed to start; retract its published
+    /// endpoint so viewers fail over to any other host serving Starts.
+    StartsStopped,
     /// A GPU scrub finished (`ok`), or failed with `error`.
     Scrub {
         slot: String,

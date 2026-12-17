@@ -548,10 +548,11 @@ describe("the draw plan", () => {
 
   it("streams nothing to a viewer who has no direct seat", () => {
     let s = stateWith(windowsOf(2));
-    s = reduce(s, { type: "message", text: JSON.stringify({ type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false }), at: EPOCH });
+    s = reduce(s, { type: "message", text: JSON.stringify({ type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false }), at: EPOCH });
     const v = windowsView(input(s));
     expect(v.plan.direct).toEqual([]);
-    expect(v.banner).toMatch(/Sandboxes stream only to viewers with a direct seat/);
+    expect(v.noVideo?.text).toMatch(/^All 500 places for live video are taken\./);
+    expect(v.cards.every((c) => c.link?.text === "No live video in this tab.")).toBe(true);
   });
 });
 

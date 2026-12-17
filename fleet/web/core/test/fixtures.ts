@@ -68,6 +68,7 @@ export function fleet(cols = 2, rows = 2, over: Partial<FleetState> = {}): Fleet
     potato: null,
     windows: null,
     minecraft: null,
+    renders: null,
     ...over,
   };
 }

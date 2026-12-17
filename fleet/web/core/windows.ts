@@ -10,6 +10,7 @@ import * as fmt from "./format.ts";
 import { serverNow } from "./clock.ts";
 import { sameViewer, type Tile, type Windows, type WindowTile } from "./protocol.ts";
 import type { ClientState, Notice, TileFrameStats } from "./store.ts";
+import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
 import { streamUrl, type Family } from "./net.ts";
 import { BLANK_PLAN, directPlan, gridOf, openedArea, tenths } from "./phones.ts";
 import { noneListedText, phaseText, sleepView, verifyView, type DrawPlan, type SleepView } from "./view.ts";
@@ -241,8 +242,8 @@ export interface TileLink {
 
 const FAMILY_NAME: Record<Family, string> = { v6: "IPv6", v4: "IPv4" };
 
-/** A running tile on a page with no direct seat: no stream comes, and the desktops have no broadcast. */
-export const UNSEATED_LINK: TileLink = { state: "unseated", text: "No direct seat for this page: this desktop stays dark until one is free.", detail: null, retry: false };
+/** A running tile on a page with no live video. */
+export const UNSEATED_LINK: TileLink = { state: "unseated", text: NO_VIDEO_TILE, detail: null, retry: false };
 
 /**
  * What a running sandbox's tile says while its desktop is not drawn (null once it is), in the
@@ -342,6 +343,8 @@ export interface WindowsView {
   /** Why there is nothing to show, when there is nothing. */
   empty: string | null;
   banner: string | null;
+  /** Over the stage while this page has no live video, with sandboxes running. */
+  noVideo: NoVideo | null;
   header: WindowsHeader | null;
   resetAll: { label: string; disabled: boolean };
   cards: WindowCard[];
@@ -351,13 +354,6 @@ export interface WindowsView {
   notice: string | null;
   plan: DrawPlan;
   sleep: SleepView | null;
-}
-
-function seatsFull(reason: string | null, seatFree: boolean): string {
-  const why = reason ?? "Direct streams are full.";
-  return seatFree
-    ? `${why} A direct seat is free now: reload the page to take it and see the sandboxes.`
-    : `${why} Sandboxes stream only to viewers with a direct seat, so they stay dark on this page until one is free.`;
 }
 
 function who(by: string, you: string | null): string {
@@ -407,16 +403,15 @@ export function windowsView(inp: WindowsInput): WindowsView {
   };
   const banner = !inp.canDecode
     ? "This browser cannot decode H.264 with WebCodecs, so the picture stays still. Chrome, Edge and Safari 16.4 or later can."
-    : s.admission?.locked === true
-      ? seatsFull(s.admission.reason ?? null, s.admission.seat_free)
-      : s.accepted !== null && !online
-        ? "Reconnecting to the coordinator. The picture still streams straight from the sandboxes; the controls are paused until it is back."
-        : null;
+    : s.accepted !== null && !online
+      ? "Reconnecting to the coordinator. The picture still streams straight from the sandboxes; the controls are paused until it is back."
+      : null;
   if (w === null || s.accepted === null) {
     return {
       ...common,
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : noneListedText(s.accepted, NO_WINDOWS, "Windows sandboxes"),
       banner,
+      noVideo: null,
       header: null,
       resetAll: { label: "Reset all", disabled: true },
       cards: [],
@@ -429,7 +424,7 @@ export function windowsView(inp: WindowsInput): WindowsView {
   const panelOpen = held !== null;
   const area = inp.stage === null ? null : panelOpen ? openedArea(inp.stage, inp.narrow) : inp.stage;
   const placed = new Map(area === null ? [] : layoutWindows({ area, tiles: w.tiles, imageAspect: w.image_aspect, narrow: inp.narrow, panel: panelOpen, dpr: inp.dpr }).map((b) => [b.id, b]));
-  // Streams open only for a seated viewer whose browser decodes them; the banner says why not.
+  // Streams open only for a seated viewer whose browser decodes them; the banner or the card over the stage says why not.
   const streams = inp.canDecode && s.admission?.locked !== true;
   const cards: WindowCard[] = w.tiles.map((t) => {
     const p = placed.get(t.id);
@@ -488,6 +483,7 @@ export function windowsView(inp: WindowsInput): WindowsView {
     ...common,
     empty: null,
     banner,
+    noVideo: inp.canDecode && common.sleep === null && w.tiles.some((t) => t.phase === "running") ? noVideo(s) : null,
     header: headerOf(w, s.you),
     resetAll: { label: "Reset all", disabled: !online || w.tiles.length === 0 },
     cards,

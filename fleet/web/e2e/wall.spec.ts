@@ -1830,7 +1830,7 @@ const subscribers = async () => ((await (await fetch(`${COORD}/mock/render-stats
 
 test("a tab hidden past the limit closes every frame stream and keeps the coordinator socket; shorter, nothing changes", async ({ page }) => {
   await visibility.install(page);
-  // The limit is HIDDEN_PAUSE_MS (5 minutes); the debug page takes a shorter one.
+  // The limit is HIDDEN_PAUSE_MS (45 s); the debug page takes a shorter one.
   await page.addInitScript(() => window.localStorage.setItem("fleet-wall.mode", "direct"));
   await page.goto("/?debug=1&hidden_ms=1500");
   await page.waitForFunction(() => window.__fleet !== undefined);

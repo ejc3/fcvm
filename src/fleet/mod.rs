@@ -33,6 +33,7 @@ pub async fn cmd_fleet(args: FleetArgs) -> Result<()> {
         FleetCommand::LambdaTile(a) => lambda_tile::run(*a).await,
         FleetCommand::RendersBench(a) => renders::bench(*a).await,
         FleetCommand::RendersReap(a) => renders::reap::cmd(a).await,
+        FleetCommand::RendersFrames(a) => renders::frames::cmd(a).await,
         FleetCommand::StartsDemo(a) => starts::run(*a).await,
     }
 }

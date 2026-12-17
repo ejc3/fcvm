@@ -41,11 +41,16 @@ pub async fn check_podman_snapshot(snapshot_key: &str) -> Option<SnapshotConfig>
 /// restore gives the guest the restoring run's proxies, or none, but a container that
 /// already runs holds the proxy variables it started with. So the name carries a digest
 /// of them, never the URLs, and a run without a proxy keeps the name it had.
+///
+/// So does `--host-loopback-ports` (`limit`): a restore applies the restoring run's, but the
+/// container that already runs may hold what it read from a host port its own run allowed.
+/// The name carries a digest of the list.
 pub fn startup_snapshot_key(
     base_key: &str,
     balloon: Option<u32>,
     host_ipv6: Option<std::net::Ipv6Addr>,
     proxy: Option<&str>,
+    limit: Option<&crate::network::HostLoopbackPorts>,
 ) -> String {
     let mut name = base_key.to_string();
     if let Some(target_mib) = balloon {
@@ -56,6 +61,11 @@ pub fn startup_snapshot_key(
     }
     if let Some(digest) = proxy {
         name.push_str(&format!("-proxy{digest}"));
+    }
+    if let Some(limit) = limit {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(limit.to_string()));
+        name.push_str(&format!("-hostports{}", &digest[..12]));
     }
     name.push_str("-startup");
     name

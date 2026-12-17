@@ -2483,6 +2483,7 @@ pub fn startup_snapshot_key(base_key: &str) -> String {
         None,
         None,
         fcvm::commands::podman::host_proxy_identity().as_deref(),
+        None,
     )
 }
 

@@ -736,6 +736,16 @@ potato-image: cargo-target-link
 	cp target/$(MUSL_TARGET)/release/potato fleet/potato/Containerfile "$$ctx/" && \
 	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(POTATO_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
 
+# The starts split-flap guest (fleet/starts): a static vsock ping/state binary in a small image.
+STARTS_IMAGE ?= localhost/fcvm-starts:dev
+.PHONY: starts-image
+starts-image: private SHELL := $(TARGET_LEASE_SHELL)
+starts-image: cargo-target-link
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-starts --bin starts-guest --target $(MUSL_TARGET)
+	ctx=$$(mktemp -d) && trap 'rm -rf "$$ctx"' EXIT && \
+	cp target/$(MUSL_TARGET)/release/starts-guest fleet/starts/Containerfile "$$ctx/" && \
+	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(STARTS_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
+
 # The Minecraft mode's tile (fleet/minecraft, docs/fleet/minecraft.md): Pumpkin built from
 # PUMPKIN_COMMIT of the ejc3/Pumpkin fork (upstream plus a login timeout), and mctile. Its own
 # Cargo workspace on its own pinned toolchains (azalea, the bot client, needs nightly); the build

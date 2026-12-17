@@ -14,11 +14,19 @@ import {
   REMEMBER_COUNT,
   REMEMBER_ROWS,
   rememberTileIndex,
+  serverNow,
   SHOW_SCENES,
+  sleepView,
+  startsWaitText,
+  verifyView,
+  type ClientState,
   type StartsHudSnapshot,
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { WakeCard } from "./Overlays.tsx";
+import { VerifyCard } from "./Turnstile.tsx";
+import { WallClient } from "./wall-client.ts";
 import { useMedia } from "./hooks.ts";
 import { startsAuditUrl, StartsClient } from "./starts-client.ts";
 import { SplitFlapBoardRenderer } from "./starts-gl.ts";
@@ -91,18 +99,120 @@ function PauseIcon({ paused }: { paused: boolean }) {
   );
 }
 
+const noopSubscribe = () => () => {};
+const nullFleetState = (): ClientState | null => null;
+
 export function Starts({
   coordUrl,
   directUrl,
+  startsUrl = null,
+  startsDirectUrl = null,
   showStarts = true,
 }: {
   coordUrl: string;
   directUrl: string | null;
+  startsUrl?: string | null;
+  startsDirectUrl?: string | null;
   showStarts?: boolean;
 }) {
-  const client = useMemo(() => new StartsClient(coordUrl, directUrl), [coordUrl, directUrl]);
+  // When an explicit `startsUrl` is not supplied (production / staging fleet), connect to the
+  // coordinator's `/live` socket for Turnstile admission, fleet wake/sleep, and the host's
+  // published dual-stack `/starts/v1` endpoints.
+  const fleetClient = useMemo(
+    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl) : null),
+    [startsUrl, coordUrl, directUrl],
+  );
+  const fleetState = useSyncExternalStore(
+    fleetClient ? fleetClient.subscribe : noopSubscribe,
+    fleetClient ? fleetClient.getState : nullFleetState,
+    fleetClient ? fleetClient.getState : nullFleetState,
+  );
+  const [fleetNow, setFleetNow] = useState(0);
+
+  useEffect(() => {
+    if (!fleetClient) return;
+    fleetClient.start();
+    const sendVis = () => fleetClient.setVisible(document.visibilityState === "visible");
+    sendVis();
+    document.addEventListener("visibilitychange", sendVis);
+    const tick = setInterval(() => setFleetNow(Date.now()), 500);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", sendVis);
+      fleetClient.stop();
+    };
+  }, [fleetClient]);
+
+  const fleetStarts = fleetState?.accepted?.starts ?? null;
+  const fleetFamily = fleetState?.net.family ?? null;
+  const fleetAdmission = fleetState?.admission ?? null;
+  const directToken = fleetAdmission?.direct?.value ?? null;
+  const admissionBlocked =
+    startsUrl === null &&
+    fleetAdmission !== null &&
+    (fleetAdmission.locked || (fleetAdmission.verify && directToken === null));
+
+  const { primaryStreamUrl, fallbackStreamUrl } = useMemo(() => {
+    if (startsUrl !== null) {
+      return {
+        primaryStreamUrl: startsDirectUrl ?? startsUrl,
+        fallbackStreamUrl: startsDirectUrl && startsDirectUrl !== startsUrl ? startsUrl : null,
+      };
+    }
+    if (admissionBlocked || !fleetStarts) {
+      return { primaryStreamUrl: null, fallbackStreamUrl: null };
+    }
+    if (fleetFamily === "v4" && fleetStarts.v4_url) {
+      return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: fleetStarts.url };
+    }
+    if (fleetStarts.url) {
+      return { primaryStreamUrl: fleetStarts.url, fallbackStreamUrl: fleetStarts.v4_url };
+    }
+    return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
+  }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
+
+  const waitText = startsWaitText({
+    connected: fleetState?.connection === "open",
+    hasState: fleetState?.accepted != null,
+    locked: fleetAdmission?.locked === true,
+    seatFree: fleetAdmission?.seat_free === true,
+    verifyNeeded: fleetAdmission?.verify === true && directToken === null,
+  });
+  // A page of the fleet with no stream URL has nothing to connect to: its overlay says why,
+  // and the board offers no control (Pause, inspecting a flap, painting, key shortcuts).
+  const noStream = fleetClient !== null && primaryStreamUrl === null;
+
+  const effectiveAdmitToken = startsUrl === null ? directToken : null;
+  const admitTokenRef = useRef<string | null>(effectiveAdmitToken);
+  admitTokenRef.current = effectiveAdmitToken;
+
+  const client = useMemo(
+    () =>
+      new StartsClient(
+        fallbackStreamUrl ?? primaryStreamUrl,
+        primaryStreamUrl,
+        undefined,
+        admitTokenRef.current,
+      ),
+    [fallbackStreamUrl, primaryStreamUrl],
+  );
+
+  useEffect(() => {
+    client.setAdmitToken(effectiveAdmitToken);
+  }, [client, effectiveAdmitToken]);
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
+
+  const fleetVerify = fleetState ? verifyView(fleetState) : null;
+  const fleetSleep =
+    fleetState?.accepted
+      ? sleepView(
+          fleetState.accepted,
+          serverNow(fleetState.clock, fleetNow || Date.now()),
+          fleetState.connection === "open",
+          fleetState.pending.some((p) => p.intent.name === "wake"),
+        )
+      : null;
 
   const [soundOn, setSoundOn] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -242,7 +352,7 @@ export function Starts({
         client.selectTile(null);
         return;
       }
-      if (e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === " " && !noStream && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "A" || tag === "CANVAS") {
           return;
@@ -253,7 +363,7 @@ export function Starts({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [client]);
+  }, [client, noStream]);
 
   // Keep holiday music synced to Show + Audio Sync state when sound is enabled.
   useEffect(() => {
@@ -263,7 +373,7 @@ export function Starts({
     const wantMusic = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive && scene.hasMusic;
     audio.btOffsetMs = btOffsetMs;
     void audio.setEnabled(soundOn && !paused, wantMusic);
-  }, [soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
+  }, [client, soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
 
   const activeColor = FLAP_PALETTE[selectedColorIdx] ?? FLAP_PALETTE[0]!;
   const isPaintMode = hud.mode === "show" && hud.sceneId === 4;
@@ -271,26 +381,29 @@ export function Starts({
 
   const paintTileAt = useCallback(
     (clientX: number, clientY: number) => {
+      if (noStream) return;
       const tile = rendererRef.current?.tileAt(clientX, clientY, modeRef.current);
       if (tile === null || tile === undefined) return;
       if (lastPaintedTileRef.current === tile) return;
       lastPaintedTileRef.current = tile;
       client.sendInjectColor(brushColor.r, brushColor.g, brushColor.b, tile, 32);
     },
-    [brushColor, client],
+    [brushColor, client, noStream],
   );
 
   const inspectTileAt = useCallback(
     (clientX: number, clientY: number) => {
+      if (noStream) return;
       const tile = rendererRef.current?.tileAt(clientX, clientY, modeRef.current);
       if (tile === null || tile === undefined) return;
       // Tapping any card (including Remember cards) is strictly read-only inspection.
       client.selectTile(tile);
     },
-    [client],
+    [client, noStream],
   );
 
   const onCanvasKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (noStream) return;
     const isRem = hud.mode === "remember";
     const cols = isRem ? REMEMBER_COLS : BOARD_COLS;
     const rows = isRem ? REMEMBER_ROWS : BOARD_ROWS;
@@ -405,11 +518,13 @@ export function Starts({
   const hasRate = hud.lastSummarySec !== null;
   const rateDisplay = !hasRate ? "—" : `${hud.verifiedPerSec.toLocaleString()}/s`;
 
-  const provenanceText = !hud.connected
-    ? "Connecting"
-    : hud.simulated
-      ? "Simulated feed"
-      : "Live fleet";
+  const provenanceText = noStream
+    ? "Not live"
+    : !hud.connected
+      ? "Connecting"
+      : hud.simulated
+        ? "Simulated feed"
+        : "Live fleet";
   const provenanceClass = !hud.connected ? "connecting" : hud.simulated ? "sim" : "live";
 
   const rec = hud.selectedReceipt;
@@ -461,6 +576,11 @@ export function Starts({
       </header>
 
       <main className="starts-main">
+        {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
+          <div className="starts-sleep-bar" data-testid="starts-sleep-bar">
+            <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
+          </div>
+        ) : null}
         <section className="starts-hero" aria-label="MicroVM throughput overview">
           <div className="starts-hero-copy">
             <div className="starts-hero-title-row">
@@ -519,35 +639,39 @@ export function Starts({
                       ? "6×6 STATEFUL LINEAGES · 36 CHECKPOINTS"
                       : `SHOW · ${activeScene.label.toUpperCase()} · DELTA VM FLIPS`}
                 </span>
-                <div className="starts-bezel-actions">
-                  <span className="starts-bezel-hint">
-                    {isPaintMode
-                      ? "Click or drag any flap to paint"
-                      : "Tap any flap to inspect its VM receipt"}
-                  </span>
-                  <button
-                    type="button"
-                    className="starts-btn starts-btn-compact"
-                    aria-pressed={paused}
-                    onClick={() => setPaused((p) => !p)}
-                    data-testid="starts-pause"
-                    title="Pause or resume board playout (Space)"
-                  >
-                    <PauseIcon paused={paused} />
-                    <span>{paused ? "Resume" : "Pause"}</span>
-                  </button>
-                </div>
+                {noStream ? null : (
+                  <div className="starts-bezel-actions">
+                    <span className="starts-bezel-hint">
+                      {isPaintMode
+                        ? "Click or drag any flap to paint"
+                        : "Tap any flap to inspect its VM receipt"}
+                    </span>
+                    <button
+                      type="button"
+                      className="starts-btn starts-btn-compact"
+                      aria-pressed={paused}
+                      onClick={() => setPaused((p) => !p)}
+                      data-testid="starts-pause"
+                      title="Pause or resume board playout (Space)"
+                    >
+                      <PauseIcon paused={paused} />
+                      <span>{paused ? "Resume" : "Pause"}</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="starts-canvas-wrap">
                 <canvas
                   ref={canvasRef}
-                  tabIndex={0}
+                  tabIndex={noStream ? -1 : 0}
                   role="application"
                   aria-label={
-                    hud.mode === "remember"
-                      ? "6 by 6 stateful microVM lineage board. Use arrow keys and Enter to inspect a card."
-                      : "40 by 25 microVM split-flap board. Use arrow keys and Enter to inspect a card."
+                    noStream
+                      ? "MicroVM split-flap board. No stream is live."
+                      : hud.mode === "remember"
+                        ? "6 by 6 stateful microVM lineage board. Use arrow keys and Enter to inspect a card."
+                        : "40 by 25 microVM split-flap board. Use arrow keys and Enter to inspect a card."
                   }
                   className={`starts-canvas${isPaintMode ? " paint-mode" : ""}`}
                   data-testid="starts-board"
@@ -592,6 +716,28 @@ export function Starts({
                     }
                   }}
                 />
+                {fleetClient !== null && primaryStreamUrl === null ? (
+                  <div className="starts-fleet-overlay" data-testid="starts-fleet-overlay">
+                    {fleetSleep ? (
+                      <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
+                    ) : (
+                      <div className="starts-wait-card" role="status">
+                        <span className="starts-wait-title">{waitText.title}</span>
+                        <span className="starts-wait-sub">{waitText.sub}</span>
+                        {waitText.reload ? (
+                          <button
+                            type="button"
+                            className="starts-btn"
+                            onClick={() => window.location.reload()}
+                            data-testid="starts-seat-reload"
+                          >
+                            Reload for live seat
+                          </button>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
               </div>
             </section>
 
@@ -605,11 +751,11 @@ export function Starts({
                     <span className="starts-legend-item"><i className="dot gone" />Teardown</span>
                     <span className="starts-legend-item"><i className="dot tail" />Amber flap: p99 tail</span>
                   </div>
-                  <span className="starts-kbd-hint">Keys: Arrows inspect · Space pause</span>
+                  {noStream ? null : <span className="starts-kbd-hint">Keys: Arrows inspect · Space pause</span>}
                 </div>
               ) : null}
 
-              {hud.mode === "remember" ? (
+              {hud.mode === "remember" && !noStream ? (
                 <div className="starts-control-row spread">
                   <div className="starts-control-group">
                     <span className="starts-control-label">Next color</span>
@@ -647,7 +793,7 @@ export function Starts({
                 </div>
               ) : null}
 
-              {hud.mode === "show" ? (
+              {hud.mode === "show" && !noStream ? (
                 <div className="starts-show-controls">
                   <div className="starts-control-row spread">
                     <div className="starts-seg wrap" role="group" aria-label="Show scene" data-testid="starts-scenes">
@@ -907,7 +1053,7 @@ export function Starts({
                         ? `gaps: ${hud.gapCount}, mismatch: ${hud.digestsMismatched}`
                         : "Awaiting 1 Hz audit digest"}
                   </span>
-                  {auditSec !== null ? (
+                  {auditSec !== null && client.auditBaseCoordUrl !== "" ? (
                     <a
                       className="starts-link"
                       href={startsAuditUrl(client.auditBaseCoordUrl, auditSec)}
@@ -923,6 +1069,11 @@ export function Starts({
           </aside>
         </div>
       </main>
+      {fleetClient && fleetVerify?.prompt ? (
+        <div className="verify-pop" role="dialog" aria-label={fleetVerify.title}>
+          <VerifyCard client={fleetClient} verify={fleetVerify} />
+        </div>
+      ) : null}
     </div>
   );
 }

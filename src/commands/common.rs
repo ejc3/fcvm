@@ -2012,6 +2012,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         let is_fcvm = build.next() == Some("fcvm");
         let (mut drive_overrides, mut numa_window, mut write_set, mut tap_fd, mut block_queues) =
             (false, false, false, false, false);
+        let mut disk_arrival = false;
         if is_fcvm {
             for tag in build {
                 match tag {
@@ -2020,6 +2021,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
                     "write-set" => write_set = true,
                     "tap-fd" => tap_fd = true,
                     "block-queues" => block_queues = true,
+                    "disk-arrival" => disk_arrival = true,
                     _ => {}
                 }
             }
@@ -2032,6 +2034,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             write_set,
             tap_fd,
             block_queues,
+            disk_arrival,
         });
     }
 
@@ -2059,6 +2062,10 @@ pub(crate) struct FirecrackerVersion {
     /// Whether a drive takes a queue count (`block-queues` after `+fcvm.`), which puts the
     /// drive's queue on a worker thread of its own. A build without it refuses the field.
     pub block_queues: bool,
+    /// Whether a drive's requests wait for the pieces of a file that is still arriving
+    /// (`disk-arrival` after `+fcvm.`, `crate::storage::arrival`). Another build reads zeros
+    /// where a piece is missing.
+    pub disk_arrival: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -2135,6 +2142,24 @@ pub(crate) fn tap_queue_needs_its_capability(
             "this clone was lent a pooled namespace, whose TAP is a queue the VMM inherits, and \
              the Firecracker that restores it does not take one (no `tap-fd` in its version): \
              the binary the claim was made for is not the one the restore runs"
+        );
+    }
+    Ok(())
+}
+
+/// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
+/// a request back until its pieces are there. Any other would read zeros for them.
+fn arriving_disk_needs_a_vmm_that_waits(
+    disk: &Path,
+    image_disk: Option<&Path>,
+    waits: bool,
+) -> Result<()> {
+    for disk in std::iter::once(disk).chain(image_disk) {
+        anyhow::ensure!(
+            waits || !crate::storage::arrival::is_incomplete(disk)?,
+            "the disk {} is still arriving, and only a Firecracker whose --version says \
+             disk-arrival waits for what has not arrived",
+            disk.display()
         );
     }
     Ok(())
@@ -3093,6 +3118,20 @@ fn serve_prefilled_backing(
     }))
 }
 
+/// The `huge_pages` a snapshot load asks for, or `None` for the setting the snapshot
+/// recorded. A prefilled backing is 2 MiB hugetlbfs pages. A snapshot of a VM that ran on the
+/// host's transparent huge pages records `Transparent`, and a load that reused it would advise
+/// the clone's memory with MADV_HUGEPAGE; the load asks for "None", so its clones restore as
+/// clones of a 4 KiB VM do. Any other load sends no value, because a Firecracker without the
+/// field (an older snapshot's recorded binary) refuses a load that names it.
+fn load_huge_pages(backend: &MemoryBackend, host_thp: bool) -> Option<String> {
+    match backend {
+        MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
+        _ if host_thp => Some("None".to_string()),
+        _ => None,
+    }
+}
+
 /// Configuration for restoring a VM from a snapshot
 pub struct SnapshotRestoreConfig {
     /// VM state path (vmstate.bin)
@@ -3121,6 +3160,9 @@ pub struct SnapshotRestoreConfig {
     pub snapshot_vm_id: Option<String>,
     /// Whether this VM uses hugepages
     pub hugepages: bool,
+    /// Whether the snapshot's VM had its memory advised for the host's transparent huge pages
+    /// (`load_huge_pages`)
+    pub host_thp: bool,
     /// Extra disk images to copy from snapshot directory
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
@@ -4807,6 +4849,11 @@ pub async fn restore_from_snapshot(
     let (firecracker_bin, firecracker_version) =
         restore_firecracker_bin(runtime_config, &firecracker_choice, vm_state)?;
     tap_queue_needs_its_capability(network_config.tap_fd, firecracker_version)?;
+    arriving_disk_needs_a_vmm_that_waits(
+        &restore_config.source_disk_path,
+        vm_state.config.image_disk_path.as_deref(),
+        firecracker_version.disk_arrival,
+    )?;
     // The log's place depends on FCVM_FIRECRACKER_LOG_LEVEL, which can be invalid for a
     // library caller (the CLI checks it first): resolve it here too, before the holder exists.
     let firecracker_log = crate::firecracker::firecracker_log(data_dir, disk_dir)?;
@@ -5031,10 +5078,7 @@ pub async fn restore_from_snapshot(
             } => Some(serve_prefilled_backing(socket_path, backing.clone())?),
             _ => None,
         };
-        let huge_pages = match &restore_config.memory_backend {
-            MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
-            _ => None,
-        };
+        let huge_pages = load_huge_pages(&restore_config.memory_backend, restore_config.host_thp);
 
         // Timing instrumentation: measure snapshot load operation
         let load_start = std::time::Instant::now();
@@ -5540,6 +5584,11 @@ pub async fn restore_from_snapshot_ch(
     if !gpus.is_empty() {
         bail!("a Cloud Hypervisor restore cannot attach passthrough devices ({gpus:?})");
     }
+    arriving_disk_needs_a_vmm_that_waits(
+        &restore_config.source_disk_path,
+        vm_state.config.image_disk_path.as_deref(),
+        false,
+    )?;
     let vm_dir = disk_dir.join("disks");
 
     // CH's own snapshot files live in the `ch/` subdir (written by create_snapshot_ch).
@@ -6084,14 +6133,22 @@ pub fn build_snapshot_config(
     // A VM started by an fcvm from before the container start notification has an
     // fc-agent that never reports its container's start after a restore. Its snapshot
     // would restore clones that are never healthy, and loading it would be refused.
-    let container_start_version = vm_state.config.container_start_version.ok_or_else(|| {
-        anyhow::anyhow!(
+    // A limited VM's state records its limit in place of the version, so one with neither
+    // may also be a limited VM's that an older fcvm rewrote without the limit.
+    let container_start_version = match (
+        &vm_state.config.host_loopback_ports,
+        vm_state.config.container_start_version,
+    ) {
+        (Some(_), _) => crate::storage::snapshot::SNAPSHOT_LIMITED_CONTAINER_START_VERSION,
+        (None, Some(version)) => version,
+        (None, None) => anyhow::bail!(
             "VM {} was started by an fcvm whose fc-agent does not report its container's \
              start, so clones restored from a snapshot of it would never be reported \
-             healthy; restart it with this fcvm and snapshot it then",
+             healthy, or an older fcvm rewrote its state and dropped its \
+             --host-loopback-ports; restart it with this fcvm and snapshot it then",
             vm_state.vm_id
-        )
-    })?;
+        ),
+    };
 
     Ok(crate::storage::SnapshotConfig {
         name: snapshot_key.to_string(),
@@ -6134,6 +6191,7 @@ pub fn build_snapshot_config(
             guest_thp_restore: vm_state.config.guest_thp_restore,
             dns_override: vm_state.config.dns_override.clone(),
             hugepages: vm_state.config.hugepages,
+            host_thp: vm_state.config.host_thp,
             extra_disks,
             pmem_devices: vm_state.config.pmem_devices.clone(),
             nfs_shares: vm_state.config.nfs_shares.clone(),
@@ -6142,6 +6200,7 @@ pub fn build_snapshot_config(
             port_mappings: vm_state.config.port_mappings.clone(),
             published_guest_ports: Some(vm_state.config.guest_ports()),
             forward_localhost: vm_state.config.forward_localhost.clone(),
+            host_loopback_ports: vm_state.config.host_loopback_ports.clone(),
             network_mode: vm_state.config.network_mode,
             ipv6_prefix: vm_state.config.ipv6_prefix.clone(),
             tty: vm_state.config.tty,
@@ -7258,6 +7317,8 @@ pub async fn create_disk_only_snapshot_core(
     vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
+
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
 
     // One token per create: its freeze and the thaw of its guard order themselves by it.
     let freeze_token = uuid::Uuid::new_v4().simple().to_string();
@@ -8499,6 +8560,7 @@ pub async fn create_snapshot_core(
     // First, before the permit and before anything is staged: a source an earlier
     // create left gated is asked once more, and refused if it stays closed.
     refuse_a_source_left_gated(vsock_socket_path, &snapshot_config.vm_id).await?;
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
 
     // Acquire snapshot concurrency permit BEFORE pausing the VM.
     // This prevents dirty_ratio throttling when many VMs snapshot simultaneously.
@@ -9447,6 +9509,7 @@ pub async fn create_snapshot_ch(
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
 
     // CH snapshots are always self-contained (no diff base / parent chain).
     snapshot_config.parent_snapshot = None;
@@ -12521,6 +12584,54 @@ mod tests {
         );
     }
 
+    /// An fcvm from before --host-loopback-ports drops the limit from every file it rewrites.
+    /// It must not make a restorable snapshot of a limited VM, and this fcvm must not take
+    /// what such a rewrite left for a VM without a limit. That fcvm refuses to snapshot a VM
+    /// whose state has no `container_start_version`, and to load a snapshot whose version is
+    /// not 1, so those are what a limited VM's files hold. An unlimited VM's say 1, as before.
+    #[test]
+    fn a_limit_an_older_fcvm_dropped_is_never_restored_as_no_limit() {
+        let build = |state: &VmState| {
+            let (snapshot, dir) = (SnapshotType::User, Path::new("/tmp/snap"));
+            build_snapshot_config(state, "test-key", snapshot, dir, vec![], vec![], None)
+        };
+        let parse = |config: &serde_json::Value| {
+            let json = serde_json::to_vec(config).unwrap();
+            crate::storage::snapshot::parse_snapshot_config("test-key", &json)
+        };
+        let mut state = make_vm_state("vm-LIM", None);
+        let unlimited = serde_json::to_value(&state).unwrap();
+        assert_eq!(unlimited["config"]["container_start_version"], 1);
+        assert!(unlimited["config"].get("host_loopback_ports").is_none());
+        let config = serde_json::to_value(build(&state).unwrap()).unwrap();
+        assert!(config["metadata"].get("host_loopback_ports").is_none());
+        assert_eq!(config["container_start_version"], 1);
+        parse(&config).unwrap();
+
+        for ports in ["", "8080"] {
+            let limit = ports.parse().unwrap();
+            state.config.limit_host_loopback_ports(Some(limit));
+            let mut written = serde_json::to_value(&state).unwrap();
+            assert!(written["config"]["container_start_version"].is_null());
+            let mut config = serde_json::to_value(build(&state).unwrap()).unwrap();
+            assert_eq!(config["container_start_version"], 2);
+            assert_eq!(
+                parse(&config).unwrap().metadata.host_loopback_ports,
+                state.config.host_loopback_ports
+            );
+
+            let object = written["config"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let rewritten: VmState = serde_json::from_value(written).unwrap();
+            let error = build(&rewritten).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+            let object = config["metadata"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let error = parse(&config).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+        }
+    }
+
     /// A snapshot of a clone carries the clone's pmem devices, so a clone of that
     /// snapshot attaches the same images and checks them against the same identity.
     #[test]
@@ -15013,6 +15124,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 signature,
                 body_of(source, signature),
                 &[
+                    "ensure_whole(disk_path,",
                     "let _staging = record_snapshot_staging(",
                     "clear_staging(",
                     "create_dir_or_subvolume(",
@@ -15902,6 +16014,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
                 tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
                 block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
+                disk_arrival: build.first() == Some(&"fcvm") && build.contains(&"disk-arrival"),
             })
         };
 
@@ -15916,6 +16029,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             "Firecracker v1.14.0\n",
             "Firecracker v1.17.0-dev+fcvm.drive-overrides.numa-window.write-set.tap-fd.block-queues\n",
             "Firecracker v1.17.0+fcvm.drive-overrides\n",
+            "Firecracker v1.17.0+fcvm.block-queues.disk-arrival\n",
             "Firecracker v1.17.0-rc.1-2+fcvm.tap-fd\n",
             "Firecracker v1.17.0-\n",
             "Firecracker v1.17.0+\n",
@@ -15954,6 +16068,36 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 !parse_firecracker_version(other).unwrap().numa_window,
                 "{other}"
             );
+        }
+    }
+
+    /// A Firecracker that does not wait for a disk's missing pieces would read zeros for them,
+    /// so a restore on one is refused before it takes the disk.
+    #[test]
+    fn a_restore_on_an_arriving_disk_needs_a_vmm_that_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, image) = (dir.path().join("disk.raw"), dir.path().join("image"));
+        for arriving in [&root, &image] {
+            arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false).unwrap();
+            let table = crate::storage::arrival::table_of(arriving);
+            std::fs::write(&table, "table").unwrap();
+            arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), true).unwrap();
+            let error = arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("disk-arrival"), "{error}");
+            assert!(error.contains(arriving.to_str().unwrap()), "{error}");
+            std::fs::remove_file(&table).unwrap();
+        }
+        let source = include_str!("common.rs");
+        for restore in [
+            "pub async fn restore_from_snapshot(",
+            "pub async fn restore_from_snapshot_ch(",
+        ] {
+            let body = body_of(source, restore);
+            let asked = body.find("arriving_disk_needs_a_vmm_that_waits(");
+            let taken = body.find("prepare_clone_substrate(");
+            assert!(asked.is_some() && asked < taken, "{restore}");
         }
     }
 
@@ -16161,6 +16305,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             write_set: false,
             tap_fd: false,
             block_queues: false,
+            disk_arrival: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
@@ -16320,21 +16465,32 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!socket.exists(), "the backing socket outlived the handover");
     }
 
-    /// A prefilled load asks Firecracker for 2 MiB pages; others send no page size, so a
-    /// Firecracker without the field never sees it.
+    /// A prefilled load asks for 2 MiB pages, a load of a snapshot whose VM ran on transparent
+    /// huge pages for 4 KiB memory, and any other load sends no value, so a Firecracker without
+    /// the field never sees it.
     #[test]
-    fn only_a_prefilled_load_names_a_page_size() {
-        let code = include_str!("common.rs");
-        let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
-        let start = code
-            .find("let huge_pages = match &restore_config.memory_backend {")
-            .unwrap();
-        let body = &code[start..start + code[start..].find("};").unwrap()];
-        assert!(
-            body.contains(r#"MemoryBackend::Prefilled { .. } => Some("2M".to_string())"#),
-            "{body}"
-        );
-        assert!(body.contains("_ => None"), "{body}");
+    fn a_snapshot_of_a_vm_on_transparent_huge_pages_loads_with_4k_pages() {
+        let uffd = MemoryBackend::Uffd {
+            socket_path: "/tmp/uffd.sock".into(),
+        };
+        let file = MemoryBackend::File {
+            memory_path: "/tmp/memory.bin".into(),
+            write_set: None,
+        };
+        let prefilled = MemoryBackend::Prefilled {
+            socket_path: "/tmp/prefilled.sock".into(),
+            backing: std::sync::Arc::new(tempfile::tempfile().unwrap()),
+        };
+        for (backend, host_thp, asked) in [
+            (&uffd, true, Some("None")),
+            (&file, true, Some("None")),
+            (&uffd, false, None),
+            (&file, false, None),
+            (&prefilled, false, Some("2M")),
+            (&prefilled, true, Some("2M")),
+        ] {
+            assert_eq!(load_huge_pages(backend, host_thp).as_deref(), asked);
+        }
     }
 
     #[test]

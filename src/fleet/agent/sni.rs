@@ -15,6 +15,15 @@
 //! id at a time: a place that reports a new id (a relaunch under another slot) takes the port
 //! from the id it had.
 //!
+//! A renders host's frame socket is learned from the hello (`renders`, its `ipv4` and
+//! `v4_port`) under `renders-<host>`. Its connections start with a PROXY protocol v2 header
+//! naming the viewer, so the socket applies its own per-source limits to the viewer's address;
+//! the front relays at most [`MAX_RELAYED_PER_SOURCE_FRAMES`] connections from one source to it
+//! as a coarse guard, and [`MAX_RENDERS_RELAYED`] in all. Its relays alone have fixed socket
+//! buffers ([`RENDERS_VIEWER_BUFFERS`], [`RENDERS_PLACE_BUFFERS`]) and a deadline on write
+//! progress in each direction ([`RENDERS_WRITE_DEADLINE`]); a relay that misses it is reset at
+//! both ends. Every other place's relay is a plain copy on the kernel's own sockets.
+//!
 //! A connection is refused (closed without a byte sent) when its first bytes are not a TLS
 //! ClientHello, when the hello names no server, when the name is not a `-v4` launch name, or
 //! when no place on this host reports its id.
@@ -64,19 +73,50 @@ pub const MAX_RELAYED_PER_SOURCE_PLACE: usize = 32;
 /// [`MAX_CONNECTIONS`] / 32, so one client needs 32 sources to fill the front. Eight viewers
 /// behind one address, each with 3 sockets to each of 9 places, hold 216.
 pub const MAX_RELAYED_PER_SOURCE: usize = 256;
+/// Connections from one source relayed to a renders host's frame socket: the socket's own
+/// per-source cap on connections of any kind (fleet/PROTOCOL.md, "The frame socket"), which it
+/// cannot apply to the front's connections. A viewer holds its WebSocket and up to six image
+/// connections, so 64 is eight viewers behind one address (8 x 7 = 56) with a margin.
+pub const MAX_RELAYED_PER_SOURCE_FRAMES: usize = crate::fleet::renders::wire::MAX_OPEN_PER_SOURCE;
+/// Connections relayed to the frame socket at once, from all sources: the socket's own cap on
+/// connections of any kind, so the relays that can hold data are no more than the socket holds.
+pub const MAX_RENDERS_RELAYED: usize = crate::fleet::renders::wire::MAX_OPEN;
+/// A renders relay's viewer socket (send, receive): the frame socket's own accepted socket's,
+/// so the IPv4 path holds what the IPv6 path does. The kernel doubles each.
+pub const RENDERS_VIEWER_BUFFERS: (usize, usize) = (
+    crate::fleet::renders::wire::SEND_BUFFER,
+    crate::fleet::renders::wire::RECEIVE_BUFFER,
+);
+/// A renders relay's place socket (send, receive): the mirror, images toward the viewer.
+pub const RENDERS_PLACE_BUFFERS: (usize, usize) = (
+    crate::fleet::renders::wire::RECEIVE_BUFFER,
+    crate::fleet::renders::wire::SEND_BUFFER,
+);
+/// How long a renders relay may make no progress writing either way, and how long it may take
+/// in all to drain what it sent the viewer once the frame socket has closed: the frame socket's
+/// own write deadline.
+pub const RENDERS_WRITE_DEADLINE: Duration = crate::fleet::renders::wire::WRITE_DEADLINE;
+/// A renders relay's buffer for each direction.
+pub const RELAY_BUFFER: usize = 16 * 1024;
 
-/// The front's per-source caps (tests use smaller ones).
+/// The front's caps and its renders relays' deadline (tests use smaller ones).
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     hello_per_source: usize,
     relayed_per_source_place: usize,
     relayed_per_source: usize,
+    relayed_per_source_frames: usize,
+    renders_relayed: usize,
+    renders_write_deadline: Duration,
 }
 
 const LIMITS: Limits = Limits {
     hello_per_source: MAX_HELLO_PER_SOURCE,
     relayed_per_source_place: MAX_RELAYED_PER_SOURCE_PLACE,
     relayed_per_source: MAX_RELAYED_PER_SOURCE,
+    relayed_per_source_frames: MAX_RELAYED_PER_SOURCE_FRAMES,
+    renders_relayed: MAX_RENDERS_RELAYED,
+    renders_write_deadline: RENDERS_WRITE_DEADLINE,
 };
 
 /// What the first bytes of a connection say.
@@ -217,6 +257,8 @@ pub struct Front {
     public_port: u16,
     /// The id the host's aggregator is named under (`agg-<host>`), for its reports.
     aggregate_id: Option<String>,
+    /// The id the host's Starts split-flap demo is named under (`starts-<host>`), for its reports.
+    starts_id: Option<String>,
     /// Each place's listener port, by the id it last reported.
     routes: Mutex<HashMap<String, u16>>,
     limits: Limits,
@@ -226,6 +268,8 @@ pub struct Front {
     relayed: Arc<Counts<Source>>,
     /// Connections relayed, by source and place id.
     relayed_to_place: Arc<Counts<(Source, String)>>,
+    /// Connections relayed to a renders host's frame socket, from all sources.
+    renders_relays: Arc<Semaphore>,
 }
 
 impl Front {
@@ -235,13 +279,23 @@ impl Front {
         public_port: u16,
         aggregate_id: Option<String>,
     ) -> Result<Arc<Front>> {
-        Front::bind_limited(listen, public_port, aggregate_id, LIMITS).await
+        Front::bind_limited(listen, public_port, aggregate_id, None, LIMITS).await
+    }
+
+    pub async fn bind_with_starts(
+        listen: SocketAddr,
+        public_port: u16,
+        aggregate_id: Option<String>,
+        starts_id: Option<String>,
+    ) -> Result<Arc<Front>> {
+        Front::bind_limited(listen, public_port, aggregate_id, starts_id, LIMITS).await
     }
 
     async fn bind_limited(
         listen: SocketAddr,
         public_port: u16,
         aggregate_id: Option<String>,
+        starts_id: Option<String>,
         limits: Limits,
     ) -> Result<Arc<Front>> {
         let listener = TcpListener::bind(listen)
@@ -251,11 +305,13 @@ impl Front {
             listen: listener.local_addr()?,
             public_port,
             aggregate_id,
+            starts_id,
             routes: Mutex::new(HashMap::new()),
             limits,
             hellos: Counts::new(),
             relayed: Counts::new(),
             relayed_to_place: Counts::new(),
+            renders_relays: Arc::new(Semaphore::new(limits.renders_relayed)),
         });
         tokio::spawn(front.clone().accept(listener));
         tracing::info!(listen = %front.listen, public_port, "IPv4 front listening");
@@ -272,6 +328,12 @@ impl Front {
         let mut r = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         r.retain(|i, p| *p != port || i == id);
         r.insert(id.to_string(), port);
+    }
+
+    /// Remove any backend route for `id`.
+    fn unroute(&self, id: &str) {
+        let mut r = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        r.remove(id);
     }
 
     /// The listener port of the place `name` is for.
@@ -311,6 +373,48 @@ impl Front {
                     ipv4,
                     v4_port,
                 }
+            }
+            mut hello @ AgentMsg::Hello { .. } => {
+                if let AgentMsg::Hello {
+                    host,
+                    renders: Some(r),
+                    ..
+                } = &mut hello
+                {
+                    if let (Some(_), Some(port), Some(id)) =
+                        (&r.ipv4, r.v4_port, fleet_core::state::renders_id(host))
+                    {
+                        self.route(&id, port);
+                        r.v4_port = Some(self.public_port);
+                    }
+                }
+                hello
+            }
+            AgentMsg::Starts {
+                stream_url,
+                ipv6,
+                ipv4,
+                v4_port,
+            } => {
+                let v4_port = match (&ipv4, v4_port, &self.starts_id) {
+                    (Some(_), Some(port), Some(id)) => {
+                        self.route(id, port);
+                        Some(self.public_port)
+                    }
+                    _ => v4_port,
+                };
+                AgentMsg::Starts {
+                    stream_url,
+                    ipv6,
+                    ipv4,
+                    v4_port,
+                }
+            }
+            AgentMsg::StartsStopped => {
+                if let Some(id) = &self.starts_id {
+                    self.unroute(id);
+                }
+                AgentMsg::StartsStopped
             }
             other => other,
         }
@@ -394,17 +498,30 @@ impl Front {
             .relayed
             .take(source, self.limits.relayed_per_source)
             .context("its source has as many connections relayed as it may")?;
+        let renders = id.starts_with("renders-");
+        let cap = if renders {
+            self.limits.relayed_per_source_frames
+        } else {
+            self.limits.relayed_per_source_place
+        };
         let _to_place = self
             .relayed_to_place
-            .take((source, id), self.limits.relayed_per_source_place)
+            .take((source, id), cap)
             .context("its source has as many connections relayed to this place as it may")?;
-        let mut place = tokio::time::timeout(
-            BACKEND_TIMEOUT,
-            TcpStream::connect(SocketAddr::new(local.ip(), port)),
-        )
-        .await
-        .context("the place's listener did not accept in time")?
-        .with_context(|| format!("connecting to the place's listener on port {port}"))?;
+        let to = SocketAddr::new(local.ip(), port);
+        if renders {
+            let _relay = self
+                .renders_relays
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .context("the frame socket has as many connections relayed as it may")?;
+            return self.relay_renders(client, to, local, buf).await;
+        }
+        let mut place = tokio::time::timeout(BACKEND_TIMEOUT, TcpStream::connect(to))
+            .await
+            .context("the place's listener did not accept in time")?
+            .with_context(|| format!("connecting to the place's listener on port {port}"))?;
         crate::network::relay_socket::set_relay_nodelay(
             &place,
             format_args!("SNI proxy, place socket"),
@@ -413,6 +530,156 @@ impl Front {
         tokio::io::copy_bidirectional(&mut client, &mut place).await?;
         Ok(())
     }
+
+    /// Relay a connection to a renders host's frame socket at `to`: both sockets' buffers
+    /// fixed, the viewer named in a PROXY protocol v2 header, then both directions under
+    /// [`Limits::renders_write_deadline`]. A setsockopt that fails, or a relay that misses the
+    /// deadline, ends it with both sockets reset (no data left queued in the kernel).
+    async fn relay_renders(
+        &self,
+        mut client: TcpStream,
+        to: SocketAddr,
+        local: SocketAddr,
+        hello: Vec<u8>,
+    ) -> Result<()> {
+        use crate::fleet::renders::wire::{proxy_header, set_buffers};
+        use std::os::fd::AsFd;
+        let (send, receive) = RENDERS_VIEWER_BUFFERS;
+        set_buffers(client.as_fd(), send, receive).context("fixing the viewer socket's buffers")?;
+        let socket = if to.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }?;
+        // Before connecting, so the window the place is offered fits the buffer.
+        let (send, receive) = RENDERS_PLACE_BUFFERS;
+        set_buffers(socket.as_fd(), send, receive).context("fixing the place socket's buffers")?;
+        let mut place = tokio::time::timeout(BACKEND_TIMEOUT, socket.connect(to))
+            .await
+            .context("the place's listener did not accept in time")?
+            .with_context(|| format!("connecting to the frame socket on {to}"))?;
+        crate::network::relay_socket::set_relay_nodelay(
+            &place,
+            format_args!("SNI proxy, frame socket"),
+        );
+        // The frame socket sees every IPv4 viewer come from this host: it is told the viewer's
+        // address in a PROXY protocol v2 header and applies its per-source limits to that.
+        let viewer = client.peer_addr()?;
+        let mut first = proxy_header(viewer, local);
+        first.extend_from_slice(&hello);
+        drop(hello);
+        let deadline = self.limits.renders_write_deadline;
+        let relayed = async {
+            write_with_progress(&mut place, &first, deadline).await?;
+            drop(first);
+            relay_with_progress(&mut client, &mut place, deadline).await
+        }
+        .await;
+        if relayed.is_err() {
+            // Reset both ends: a socket closed with data queued for a peer that reads nothing
+            // would otherwise keep its buffer until the kernel gives up on it.
+            let _ = client.set_zero_linger();
+            let _ = place.set_zero_linger();
+        }
+        relayed.map_err(Into::into)
+    }
+}
+
+fn stalled() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "no write progress within the deadline",
+    )
+}
+
+/// Write all of `buf`, each write making progress within `deadline`.
+async fn write_with_progress<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    buf: &[u8],
+    deadline: Duration,
+) -> std::io::Result<()> {
+    let mut at = 0;
+    while at < buf.len() {
+        let n = tokio::time::timeout(deadline, w.write(&buf[at..]))
+            .await
+            .map_err(|_| stalled())??;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+/// Copy `r` to `w` until `r` ends, then shut `w`'s sending side.
+async fn pump<R, W>(r: &mut R, w: &mut W, deadline: Duration) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; RELAY_BUFFER];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            return tokio::time::timeout(deadline, w.shutdown())
+                .await
+                .map_err(|_| stalled())?;
+        }
+        write_with_progress(w, &buf[..n], deadline).await?;
+    }
+}
+
+/// Bytes `tcp` has queued that its peer has not acknowledged.
+fn unacknowledged(tcp: &TcpStream) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ (SIOCOUTQ) writes one int, on a descriptor `tcp` holds open.
+    if unsafe { libc::ioctl(tcp.as_raw_fd(), libc::TIOCOUTQ as _, &mut n) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(n.max(0) as usize)
+}
+
+/// Both directions between `client` and `place`. The relay ends when the place's side ends
+/// (the frame socket closed, everything it sent written to the viewer and acknowledged) or
+/// when anything fails; the viewer's side ending only shuts the place's sending side. Any
+/// write, and the draining at the end, that makes no progress for `deadline` fails.
+async fn relay_with_progress(
+    client: &mut TcpStream,
+    place: &mut TcpStream,
+    deadline: Duration,
+) -> std::io::Result<()> {
+    {
+        let (mut client_r, mut client_w) = client.split();
+        let (mut place_r, mut place_w) = place.split();
+        let up = pump(&mut client_r, &mut place_w, deadline);
+        let down = pump(&mut place_r, &mut client_w, deadline);
+        tokio::pin!(up, down);
+        let mut up_done = false;
+        loop {
+            tokio::select! {
+                r = &mut down => { r?; break; }
+                r = &mut up, if !up_done => { r?; up_done = true; }
+            }
+        }
+    }
+    // What the viewer has not acknowledged, drained while it makes progress and within
+    // `deadline` in all: a viewer that acknowledges a byte at a time is reset at the bound.
+    let mut left = unacknowledged(client)?;
+    let started = tokio::time::Instant::now();
+    let mut since = started;
+    while left > 0 {
+        if since.elapsed() >= deadline || started.elapsed() >= deadline {
+            return Err(stalled());
+        }
+        tokio::time::sleep(Duration::from_millis(50).min(deadline)).await;
+        let now = unacknowledged(client)?;
+        if now < left {
+            since = tokio::time::Instant::now();
+        }
+        left = now;
+    }
+    Ok(())
 }
 
 /// Read until `buf` holds a whole ClientHello, and give its server name.
@@ -622,6 +889,39 @@ mod tests {
             front.backend("agg-host-1-abcdefgh-v4.fcvm.dev"),
             Some(20216)
         );
+        let front_with_starts = Front::bind_with_starts(
+            "127.0.0.1:0".parse().unwrap(),
+            443,
+            Some("agg-host-1".into()),
+            Some("starts-host-1".into()),
+        )
+        .await
+        .unwrap();
+        let starts = front_with_starts.publish(AgentMsg::Starts {
+            stream_url: "ws://h:20310/starts/v1".into(),
+            ipv6: Some("2001:db8::2000".into()),
+            ipv4: Some("192.0.2.10".into()),
+            v4_port: Some(22224),
+        });
+        assert_eq!(
+            match starts {
+                AgentMsg::Starts { v4_port, .. } => v4_port,
+                _ => None,
+            },
+            Some(443)
+        );
+        assert_eq!(
+            front_with_starts.backend("starts-host-1-abcdefgh-v4.fcvm.dev"),
+            Some(22224)
+        );
+        assert_eq!(
+            front_with_starts.publish(AgentMsg::StartsStopped),
+            AgentMsg::StartsStopped
+        );
+        assert_eq!(
+            front_with_starts.backend("starts-host-1-abcdefgh-v4.fcvm.dev"),
+            None
+        );
         // A place with no IPv4 path keeps none, and other messages pass unchanged.
         assert_eq!(v4_port(&front.publish(report("slot-4", None))), None);
         assert_eq!(front.backend("slot-4-abcdefgh-v4.fcvm.dev"), None);
@@ -772,6 +1072,56 @@ mod tests {
         (port, accepted)
     }
 
+    /// A frame socket's listener: like [`holding_place`], after the PROXY header the front
+    /// sends first, whose sources it records.
+    async fn proxied_place() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<Option<SocketAddr>>>>,
+    ) {
+        use crate::fleet::renders::wire::{parse_proxy, Proxy};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let (count, seen) = (accepted.clone(), sources.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match parse_proxy(&buf) {
+                            Proxy::Header { len, src }
+                                if matches!(parse_hello(&buf[len..]), Hello::Name(_)) =>
+                            {
+                                seen.lock().unwrap().push(src);
+                                break;
+                            }
+                            Proxy::Header { .. } | Proxy::Need(_) => {}
+                            _ => {
+                                seen.lock().unwrap().push(None);
+                                return;
+                            }
+                        }
+                        match s.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if s.write_all(b"x").await.is_err() {
+                        return;
+                    }
+                    while matches!(s.read(&mut chunk).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (port, accepted, sources)
+    }
+
     /// A connection to `front` from `source` (any loopback address).
     async fn connect_from(front: &Front, source: &str) -> TcpStream {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -829,8 +1179,10 @@ mod tests {
             hello_per_source: 2,
             relayed_per_source_place: 8,
             relayed_per_source: 8,
+            relayed_per_source_frames: 8,
+            ..LIMITS
         };
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, limits)
             .await
             .unwrap();
         let (port, _) = holding_place().await;
@@ -864,6 +1216,94 @@ mod tests {
 
     const NAME_SLOT_1: &str = "slot-1-abcdefgh-v4.fcvm.dev";
 
+    /// A renders host's hello names its frame socket's IPv4 path: the front routes the
+    /// socket's launch name to the port and the hello goes on with 443. A source is relayed to
+    /// it what two viewers behind one address hold (a WebSocket and six image connections
+    /// each), and at most the socket's per-source cap, 64.
+    #[tokio::test]
+    async fn the_frame_socket_is_routed_from_the_hello_and_held_to_its_limit() {
+        assert_eq!(MAX_RELAYED_PER_SOURCE_FRAMES, 64);
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, LIMITS)
+            .await
+            .unwrap();
+        let (port, accepted, sources) = proxied_place().await;
+        let hello = |ipv4: Option<&str>| AgentMsg::Hello {
+            host: "renders-host-1".into(),
+            arch: "aarch64".into(),
+            gpus: vec![],
+            capacity: 0,
+            store_ready_at: None,
+            boot: Default::default(),
+            phones: vec![],
+            phone_actions: vec![],
+            potato_players: 0,
+            potato_cpus: 0,
+            potato_confined: false,
+            windows: 0,
+            windows_actions: vec![],
+            minecraft: 0,
+            minecraft_server: None,
+            renders: Some(fleet_core::renders::RendersHost {
+                ipv6: Some("2001:db8::1".into()),
+                ipv4: ipv4.map(str::to_string),
+                v4_port: Some(port),
+                ..Default::default()
+            }),
+        };
+        // without an IPv4 address the hello passes as it is and nothing is routed
+        assert_eq!(front.publish(hello(None)), hello(None));
+        assert_eq!(
+            front.backend("renders-renders-host-1-abcdefgh-v4.fcvm.dev"),
+            None
+        );
+        let AgentMsg::Hello { renders, .. } = front.publish(hello(Some("192.0.2.10"))) else {
+            panic!("not the hello");
+        };
+        assert_eq!(renders.unwrap().v4_port, Some(443));
+        let id = "renders-renders-host-1";
+        assert_eq!(
+            front.backend(&format!("{id}-abcdefgh-v4.fcvm.dev")),
+            Some(port)
+        );
+        let mut held = Vec::new();
+        for n in 0..MAX_RELAYED_PER_SOURCE_FRAMES {
+            let (relayed, c) = ask(&front, "127.0.0.1", id).await;
+            assert!(
+                relayed,
+                "connection {} from one source was refused (two viewers hold 14)",
+                n + 1
+            );
+            held.push(c);
+        }
+        assert!(
+            !ask(&front, "127.0.0.1", id).await.0,
+            "a connection past the cap from one source to the frame socket was relayed"
+        );
+        assert!(
+            ask(&front, "127.0.0.2", id).await.0,
+            "another source was refused"
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RELAYED_PER_SOURCE_FRAMES + 1
+        );
+        // each connection to the frame socket began with a PROXY header naming its viewer
+        let seen = sources.lock().unwrap().clone();
+        assert_eq!(seen.len(), MAX_RELAYED_PER_SOURCE_FRAMES + 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|s| s.map(|a| a.ip()) == Some("127.0.0.1".parse().unwrap()))
+                .count(),
+            MAX_RELAYED_PER_SOURCE_FRAMES
+        );
+        assert_eq!(
+            seen.last().unwrap().unwrap().ip(),
+            "127.0.0.2".parse::<std::net::IpAddr>().unwrap()
+        );
+        drop(held);
+        wait_until_nothing_is_held(&front).await;
+    }
+
     /// One source has at most its cap of connections relayed to one place and its cap in all;
     /// one past either is closed without a byte and never reaches the place, another source is
     /// still relayed, and a closed connection gives its places back.
@@ -873,8 +1313,10 @@ mod tests {
             hello_per_source: 8,
             relayed_per_source_place: 2,
             relayed_per_source: 3,
+            relayed_per_source_frames: 2,
+            ..LIMITS
         };
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, limits)
             .await
             .unwrap();
         let mut places = HashMap::new();
@@ -924,6 +1366,307 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         drop((held, again));
+        wait_until_nothing_is_held(&front).await;
+    }
+
+    const RENDERS: &str = "renders-renders-host-1";
+
+    /// This process's IPv4 TCP sockets: descriptor, local and peer address.
+    fn own_sockets() -> Vec<(i32, Option<SocketAddr>, Option<SocketAddr>)> {
+        fn addr(fd: i32, peer: bool) -> Option<SocketAddr> {
+            // SAFETY: a zeroed sockaddr_storage and its length, filled by the kernel.
+            unsafe {
+                let mut ss: libc::sockaddr_storage = std::mem::zeroed();
+                let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                let p = (&mut ss as *mut libc::sockaddr_storage).cast();
+                let r = if peer {
+                    libc::getpeername(fd, p, &mut len)
+                } else {
+                    libc::getsockname(fd, p, &mut len)
+                };
+                if r != 0 || ss.ss_family as i32 != libc::AF_INET {
+                    return None;
+                }
+                let a = &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+                Some(SocketAddr::from((
+                    std::net::Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                    u16::from_be(a.sin_port),
+                )))
+            }
+        }
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let fd: i32 = e.file_name().to_str()?.parse().ok()?;
+                let link = std::fs::read_link(e.path()).ok()?;
+                link.to_str()?
+                    .starts_with("socket:")
+                    .then(|| (fd, addr(fd, false), addr(fd, true)))
+            })
+            .collect()
+    }
+
+    /// The descriptor of this process's socket whose peer is `peer`.
+    fn socket_to(peer: SocketAddr) -> Option<i32> {
+        own_sockets()
+            .into_iter()
+            .find(|(_, _, p)| *p == Some(peer))
+            .map(|(fd, _, _)| fd)
+    }
+
+    /// SO_SNDBUF and SO_RCVBUF of descriptor `fd`.
+    fn buffers(fd: i32) -> (usize, usize) {
+        let get = |option| {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: an int option into an int of the length given.
+            let r = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&mut v as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(r, 0);
+            v as usize
+        };
+        (get(libc::SO_SNDBUF), get(libc::SO_RCVBUF))
+    }
+
+    /// A relay to the frame socket has both sockets' buffers fixed (the kernel doubles what is
+    /// set); a relay to any other place keeps the kernel's own, those of a pair of sockets that
+    /// carried the same bytes.
+    #[tokio::test]
+    async fn only_a_relay_to_the_frame_socket_has_its_buffers_fixed() {
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, LIMITS)
+            .await
+            .unwrap();
+        let (slot_port, _) = holding_place().await;
+        front.publish(report("slot-1", Some(slot_port)));
+        let (renders_port, _, _) = proxied_place().await;
+        front.route(RENDERS, renders_port);
+        let (relayed, slot) = ask(&front, "127.0.0.1", "slot-1").await;
+        assert!(relayed);
+        let (relayed, renders) = ask(&front, "127.0.0.3", RENDERS).await;
+        assert!(relayed);
+        let fd = |peer| socket_to(peer).expect("the front's socket");
+        let place = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        // the frame socket's relay
+        assert_eq!(
+            buffers(fd(renders.local_addr().unwrap())),
+            (2 * RENDERS_VIEWER_BUFFERS.0, 2 * RENDERS_VIEWER_BUFFERS.1)
+        );
+        assert_eq!(
+            buffers(fd(place(renders_port))),
+            (2 * RENDERS_PLACE_BUFFERS.0, 2 * RENDERS_PLACE_BUFFERS.1)
+        );
+        assert_eq!(RENDERS_VIEWER_BUFFERS, (128 * 1024, 16 * 1024));
+        assert_eq!(RENDERS_PLACE_BUFFERS, (16 * 1024, 128 * 1024));
+        // a pair that carried what a slot's relay carried: a hello one way, a byte back
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connected = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut accepted, _) = l.accept().await.unwrap();
+        let hello = client_hello(NAME_SLOT_1);
+        connected.write_all(&hello).await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        accepted.read_exact(&mut got).await.unwrap();
+        accepted.write_all(b"x").await.unwrap();
+        connected.read_exact(&mut [0u8; 1]).await.unwrap();
+        use std::os::fd::AsRawFd;
+        assert_eq!(
+            buffers(fd(slot.local_addr().unwrap())),
+            buffers(accepted.as_raw_fd()),
+            "a slot's viewer socket"
+        );
+        assert_eq!(
+            buffers(fd(place(slot_port))),
+            buffers(connected.as_raw_fd()),
+            "a slot's place socket"
+        );
+        drop((slot, renders));
+        wait_until_nothing_is_held(&front).await;
+    }
+
+    /// A viewer that stops reading ends its relay to the frame socket within the write
+    /// deadline, with both of the front's sockets gone: while the frame socket keeps sending,
+    /// and when it has sent its last bytes and closed.
+    #[tokio::test]
+    async fn a_relay_to_the_frame_socket_ends_when_its_viewer_stops_reading() {
+        assert_eq!(RENDERS_WRITE_DEADLINE, Duration::from_secs(20));
+        assert_eq!(LIMITS.renders_write_deadline, RENDERS_WRITE_DEADLINE);
+        let deadline = Duration::from_millis(300);
+        let front = Front::bind_limited(
+            "127.0.0.1:0".parse().unwrap(),
+            443,
+            None,
+            None,
+            Limits {
+                renders_write_deadline: deadline,
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+        for (source, then_close) in [("127.0.0.4", false), ("127.0.0.5", true)] {
+            // a frame socket that sends without end, or 100 KiB and then closes
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let place = l.local_addr().unwrap();
+            front.route(RENDERS, place.port());
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b).await;
+                let chunk = vec![7u8; 100 * 1024];
+                loop {
+                    if s.write_all(&chunk).await.is_err() || then_close {
+                        return;
+                    }
+                }
+            });
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+            let mut viewer = socket.connect(front.local_addr()).await.unwrap();
+            viewer
+                .write_all(&client_hello(&format!("{RENDERS}-abcdefgh-v4.fcvm.dev")))
+                .await
+                .unwrap();
+            let me = viewer.local_addr().unwrap();
+            let until = tokio::time::Instant::now() + Duration::from_secs(2);
+            while socket_to(place).is_none() {
+                assert!(tokio::time::Instant::now() < until, "never relayed");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // within the deadline and a margin, neither of the front's sockets is left
+            let until = tokio::time::Instant::now() + deadline + Duration::from_secs(2);
+            while socket_to(me).is_some() || socket_to(place).is_some() {
+                assert!(
+                    tokio::time::Instant::now() < until,
+                    "the relay (then_close {then_close}) still holds its sockets"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            wait_until_nothing_is_held(&front).await;
+            // the viewer was reset: what the front still held for it was dropped, not left
+            // queued behind a FIN in a socket nobody holds
+            let mut b = vec![0u8; 65536];
+            let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match viewer.read(&mut b).await {
+                        Ok(0) => break Ok(()),
+                        Err(e) => break Err(e.kind()),
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await
+            .expect("the viewer's connection did not end");
+            assert_eq!(
+                ended,
+                Err(std::io::ErrorKind::ConnectionReset),
+                "then_close {then_close}"
+            );
+        }
+    }
+
+    /// Once the frame socket has closed, the relay drains to its viewer within the deadline in
+    /// all: a viewer that reads slowly but steadily is reset at the bound, not served for as long
+    /// as it keeps reading. The frame socket sends what the front's send buffer and the
+    /// viewer's window hold (300 KiB), so the front's writes never wait; the viewer then reads
+    /// 8 KiB every 60 ms, its window opening about twice a second, within the 1 s deadline,
+    /// while the 256 KiB queued for it take about 2 s.
+    #[tokio::test]
+    async fn a_viewer_that_reads_slowly_is_reset_at_the_drain_bound() {
+        let deadline = Duration::from_secs(1);
+        let front = Front::bind_limited(
+            "127.0.0.1:0".parse().unwrap(),
+            443,
+            None,
+            None,
+            Limits {
+                renders_write_deadline: deadline,
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+        let sent = 300 << 10;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        front.route(RENDERS, l.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b).await;
+            let _ = s.write_all(&vec![7u8; sent]).await;
+        });
+        let mut viewer = connect_from(&front, "127.0.0.6").await;
+        viewer
+            .write_all(&client_hello(&format!("{RENDERS}-abcdefgh-v4.fcvm.dev")))
+            .await
+            .unwrap();
+        let mut got = 0;
+        let mut b = vec![0u8; 8192];
+        let ended = loop {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            match tokio::time::timeout(Duration::from_secs(10), viewer.read(&mut b)).await {
+                Ok(Ok(0)) => break Ok(()),
+                Ok(Ok(n)) => got += n,
+                Ok(Err(e)) => break Err(e.kind()),
+                Err(_) => panic!("the viewer read nothing for 10 s"),
+            }
+        };
+        assert_eq!(
+            ended,
+            Err(std::io::ErrorKind::ConnectionReset),
+            "the viewer was sent {got} of {sent} bytes and an end"
+        );
+        assert!(got < sent, "the whole {sent} bytes were drained");
+        wait_until_nothing_is_held(&front).await;
+    }
+
+    /// The front relays at most its cap of connections to the frame socket in all.
+    #[tokio::test]
+    async fn the_frame_socket_is_relayed_at_most_its_cap_in_all() {
+        assert_eq!(MAX_RENDERS_RELAYED, 2048);
+        let front = Front::bind_limited(
+            "127.0.0.1:0".parse().unwrap(),
+            443,
+            None,
+            None,
+            Limits {
+                renders_relayed: 2,
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+        let (port, accepted, _) = proxied_place().await;
+        front.route(RENDERS, port);
+        let (a, held_a) = ask(&front, "127.0.0.1", RENDERS).await;
+        let (b, held_b) = ask(&front, "127.0.0.2", RENDERS).await;
+        assert!(a && b);
+        assert!(
+            !ask(&front, "127.0.0.3", RENDERS).await.0,
+            "a connection past the cap in all was relayed"
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(held_a);
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        let again = loop {
+            let (relayed, c) = ask(&front, "127.0.0.3", RENDERS).await;
+            if relayed {
+                break c;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the place was not given back"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        drop((held_b, again));
         wait_until_nothing_is_held(&front).await;
     }
 }

@@ -521,21 +521,29 @@ browser: IVS web player; the overlay drawn from the state in effect at the shown
 - **A seat** is taken by a `/live` connection admitted while fewer than N are held. The
   admission message gives it a direct token (below) and a seat ticket. The seat is held while
   the connection is open and for 60 s after it closes, so a page that reconnects with its
-  ticket (its first `/live` message) keeps it. A hidden tab keeps its seat while its socket is
-  open.
+  ticket (its first `/live` message) keeps it. A hidden tab gives its seat back the same way
+  and takes one again when it is shown.
+- **One client** (an IPv4 address or an IPv6 /64) holds at most a tenth of the seats, 50 of
+  500. Two, the limit until 2026-12-16, locked out the third tab of one person and the third
+  person of an office. A seat streams once from every tile, so 50 are 50 of the 500 viewers a
+  tile was measured to serve, and it takes ten addresses to fill the fleet.
+- **"Watch here instead"** moves a seat between two tabs of one browser. The tabs are known to
+  be one person's by a random id in the browser's storage, never by the address.
 - **Every viewer has a broadcast toggle.** A seated viewer may switch to the broadcast and
   back; switching does not give up the seat.
 - **A late viewer**, one that connects while all N seats are held, is admitted to the
-  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("Direct
-  streams are full.") and the page's "You are watching the broadcast." The reason names no
+  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("All
+  500 places for live video are taken.") and the page's "You are watching the broadcast." The reason names no
   broadcast because Phones, Windows and Minecraft have none; those pages say their streams stay
   dark until a seat is free. It never receives a direct token, and
   `claim_gpu` (a private GPU, also a direct stream) is refused to it.
-- **No promotion mid-session.** A late viewer stays on the broadcast for as long as its
+- **No promotion mid-session on the wall.** A late viewer of the wall stays on the broadcast for as long as its
   connection lasts. When a seat is free the coordinator says so in the admission message and
   the page offers a reload; the new connection is admitted afresh. Promoting a viewer in the
   middle of a session would swap its picture for the direct tiles while it watched, and two
   late viewers would race for one seat; a reload makes the order the order of connections.
+  Phones, Windows and Minecraft show such a viewer nothing, so there the coordinator seats a
+  visible page as soon as there is room (`waits` in its first message).
 
 **Enforcement is server side.** A renderer's or aggregator's `GET /frames` needs a direct
 token as the socket's first message once it holds an admission key (never in the URL, which
@@ -2471,6 +2479,44 @@ is left.
 - **The kernel rule.** The module refuses to run on a kernel without the bridge teardown fix
   (`kernel_has_bridge_fix`).
 
+### The frame socket
+
+With `--frames-listen` or `--frames-tls-listen` (the agent passes the TLS one; see "In the fleet
+agent") the module serves each completed render and the screenshots to viewers, as
+fleet/PROTOCOL.md, "The frame socket", describes. Nothing on a render's clock changes: the
+worker asks the driver for the bytes it already decoded and writes them to its staging file once
+the answer is in hand, before the line that answers.
+
+| who | owns | ends it |
+|---|---|---|
+| a worker | its staging file (`<run dir>/shots-incoming/<side>-<index>.jpg`), written after each answer | the module's rename |
+| the module's loop | the image store (`<run dir>/shots/<side>/<page>/<sha256>.jpg`): it renames a staged image in on the line that answers, and removes a tile's images past its four most recent; and the feed cell (per tile the latest render and its count, and the latest report), which it writes without waiting | the reaper, with the run directory |
+| the frames task (`renders::feed::supervise`, spawned by `run`) | the frame process (`fcvm fleet renders-frames`, in `renders-harness/frames`), which it starts again after 1 s, doubling to 30 s, when it exits, and feeds from the cell on its standard input | `run` aborts and awaits it before the reaper is let go; the process is killed with its handle, reads end of input when the module is gone, and is in a cgroup the reaper kills |
+| the frame process | its listeners and one task per viewer: the latest render of each tile, the latest stats, and per viewer the count and time of the last render sent of each tile | end of input, or the reaper |
+
+The module's loop never writes to a socket or a pipe, and a viewer that stops reading waits in its
+own send: the frame process holds one render per tile, not a queue, and counts what a viewer was
+not sent (`skipped`) from the tile's count. A frame process that cannot start (no certificate, the
+port taken) is retried while the module renders on; the retries are counted as `frames_restarts`
+in the samples and `report.json`.
+
+What a viewer can make the frame process hold is bounded by caps on connections of any kind,
+taken at accept before any TLS (2048 in all, 64 from one source: the WebSocket limits, 256 and 8,
+times a viewer's seven connections), a rate of new connections per source (a burst of 64, then 16
+a second), fixed socket buffers, a deadline on every phase of a connection (handshake, request
+head and kept-alive idle, any write, a viewer's message), and the frames cgroup's `memory.max`
+(1280 MiB, from those caps with the socket buffers; at the limit the process is killed and started
+again). Over IPv4 the front names each viewer in a PROXY protocol v2 header on a listener that
+takes nothing else, so the per-source limits apply to the viewer's address on both paths. The
+front's relays to the socket have fixed socket buffers, a 20 s deadline on write progress each way
+and a cap of 2048, and the agent's own cgroup is confined to the harness's CPUs (`cpuset.cpus`)
+and a `memory.max` of 3072 MiB that covers them.
+The numbers and their arithmetic are fleet/PROTOCOL.md's, "The frame socket". The process runs
+under `SCHED_IDLE` on the harness's CPUs, so it runs only when the replays and the drivers leave a
+CPU idle. It is not given a `cpu.max`: that needs the `cpu` controller enabled in the unit and the
+harness, which would make the sides and the harness's other parts scheduling groups of their own,
+a change to how the reference was measured.
+
 ### Start and end
 
 Stages, written to `--status-file` as the module reaches each: `start` (the reaper is
@@ -2561,7 +2607,11 @@ starts nothing of the mode.
   census): the hello and no report before the first order; renders on both sides; an overlay
   order end to end (the report's `overlay_seq`, each side's injected file); `run: false` while
   rendering and while held at `HOLD_STAGES` (nothing left, the agent up and rendering again);
-  SIGKILL of the agent at each stage and SIGTERM while rendering (nothing left). One line per
+  SIGKILL of the agent at each stage and SIGTERM while rendering (nothing left, the frame
+  process, its port and the image store included); and with the frame socket on a plain loopback
+  listener (`FRAMES`, default `127.0.0.1:28790`), the `frames` case: the hello, a `render` with
+  `ok` for every tile, each tile's image a JPEG of the viewport, a larger `want` lowering the rate,
+  and a ninth connection from one source refused with 503. One line per
   case, all of them in `<OUT>.agent-check.json`; the exit status is 1 when any fails.
 - **Reports** go only after the connection's first `renders` order (the dialing agent keeps
   that rule per connection), about every 5 s: the module's own while its loop runs (every
@@ -2570,6 +2620,24 @@ starts nothing of the mode.
   `withheld` with its error, and is started again after 60 s while the order says run, or at
   once on any new order. An agent started again right after it was killed reports `withheld`
   (the run directory's lock) until the killed module's reaper has finished its sweep.
+- **The frame socket.** With a certificate (`--tls-secret` or `--tls-file`) the agent has the
+  module serve its frame socket with TLS: on port 443 of `<prefix>::1` with an IPv6 prefix (the
+  address the agent puts on the host, as for a GPU host's aggregator; `--renders` therefore
+  refuses `--aggregate-tls-port` beside a prefix), and with `--tls-publish-base` on the
+  `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
+  and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
+  as it records the route `renders-<host>`; the coordinator names both from them. The front
+  relays at most 64 connections from one source to the socket (eight viewers behind one
+  address, each with its WebSocket and six image connections), 2048 in all, and sends each
+  one's address first, in a PROXY protocol v2 header, to a listener of the socket's that takes
+  only such connections (`--frames-proxied-listen`), so the socket's own per-source limits
+  apply to it. On a renders host the agent runs as `ubuntu`: a unit run as root puts
+  `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
+  (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
+  agent's own. On the renders image that unit is `fcvm-fleet-renders-address.service`, which also
+  gives the agent the host's private IPv4 address as `--publish-ip` (a wildcard 443 would collide
+  with the replays' 443 on loopback); renders.conf's `RENDERS_FRAME_ARGS` holds the options that
+  are the same on every host, and the user data only what names the stack.
 - **Records are bounded** under the agent, which runs as long as its host (`AGENT_BOUNDS`):
   `renders.jsonl` is rotated at 64 MiB and `samples.jsonl` at 16 MiB, each keeping one
   previous file (`.1`), and only the newest 50 failed clones' logs are kept (a log is counted
@@ -2610,7 +2678,7 @@ search run under that label gives no file. No figure is typed;
 `test_renders_reference.py` fails when the file is not what the summary gives. A `WITHDRAWN`
 marker in the campaign's directory, or in the directory of a run the summary cites, withdraws the
 file: the generator and its check stop there, holding the directories' shared locks as
-`campaign_summary.py` does. Nothing in `fleet/web` reads the file yet.
+`campaign_summary.py` does. The page reads it for its one recorded table ("The page" below).
 
 The campaign in the tree, `renders-20261212-2`, has these regimes:
 
@@ -2694,6 +2762,67 @@ The image publishes only after `make test-fleet-renders-agent` has passed every 
 boot, and the check's running case has passed on the agent unit's own words (its settings,
 `ExecStart` and `renders.env`, with `--stdio` standing in for the coordinator's address). It is a track of its own: it shares no renderer with the GPU host and tile pair, so neither
 track's failure holds or publishes the other.
+
+### The page
+
+`fleet/web` draws the mode at `?mode=pages` (`app/_wall/Pages.tsx`, the view model in
+`core/pages.ts`). The roster, the frame socket's two names (`state.renders.frame_url` and
+`frame_url_v4`, as the coordinator publishes them; never the report's), `draining` and the host's
+last report come from `/live` `state.renders`; per-render events and the report once a second come from the host's frame
+socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want` from the page).
+
+- **The socket.** The IPv6 name first, the IPv4 name (`frame_url_v4`) at once when it fails or has
+  not opened in 5 s, then a wait (0.5 s doubling to 10 s) and both again. The family that opened is
+  tried first after a close. A connection closed before the upgrade with no response (the host's
+  IPv4 front does that to a ninth connection from one source) is a failure like any other. So is
+  an open socket that closes, or that the page closes after 5 s with no fresh message, before its
+  fresh messages (a report at a time other than the kept one's, a render that is not a repeat) have spanned
+  5 s: a host that accepts and says nothing new is tried like one that refuses. Only a socket that
+  delivered news for 5 s starts the round over. The page shows a socket as open only once it has
+  delivered news; after a failed round every tile says it cannot reach the host, through every
+  following attempt, until news arrives. A fetch starts only over an open socket that has said
+  hello, and a given-up image's download is cancelled. The whole table is a comment in
+  `core/pages-frames.ts` ("The socket's attempts") and `core/test/pages-lifecycles.test.ts` runs
+  each row with the production constants. A report at the kept one's time (the host sends its
+  latest to every new connection) does not renew it, so a stalled host's report is not shown as
+  live: after 5 s the figures fall back to `/live`'s report with its age.
+- **What the host sends is bounded where it is read.** A render for a side or a page outside the
+  coordinator's roster is dropped before it is kept or fetched; `skipped` is clamped to the marks a
+  tile keeps; a render is a repeat only with the tile's last `seq` and `at` (a replaced host's
+  count starts over); curves, tiles, sides, setup entries and the hello's pages are capped in the parser
+  (`MAX_PAGES`, `MAX_CURVE_POINTS`, `MAX_SETUP_ENTRIES` in `core/protocol.ts`).
+- **The images.** A tile's image is fetched only when its `render` carries a new `sha256`, at most
+  once a second a tile (every 3 s on a screen 600 px wide or less, which also sends
+  `want` with 2000 ms a tile instead of 500), one fetch a tile at a time, each with a token and an
+  8 s deadline ("A tile's image fetch" in `core/pages-frames.ts`, tested row by row). It is loaded
+  off screen and drawn once it has loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
+  is tried again at the next turn under the cap.
+- **States.** Every tile has a state and a reason in the owner's words (`core/pages-text.ts`): no
+  image yet ("Waiting for the first render" with a clock); the host's socket unreachable on both
+  names, the host draining (`state.renders.draining`) while its socket is not open, the host gone
+  from `/live`, the fleet asleep, or an image that failed with none shown or
+  three times in a row ("Cannot reach this tile. Trying again."); a tile the host reports stopped
+  ("No screenshot for N s. Trying again."); a page Kitesurf does not support. Without the socket
+  the figures are the `/live` report's, with its age.
+- **Figures.** Every number is the host's: the tiles' and the sides' from `stats` while the socket
+  is open, else from `/live`. "Sooner on" counts the pages where a side's last render time is more
+  than 10% under the other's. The hold line adds the search's five-minute hold
+  (`renders_search.rs`) to `backed_off.at`, because the report does not carry when a hold ends.
+  While a Chromium-only transform is set the page compares nothing across the sides.
+- **Setup lists.** TEXT.md's items, each from the host's `build` name for it (PROTOCOL.md, "`build`
+  names"): `vcpus`, `page_size`, `kernel`, `fcvm_commit`, `kitesurf_commit`, `recycle_mib`,
+  `instance_type`, with the engines and renders in flight from the report and the pinned CPUs
+  from `state.renders.cpus`. An item the host sends no name for is left out.
+- **Words.** Every string is in `core/pages-text.ts`; `core/test/pages-text.test.ts` pins each
+  one, and the e2e suite checks every word on the page against them.
+- **Under the wall**, "Recorded runs": `RENDERS_REFERENCE.regimes.held` (`core/renders-reference.gen.ts`)
+  as one table, or "No recorded run of this setup yet." when the reference has no held regime.
+- **What is this?** A button beside the title opens TEXT.md's lines, with the pinned CPUs from
+  `state.renders` and the hold from `SEARCH_HOLD_MS`, which a test reads against
+  `renders_search.rs`.
+
+`mock/renders.ts` stands in for the host (`FLEET_MOCK_RENDERS=1`); `e2e/pages.spec.ts` runs against
+it on a desktop screen and a Pixel 7 (`playwright.pages.config.ts`).
 
 ## Windows mode
 

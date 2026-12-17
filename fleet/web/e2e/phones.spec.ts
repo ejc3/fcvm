@@ -695,7 +695,7 @@ test("phones: at 360 by 640 with the line at four lines, the page's main control
 });
 
 
-test("a page with no direct seat says so over the dark phones, and its banner sits under the mode tabs", async ({ browser }) => {
+test("a page with no live video says why over the dark phones, clear of the mode tabs", async ({ browser }) => {
   // 2026-12-16 on staging: a page whose network already held two direct streams showed the
   // phones' stage black (there is no broadcast of the phones), and on a phone the banner covered the mode tabs.
   await admin("/mock/broadcast", { url: "https://example.invalid/broadcast.m3u8", late: true });
@@ -703,13 +703,12 @@ test("a page with no direct seat says so over the dark phones, and its banner si
     for (const [width, height] of [[1024, 640], [390, 664]] as const) {
       const page = await (await browser.newContext({ viewport: { width, height } })).newPage();
       await page.goto("/?mode=phones&debug=1");
-      await expect(page.getByTestId("phones-banner")).toContainText("direct seat");
-      await expect(page.getByTestId("phones-dark")).toHaveText("No direct seat for this page: the phones' screens stay dark until one is free.");
+      await expect(page.getByTestId("no-video")).toHaveText("All 500 places for live video are taken. It starts here by itself as soon as there is room.");
       const bar = (await page.locator(".top-bar").boundingBox())!;
-      const banner = (await page.getByTestId("phones-banner").boundingBox())!;
-      const stage = (await page.getByTestId("phones-stage").boundingBox())!;
-      expect(banner.y, `${width}x${height}: the banner starts under the top bar`).toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
-      expect(stage.y, `${width}x${height}: the stage starts under the banner`).toBeGreaterThanOrEqual(banner.y + banner.height - 0.5);
+      const card = (await page.getByTestId("no-video").boundingBox())!;
+      expect(card.y, `${width}x${height}: the card starts under the top bar`).toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
+      expect(card.x).toBeGreaterThanOrEqual(0);
+      expect(card.x + card.width).toBeLessThanOrEqual(width);
       await page.context().close();
     }
   } finally {
