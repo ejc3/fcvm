@@ -106,6 +106,8 @@ pub struct ForwarderConfig {
     pub max_flows: usize,
     /// The TUN's MTU: no packet longer than this is written to it.
     pub mtu: usize,
+    /// The VM's `--host-loopback-ports`: a datagram or echo request it refuses opens no flow.
+    pub host_loopback_ports: Option<super::HostLoopbackPorts>,
 }
 
 impl Default for ForwarderConfig {
@@ -123,6 +125,7 @@ impl Default for ForwarderConfig {
             reap_interval: Duration::from_secs(5),
             max_flows: 4096,
             mtu: 65520,
+            host_loopback_ports: None,
         }
     }
 }
@@ -146,6 +149,7 @@ pub struct Counters {
     pub dropped_host_errors: AtomicU64,
     pub dropped_oversize: AtomicU64,
     pub dropped_stray_echo: AtomicU64,
+    pub refused_by_limit: AtomicU64,
 }
 
 impl Counters {
@@ -173,6 +177,7 @@ impl Counters {
             ("dropped_host_errors", read(&self.dropped_host_errors)),
             ("dropped_oversize", read(&self.dropped_oversize)),
             ("dropped_stray_echo", read(&self.dropped_stray_echo)),
+            ("refused_by_limit", read(&self.refused_by_limit)),
         ]
     }
 }
@@ -297,6 +302,7 @@ impl Forwarder {
             ping_refused_logged: Arc::new(AtomicBool::new(false)),
             flow_limit_logged: false,
             foreign_logged: 0,
+            refused_logged: 0,
             admission_reaped_at: None,
         };
         let mut reap = tokio::time::interval(self.config.reap_interval);
@@ -412,6 +418,8 @@ struct State {
     flow_limit_logged: bool,
     // How many dropped foreign-source packets have been logged at warn (`FOREIGN_LOG_LIMIT`).
     foreign_logged: u32,
+    // The same for destinations `host_loopback_ports` refused.
+    refused_logged: u32,
     /// When a full table last scanned for idle flows to admit a new one
     /// (`ADMISSION_REAP_SPACING`), in milliseconds since `start`.
     admission_reaped_at: Option<u64>,
@@ -424,8 +432,18 @@ const ADMISSION_REAP_SPACING: Duration = Duration::from_secs(1);
 
 /// The dropped foreign-source packets logged at warn, with their addresses, before the rest
 /// go to debug: a guest that sends from an address it was not given loses that traffic, and
-/// the first few name the address.
+/// the first few name the address. The destinations `--host-loopback-ports` refuses have the
+/// same bound.
 const FOREIGN_LOG_LIMIT: u32 = 8;
+
+/// Answer the guest's `packet` with an ICMP port unreachable, as a closed port does.
+fn send_port_unreachable(out_tx: &mpsc::Sender<Vec<u8>>, counters: &Counters, packet: &[u8]) {
+    if let Some(error_packet) = build_port_unreachable(packet) {
+        if out_tx.try_send(error_packet).is_ok() {
+            Counters::bump(&counters.port_unreachable_sent);
+        }
+    }
+}
 
 fn millis_since(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
@@ -502,6 +520,28 @@ impl State {
         }
     }
 
+    /// Whether the VM's `--host-loopback-ports` refuses a new flow to `dest` on `port` (`None`
+    /// for echo).
+    fn refused(&mut self, dest: IpAddr, port: Option<u16>) -> bool {
+        let Some(limit) = &self.config.host_loopback_ports else {
+            return false;
+        };
+        let Err(why) = limit.check(dest, port) else {
+            return false;
+        };
+        Counters::bump(&self.counters.refused_by_limit);
+        // An address with no route is the usual end of a guest's IPv4 on an IPv6-only host, as
+        // it is without the limit, and must not use up the lines that name a refusal.
+        let named = !matches!(why, super::host_access::Refused::Unknown(_));
+        if named && self.refused_logged < FOREIGN_LOG_LIMIT {
+            self.refused_logged += 1;
+            warn!(%dest, port, %why, "TUN forwarder: refused by --host-loopback-ports");
+        } else {
+            debug!(%dest, port, %why, "TUN forwarder: refused by --host-loopback-ports");
+        }
+        true
+    }
+
     /// Make room for one more flow: true when there is room.
     fn admit_flow(&mut self) -> bool {
         if self.flows.len() < self.config.max_flows {
@@ -542,6 +582,10 @@ impl State {
         let key = FlowKey::Udp { guest, dest };
         self.drop_if_ended(&key);
         if !self.flows.contains_key(&key) {
+            if self.refused(ip.dst, Some(udp.dst_port)) {
+                send_port_unreachable(&self.out_tx, &self.counters, packet);
+                return;
+            }
             if !self.admit_flow() {
                 return;
             }
@@ -580,11 +624,7 @@ impl State {
             Ok(_) => Counters::bump(&self.counters.udp_to_host),
             Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {
                 // A refusal from an earlier datagram, reported on this send.
-                if let Some(error_packet) = build_port_unreachable(packet) {
-                    if self.out_tx.try_send(error_packet).is_ok() {
-                        Counters::bump(&self.counters.port_unreachable_sent);
-                    }
-                }
+                send_port_unreachable(&self.out_tx, &self.counters, packet);
             }
             Err(error) => {
                 debug!(%dest, error = %error, "a UDP send to the host failed");
@@ -647,7 +687,7 @@ impl State {
         };
         self.drop_if_ended(&key);
         if !self.flows.contains_key(&key) {
-            if !self.admit_flow() {
+            if self.refused(ip.dst, None) || !self.admit_flow() {
                 return;
             }
             match self.open_echo_flow(ip.src, ip.dst, echo.id) {
@@ -1513,6 +1553,57 @@ mod tests {
         h.stop().await;
     }
 
+    /// With --host-loopback-ports, a datagram reaches a listed port through the gateway. An
+    /// unlisted port, and a listed one by a loopback address, are answered as closed ports and
+    /// open no flow. The namespace never routes a loopback destination to the TUN, so those
+    /// two packets are what a guest could send only if it did.
+    #[tokio::test]
+    async fn tun_forward_a_limited_guest_reaches_only_the_listed_ports() {
+        let (server4, _task4) = echo_server("127.0.0.1:0").await;
+        let (server6, _task6) = echo_server("[::1]:0").await;
+        // 127.0.0.1 and ::1 can each have a socket on one port number.
+        let (unlisted, _other) = loop {
+            let (unlisted, task) = echo_server("127.0.0.1:0").await;
+            if unlisted.port() != server6.port() {
+                break (unlisted, task);
+            }
+        };
+        let listed = format!("{},{}", server4.port(), server6.port());
+        let mut h = Harness::start(ForwarderConfig {
+            host_loopback_ports: Some(listed.parse().unwrap()),
+            ..Default::default()
+        });
+        for refused in [
+            udp4(40000, GATEWAY4, unlisted.port(), b"no"),
+            udp4(40000, Ipv4Addr::LOCALHOST, server4.port(), b"no"),
+            udp6(40000, Ipv6Addr::LOCALHOST, server6.port(), b"no"),
+        ] {
+            h.send(refused.clone()).await;
+            let error = h.next().await;
+            let ip = parse_ip(&error).unwrap();
+            assert!(matches!(ip.protocol, PROTO_ICMP | PROTO_ICMPV6));
+            assert_eq!(&ip.payload[8..], &refused[..]);
+        }
+        assert_eq!(read(&h.counters.flows_opened), 0);
+        assert_eq!(read(&h.counters.refused_by_limit), 3);
+        let mut echo = vec![ICMP_ECHO_REQUEST, 0, 0, 0, 0x12, 0x34, 0, 7];
+        let sum = checksum(&echo);
+        echo[2..4].copy_from_slice(&sum.to_be_bytes());
+        let ping = build_ip(GUEST4.into(), GATEWAY4.into(), PROTO_ICMP, &echo).unwrap();
+        h.send(ping).await;
+        for listed in [
+            udp4(40000, GATEWAY4, server4.port(), b"yes"),
+            udp6(40000, gateway6(), server6.port(), b"yes"),
+        ] {
+            h.send(listed).await;
+            let reply = h.next().await;
+            let ip = parse_ip(&reply).unwrap();
+            assert_eq!(parse_udp(ip.payload).unwrap().data, b"echo:yes");
+        }
+        assert_eq!(read(&h.counters.refused_by_limit), 4, "the ping is refused");
+        h.stop().await;
+    }
+
     async fn echo_round_trip(dst: IpAddr) -> Option<Vec<u8>> {
         // Ping sockets are a host policy (net.ipv4.ping_group_range); a host that refuses
         // them cannot run this test, and says so.
@@ -1797,6 +1888,7 @@ mod tests {
             ping_refused_logged: Arc::new(AtomicBool::new(false)),
             flow_limit_logged: false,
             foreign_logged: 0,
+            refused_logged: 0,
             admission_reaped_at: None,
         };
         let reply_data = |packet: Vec<u8>| {
@@ -1857,6 +1949,7 @@ mod tests {
             ping_refused_logged: Arc::new(AtomicBool::new(false)),
             flow_limit_logged: false,
             foreign_logged: 0,
+            refused_logged: 0,
             admission_reaped_at: None,
         };
         let send = |port| udp4(port, GATEWAY4, server.port(), b"x");

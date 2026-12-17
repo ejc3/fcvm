@@ -1137,17 +1137,22 @@ fn create_records_write_set(
 
 /// `snapshot create`'s write-set probe: `snapshot run --snapshot <tag> --write-set-probe` of
 /// the binary `exe`. It publishes no host port, because the source still holds its listeners,
-/// and it is confined when the source is (`confine`).
+/// and it is confined when the source is (`confine`). A source with `--host-loopback-ports`
+/// (`limited`) recorded it in the snapshot, which then restores on the TUN stack alone.
 fn write_set_probe_command(
     exe: &Path,
     snapshot_name: &str,
     name: &str,
     confine: bool,
+    limited: bool,
 ) -> tokio::process::Command {
     let mut command = super::podman::restore_probe_command(exe, snapshot_name, name);
     command
         .args(["--write-set-probe", "--publish", PUBLISH_NONE])
         .args(confine.then_some("--confine"));
+    if limited {
+        command.args(["--rootless-stack", "tun"]);
+    }
     command
 }
 
@@ -1208,6 +1213,7 @@ async fn record_write_set_by_probe(
     snapshot_dir: &Path,
     memory: &Path,
     confine: bool,
+    limited: bool,
 ) {
     let started = std::time::Instant::now();
     let probe = async {
@@ -1217,6 +1223,7 @@ async fn record_write_set_by_probe(
             snapshot_name,
             &format!("write-set-{}", std::process::id()),
             confine,
+            limited,
         );
         // The probe stops itself; an error here names a probe that exited unrecorded or ran
         // past the guard, and the sidecar below is what decides.
@@ -2455,6 +2462,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             &snapshot_dir,
             &snapshot_config.memory_path,
             vm_state.confinement.is_some(),
+            vm_state.config.host_loopback_ports.is_some(),
         )
         .await;
     }
@@ -3590,7 +3598,7 @@ fn write_set_for_restore(
 }
 
 async fn cmd_snapshot_run_inner(
-    args: SnapshotRunArgs,
+    mut args: SnapshotRunArgs,
     attempted_generation: &mut Option<SnapshotGeneration>,
     prepared_out: &mut Option<super::podman::PreparedSnapshot>,
     port_listeners: PortListeners,
@@ -3705,6 +3713,8 @@ async fn cmd_snapshot_run_inner(
             &snapshot_name,
         )?;
     }
+    // The clone's own limit from here on, for every path below that reads the arguments.
+    args.host_loopback_ports = clone_host_loopback_ports(&args, &snapshot_config.metadata)?;
     let recorded_volumes = snapshot_config.metadata.volumes.clone();
     snapshot_config.metadata.volumes = clone_volumes(&recorded_volumes, &args.map)?;
     // A moved directory must hold every file the snapshot's guest holds in that volume: a
@@ -4311,9 +4321,10 @@ async fn cmd_snapshot_run_inner(
     // Start egress proxy for rootless mode only
     if matches!(network_mode, FcNetworkMode::Rootless) {
         let socket_path = clone_vsock_base.clone();
+        let limit = args.host_loopback_ports.clone();
         setup.egress_proxy_handle =
             Some(crate::companion::spawn_task("egress proxy", async move {
-                crate::network::egress_proxy::run_egress_proxy(&socket_path).await
+                crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
             }));
     }
 
@@ -4357,6 +4368,12 @@ async fn cmd_snapshot_run_inner(
         )
         .for_launch(network_mode, &[]),
     );
+    if let (Some(limit), Some(dns)) = (
+        &args.host_loopback_ports,
+        restore_document_dns(&snapshot_config.metadata, &resolvers, network_mode),
+    ) {
+        setup_try!(limit.check_resolvers(&dns.servers));
+    }
     // Handed-over listeners serve routed mode and the rootless TUN stack; bridged mode
     // and pasta close them.
     let mut port_listeners = Some(port_listeners);
@@ -4429,6 +4446,7 @@ async fn cmd_snapshot_run_inner(
             let net = PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                 .with_loopback_ip(loopback_ip)
                 .with_dns_server(resolvers.mode_server.clone())
+                .with_host_loopback_ports(args.host_loopback_ports.clone())
                 .with_restore_mode()
                 .with_publish_limit_per_source(args.publish_limit_per_source.map(|n| n as usize))
                 .with_port_listeners(port_listeners.take().unwrap_or_default())
@@ -4522,6 +4540,9 @@ async fn cmd_snapshot_run_inner(
     // whatever this clone listens on, so a snapshot of the clone records those.
     vm_state.config.published_guest_ports = Some(snapshot_config.metadata.guest_ports());
     vm_state.config.forward_localhost = snapshot_config.metadata.forward_localhost.clone();
+    vm_state
+        .config
+        .limit_host_loopback_ports(args.host_loopback_ports.clone());
     vm_state.config.network_mode = network_mode;
     vm_state.config.ipv6_prefix = restore_prefix;
     vm_state.config.tty = tty_mode;
@@ -6016,6 +6037,11 @@ async fn cmd_snapshot_run_inner(
                                 &clone_vsock_base,
                                 // The clone's own mode, which may be its run's override.
                                 vm_state.config.guest_thp.clone(),
+                                super::podman::GuestBootInputs::resolve(
+                                    snapshot_config.metadata.source_dns_override(),
+                                    &runtime_config,
+                                ),
+                                args.host_loopback_ports.as_ref(),
                             )
                             .await
                             {
@@ -6209,6 +6235,7 @@ async fn cmd_snapshot_run_inner(
                             args.balloon,
                             args.host_ipv6,
                             crate::commands::podman::host_proxy_identity().as_deref(),
+                            args.host_loopback_ports.as_ref(),
                         );
 
                         // Skip if startup snapshot already exists. Both backends take one
@@ -6592,7 +6619,9 @@ fn vmm_exit_failure(status: &Result<std::process::ExitStatus>) -> Option<String>
 /// the shared configure-and-boot primitive consumes.
 ///
 /// Errors when the clone's shape isn't relaunchable yet (extra disks need their
-/// already-restored images re-attached, which the cold-boot path doesn't do).
+/// already-restored images re-attached, which the cold-boot path doesn't do), or when
+/// `host_loopback_ports`, the clone's own limit, keeps the guest from every resolver in
+/// `boot_inputs` it would use.
 #[allow(clippy::too_many_arguments)]
 async fn build_clone_reboot_plan(
     meta: &crate::storage::SnapshotMetadata,
@@ -6610,6 +6639,8 @@ async fn build_clone_reboot_plan(
     disk_path: &std::path::Path,
     vsock_socket_path: &std::path::Path,
     guest_thp: Option<String>,
+    boot_inputs: super::podman::GuestBootInputs,
+    host_loopback_ports: Option<&crate::network::HostLoopbackPorts>,
 ) -> Result<(
     super::podman::RebootSpec,
     RunArgs,
@@ -6623,6 +6654,15 @@ async fn build_clone_reboot_plan(
     }
     if meta.tty {
         bail!("clone uses TTY mode; reboot-in-place doesn't re-create the TTY session yet");
+    }
+    if let Some(limit) = host_loopback_ports {
+        // The servers `build_runtime_boot_args` gives the guest.
+        let dns = super::podman::guest_dns(
+            network_config.dns_server.as_deref(),
+            &boot_inputs.host_dns(),
+            &[],
+        );
+        limit.check_resolvers(&dns.servers)?;
     }
 
     let synth_args = run_args_from_snapshot_metadata(
@@ -6680,7 +6720,7 @@ async fn build_clone_reboot_plan(
         &initrd_path,
         &None,
         runtime_config,
-        super::podman::GuestBootInputs::resolve(synth_args.dns.as_deref(), runtime_config),
+        boot_inputs,
         &volume_mappings,
     );
     let mut boot_args = super::podman::build_runtime_boot_args(network_config, &launch_config);
@@ -6848,6 +6888,8 @@ fn run_args_from_snapshot_metadata(
         no_snapshot: true,
         user: meta.user.clone(),
         forward_localhost: meta.forward_localhost.clone(),
+        // `snapshot run` sets the clone's own (`clone_host_loopback_ports`).
+        host_loopback_ports: meta.host_loopback_ports.clone(),
         hugepages: meta.hugepages,
         portable_volumes: meta.volumes.iter().any(|v| v.portable),
         // Recorded delivery mode so the MMDS plan tells fc-agent how to re-attach
@@ -7298,6 +7340,7 @@ async fn cmd_snapshot_run_disk_only(
         // The request's stack: a snapshot's metadata does not name one, and either
         // restores it.
         rootless_stack: args.rootless_stack,
+        host_loopback_ports: args.host_loopback_ports.clone(),
         ..run_args
     };
 
@@ -7434,6 +7477,41 @@ pub(crate) fn per_restore_setting(
         (None, true) => recorded.map(str::to_string),
         (None, false) => None,
     }
+}
+
+/// The `--host-loopback-ports` of a clone: the caller's own, else the snapshot's for a
+/// command-line `snapshot run` ([`per_restore_setting`]'s rule). A clone never gets more than
+/// its snapshot recorded unless its caller lists it. A list the clone's network cannot keep,
+/// or one that leaves out a port the guest forwards, is refused.
+fn clone_host_loopback_ports(
+    args: &SnapshotRunArgs,
+    meta: &crate::storage::SnapshotMetadata,
+) -> Result<Option<crate::network::HostLoopbackPorts>> {
+    let limit = match &args.host_loopback_ports {
+        Some(given) => Some(given.clone()),
+        None if args.inherit_recorded_hook => meta.host_loopback_ports.clone(),
+        None => None,
+    };
+    anyhow::ensure!(
+        args.host_loopback_ports.is_none() || meta.guest.runs_fc_agent(),
+        "--host-loopback-ports does not apply to a raw guest, whose namespace has no way out"
+    );
+    crate::network::host_access::require_enforceable(
+        limit.as_ref(),
+        meta.network_mode,
+        args.rootless_stack,
+    )
+    .with_context(|| match &meta.host_loopback_ports {
+        Some(recorded) => format!("the snapshot records --host-loopback-ports \"{recorded}\""),
+        None => "restoring the snapshot".to_string(),
+    })?;
+    // The guest set up its relays when its source booted, so a clone has them all.
+    crate::network::host_access::check_forwarded(
+        limit.as_ref(),
+        &meta.forward_localhost,
+        "restore a snapshot of a VM run without",
+    )?;
+    Ok(limit)
 }
 
 /// The clone keeps the resolver its snapshot baked into the guest.
@@ -8469,12 +8547,130 @@ mod tests {
         assert!(!probes(true));
     }
 
+    /// A clone gets the snapshot's --host-loopback-ports unless its caller lists its own, so
+    /// `snapshot run` with no option never widens a recorded limit. A cache hit takes the
+    /// run's, none included: the pre-start key does not hold it. Where the clone's network
+    /// cannot keep the limit, the restore is refused.
+    #[test]
+    fn a_clone_keeps_the_recorded_host_loopback_limit_unless_it_is_given_one() {
+        use crate::cli::RootlessStack;
+        let limit = |ports: &str| Some(ports.parse::<crate::network::HostLoopbackPorts>().unwrap());
+        let clone = |given: Option<&str>, recorded: Option<&str>, inherit, stack| {
+            let mut args = snapshot_runtime_args_without_overrides();
+            args.host_loopback_ports = given.and_then(limit);
+            args.inherit_recorded_hook = inherit;
+            args.rootless_stack = stack;
+            let mut meta = metadata_fixture();
+            meta.network_mode = FcNetworkMode::Rootless;
+            meta.host_loopback_ports = recorded.and_then(limit);
+            // As the restore reads it: from the snapshot's config.json.
+            let meta = serde_json::from_value(serde_json::to_value(meta).unwrap()).unwrap();
+            clone_host_loopback_ports(&args, &meta)
+        };
+        let tun = RootlessStack::Tun;
+        for (given, recorded, inherit, gets) in [
+            (None, Some("80,81"), true, limit("80,81")),
+            (None, Some(""), true, limit("")),
+            (Some("80"), Some("80,81"), true, limit("80")),
+            (Some("80,82"), Some("80"), true, limit("80,82")),
+            (Some("80"), None, true, limit("80")),
+            (None, None, true, None),
+            (Some("80"), Some("81"), false, limit("80")),
+            (None, Some("81"), false, None),
+        ] {
+            assert_eq!(
+                clone(given, recorded, inherit, tun).unwrap(),
+                gets,
+                "given {given:?}, recorded {recorded:?}, inherit {inherit}"
+            );
+        }
+        let pasta = RootlessStack::Pasta;
+        for (given, recorded) in [(None, Some("80")), (Some("80"), None)] {
+            let error = format!("{:#}", clone(given, recorded, true, pasta).unwrap_err());
+            assert!(error.contains("needs --rootless-stack tun"), "{error}");
+        }
+        assert_eq!(clone(None, None, true, pasta).unwrap(), None);
+        assert_eq!(clone(None, Some("80"), false, pasta).unwrap(), None);
+    }
+
+    /// A rebooting clone boots with its host's resolvers of that moment, so its plan is refused
+    /// when the clone's own limit, which may not be the snapshot's, keeps the guest from them.
+    #[tokio::test]
+    async fn a_reboot_that_leaves_a_limited_clone_without_a_resolver_is_refused() {
+        let plan = |recorded: &str, own: &str| {
+            let mut meta = metadata_fixture();
+            meta.network_mode = FcNetworkMode::Rootless;
+            meta.host_loopback_ports = Some(recorded.parse().unwrap());
+            let own: crate::network::HostLoopbackPorts = own.parse().unwrap();
+            async move {
+                build_clone_reboot_plan(
+                    &meta,
+                    &[],
+                    "clone",
+                    1,
+                    256,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &crate::network::NetworkConfig::default(),
+                    &RuntimeConfig::default(),
+                    Path::new("/disk.raw"),
+                    Path::new("/vm/vsock.sock"),
+                    None,
+                    host_inputs(&[(&["10.0.2.2"], &[])]),
+                    Some(&own),
+                )
+                .await
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default()
+            }
+        };
+        let refused = "add 53 to the list";
+        let error = plan("53,8080", "8080").await;
+        assert!(error.contains(refused), "{error}");
+        // Past the check, the plan needs a kernel, which a unit test's host may not have.
+        let error = plan("8080", "53,8080").await;
+        assert!(!error.contains(refused), "{error}");
+
+        let source = include_str!("snapshot.rs");
+        let call = source.find("match build_clone_reboot_plan(").unwrap();
+        let call = &source[call..call + source[call..].find(".await").unwrap()];
+        assert!(
+            call.contains("args.host_loopback_ports.as_ref(),"),
+            "{call}"
+        );
+    }
+
+    /// The guest of a snapshot keeps the relays its source set up, so a list that leaves out
+    /// one of their ports is refused, whichever kind of snapshot it is: the check runs before
+    /// the disk-only clone takes its own path.
+    #[test]
+    fn a_clones_list_without_a_forwarded_port_is_refused() {
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        let mut meta = metadata_fixture();
+        meta.network_mode = FcNetworkMode::Rootless;
+        meta.forward_localhost = vec![8080, 9099];
+        args.host_loopback_ports = Some("8080,9099".parse().unwrap());
+        clone_host_loopback_ports(&args, &meta).unwrap();
+        args.host_loopback_ports = Some("8080".parse().unwrap());
+        let error = format!("{:#}", clone_host_loopback_ports(&args, &meta).unwrap_err());
+        assert!(error.contains("--forward-localhost 9099"), "{error}");
+        assert!(error.contains("Add 9099 to the list or restore"), "{error}");
+    }
+
     /// The probe keeps the source's confinement and publishes no host port: the source still
     /// holds its listeners, and a probe that inherited them would fail to bind.
     #[test]
     fn the_write_set_probe_is_confined_like_its_source_and_publishes_nothing() {
         for confine in [false, true] {
-            let command = write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine);
+            // A limit goes with the confinement here only to cover both values of each.
+            let limited = confine;
+            let command =
+                write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine, limited);
             let args: Vec<_> = command
                 .as_std()
                 .get_args()
@@ -8490,6 +8686,12 @@ mod tests {
                 args.contains(&"--confine".to_string()),
                 confine,
                 "confine={confine}: {args:?}"
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|pair| pair == ["--rootless-stack", "tun"]),
+                limited,
+                "a limited snapshot restores on the TUN stack alone: {args:?}"
             );
         }
     }
@@ -8928,6 +9130,7 @@ mod tests {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: crate::firecracker::FcNetworkMode::Rootless,
             ipv6_prefix: None,
             tty: false,
@@ -9842,6 +10045,7 @@ mod tests {
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            host_loopback_ports: None,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -10574,6 +10778,7 @@ mod tests {
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            host_loopback_ports: None,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,

@@ -554,7 +554,8 @@ fn test_startup_snapshot_key_generation() {
 
     let base_key = "abc123def456";
     // No balloon, host identity or proxy: the name is the base key's own.
-    let startup_key = fcvm::commands::podman::startup_snapshot_key(base_key, None, None, None);
+    let startup_key =
+        fcvm::commands::podman::startup_snapshot_key(base_key, None, None, None, None);
 
     assert_eq!(startup_key, "abc123def456-startup");
     println!("  Base key: {}", base_key);

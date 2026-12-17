@@ -51,6 +51,7 @@ fn test_run_args(name: &str) -> RunArgs {
         no_snapshot: true,
         user: None,
         forward_localhost: vec![],
+        host_loopback_ports: None,
         hugepages: false,
         portable_volumes: false,
         image_mode: None,

@@ -1864,6 +1864,18 @@ pub struct RunArgs {
     #[arg(long, value_delimiter = ',')]
     pub forward_localhost: Vec<u16>,
 
+    /// Limit the guest to these ports of the host's loopback, TCP and UDP, comma-separated
+    /// (e.g. 8080,9000; an empty string allows none). It reaches them at 10.0.2.2 and
+    /// fd00::2 as before; every other port there, and every other address of this host's
+    /// network namespace, is refused, whatever the guest's root sends. Addresses outside it
+    /// stay reachable, a containerized host's parent machine and its other containers too.
+    /// Without the option nothing is refused. Needs --rootless-stack tun. Name a
+    /// --forward-localhost port here too, and 53 for --dns 10.0.2.2. A snapshot of the VM
+    /// records the limit, and `snapshot run` applies it; it is not part of the pre-start
+    /// snapshot's key.
+    #[arg(long, value_name = "PORTS")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
+
     /// Run container in privileged mode (allows mknod, device access, etc.)
     /// Use for POSIX compliance tests that need full filesystem capabilities
     #[arg(long)]
@@ -2354,6 +2366,14 @@ pub struct SnapshotRunArgs {
     /// under. Ignored for a snapshot that is not rootless.
     #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
+
+    /// Limit the clone to these ports of the host's loopback, as `podman run
+    /// --host-loopback-ports` does, in place of the limit the snapshot recorded: this list is
+    /// what the clone gets, wider or narrower. Without the option the clone gets the
+    /// snapshot's limit, so a restore never drops or widens it unasked; the limit cannot be
+    /// lifted. Needs --rootless-stack tun, for a recorded limit too.
+    #[arg(long, value_name = "PORTS")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
 
     /// Execute command in container after clone is healthy (like fcvm exec -c)
     #[arg(long)]
