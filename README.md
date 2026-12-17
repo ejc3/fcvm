@@ -175,7 +175,9 @@ pre-start snapshot key, and the container the clone launches is given that value
 startup snapshot's container already runs with one, so the startup snapshot's name
 carries it. The guest's resolv.conf is rewritten with the resolvers and search domains a
 boot on the restoring host would give it, unless the snapshot was made with `--dns`; a
-restore that cannot write it fails.
+restore that cannot write it fails. A running container that has the guest's list gets the
+new one too. A container with a resolv.conf of its own, or with other name servers in it,
+keeps what it has.
 
 ### Building a Snapshot Without Leaving a VM Behind
 
