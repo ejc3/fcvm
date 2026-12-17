@@ -159,8 +159,8 @@ use crate::storage::disk::{clear_staging, create_dir_or_subvolume, remove_snapsh
 use crate::storage::inode_flags::is_nodatacow;
 use crate::storage::pmem_store::{PmemStore, StagedEntry};
 use crate::storage::snapshot::{
-    check_extra_disk_names, check_generation_files, parse_snapshot_config, snapshot_disk_dir,
-    SNAPSHOT_DISK_FILE, SNAPSHOT_MEMORY_FILE, SNAPSHOT_VMSTATE_FILE,
+    check_extra_disk_names, check_generation_files, check_volume_messages, parse_snapshot_config,
+    snapshot_disk_dir, SNAPSHOT_DISK_FILE, SNAPSHOT_MEMORY_FILE, SNAPSHOT_VMSTATE_FILE,
 };
 use crate::storage::snapshot_archive::{
     ArchiveEntry, ArchiveManifest, ArchiveReader, ContentSha256, EntryData, EntryName,
@@ -799,6 +799,7 @@ fn check_config(
     );
     // The loader's parser: the snapshot versions this fcvm restores, and nothing else.
     let config = parse_snapshot_config(&manifest.tag, config_json)?;
+    check_volume_messages(&manifest.tag, &config)?;
 
     let disagreements = [
         ("the tag", config.name != manifest.tag),
