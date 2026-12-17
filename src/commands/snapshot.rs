@@ -2914,6 +2914,21 @@ where
     }
 }
 
+/// What `--take-cached-disk` needs, when it is `wanted`, while the restore holds `lock` shared.
+fn cached_disk_of(
+    wanted: bool,
+    lock: &std::fs::File,
+    snapshot_dir: &Path,
+) -> Option<std::sync::Arc<crate::storage::cached_disk::CachedDisk>> {
+    if !wanted {
+        return None;
+    }
+    crate::storage::cached_disk::CachedDisk::new(lock, snapshot_dir)
+        .inspect_err(|error| warn!(error = %format!("{error:#}"), "--take-cached-disk is not used"))
+        .ok()
+        .map(std::sync::Arc::new)
+}
+
 /// Refuse the `snapshot run` flags a disk-only clone cannot honour, so the cold-boot
 /// path fails loud instead of silently dropping them.
 fn ensure_disk_only_run_supports(args: &SnapshotRunArgs) -> Result<()> {
@@ -2925,6 +2940,9 @@ fn ensure_disk_only_run_supports(args: &SnapshotRunArgs) -> Result<()> {
             "--firecracker-bin does not apply to disk-only snapshots: they cold-boot on the \
              kernel profile's Firecracker"
         );
+    }
+    if args.take_cached_disk {
+        bail!("--take-cached-disk is not supported for disk-only clones: only a restore of a memory snapshot takes the disk");
     }
     if !args.gpu.is_empty() {
         bail!(
@@ -5006,6 +5024,7 @@ async fn cmd_snapshot_run_inner(
     }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
+    let cached_disk = cached_disk_of(args.take_cached_disk, &snapshot_shared_lock, &snapshot_dir);
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         memory_backend,
@@ -5020,6 +5039,7 @@ async fn cmd_snapshot_run_inner(
         extra_disks: snapshot_config.metadata.extra_disks.clone(),
         snapshot_dir: Some(snapshot_dir),
         cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
+        cached_disk,
     };
 
     // Run clone setup using shared restore function
@@ -6959,8 +6979,9 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
-        // The source's count, or fewer when this boot has fewer vCPUs.
-        drive_queues: meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1),
+        // The source's count, or fewer when this boot has fewer vCPUs. A source that records
+        // none had one queue, and the clone does not take the default instead.
+        drive_queues: Some(meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1)),
         network,
         rootless_stack: crate::cli::RootlessStack::Pasta,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
@@ -7265,6 +7286,11 @@ async fn cmd_snapshot_run_raw(
         balloon_mib: args.balloon.or(meta.balloon_mib),
     };
 
+    let cached_disk = cached_disk_of(
+        args.take_cached_disk,
+        &snapshot_shared_lock,
+        &paths::snapshot_dir().join(&snapshot_name),
+    );
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         // Unused by the Cloud Hypervisor restore, which reads its own `ch/` directory.
@@ -7289,6 +7315,7 @@ async fn cmd_snapshot_run_raw(
         extra_disks: meta.extra_disks.clone(),
         snapshot_dir: Some(paths::snapshot_dir().join(&snapshot_name)),
         cloud_hypervisor_version: meta.cloud_hypervisor_version.clone(),
+        cached_disk,
     };
     // The clone's first boot is generation 0 of its own id, served from before it resumes.
     if let Err(e) = super::vm::write_generation(&data_dir, &vm_id, 0) {
@@ -9310,9 +9337,9 @@ mod tests {
             )
             .drive_queues
         };
-        assert_eq!(queues(Some(8), 8), 8);
-        assert_eq!(queues(Some(8), 2), 2);
-        assert_eq!(queues(None, 8), 1);
+        assert_eq!(queues(Some(8), 8), Some(8));
+        assert_eq!(queues(Some(8), 2), Some(2));
+        assert_eq!(queues(None, 8), Some(1));
 
         // Without a recorded user there must be no USER env.
         let mut meta2 = meta.clone();
@@ -10167,6 +10194,7 @@ mod tests {
             health_check: None,
             prepare: None,
             no_dirty_tracking: false,
+            take_cached_disk: false,
             no_swap: false,
             confine: false,
             vsock_dir: None,
@@ -10902,6 +10930,7 @@ mod tests {
             health_check: None,
             prepare: None,
             no_dirty_tracking: false,
+            take_cached_disk: false,
             no_swap: false,
             confine: false,
             vsock_dir: None,

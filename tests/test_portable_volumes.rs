@@ -766,16 +766,20 @@ async fn held_open_file_across_snapshot(
         }
         start_held_open_reader(pid).await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while reader_log(pid).await?.len() < 5 {
+        // Every block with a number from here on may be one the clone reads.
+        let before_snapshot = loop {
+            let read = reader_log(pid).await?.len();
+            if read >= 5 {
+                break read;
+            }
             anyhow::ensure!(
                 std::time::Instant::now() < deadline,
                 "reader did not start in the baseline"
             );
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
+        };
 
         common::create_snapshot_by_pid(pid, &snap_name).await?;
-        let at_snapshot = reader_log(pid).await?.len();
         common::kill_process(pid).await;
         started.retain(|p| *p != pid);
 
@@ -794,6 +798,9 @@ async fn held_open_file_across_snapshot(
         };
         started.push(clone_pid);
         common::poll_health_by_pid(clone_pid, 180).await?;
+        // The clone's own count. The source's count after `snapshot create` returns is no measure
+        // of it: the source runs on from the memory save, for as long as the create still takes.
+        let at_restore = reader_log(clone_pid).await?.len();
 
         if holders > 0 {
             // Each holder keeps its own descriptor on `other` open and logs the first byte it reads.
@@ -821,19 +828,18 @@ async fn held_open_file_across_snapshot(
         // Give the reader 10 s of clone time, then read its log.
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         let log = reader_log(clone_pid).await?;
+        let read = log.len().saturating_sub(at_restore);
         let after: Vec<_> = log
             .iter()
-            .filter(|(n, _)| *n as usize >= at_snapshot)
+            .filter(|(n, _)| *n as usize >= before_snapshot)
             .collect();
         let holder_log =
             common::exec_in_container(clone_pid, &["cat /tmp/holders.log 2>/dev/null || true"]).await?;
 
         anyhow::ensure!(
-            after.len() >= 10,
-            "the reader held open across the snapshot read {} blocks in 10 s of the clone (at the snapshot \
-             it had read {}); the clone's volume server did not serve its handle",
-            after.len(),
-            at_snapshot
+            read >= 10,
+            "the reader held open across the snapshot read {read} blocks in 10 s of the clone (when the \
+             clone was healthy it had read {at_restore}); the clone's volume server did not serve its handle"
         );
         if holders > 0 {
             let lines: Vec<&str> = holder_log.lines().collect();

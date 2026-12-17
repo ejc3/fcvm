@@ -1102,3 +1102,50 @@ async fn the_stdin_window_is_the_first_frame_of_an_interactive_session() {
 fn frame_writer_for_test(fd: OwnedFd) -> FrameWriter {
     FrameWriter::start(AsyncFdStream::new(fd).expect("register writer")).0
 }
+
+/// An exec session's end line counts the bytes of each stream it handed to the host, so a
+/// command whose output never reached `fcvm exec` says whether fc-agent had any (#2447).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_line_counts_what_each_stream_forwarded() {
+    for (tty, script, want) in [
+        (
+            false,
+            "printf 'read=4096 first=t;end'; printf ab >&2",
+            [21, 2],
+        ),
+        (false, "true", [0, 0]),
+        // A PTY carries both streams as output.
+        (true, "printf abc; printf de >&2", [5, 0]),
+    ] {
+        let (host, guest) = UnixStream::pair().expect("socket pair");
+        let session = tokio::spawn(run_session_counted(
+            OwnedFd::from(guest),
+            sh(script, tty, false),
+        ));
+        let mut host = AsyncFdStream::new(OwnedFd::from(host)).expect("register host end");
+        let mut outcome = Outcome {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit: None,
+            elapsed: Duration::ZERO,
+        };
+        tokio::time::timeout(Duration::from_secs(60), collect(&mut host, &mut outcome))
+            .await
+            .expect("session did not finish within 60s");
+        let end = session.await.expect("session task");
+        let forwarded = end.forwarded.expect("a command that ran to its exit");
+        assert_eq!(forwarded, want, "tty={tty} {script:?}");
+        assert_eq!(
+            forwarded,
+            [outcome.stdout.len() as u64, outcome.stderr.len() as u64],
+            "tty={tty} {script:?}: the counts are what the host received"
+        );
+        assert_eq!(
+            end_line(end.exit_code, forwarded),
+            format!(
+                "[fc-agent] exec: command exited 0, forwarded {} bytes of output and {} of stderr",
+                want[0], want[1]
+            )
+        );
+    }
+}

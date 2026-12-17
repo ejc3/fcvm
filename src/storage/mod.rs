@@ -1,5 +1,6 @@
 pub mod archive_socket;
 pub mod arrival;
+pub mod cached_disk;
 pub mod cleaner;
 pub mod compact;
 pub mod creates_in_flight;

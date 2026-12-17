@@ -11,7 +11,7 @@ where one could be.
 |---|---|---|---|---|---|
 | 1 | The save reads vCPU 0's redistributor and CPU interface for every vCPU of a booted VM | `cloud-hypervisor` | R1 lostIpi, R2 stuckActive, stuckPriority, strayPending, strayEnable, R3 spins, timerLoops; a lost LPI (read) | real, reachable | high: a clone's vCPU that never takes an interrupt again |
 | 2 | Clear-registers written with the saved bits | `cloud-hypervisor`, `fork-before-630` (not `main`'s pins, `fork-default` and `fork-nested`, nor `fork-chain`) | R2 strayEnable | real, reachable | low |
-| 3 | No `KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO` | all of today's, `fork-chain` included | R1 lostDeviceIrq | real, unreachable: no device of either VMM under fcvm holds a level line | none today |
+| 3 | No `KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO` | all of today's, `fork-chain` included | R1 lostDeviceIrq | real, unreachable: no device of either VMM under fcvm holds a level line. Closed in fcvm's pins of both VMMs (section 3) | none today |
 | 4 | Nothing owns the counter offset: a pause in place moves the clock | every `cloud-hypervisor` book, `fork-default`, `fork-before-630` | R4 clockOff | real, reachable | low for an ordinary guest; #630 for a guest hypervisor |
 | 4a | `clock_restore_mode=advance`: a restore adds the wall time since the pause | `cloud-hypervisor-upstream-advance` | R4 clockOffClone | real; unreachable if fcvm passes `preserve` | by design upstream; every armed timer due at once in an old snapshot's clone |
 | 5 | `CNTVCT_EL0` replayed into the physical offset with `CNTVOFF_EL2` not zero | `fork-before-630` | R4 clockOff, R1 timerCannotFire | real, unreachable today: the nested pin sets the offset first | was high |
@@ -169,6 +169,18 @@ Unreachable under fcvm:
   devices/src/legacy/rtc_pl031.rs:9-10).
 - The timer PPIs are level-triggered and are not affected: KVM recomputes their line at every
   vCPU load (arch_timer.c:686-707).
+
+**Closed in fcvm's pins** (#2173), for a device that would hold a level line: both VMMs read the
+group for every SPI after the redistributors and write it last on the restore (`REPAIRS.md`, 4),
+the rule `levelInfo` of `forkChain_repaired`. Firecracker: ejc3/firecracker 61b3175b8 (branch
+`fcvm/base-9b58cc99-level-info`, the `[firecracker]` pin) and 2a793a34d (the same commit on the
+gpu and phone chain), `GicState::spi_line_levels`. Cloud Hypervisor: ejc3/cloud-hypervisor
+acca62afd (branch `fcvm-vgic-level-info`), `Gicv3ItsState::spi_line_levels`. In each fork
+`test_a_level_interrupt_asserted_at_the_save_is_asserted_after_the_restore` asserts a
+level-triggered SPI with `KVM_IRQ_LINE`, saves the vGIC, restores it into a new VM and reads the
+line back: on the fork's previous pin with only the test applied it fails, and with the
+commit it passes. The rule books of
+`Today.lean` model the commits they name, which predate this.
 
 ## 4. A pause in place moves the guest's clock
 

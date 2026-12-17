@@ -119,7 +119,7 @@ describe("the mock's frame socket speaks the contract", () => {
   const fields = contractFields(CONTRACT.file, CONTRACT.heading);
 
   it("reads the contract's fields", () => {
-    expect([...fields["hello"]!].sort()).toEqual(["id", "pages", "shot", "sides", "type", "url", "v"]);
+    expect([...fields["hello"]!].sort()).toEqual(["at", "id", "pages", "shot", "sides", "type", "url", "v"]);
     expect([...fields["render"]!].sort()).toEqual(["at", "bytes", "error", "level", "ms", "ok", "page", "seq", "sha256", "side", "skipped", "type"]);
     expect([...fields["stats"]!].sort()).toEqual(["at", "report", "type"]);
     expect([...fields["want"]!].sort()).toEqual(["per_tile_ms", "type"]);

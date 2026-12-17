@@ -1803,15 +1803,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
-    /// Queues of each drive (default: 1). Firecracker serves a queue on a thread of its own,
-    /// one request at a time, so with one queue every read of a drive waits for the read
-    /// before it. More queues let that many vCPUs read at once, which helps a guest that reads
-    /// data its host has not cached. No more than --cpu, and Firecracker only.
+    /// Queues of each drive (default: one per vCPU). Firecracker serves a queue on a thread of
+    /// its own, one request at a time, so with one queue every read of a drive waits for the
+    /// read before it. More queues let that many vCPUs read at once, which helps a guest that
+    /// reads data its host has not cached. No more than --cpu.
     /// Each drive costs one host thread per queue.
+    /// Firecracker only: a Cloud Hypervisor VM, and one on a Firecracker whose --version does
+    /// not say block-queues, has one queue and is refused more.
     /// Part of the snapshot key: the guest finds its queues at boot, so a restored VM keeps
     /// the number it was booted with.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
-    pub drive_queues: u16,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32))]
+    pub drive_queues: Option<u16>,
 
     /// Network mode: bridged (requires sudo) or rootless (no sudo)
     #[arg(long, value_enum, default_value_t = NetworkMode::Rootless)]
@@ -2046,9 +2048,11 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// `--drive-queues` when it asks for more than the one queue every VM has.
+    /// The queues of each drive when there are more than one. The podman launch sets
+    /// `drive_queues` from `--drive-queues` or the default before anything reads it
+    /// (`podman::default_drive_queues`).
     pub fn several_drive_queues(&self) -> Option<u16> {
-        (self.drive_queues > 1).then_some(self.drive_queues)
+        self.drive_queues.filter(|count| *count > 1)
     }
 
     /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
@@ -2442,6 +2446,17 @@ pub struct SnapshotRunArgs {
     /// OR off (measured in #632) — this flag does not change sharing.
     #[arg(long)]
     pub no_dirty_tracking: bool,
+
+    /// Run the VM on the snapshot's own disk file, and leave the snapshot the copy. Reads
+    /// then find what is already in this host's memory of that file, which after a
+    /// `snapshot import` is the whole disk; a copy starts with nothing in memory. For a host
+    /// that restores a snapshot once: a later restore gets the file that is not in memory.
+    /// The VM keeps a copy, with a warning, while another command uses the snapshot, when
+    /// another user owns the disk, or where the store cannot exchange the two files (btrfs
+    /// with the snapshot in a subvolume of its own, where fcvm puts it when it can; overlayfs
+    /// has none).
+    #[arg(long, conflicts_with = "pid")]
+    pub take_cached_disk: bool,
 
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
     /// enters before it starts anything (see `FCVM_CGROUP_PARENT`). Guest memory is then
@@ -3357,6 +3372,26 @@ mod tests {
             panic!("expected `snapshot run` command");
         };
         *run
+    }
+
+    /// A clone of a memory server shares the snapshot with the server, which holds its lock
+    /// for as long as it runs, so the disk could never be taken.
+    #[test]
+    fn take_cached_disk_is_off_and_not_for_a_served_clone() {
+        assert!(!parse_snapshot_run(&[]).take_cached_disk);
+        assert!(parse_snapshot_run(&["--take-cached-disk"]).take_cached_disk);
+        let served = [
+            "fcvm",
+            "snapshot",
+            "run",
+            "--pid",
+            "42",
+            "--take-cached-disk",
+        ];
+        assert_eq!(
+            Cli::try_parse_from(served).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     #[test]

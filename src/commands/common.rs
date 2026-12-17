@@ -4,7 +4,7 @@
 //! and clone VM creation (snapshot.rs) to ensure consistent behavior.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use nix::unistd::{lseek, Whence};
@@ -3204,6 +3204,8 @@ pub struct SnapshotRestoreConfig {
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
     pub snapshot_dir: Option<PathBuf>,
+    /// Run the VM on the snapshot's own disk file (`--take-cached-disk`).
+    pub cached_disk: Option<Arc<crate::storage::cached_disk::CachedDisk>>,
     /// The Cloud Hypervisor build that wrote the snapshot, as its metadata records it
     /// (`SnapshotMetadata::cloud_hypervisor_version`). A Cloud Hypervisor restore refuses a
     /// snapshot another build wrote; a Firecracker restore does not read it.
@@ -4800,6 +4802,21 @@ async fn prepare_clone_substrate(
     if let Err(error) = extra_disks_result {
         cleanup_failed_clone_holder(&mut holder_child, "copying clone extra disks").await;
         return Err(error);
+    }
+    if let Some(cached_disk) = &restore_config.cached_disk {
+        let (cached_disk, base) = (
+            Arc::clone(cached_disk),
+            restore_config.source_disk_path.clone(),
+        );
+        let disk = rootfs_path.clone();
+        let taken = tokio::task::spawn_blocking(move || cached_disk.take(&base, &disk))
+            .await
+            .context("the thread that takes the snapshot's disk ended")
+            .and_then(|taken| taken);
+        if let Err(error) = taken {
+            cleanup_failed_clone_holder(&mut holder_child, "taking the snapshot's disk").await;
+            return Err(error);
+        }
     }
 
     Ok(CloneSubstrate {

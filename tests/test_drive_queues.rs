@@ -1,6 +1,6 @@
-//! `--drive-queues`: a VM's drives have as many queues as the run asked for, each on a host
-//! thread of its own, and keep them through every kind of snapshot. What the guest flushed is
-//! on the disk after its VMM is killed.
+//! `--drive-queues`: a VM's drives have as many queues as the run asked for, or one per vCPU,
+//! each on a host thread of its own, and keep them through every kind of snapshot. What the
+//! guest flushed is on the disk after its VMM is killed.
 
 mod common;
 
@@ -185,6 +185,69 @@ async fn test_drive_queues_follow_the_vm_through_its_snapshots() -> Result<()> {
     for tag in [&tag, &tag_disk, &tag_clone] {
         let _ = common::delete_snapshot(tag).await;
     }
+    result
+}
+
+/// A run that names no number has a queue for each vCPU on every drive, not only the root
+/// drive, and so has a clone of it.
+#[tokio::test]
+async fn test_every_drive_has_a_queue_per_vcpu_by_default() -> Result<()> {
+    const VCPUS: usize = 4;
+    let (name, clone, tag, _) = common::unique_names("drive-queues-default");
+    let dir = tempfile::tempdir()?;
+    let disk = dir.path().join("extra.raw");
+    std::fs::File::create(&disk)?.set_len(64 << 20)?;
+    run("mkfs.ext4", &["-q", path_str(&disk)?], &[0]).await?;
+    let (mut child, pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &name,
+            "--no-snapshot",
+            "--cpu",
+            &VCPUS.to_string(),
+            "--disk",
+            &format!("{}:/data:ro", path_str(&disk)?),
+            common::TEST_IMAGE,
+        ],
+        &name,
+    )
+    .await?;
+    let every_drive = |fcvm_pid| async move {
+        let listed = common::exec_in_vm(
+            fcvm_pid,
+            &["for d in /sys/block/vd*; do echo $(ls $d/mq | wc -l); done"],
+        )
+        .await?;
+        let counts: Vec<usize> = listed
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()
+            .with_context(|| format!("the guest's queue counts: {listed:?}"))?;
+        anyhow::ensure!(
+            counts.len() >= 2 && counts.iter().all(|count| *count == VCPUS),
+            "each drive should have {VCPUS} queues: the guest's drives have {counts:?}"
+        );
+        has_queues("the root drive", fcvm_pid, VCPUS).await
+    };
+    let source = async {
+        common::poll_health_by_pid(pid, 300).await?;
+        every_drive(pid).await?;
+        snapshot_of(pid, &tag, false).await
+    }
+    .await;
+    stop(&mut child, pid).await;
+
+    let result = async {
+        source?;
+        let (mut child, pid) = restored(&tag, &clone).await?;
+        let checked = every_drive(pid).await;
+        stop(&mut child, pid).await;
+        checked.context("the clone")
+    }
+    .await;
+    let _ = common::delete_snapshot(&tag).await;
     result
 }
 
