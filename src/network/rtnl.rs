@@ -377,6 +377,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 /// `rtm_type` of an ordinary route.
 pub const RTN_UNICAST: u8 = 1;
+pub const RTN_LOCAL: u8 = 2;
 const NLM_F_REPLACE: u16 = 0x100;
 
 /// One IPv4 route the kernel answered a lookup with.
@@ -565,6 +566,23 @@ impl Rtnl {
             .find(|m| m.kind == RTM_NEWROUTE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no route in the reply"))?;
         parse_route(reply)
+    }
+
+    /// The type (`RTN_*`) of the route a packet to `address` takes: [`RTN_LOCAL`] when this
+    /// namespace is where it is delivered, whatever put the address there.
+    pub fn route_kind(&mut self, address: std::net::IpAddr) -> io::Result<u8> {
+        let address = match address {
+            std::net::IpAddr::V4(address) => return Ok(self.route_get(address)?.kind),
+            std::net::IpAddr::V6(address) => address,
+        };
+        let mut payload = rtmsg(128, 0, 0, 0, 0, 0);
+        payload[0] = libc::AF_INET6 as u8;
+        attr(&mut payload, RTA_DST, &address.octets());
+        self.request(RTM_GETROUTE, &payload)?
+            .iter()
+            .find(|m| m.kind == RTM_NEWROUTE)
+            .and_then(|m| m.payload.get(7).copied())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no route in the reply"))
     }
 
     /// `ip -4 route show default`, first line: the first unicast default route of the main

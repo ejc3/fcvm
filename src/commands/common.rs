@@ -6067,14 +6067,22 @@ pub fn build_snapshot_config(
     // A VM started by an fcvm from before the container start notification has an
     // fc-agent that never reports its container's start after a restore. Its snapshot
     // would restore clones that are never healthy, and loading it would be refused.
-    let container_start_version = vm_state.config.container_start_version.ok_or_else(|| {
-        anyhow::anyhow!(
+    // A limited VM's state records its limit in place of the version, so one with neither
+    // may also be a limited VM's that an older fcvm rewrote without the limit.
+    let container_start_version = match (
+        &vm_state.config.host_loopback_ports,
+        vm_state.config.container_start_version,
+    ) {
+        (Some(_), _) => crate::storage::snapshot::SNAPSHOT_LIMITED_CONTAINER_START_VERSION,
+        (None, Some(version)) => version,
+        (None, None) => anyhow::bail!(
             "VM {} was started by an fcvm whose fc-agent does not report its container's \
              start, so clones restored from a snapshot of it would never be reported \
-             healthy; restart it with this fcvm and snapshot it then",
+             healthy, or an older fcvm rewrote its state and dropped its \
+             --host-loopback-ports; restart it with this fcvm and snapshot it then",
             vm_state.vm_id
-        )
-    })?;
+        ),
+    };
 
     Ok(crate::storage::SnapshotConfig {
         name: snapshot_key.to_string(),
@@ -6125,6 +6133,7 @@ pub fn build_snapshot_config(
             port_mappings: vm_state.config.port_mappings.clone(),
             published_guest_ports: Some(vm_state.config.guest_ports()),
             forward_localhost: vm_state.config.forward_localhost.clone(),
+            host_loopback_ports: vm_state.config.host_loopback_ports.clone(),
             network_mode: vm_state.config.network_mode,
             ipv6_prefix: vm_state.config.ipv6_prefix.clone(),
             tty: vm_state.config.tty,
@@ -12502,6 +12511,54 @@ mod tests {
             config.container_start_version,
             crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION
         );
+    }
+
+    /// An fcvm from before --host-loopback-ports drops the limit from every file it rewrites.
+    /// It must not make a restorable snapshot of a limited VM, and this fcvm must not take
+    /// what such a rewrite left for a VM without a limit. That fcvm refuses to snapshot a VM
+    /// whose state has no `container_start_version`, and to load a snapshot whose version is
+    /// not 1, so those are what a limited VM's files hold. An unlimited VM's say 1, as before.
+    #[test]
+    fn a_limit_an_older_fcvm_dropped_is_never_restored_as_no_limit() {
+        let build = |state: &VmState| {
+            let (snapshot, dir) = (SnapshotType::User, Path::new("/tmp/snap"));
+            build_snapshot_config(state, "test-key", snapshot, dir, vec![], vec![], None)
+        };
+        let parse = |config: &serde_json::Value| {
+            let json = serde_json::to_vec(config).unwrap();
+            crate::storage::snapshot::parse_snapshot_config("test-key", &json)
+        };
+        let mut state = make_vm_state("vm-LIM", None);
+        let unlimited = serde_json::to_value(&state).unwrap();
+        assert_eq!(unlimited["config"]["container_start_version"], 1);
+        assert!(unlimited["config"].get("host_loopback_ports").is_none());
+        let config = serde_json::to_value(build(&state).unwrap()).unwrap();
+        assert!(config["metadata"].get("host_loopback_ports").is_none());
+        assert_eq!(config["container_start_version"], 1);
+        parse(&config).unwrap();
+
+        for ports in ["", "8080"] {
+            let limit = ports.parse().unwrap();
+            state.config.limit_host_loopback_ports(Some(limit));
+            let mut written = serde_json::to_value(&state).unwrap();
+            assert!(written["config"]["container_start_version"].is_null());
+            let mut config = serde_json::to_value(build(&state).unwrap()).unwrap();
+            assert_eq!(config["container_start_version"], 2);
+            assert_eq!(
+                parse(&config).unwrap().metadata.host_loopback_ports,
+                state.config.host_loopback_ports
+            );
+
+            let object = written["config"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let rewritten: VmState = serde_json::from_value(written).unwrap();
+            let error = build(&rewritten).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+            let object = config["metadata"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let error = parse(&config).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+        }
     }
 
     /// A snapshot of a clone carries the clone's pmem devices, so a clone of that

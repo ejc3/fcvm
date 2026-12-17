@@ -69,6 +69,7 @@ fn vm_state(vm_id: &str, pid: u32, network: NetworkConfig, health_check_url: &st
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: Default::default(),
             ipv6_prefix: None,
             kernel_profile: None,
