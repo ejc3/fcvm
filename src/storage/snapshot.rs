@@ -221,6 +221,15 @@ impl SnapshotConfig {
     pub fn content_key(&self) -> &str {
         self.content_key.as_deref().unwrap_or(self.name.as_str())
     }
+
+    /// The version of the mapped-directory messages that the fc-agent of a clone speaks. A
+    /// memory snapshot brings its agent along; a disk-only one boots this fcvm's own.
+    pub fn clone_volume_messages_version(&self) -> Option<u32> {
+        match self.kind {
+            SnapshotKind::Full => self.volume_messages_version,
+            SnapshotKind::DiskOnly => Some(fuse_pipe::protocol::VOLUME_MESSAGES_VERSION),
+        }
+    }
 }
 
 /// Identity of one installed snapshot generation.
@@ -649,6 +658,18 @@ impl SnapshotManager {
         Ok((config, generation))
     }
 
+    /// Load a snapshot that is to be restored. It fails for one that holds a running fc-agent
+    /// this fcvm cannot serve. The other loads accept such a snapshot, so that it can still be
+    /// listed, exported and deleted.
+    pub async fn load_snapshot_for_restore(
+        &self,
+        name: &str,
+    ) -> Result<(SnapshotConfig, SnapshotGeneration)> {
+        let (config, generation) = self.load_snapshot_with_generation(name).await?;
+        check_volume_messages(name, &config)?;
+        Ok((config, generation))
+    }
+
     /// List all snapshots
     pub async fn list_snapshots(&self) -> Result<Vec<String>> {
         let mut snapshots = Vec::new();
@@ -932,7 +953,6 @@ pub(crate) fn parse_snapshot_config(name: &str, metadata_json: &[u8]) -> Result<
             SNAPSHOT_NETWORK_BOUNDARY_VERSION
         );
     }
-    check_volume_messages(name, &config)?;
     Ok(config)
 }
 
@@ -940,7 +960,7 @@ pub(crate) fn parse_snapshot_config(name: &str, metadata_json: &[u8]) -> Result<
 /// The agent and the host each decode the other's messages with their own types and no version
 /// passes between them, so the restored guest would come up and then wait forever for its first
 /// directory listing, reconnecting each time.
-fn check_volume_messages(name: &str, config: &SnapshotConfig) -> Result<()> {
+pub(crate) fn check_volume_messages(name: &str, config: &SnapshotConfig) -> Result<()> {
     const OURS: u32 = fuse_pipe::protocol::VOLUME_MESSAGES_VERSION;
     let Some(volume) = config.metadata.volumes.first() else {
         return Ok(());
@@ -1262,7 +1282,9 @@ mod tests {
             if let Some(version) = version {
                 config["volume_messages_version"] = version.into();
             }
-            parse_snapshot_config("app", &serde_json::to_vec(&config).unwrap())
+            let config =
+                parse_snapshot_config("app", &serde_json::to_vec(&config).unwrap()).unwrap();
+            check_volume_messages("app", &config)
         };
         for (version, said) in [
             (None, "did not record its version".to_string()),

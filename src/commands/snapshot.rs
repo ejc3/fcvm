@@ -2981,8 +2981,8 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
 
     // Load snapshot configuration while holding the generation lock.
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
-    let snapshot_config = snapshot_manager
-        .load_snapshot(&args.snapshot_name)
+    let (snapshot_config, _) = snapshot_manager
+        .load_snapshot_for_restore(&args.snapshot_name)
         .await
         .context("loading snapshot configuration")?;
     ensure_not_disk_only(snapshot_config.kind, "snapshot serve")?;
@@ -3738,7 +3738,7 @@ async fn cmd_snapshot_run_inner(
     // Load snapshot configuration
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
     let (mut snapshot_config, snapshot_generation) = snapshot_manager
-        .load_snapshot_with_generation(&snapshot_name)
+        .load_snapshot_for_restore(&snapshot_name)
         .await
         .context("loading snapshot configuration")?;
     *attempted_generation = Some(snapshot_generation);
@@ -4008,6 +4008,7 @@ async fn cmd_snapshot_run_inner(
         volume_state_from_snapshot(&snapshot_config.metadata.volumes);
     vm_state.config.volumes = volume_specs;
     vm_state.config.portable_volumes = portable_volumes;
+    vm_state.config.volume_messages_version = snapshot_config.clone_volume_messages_version();
     // Same for the boot-plan fields: a snapshot taken FROM this clone must record
     // the original kernel profile / image device, or grand-clones lose them.
     // The balloon record is one of them for a Cloud Hypervisor clone: a snapshot
@@ -9196,7 +9197,7 @@ mod tests {
         let check = body
             .find("snapshot_config.metadata.check_host_kernel(")
             .expect("no host kernel check");
-        assert!(body.find("load_snapshot_with_generation").unwrap() < check);
+        assert!(body.find("load_snapshot_for_restore(").unwrap() < check);
         assert!(check < body.find("clone_volumes(").unwrap());
         assert!(check < body.find("SnapshotRestoreConfig {").unwrap());
         let builder = include_str!("common.rs");
