@@ -381,24 +381,17 @@ pub struct Drive {
     /// does not know, so this is sent only to a build that takes it ([`DriveQueue`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_queues: Option<u16>,
-    /// The guest may give back blocks it no longer uses (`fstrim`, `mount -o discard`), and
-    /// Firecracker punches a hole there in the drive's file. Sent for a writable drive only,
-    /// and only to a build that takes it (`firecracker_takes_discard`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub discard: Option<bool>,
 }
 
 impl Drive {
     /// The config of a drive, the only place one is built: every drive fcvm attaches takes
-    /// its queue's place from the binary it is attached to, and offers the guest discard when
-    /// that binary takes the field (`takes_discard`) and the drive can be written.
+    /// its queue's place from the binary it is attached to.
     pub fn new(
         drive_id: String,
         path_on_host: String,
         is_root_device: bool,
         is_read_only: bool,
         queue: DriveQueue,
-        takes_discard: bool,
     ) -> Self {
         Drive {
             drive_id,
@@ -411,7 +404,6 @@ impl Drive {
                 DriveQueue::Workers(count) => Some(count),
                 DriveQueue::VmmThread => None,
             },
-            discard: (takes_discard && !is_read_only).then_some(true),
         }
     }
 }
@@ -741,7 +733,6 @@ mod tests {
                 true,
                 false,
                 queue,
-                false,
             ))
             .unwrap()
         };
@@ -765,29 +756,6 @@ mod tests {
             })
         );
         assert_eq!(drive(DriveQueue::Workers(8))["num_queues"], 8);
-    }
-
-    /// A guest can give a drive's free blocks back only when the drive offers discard.
-    /// Firecracker refuses the member on a read-only drive, and a build before 1.17.0 does not
-    /// know it, so neither is sent it.
-    #[test]
-    fn a_writable_drive_offers_discard_to_a_build_that_takes_it() {
-        let discard = |is_read_only, takes_discard| {
-            serde_json::to_value(Drive::new(
-                "rootfs".to_string(),
-                "/data/rootfs.raw".to_string(),
-                true,
-                is_read_only,
-                DriveQueue::Workers(1),
-                takes_discard,
-            ))
-            .unwrap()
-            .get("discard")
-            .cloned()
-        };
-        assert_eq!(discard(false, true), Some(serde_json::json!(true)));
-        assert_eq!(discard(true, true), None, "a read-only drive");
-        assert_eq!(discard(false, false), None, "a build that does not take it");
     }
 
     /// A build that takes no queue count would serve one queue and say nothing, so asking it

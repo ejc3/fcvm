@@ -567,7 +567,6 @@ impl FirecrackerConfig {
     ///
     /// `pci_transport`: Firecracker was started with its PCI transport on.
     /// `drive_queue`: where the started binary serves a drive's queue.
-    /// `drive_discard`: the started binary takes a drive's `discard`.
     pub async fn apply(
         &self,
         client: &super::api::FirecrackerClient,
@@ -575,7 +574,6 @@ impl FirecrackerConfig {
         track_dirty_pages: bool,
         pci_transport: bool,
         drive_queue: super::api::DriveQueue,
-        drive_discard: bool,
     ) -> Result<()> {
         let full_boot_args = launch_boot_args(
             &self.boot_source.boot_args,
@@ -618,7 +616,6 @@ impl FirecrackerConfig {
                         drive.is_root_device,
                         drive.is_read_only,
                         drive_queue,
-                        drive_discard,
                     ),
                 )
                 .await?;
