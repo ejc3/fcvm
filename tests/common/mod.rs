@@ -484,18 +484,22 @@ pub async fn ext4_disk_image(
 }
 
 /// The Firecracker process that fcvm process `fcvm_pid` has started, if it has one now.
+/// Found by the parent PID in `/proc/<pid>/stat`: a kernel without `CONFIG_PROC_CHILDREN`
+/// has no `/proc/<pid>/task/<tid>/children` (#2605).
 pub fn firecracker_child_of(fcvm_pid: u32) -> Option<u32> {
-    std::fs::read_dir(format!("/proc/{fcvm_pid}/task"))
+    std::fs::read_dir("/proc")
         .ok()?
-        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
-        .flat_map(|list| {
-            list.split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .find(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|comm| comm.starts_with("firecracker"))
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            // `<pid> (<comm>) <state> <ppid> ...`, and a comm can hold spaces and parentheses.
+            let Some((start, rest)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            start.contains("(firecracker")
+                && rest.split_whitespace().nth(1) == Some(&fcvm_pid.to_string())
         })
 }
 

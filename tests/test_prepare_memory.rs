@@ -99,11 +99,9 @@ async fn guest_sha256(pid: u32, path: &str) -> Result<String> {
     Ok(out.split_whitespace().next().context("no sum")?.to_string())
 }
 
-/// `snapshot create --no-probe`: the probe restores the snapshot and waits until it is healthy,
-/// which a snapshot taken before the prepare's health check passes never is.
 async fn snapshot_create(pid: u32, tag: &str) -> Result<()> {
     let output = tokio::process::Command::new(common::find_fcvm_binary()?)
-        .args(["snapshot", "create", "--no-probe", "--tag", tag, "--pid"])
+        .args(["snapshot", "create", "--tag", tag, "--pid"])
         .arg(pid.to_string())
         .kill_on_drop(true)
         .output()
