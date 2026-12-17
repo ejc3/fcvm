@@ -3304,6 +3304,16 @@ enum LoadOverrides {
     Everything,
 }
 
+/// Refuse to record the disk reads of a clone of a snapshot with the root disk `root` and the
+/// image disk `image` while one of them is still arriving. A disk has one table, and that of the
+/// recording would say that a piece is there which has not come. This comes before the clone is
+/// made, because a clone takes an arriving disk out of its snapshot.
+fn ensure_disk_reads_can_be_recorded(root: &Path, image: Option<&Path>) -> Result<()> {
+    std::iter::once(root).chain(image).try_for_each(|disk| {
+        crate::storage::arrival::ensure_whole(disk, "record the disk reads of its VM")
+    })
+}
+
 /// Start to record what the clone uses of its disks (`storage::disk_reads`): the root disk and
 /// the `--disk-dir` disks in `vm_dir`, and the image disk `image`. That one is shared with
 /// every VM of the image, so the clone gets it at a path of its own, a symbolic link, beside
@@ -3317,10 +3327,6 @@ fn record_the_disk_reads(
     overrides: &mut Vec<crate::firecracker::api::DriveOverride>,
 ) -> Result<crate::storage::disk_reads::DiskReads> {
     use crate::storage::disk_reads::{DiskReads, RecordedDisk};
-    // The table beside the link would say that a piece is there which the image still lacks.
-    if let Some(image) = image {
-        crate::storage::arrival::ensure_whole(image, "record the disk reads of its VM")?;
-    }
     let archived = |name: &str| {
         crate::storage::snapshot::snapshot_disk_dir(Path::new("snapshot"))
             .join(name)
@@ -3356,11 +3362,13 @@ fn record_the_disk_reads(
 /// The drive of the image disk: the one after the `--disk` and `--disk-dir` disks
 /// (`configure_vm`). The snapshot's metadata does not list `--disk` disks, and with one of
 /// those the number is higher than `extra_disks`, so the vmstate must not name a drive after it.
+///
+/// Firecracker writes the drives' ids into the vmstate one directly after the other. The same
+/// text after a slash is part of a path, such as `/mnt/disk1/fcvm`.
 fn image_drive_id(vmstate: &[u8], extra_disks: usize) -> Result<String> {
     let names = |id: &str| {
-        vmstate
-            .windows(id.len())
-            .any(|window| window == id.as_bytes())
+        let found = |at: usize| vmstate[at..].starts_with(id.as_bytes());
+        (0..vmstate.len()).any(|at| found(at) && (at == 0 || vmstate[at - 1] != b'/'))
     };
     let (id, next) = (
         format!("disk{extra_disks}"),
@@ -4966,6 +4974,10 @@ pub async fn restore_from_snapshot(
             "recording disk reads needs a Firecracker whose --version says disk-arrival and \
              drive-overrides, and a snapshot whose disks it can be given at other paths"
         );
+        ensure_disk_reads_can_be_recorded(
+            &restore_config.source_disk_path,
+            vm_state.config.image_disk_path.as_deref(),
+        )?;
     }
     let load_overrides = overrides_of(drive_overrides.is_some(), vsock_override.is_some());
     let firecracker_args = runtime_config.effective_firecracker_args();
@@ -16269,7 +16281,12 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         // With a --disk disk before it, the image disk is disk2.
         let refused = start(b"disk0 disk1 disk2", &mut overrides).map(drop);
         assert!(format!("{:#}", refused.unwrap_err()).contains("--disk"));
-        let reads = start(b"rootfs disk0 disk1", &mut overrides).unwrap();
+        // An image disk that the vmstate does not name is not taken for one in a path.
+        start(b"rootfsdisk0/mnt/disk1/fcvm", &mut overrides)
+            .map(drop)
+            .unwrap_err();
+        let vmstate = b"disk1rootfsdisk0/mnt/disk2/fcvm/vm-disks/rootfs.raw";
+        let reads = start(vmstate, &mut overrides).unwrap();
         let link = disks.join("image.raw");
         assert_eq!(std::fs::read_link(&link).unwrap(), image);
         assert_eq!(overrides.len(), 1);
@@ -16285,28 +16302,34 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         drop(reads);
     }
 
-    /// The clone's own table would stand in for that of the image, whose missing pieces the
-    /// guest would then read as zeros.
+    /// The table of the recording would stand in for that of the disk, whose missing pieces the
+    /// guest would then read as zeros. And the clone takes an arriving root disk with it, so the
+    /// snapshot loses that disk when the restore is refused later.
     #[test]
     fn an_image_disk_that_is_still_arriving_is_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let (disks, image) = (dir.path().join("disks"), dir.path().join("image.img"));
-        std::fs::create_dir(&disks).unwrap();
-        for file in [&disks.join("rootfs.raw"), &image] {
+        let (root, image) = (dir.path().join("disk.raw"), dir.path().join("image.img"));
+        for file in [&root, &image] {
             std::fs::write(file, "disk").unwrap();
         }
-        let table = crate::storage::arrival::table_of(&image);
-        let states = |last: u32| [4096, last].map(u32::to_ne_bytes).concat();
-        let record = |list: &str| {
-            let list = dir.path().join(list);
-            record_the_disk_reads(&list, &disks, &[], Some(&image), b"disk0", &mut Vec::new())
-        };
-        std::fs::write(&table, states(0)).unwrap();
-        let refused = record("one").map(drop).unwrap_err();
-        assert!(refused.to_string().contains("still arriving"), "{refused}");
-        assert!(!disks.join("image.raw").is_symlink());
-        std::fs::write(&table, states(crate::storage::arrival::PRESENT)).unwrap();
-        record("two").unwrap();
+        for disk in [&root, &image] {
+            ensure_disk_reads_can_be_recorded(&root, Some(&image)).unwrap();
+            let table = crate::storage::arrival::table_of(disk);
+            std::fs::write(&table, [4096u32, 0].map(u32::to_ne_bytes).concat()).unwrap();
+            let refused = ensure_disk_reads_can_be_recorded(&root, Some(&image)).unwrap_err();
+            assert!(refused.to_string().contains("still arriving"), "{refused}");
+            std::fs::remove_file(table).unwrap();
+        }
+        let source = include_str!("common.rs");
+        assert_in_order(
+            "restore_from_snapshot",
+            body_of(source, "pub async fn restore_from_snapshot("),
+            &[
+                "ensure_disk_reads_can_be_recorded(",
+                "prepare_clone_substrate(",
+                "record_the_disk_reads(",
+            ],
+        );
     }
 
     /// Its vmstate would name the clone's own link to the image disk.
