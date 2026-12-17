@@ -1283,6 +1283,19 @@
                 "comment": "Called for expanding the heap"
             },
             {
+                "syscall": "mprotect",
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE"
+                    }
+                ]
+            },
+            {
                 "syscall": "gettid",
                 "comment": "Rust std uses it during panic to print the thread id."
             },
@@ -1587,6 +1600,39 @@
             {
                 "syscall": "brk",
                 "comment": "Called for expanding the heap"
+            },
+            {
+                "syscall": "mmap",
+                "comment": "Used by musl's malloc to reserve pages for its records once brk has failed",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 34,
+                        "comment": "libc::MAP_ANONYMOUS | libc::MAP_PRIVATE"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 0,
+                        "comment": "libc::PROT_NONE"
+                    }
+                ]
+            },
+            {
+                "syscall": "mprotect",
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE"
+                    }
+                ]
             },
             {
                 "syscall": "gettid",
@@ -1955,6 +2001,19 @@
             {
                 "syscall": "brk",
                 "comment": "Called for expanding the heap"
+            },
+            {
+                "syscall": "mprotect",
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE"
+                    }
+                ]
             },
             {
                 "syscall": "mremap",

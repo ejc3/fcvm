@@ -850,14 +850,14 @@ test-all: show-notes check-disk setup-fcvm _test-all
 # feature set (integration-fast and integration-slow): the snapshot clone and FUSE snapshot
 # matrix tests are integration-slow. Hugepage tests are privileged-tests, and a root start is
 # not confined yet, so they are not here.
-CONFINE_TEST_FILTER ?= -E 'test(/^test_confine_/) | test(=the_compiled_filter_traps_a_syscall_the_policy_does_not_list) | test(=firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported) | test(=test_sanity_rootless) | test(=test_large_boot_plan_rootless) | test(=test_first_firecracker_log_line_from_the_api_thread_rootless) | test(=test_exec_rootless) | (test(/^test_pmem_/) & !test(/sudo/)) | test(/^test_fuse_snapshot_matrix_/) | test(/snapshot_clone/) | test(=test_clone_while_baseline_running_rootless)'
+CONFINE_TEST_FILTER ?= -E 'test(/^test_confine_/) | test(=the_compiled_filter_traps_a_syscall_the_policy_does_not_list) | test(=firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported) | test(=firecracker::vm::tests::a_syscall_trapped_in_a_log_line_stops_the_vmm_and_is_reported) | test(=test_sanity_rootless) | test(=test_large_boot_plan_rootless) | test(=test_first_firecracker_log_line_from_the_api_thread_rootless) | test(=test_exec_rootless) | (test(/^test_pmem_/) & !test(/sudo/)) | test(/^test_fuse_snapshot_matrix_/) | test(/snapshot_clone/) | test(=test_clone_while_baseline_running_rootless)'
 # How many tests that filter matches. A filter that matches fewer fails the gate; raise it
 # with the filter.
-CONFINE_TEST_MIN ?= 38
+CONFINE_TEST_MIN ?= 39
 # The tests in the filter that start no VMM through the test helpers: one loads the compiled
-# filter in a child process, one runs a Firecracker that serves no guest, and one starts a
+# filter in a child process, two run a Firecracker that serves no guest, and one starts a
 # VMM that fcvm has to kill.
-CONFINE_NO_VMM_TESTS ?= the_compiled_filter_traps_a_syscall_the_policy_does_not_list firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported test_confine_cold_boot_kills_a_vmm_whose_filter_installs_nothing
+CONFINE_NO_VMM_TESTS ?= the_compiled_filter_traps_a_syscall_the_policy_does_not_list firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported firecracker::vm::tests::a_syscall_trapped_in_a_log_line_stops_the_vmm_and_is_reported test_confine_cold_boot_kills_a_vmm_whose_filter_installs_nothing
 # The tests in the filter whose VM has to fail its boot: it never turns healthy, so the gate
 # takes a VMM read as confined while the VM was starting for these and for no other test.
 CONFINE_BOOT_FAILS_TESTS ?= test_pmem_covered_through_a_guest_symlink_fails_the_boot test_pmem_covering_an_earlier_disk_through_a_guest_symlink_fails_the_boot

@@ -667,7 +667,8 @@ Firecracker with two layers:
   and `fstatfs`, which that Firecracker calls and its filter omits. It has no process
   creation, exec, ptrace, mount, bpf, unshare or setns. The VMM runs with
   `MALLOC_ARENA_MAX=1`, so that glibc grows the heap with `brk`, which the allowlist has,
-  and not a thread's own arena with `mprotect`, which two of its three classes lack; and
+  and does not reserve an arena for each thread with a kind of `mmap` that three of the
+  four thread classes lack; and
   with `TZ=<UTC>0`, so that glibc reads no time zone file at the first log line, which the
   API and vCPU threads could not do. Firecracker's own log is therefore stamped in UTC.
 
@@ -718,11 +719,9 @@ not apply yet. Until it does, confinement narrows what a compromised VMM can ask
 kernel for; it is not a boundary between the VMM and the rest of the user's files.
 
 **A syscall outside the allowlist kills the VMM, and the guest with it.** fcvm logs at ERROR
-which Firecracker thread made which syscall. One case is known where the thread hangs
-instead: Firecracker's handler for the trap writes a log line, and a syscall trapped while
-that thread was already writing one (glibc reading the time zone file for the first line)
-left the API thread stopped, the guest running and nothing reported. `TZ=<UTC>0` removes
-that call; a trap in the same place from another cause would do the same. The allowlist covers what fcvm's test suites
+which Firecracker thread made which syscall. That holds at any point of the thread, also while
+it allocates memory or writes a log line: Firecracker's handler for the trap allocates nothing
+and takes no lock. The allowlist covers what fcvm's test suites
 ask of Firecracker; a workload that takes Firecracker down a path they do not can hit a
 syscall it does not list. Check a workload first with `FCVM_CONFINE_SECCOMP=log`: a syscall
 outside the allowlist is then allowed and the kernel records it as an audit record of type

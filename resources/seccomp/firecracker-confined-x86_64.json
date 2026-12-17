@@ -35,6 +35,19 @@
                 "syscall": "brk"
             },
             {
+                "args": [
+                    {
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "syscall": "mprotect"
+            },
+            {
                 "comment": "Rust std uses it during panic to print the thread id.",
                 "syscall": "gettid"
             },
@@ -375,6 +388,19 @@
                 "syscall": "brk"
             },
             {
+                "args": [
+                    {
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "syscall": "mprotect"
+            },
+            {
                 "comment": "Used for re-allocating large memory regions, for example vectors",
                 "syscall": "mremap"
             },
@@ -634,6 +660,39 @@
             {
                 "comment": "Called for expanding the heap",
                 "syscall": "brk"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "libc::MAP_ANONYMOUS | libc::MAP_PRIVATE",
+                        "index": 3,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 34
+                    },
+                    {
+                        "comment": "libc::PROT_NONE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 0
+                    }
+                ],
+                "comment": "Used by musl's malloc to reserve pages for its records once brk has failed",
+                "syscall": "mmap"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "syscall": "mprotect"
             },
             {
                 "comment": "Rust std uses it during panic to print the thread id.",

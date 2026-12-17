@@ -164,6 +164,10 @@ archives = [
 #   holds: the saved value used to be written to the clear-registers as well,
 #   which left every interrupt the new VM starts with enabled (all sixteen SGIs)
 #   enabled whatever the guest had done (#2172, firecracker#6486);
+# - the handlers of the signals that end Firecracker allocate nothing and take no lock.
+#   A handler that logged through the logger could wait for a lock its own thread held,
+#   and the VM then hung with an empty log; and the filters of a musl build let every
+#   thread's malloc go on after brk has failed (ejc3/firecracker#35);
 # - the default seccomp policy installed once per process. fcvm builds for the
 #   gnu target, which has no policy of its own, so that policy is upstream's
 #   unimplemented.json: every syscall of the native architecture allowed;
@@ -229,8 +233,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/base-9b58cc99-level-info"
-commit = "61b3175b83530558a78e684618b33fda5c3a4e37"
+branch = "fcvm/base-9b58cc99-level-info-signal-safe"
+commit = "61253de1595b11bb60f457bf516d856729d374c6"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
@@ -304,34 +308,6 @@ commit = "3471162efb28760529d852706c493c29245def6d"
 arch = "x86_64"
 libc = "libc-2.39"
 sha256 = "3f563ca4de7c3c6364aa392f7ff0ea45941be89b913edd50911c6a1ffa24a0dd"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-2fc071a3587e.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "a69c32574151b1e8434c43cc307752e96c8736e162143a9e4edeac65ff206c59"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-46fe3252fc14.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "08cdd45bddda82c62150a203a827d14a906f86481365ba721f8e7d4e88b3601e"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-b3cbd4bc518e.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
-arch = "aarch64"
-libc = "libc-2.36"
-sha256 = "6279cb7973e674dd46eaee05d9f7fba02ddaf36bcae72d529bd17de6b7dddccf"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-da179b284663.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
-arch = "aarch64"
-libc = "libc-2.39"
-sha256 = "a57d53a11fcd79ac7388c73fd466066a0308402410508fa374abd7aa13cbd44f"
 
 # Rootfs Modification Plan
 #
