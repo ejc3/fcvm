@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use tracing::info;
 
+use crate::guest_protocols::GuestProtocols;
 use crate::network::NetworkConfig;
 
 /// Validate a snapshot tag before it can participate in any path operation.
@@ -154,6 +155,11 @@ pub struct SnapshotConfig {
     /// [`SNAPSHOT_LIMITED_CONTAINER_START_VERSION`] with `metadata.host_loopback_ports`).
     /// Required: a snapshot without it is refused, see the first constant.
     pub container_start_version: u32,
+    /// The version of each protocol the captured fc-agent speaks with its host. A memory
+    /// snapshot is restored and imported only when they are this fcvm's
+    /// (`crate::guest_protocols::check`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_protocols: Option<GuestProtocols>,
     /// Original VM lineage retained for disk redirects and diagnostics.
     /// When a VM is restored from cache/snapshot, its vmstate still references
     /// the original VM's paths. When snapshotting such a VM, we preserve this
@@ -215,6 +221,15 @@ impl SnapshotConfig {
     /// answers the same question without a migration.
     pub fn content_key(&self) -> &str {
         self.content_key.as_deref().unwrap_or(self.name.as_str())
+    }
+
+    /// The protocols that the fc-agent of a clone speaks. A memory snapshot brings its agent
+    /// along; a disk-only one boots this fcvm's own.
+    pub fn clone_guest_protocols(&self) -> Option<GuestProtocols> {
+        match self.kind {
+            SnapshotKind::Full => self.guest_protocols.clone(),
+            SnapshotKind::DiskOnly => Some(crate::guest_protocols::ours()),
+        }
     }
 }
 
@@ -387,6 +402,11 @@ pub struct SnapshotMetadata {
     /// field existed; those restore on the binary their kernel profile resolves to.
     #[serde(default)]
     pub firecracker_bin: Option<PathBuf>,
+    /// The first line that binary prints for `--version`. Its suffixes name what the build can
+    /// do (`crate::guest_protocols::check_firecracker_feature`). None when it was not recorded
+    /// or could not be read.
+    #[serde(default)]
+    pub firecracker_version: Option<String>,
     /// What the Cloud Hypervisor that wrote this snapshot prints for `--version`
     /// (`cloud-hypervisor v55.0-117-g4969a51a3d3f`). A restore runs only on a build that
     /// prints the same, because Cloud Hypervisor's saved state is its own build's. None
@@ -641,6 +661,18 @@ impl SnapshotManager {
         let config = parse_snapshot_config(name, &metadata_json)?;
         let generation = SnapshotGeneration::from_config(&config, &metadata_json);
 
+        Ok((config, generation))
+    }
+
+    /// Load a snapshot that is to be restored. It fails for one that holds a running fc-agent
+    /// this fcvm cannot serve. The other loads accept such a snapshot, so that it can still be
+    /// listed, exported and deleted.
+    pub async fn load_snapshot_for_restore(
+        &self,
+        name: &str,
+    ) -> Result<(SnapshotConfig, SnapshotGeneration)> {
+        let (config, generation) = self.load_snapshot_with_generation(name).await?;
+        crate::guest_protocols::check(name, &config)?;
         Ok((config, generation))
     }
 
@@ -1198,6 +1230,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1260,6 +1293,7 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
@@ -1422,6 +1456,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1484,6 +1519,7 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
@@ -1529,6 +1565,7 @@ mod tests {
                 generation_id: uuid::Uuid::new_v4(),
                 network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
                 container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+                guest_protocols: None,
                 original_vsock_vm_id: None,
                 source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
                 parent_snapshot: None,
@@ -1591,6 +1628,7 @@ mod tests {
                     image_disk_identity: None,
                     hypervisor: Default::default(),
                     firecracker_bin: None,
+                    firecracker_version: None,
                     cloud_hypervisor_version: None,
                     balloon_mib: None,
                     balloon_free_page_reporting: false,
@@ -1623,6 +1661,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1685,6 +1724,7 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
@@ -1842,6 +1882,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1904,6 +1945,7 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
@@ -2107,6 +2149,7 @@ mod tests {
             image_disk_identity: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
+            firecracker_version: None,
             cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,

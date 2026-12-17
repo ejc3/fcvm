@@ -794,6 +794,7 @@ fn check_config(
     );
     // The loader's parser: the snapshot versions this fcvm restores, and nothing else.
     let config = parse_snapshot_config(&manifest.tag, config_json)?;
+    crate::guest_protocols::check(&manifest.tag, &config)?;
 
     let disagreements = [
         ("the tag", config.name != manifest.tag),

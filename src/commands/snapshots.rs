@@ -685,6 +685,43 @@ mod tests {
         assert_eq!(retained.vm_id, "vm-replacement");
     }
 
+    /// A snapshot whose fc-agent this fcvm cannot serve is refused for a restore only: its
+    /// error tells the user to delete it, so `snapshots delete` and `prune` have to accept it.
+    #[tokio::test]
+    async fn a_snapshot_with_other_protocols_can_be_removed_but_not_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(root.path().to_path_buf());
+        let mut old = cache_snapshot("old", "vm-old");
+        old.guest_protocols = None;
+        manager.save_snapshot(old).await.unwrap();
+
+        let refusal = manager.load_snapshot_for_restore("old").await.unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("guest_protocols missing"),
+            "{refusal:#}"
+        );
+        manager.load_snapshot("old").await.unwrap();
+        let candidates = prune_candidates(&manager, false, None).await.unwrap();
+        let outcome = prune_delete(&manager, candidates).await;
+        assert_eq!((outcome.deleted, outcome.failed), (1, 0));
+        assert!(!root.path().join("old").exists());
+    }
+
+    /// A snapshot taken of a clone copies the versions from the clone's state, so the state must
+    /// hold those of the agent in the clone, not this fcvm's.
+    #[test]
+    fn a_clone_keeps_the_protocols_of_the_agent_it_runs() {
+        let ours = crate::guest_protocols::ours();
+        let mut config = cache_snapshot("source", "vm-source");
+        for theirs in [None, Some(Default::default()), Some(ours.clone())] {
+            config.guest_protocols = theirs.clone();
+            config.kind = crate::storage::SnapshotKind::Full;
+            assert_eq!(config.clone_guest_protocols(), theirs);
+            config.kind = crate::storage::SnapshotKind::DiskOnly;
+            assert_eq!(config.clone_guest_protocols(), Some(ours.clone()));
+        }
+    }
+
     #[test]
     fn the_image_filter_applies_to_both_types() {
         let cache = config(SnapshotType::System, "nginx:alpine");

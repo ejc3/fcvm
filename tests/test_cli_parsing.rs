@@ -565,3 +565,27 @@ fn a_command_refused_a_blocking_pool_thread_exits() {
         "{stderr}"
     );
 }
+
+/// `snapshot check` reads the snapshot's config and nothing of this host's setup: a host asks
+/// before it fetches an archive, and may not have been set up yet.
+#[test]
+fn snapshot_check_needs_no_rootfs_config() {
+    let empty = tempfile::tempdir().unwrap();
+    let config = empty.path().join("snapshot-config.json");
+    std::fs::write(&config, "not a config").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fcvm"))
+        .args(["snapshot", "check", "--config"])
+        .arg(&config)
+        .current_dir(empty.path())
+        .env("HOME", empty.path())
+        .env("FCVM_CONFIG_DIR", empty.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the snapshot's config is not JSON"),
+        "{stderr}"
+    );
+}

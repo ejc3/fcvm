@@ -17,7 +17,11 @@ use super::types::SnapshotOutcome;
 /// Uses SnapshotManager to check for the snapshot with snapshot_key as name.
 pub async fn check_podman_snapshot(snapshot_key: &str) -> Option<SnapshotConfig> {
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
-    snapshot_manager.load_snapshot(snapshot_key).await.ok()
+    let (config, _) = snapshot_manager
+        .load_snapshot_for_restore(snapshot_key)
+        .await
+        .ok()?;
+    Some(config)
 }
 
 /// The startup snapshot's name, from the pre-start key and the run's `--balloon`.

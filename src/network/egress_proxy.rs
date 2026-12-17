@@ -42,6 +42,11 @@ use super::HostLoopbackPorts;
 /// Vsock port for egress proxy (must match fc-agent/src/vsock.rs EGRESS_PROXY_PORT).
 pub const VSOCK_EGRESS_PROXY_PORT: u32 = 52000;
 
+/// The version of the frames below, which fc-agent's proxy speaks with this one. A snapshot
+/// records it ([`crate::guest_protocols`], which says when to raise it). Both sides' tests
+/// read `fc-agent/fixtures/egress-proxy.v1.hex`.
+pub const EGRESS_PROXY_VERSION: u32 = 1;
+
 /// Frame header size: stream_id(4) + type(1) + flags(1) + payload_len(4) = 10
 const FRAME_HEADER_SIZE: usize = 10;
 
@@ -610,18 +615,49 @@ async fn send_frame(
     frame_type: u8,
     payload: &[u8],
 ) -> bool {
+    writer_tx
+        .send(encode_frame(stream_id, frame_type, payload))
+        .await
+        .is_ok()
+}
+
+fn encode_frame(stream_id: u32, frame_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
     frame.extend_from_slice(&stream_id.to_le_bytes());
     frame.push(frame_type);
     frame.push(0); // flags
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(payload);
-    writer_tx.send(frame).await.is_ok()
+    frame
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixture holds one frame per line: an OPEN of each address family, then one of
+    /// every other type. fc-agent's test builds the same lines with its own code.
+    #[test]
+    fn the_frames_of_this_version_keep_their_bytes() {
+        assert_eq!(EGRESS_PROXY_VERSION, 1, "the fixture is version 1's");
+        let fixture: Vec<Vec<u8>> = include_str!("../../fc-agent/fixtures/egress-proxy.v1.hex")
+            .lines()
+            .map(|line| hex::decode(line).unwrap())
+            .collect();
+        let opened = |frame: &[u8]| parse_open_payload(&frame[FRAME_HEADER_SIZE..]).unwrap();
+        assert_eq!(opened(&fixture[0]), ("192.0.2.1".parse().unwrap(), 443));
+        assert_eq!(opened(&fixture[1]), ("2001:db8::1".parse().unwrap(), 8080));
+        let ours = [
+            encode_frame(7, FRAME_OPEN, &fixture[0][FRAME_HEADER_SIZE..]),
+            encode_frame(8, FRAME_OPEN, &fixture[1][FRAME_HEADER_SIZE..]),
+            encode_frame(7, FRAME_DATA, b"data"),
+            encode_frame(7, FRAME_CLOSE, &[]),
+            encode_frame(7, FRAME_RST, &[]),
+            encode_frame(7, FRAME_OPEN_OK, &[]),
+            encode_frame(8, FRAME_OPEN_FAIL, &[]),
+        ];
+        assert_eq!(ours.as_slice(), fixture.as_slice());
+    }
 
     /// Guest TCP to its gateway arrives here (fc-agent redirects it like any other
     /// destination) and is dialed at the host's loopback; every other address as it is.

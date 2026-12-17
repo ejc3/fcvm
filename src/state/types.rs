@@ -408,6 +408,10 @@ pub struct VmConfig {
     /// file, and `snapshot create` refuses it.
     #[serde(default)]
     pub container_start_version: Option<u32>,
+    /// The version of each protocol this VM's fc-agent speaks with its host. A snapshot of the
+    /// VM carries them. None is a VM started by an fcvm that did not record them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_protocols: Option<crate::guest_protocols::GuestProtocols>,
     /// What runs in the guest: a Linux guest with fc-agent (every VM `podman run` starts),
     /// or a raw guest such as Windows (`fcvm vm run`), which runs no fc-agent. Linux for
     /// state files written before this field existed. Always written, so `fcvm ls --json`
@@ -464,6 +468,13 @@ impl VmConfig {
             self.container_start_version = None;
         }
         self.host_loopback_ports = limit;
+    }
+
+    /// Record that the VM's guest booted the fc-agent that ships with this fcvm: it applies a
+    /// restore's huge page mode, and speaks this fcvm's protocols.
+    pub fn booted_this_fcvms_agent(&mut self) {
+        self.guest_thp_restore = true;
+        self.guest_protocols = Some(crate::guest_protocols::ours());
     }
 
     /// The guest ports this VM's guest was set up to publish: the recorded set, or the guest
@@ -584,6 +595,7 @@ impl VmState {
                 container_start_version: Some(
                     crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
                 ),
+                guest_protocols: Some(crate::guest_protocols::ours()),
                 guest: Guest::Linux,
                 firmware: None,
                 health_port: None,

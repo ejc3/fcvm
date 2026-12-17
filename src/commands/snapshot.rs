@@ -256,6 +256,9 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
+        SnapshotCommands::Check(check_args) => {
+            super::snapshot_check::cmd_snapshot_check(check_args)
+        }
         SnapshotCommands::SourceGuard(guard_args) => {
             super::snapshot_guard::cmd_snapshot_source_guard(guard_args).await
         }
@@ -2999,8 +3002,8 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
 
     // Load snapshot configuration while holding the generation lock.
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
-    let snapshot_config = snapshot_manager
-        .load_snapshot(&args.snapshot_name)
+    let (snapshot_config, _) = snapshot_manager
+        .load_snapshot_for_restore(&args.snapshot_name)
         .await
         .context("loading snapshot configuration")?;
     ensure_not_disk_only(snapshot_config.kind, "snapshot serve")?;
@@ -3756,7 +3759,7 @@ async fn cmd_snapshot_run_inner(
     // Load snapshot configuration
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
     let (mut snapshot_config, snapshot_generation) = snapshot_manager
-        .load_snapshot_with_generation(&snapshot_name)
+        .load_snapshot_for_restore(&snapshot_name)
         .await
         .context("loading snapshot configuration")?;
     *attempted_generation = Some(snapshot_generation);
@@ -4026,6 +4029,7 @@ async fn cmd_snapshot_run_inner(
         volume_state_from_snapshot(&snapshot_config.metadata.volumes);
     vm_state.config.volumes = volume_specs;
     vm_state.config.portable_volumes = portable_volumes;
+    vm_state.config.guest_protocols = snapshot_config.clone_guest_protocols();
     // Same for the boot-plan fields: a snapshot taken FROM this clone must record
     // the original kernel profile / image device, or grand-clones lose them.
     // The balloon record is one of them for a Cloud Hypervisor clone: a snapshot
@@ -5118,44 +5122,9 @@ async fn cmd_snapshot_run_inner(
     // steps its clock to the value it reads, so a stamp taken here would leave
     // that clock behind by however long the restore takes.
     let restore_epoch = super::common::new_restore_epoch();
-    let mut restore_latest = serde_json::json!({
-        "restore-epoch": restore_epoch,
-    });
-    if let Some((_, ref new_ipv6)) = clone_ipv6_swap {
-        restore_latest["clone-ipv6"] = serde_json::Value::String(new_ipv6.clone());
+    if gpus_host_scrubbed && !gpus.is_empty() {
+        info!(gpus = ?gpus, "every GPU was scrubbed on the host since its last VM");
     }
-    // The MTU the guest sets on eth0 before egress opens: this namespace's. Sent on
-    // every restore, so a clone takes its own namespace's value whatever eth0 had in
-    // the snapshot. An fc-agent from before this field ignores it and keeps 1500.
-    if let Some(mtu) = network_config.guest_mtu {
-        restore_latest["guest-mtu"] = serde_json::json!(mtu);
-    }
-    // Whether guest TCP to the gateway goes through the egress proxy: this namespace's
-    // stack's answer, so a snapshot made under one rootless stack restores under the
-    // other (fc-agent `proxy::route_gateway`).
-    if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
-        restore_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
-    }
-    // The command the guest runs in the container before this clone is published
-    // (`--on-restore`, recorded in the snapshot's metadata). Carried here, per
-    // restore, so it is no part of the snapshot's cache key.
-    if let Some(ref hook) = vm_state.config.restore_hook {
-        restore_latest["restore-hook"] = serde_json::Value::String(hook.clone());
-    }
-    // The GPUs the snapshot load attaches. The guest kernel is not told of them, so
-    // fc-agent rescans PCI, loads the driver and writes the CDI spec before it
-    // acknowledges this restore (fc-agent `gpu::attach`).
-    if !gpus.is_empty() {
-        restore_latest["gpus"] = serde_json::json!(gpus);
-        if gpus_host_scrubbed {
-            info!(gpus = ?gpus, "every GPU was scrubbed on the host since its last VM");
-            restore_latest["gpus-host-scrubbed"] = serde_json::Value::Bool(true);
-        }
-    }
-    // Always sent: the snapshot's guest runs in whatever mode its source had, and
-    // a clone that asked for none gets the kernel's own back.
-    restore_latest["transparent-hugepage"] =
-        serde_json::Value::String(restore_thp_mode(&vm_state.config.guest_thp));
     // This host's identity, which the guest takes before its restore hook runs: the
     // host identity address it was given and the resolvers chosen above.
     let restore_identity = super::common::RestoreIdentity {
@@ -5169,7 +5138,20 @@ async fn cmd_snapshot_run_inner(
         // This namespace's IPv6 mode, not the one the snapshot's guest booted with.
         ipv6_default_route: super::common::ipv6_default_route(&network_config),
     };
-    restore_identity.write_into(&mut restore_latest);
+    let restore_latest = super::common::RestoreDocument {
+        epoch: &restore_epoch,
+        clone_ipv6: clone_ipv6_swap
+            .as_ref()
+            .map(|(_, new_ipv6)| new_ipv6.as_str()),
+        guest_mtu: network_config.guest_mtu,
+        gateway_through_egress_proxy: network_config.gateway_through_egress_proxy,
+        restore_hook: vm_state.config.restore_hook.as_deref(),
+        gpus: &gpus,
+        gpus_host_scrubbed,
+        transparent_hugepage: &restore_thp_mode(&vm_state.config.guest_thp),
+        identity: &restore_identity,
+    }
+    .to_json();
     let bootplan_socket = format!(
         "{}_{}",
         clone_vsock_base.display(),
@@ -6268,9 +6250,7 @@ async fn cmd_snapshot_run_inner(
                                     // boot from the host time it stamps. Owned here so the
                                     // exit path aborts it like the restore's.
                                     bootplan_handle = relaunch_bootplan;
-                                    // The relaunch booted this fcvm's fc-agent, which
-                                    // applies a restore's huge page mode.
-                                    vm_state.config.guest_thp_restore = true;
+                                    vm_state.config.booted_this_fcvms_agent();
                                     // The rebooted guest set up the ports of the
                                     // clone's own mappings when it booted.
                                     let rebooted_ports =
@@ -6279,7 +6259,7 @@ async fn cmd_snapshot_run_inner(
                                         Some(rebooted_ports.clone());
                                     let _ = state_manager
                                         .update_state(&vm_id, |state| {
-                                            state.config.guest_thp_restore = true;
+                                            state.config.booted_this_fcvms_agent();
                                             state.config.published_guest_ports = Some(rebooted_ports.clone());
                                         })
                                         .await;
@@ -8499,9 +8479,24 @@ mod tests {
         let after =
             &source[relaunched..relaunched + source[relaunched..].find("continue;").unwrap()];
         assert_eq!(
-            after.matches("guest_thp_restore = true;").count(),
+            after.matches("config.booted_this_fcvms_agent();").count(),
             2,
             "the relaunch must mark the clone, in memory and in its state file: {after}"
+        );
+        // What a clone of an older snapshot without maps can hold.
+        let mut state = crate::state::VmState::new("vm-1".into(), "alpine".into(), 1, 512);
+        state.config.guest_thp_restore = false;
+        state
+            .config
+            .guest_protocols
+            .as_mut()
+            .unwrap()
+            .insert("volumes".to_string(), 1);
+        state.config.booted_this_fcvms_agent();
+        assert!(state.config.guest_thp_restore);
+        assert_eq!(
+            state.config.guest_protocols,
+            Some(crate::guest_protocols::ours())
         );
     }
 
@@ -9222,7 +9217,7 @@ mod tests {
         let check = body
             .find("snapshot_config.metadata.check_host_kernel(")
             .expect("no host kernel check");
-        assert!(body.find("load_snapshot_with_generation").unwrap() < check);
+        assert!(body.find("load_snapshot_for_restore(").unwrap() < check);
         assert!(check < body.find("clone_volumes(").unwrap());
         assert!(check < body.find("SnapshotRestoreConfig {").unwrap());
         let builder = include_str!("common.rs");
@@ -9264,6 +9259,7 @@ mod tests {
             image_disk_identity: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
+            firecracker_version: None,
             cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
@@ -10471,7 +10467,7 @@ mod tests {
     fn both_restore_documents_carry_the_restoring_hosts_identity() {
         let snapshot = include_str!("snapshot.rs");
         let written = snapshot
-            .find("restore_identity.write_into(&mut restore_latest);")
+            .find("identity: &restore_identity,")
             .expect("the vsock restore document no longer carries the host identity");
         let served = snapshot
             .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
@@ -10500,7 +10496,7 @@ mod tests {
 
         let snapshot = include_str!("snapshot.rs");
         let written = snapshot
-            .find("restore_latest[\"guest-mtu\"] = serde_json::json!(mtu);")
+            .find("guest_mtu: network_config.guest_mtu,\n        gateway_through")
             .expect("the vsock restore document no longer carries the guest MTU");
         let served = snapshot
             .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
@@ -10524,7 +10520,7 @@ mod tests {
         assert!(agent.contains("#[serde(rename = \"gateway-through-egress-proxy\", default)]"));
         let snapshot = include_str!("snapshot.rs");
         let written = snapshot
-            .find("restore_latest[\"gateway-through-egress-proxy\"] = serde_json::json!(through_proxy);")
+            .find("gateway_through_egress_proxy: network_config.gateway_through_egress_proxy,\n        restore_hook")
             .expect("the vsock restore document no longer carries the gateway route");
         let served = snapshot
             .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")

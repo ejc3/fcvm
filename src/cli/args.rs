@@ -2094,6 +2094,13 @@ pub enum SnapshotCommands {
     /// installs becomes this host's cached disk for that image. Import only archives whose
     /// exporter you would let create snapshots on this host.
     Import(SnapshotImportArgs),
+    /// Say whether this fcvm can restore a snapshot, from its config.json alone
+    ///
+    /// Exits 0 when it can. Otherwise it exits 1 and says why: the snapshot's fc-agent speaks
+    /// other versions of the protocols between guest and host, the snapshot is in another
+    /// format, or it needs another host kernel or another Cloud Hypervisor build. Nothing else
+    /// of the snapshot is read, so a host can ask this before it fetches an archive.
+    Check(SnapshotCheckArgs),
     /// Internal: undoes what a memory snapshot create changed on its source VM if the create
     /// stops before reopening the source (`commands::snapshot_guard`)
     #[command(hide = true)]
@@ -2148,6 +2155,18 @@ pub struct SnapshotExportArgs {
     /// this the archive goes to stdout, which must not be a terminal.
     #[arg(long, value_name = "FILE")]
     pub output: Option<std::path::PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotCheckArgs {
+    /// The snapshot's config.json, or - for stdin
+    #[arg(long, value_name = "FILE")]
+    pub config: std::path::PathBuf,
+
+    /// Also fail unless the version of the snapshot's Firecracker names FEATURE after
+    /// `+fcvm.` (for example block-queues). May be repeated.
+    #[arg(long, value_name = "FEATURE")]
+    pub require_vmm_feature: Vec<String>,
 }
 
 #[derive(Args, Debug)]
