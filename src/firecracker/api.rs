@@ -7,6 +7,7 @@ use hyperlocal::{UnixClientExt, Uri as UnixUri};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
+use tracing::warn;
 
 use super::config::BalloonDevice;
 
@@ -71,21 +72,27 @@ impl FirecrackerClient {
         }
         let req = req.body(Full::new(Bytes::from(json.unwrap_or_default())))?;
 
-        tokio::time::timeout(self.request_timeout, async {
+        let reply = tokio::time::timeout(self.request_timeout, async {
             let resp = self.client.request(req).await?;
             let status = resp.status();
             let body = resp.into_body().collect().await?.to_bytes();
             anyhow::Ok((status, body))
         })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Firecracker API {} {} timed out after {:?}",
-                method,
-                path,
-                self.request_timeout
-            )
-        })?
+        .await;
+        match reply {
+            Ok(reply) => reply,
+            Err(_) => {
+                for thread in super::threads::behind(&self.socket_path).await {
+                    warn!("Firecracker gave no answer to {method} {path}: {thread}");
+                }
+                anyhow::bail!(
+                    "Firecracker API {} {} timed out after {:?}",
+                    method,
+                    path,
+                    self.request_timeout
+                )
+            }
+        }
     }
 
     /// Send a JSON body. Firecracker answers 204 (or 200) when it accepts one.
