@@ -1705,7 +1705,10 @@ pages out of a diff. A diff starts from a clone or copy of the parent's `memory.
 which on btrfs shares the parent's extents, so a child keeps its parent's holes.
 
 **A snapshot of a restored VM**: a VM that was itself restored from a snapshot is saved as a diff, written in
-place when the store allows it:
+place when the store allows it. The VM's state names that snapshot and its `generation_id`. The VM is saved as a full
+snapshot instead when that snapshot is gone, when the snapshot of that name now has another id (another VM was saved
+under the name, or it was deleted and made again, and its memory is not the VM's), and when the state has no id (an
+older fcvm started the VM): `parent_generation_matches`, `src/commands/common.rs`. The two ways to write a diff:
 
 - **In place.** Before the pause, fcvm clones the parent's `memory.bin` into the new snapshot with FICLONE
   (`clone_base_for_in_place_diff`, `src/commands/common.rs`), and Firecracker writes the dirty pages into that clone:

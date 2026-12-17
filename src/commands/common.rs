@@ -8564,6 +8564,34 @@ impl SnapshotBoundaryTimes {
     }
 }
 
+/// Whether the snapshot in `dir` still is the one a VM recorded as its parent, `recorded`.
+///
+/// A VM records its parent by name, and a create of another VM can replace the snapshot of that
+/// name. What this VM did not change since its own parent is not in the new file, which holds
+/// another guest's memory. The caller holds the parent's generation lock, so the answer stays
+/// true for the whole create.
+pub(crate) fn parent_generation_matches(dir: &Path, recorded: Option<uuid::Uuid>) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Generation {
+        generation_id: uuid::Uuid,
+    }
+    let installed = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Generation>(&json).ok())
+        .map(|config| config.generation_id);
+    let matches = installed.is_some() && installed == recorded;
+    if !matches {
+        info!(
+            parent = %dir.display(),
+            ?installed,
+            ?recorded,
+            "the VM's parent snapshot was replaced or removed, or the VM's state does not say \
+             which one it was; saving the VM without a parent"
+        );
+    }
+    matches
+}
+
 /// Whether a parent's `memory.bin` can be a diff's base: it exists and is the store's own
 /// file. A memory file `--memory-dir` put elsewhere (a link) is not: the diff could not share
 /// its extents, and merging onto a copy of it would need the whole memory's space on the
@@ -13557,6 +13585,27 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "Resource::LinkedMemory {",
                 "crate::reclaim::forget(",
             ],
+        );
+    }
+
+    /// Only the generation the VM recorded is its parent, not another one of the same name.
+    #[test]
+    fn a_replaced_parent_is_not_the_vms_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let install = |generation: uuid::Uuid| {
+            let config = serde_json::json!({ "name": "t", "generation_id": generation });
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        };
+        assert!(!parent_generation_matches(dir.path(), None), "no snapshot");
+        assert!(!parent_generation_matches(dir.path(), Some(own)), "removed");
+        install(own);
+        assert!(parent_generation_matches(dir.path(), Some(own)));
+        assert!(!parent_generation_matches(dir.path(), None), "not recorded");
+        install(other);
+        assert!(
+            !parent_generation_matches(dir.path(), Some(own)),
+            "replaced"
         );
     }
 
