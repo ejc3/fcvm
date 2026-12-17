@@ -4866,6 +4866,22 @@ fn zero_pages_in(
     Ok(zero)
 }
 
+/// Whether a replay that mapped `mapped` pages at filled holes kept to the `recorded` ones. Fewer is
+/// no failure: replay does not map a page that the guest faulted in before replay reached it, nor
+/// one that the host has swapped out.
+fn mapped_only_recorded_holes(mapped: Option<u64>, recorded: u64) -> bool {
+    mapped.is_some_and(|mapped| mapped <= recorded)
+}
+
+#[test]
+fn a_replay_may_map_fewer_holes_than_the_recording_names() {
+    assert!(mapped_only_recorded_holes(Some(512), 512));
+    assert!(mapped_only_recorded_holes(Some(510), 512));
+    assert!(!mapped_only_recorded_holes(Some(513), 512));
+    assert!(!mapped_only_recorded_holes(Some(1), 0));
+    assert!(!mapped_only_recorded_holes(None, 0));
+}
+
 /// Prefetched page count for one exact clone. A serve log can contain entries for several
 /// clones, so callers must never infer clone identity from log ordering.
 fn prefetched_pages_for_vm(prefetched: &[(String, u64)], vm_id: &str) -> Option<u64> {
@@ -5410,21 +5426,22 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
         // pages it is that page, and clone 1's recording holds no hole. With large shmem pages
         // (`transparent_hugepage/shmem_enabled` other than `never`) it is up to 2 MiB, and
         // clone 1's later touch of a page filled that way is a MINOR fault, which it records.
-        // So on every host clone 2's replay maps exactly the holes the recording names. Clone
-        // 2's touches of filled holes are MINOR faults, which it records, so once its faults
-        // are merged the next clone's replay asks the memfd about them and maps them.
+        // So clone 2's replay maps no hole but those the recording names. Clone 2's touches of
+        // filled holes are MINOR faults, which it records, so once its faults are merged the next
+        // clone's replay asks the memfd about them and maps them: clone B below must map some.
         let minor = uffd_mode == "minor";
         if minor {
             let replay_filled = filled_holes_by_vm(&log)
                 .into_iter()
                 .find_map(|(vm, pages)| (vm == *replay_vm_id).then_some(pages));
             anyhow::ensure!(
-                replay_filled == Some(recorded_holes),
-                "clone 1's recording names {recorded_holes} holes of the memory image, all of \
-                 them filled by clone 1, yet clone 2's replay reported \
-                 filled_holes_mapped={replay_filled:?}"
+                mapped_only_recorded_holes(replay_filled, recorded_holes),
+                "clone 1's recording names {recorded_holes} holes of the memory image, yet clone \
+                 2's replay reported filled_holes_mapped={replay_filled:?}"
             );
-            println!("  ✓ clone 2's replay mapped the {recorded_holes} recorded holes");
+            println!(
+                "  ✓ clone 2's replay mapped {replay_filled:?} of the {recorded_holes} recorded holes"
+            );
             serve_log_until(&serve_log, 60, "clone 2's faults to be merged", |log| {
                 log.lines().any(|line| {
                     line.contains("merged this clone's faults into the snapshot's working set")
