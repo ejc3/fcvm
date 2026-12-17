@@ -1409,6 +1409,22 @@ test("three tabs, two places: the third says why it is dark, and one press moves
   }
 });
 
+test("tabs opened together for the first time agree on the browser's id", async ({ browser }) => {
+  const context = await browser.newContext();
+  try {
+    const pages = await Promise.all(Array.from({ length: 6 }, () => context.newPage()));
+    await Promise.all(pages.map((p) => p.goto("/?mode=minecraft&debug=1")));
+    const ids = await Promise.all(pages.map(async (p) => {
+      await p.waitForFunction(() => window.__minecraft?.client.getState().connection === "open");
+      return p.evaluate(() => window.__minecraft!.client.browser);
+    }));
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(new Set(ids).size).toBe(1);
+  } finally {
+    await context.close();
+  }
+});
+
 test("a hidden tab gives its place back, and the tab that waits for it starts by itself", async ({ context }) => {
   await admin("/mock/seats", { seats: 1 });
   try {
@@ -1430,6 +1446,8 @@ test("a hidden tab gives its place back, and the tab that waits for it starts by
     await show(false);
     await expect.poll(() => worlds(second), { timeout: 20_000 }).toBe(SLOTS.length);
     await expect(second.getByTestId("no-video")).toHaveCount(0);
+    // the hidden tab's streams close with its place, not once it has been hidden for 45 s
+    await expect.poll(() => worlds(first), { timeout: 5_000 }).toBe(0);
   } finally {
     await admin("/mock/seats", { seats: null });
   }

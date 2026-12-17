@@ -657,8 +657,10 @@ export class MockCoordinator {
         this.markDirty();
         if (this.seats !== null) {
           // The mock gives a hidden page's seat back at once; the coordinator holds it for 60 s.
+          const had = client.seat !== null;
           if (!client.visible) client.seat = null;
           this.seatWaiting();
+          if (had && !client.visible && this.seated().length >= this.seats) this.sendTo(client, { type: "pause" });
         }
       } else if (m["type"] === "take_seat") {
         if (this.seats !== null) this.takeSeat(client);

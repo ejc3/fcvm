@@ -10561,7 +10561,8 @@ async fn take_seat_moves_a_seat_between_tabs_of_one_browser_only() {
 }
 
 /// Switching between two tabs of one browser with every place held: the tab on screen has the
-/// live video, whichever of the two messages (one shown, one hidden) comes first.
+/// live video, whichever of the two messages (one shown, one hidden) comes first, and the hidden
+/// one is told at once to close its streams, which its seat no longer covers.
 #[tokio::test]
 async fn the_live_video_follows_the_visible_tab_of_a_browser() {
     let (url, gate) = with_seats(1, Duration::from_secs(60)).await;
@@ -10571,6 +10572,9 @@ async fn the_live_video_follows_the_visible_tab_of_a_browser() {
     assert_eq!(b.message("admission").await["locked"], true);
     a.visible(false).await;
     b.next_admission(|m| m["locked"] == false).await;
+    tokio::time::timeout(Duration::from_secs(10), a.message("pause"))
+        .await
+        .expect("the hidden tab is told to close its streams within 10 s");
     // Back to the first tab, and its message is the first to arrive.
     a.visible(true).await;
     a.next_admission(|m| m["locked"] == true).await;

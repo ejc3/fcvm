@@ -574,9 +574,7 @@ fn change_place(
     let Some(msg) = gate.update(&mut place, change, viewer, who, origin, now_ms(), now) else {
         return Ok(());
     };
-    direct.try_send(ServerMsg::Admission(msg)).map_err(|_| {
-        place.told = None;
-    })
+    direct.try_send(msg).map_err(|_| place.unsent())
 }
 
 async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {

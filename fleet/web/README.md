@@ -305,7 +305,7 @@ tab takes one again when it is shown.
 **No live video.** Phones, Windows and Minecraft have no broadcast to fall back on. A page
 there without a place for live video (`fleet/PROTOCOL.md`, `admission`) shows one card over
 the dark stage: why, and either "Watch here instead", which moves the live video from another
-tab of the same browser (the tabs share a random id in localStorage), or that it starts by
+tab of the same browser (the tabs share a random id in IndexedDB), or that it starts by
 itself once there is room.
 
 **Accessibility.** Text is 14 px or larger at 4.5:1 or better against what is behind it

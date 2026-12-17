@@ -246,9 +246,18 @@ describe("frame URLs and the direct token", () => {
     expect(open.indexOf("ws.send(admitMessage(this.admit))")).toBeLessThan(open.indexOf("this.syncHeight()"));
     const client = readFileSync(new URL("../../app/_wall/wall-client.ts", import.meta.url), "utf8");
     const live = client.slice(client.indexOf("const ws = new WebSocket(this.url);"));
-    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened, browserId(), this.waits))")).toBeGreaterThan(0);
-    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened, browserId(), this.waits))")).toBeLessThan(live.indexOf("ws.send(", live.indexOf("seatMessage") + 1));
+    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits))")).toBeGreaterThan(0);
+    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits))")).toBeLessThan(live.indexOf("ws.send(", live.indexOf("seatMessage") + 1));
     expect(client).not.toContain("seat=");
+  });
+
+  it("makes the browser's id in the one step IndexedDB runs once for all tabs", () => {
+    // Two tabs opened together: a read and then a write (localStorage) gave each its own id.
+    const client = readFileSync(new URL("../../app/_wall/wall-client.ts", import.meta.url), "utf8");
+    const body = client.slice(client.indexOf("function browserId("), client.indexOf("\n}\n", client.indexOf("function browserId(")));
+    expect(body.match(/newId\(\)/g)).toHaveLength(1);
+    expect(body).toMatch(/onupgradeneeded = \(\) => [^;]*newId\(\)/);
+    expect(body).not.toContain("localStorage");
   });
 
   it("sends the seat ticket as the first /live message, and whether the page connected before", () => {

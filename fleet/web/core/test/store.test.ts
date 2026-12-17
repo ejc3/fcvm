@@ -440,6 +440,19 @@ describe("a hidden tab", () => {
   });
 });
 
+describe("pause", () => {
+  it("closes a hidden tab's streams at once and until it is shown; a tab on screen keeps them", () => {
+    const paused = (s: ClientState) => reduce(s, { type: "message", text: JSON.stringify({ type: "pause" }), at: EPOCH });
+    const shown = feed(initialState(), snapshotText(1, fleet()));
+    expect(paused(shown).ui.suspended).toBe(false);
+    const hidden = paused(reduce(shown, { type: "ui", patch: { hiddenSince: EPOCH } }));
+    expect(hidden.ui.suspended).toBe(true);
+    // the page's own check, a moment later, does not open them again
+    expect(streamsSuspended(hidden.ui.hiddenSince, EPOCH + 1000)).toBe(true);
+    expect(hidden.protocolErrors).toBe(0);
+  });
+});
+
 describe("admission", () => {
   it("keeps the coordinator's admission: a seat with its token, or the broadcast alone", () => {
     let s = feed(initialState(), snapshotText(1, fleet()));

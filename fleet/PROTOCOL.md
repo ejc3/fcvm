@@ -79,7 +79,7 @@ first message with a ticket or `returning` true is a reconnect, not an arrival
 (`fleet.power`); the viewer joins once the first message is read. The coordinator waits up to 2 s for
 that first message; any other first message is admitted without a ticket and handled as
 usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything else counts as
-none) that every tab of one browser reads from its localStorage; it says which seats are one
+none) that every tab of one browser reads from its storage; it says which seats are one
 person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
 broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
 as there is room, without a reload.
@@ -87,7 +87,8 @@ as there is room, without a reload.
 A seat is given up in three ways. A page that reports `visibility` false gives its seat back as
 a closed one does: it is held for the page for 60 s, then anyone's, and the page is admitted
 again when it reports true. A seat no visible page holds goes at once to a page of the same
-`browser` that would otherwise be late. And `{"type": "take_seat"}` ("Watch here instead" on the
+`browser` that would otherwise be late, and the hidden page, which may still be streaming, gets
+`{"type": "pause"}`: it closes its direct streams at once. And `{"type": "take_seat"}` ("Watch here instead" on the
 page) seats this connection: a free seat, or the one its `browser` has held longest in another
 tab, whose page gets an `admission` with `reason` "You moved the live video to another tab." A
 seat of another browser is never moved, whatever its address.

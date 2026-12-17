@@ -528,7 +528,7 @@ browser: IVS web player; the overlay drawn from the state in effect at the shown
   person of an office. A seat streams once from every tile, so 50 are 50 of the 500 viewers a
   tile was measured to serve, and it takes ten addresses to fill the fleet.
 - **"Watch here instead"** moves a seat between two tabs of one browser. The tabs are known to
-  be one person's by a random id in the browser's localStorage, never by the address.
+  be one person's by a random id in the browser's storage, never by the address.
 - **Every viewer has a broadcast toggle.** A seated viewer may switch to the broadcast and
   back; switching does not give up the seat.
 - **A late viewer**, one that connects while all N seats are held, is admitted to the

@@ -112,6 +112,9 @@ pub enum ServerMsg {
     /// mode"): after the hello, again with fresh tokens before they expire, and to a late
     /// viewer whenever a seat frees or fills.
     Admission(Admission),
+    /// To a hidden page whose seat another tab of its browser now holds: close the direct
+    /// streams now rather than once it has been hidden for long.
+    Pause {},
 }
 
 /// A connection's admission: a seat (direct streams, and the broadcast if the viewer

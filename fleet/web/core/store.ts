@@ -541,6 +541,10 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
           const verified = s.turnstile.verified || (s.turnstile.sitekey !== null && !admission.verify);
           return { ...s, admission, turnstile: verified === s.turnstile.verified ? s.turnstile : { ...s.turnstile, verified, verifying: false, error: null } };
         }
+        case "pause":
+          // Hidden since long ago, so the page's own check keeps the streams closed until it is
+          // shown. A page shown meanwhile is being admitted again.
+          return s.ui.hiddenSince === null ? s : { ...s, ui: { ...s.ui, hiddenSince: 0, suspended: true } };
         case "verified":
           return {
             ...s,

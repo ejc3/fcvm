@@ -18,6 +18,7 @@
 //!   playback key pair.
 
 use anyhow::{bail, Context, Result};
+use fleet_core::protocol::ServerMsg;
 use ring::signature::{EcdsaKeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -345,6 +346,7 @@ impl Seats {
         // Nobody watches it: the tab that held it is hidden or closed.
         if let Some(t) = held.own_idle(who.browser) {
             held.seats.remove(&t);
+            held.ring(who.browser);
             return held.seat(who, now);
         }
         Admitted::Late
@@ -489,13 +491,14 @@ impl Seats {
 pub struct Place {
     pub admitted: Admitted,
     visible: bool,
-    /// Its page is hidden and its seat given back: held for the grace, then anyone's.
-    resting: bool,
+    /// When its page was hidden and its seat given back: held for the grace, then anyone's.
+    resting: Option<Instant>,
+    /// The hidden page was told to close its streams: another tab has the seat.
+    paused: bool,
     /// Its page has no broadcast to show instead: it is seated as soon as there is room.
     waits: bool,
     told_at: Instant,
-    /// None when the last message could not be queued: the next look sends it again.
-    pub told: Option<(Option<String>, bool, bool)>,
+    told: Option<(Option<String>, bool, bool)>,
 }
 
 /// What happened to a [`Place`].
@@ -517,7 +520,8 @@ impl Place {
         Place {
             admitted,
             visible: true,
-            resting: false,
+            resting: None,
+            paused: false,
             waits,
             told_at: now,
             told: None,
@@ -525,10 +529,27 @@ impl Place {
     }
 
     fn rest(&mut self, seats: &Seats, now: Instant) {
-        if let (Admitted::Seat { ticket }, false) = (&self.admitted, self.resting) {
+        if let (Admitted::Seat { ticket }, None) = (&self.admitted, self.resting) {
             seats.release(ticket, now);
-            self.resting = true;
+            self.resting = Some(now);
         }
+    }
+
+    /// The hidden page may still stream (it stops within the grace), and its seat is another
+    /// tab's already.
+    fn seat_taken_while_hidden(&self, seats: &Seats, now: Instant) -> bool {
+        match (&self.admitted, self.resting) {
+            (Admitted::Seat { ticket }, Some(since)) => {
+                !self.paused && now.duration_since(since) < seats.grace && !seats.holds(ticket, now)
+            }
+            _ => false,
+        }
+    }
+
+    /// The last message could not be queued: the next change sends it again.
+    pub fn unsent(&mut self) {
+        self.told = None;
+        self.paused = false;
     }
 
     fn apply(&mut self, seats: &Seats, who: Who, change: Change, now: Instant) {
@@ -540,10 +561,11 @@ impl Place {
                 self.admitted = seats.admit(None, who, now);
             }
             (Admitted::Unverified, _) => {}
-            (Admitted::Seat { ticket }, _) if self.resting => {
+            (Admitted::Seat { ticket }, _) if self.resting.is_some() => {
                 if self.visible {
                     self.admitted = seats.admit(Some(ticket), who, now);
-                    self.resting = false;
+                    self.resting = None;
+                    self.paused = false;
                 }
             }
             (Admitted::Seat { ticket }, _) => {
@@ -681,7 +703,8 @@ impl Gate {
     }
 
     /// Bring `place` up to date with `change`: the message its page must get now, if any. A
-    /// hidden page that gave its seat back is told nothing until it is shown.
+    /// hidden page that gave its seat back hears nothing until it is shown, except to close its
+    /// streams when another tab of its browser has the seat before they would have closed.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
@@ -692,19 +715,22 @@ impl Gate {
         origin: Option<&str>,
         now_ms: u64,
         now: Instant,
-    ) -> Option<fleet_core::protocol::Admission> {
+    ) -> Option<ServerMsg> {
         let before = place.admitted.clone();
         place.apply(&self.seats, who, change, now);
         let asked = matches!(change, Change::Asked | Change::Take | Change::Verified);
-        if place.resting && !asked {
-            return None;
+        if place.resting.is_some() && !asked {
+            let taken = place.seat_taken_while_hidden(&self.seats, now);
+            place.paused |= taken;
+            return taken.then_some(ServerMsg::Pause {});
         }
         let due = now.duration_since(place.told_at) >= DIRECT_REFRESH;
         let news = asked
             || place.told.is_none()
             || place.admitted != before
             || (place.admitted.late() && place.told != Some(self.says(&place.admitted, who, now)));
-        (due || news).then(|| self.tell(place, viewer, who, origin, now_ms, now))
+        (due || news)
+            .then(|| ServerMsg::Admission(self.tell(place, viewer, who, origin, now_ms, now)))
     }
 
     /// The admission message for `place` as it is, noted as told.

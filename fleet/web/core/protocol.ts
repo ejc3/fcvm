@@ -873,7 +873,12 @@ export interface ErrorMsg {
   reason: string;
 }
 
-export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | MinecraftStatusMsg;
+/** To a hidden page whose seat another tab of its browser now holds: close the direct streams. */
+export interface PauseMsg {
+  type: "pause";
+}
+
+export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMsg | VerifiedMsg | ClaimMsg | AdmissionMsg | PauseMsg | MinecraftStatusMsg;
 
 export const DEFAULT_IMAGE_ASPECT = 16 / 9;
 
@@ -1731,6 +1736,8 @@ export function parseServerMsg(text: string): ServerMsg {
       return { type: "claim", claim: parseClaim(obj(v, "claim", "claim")) };
     case "admission":
       return parseAdmission(v);
+    case "pause":
+      return { type: "pause" };
     case "receipt": {
       const r: ReceiptMsg = {
         type: "receipt",

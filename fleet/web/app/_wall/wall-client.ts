@@ -66,23 +66,34 @@ function saveSeat(seat: string | null): void {
   }
 }
 
-/**
- * A random id every tab of this browser reads from localStorage, made on first use. With it the
- * coordinator moves the live video between two tabs of one person, and never takes it from
- * someone else behind the same address. Null without storage: nothing can be moved.
- */
-const BROWSER_KEY = "fleet-wall.browser";
+/** How long the page waits for the browser's id before it connects without one. */
+const BROWSER_ID_WAIT_MS = 1_000;
 
-function browserId(): string | null {
-  try {
-    const kept = window.localStorage.getItem(BROWSER_KEY);
-    if (kept !== null) return kept;
-    window.localStorage.setItem(BROWSER_KEY, newId());
-    // Read back, and read again at every connect: another tab may have stored its own meanwhile.
-    return window.localStorage.getItem(BROWSER_KEY);
-  } catch {
-    return null;
-  }
+/**
+ * A random id every tab of this browser reads. With it the coordinator moves the live video
+ * between two tabs of one person, and never takes it from someone else behind the same address.
+ * It is made where the database is, in the upgrade that IndexedDB runs once for all tabs: with
+ * localStorage, two tabs opened together could each make their own. Null without storage:
+ * nothing can be moved.
+ */
+function browserId(): Promise<string | null> {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(null), BROWSER_ID_WAIT_MS);
+    try {
+      const open = window.indexedDB.open("fleet-wall", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("browser").put(newId(), "id");
+      open.onerror = () => resolve(null);
+      open.onsuccess = () => {
+        const db = open.result;
+        const get = db.transaction("browser").objectStore("browser").get("id");
+        get.onsuccess = () => resolve(typeof get.result === "string" ? get.result : null);
+        get.onerror = () => resolve(null);
+        db.close();
+      };
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 /**
@@ -116,6 +127,10 @@ export class WallClient {
   /** A socket of this page has opened before: the next one is a reconnect, not a new viewer. */
   private opened = false;
   private stopped = false;
+  /** Counts start(): only the latest one connects. */
+  private starts = 0;
+  /** This browser's id, the same in every tab (browserId); set before the first connect. */
+  browser: string | null = null;
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private noticeTimer: ReturnType<typeof setInterval> | null = null;
@@ -236,7 +251,12 @@ export class WallClient {
 
   start(): void {
     this.stopped = false;
-    this.connect();
+    const start = ++this.starts;
+    void browserId().then((id) => {
+      if (this.stopped || start !== this.starts) return;
+      this.browser = id;
+      this.connect();
+    });
     this.noticeTimer = setInterval(() => this.dispatch({ type: "notice-expired", before: now() - NOTICE_MS }), 1000);
   }
 
@@ -411,7 +431,7 @@ export class WallClient {
       this.attempt = 0;
       this.live = { index: this.live.index, failedInRow: 0 };
       this.dispatch({ type: "socket", status: "open", at: now() });
-      ws.send(seatMessage(savedSeat(), this.opened, browserId(), this.waits));
+      ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits));
       this.opened = true;
       ws.send(this.visibilityText());
       for (const intent of intentsToResend(this.state)) ws.send(JSON.stringify(intent));
