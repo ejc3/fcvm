@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 
 use super::memory_runs::{MemoryRuns, MEMORY_RUNS_FILE};
-use super::snapshot::SNAPSHOT_MEMORY_FILE;
+use super::snapshot::{snapshot_disk_dir, SNAPSHOT_MEMORY_FILE};
 use super::snapshot_archive::{
     parse_entry_name, parse_manifest, ArchiveEntry, ArchiveManifest, EntryData, EntryName, Trailer,
     ARCHIVE_VERSION, CHUNK, MANIFEST_NAME, TRAILER_NAME,
@@ -123,6 +123,34 @@ impl UnpackedArchive {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         self.entries.remove(0);
         Ok(bytes)
+    }
+
+    /// Whether another process is still filling one of the files. That can be one of the snapshot's
+    /// disks or a storage image: every reader of those asks (`crate::storage::arrival`).
+    pub fn has_arriving(&self) -> Result<bool> {
+        let mut arriving = false;
+        for (entry, path) in self.files() {
+            if !crate::storage::arrival::is_incomplete(&path)? {
+                continue;
+            }
+            let may = match &entry.name {
+                EntryName::Snapshot(name) => {
+                    name.parent() == Some(&snapshot_disk_dir(Path::new("")))
+                }
+                EntryName::External(index) => {
+                    self.manifest.externals.get(*index).is_some_and(|external| {
+                        crate::utils::is_overlay_storage_image(&external.path)
+                    })
+                }
+            };
+            ensure!(
+                may,
+                "{} is still arriving, and only a snapshot's disks and a storage image may",
+                path.display()
+            );
+            arriving = true;
+        }
+        Ok(arriving)
     }
 
     /// Every file and where it is.

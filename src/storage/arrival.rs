@@ -9,11 +9,14 @@
 //!
 //! - a clone takes the file and its table (a copy would lack what arrives later);
 //! - nothing reads it whole, to hash or to sync it;
-//! - a VM on it is not snapshotted;
+//! - a VM on it is not snapshotted, its snapshot is not exported, and no VM boots on it without
+//!   a memory image ([`ensure_whole`]);
+//! - it is one of a snapshot's disks or a storage image, no other file;
 //! - an image disk in this state counts as one that this host does not have: whoever filled it
 //!   may be gone. It is replaced under the lock of its image, and a restore holds that lock from
 //!   its check of the disk until the VMM has it open.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -28,6 +31,12 @@ pub fn table_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Whether `path` is where the table of a file belongs.
+pub fn is_table(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "arriving")
+}
+
 /// Whether the file at `path` lacks pieces.
 pub fn is_incomplete(path: &Path) -> Result<bool> {
     let table = table_of(path);
@@ -40,6 +49,59 @@ pub fn is_incomplete(path: &Path) -> Result<bool> {
         .chunks(4)
         .skip(1)
         .any(|word| word != PRESENT.to_ne_bytes()))
+}
+
+/// Whether the file at `path` is there and has all its pieces. It stays so: only a file that
+/// lacks pieces is replaced.
+pub fn is_whole(path: &Path) -> Result<bool> {
+    is_whole_with(path, is_incomplete)
+}
+
+/// [`is_whole`] with the look at the table passed in, for the test.
+fn is_whole_with(path: &Path, is_incomplete: impl Fn(&Path) -> Result<bool>) -> Result<bool> {
+    // A replacement removes the file, then its table, and then links another file. So where the
+    // same file is there before and after the look, the table was its own.
+    let inode = || std::fs::metadata(path).ok().map(|found| found.ino());
+    let before = inode();
+    Ok(before.is_some() && !is_incomplete(path)? && inode() == before)
+}
+
+/// Refuse to `act` on the disk at `path` while it lacks pieces: whoever copies it, reads it as a
+/// whole or gives it to a VMM that was not asked whether it waits gets zeros for them.
+pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
+    if is_whole(path)? {
+        return Ok(());
+    }
+    std::fs::metadata(path).with_context(|| format!("looking for the disk {}", path.display()))?;
+    anyhow::bail!(
+        "the disk {} is still arriving from the archive its snapshot came in; {act} once it is \
+         whole",
+        path.display()
+    )
+}
+
+/// The files in `dir` that lack pieces: a snapshot's disks, or a VM's.
+pub fn incomplete_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let context = || format!("reading {}", dir.display());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(context)? {
+        let table = entry.with_context(context)?.path();
+        if is_table(&table) {
+            let file = table.with_extension("");
+            if is_incomplete(&file)? {
+                found.push(file);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// [`ensure_whole`] for every file in `dir`.
+pub fn ensure_all_whole(dir: &Path, act: &str) -> Result<()> {
+    incomplete_in(dir)?
+        .iter()
+        .try_for_each(|file| ensure_whole(file, act))
 }
 
 /// Take the arriving file at `from` to `to`, a path of the caller's own, and its table after
@@ -153,6 +215,29 @@ mod tests {
         assert_eq!(tried.get(), 2);
         assert!(to.exists() && table_of(&to).exists());
         assert!(!second.exists() && !table_of(&second).exists());
+    }
+
+    #[test]
+    fn one_disk_that_lacks_pieces_makes_its_directory_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, small) = (
+            dir.path().join("disk.raw"),
+            dir.path().join("disk-dir-0.raw"),
+        );
+        for disk in [&root, &small] {
+            std::fs::write(disk, "disk").unwrap();
+        }
+        let table = |state: u32| [4u32 << 20, state].map(u32::to_ne_bytes).concat();
+        std::fs::write(table_of(&root), table(PRESENT)).unwrap();
+        ensure_all_whole(dir.path(), "copy them").unwrap();
+        std::fs::write(table_of(&small), table(0)).unwrap();
+        assert_eq!(
+            incomplete_in(dir.path()).unwrap(),
+            std::slice::from_ref(&small)
+        );
+        let refused = ensure_all_whole(dir.path(), "copy them").unwrap_err();
+        assert!(refused.to_string().contains("disk-dir-0.raw"), "{refused}");
+        incomplete_in(&dir.path().join("none")).unwrap_err();
     }
 
     #[test]
