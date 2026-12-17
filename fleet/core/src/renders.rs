@@ -144,6 +144,11 @@ pub struct Search {
     /// The last back-off; none before the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backed_off: Option<BackOff>,
+    /// While `holding`: when the hold ends and the side probes the level above (Unix ms). A hold
+    /// starts at a back-off and again after a probe that held, so it is not always timed from
+    /// `backed_off.at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<u64>,
     /// The highest level that held without a spike; none before a side has found one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,

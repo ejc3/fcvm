@@ -1803,10 +1803,13 @@ Messages are JSON text frames, each an object with a `type`. Either end ignores 
 not know and fields it does not know. Host to viewer:
 
 - `hello`, once, first. `pages` is the roster in the wall's order, the same as
-  `state.renders.pages`; `shot` is the path template of an image.
+  `state.renders.pages`; `shot` is the path template of an image; `at` is when it was sent
+  (Unix ms, the host's clock). The host sends a new connection the latest report and renders it
+  has kept, whatever their age, so a viewer that has kept none reads one made well before `at`
+  as kept, not news (`KEPT_BEFORE_HELLO_MS` in `fleet/web/core/pages-frames.ts`).
 
   ```json
-  {"type":"hello","v":1,"pages":[{"id":"example.com","url":"https://example.com/"}],"sides":["fcvm","kitesurf"],"shot":"/shot/{side}/{page}/{sha256}.jpg"}
+  {"type":"hello","v":1,"at":1795623530000,"pages":[{"id":"example.com","url":"https://example.com/"}],"sides":["fcvm","kitesurf"],"shot":"/shot/{side}/{page}/{sha256}.jpg"}
   ```
 
 - `render`, one per completed render this connection is sent. `seq` counts the side's renders;
@@ -2103,6 +2106,7 @@ A `/health` reply carrying `error` (the renderer failed) fails the relaunch at o
  "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames", "serving": true,
  "sides": {"fcvm": {"search": {"in_flight": 16, "phase": "holding", "limit": 16,
      "backed_off": {"from": 18, "cause": "render_time", "ratio": 1.3, "at": 1795559990000},
+     "hold_until": 1795560290000,
      "curve": [{"in_flight": 1, "renders_per_s": 1.9, "render_ms": 300.0}]},
    "renders_per_s": 23.0, "render_ms": 360.0, "cpus_busy": 32.5, "cpu_ms_per_render": 1400.0,
    "done": 500, "failed": 0, "since": 1795559000000, "setup": {"vcpus": "4"}}},
@@ -2158,7 +2162,9 @@ coordinator built before the field ignores it.
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
   now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;
   `backed_off`, the last step back (`from`, `cause` one of `render_time`, `cpu_pressure`,
-  `failed`, with the `ratio` or `pressure` measured there); `limit`, the highest level that
+  `failed`, with the `ratio` or `pressure` measured there); `hold_until`, while `holding`,
+  when the hold ends and the side probes the level above (Unix ms; a hold starts at a back-off
+  and again after a probe that held); `limit`, the highest level that
   held, absent before a side has found one; `curve`, what each level last measured. The rest
   is over the host's window: `renders_per_s`, `render_ms` (the mean over the pages of each
   page's median render time, as in a `curve` point), `cpus_busy` of the side's set, the mean `cpu_ms_per_render`, `done` and `failed` since `since`, and for

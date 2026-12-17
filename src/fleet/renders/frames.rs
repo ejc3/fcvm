@@ -135,7 +135,8 @@ struct Board {
 
 pub struct Frames {
     pages: Vec<RendersPage>,
-    hello: String,
+    /// The hello without its `at`, which each connection's carries (when it was sent).
+    hello: serde_json::Value,
     store: PathBuf,
     limits: Limits,
     board: Mutex<Board>,
@@ -191,8 +192,7 @@ impl Frames {
     pub fn new(pages: Vec<RendersPage>, store: PathBuf, limits: Limits) -> Arc<Frames> {
         let hello = json!({
             "type": "hello", "v": VERSION, "pages": pages, "sides": SIDES, "shot": SHOT_TEMPLATE,
-        })
-        .to_string();
+        });
         let tiles = SIDES.len() * pages.len();
         Arc::new(Frames {
             pages,
@@ -214,6 +214,14 @@ impl Frames {
         let s = SIDES.iter().position(|x| *x == side)?;
         let p = self.pages.iter().position(|x| x.id == page)?;
         Some(s * self.pages.len() + p)
+    }
+
+    /// The hello a connection is sent: the roster and `at`, the host's clock now (Unix ms), so
+    /// a viewer can tell the report and renders the host kept from news.
+    fn hello_now(&self) -> String {
+        let mut hello = self.hello.clone();
+        hello["at"] = json!(crate::fleet::now_ms());
+        hello.to_string()
     }
 
     /// Take one line of the feed. Never waits: the board is replaced under its lock and every
@@ -424,7 +432,7 @@ async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
 /// and is not whole within [`wire::MESSAGE_DEADLINE`] ends it.
 pub async fn viewer<S: ViewerSocket>(mut socket: S, frames: Arc<Frames>, reads: Option<Reads>) {
     let mut changed = frames.changed.subscribe();
-    if !send(&mut socket, &frames.hello).await {
+    if !send(&mut socket, &frames.hello_now()).await {
         return;
     }
     // The tile's count of the last render sent; a tile's latest at connect is sent with
@@ -887,10 +895,17 @@ pub(crate) mod tests {
             }
         }
         let addr = serve(&frames).await;
+        let before = crate::fleet::now_ms();
         let mut ws = connect(addr, None, None).await.unwrap();
         let hello = next(&mut ws).await;
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["v"], 1);
+        // when this connection's hello was sent, so a viewer can tell what the host kept from
+        // news (#2160)
+        let at = hello["at"]
+            .as_u64()
+            .expect("the hello says when it was sent");
+        assert!((before..=crate::fleet::now_ms()).contains(&at), "{at}");
         assert_eq!(hello["pages"], serde_json::to_value(&p).unwrap());
         assert_eq!(hello["sides"], json!(["fcvm", "kitesurf"]));
         assert_eq!(hello["shot"], "/shot/{side}/{page}/{sha256}.jpg");

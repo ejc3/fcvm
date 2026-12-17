@@ -453,6 +453,7 @@ impl LimitSearch {
                 Phase::Holding => SearchPhase::Holding,
             },
             backed_off: self.backed_off.clone(),
+            hold_until: (self.phase == Phase::Holding).then_some(self.hold_until_ms),
             limit: self.limit,
             curve: self
                 .curve
@@ -908,6 +909,46 @@ mod tests {
         assert!(levels[300..600].iter().all(|l| *l == 6));
         assert_eq!((levels[600], levels[601]), (7, 6));
         assert_eq!(s.limit(), Some(6));
+    }
+
+    /// The report says when a hold ends: `hold_until_ms` after a back-off, and again after a
+    /// probe that held, which starts a hold of its own that `backed_off.at` does not time
+    /// (#2160). It says nothing outside a hold.
+    #[test]
+    fn the_report_says_when_each_hold_ends() {
+        let hold = params().hold_ms;
+        let mut s = LimitSearch::new(params(), 2);
+        let (mut now, mut psi) = (0, 0);
+        climb(
+            &mut s,
+            |l| if l <= 5 { 100.0 } else { 140.0 },
+            |_| 0.0,
+            &mut now,
+            &mut psi,
+        );
+        let v = s.view();
+        assert_eq!(v.phase, SearchPhase::Holding);
+        assert_eq!(v.hold_until, Some(v.backed_off.as_ref().unwrap().at + hold));
+        let f = |l: u32| if l <= 6 { 100.0 } else { 140.0 };
+        let mut probed = false;
+        for _ in 0..400 {
+            let level = s.in_flight();
+            feed(&mut s, 2, 3, f(level));
+            now += 1000;
+            s.step(now, Some(psi));
+            let v = s.view();
+            if v.phase != SearchPhase::Holding {
+                probed = true;
+                assert_eq!(v.hold_until, None, "{v:?}");
+            }
+        }
+        assert!(probed);
+        // holding at 6 after the probe to 6 held, the back-off at 5 long past
+        let v = s.view();
+        assert_eq!((v.phase, v.in_flight), (SearchPhase::Holding, 6));
+        let until = v.hold_until.unwrap();
+        assert!(until > v.backed_off.as_ref().unwrap().at + hold, "{v:?}");
+        assert!(now < until && until <= now + hold, "{until} at {now}");
     }
 
     #[test]
