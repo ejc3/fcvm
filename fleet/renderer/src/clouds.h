@@ -198,6 +198,47 @@ __device__ __forceinline__ float cloud_up_od(V3 p) {
   return cloud_density(p + u * 0.12f, false) * 0.2f + cloud_density(p + u * 0.45f, false) * 0.5f;
 }
 
+// How the march moves along a ray: coarse steps while cloud_maybe says there is no cloud, and
+// fine steps from one coarse step before the place where it says there may be.
+struct CloudWalk {
+  float s;       // where the next sample is taken
+  float start;   // the march starts here
+  float walked;  // sampled finely up to here; far below `start` while nothing was
+  float coarse;  // the coarse step
+  bool fine;
+  int empty;     // fine samples without cloud, in a row
+};
+
+HD CloudWalk cloud_walk(float start, float coarse, float jitter) {
+  return {start + jitter * coarse, start, -1e30f, coarse, false, 0};
+}
+
+HD void walk_coarse(CloudWalk& w) { w.s += w.coarse; }
+
+// There may be cloud at `s`: back up one coarse step and walk in finely, from a jittered
+// start (where the back-up stops at `start`, every pixel would start at the same distance and
+// the flat bases would show the steps). What was walked finely already is not walked again:
+// cloud_maybe is true over kilometres that hold no cloud, and a ray that covered those twice
+// used up its fine steps before it reached the cloud behind them. A ray just above the
+// horizon crosses 45 km of the layer in long coarse steps and one just below it a few km in
+// short ones, so the clouds there were cut off at the horizon.
+HD void walk_in(CloudWalk& w, float jitter) {
+  float back = w.s - w.coarse;
+  if (back < w.walked) w.s = w.walked;
+  else w.s = fmaxf(w.start, back) + jitter * clampf(0.02f * w.s, 0.06f, 0.8f);
+  w.fine = true;
+  w.empty = 0;
+}
+
+// A fine step of `ds` past a sample that was in cloud or not; after five in a row that were
+// not, coarse steps again.
+HD void walk_fine(CloudWalk& w, float ds, bool cloud) {
+  w.empty = cloud ? 0 : w.empty + 1;
+  if (w.empty > 4) w.fine = false;
+  w.s += ds;
+  w.walked = w.s;
+}
+
 __device__ __noinline__ CloudOut march_clouds(V3 o, V3 d, float tmax, int N, float jitter, bool cheap) {
   CloudOut out{v3(0.0f), 1.0f, 0.0f};
   float ho = alt_flat(o);
@@ -232,25 +273,20 @@ __device__ __noinline__ CloudOut march_clouds(V3 o, V3 d, float tmax, int N, flo
   V3 amb_top = sky_lookup(v3(0, 1, 0)) * 1.1f;
   V3 amb_bot = sky_lookup(normalize(v3(0.3f, 0.15f, 0.2f))) * 0.5f;
   float wsum = 0.0f, dsum = 0.0f;
-  float s = ta + jitter * ds_c;
-  bool fine = false;
-  int empty = 0, lit_age = 0;
+  CloudWalk w = cloud_walk(ta, ds_c, jitter);
+  int lit_age = 0;
   float od = 0.0f, odu = 0.0f;
   float ph[CLOUD_ORDERS];
   cloud_phases(c, ph);
   const float tstep = 1.0f + 0.6f * cloud_towers();
   const int max_fine = cheap ? 40 : 64;  // fine steps; coarse steps are bounded by the segment
   int nfine = 0;
-  for (int k = 0; k < N + max_fine + 2 && s < tb && nfine < max_fine; k++) {
+  for (int k = 0; k < N + max_fine + 2 && w.s < tb && nfine < max_fine; k++) {
+    const float s = w.s;
     V3 p = o + d * s;
-    if (!fine) {
-      if (!cloud_maybe(p)) { s += ds_c; continue; }
-      // entered a cloud: back up one coarse step and walk in finely, from a
-      // jittered start (where the back-up stops at ta, every pixel would
-      // start at the same distance and the flat bases would show the steps)
-      s = fmaxf(ta, s - ds_c) + jitter * clampf(0.02f * s, 0.06f, 0.8f);
-      fine = true;
-      empty = 0;
+    if (!w.fine) {
+      if (cloud_maybe(p)) walk_in(w, jitter);
+      else walk_coarse(w);
       continue;
     }
     float ds = cheap ? fmaxf(0.06f, 0.012f * s) : cP.hq ? clampf(0.015f * s, 0.12f, 0.6f) : clampf(0.02f * s, 0.12f, 0.8f);
@@ -258,12 +294,8 @@ __device__ __noinline__ CloudOut march_clouds(V3 o, V3 d, float tmax, int N, flo
     nfine++;
     float sig = cloud_density(p, !cheap && out.T > 0.15f);
     if (s > fade_start) sig *= __expf(-(s - fade_start) * (1.0f / 40.0f));
-    if (sig <= 0.0f) {
-      if (++empty > 4) fine = false;  // left the cloud
-      s += ds;
-      continue;
-    }
-    empty = 0;
+    walk_fine(w, ds, sig > 0.0f);
+    if (sig <= 0.0f) continue;
     // the light march is the expensive part; inside a cloud it changes
     // slowly, so take it on every fourth fine step
     if (lit_age++ % (cP.hq ? 2 : 4) == 0) {
@@ -295,7 +327,6 @@ __device__ __noinline__ CloudOut march_clouds(V3 o, V3 d, float tmax, int N, flo
       out.T = 0.0f;
       break;
     }
-    s += ds;
   }
   out.depth = wsum > 0.0f ? dsum / wsum : ta;
   return out;

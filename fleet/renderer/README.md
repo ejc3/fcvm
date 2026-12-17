@@ -52,7 +52,8 @@ scene is at golden hour (sun about 7 degrees up):
   two finer ones eroding the edges (billows on top, wisps below), flat bases,
   denser cores rising higher, and a soft fringe where the eroded edge thins
   out. The march takes coarse steps through empty air and steps of 2% of the
-  distance (120 to 800 m) inside clouds, from a jittered start; lit by a
+  distance (120 to 800 m) inside clouds, from a jittered start, and never
+  over what it already walked in small steps; lit by a
   four-step light march toward the sun with four scattering orders, each a
   dual-lobe Henyey-Greenstein phase (a strong forward lobe for the silver
   lining, a weak back lobe), the later orders reaching deeper so the inside of
@@ -105,6 +106,7 @@ and determinism", and "crop".
 
 ```
 src/render.cu      kernels: tables, path tracer, accumulation, tone map, NV12
+src/clouds.h       the clouds' shape and the march through them, shared by GPU and host tests
 src/world.h        terrain and noise, shared by GPU and host (host keeps the eye above ground)
 src/scene.cpp      scene JSON, camera splines and holds, tile geometry, per-frame parameters
 src/pipeline.cpp   frame clock, subscribers, per-height encoders, sample budget, /health
