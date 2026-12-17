@@ -204,10 +204,10 @@ fn thread_write_chars(pid: u32) -> Result<Vec<(u32, String, u64)>> {
     Ok(threads)
 }
 
-/// A VM's root drive is served by a worker thread of its own, not by Firecracker's VMM
-/// thread, which also serves vsock and the network: the guest writes 256 MiB to its disk and
-/// flushes it, and the bytes are written by the thread `fc_q0_rootfs` while the VMM thread
-/// writes next to nothing. With the queue on the VMM thread, that thread is the one in
+/// A VM's root drive is served by worker threads of its own, one per queue, not by
+/// Firecracker's VMM thread, which also serves vsock and the network: the guest writes 256 MiB
+/// to its disk and flushes it, and the bytes are written by the threads `fc_q0_rootfs`,
+/// `fc_q1_rootfs` and so on while the VMM thread writes next to nothing. With the queue on the VMM thread, that thread is the one in
 /// `write` for the whole write-out, and nothing else of the VM is served meanwhile.
 ///
 /// `confine` runs the same under the confined policy, whose `blk_worker` category is the
@@ -273,16 +273,24 @@ async fn a_drive_writes_on_its_worker_thread(confine: bool) -> Result<()> {
                 .with_context(|| format!("thread {tid} is gone"))?;
             Ok(is - was)
         };
-        let worker = after
+        let workers: Vec<u32> = after
             .iter()
-            .find(|(_, name, _)| name == "fc_q0_rootfs")
+            .filter(|(_, name, _)| name.starts_with("fc_q") && name.ends_with("_rootfs"))
             .map(|(tid, _, _)| *tid)
-            .with_context(|| format!("no worker thread fc_q0_rootfs: {after:?}"))?;
-        const MIB: u64 = 1 << 20;
-        let (by_worker, by_vmm) = (written(worker)?, written(vmm)?);
+            .collect();
         anyhow::ensure!(
-            by_worker >= 256 * MIB,
-            "the guest wrote 256 MiB to its disk and the worker thread wrote {by_worker} bytes"
+            !workers.is_empty(),
+            "no worker thread of the root drive: {after:?}"
+        );
+        const MIB: u64 = 1 << 20;
+        let by_workers = workers
+            .iter()
+            .map(|tid| written(*tid))
+            .sum::<Result<u64>>()?;
+        let by_vmm = written(vmm)?;
+        anyhow::ensure!(
+            by_workers >= 256 * MIB,
+            "the guest wrote 256 MiB to its disk and the worker threads wrote {by_workers} bytes"
         );
         anyhow::ensure!(
             by_vmm < 16 * MIB,

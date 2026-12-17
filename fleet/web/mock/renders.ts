@@ -578,7 +578,7 @@ export class MockRenders {
     });
     // As the host does: hello, the report at once, then each tile's latest render with skipped 0.
     const now = this.host.now();
-    ws.send(JSON.stringify({ type: "hello", v: 1, pages: MOCK_PAGES, sides: [...SIDES], shot: "/shot/{side}/{page}/{sha256}.jpg" }));
+    ws.send(JSON.stringify({ type: "hello", v: 1, pages: MOCK_PAGES, sides: [...SIDES], shot: "/shot/{side}/{page}/{sha256}.jpg", at: now }));
     this.lastReport ??= this.report(now);
     ws.send(JSON.stringify({ type: "stats", at: this.lastReport["at"], report: this.lastReport }));
     for (const side of SIDES) {
@@ -629,6 +629,7 @@ export class MockRenders {
           in_flight: se.level,
           phase: se.phase,
           ...(se.backedOff ? { backed_off: se.backedOff } : {}),
+          ...(se.phase === "holding" ? { hold_until: se.nextAt } : {}),
           ...(se.limit !== null ? { limit: se.limit } : {}),
           ...(se.curve.size > 0 ? { curve: [...se.curve.entries()].sort((a, b) => a[0] - b[0]).map(([in_flight, p]) => ({ in_flight, ...p })) } : {}),
         },

@@ -392,7 +392,7 @@ pub struct VmConfig {
     /// guest accepted. False for a VM with no balloon device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
-    /// Queues of each drive when the VM was booted with more than one (--drive-queues). A
+    /// Queues of each drive when the VM was booted with more than one. A
     /// snapshot of the VM records it for the cold boots made from that snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_queues: Option<u16>,

@@ -135,7 +135,8 @@ struct Board {
 
 pub struct Frames {
     pages: Vec<RendersPage>,
-    hello: String,
+    /// The hello without its `at`, which each connection's carries (when it was sent).
+    hello: serde_json::Value,
     store: PathBuf,
     limits: Limits,
     board: Mutex<Board>,
@@ -191,8 +192,7 @@ impl Frames {
     pub fn new(pages: Vec<RendersPage>, store: PathBuf, limits: Limits) -> Arc<Frames> {
         let hello = json!({
             "type": "hello", "v": VERSION, "pages": pages, "sides": SIDES, "shot": SHOT_TEMPLATE,
-        })
-        .to_string();
+        });
         let tiles = SIDES.len() * pages.len();
         Arc::new(Frames {
             pages,
@@ -214,6 +214,14 @@ impl Frames {
         let s = SIDES.iter().position(|x| *x == side)?;
         let p = self.pages.iter().position(|x| x.id == page)?;
         Some(s * self.pages.len() + p)
+    }
+
+    /// The hello a connection is sent: the roster and `at`, the host's clock now (Unix ms), so
+    /// a viewer can tell the report and renders the host kept from news.
+    fn hello_now(&self) -> String {
+        let mut hello = self.hello.clone();
+        hello["at"] = json!(crate::fleet::now_ms());
+        hello.to_string()
     }
 
     /// Take one line of the feed. Never waits: the board is replaced under its lock and every
@@ -424,7 +432,7 @@ async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
 /// and is not whole within [`wire::MESSAGE_DEADLINE`] ends it.
 pub async fn viewer<S: ViewerSocket>(mut socket: S, frames: Arc<Frames>, reads: Option<Reads>) {
     let mut changed = frames.changed.subscribe();
-    if !send(&mut socket, &frames.hello).await {
+    if !send(&mut socket, &frames.hello_now()).await {
         return;
     }
     // The tile's count of the last render sent; a tile's latest at connect is sent with
@@ -640,6 +648,17 @@ pub async fn run<R: AsyncBufRead + Unpin>(
         serving.spawn(async move { frames.serve(l, tls, proxied).await });
     }
     ready(&addrs);
+    apply_feed(lines, &frames, &mut serving).await
+}
+
+/// Apply the feed's lines to `frames` until the feed ends (the module is gone: `Ok`) or one of
+/// `serving`'s listeners stops, by returning or by a panic (an error: the frame process then
+/// exits and the module starts it again).
+async fn apply_feed<R: AsyncBufRead + Unpin>(
+    mut lines: tokio::io::Lines<R>,
+    frames: &Frames,
+    serving: &mut tokio::task::JoinSet<()>,
+) -> Result<()> {
     loop {
         tokio::select! {
             line = lines.next_line() => match line? {
@@ -815,6 +834,50 @@ pub(crate) mod tests {
         )
     }
 
+    /// The feed is applied until it ends (`Ok`), and a listener that stops, by returning or by
+    /// a panic, ends the frame process with an error while the feed is still open.
+    #[tokio::test]
+    async fn the_frame_process_ends_when_its_feed_ends_or_a_listener_stops() {
+        let (frames, _store, p) = frames(1, LIMITS);
+        let line = serde_json::to_string(&Feed::Render {
+            n: 1,
+            render: render(0, &p[0], 7, true),
+        })
+        .unwrap();
+        // the feed ends: Ok, its lines applied, with the listeners still serving
+        let mut serving = tokio::task::JoinSet::new();
+        serving.spawn(std::future::pending::<()>());
+        let feed = format!("{line}\n");
+        apply_feed(feed.as_bytes().lines(), &frames, &mut serving)
+            .await
+            .unwrap();
+        let tile = frames.board.lock().unwrap().tiles[0].clone();
+        assert_eq!(tile.map(|(n, r)| (n, r.seq)), Some((1, 7)));
+        // a listener stops while the feed stays open: an error that says so
+        for stop in [false, true] {
+            let mut serving = tokio::task::JoinSet::new();
+            serving.spawn(std::future::pending::<()>());
+            serving.spawn(async move {
+                if stop {
+                    panic!("the listener's task panicked");
+                }
+            });
+            let (_keep, feed) = tokio::io::duplex(64);
+            let e = tokio::time::timeout(
+                Duration::from_secs(60),
+                apply_feed(
+                    tokio::io::BufReader::new(feed).lines(),
+                    &frames,
+                    &mut serving,
+                ),
+            )
+            .await
+            .expect("a stopped listener ends the frame process")
+            .unwrap_err();
+            assert!(e.to_string().starts_with("a listener stopped"), "{e}");
+        }
+    }
+
     /// The hello names the module's pages in the wall's order, the two sides and the path
     /// of an image; then every tile that has rendered is sent its latest render, `skipped` 0.
     #[tokio::test]
@@ -832,10 +895,17 @@ pub(crate) mod tests {
             }
         }
         let addr = serve(&frames).await;
+        let before = crate::fleet::now_ms();
         let mut ws = connect(addr, None, None).await.unwrap();
         let hello = next(&mut ws).await;
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["v"], 1);
+        // when this connection's hello was sent, so a viewer can tell what the host kept from
+        // news (#2160)
+        let at = hello["at"]
+            .as_u64()
+            .expect("the hello says when it was sent");
+        assert!((before..=crate::fleet::now_ms()).contains(&at), "{at}");
         assert_eq!(hello["pages"], serde_json::to_value(&p).unwrap());
         assert_eq!(hello["sides"], json!(["fcvm", "kitesurf"]));
         assert_eq!(hello["shot"], "/shot/{side}/{page}/{sha256}.jpg");

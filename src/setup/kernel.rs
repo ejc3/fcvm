@@ -2569,8 +2569,38 @@ pub(crate) fn libc_version_tag() -> String {
 }
 
 fn probe_libc_version_tag() -> String {
-    // Try GNU libc first (most common on host and Ubuntu containers)
-    if let Ok(output) = std::process::Command::new("ldd").arg("--version").output() {
+    probe_libc_version_tag_using("ldd")
+}
+
+/// `ldd` names the program the non-glibc path asks; the glibc path never runs it.
+fn probe_libc_version_tag_using(ldd: &str) -> String {
+    // On glibc the running libc says its own version. `ldd` is a bash script
+    // there, so asking it needs a shell, and a host where none can start would
+    // hash a different tag into the pasta and Firecracker paths (#2669).
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: returns a pointer to a static NUL-terminated string.
+        let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        if let Some(tag) = glibc_version_tag(&version.to_string_lossy()) {
+            return tag;
+        }
+    }
+    probe_libc_version_tag_with_ldd(ldd)
+}
+
+/// `libc-2.39` from the version string glibc reports ("2.39"); `None` when it
+/// holds no dotted version.
+#[cfg_attr(not(target_env = "gnu"), allow(dead_code))]
+fn glibc_version_tag(version: &str) -> Option<String> {
+    let version = version.trim();
+    version.contains('.').then(|| format!("libc-{version}"))
+}
+
+/// Other libcs (musl): ask `ldd --version`. When that cannot run, the tag is
+/// `libc-unknown` on purpose: the binary built for an unidentified libc is not
+/// shared with any other host.
+fn probe_libc_version_tag_with_ldd(ldd: &str) -> String {
+    if let Ok(output) = std::process::Command::new(ldd).arg("--version").output() {
         // ldd --version prints to stdout on glibc, stderr on musl
         let text = String::from_utf8_lossy(&output.stdout);
         let text = if text.is_empty() {
@@ -2587,7 +2617,6 @@ fn probe_libc_version_tag() -> String {
             }
         }
     }
-    // Fallback: unknown libc, binary won't be shared
     "libc-unknown".to_string()
 }
 
@@ -4693,6 +4722,29 @@ async fn update_grub_config_at(
 
 #[cfg(test)]
 mod tests {
+    /// #2669: the tag must not depend on starting `ldd` (a bash script on glibc).
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn libc_tag_on_glibc_is_read_in_process_not_from_ldd() {
+        let from_ldd = probe_libc_version_tag_with_ldd("ldd");
+        assert!(from_ldd.starts_with("libc-2."), "ldd tag: {from_ldd}");
+        assert_eq!(
+            probe_libc_version_tag_using("/nonexistent/ldd"),
+            from_ldd,
+            "tag with no runnable ldd must equal what `ldd --version` reports"
+        );
+    }
+
+    #[test]
+    fn libc_tag_falls_back_to_unknown_only_when_ldd_cannot_run() {
+        assert_eq!(
+            probe_libc_version_tag_with_ldd("/nonexistent/ldd"),
+            "libc-unknown"
+        );
+        assert_eq!(glibc_version_tag("2.39").as_deref(), Some("libc-2.39"));
+        assert_eq!(glibc_version_tag(""), None);
+    }
+
     use super::*;
 
     /// A binary run from outside its checkout finds the checkout `make build` recorded beside

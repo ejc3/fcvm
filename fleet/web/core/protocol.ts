@@ -771,6 +771,8 @@ export interface RendersSearch {
   /** `starting`, `adding` or `holding`. */
   phase: string;
   backed_off: RendersBackOff | null;
+  /** While holding: when the hold ends (Unix ms, the host's clock); null from a host that does not say. */
+  hold_until: number | null;
   limit: number | null;
   curve: RendersCurvePoint[];
 }
@@ -1738,6 +1740,7 @@ function parseRendersSide(v: unknown, where: string): RendersSide {
       in_flight: num(se, "in_flight", sw),
       phase: str(se, "phase", sw),
       backed_off,
+      hold_until: numOrNull(se, "hold_until", sw),
       limit: numOrNull(se, "limit", sw),
       // the last levels: the highest, where the limit is
       curve: arr(se, "curve", sw).slice(-MAX_CURVE_POINTS).map((p, i) => {

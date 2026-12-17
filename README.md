@@ -121,6 +121,15 @@ Snapshot a running VM and restore clones from it. Two modes: UFFD (memory server
 ./fcvm snapshot run --pid <serve_pid> --exec "curl localhost"
 ```
 
+A clone's disk is a copy-on-write copy of the snapshot's, and Linux caches a file by its
+inode, so the clone's reads start with nothing in memory, even right after a `snapshot
+import` has left the whole disk there. `snapshot run --snapshot <TAG> --take-cached-disk`
+gives the clone the snapshot's own file and leaves the snapshot the copy. Use it on a host
+that restores a snapshot once. The clone keeps a copy, with a warning, while another command
+uses the snapshot, when another user owns the disk, or when the snapshot is in a btrfs
+subvolume of its own, where fcvm puts it on btrfs when it can. On overlayfs, as in most
+containers, there are no subvolumes and the exchange works.
+
 A clone inherits the snapshot's port mappings, host address included. An address and
 port belong to one VM at a time, so a clone of a VM published on a host address fails
 to start with "Address already in use" while its source or another clone runs.
@@ -602,7 +611,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --guest-thp <MODE>    Guest transparent huge pages: always, madvise or never (default: the guest kernel's); applied at boot and at every restore, not in the snapshot key, inherited by `snapshot run`
 --balloon <MIB>       Balloon device target; runs that differ only in the target share the pre-start snapshot
 --free-page-reporting Guest reports freed memory and the host takes it back (needs --balloon, Firecracker only, not with --hugepages; the run fails if the guest refuses it; in the snapshot key)
---drive-queues <N>    Queues of each drive, each served by a host thread (default: 1; at most --cpu; Firecracker only; in the snapshot key)
+--drive-queues <N>    Queues of each drive, each served by a host thread (default: one per vCPU; at most --cpu; Firecracker only, 1 elsewhere; in the snapshot key)
 --privileged          Allow device access and mknod in container
 --image-mode <MODE>   overlay (default), btrfs, or archive
 --portable-volumes    Path-hash inode numbers in the guest (snapshots restore held inodes by path either way)

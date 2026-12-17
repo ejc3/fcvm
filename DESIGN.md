@@ -2946,7 +2946,7 @@ It is a separate profile, not the default, because module support and the
 Kconfig patch would change the default kernel's release identity and every
 default snapshot cache key for VMs that never see a GPU, and because GPU VMs
 need the device-passthrough Firecracker build and `--enable-pci`, which the
-profile carries (`firecracker_branch = "fcvm/gpu-phone-9b58cc99"`, the
+profile carries (`firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"`, the
 `[firecracker]` chain with the gpu commits on top). No release is published for
 it yet; `make setup-gpu` builds it locally.
 
@@ -3783,18 +3783,6 @@ still load):
   first cold boot of a VM with the switch checks that the guest brought the
   device up and fails the run if it did not
   (`test_free_page_reporting_run_fails_when_the_guest_leaves_the_balloon_inactive`).
-- **Drive queues** (`--drive-queues N`, default 1): Firecracker serves a drive's
-  queue on one thread, one request at a time, so with one queue a guest's
-  parallel reads wait for each other. With N, each drive has N queues and N
-  host threads (`fc_q0_rootfs` and so on), and the guest spreads its vCPUs over
-  them. A read that the guest serves from its own page cache gains nothing.
-  N may not exceed the vCPUs, and Firecracker is the only backend with it; both are checked before
-  the snapshot cache is looked up. The guest finds the queues at boot and the
-  saved device state holds them, so N is in the snapshot key (left out when it
-  is 1, which keeps older keys) and a restore cannot change it. It is recorded
-  as `drive_queues` in the VM's state and in snapshot metadata, and a clone
-  that boots from the disk gets the source's number, or its own vCPU count if
-  that is lower (`test_drive_queues_follow_the_vm_through_its_snapshots`).
   The check reads the balloon's statistics first. A balloon that holds
   memory was inflated by the guest's driver, and a device whose guest has
   sent its memory counters has served its statistics queue. Either shows an
@@ -3828,6 +3816,25 @@ still load):
   2.3 s and 1.1 s, and rewriting it once the guest had reported it took
   18.7 s and 19.4 s. Use the switch where giving memory back matters more
   than that.
+- **Drive queues** (`--drive-queues N`; default one per vCPU): Firecracker
+  serves a drive's queue on one thread, one request at a time, so with one queue a
+  guest's parallel reads wait for each other. With N, each drive has N queues and N
+  host threads (`fc_q0_rootfs` and so on), and the guest spreads its vCPUs over
+  them. A read that the guest serves from its own page cache gains nothing, and
+  neither does a guest with one reader.
+  The default is decided once the run's Firecracker is known and before the
+  snapshot key is built (`default_drive_queues`, `src/commands/podman/mod.rs`). It
+  is one queue on Cloud Hypervisor, and one, with a warning, on a Firecracker whose
+  `--version` does not say `block-queues`: that build refuses a drive with a queue
+  count, and the run did not ask for one. An explicit N above 1 is refused in both
+  cases. N may not exceed the vCPUs. That and the backend are checked before the
+  snapshot cache is looked up.
+  The guest finds the queues at boot and the saved device state holds them, so N
+  is in the snapshot key (left out when it is 1) and a restore cannot change it: a
+  snapshot made with one queue restores with one. It is recorded as `drive_queues`
+  in the VM's state and in snapshot metadata, and a clone that boots from the disk
+  gets the source's number, or its own vCPU count if that is lower
+  (`test_drive_queues_follow_the_vm_through_its_snapshots`).
 - **Balloon target on a snapshot cache hit**: the snapshot key says whether a
   balloon device exists and not its target, so `podman run` invocations that
   differ only in the `--balloon` value share one pre-start snapshot. Whether
