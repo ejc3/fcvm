@@ -4,27 +4,28 @@
 // Nothing here describes a click or a key on a desktop: a viewer resets a sandbox, borrows one
 // and presses fixed actions, and the intents carry no point and no text.
 
+import { landingView, type LandingView } from "./landing.ts";
 import { snap, type Box } from "./layout.ts";
 import * as fmt from "./format.ts";
 import { serverNow } from "./clock.ts";
 import { sameViewer, type Tile, type Windows, type WindowTile } from "./protocol.ts";
 import type { ClientState, Notice, TileFrameStats } from "./store.ts";
+import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
 import { streamUrl, type Family } from "./net.ts";
 import { BLANK_PLAN, directPlan, gridOf, openedArea, tenths } from "./phones.ts";
 import { noneListedText, phaseText, sleepView, verifyView, type DrawPlan, type SleepView } from "./view.ts";
 
 export const WINDOWS_TITLE = "Windows";
-export const WINDOWS_SENTENCE = "Each sandbox is a Windows desktop in its own virtual machine, restored from one snapshot. Click a desktop to throw it away and restore a new one.";
 export const NO_WINDOWS = "This fleet runs no Windows sandboxes.";
 
 /** Between two tiles, CSS pixels. */
 export const WINDOWS_TILE_GAP = 12;
 /**
- * Room under a tile, CSS pixels: on a wide screen one row (slot, time to desktop, Take over)
- * and a line for a borrow; on a phone the row wraps under the slot; compact is a column of
- * smaller words. The edition and the evaluation notice are said once, in the header.
+ * Room under a tile, CSS pixels: on a wide screen one row (slot, time to desktop, then the
+ * borrow or Take over); on a phone the row wraps under the slot; compact is a column of
+ * smaller words. The edition and the evaluation notice are said once, in the page's caption.
  */
-export const WINDOWS_CAPTION_H = 52;
+export const WINDOWS_CAPTION_H = 32;
 export const WINDOWS_CAPTION_H_NARROW = 72;
 export const WINDOWS_CAPTION_H_COMPACT = 70;
 /** A caption narrower than this is compact: its words smaller, in a column. */
@@ -231,7 +232,7 @@ function actionLabel(name: string): string {
 
 /** A running sandbox's stream that is not showing its desktop: why, as the tile says it. */
 export interface TileLink {
-  state: "connecting" | "unreachable" | "retrying";
+  state: "connecting" | "unreachable" | "retrying" | "unseated";
   text: string;
   /** When it tries again; null when the text says it all. */
   detail: string | null;
@@ -240,6 +241,9 @@ export interface TileLink {
 }
 
 const FAMILY_NAME: Record<Family, string> = { v6: "IPv6", v4: "IPv4" };
+
+/** A running tile on a page with no live video. */
+export const UNSEATED_LINK: TileLink = { state: "unseated", text: NO_VIDEO_TILE, detail: null, retry: false };
 
 /**
  * What a running sandbox's tile says while its desktop is not drawn (null once it is), in the
@@ -285,7 +289,7 @@ export interface WindowCard {
   /** Clicking the tile resets this sandbox. */
   reset: { label: string; disabled: boolean };
   take: { label: string; disabled: boolean; title: string | null };
-  /** "Lent to another viewer until 12:03:20 UTC" or "Yours". */
+  /** "Lent until 12:03:20 UTC" or "Yours". */
   lentText: string | null;
   mine: boolean;
   lent: boolean;
@@ -293,14 +297,16 @@ export interface WindowCard {
 }
 
 export interface WindowsHeader {
-  /** "Windows Server 2025 evaluation, for demonstration only": once on the page, here. */
-  label: string;
+  /** The page's line of facts: "8 of 8 up", "median 3.24 s to desktop", "slowest 3.38 s". */
   up: string;
   median: string;
   slowest: string;
-  lastResetAll: string;
-  /** The image's edition, build and age. */
+  /** In the page's caption: "Windows Server 2025 evaluation, for demonstration only", once on the page. */
+  label: string;
+  /** In the caption: the image's edition, build and age. */
   image: string | null;
+  /** In the caption, once someone has used it. */
+  lastResetAll: string | null;
   warning: string | null;
   refused: string | null;
   /** While the gold snapshot builds or after it failed. */
@@ -332,11 +338,13 @@ export interface WindowsInput {
 
 export interface WindowsView {
   title: string;
-  sentence: string;
+  landing: LandingView;
   online: boolean;
   /** Why there is nothing to show, when there is nothing. */
   empty: string | null;
   banner: string | null;
+  /** Over the stage while this page has no live video, with sandboxes running. */
+  noVideo: NoVideo | null;
   header: WindowsHeader | null;
   resetAll: { label: string; disabled: boolean };
   cards: WindowCard[];
@@ -346,13 +354,6 @@ export interface WindowsView {
   notice: string | null;
   plan: DrawPlan;
   sleep: SleepView | null;
-}
-
-function seatsFull(reason: string | null, seatFree: boolean): string {
-  const why = reason ?? "Direct streams are full.";
-  return seatFree
-    ? `${why} A direct seat is free now: reload the page to take it and see the sandboxes.`
-    : `${why} Sandboxes stream only to viewers with a direct seat, so they stay dark on this page until one is free.`;
 }
 
 function who(by: string, you: string | null): string {
@@ -368,12 +369,12 @@ function headerOf(w: Windows, you: string | null): WindowsHeader {
   const days = img === null ? 0 : img.age_days;
   return {
     label: w.label,
-    up: `${up} of ${w.tiles.length} ${w.tiles.length === 1 ? "sandbox" : "sandboxes"} up`,
-    median: `Median time to desktop ${median === null ? "--" : hundredthsText(median)}`,
-    slowest: `Slowest ${times.length === 0 ? "--" : hundredthsText(Math.max(...times))}`,
+    up: `${up} of ${w.tiles.length} up`,
+    median: `median ${median === null ? "--" : hundredthsText(median)} to desktop`,
+    slowest: `slowest ${times.length === 0 ? "--" : hundredthsText(Math.max(...times))}`,
     lastResetAll:
       w.last_reset_all === null
-        ? "Reset all: not used yet"
+        ? null
         : `Last reset all: ${fmt.utcClock(w.last_reset_all.clicked_at)} UTC, ${w.last_reset_all.sandboxes} ${w.last_reset_all.sandboxes === 1 ? "sandbox" : "sandboxes"}, by ${who(w.last_reset_all.by, you)}`,
     image: img === null ? null : `${img.edition}, build ${img.build}, ${days} ${days === 1 ? "day" : "days"} old`,
     warning: img?.warning ?? null,
@@ -394,7 +395,7 @@ export function windowsView(inp: WindowsInput): WindowsView {
   const srvNow = serverNow(s.clock, inp.now);
   const common = {
     title: WINDOWS_TITLE,
-    sentence: WINDOWS_SENTENCE,
+    landing: landingView("windows"),
     online,
     verify: verifyView(s),
     notice: windowsNotice(s.notices),
@@ -402,16 +403,15 @@ export function windowsView(inp: WindowsInput): WindowsView {
   };
   const banner = !inp.canDecode
     ? "This browser cannot decode H.264 with WebCodecs, so the picture stays still. Chrome, Edge and Safari 16.4 or later can."
-    : s.admission?.locked === true
-      ? seatsFull(s.admission.reason ?? null, s.admission.seat_free)
-      : s.accepted !== null && !online
-        ? "Reconnecting to the coordinator. The picture still streams straight from the sandboxes; the controls are paused until it is back."
-        : null;
+    : s.accepted !== null && !online
+      ? "Reconnecting to the coordinator. The picture still streams straight from the sandboxes; the controls are paused until it is back."
+      : null;
   if (w === null || s.accepted === null) {
     return {
       ...common,
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : noneListedText(s.accepted, NO_WINDOWS, "Windows sandboxes"),
       banner,
+      noVideo: null,
       header: null,
       resetAll: { label: "Reset all", disabled: true },
       cards: [],
@@ -424,11 +424,12 @@ export function windowsView(inp: WindowsInput): WindowsView {
   const panelOpen = held !== null;
   const area = inp.stage === null ? null : panelOpen ? openedArea(inp.stage, inp.narrow) : inp.stage;
   const placed = new Map(area === null ? [] : layoutWindows({ area, tiles: w.tiles, imageAspect: w.image_aspect, narrow: inp.narrow, panel: panelOpen, dpr: inp.dpr }).map((b) => [b.id, b]));
-  // Streams open only for a seated viewer whose browser decodes them; the banner says why not.
+  // Streams open only for a seated viewer whose browser decodes them; the banner or the card over the stage says why not.
   const streams = inp.canDecode && s.admission?.locked !== true;
   const cards: WindowCard[] = w.tiles.map((t) => {
     const p = placed.get(t.id);
-    const link = streams ? tileLink(t, s.net.family, s.frames?.tiles[`d:${t.id}`], inp.now) : null;
+    // A viewer with no seat gets no stream and there is no broadcast of the desktops: each running tile says so.
+    const link = streams ? tileLink(t, s.net.family, s.frames?.tiles[`d:${t.id}`], inp.now) : s.admission?.locked === true && t.phase === "running" ? UNSEATED_LINK : null;
     const slot = sandboxName(t);
     const running = t.phase === "running";
     const restoring = isRestoring(t);
@@ -455,7 +456,7 @@ export function windowsView(inp: WindowsInput): WindowsView {
       showTake: !(p?.compact === true && panelOpen),
       reset: { label: `Reset ${slot}`, disabled: !online || t.borrowed !== null },
       take: { label: "Take over", disabled: !online || !running || link !== null || t.borrowed !== null || held !== null, title: takeTitle },
-      lentText: mine(t) ? "Yours" : lentToOther ? `Lent to another viewer until ${fmt.utcClock(t.borrowed!.until)} UTC` : null,
+      lentText: mine(t) ? "Yours" : lentToOther ? `Lent until ${fmt.utcClock(t.borrowed!.until)} UTC` : null,
       mine: mine(t),
       lent: lentToOther,
       ariaLabel: `${slot}, ${state}${mine(t) ? ", your sandbox" : lentToOther ? ", lent" : ""}. ${t.borrowed !== null ? "It cannot be reset while it is lent." : "Click to reset it."}`,
@@ -482,6 +483,7 @@ export function windowsView(inp: WindowsInput): WindowsView {
     ...common,
     empty: null,
     banner,
+    noVideo: inp.canDecode && common.sleep === null && w.tiles.some((t) => t.phase === "running") ? noVideo(s) : null,
     header: headerOf(w, s.you),
     resetAll: { label: "Reset all", disabled: !online || w.tiles.length === 0 },
     cards,

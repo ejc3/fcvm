@@ -3,6 +3,7 @@
 import hashlib
 import concurrent.futures
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -38,6 +39,9 @@ pipeline = module("pipeline")
 guest = module("pipeline_guest")
 SOURCE = "1" * 40
 IMAGE = "sha256:" + "2" * 64
+RENDERS_RECORD = {"fcvm_commit": SOURCE, "kitesurf_commit": "9" * 40, "bundle_sha256": "a" * 64,
+    "kernel_release": "7.3.3-fcvm-0123456789ab", "boot_params": "kvm-arm.mode=nested numa=off arm64.nv2",
+    "hugepages": 34000}
 CONFIG = {"build_id": "fleet-images:example", "source_commit": SOURCE, "capability": "c" * 64,
     "broker_arn": "arn:aws:lambda:us-west-1:111111111111:function:example:build",
     "bucket": "example-images", "final_store_bucket": "example-runtime", "final_store_region": "us-east-2",
@@ -64,6 +68,7 @@ class Broker:
         self.midwait_change = None
         self.slow_final_cleanup = False
         self.final_cleanup_had_manifest = []
+        self.track = "pair"
 
     def invoke(self, **arguments):
         request = json.loads(arguments["Payload"])
@@ -92,7 +97,7 @@ class Broker:
             elif action == "seal":
                 assert slot.endswith("-build") and self.slots[slot]["state"] == "stopped"
                 kind = slot.split("-")[0]
-                image = "ami-" + ("a" if kind == "host" else "b") * 17
+                image = "ami-" + {"host": "a", "tile": "b", "renders": "c"}[kind] * 17
                 self.candidates[kind] = image
                 self.slots[slot]["image_state"] = "available"
                 reply = {"image_id": image, "state": "available"}
@@ -146,6 +151,11 @@ class Worker:
         self.invalidated = 0
         self.tls = {}
         self.artifact_fault = None
+        self.renders_asks = []
+        self.renders_drop = ()
+        self.renders_kernel = RENDERS_RECORD["kernel_release"]
+        self.renders_record = dict(RENDERS_RECORD)
+        self.secret_writes = 0
 
     def invalidate(self):
         self.invalidated += 1
@@ -161,7 +171,11 @@ class Worker:
         key = arguments["Key"]
         assert key.startswith("runs/" + hashlib.sha256(CONFIG["build_id"].encode()).hexdigest() + "/")
         assert key not in self.objects
-        if key.endswith("manifest.json"):
+        if key.endswith("manifest.json") and self.broker.track == "renders":
+            assert set(self.broker.slots) == set(pipeline.RENDERS_SLOTS)
+            assert self.broker.slots["renders-build"]["state"] == "terminated"
+            assert sum("pipeline_guest.py verify-renders" in item["Parameters"]["commands"][0] for item in self.commands) == 3
+        elif key.endswith("manifest.json"):
             assert set(self.broker.slots) == set(pipeline.SLOTS)
             assert all(self.broker.slots[kind + "-build"]["state"] == "terminated" for kind in ("host", "tile"))
             assert sum("pipeline_guest.py verify " in item["Parameters"]["commands"][0] for item in self.commands) == 6
@@ -189,6 +203,7 @@ class Worker:
             "CopyObjectResult": {"ChecksumSHA256": "wrong" if self.artifact_fault == "bad-checksum" else checksum}}
 
     def put_secret_value(self, **arguments):
+        self.secret_writes += 1
         assert not self.broker.slots, "initialize isolated canaries before any paid launch"
         variant = "build" if arguments["SecretId"] == CONFIG["tls_build_arn"] else "test"
         assert arguments["SecretId"] == CONFIG["tls_" + variant + "_arn"]
@@ -242,6 +257,25 @@ class Worker:
                     value.update(self.tls)
                     if self.bad_proof:
                         value[self.bad_proof] = False
+                elif action == "verify-renders":
+                    cold = "renders-agent" in args[3:]
+                    self.renders_asks.append(tuple(args[3:]))
+                    value = {"boot_id": identity, "guard": True, "sanitized": True, "launch_path": True,
+                        "kernel_release": self.renders_kernel, "renders_host": True, "renders_host_problem_count": 0,
+                        "renders_agent": cold, "renders_unit": "renders-unit" in args[3:]}
+                    if cold:
+                        value["renders_agent_failure_count"] = 0
+                    if "renders-unit" in args[3:]:
+                        value["renders_unit_failure_count"] = 0
+                    if self.bad_proof in value:
+                        value[self.bad_proof] = False
+                        label = "problem" if self.bad_proof == "renders_host" else "failure"
+                        value[self.bad_proof + "_" + label + "s"] = ["held:engines", "kill:running"]
+                        value[self.bad_proof + "_" + label + "_count"] = 2
+                    for key in self.renders_drop:
+                        value.pop(key, None)
+                elif action == "renders-record":
+                    value = dict(self.renders_record)
                 else:
                     value = {"ok": True}
             command_id = "00000000-0000-4000-8000-" + f"{len(self.commands):012d}"
@@ -267,6 +301,20 @@ class PipelineTests(unittest.TestCase):
 
     def no_manifest(self):
         self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
+
+    def test_the_renders_track_asks_for_no_tls_identity(self):
+        env = {"FLEET_AMI_BROKER_ARN": "b", "FLEET_AMI_BUCKET": "k", "FLEET_AMI_REGION": "r",
+               "FLEET_AMI_ASSET_REGION": "r", "FLEET_AMI_SECRET_REGION": "r",
+               "FLEET_AMI_PUBLISHED_ASSET_BUCKET": "p", "FLEET_AMI_PUBLISHED_ASSET_REGION": "r",
+               "CODEBUILD_BUILD_ID": "i", "CODEBUILD_RESOLVED_SOURCE_VERSION": "c",
+               "FLEET_AMI_CAPABILITY": "x"}
+        config = pipeline.read_config({**env, "FLEET_AMI_TRACK": "renders"})
+        self.assertEqual(config["track"], "renders")
+        self.assertNotIn("tls_build_arn", config)
+        with self.assertRaises(KeyError):
+            pipeline.read_config(env)
+        tls = {"FLEET_AMI_TLS_BUILD_ARN": "a", "FLEET_AMI_TLS_TEST_ARN": "b"}
+        self.assertEqual(pipeline.read_config({**env, **tls})["tls_test_arn"], "b")
 
     def test_pair_requires_fresh_hardware_three_boots_then_cleanup(self):
         result = self.run_driver()
@@ -595,6 +643,38 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("limits='MINECRAFT_JOIN_LIMITS=enforced\\n'", block)
         self.assertIn("printf \"$limits\" > /etc/fcvm-fleet/minecraft.env", build)
 
+    def test_minecraft_env_says_how_many_servers_the_agent_runs_behind_the_front(self):
+        # The host bootstrap (ejc3/aws modules/fcvm-fleet-region) gives an image --minecraft past 4
+        # only when minecraft.env says its agent runs that many: an agent from before #2119 had 4
+        # published Minecraft ports and refuses a fifth server, and the host's agent does not
+        # start. The build reads the count from the tree's own fleet/published-ports.json, and
+        # only from a Minecraft range that is not published (reached through the front on 443).
+        source = (HERE / "host/build.sh").read_text()
+        build = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["build"]
+        start = build.index("  servers=$(")
+        end = build.index("\n", build.index("MINECRAFT_SERVERS_MAX=", start))
+        self.assertLess(end, build.index("> /etc/fcvm-fleet/minecraft.env"))
+        snippet = build[start:end]
+        declared = json.loads((HERE.parents[1] / "fleet/published-ports.json").read_text())
+        published = copy.deepcopy(declared)
+        for r in published["gpu_host_ipv4"]["ranges"]:
+            if r["mode"] == "minecraft":
+                r.update(offset=12, count=4, published=True)
+        before = copy.deepcopy(published)
+        for r in before["gpu_host_ipv4"]["ranges"]:
+            r.pop("published")
+        want = {r["mode"]: r["count"] for r in declared["gpu_host_ipv4"]["ranges"]}["minecraft"]
+        for name, doc, line in (("this tree", declared, f"MINECRAFT_SERVERS_MAX={want}\\n"),
+                                ("a published range", published, ""),
+                                ("a tree from before published", before, "")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as src:
+                (Path(src) / "fleet").mkdir()
+                (Path(src) / "fleet/published-ports.json").write_text(json.dumps(doc))
+                out = subprocess.run(["bash", "-euc", f'limits=\n{snippet}\nprintf %s "$limits"'],
+                                     env={"SRC": src, "PATH": os.environ["PATH"]},
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out, line)
+
     def test_the_bake_drops_build_only_state_from_the_root(self):
         # A host hydrates every root block it reads from the image's snapshot, and the image is
         # what every host boots: the compiler cache (4.1 GB on the cad0ddad image), the Rust
@@ -724,6 +804,87 @@ class PipelineTests(unittest.TestCase):
         settings = [line.split("=", 1)[0].strip() for line in unit.splitlines() if "=" in line and not line.lstrip().startswith("#")]
         self.assertNotIn("DefaultDependencies", settings)
         self.assertIn("DefaultDependencies=no", (HERE / "host/fcvm-fleet-store.service").read_text())
+
+    def test_multi_user_target_does_not_wait_for_the_store_through_the_agent(self):
+        # A target orders itself after every unit it wants that has default dependencies. The
+        # agent keeps them (the test above) and orders itself after the store, so an agent
+        # wanted by multi-user.target held multi-user.target, and cloud-final after it, until
+        # the store was restored: on a gpubox from the host image multi-user.target was reached
+        # within 10 ms of the store's end on a cold and a warm boot (2026-12-03, #2344). The
+        # fleet's user data runs in cloud-final and writes agent.env, so the agent started only
+        # after the user data ran behind the restore (1.7 s from store ready to agent on a
+        # staging wake) instead of at the restore's end. The store wants the agent instead, and
+        # each build re-enables it so a builder from a base image drops the old symlink.
+        for family, unit, build in (("host", "host/fcvm-fleet-agent.service", "host/build.sh"),
+                                    ("renders", "renders/fcvm-fleet-renders-agent.service", "renders/build.sh")):
+            with self.subTest(family=family):
+                text = (HERE / unit).read_text()
+                settings = [line.split("=", 1) for line in text.splitlines()
+                            if "=" in line and not line.lstrip().startswith("#")]
+                self.assertNotIn("DefaultDependencies", [k.strip() for k, _ in settings])
+                self.assertIn("fcvm-fleet-store.service",
+                              " ".join(v for k, v in settings if k.strip() == "After").split())
+                wanted_by = " ".join(v for k, v in settings if k.strip() in ("WantedBy", "RequiredBy")).split()
+                self.assertEqual(wanted_by, ["fcvm-fleet-store.service"])
+                name = unit.rsplit("/", 1)[1]
+                source = (HERE / build).read_text()
+                self.assertIn(f"systemctl reenable {name}", source)
+                self.assertNotRegex(source, rf"systemctl enable [^\n]*{re.escape(name)}")
+
+    def test_a_failed_warm_launch_puts_the_vms_reason_in_the_phase_log(self):
+        # build.sh sends warm.sh's own output to the phase log, which the factory archives, and
+        # the VM's output to warm.log, which it does not. On 2026-12-12 the phase log ended at
+        # "warm: ok=0 first_frame_ms=10086" with the reason only in warm.log (ejc3/aws#1315).
+        with tempfile.TemporaryDirectory(prefix="fleet-warm-failure-") as directory:
+            bin_dir, log = Path(directory, "bin"), Path(directory, "warm.log")
+            bin_dir.mkdir()
+            for name, body in (("fcvm", "echo 'Error: example reason the warm VM stopped' >&2\nexit 1\n"),
+                               ("curl", "exit 7\n")):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body)
+                (bin_dir / name).chmod(0o755)
+            result = subprocess.run(["bash", str(HERE / "host/warm.sh"), "0000:00:00.0", str(log)],
+                                    env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, capture_output=True,
+                                    text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("warm: ok=0", result.stdout)
+        self.assertIn("Error: example reason the warm VM stopped", result.stdout)
+
+    def test_the_installed_fcvm_reads_the_config_its_build_wrote(self):
+        # `make build` writes its config beside its own binary (target/release/build-config, #2288)
+        # and fcvm reads that file before any user's. An fcvm installed elsewhere without it read
+        # the ~/.config/fcvm a base image carried: on 2026-12-12 the host build's warm VM failed on
+        # one written on 2026-12-02 by an older build (ejc3/aws#1315).
+        rootfs = (HERE.parent.parent / "src/setup/rootfs.rs").read_text()
+        self.assertIn('exe.parent()?.join("build-config").join(CONFIG_FILE)', rootfs)
+        for build in ("host/build.sh", "renders/build.sh"):
+            with self.subTest(build=build), tempfile.TemporaryDirectory(prefix="fleet-install-fcvm-") as directory:
+                root = Path(directory)
+                release, dest = root / "src/target/release", root / "bin"
+                (release / "build-config").mkdir(parents=True)
+                dest.mkdir()
+                for name in ("fcvm", "fc-agent"):
+                    (release / name).write_text("#!/bin/sh\n")
+                    (release / name).chmod(0o755)
+                (release / "build-config/rootfs-config.toml").write_text("# this build's config\n")
+                source = (HERE / build).read_text()
+                steps = [line for line in source.splitlines()
+                         if "target/release" in line and "/usr/local/bin" in line and not line.lstrip().startswith("#")]
+                self.assertEqual(len(steps), 1, steps)
+                script = "\n".join([
+                    "set -euo pipefail",
+                    f"HERE={shlex.quote(str((HERE / build).parent))}",
+                    f"SRC={shlex.quote(str(root / 'src'))}",
+                    'as_user() { bash -c "$1"; }',
+                    steps[0].replace("/usr/local/bin", str(dest)),
+                ])
+                result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("fcvm", "fc-agent"):
+                    self.assertTrue(os.access(dest / name, os.X_OK), name)
+                installed = dest / "build-config/rootfs-config.toml"
+                self.assertTrue(installed.is_file(), "no config beside the installed fcvm")
+                self.assertEqual(installed.read_text(), "# this build's config\n")
 
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
@@ -1751,6 +1912,1202 @@ class LaunchPathTests(unittest.TestCase):
         body = source.split("def verify(kind, expected_image", 1)[1].split("\ndef ", 1)[0]
         self.assertLess(body.index("ordering(kind)"), body.index("launch_path_proof()"))
         self.assertIn('"launch_path": True', body)
+
+
+RENDERS = HERE / "renders"
+
+
+def renders_phases():
+    source = (RENDERS / "build.sh").read_text()
+    return source, dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))
+
+
+def host_check():
+    spec = importlib.util.spec_from_file_location("renders_host_check", RENDERS / "host-check.py")
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+def unit_settings(path):
+    """KEY -> [values] of a unit file's settings, comments left out."""
+    found = {}
+    for line in Path(path).read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith(("#", "[")):
+            key, value = line.split("=", 1)
+            found.setdefault(key.strip(), []).append(value.strip())
+    return found
+
+
+class RendersTrackTests(unittest.TestCase):
+    """The renders image is a track of its own: its own build, broker slots, lease and manifest.
+    It shares nothing with the host/tile pair, so a failure of either cannot publish or hold the
+    other."""
+
+    def setUp(self):
+        self.broker = Broker()
+        self.broker.track = "renders"
+        self.worker = Worker(self.broker)
+        self.now = 100
+        self.driver = pipeline.Pipeline(self.broker, self.worker, {**CONFIG, "track": "renders"},
+            root=HERE.parents[1], clock=lambda: self.now, sleep=self.advance)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def run_driver(self):
+        with patch.object(pipeline, "input_digest", return_value=("6" * 64, b"immutable archive")):
+            return self.driver.run()
+
+    def commands(self, slot):
+        identifier = self.broker.slots[slot]["instance_id"]
+        return [entry["Parameters"]["commands"][0] for entry in self.worker.commands if entry["InstanceIds"] == [identifier]]
+
+    def test_the_renders_track_builds_validates_and_records_one_image(self):
+        result = self.run_driver()
+        self.assertEqual(set(self.broker.slots), {"renders-build", "renders-verify"})
+        self.assertEqual(sum(call["action"] == "launch" for call in self.broker.calls), 2)
+        self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
+        self.assertEqual(result["track"], "renders")
+        self.assertEqual(set(result["images"]), {"renders"})
+        image = result["images"]["renders"]
+        self.assertEqual(image["image_id"], "ami-" + "c" * 17)
+        self.assertEqual(image["architecture"], "arm64")
+        self.assertEqual(image["build"], RENDERS_RECORD)
+        self.assertEqual(len(set(image["validation"]["boot_ids"])), 3)
+        self.assertTrue(image["validation"]["renders_agent"])
+        # its store goes to a prefix of its own, which its bake names in store.env
+        self.assertEqual(result["store"]["destination"]["prefix"], "factory/" + "3" * 64 + "/renders/store/")
+        self.assertEqual(len(result["store"]["objects"]), 19)
+        env = next(text for text in self.commands("renders-build") if "cat > /var/lib/fleet-ami/env" in text)
+        self.assertIn("export STORE_S3_PREFIX=factory/" + "3" * 64 + "/renders/store/", env)
+        self.assertIn("export FCVM_COMMIT=" + SOURCE, env)
+        # no renderer and no certificate: the track writes no TLS canary and exports no renderer
+        self.assertNotIn("FLEET_TLS_SECRET", env)
+        self.assertEqual(self.worker.secret_writes, 0)
+        self.assertNotIn("tls", result)
+        self.assertFalse(any("export-renderer" in text for text in self.commands("renders-build")))
+        phases = [text for text in self.commands("renders-build") if "/renders/build.sh" in text]
+        self.assertEqual([re.search(r"build\.sh (\w+)", text).group(1) for text in phases], ["prep", "build", "bake"])
+        upgrade = next(i for i, text in enumerate(self.commands("renders-build")) if "--with-new-pkgs upgrade" in text)
+        prep = next(i for i, text in enumerate(self.commands("renders-build")) if "/renders/build.sh prep" in text)
+        self.assertLess(upgrade, prep)
+
+    def test_the_agent_check_and_the_units_own_words_run_on_the_cold_boot_only(self):
+        result = self.run_driver()
+        self.assertEqual(self.worker.renders_asks, [("renders-agent", "renders-unit"), (), ()])
+        self.assertTrue(result["images"]["renders"]["validation"]["renders_unit"])
+
+    def test_a_pass_without_its_count_is_no_pass(self):
+        # A verdict is the guest's raw one, with the number of failures behind it: a result that
+        # says pass but carries no count (an older or damaged guest) does not publish.
+        for drop in ("renders_host_problem_count", "renders_agent_failure_count", "renders_unit_failure_count"):
+            with self.subTest(drop=drop):
+                self.setUp()
+                self.worker.renders_drop = (drop,)
+                with self.assertRaises(RuntimeError):
+                    self.run_driver()
+                self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
+
+    def test_a_failed_renders_proof_publishes_nothing_and_says_why(self):
+        for proof, words in (("guard", "security"), ("sanitized", "security"), ("launch_path", "launch-path"),
+                             ("renders_host", "2 .*held:engines"), ("renders_agent", "2 .*kill:running"),
+                             ("renders_unit", "unit.*2 .*kill:running")):
+            with self.subTest(proof=proof):
+                self.setUp()
+                self.worker.bad_proof = proof
+                with self.assertRaisesRegex(RuntimeError, words):
+                    self.run_driver()
+                self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
+                self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
+
+    def test_the_validated_image_boots_the_kernel_its_build_installed(self):
+        self.worker.renders_kernel = "7.3.3-fcvm-ba9876543210"
+        with self.assertRaisesRegex(RuntimeError, "kernel"):
+            self.run_driver()
+        self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
+
+    def test_the_build_record_must_name_the_built_commit_and_the_reference_boot_line(self):
+        for field, value in (("fcvm_commit", "f" * 40), ("kitesurf_commit", "main"), ("bundle_sha256", ""),
+                             ("kernel_release", "7.3.3-generic"), ("boot_params", "kvm-arm.mode=nested"),
+                             ("hugepages", 1)):
+            with self.subTest(field=field):
+                self.setUp()
+                self.worker.renders_record[field] = value
+                with self.assertRaises(RuntimeError):
+                    self.run_driver()
+                self.assertFalse(self.broker.candidates, "an image was sealed from a build with a wrong record")
+
+    def test_a_renders_build_refuses_the_pairs_slots_and_the_pair_refuses_its(self):
+        with self.assertRaisesRegex(RuntimeError, "slot"):
+            self.driver.call("launch", "host-build")
+        pair = pipeline.Pipeline(self.broker, self.worker, CONFIG, root=HERE.parents[1],
+                                 clock=lambda: self.now, sleep=self.advance)
+        for slot in pipeline.RENDERS_SLOTS:
+            with self.subTest(slot=slot), self.assertRaisesRegex(RuntimeError, "slot"):
+                pair.call("launch", slot)
+
+    def test_the_pair_is_the_default_track_and_an_unknown_track_is_refused(self):
+        self.assertEqual(pipeline.Pipeline(self.broker, self.worker, CONFIG).track, "pair")
+        self.assertEqual(pipeline.TRACKS, {"pair": pipeline.SLOTS, "renders": pipeline.RENDERS_SLOTS})
+        with self.assertRaisesRegex(RuntimeError, "track"):
+            pipeline.Pipeline(self.broker, self.worker, {**CONFIG, "track": "everything"})
+        # The pair's CodeBuild project sets nothing new: without FLEET_AMI_TRACK it builds the pair.
+        env = {"FLEET_AMI_BROKER_ARN": "b", "FLEET_AMI_BUCKET": "k", "FLEET_AMI_REGION": "r",
+               "FLEET_AMI_ASSET_REGION": "r", "FLEET_AMI_SECRET_REGION": "r",
+               "FLEET_AMI_PUBLISHED_ASSET_BUCKET": "p", "FLEET_AMI_PUBLISHED_ASSET_REGION": "r",
+               "CODEBUILD_BUILD_ID": "i", "CODEBUILD_RESOLVED_SOURCE_VERSION": "c",
+               "FLEET_AMI_CAPABILITY": "x", "FLEET_AMI_TLS_BUILD_ARN": "a", "FLEET_AMI_TLS_TEST_ARN": "b"}
+        self.assertEqual(pipeline.read_config(env)["track"], "pair")
+        source = (HERE / "pipeline.py").read_text().split("\ndef main():", 1)[1]
+        self.assertIn("read_config(os.environ)", source)
+
+
+class RendersRecipeTests(unittest.TestCase):
+    def test_the_boot_line_is_the_nested_arm64_profiles_and_the_references(self):
+        import tomllib
+        conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
+        profile = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())["kernel_profiles"]["nested"]["arm64"]
+        # The recorded campaign's line, numa=off included, which the host kernel's own boot_args
+        # dropped: prep writes these to GRUB after make install-host-kernel, replacing those.
+        self.assertEqual(conf["RENDERS_BOOT_PARAMS"].split(), ["kvm-arm.mode=nested", "numa=off", "arm64.nv2"])
+        self.assertNotIn("numa=off", profile["host_kernel"]["boot_args"].split())
+        _, phases = renders_phases()
+        prep = phases["prep"]
+        write = prep.index('"$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg')
+        # The cloud image's line plus exactly these, as install-host-kernel writes its own.
+        self.assertIn('\\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\\n\' \\\n'
+                      '    "$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg', prep)
+        self.assertLess(prep.index('make install-host-kernel"'), write)
+        self.assertLess(write, prep.index("update-grub", write))
+        self.assertLess(prep.index("update-grub", write), prep.index("renders-kernel"))
+        self.assertEqual(conf["RENDERS_HUGEPAGES"], "34000")
+
+    def test_prep_installs_fcvms_host_kernel_and_records_grubs_default(self):
+        _, phases = renders_phases()
+        prep = phases["prep"]
+        self.assertIn('as_user "cd $SRC && make install-host-kernel"', prep)
+        self.assertLess(prep.index("store_settled"), prep.index("make install-host-kernel"))
+        self.assertLess(prep.index('as_user "cd $SRC && make setup-btrfs"'), prep.index("make install-host-kernel"))
+        record = prep.index("/etc/fcvm-fleet/renders-kernel")
+        self.assertLess(prep.index("make install-host-kernel"), record)
+        self.assertIn("with Linux", prep[record - 300:record])
+
+    def test_prep_loads_the_nic_driver_before_cloud_init_on_the_initrdless_boot(self):
+        # ENA is a module of the arm64 host kernel (its config is the running Ubuntu kernel's, which
+        # has it =m; kernel/host-arm64.conf does not pin it) and the image boots
+        # Ubuntu's initrdless path, as the campaign host did. systemd-modules-load loads the driver,
+        # which binds the present NIC inside the load, and cloud-init-local is ordered after it.
+        _, phases = renders_phases()
+        prep = phases["prep"]
+        self.assertIn("echo ena > /etc/modules-load.d/fcvm-fleet-nic.conf", prep)
+        self.assertIn("install -d /etc/systemd/system/cloud-init-local.service.d", prep)
+        self.assertIn("printf '[Unit]\\nAfter=systemd-modules-load.service\\n' > "
+                      "/etc/systemd/system/cloud-init-local.service.d/10-fcvm-fleet-nic.conf", prep)
+        # the boot path stays Ubuntu's: no initramfs module list, no GRUB_FORCE_PARTUUID override
+        self.assertNotIn("/etc/initramfs-tools/modules", prep)
+        self.assertNotIn("GRUB_FORCE_PARTUUID", prep)
+        self.assertNotIn("95-fcvm-fleet-initrd.cfg", prep)
+        self.assertLess(prep.index("/etc/modules-load.d/fcvm-fleet-nic.conf"), prep.index("systemctl daemon-reload"))
+
+    def test_the_build_runs_only_on_the_built_kernel_and_the_reference_boot_line(self):
+        _, phases = renders_phases()
+        build = phases["build"]
+        boot = build.index('python3 "$HERE/host-check.py" boot')
+        self.assertLess(boot, build.index('as_user "cd $SRC && make build"'))
+        self.assertLess(boot, build.index("store_settled"))
+
+    def test_kitesurf_is_built_at_its_pin_in_a_named_unit_beside_fcvms_build(self):
+        source, phases = renders_phases()
+        build = phases["build"]
+        start = build.index("bg_start fleet-ami-kitesurf")
+        self.assertLess(build.index("git checkout -q -f --detach $FCVM_COMMIT"), start)
+        self.assertLess(start, build.index('as_user "cd $SRC && make build"'))
+        unit = build[start:build.index("\n", build.index("\n", start) + 1)]
+        self.assertIn("kitesurf-dist.sh", unit)
+        # the flavor's own pin, renders.conf's, not the other benchmark arm's kitesurf_pins.sh
+        self.assertIn('"$RENDERS_KITESURF_REV"', unit)
+        wait = build.index('bg_wait fleet-ami-kitesurf "$L/kitesurf.log"')
+        self.assertLess(wait, build.index('as_user "cd $SRC && make test-fleet-renders-agent'))
+        code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("kitesurf_pins.sh", code)
+        self.assertIn('BG_UNITS="fleet-ami-kitesurf"', source)
+        dist = (RENDERS / "kitesurf-dist.sh").read_text()
+        # the repository's build script runs from a copy whose pins name the flavor's commit
+        self.assertIn('bash "$TOOLS/kitesurf_build.sh"', dist)
+        self.assertNotIn('bash "$SRC/bench/chromium/kitesurf_build.sh"', dist)
+        self.assertIn('--rev "$REV"', dist)
+        prepare = dist.index("wpt-engine.mjs prepare")
+        bundle = dist.index("build //packages/engine:dist")
+        self.assertLess(dist.index("kitesurf_build.sh"), prepare)
+        self.assertLess(prepare, bundle)
+        # Bazel's default mode, served from its own output directory (its assets are beside it)
+        self.assertNotIn("-c opt", dist)
+        self.assertNotIn("--compilation_mode", dist)
+        self.assertIn('ln -s "$(readlink -f "$out")" "$DIST"', dist)
+        self.assertIn("kitesurf_seal.py\" write", dist)
+
+    def run_tools(self, rev):
+        """kitesurf-dist.sh's tools(): copies of the build, pins and seal scripts with the pins'
+        commit replaced, in a scratch directory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src/bench/chromium"
+            src.mkdir(parents=True)
+            for name in ("kitesurf_build.sh", "kitesurf_pins.sh", "kitesurf_seal.py"):
+                (src / name).write_bytes((HERE.parents[1] / "bench/chromium" / name).read_bytes())
+            program = ("KITESURF_DIST_LIB=1\n. " + shlex.quote(str(RENDERS / "kitesurf-dist.sh")) + "\n"
+                       "tools " + shlex.quote(str(Path(tmp) / "src")) + " " + shlex.quote(rev) + " "
+                       + shlex.quote(str(Path(tmp) / "tools")) + "\n")
+            done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                                  env={"PATH": "/usr/bin:/bin"})
+            copies = {p.name: p.read_text() for p in (Path(tmp) / "tools").glob("*")} if done.returncode == 0 else {}
+            original = (src / "kitesurf_pins.sh").read_text()
+            return done, copies, original
+
+    def test_kitesurf_is_built_from_copies_whose_pins_name_the_flavors_commit(self):
+        rev = "0123456789abcdef0123456789abcdef01234567"
+        done, copies, original = self.run_tools(rev)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(set(copies), {"kitesurf_build.sh", "kitesurf_pins.sh", "kitesurf_seal.py"})
+        pins = copies["kitesurf_pins.sh"].splitlines()
+        self.assertEqual([line for line in pins if line.startswith("KITESURF_REV=")], ["KITESURF_REV=" + rev])
+        # everything else in the pins (node, pnpm, Bazelisk) is the repository's, and the
+        # repository's own file is left as it was
+        self.assertEqual([line for line in pins if not line.startswith("KITESURF_REV=")],
+                         [line for line in original.splitlines() if not line.startswith("KITESURF_REV=")])
+        self.assertEqual(original, (HERE.parents[1] / "bench/chromium/kitesurf_pins.sh").read_text())
+        for bad in ("main", rev[:12], rev + "0"):
+            with self.subTest(rev=bad):
+                self.assertNotEqual(self.run_tools(bad)[0].returncode, 0)
+
+    def test_the_flavor_runs_the_recorded_campaigns_configuration(self):
+        # The page's reference figures and a live host come from one configuration: the image's
+        # settings that the campaign's summary and host records carry are read from them here,
+        # never typed. The levels, the viewport, the clones' vCPUs, memory and page size and the
+        # engines' recycle threshold are the module's (its defaults, or the search's), not the
+        # image's, and are not compared.
+        summaries = sorted((HERE.parents[1] / "bench/chromium/results").glob("renders-*-summary.json"))
+        self.assertEqual(len(summaries), 1, summaries)
+        summary = json.loads(summaries[0].read_text())
+        conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
+        self.assertEqual(conf["RENDERS_KITESURF_REV"], summary["kitesurf_commit"])
+        held = next(r for r in summary["regimes"] if r["label"] == "held")
+        fcvm, engines = held["sides"]["fcvm"]["setup"], held["sides"]["kitesurf"]["setup"]
+        self.assertEqual(conf["RENDERS_MAX_FCVM"], fcvm["max_in_flight"])
+        self.assertEqual(conf["RENDERS_MAX_ENGINES"], engines["engines"])
+        self.assertEqual(conf["RENDERS_HUGEPAGES"], fcvm["pool_pages"])
+        arguments = dict(word.split("=", 1) for word in held["arguments"].split())
+        self.assertEqual((arguments["MAX_FCVM"], arguments["MAX_ENGINES"]),
+                         (conf["RENDERS_MAX_FCVM"], conf["RENDERS_MAX_ENGINES"]))
+        launch = re.search(r"\nRENDERS_TYPE=(\S+)\n", (HERE / "build-ami.sh").read_text()).group(1)
+        self.assertEqual(launch, summary["instance_type"])
+        # every run's host record names the boot line the image boots with
+        records = sorted((summaries[0].parent / summary["campaign"]).glob("*/host-record.txt"))
+        self.assertTrue(records)
+        for record in records:
+            lines = dict(line.split(": ", 1) for line in record.read_text().splitlines())
+            with self.subTest(run=record.parent.name):
+                self.assertEqual(lines["cmdline"], conf["RENDERS_BOOT_PARAMS"])
+                self.assertEqual(lines["kitesurf"], conf["RENDERS_KITESURF_REV"])
+        # the host kernel's version; its hash is the patches' and config fragment's at the
+        # commit the image builds
+        import tomllib
+        host_kernel = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())[
+            "kernel_profiles"]["nested"]["arm64"]["host_kernel"]
+        self.assertEqual(summary["kernel"].split("-fcvm-")[0], host_kernel["kernel_version"])
+
+    def test_the_build_writes_the_agents_environment_and_runs_the_agent_check(self):
+        _, phases = renders_phases()
+        build = phases["build"]
+        env = build.index('python3 "$HERE/host-check.py" agent-env > /etc/fcvm-fleet/renders.env')
+        record = build.index('python3 "$HERE/host-check.py" record')
+        check = build.index('as_user "cd $SRC && make test-fleet-renders-agent')
+        self.assertLess(build.index('bg_wait fleet-ami-kitesurf'), record)
+        self.assertLess(record, env)
+        self.assertLess(env, check)
+        line = build[build.rindex("\n", 0, check):build.index("\n", check)]
+        for word in ("CASES=running", "FCVM=/usr/local/bin/fcvm", "TAG=$RENDERS_SNAPSHOT_TAG",
+                     "KITESURF=$RENDERS_KITESURF", "DIST=$RENDERS_DIST",
+                     "MAX_FCVM=$RENDERS_CHECK_MAX_FCVM", "MAX_ENGINES=$RENDERS_CHECK_MAX_ENGINES"):
+            self.assertIn(word, line)
+        self.assertLess(check, build.index('python3 "$HERE/host-check.py" host'))
+        # the build's run asserts its own cases and that none failed, rather than printing them
+        names = json.dumps(list(guest.AGENT_RUNNING_CASES), separators=(",", ":"))
+        assertion = "jq -e '[.rows[].case] == " + names + " and .failed == []' /mnt/fcvm-btrfs/renders/build-check.agent-check.json"
+        self.assertIn(assertion, build)
+        self.assertLess(check, build.index(assertion))
+        self.assertNotIn("jq -c '{cases, failed}'", build)
+
+    def test_the_bake_packs_the_store_without_kitesurfs_build_only_state_and_checks_the_host(self):
+        _, phases = renders_phases()
+        bake = phases["bake"]
+        pack = bake.index('python3 "$HERE/../host/store-pack.py"')
+        call = bake[pack:bake.index("\n", bake.index("--exclude=./windows/src" if "windows" in bake else "kitesurf/bazelisk", pack))]
+        for excluded in ("./vm-disks", "./state", "./cache", "./cargo-target*", "./renders",
+                         "./kitesurf/downloads", "./kitesurf/npm-cache", "./kitesurf/pnpm-store",
+                         "./kitesurf/cache", "./kitesurf/bazelisk"):
+            self.assertIn("--exclude='" + excluded + "'" if "*" in excluded else "--exclude=" + excluded, call)
+        for kept in ("./snapshots", "./kitesurf/bazel-root", "./kitesurf/src", "./image-cache"):
+            self.assertNotIn("--exclude=" + kept, call)
+        self.assertLess(pack, bake.index('python3 "$HERE/host-check.py" host'))
+        self.assertLess(bake.index('python3 "$HERE/host-check.py" host'), bake.index("\n  root_has_room"))
+        self.assertIn('STORE_S3_PREFIX=%s', bake)
+
+    def test_the_recipe_reuses_the_gpu_hosts_store_unit_and_scripts(self):
+        _, phases = renders_phases()
+        for name in ("store.sh", "s3-cat.py", "store-pack.py", "fcvm-fleet-store.service"):
+            self.assertFalse((RENDERS / name).exists(), name + " must be the host recipe's, not a copy")
+        for phase in ("prep", "bake"):
+            with self.subTest(phase=phase):
+                self.assertIn('"$HERE/../host/store.sh" "$HERE/../host/s3-cat.py"', phases[phase])
+                self.assertIn('"$HERE/../host/fcvm-fleet-store.service"', phases[phase])
+        enable = [line for line in phases["prep"].splitlines() if line.strip().startswith("systemctl enable ")]
+        self.assertEqual(len(enable), 1)
+        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
+            self.assertIn(unit, enable[0])
+        # The agent is re-enabled on a line of its own (test_multi_user_target_does_not_wait_...).
+        self.assertIn("\n  systemctl reenable fcvm-fleet-renders-agent.service\n", phases["prep"] + "\n")
+
+    def test_the_agents_unit_is_the_benchs_unit(self):
+        unit = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
+        bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
+        props = re.search(r"\nunit_props\(\) \{\n(.*?)\n\}\n", bench, re.S).group(1)
+        for key, value in re.findall(r"-p ([A-Za-z]+)=([^ \"\\]+)", props):
+            if key == "User":
+                continue  # the caller there; the build user here
+            with self.subTest(key=key):
+                self.assertEqual(unit.get(key), [value])
+        conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
+        self.assertEqual(unit["User"], [conf["RENDERS_USER"]])
+        # the default KillMode: with mixed, systemd kills the module's reaper with the agent
+        self.assertNotIn("KillMode", unit)
+        self.assertIn("XDG_RUNTIME_DIR=/run/user/" + conf["RENDERS_UID"], " ".join(unit["Environment"]))
+        self.assertIn("HOME=/home/" + conf["RENDERS_USER"], " ".join(unit["Environment"]))
+        self.assertEqual(unit["EnvironmentFile"], ["/etc/fcvm-fleet/agent.env", "/etc/fcvm-fleet/renders.env"])
+        self.assertEqual(unit["ExecStart"],
+                         ["/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS"])
+        self.assertEqual(unit["ConditionPathExists"], ["/etc/fcvm-fleet/agent.env"])
+        self.assertEqual(unit["AssertPathExists"], ["/etc/fcvm-fleet/renders.conf"])
+        for key in ("Requires", "After"):
+            words = " ".join(unit[key]).split()
+            for name in ("cve-2026-98432-mitigation.service", "fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
+                self.assertIn(name, words, key)
+        self.assertIn("user@" + conf["RENDERS_UID"] + ".service", " ".join(unit["After"]).split())
+
+    def test_the_pool_is_reserved_early_in_boot_and_before_the_store(self):
+        unit = unit_settings(RENDERS / "fcvm-fleet-hugepages.service")
+        self.assertEqual(unit["DefaultDependencies"], ["no"])
+        before = " ".join(unit["Before"]).split()
+        self.assertIn("sysinit.target", before)
+        self.assertIn("fcvm-fleet-store.service", before)
+        self.assertNotIn("After", unit)
+        self.assertEqual(unit["ExecStart"], ["/usr/local/lib/fcvm-fleet/hugepages.sh"])
+        self.assertEqual(unit["WantedBy"], ["sysinit.target"])
+        self.assertEqual(unit["Type"], ["oneshot"])
+        self.assertEqual(unit["RemainAfterExit"], ["yes"])
+
+    def run_pool(self, granted):
+        """hugepages.sh against a stand-in for the kernel that grants at most `granted` pages."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "conf").write_text('RENDERS_HUGEPAGES=34000\n')
+            (root / "nr").write_text("0\n")
+            program = ("HUGEPAGES_LIB=1\n. " + shlex.quote(str(RENDERS / "hugepages.sh")) + "\n"
+                       "pool_ask() { local n=$1; [ \"$n\" -le " + str(granted) + " ] || n=" + str(granted) + "; echo \"$n\" > \"$POOL\"; }\n"
+                       "compact() { echo compacted >> " + shlex.quote(str(root / "compacted")) + "; }\n"
+                       "main\n")
+            result = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                env={"PATH": "/usr/bin:/bin", "RENDERS_CONF": str(root / "conf"), "POOL": str(root / "nr"),
+                     "POOL_TRIES": "3"})
+            compacted = (root / "compacted").read_text().count("compacted") if (root / "compacted").exists() else 0
+            return result, compacted
+
+    def test_the_pool_fails_its_unit_when_the_kernel_gives_fewer_pages(self):
+        result, compacted = self.run_pool(34000)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(compacted, 0)
+        result, compacted = self.run_pool(33999)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("33999 of 34000", result.stdout + result.stderr)
+        self.assertEqual(compacted, 2, "it compacts memory and asks again before it gives up")
+
+    def test_the_agent_can_bind_the_replays_ports_and_use_userfaultfd(self):
+        # The module's replays listen on 80, 443 and 53 of loopback and its clones use
+        # userfaultfd; the agent runs as the build user, as the recorded campaign's module did.
+        _, phases = renders_phases()
+        conf = re.search(r"cat > /etc/sysctl\.d/99-fcvm\.conf <<'X'\n(.*?)\nX\n", phases["prep"], re.S).group(1)
+        keys = dict(line.split("=", 1) for line in conf.splitlines() if "=" in line and not line.startswith("#"))
+        self.assertEqual(keys["net.ipv4.ip_unprivileged_port_start"], "0")
+        self.assertEqual(keys["vm.unprivileged_userfaultfd"], "1")
+        self.assertEqual(keys["kernel.unprivileged_userns_clone"], "1")
+        self.assertEqual(keys["kernel.apparmor_restrict_unprivileged_userns"], "0")
+        self.assertIn("sysctl -e -p /etc/sysctl.d/99-fcvm.conf", phases["prep"])
+        self.assertIn('usermod -aG kvm "$U"', phases["prep"])
+
+
+class RendersHostCheckTests(unittest.TestCase):
+    PARAMS = "kvm-arm.mode=nested numa=off arm64.nv2"
+    RELEASE = "7.3.3-fcvm-0123456789ab"
+    LINE = "BOOT_IMAGE=/vmlinuz-7.3.3-fcvm-0123456789ab root=PARTUUID=00000000-01 ro console=tty1 console=ttyS0 " \
+           "nvme_core.io_timeout=4294967295 kvm-arm.mode=nested numa=off arm64.nv2"
+
+    BASE = "BOOT_IMAGE root ro console nvme_core.io_timeout panic"
+
+    def setUp(self):
+        self.check = host_check()
+
+    def test_the_reference_boot_line_passes(self):
+        self.assertEqual(self.check.boot_problems(self.RELEASE, self.RELEASE, self.LINE, self.PARAMS, self.BASE), [])
+
+    def test_the_boot_line_holds_only_the_base_parameters_and_the_three(self):
+        # an allowlist: anything outside the image's base parameters and RENDERS_BOOT_PARAMS fails,
+        # named by its key alone (a value could be an id)
+        for extra in ("kpti=0", "ssbd=force-off", "nospectre_v2", "idle=poll", "irqaffinity=0-3",
+                      "kvm-arm.vgic_v4_enable=1", "arm64.nopauth", "init_on_alloc=0", "quiet"):
+            with self.subTest(extra=extra):
+                problems = self.check.boot_problems(self.RELEASE, self.RELEASE, self.LINE + " " + extra,
+                                                    self.PARAMS, self.BASE)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(extra.split("=", 1)[0], problems[0])
+                if "=" in extra:
+                    self.assertNotIn(extra.split("=", 1)[1], problems[0])
+        conf = self.conf()
+        self.assertEqual(conf["RENDERS_BOOT_BASE_KEYS"].split(), self.BASE.split())
+
+    def test_no_parameter_the_host_record_keeps_can_be_present_unrecorded(self):
+        # bench/chromium/renders_host_record.py keeps these parameters in a run's record; on the
+        # image's boot line each is one of RENDERS_BOOT_PARAMS or refused by the boot check
+        spec = importlib.util.spec_from_file_location("renders_host_record",
+                                                      HERE.parents[1] / "bench/chromium/renders_host_record.py")
+        record = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(record)
+        conf = self.conf()
+        wanted = {token.split("=", 1)[0] for token in conf["RENDERS_BOOT_PARAMS"].split()}
+        base = set(conf["RENDERS_BOOT_BASE_KEYS"].split())
+        self.assertFalse(wanted & base)
+        for key in record.KERNEL_PARAMETERS:
+            with self.subTest(key=key):
+                self.assertNotIn(key, base)
+                if key not in wanted:
+                    line = self.LINE + " " + key + "=1"
+                    self.assertTrue(self.check.boot_problems(self.RELEASE, self.RELEASE, line,
+                                                             conf["RENDERS_BOOT_PARAMS"], conf["RENDERS_BOOT_BASE_KEYS"]))
+
+    def test_a_boot_line_that_differs_from_the_reference_fails(self):
+        for line in (self.LINE.replace(" numa=off", ""), self.LINE.replace("numa=off", "numa=on"),
+                     self.LINE + " numa=on", self.LINE.replace(" arm64.nv2", ""),
+                     self.LINE.replace("kvm-arm.mode=nested", "kvm-arm.mode=nvhe"),
+                     self.LINE + " hugepages=34000", self.LINE + " mitigations=off",
+                     self.LINE + " transparent_hugepage=never"):
+            with self.subTest(line=line[-40:]):
+                self.assertTrue(self.check.boot_problems(self.RELEASE, self.RELEASE, line, self.PARAMS, self.BASE))
+
+    BUILTIN = "kernel/drivers/net/ethernet/amazon/ena/ena.ko\n"
+    AFTER = {"After": "systemd-remount-fs.service systemd-modules-load.service systemd-journald.socket"}
+
+    LOADER = {"LoadState": "loaded", "ActiveState": "active", "Result": "success"}
+
+    def test_the_nic_driver_is_loaded_before_cloud_init_looks_for_a_nic(self):
+        check = self.check.nic_load_problems
+        self.assertEqual(check("ena", "# a comment\nena\n", True, self.AFTER, self.LOADER, ""), [])
+        cases = (
+            ({"modules_load": None}, "/etc/modules-load.d/fcvm-fleet-nic.conf"),
+            ({"modules_load": "enax\n"}, "ena"),
+            ({"modules_load": "# ena\n"}, "ena"),
+            ({"dropin": False}, "10-fcvm-fleet-nic.conf"),
+            ({"after": {"After": "systemd-remount-fs.service"}}, "systemd-modules-load.service"),
+            ({"after": {}}, "is not ordered after"),
+            ({"after": None}, "is unknown"),
+            # the loader masked, failed or not run: the files and the order are no load
+            ({"loader": {**self.LOADER, "LoadState": "masked", "ActiveState": "inactive"}}, "LoadState=masked"),
+            ({"loader": {**self.LOADER, "ActiveState": "failed", "Result": "exit-code"}}, "did not run with success"),
+            ({"loader": {**self.LOADER, "Result": "exit-code"}}, "Result=exit-code"),
+            ({"loader": {**self.LOADER, "ActiveState": "inactive"}}, "ActiveState=inactive"),
+            ({"loader": {}}, "systemd-modules-load.service"),
+            ({"loader": None}, "is unknown"),
+        )
+        texts = []
+        for change, words in cases:
+            with self.subTest(change=change):
+                args = {"modules_load": "ena\n", "dropin": True, "after": self.AFTER, "loader": self.LOADER}
+                args.update(change)
+                problems = check("ena", args["modules_load"], args["dropin"], args["after"], args["loader"], "")
+                self.assertTrue(problems, change)
+                self.assertTrue(any(words in p for p in problems), problems)
+                texts += problems
+        # a driver built into the kernel binds during the kernel's own start
+        self.assertEqual(check("ena", None, False, None, None, self.BUILTIN), [])
+        # without a NIC driver to look for, nothing passes
+        texts += check("", "ena\n", True, self.AFTER, self.LOADER, "")
+        self.assertTrue(texts[-1])
+        # every sentence reaches the validation record as itself, not as the fixed stand-in
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertTrue(guest.RENDERS_TEXT.fullmatch(text) and "//" not in text, text)
+
+    def test_the_nic_driver_is_the_default_route_interfaces_or_none(self):
+        route = ("Iface\tDestination\tGateway\tFlags\n"
+                 "examplenic0\t00000000\t0102A8C0\t0003\n"
+                 "examplenic1\t0000A8C0\t00000000\t0001\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "class/net/examplenic0").mkdir(parents=True)
+            # an interface without a device/driver link has no driver
+            self.assertEqual(self.check.nic_driver(route, root), "")
+            (root / "bus/pci/drivers/examplenet").mkdir(parents=True)
+            (root / "devices/example0").mkdir(parents=True)
+            (root / "devices/example0/driver").symlink_to(root / "bus/pci/drivers/examplenet")
+            (root / "class/net/examplenic0/device").symlink_to(root / "devices/example0")
+            self.assertEqual(self.check.nic_driver(route, root), "examplenet")
+            self.assertEqual(self.check.nic_driver(route.splitlines()[0] + "\n", root), "")
+        problems = self.check.nic_load_problems("", "ena\n", True, self.AFTER, self.LOADER, "")
+        self.assertTrue(problems and "no default route" in problems[0] and "no driver" in problems[0], problems)
+
+    def test_a_systemctl_read_that_fails_is_none_never_text(self):
+        calls = []
+        def runner(code, out):
+            def go(args):
+                calls.append(args)
+                return SimpleNamespace(returncode=code, stdout=out, stderr="")
+            return go
+        text = "LoadState=loaded\nActiveState=active\nResult=success\n"
+        self.assertEqual(self.check.systemctl_show("systemd-modules-load.service", ("LoadState", "ActiveState", "Result"),
+                                                   runner(0, text)), self.LOADER)
+        self.assertEqual(calls[-1], ["systemctl", "show", "systemd-modules-load.service",
+                                     "-p", "LoadState", "-p", "ActiveState", "-p", "Result"])
+        for code in (1, 4):
+            with self.subTest(code=code):
+                self.assertIsNone(self.check.systemctl_show("systemd-modules-load.service", ("LoadState",),
+                                                            runner(code, "LoadState=loaded\n")))
+
+    def test_the_boot_check_holds_the_nic_order_and_not_grub(self):
+        source = (RENDERS / "host-check.py").read_text()
+        body = source.split("def check_boot(conf):", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("nic_load_problems(", body)
+        self.assertIn('systemctl_show("cloud-init-local.service", ("After",))', body)
+        self.assertIn('systemctl_show("systemd-modules-load.service", ("LoadState", "ActiveState", "Result"))', body)
+        self.assertNotIn('"systemctl"', body, "both reads go through systemctl_show")
+        # each read reaches the check as read, None included: the check decides what a failed read means
+        self.assertIn("NIC_DROPIN.is_file(), after, loader,", body)
+        self.assertNotIn("grub", source.lower())
+        self.assertNotIn("lsinitramfs", source)
+
+    def test_a_kernel_that_is_not_the_built_one_fails(self):
+        for release, expected in (("7.0.0-1009-aws", "7.0.0-1009-aws"), (self.RELEASE, "7.3.3-fcvm-ba9876543210"),
+                                  (self.RELEASE, "")):
+            with self.subTest(release=release, expected=expected):
+                self.assertTrue(self.check.boot_problems(release, expected, self.LINE, self.PARAMS, self.BASE))
+
+    def test_the_pool_is_exactly_the_reservation(self):
+        self.assertEqual(self.check.pool_problems("34000\n", 34000), [])
+        for text in ("33999\n", "68000\n", "", "lots"):
+            with self.subTest(text=text):
+                self.assertTrue(self.check.pool_problems(text, 34000))
+
+    def test_kitesurfs_commit_is_renders_confs_and_a_full_commit(self):
+        conf = self.conf()
+        self.assertEqual(self.check.kitesurf_rev(conf), conf["RENDERS_KITESURF_REV"])
+        for bad in ("", "main", "f964846e", "F" * 40):
+            with self.subTest(rev=bad), self.assertRaises(ValueError):
+                self.check.kitesurf_rev({**conf, "RENDERS_KITESURF_REV": bad})
+        # the check reads the flavor's pin, never the other benchmark arm's pins file
+        self.assertNotIn("kitesurf_pins.sh", (RENDERS / "host-check.py").read_text())
+
+    def test_the_check_refuses_to_run_without_the_images_conf(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.check, "CONF", Path(tmp) / "renders.conf"):
+            with self.assertRaises(SystemExit) as raised:
+                self.check.main(["host-check.py", "boot"])
+            self.assertIn("renders.conf", str(raised.exception))
+
+    def test_the_conf_parser_takes_only_its_own_format(self):
+        conf = self.check.read_conf('# a comment\n\nA=1\nB="two words"\n')
+        self.assertEqual(conf, {"A": "1", "B": "two words"})
+        for text in ("A = 1\n", "export A=1\n", "A=$(id)\n", 'A="unterminated\n', "A=1\nA=2\n", "a=1\n"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.check.read_conf(text)
+
+    def conf(self):
+        return self.check.read_conf((RENDERS / "renders.conf").read_text())
+
+    def test_the_agent_arguments_are_the_modules_options_from_the_conf(self):
+        conf = self.conf()
+        urls = "https://example.com/,https://example.org/"
+        words = self.check.agent_args(conf, RENDERS_RECORD, urls)
+        self.assertEqual(words[:5], ["--renders", "--image", "unused", "--base-port", "1"])
+        self.assertIn("--host-from-imds", words)
+        module = [w.split("=", 1)[1] for w in words if w.startswith("--renders-arg=")]
+        expected = {
+            "--cpus-fcvm": conf["RENDERS_CPUS_FCVM"], "--cpus-engines": conf["RENDERS_CPUS_ENGINES"],
+            "--cpus-harness": conf["RENDERS_CPUS_HARNESS"], "--max-fcvm": conf["RENDERS_MAX_FCVM"],
+            "--max-engines": conf["RENDERS_MAX_ENGINES"], "--snapshot-tag": conf["RENDERS_SNAPSHOT_TAG"],
+            "--kitesurf": conf["RENDERS_KITESURF"], "--kitesurf-dist": conf["RENDERS_DIST"],
+            "--bench": conf["RENDERS_SRC"] + "/bench/chromium", "--corpus": conf["RENDERS_SRC"] + "/bench/chromium/corpus-live",
+            "--urls": urls, "--out": conf["RENDERS_OUT"], "--run-dir": conf["RENDERS_RUN_DIR"],
+            "--status-file": conf["RENDERS_OUT"] + ".status.json"}
+        given = dict(option.split("=", 1) for option in module if not option.startswith("--setup="))
+        self.assertEqual(given, expected)
+        self.assertEqual(sorted(option for option in module if option.startswith("--setup=")),
+                         ["--setup=fcvm.commit=" + SOURCE, "--setup=kitesurf.commit=" + "9" * 40])
+        self.assertEqual(expected["--cpus-fcvm"], "0-39")
+        self.assertEqual(expected["--cpus-engines"], "40-79")
+        self.assertEqual(expected["--cpus-harness"], "80-95")
+        self.assertEqual((expected["--max-fcvm"], expected["--max-engines"]), ("40", "48"))
+        # systemd splits $RENDERS_AGENT_ARGS at whitespace; the benchmark's own options are refused
+        # by the agent, so none is given
+        self.assertTrue(all(not re.search(r"\s", w) for w in words))
+        for refused in ("--levels", "--seconds", "--overlay-text", "--overlay-transform"):
+            self.assertFalse(any(w.startswith("--renders-arg=" + refused) for w in words))
+
+    def test_the_agent_environment_leaves_a_place_for_the_frame_servers_options(self):
+        text = self.check.agent_env(self.conf(), RENDERS_RECORD, "https://example.com/")
+        lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+        self.assertEqual([line.split("=", 1)[0] for line in lines], ["RENDERS_AGENT_ARGS", "RENDERS_FRAME_ARGS"])
+        self.assertEqual(lines[1], "RENDERS_FRAME_ARGS=")
+        self.assertTrue(lines[0].startswith('RENDERS_AGENT_ARGS="--renders ') and lines[0].endswith('"'))
+
+    def test_the_page_list_is_the_campaigns(self):
+        urls = self.check.campaign_urls(HERE.parents[1] / "bench/chromium/corpus_campaign.sh")
+        bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
+        self.assertIn("corpus_campaign.sh", bench)
+        self.assertTrue(urls.startswith("https://") and "," in urls and " " not in urls)
+
+    def test_the_build_record_names_what_the_build_made(self):
+        record = self.check.build_record(fcvm_commit=SOURCE, kitesurf_commit="9" * 40, index_js=b"bundle",
+            release=self.RELEASE, conf=self.conf())
+        self.assertEqual(record, {"fcvm_commit": SOURCE, "kitesurf_commit": "9" * 40,
+            "bundle_sha256": hashlib.sha256(b"bundle").hexdigest(), "kernel_release": self.RELEASE,
+            "boot_params": self.PARAMS, "hugepages": 34000})
+        with self.assertRaises(ValueError):
+            self.check.build_record(fcvm_commit="main", kitesurf_commit="9" * 40, index_js=b"x",
+                                    release=self.RELEASE, conf=self.conf())
+
+
+class RendersVerdictTests(unittest.TestCase):
+    """A verdict comes from the raw result (exit status, raw problems or failed cases), never
+    from the text the record keeps; the record holds one entry for each raw one."""
+
+    PARAMS = "kvm-arm.mode=nested numa=off arm64.nv2"
+    BASE = "BOOT_IMAGE root ro console nvme_core.io_timeout panic"
+    RELEASE = "7.3.3-fcvm-0123456789ab"
+    LINE = "BOOT_IMAGE=/vmlinuz root=LABEL=x ro console=ttyS0 kvm-arm.mode=nested numa=off arm64.nv2"
+
+    def host_check_output(self, line):
+        problems = host_check().boot_problems(self.RELEASE, self.RELEASE, line, self.PARAMS, self.BASE)
+        self.assertTrue(problems)
+        out = json.dumps({"ok": False, "problems": problems}) + "\n"
+        return problems, SimpleNamespace(returncode=1, stdout=out, stderr="")
+
+    def verify(self, **patches):
+        base = dict(sanitized=lambda: True, guard=lambda: True, ordering=lambda kind: None,
+                    launch_path_proof=lambda: True)
+        with patch.multiple(guest, **{**base, **patches}):
+            return guest.verify_renders()
+
+    def test_a_wrong_boot_line_fails_the_boot_and_the_record_counts_its_problems(self):
+        for line in (self.LINE.replace(" numa=off", ""), self.LINE + " mitigations=off"):
+            with self.subTest(line=line[-30:]):
+                problems, done = self.host_check_output(line)
+                with patch.object(guest.subprocess, "run", return_value=done):
+                    result = self.verify()
+                self.assertIs(result["renders_host"], False)
+                self.assertEqual(result["renders_host_problem_count"], len(problems))
+                self.assertEqual(len(result["renders_host_problems"]), len(problems))
+                self.assertTrue(any("numa" in p or "mitigations" in p for p in result["renders_host_problems"]))
+
+    def test_a_check_that_says_ok_with_a_failing_status_or_problems_fails(self):
+        for code, body in ((1, {"ok": True, "problems": []}), (0, {"ok": True, "problems": ["x=y"]}),
+                           (0, {"ok": False, "problems": []}), (0, None)):
+            with self.subTest(code=code, body=body):
+                done = SimpleNamespace(returncode=code, stdout=json.dumps(body) + "\n" if body else "", stderr="")
+                with patch.object(guest.subprocess, "run", return_value=done):
+                    self.assertIs(self.verify()["renders_host"], False)
+
+    def test_a_record_entry_the_sanitiser_drops_is_stood_for_not_lost(self):
+        kept = guest.plain(["the boot line lacks numa=off", "https://example.invalid/x", "a" * 500])
+        self.assertEqual(len(kept), 3)
+        self.assertEqual(kept[0], "the boot line lacks numa=off")
+        self.assertEqual(kept[1], guest.RENDERS_UNREADABLE)
+        self.assertEqual(kept[2], guest.RENDERS_UNREADABLE)
+
+    def agent_proof(self, code, record):
+        """renders_agent_proof against a make that exits `code` and writes `record` (None: none)."""
+        real = tempfile.TemporaryDirectory
+        names = self.all_cases()
+        with real() as directory:
+            def run(argv, **kwargs):
+                out = next(a.split("=", 1)[1] for a in argv if a.startswith("OUT="))
+                if record is not None:
+                    Path(out + ".agent-check.json").write_text(json.dumps(record))
+                return SimpleNamespace(returncode=code)
+            with patch.object(guest, "RENDERS_CONF", RENDERS / "renders.conf"), \
+                 patch.object(guest, "agent_check_cases", lambda path: names), \
+                 patch.object(guest.tempfile, "TemporaryDirectory", lambda dir=None: real(dir=directory)), \
+                 patch.object(guest.os, "chown", lambda *args: None), \
+                 patch.object(guest.subprocess, "run", side_effect=run):
+                return guest.renders_agent_proof()
+
+    def all_cases(self):
+        return guest.agent_check_cases(HERE.parents[1] / "bench/chromium/renders_agent_check.py")
+
+    def test_the_agent_check_passes_only_with_every_case_a_clean_exit_and_nothing_failed(self):
+        names = self.all_cases()
+        rows = [{"case": n, "ok": True} for n in names]
+        self.assertEqual(self.agent_proof(0, {"rows": rows, "cases": len(rows), "failed": []}), (True, []))
+        for code, record in ((1, {"rows": rows, "cases": len(rows), "failed": []}),
+                             (0, {"rows": rows[:-1], "cases": len(rows) - 1, "failed": []}),
+                             (0, None),
+                             (0, {"rows": rows, "cases": len(rows), "failed": ["stop:serve#tail"]})):
+            with self.subTest(code=code, record=None if record is None else record["failed"]):
+                ok, failures = self.agent_proof(code, record)
+                self.assertIs(ok, False)
+                self.assertTrue(failures)
+        # a failing case whose name the record cannot keep: still a failure, still one entry
+        with patch.multiple(guest, sanitized=lambda: True, guard=lambda: True, ordering=lambda kind: None,
+                            launch_path_proof=lambda: True, renders_host_proof=lambda: (True, []),
+                            renders_agent_proof=lambda: (False, ["stop:serve#tail"]),
+                            renders_unit_proof=lambda: (True, [])):
+            result = guest.verify_renders("renders-agent", "renders-unit")
+        self.assertIs(result["renders_agent"], False)
+        self.assertEqual(result["renders_agent_failure_count"], 1)
+        self.assertEqual(result["renders_agent_failures"], [guest.RENDERS_UNREADABLE])
+
+    def test_every_case_is_the_checks_own_list(self):
+        source = (HERE.parents[1] / "bench/chromium/renders_agent_check.py").read_text()
+        running = re.findall(r'self\.run_case\("([a-z]+)"', source)
+        names = self.all_cases()
+        self.assertEqual(names[:len(running)], running)
+        self.assertEqual(running, ["hello", "renders", "overlay", "stop"])
+        self.assertIn("kill:running:TERM", names)
+        self.assertIn("stop:engines-starting", names)
+        # the defaults renders_bench.sh hands the check are the check's own
+        bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
+        check = importlib.util.spec_from_file_location("rac", HERE.parents[1] / "bench/chromium/renders_agent_check.py")
+        stages = re.search(r'agent-check\)\n\s+stages="\$\{1:-([^}]+)\}"', bench).group(1)
+        hold = re.search(r'--hold-stages "\$\{HOLD_STAGES:-([^}]+)\}"', bench).group(1)
+        self.assertEqual([n for n in names if n.startswith("kill:")],
+                         [f"kill:{e.split(':')[0]}:{e.split(':')[1] if ':' in e else 'KILL'}" for e in stages.split(",")])
+        self.assertEqual([n for n in names if n.startswith("stop:")], ["stop:" + h for h in hold.split(",")])
+
+
+class RendersUnitProofTests(unittest.TestCase):
+    """The cold boot starts the image's own unit words: the installed unit's [Service] settings
+    and its ExecStart, with the image's renders.env and a validation agent.env that gives
+    --stdio, under renders_agent_check.py's running case."""
+
+    def test_the_command_is_the_units_own_words(self):
+        unit = (RENDERS / "fcvm-fleet-renders-agent.service").read_text()
+        argv = guest.unit_command(unit, "/tmp/validation-agent.env", "fcvm-fleet-renders-unit-check")
+        self.assertEqual(argv[:6], ["systemd-run", "--unit", "fcvm-fleet-renders-unit-check", "--collect", "--quiet", "--pipe"])
+        settings = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
+        props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
+        for key, values in settings.items():
+            if key in ("ExecStart", "Description", "Requires", "After", "Wants", "ConditionPathExists", "AssertPathExists", "WantedBy"):
+                continue
+            for value in values:
+                if value == "/etc/fcvm-fleet/agent.env":
+                    value = "/tmp/validation-agent.env"
+                self.assertIn(key + "=" + value, props)
+        self.assertNotIn("EnvironmentFile=/etc/fcvm-fleet/agent.env", props)
+        # the transient unit never restarts the agent, whatever the installed unit says
+        self.assertIn("Restart=on-failure", props)
+        self.assertEqual(props[-1], "Restart=no")
+        self.assertEqual(argv[-6:], settings["ExecStart"][0].split())
+
+    def test_the_census_is_renders_bench_shs(self):
+        # Both take the state and data directories from fcvm's own answer. The state directory
+        # here is not under the data directory, so neither side can have joined one to the other.
+        conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
+        paths = {"state_dir": "/run/example-runtime/state", "data_dir": "/mnt/example-data"}
+        ours = guest.unit_census(conf, "fcvm-fleet-renders-unit-check", paths)
+        self.assertEqual(ours[ours.index("--state-dir") + 1], "/run/example-runtime/state")
+        self.assertEqual(ours[ours.index("--vm-dir") + 1], "/mnt/example-data/vm-disks")
+        bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
+        fn = re.search(r"\ncensus_args\(\) \{.*?\n\}\n", bench, re.S).group(0)
+        env = {"PATH": "/usr/bin:/bin", "UNIT": "fcvm-fleet-renders-unit-check",
+               "STATUS": conf["RENDERS_OUT"] + ".status.json", "OUT": conf["RENDERS_OUT"],
+               "RUN_DIR": conf["RENDERS_RUN_DIR"], "TAG": conf["RENDERS_SNAPSHOT_TAG"],
+               "MAX_ENGINES": conf["RENDERS_MAX_ENGINES"],
+               "FCVM_STATE_DIR": paths["state_dir"], "FCVM_DATA_ROOT": paths["data_dir"]}
+        done = subprocess.run(["bash", "-c", fn + "census_args"], capture_output=True, env=env, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(ours, done.stdout.decode().split("\0")[:-1])
+
+    def test_a_census_without_fcvms_directories_prints_nothing(self):
+        # Without fcvm's answer (unset, empty or not absolute) the census is refused whole: a
+        # census of an empty state directory would count no state and pass.
+        bench = (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text()
+        fn = re.search(r"\ncensus_args\(\) \{.*?\n\}\n", bench, re.S).group(0)
+        base = {"PATH": "/usr/bin:/bin", "UNIT": "u", "STATUS": "/s", "OUT": "/o", "RUN_DIR": "/r", "TAG": "t",
+                "MAX_ENGINES": "2", "FCVM_DATA_DIR": "/mnt/fcvm-btrfs"}
+        good = {"FCVM_STATE_DIR": "/state", "FCVM_DATA_ROOT": "/data"}
+        for missing in ({}, {"FCVM_STATE_DIR": "/state"}, {"FCVM_DATA_ROOT": "/data"},
+                        {**good, "FCVM_STATE_DIR": ""}, {**good, "FCVM_DATA_ROOT": "data"}):
+            with self.subTest(missing=missing):
+                done = subprocess.run(["bash", "-c", fn + "census_args"], capture_output=True,
+                                      env={**base, **missing}, timeout=10)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertEqual(done.stdout, b"")
+                self.assertIn(b"BLOCKED: census_args", done.stderr)
+        # and each mode loads fcvm's answer before it takes the census, and refuses an empty one
+        for mode in ("teardown-check", "agent-check"):
+            body = bench.split(f"    {mode})\n", 1)[1].split(";;", 1)[0]
+            self.assertLess(body.index("load_fcvm_paths || exit 2"), body.index("< <(census_args)"), mode)
+            self.assertIn('[ "${#count[@]}" -gt 0 ] ||', body, mode)
+
+    def unit_with(self, binary):
+        return ("[Unit]\nDescription=x\n\n[Service]\nUser=ubuntu\n"
+                "Environment=HOME=/home/example XDG_RUNTIME_DIR=/run/user/1000 RUST_LOG=info\n"
+                "Environment=PATH=/usr/bin:/bin\n"
+                f"ExecStart={binary} fleet agent $FLEET_AGENT_ARGS\n\n[Install]\nWantedBy=multi-user.target\n")
+
+    def test_the_units_fcvm_names_the_directories_or_the_proof_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, seen = Path(directory, "fcvm"), Path(directory, "seen")
+            def answer(body):
+                fake.write_text("#!/bin/bash\n" + body)
+                fake.chmod(0o755)
+                return guest.unit_fcvm_paths(self.unit_with(fake))
+            # the unit's binary, asked `paths --json`, with the unit's Environment= and nothing else
+            paths = answer(f'printf \'%s|%s|%s\\n\' "$*" "$HOME" "${{FCVM_DATA_DIR-unset}}" > {seen}\n'
+                           'echo \'{"state_dir":"/run/example/state","data_dir":"/mnt/example","more":1}\'\n')
+            self.assertEqual(paths, {"state_dir": "/run/example/state", "data_dir": "/mnt/example"})
+            self.assertEqual(seen.read_text(), "paths --json|/home/example|unset\n")
+            for body in ("exit 3\n", "echo not json\n", "echo '[1]'\n",
+                         'echo \'{"state_dir":"/s"}\'\n', 'echo \'{"state_dir":"","data_dir":"/d"}\'\n',
+                         'echo \'{"state_dir":"state","data_dir":"/d"}\'\n',
+                         'echo \'{"state_dir":"/s","data_dir":7}\'\n'):
+                with self.subTest(body=body):
+                    with self.assertRaisesRegex(RuntimeError, "paths --json"):
+                        answer(body)
+        with self.assertRaisesRegex(RuntimeError, "no ExecStart"):
+            guest.unit_fcvm_paths("[Service]\nUser=ubuntu\n")
+
+    def test_the_proof_needs_the_unit_verified_and_every_running_case(self):
+        names = ["hello", "renders", "overlay", "stop"]
+        census = []
+        paths_answer = '{"state_dir": "/run/example/state", "data_dir": "/mnt/example"}'
+        def run(verify_code, record):
+            real = tempfile.TemporaryDirectory
+            with real() as directory:
+                def go(argv, **kwargs):
+                    if argv[0] == "systemd-analyze":
+                        return SimpleNamespace(returncode=verify_code, stdout="", stderr="")
+                    if argv[1:] == ["paths", "--json"]:
+                        self.assertEqual(argv[0], "/usr/local/bin/fcvm")
+                        return SimpleNamespace(returncode=0 if paths_answer else 1, stdout=paths_answer, stderr="")
+                    census.append(argv)
+                    out = argv[argv.index("--out") + 1]
+                    if record is not None:
+                        Path(out).write_text(json.dumps(record))
+                    return SimpleNamespace(returncode=0 if record and not record["failed"] else 1)
+                conf = RENDERS / "renders.conf"
+                text = conf.read_text().replace("RENDERS_SRC=/home/ubuntu/fcvm", "RENDERS_SRC=" + str(HERE.parents[1]))
+                local = Path(directory) / "renders.conf"
+                local.write_text(text)
+                with patch.object(guest, "RENDERS_CONF", local), \
+                     patch.object(guest, "RENDERS_UNIT", RENDERS / "fcvm-fleet-renders-agent.service"), \
+                     patch.object(guest.tempfile, "TemporaryDirectory", lambda dir=None: real(dir=directory)), \
+                     patch.object(guest.subprocess, "run", side_effect=go):
+                    return guest.renders_unit_proof()
+        good = {"rows": [{"case": n, "ok": True} for n in names], "cases": 4, "failed": []}
+        self.assertEqual(run(0, good), (True, []))
+        # the check counted the directories the unit's fcvm named
+        self.assertEqual(census[-1][census[-1].index("--state-dir") + 1], "/run/example/state")
+        self.assertEqual(census[-1][census[-1].index("--data-dir") + 1], "/mnt/example")
+        # a unit whose fcvm does not name them fails the proof before any check runs
+        ran, paths_answer = len(census), ""
+        ok, failures = run(0, good)
+        self.assertIs(ok, False)
+        self.assertEqual(failures, ["the agent unit's fcvm did not name its state and data directories"])
+        self.assertEqual(len(census), ran)
+        paths_answer = '{"state_dir": "/run/example/state", "data_dir": "/mnt/example"}'
+        for verify_code, record in ((1, good), (0, None), (0, {**good, "rows": good["rows"][:2], "cases": 2}),
+                                    (0, {**good, "failed": ["renders"]})):
+            with self.subTest(verify=verify_code, record=None if record is None else record["cases"]):
+                ok, failures = run(verify_code, record)
+                self.assertIs(ok, False)
+                self.assertTrue(failures)
+
+
+class RendersGuestTests(unittest.TestCase):
+    def test_renders_verification_runs_the_agent_check_only_when_asked(self):
+        asked = []
+        with patch.multiple(guest, sanitized=lambda: True, guard=lambda: True, ordering=lambda kind: asked.append(kind),
+                            launch_path_proof=lambda: True, renders_host_proof=lambda: (True, []),
+                            renders_agent_proof=lambda: asked.append("agent") or (True, []),
+                            renders_unit_proof=lambda: asked.append("unit") or (True, [])):
+            cold = guest.verify_renders("renders-agent", "renders-unit")
+            warm = guest.verify_renders()
+        self.assertEqual(asked, ["renders", "agent", "unit", "renders"])
+        for result in (cold, warm):
+            self.assertTrue(result["guard"] and result["sanitized"] and result["launch_path"] and result["renders_host"])
+            self.assertEqual(result["kernel_release"], os.uname().release)
+        self.assertTrue(cold["renders_agent"] and cold["renders_unit"])
+        self.assertEqual((cold["renders_agent_failure_count"], cold["renders_unit_failure_count"]), (0, 0))
+        self.assertFalse(warm["renders_agent"] or warm["renders_unit"])
+        with self.assertRaisesRegex(RuntimeError, "unknown validator proof"):
+            guest.verify_renders("viewer-path")
+
+    def test_renders_failures_reach_the_record_as_short_plain_strings(self):
+        with patch.multiple(guest, sanitized=lambda: True, guard=lambda: True, ordering=lambda kind: None,
+                            launch_path_proof=lambda: True,
+                            renders_host_proof=lambda: (False, ["the pool holds 0 of 34000 2 MiB pages", "x" * 500]),
+                            renders_agent_proof=lambda: (False, ["kill:running", "https://example.invalid/?token=secret"]),
+                            renders_unit_proof=lambda: (True, [])):
+            result = guest.verify_renders("renders-agent", "renders-unit")
+        self.assertFalse(result["renders_host"])
+        self.assertEqual(result["renders_host_problems"], ["the pool holds 0 of 34000 2 MiB pages", guest.RENDERS_UNREADABLE])
+        self.assertFalse(result["renders_agent"])
+        self.assertEqual(result["renders_agent_failures"], ["kill:running", guest.RENDERS_UNREADABLE])
+
+    def test_the_agent_check_runs_as_the_build_user_through_make(self):
+        source = (HERE / "pipeline_guest.py").read_text()
+        body = source.split("def renders_agent_proof():", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn('"runuser", "-u", conf["RENDERS_USER"]', body)
+        self.assertIn('"make", "-C", conf["RENDERS_SRC"], "test-fleet-renders-agent"', body)
+        self.assertIn('"FCVM=/usr/local/bin/fcvm"', body)
+        self.assertNotIn("CASES=", body, "the validation runs every case")
+
+    def test_renders_ordering_waits_for_the_pool_and_the_store(self):
+        reads = []
+        def command(args, timeout=120):
+            if "--property=ActiveState" in args:
+                reads.append(args)
+                return "\n".join("active" for _ in args[2:-2])
+            if "--property=ActiveEnterTimestampMonotonic" in args:
+                return "10"
+            if args[:2] == ["systemctl", "is-active"]:
+                return "active"
+            return "20"
+        with patch.object(guest, "command", side_effect=command):
+            guest.ordering("renders")
+        self.assertIn("fcvm-fleet-hugepages.service", reads[0])
+        self.assertIn("fcvm-fleet-store.service", reads[0])
+        self.assertNotIn("fcvm-fleet-renders-agent.service", reads[0], "a validator runs no agent")
+
+    def test_renders_diagnostics_and_seal(self):
+        prefix = "builders/arn:aws:ec2:us-west-2:111111111111:instance/i-" + "a" * 17 + "/"
+        for phase in ("prep", "build", "bake"):
+            with self.subTest(phase=phase), patch.object(guest, "bucket_client") as client, \
+                    patch.object(guest.os, "open", side_effect=OSError("no log in this test")):
+                with self.assertRaises(OSError):
+                    guest.export_diagnostics("example-images", prefix, "us-west-2", "renders", phase)
+                client.assert_called_once()
+        with patch.object(guest, "bucket_client") as client, self.assertRaises(RuntimeError):
+            guest.export_diagnostics("example-images", prefix, "us-west-2", "renders", "image")
+        client.assert_not_called()
+        steps = []
+        with patch.multiple(guest, clean_identity=lambda: steps.append("clean"), sanitized=lambda: steps.append("sanitized"),
+                            guard=lambda: steps.append("guard"), store_parts=lambda: steps.append("store"),
+                            command=lambda args, timeout=120: steps.append(args[0])), \
+                patch.object(guest.Path, "write_text", lambda self, text: steps.append("machine-id")):
+            guest.seal("renders")
+        self.assertEqual(steps[:4], ["clean", "sanitized", "guard", "store"])
+
+    def test_the_build_record_is_read_and_checked_on_the_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "renders-build.json"
+            path.write_text(json.dumps(RENDERS_RECORD))
+            with patch.object(guest, "RENDERS_RECORD", path), patch.object(guest, "RENDERS_CONF", RENDERS / "renders.conf"):
+                self.assertEqual(guest.renders_record(), RENDERS_RECORD)
+                path.write_text(json.dumps({**RENDERS_RECORD, "extra": "field"}))
+                with self.assertRaises(RuntimeError):
+                    guest.renders_record()
+
+
+class KernelPurgeTests(unittest.TestCase):
+    """A build from a released image keeps earlier builds' kernels unless prep removes them:
+    they filled /boot and every host build since 2026-12-05 failed in update-initramfs
+    (ejc3/aws#1315)."""
+
+    SCRIPT = HERE / "common/purge-old-kernels.sh"
+    KEEP = "7.3.6-fcvm-aaaaaaaaaaaa"
+    OLD_FCVM = ("7.3.6-fcvm-bbbbbbbbbbbb", "7.3.3-fcvm-cccccccccccc")
+    UBUNTU = "7.0.0-1018-aws"
+
+    def test_prep_purges_old_kernels_before_it_regenerates_the_initramfs(self):
+        for recipe in ("host/build.sh", "tile/build.sh"):
+            with self.subTest(recipe=recipe):
+                prep = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", (HERE / recipe).read_text(), re.S))["prep"]
+                call = prep.index('bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"')
+                self.assertLess(call, prep.index("update-initramfs -u"))
+
+    def tree(self, top):
+        root = top / "root"
+        for version in (self.KEEP, *self.OLD_FCVM, self.UBUNTU):
+            for name in ("vmlinuz", "initrd.img", "System.map", "config"):
+                (root / "boot").mkdir(parents=True, exist_ok=True)
+                (root / "boot" / f"{name}-{version}").write_text(version)
+            (root / "lib/modules" / version / "kernel").mkdir(parents=True)
+        (root / "boot" / f"initrd.img-{self.OLD_FCVM[0]}.bak").write_text("old")
+        return root
+
+    def stubs(self, top, autoremove, fcvm):
+        bin_dir = top / "bin"
+        bin_dir.mkdir()
+        log = top / "apt.log"
+        (bin_dir / "apt-get").write_text(
+            "#!/bin/bash\n"
+            f"if [[ \" $* \" == *\" -s \"* ]]; then cat {shlex.quote(str(autoremove))}; exit 0; fi\n"
+            f"echo \"$*\" >> {shlex.quote(str(log))}\n")
+        (bin_dir / "dpkg-query").write_text(f"#!/bin/bash\ncat {shlex.quote(str(fcvm))}\n")
+        for stub in ("apt-get", "dpkg-query"):
+            (bin_dir / stub).chmod(0o755)
+        return bin_dir, log
+
+    def run_purge(self, top, root, bin_dir):
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        return subprocess.run(["bash", str(self.SCRIPT), "--packages", str(root), self.KEEP],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_purge_leaves_only_the_running_kernel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            root = self.tree(top)
+            autoremove = top / "autoremove"
+            autoremove.write_text(
+                "Reading package lists...\n"
+                "Purg linux-image-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
+                "Purg linux-modules-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
+                "Purg libunused1 [1.0]\n"
+                "Purg linux-firmware [20240318.git3b128b60-0ubuntu2]\n")
+            fcvm = top / "fcvm"
+            fcvm.write_text(f"ii |linux-image-{self.KEEP}\nii |linux-image-{self.OLD_FCVM[0]}\n"
+                            f"rc |linux-image-{self.OLD_FCVM[1]}\nun |linux-image-7.3.6-fcvm-dddddddddddd\n")
+            bin_dir, log = self.stubs(top, autoremove, fcvm)
+            result = self.run_purge(top, root, bin_dir)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            purged = log.read_text().split()
+            self.assertEqual(purged[:4], ["-o", "DPkg::Lock::Timeout=600", "purge", "-y"], purged)
+            self.assertEqual(sorted(purged[4:]), sorted([
+                "linux-image-7.0.0-1014-aws", "linux-modules-7.0.0-1014-aws",
+                f"linux-image-{self.OLD_FCVM[0]}", f"linux-image-{self.OLD_FCVM[1]}"]))
+            boot = sorted(p.name for p in (root / "boot").iterdir())
+            self.assertEqual(boot, sorted(f"{name}-{version}" for version in (self.KEEP, self.UBUNTU)
+                                          for name in ("vmlinuz", "initrd.img", "System.map", "config")))
+            modules = sorted(p.name for p in (root / "lib/modules").iterdir())
+            self.assertEqual(modules, sorted([self.KEEP, self.UBUNTU]))
+            self.assertTrue((root / "lib/modules" / self.KEEP / "kernel").is_dir())
+            self.assertIn("space before", result.stdout)
+            self.assertIn("space after", result.stdout)
+
+            # A second run, with nothing left to remove, succeeds and changes nothing.
+            autoremove.write_text("Reading package lists...\n")
+            fcvm.write_text(f"ii |linux-image-{self.KEEP}\n")
+            log.unlink()
+            again = self.run_purge(top, root, bin_dir)
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("no kernel package to purge", again.stdout)
+            self.assertFalse(log.exists())
+            self.assertEqual(sorted(p.name for p in (root / "boot").iterdir()), boot)
+
+    def test_the_purge_refuses_without_a_kernel_to_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(Path(tmp))
+            result = subprocess.run(["bash", str(self.SCRIPT), str(root), ""], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(len(list((root / "boot").iterdir())), 17)
+
+
+
+class HostBootPrefetchTests(unittest.TestCase):
+    """The GPU host reads its boot's root volume pieces from init= (host/boot-init.c), issue #2344."""
+
+    def recipe(self, phase):
+        text = (HERE / "host/build.sh").read_text()
+        return text.split("\n" + phase + ")\n", 1)[1].split("\n  ;;", 1)[0].splitlines()
+
+    def boot_list(self):
+        spec = importlib.util.spec_from_file_location("boot_list", HERE / "host/boot-list.py")
+        value = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(value)
+        return value
+
+    def test_the_boot_line_names_boot_init_only_after_prep_built_it(self):
+        prep = self.recipe("prep")
+        def at(pattern):
+            found = [i for i, line in enumerate(prep) if re.search(pattern, line)]
+            self.assertTrue(found, pattern)
+            return found[0]
+        built = max(at(r"gcc .*-static .*-o /usr/local/lib/fcvm-fleet/boot-init .*boot-init\.c"),
+                    at(r"gcc .*-static .*-o /usr/local/lib/fcvm-fleet/prefetch .*prefetch\.c"))
+        named = at(r"init=/usr/local/lib/fcvm-fleet/boot-init\"' > /etc/default/grub\.d/")
+        self.assertLess(built, named)
+        self.assertLess(named, at(r"^  update-grub$"))
+        # The reboot after prep records the boot's reads: it must not prefetch a base image's list.
+        self.assertTrue(any("rm -f /etc/fcvm-fleet/boot-prefetch.list" in line for line in prep))
+
+    def test_the_build_phase_records_the_boot_before_it_reads_anything_else(self):
+        build = self.recipe("build")
+        settled = next(i for i, line in enumerate(build) if line.strip().startswith("store_settled"))
+        commands = [line.strip() for line in build[settled + 1:] if line.strip() and not line.strip().startswith("#")]
+        self.assertIn('/resident.py" "$S/boot-pieces.list" / ', commands[0])
+        self.assertEqual(commands[1], 'python3 "$HERE/boot-list.py" order "$S/boot-pieces.list"')
+        self.assertTrue(any('warm-root.sh" "$G0" "$S/launch-files.list"' in line for line in build))
+        bake = "\n".join(self.recipe("bake"))
+        self.assertIn('boot-list.py" assemble "$S/boot-pieces.list" "$S/launch-files.list" /etc/fcvm-fleet/boot-prefetch.list', bake)
+        self.assertNotIn("fcvm-fleet-prefetch.service", bake)
+        source = (HERE / "host/boot-init.c").read_text()
+        self.assertIn('#define LIST "/etc/fcvm-fleet/boot-prefetch.list"', source)
+
+    def test_the_boot_list_puts_systemd_first_and_covers_the_store_and_the_launch(self):
+        boot_list = self.boot_list()
+        pieces = [("/usr/lib/python3/dist-packages/botocore/data/endpoints.json", 0, 4096),
+                  ("/usr/bin/zstd", 0, 8192), ("/usr/lib/python3.12/os.py", 0, 4096),
+                  ("/usr/lib/systemd/system/fcvm-fleet-store.service", 0, 4096),
+                  ("/usr/lib/systemd/systemd", 0, 65536), ("/usr/bin/tar", 0, 4096),
+                  ("/usr/bin/mkfs.btrfs", 0, 4096), ("/usr/local/lib/fcvm-fleet/s3-cat.py", 0, 4096)]
+        ordered = [p[0] for p in boot_list.order(pieces)]
+        self.assertEqual(ordered[:3], ["/usr/lib/systemd/systemd", "/usr/lib/systemd/system/fcvm-fleet-store.service",
+                                       "/usr/lib/python3.12/os.py"])
+        self.assertEqual(boot_list.missing_store_tools(pieces), [])
+        self.assertEqual(boot_list.missing_store_tools(pieces[2:5]), ["s3-cat.py", "zstd", "tar", "mkfs.btrfs", "botocore"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launch = root / "fcvm"; launch.write_bytes(b"x" * 5000)
+            (root / "pieces").write_text("".join(f"{n}\t{o}\t{l}\n" for n, o, l in pieces))
+            (root / "launch").write_text(f"{launch}\n{root / 'gone'}\n")
+            run = lambda env: subprocess.run([sys.executable, "-B", str(HERE / "host/boot-list.py"), "assemble",
+                                              str(root / "pieces"), str(root / "launch"), str(root / "out")],
+                                             capture_output=True, text=True, env=env)
+            done = run({k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = (root / "out").read_text().splitlines()
+            self.assertEqual(len(lines), len(pieces) + 1)
+            self.assertEqual(lines[-1], f"{launch}\t0\t5000")
+            (root / "pieces").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            refused = run({k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("did not restore the store", refused.stderr)
+
+    def test_the_first_image_override_reaches_the_assembler_from_the_build_env(self):
+        # build-ami.sh env writes plain assignments to /var/lib/fleet-ami/env, which build.sh
+        # sources without exporting: the bake's assembler must be handed the override itself.
+        line = next(l.strip() for l in self.recipe("bake") if 'boot-list.py" assemble' in l)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "boot-pieces.list").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            (root / "launch-files.list").write_text(f"{HERE / 'host/boot-list.py'}\n")
+            (root / "env").write_text("BOOT_LIST_WITHOUT_STORE='1'\n")
+            script = (f'set -e; HERE={HERE / "host"}; S={root}; . "$S/env"\n'
+                      + line.replace("/etc/fcvm-fleet/boot-prefetch.list", str(root / "out")) + "\n")
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len((root / "out").read_text().splitlines()), 2)
+
+    def test_boot_init_execs_init_with_the_kernels_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init = root / "init"; seen = root / "seen"
+            init.write_text(f"#!/bin/sh\necho \"$0 $*\" > {seen}\n"); init.chmod(0o755)
+            built = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", f'-DINIT="{init}"',
+                                    f'-DPREFETCH="{root}/none"', "-o", str(root / "boot-init"),
+                                    str(HERE / "host/boot-init.c")], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            subprocess.run([str(root / "boot-init"), "splash", "single"], check=True, timeout=30)
+            self.assertEqual(seen.read_text(), f"{init} splash single\n")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

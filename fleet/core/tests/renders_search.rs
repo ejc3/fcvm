@@ -95,8 +95,8 @@ impl Ladder {
     }
 }
 
-/// A worker: when it is free again, and the render it carries (page, ms, level, done at).
-type Worker = (f64, Option<(usize, f64, u32, f64)>);
+/// A worker: when it is free again, and the render it carries (page, ms, level, epoch, done at).
+type Worker = (f64, Option<(usize, f64, u32, u64, f64)>);
 
 struct Run {
     /// The level after each simulated second.
@@ -136,13 +136,14 @@ fn run(l: &Ladder, params: SearchParams, seed: u64, seconds: u64) -> Run {
                 workers.push((0.0, None));
             }
             for (i, w) in workers.iter_mut().enumerate() {
-                if let Some((page, ms, at, done_at)) = w.1 {
+                if let Some((page, ms, at, epoch, done_at)) = w.1 {
                     if done_at <= now {
                         search.render(Render {
                             page,
                             ms,
                             ok: true,
                             level: at,
+                            epoch,
                         });
                         done += 1;
                         w.1 = None;
@@ -152,7 +153,7 @@ fn run(l: &Ladder, params: SearchParams, seed: u64, seconds: u64) -> Run {
                     let page = cursor % n_pages;
                     cursor += 1;
                     let ms = l.render_ms(level, page, draw());
-                    w.1 = Some((page, ms, level, now + ms));
+                    w.1 = Some((page, ms, level, search.epoch(), now + ms));
                     w.0 = now + ms + l.gap_ms;
                 }
             }

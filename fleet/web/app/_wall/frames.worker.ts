@@ -30,6 +30,7 @@ import {
   parseFrame,
   parseStreamHeader,
   reconnectDelayMs,
+  RestartCounter,
   frameOpenDeadlineMs,
   admitMessage,
   sameStreamAtAnyHeight,
@@ -46,6 +47,7 @@ import {
   type SyncChoice,
   acquireFrozen,
   FrameLog,
+  FramePacer,
   type TileFrameStats,
   accessUnitWithNoReorder,
 } from "../../core/index.ts";
@@ -105,6 +107,8 @@ class TileStream {
   appearedAt: number | null = null;
   /** When each recent frame arrived, was decoded and was first drawn in step (core/lag.ts). */
   readonly log = new FrameLog();
+  /** Times the renderer dropped this stream's queue: the link did not carry it (core/linkbudget.ts). */
+  readonly restarts = new RestartCounter();
 
   /** The direct token the next socket sends first (the newest the page was given). */
   admit: string | null;
@@ -133,6 +137,7 @@ class TileStream {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
     this.ctl = { ...newStream(this.height), wanted: this.height };
+    this.restarts.opened();
     this.clearOpenDeadline();
     // A connect whose packets are dropped never fails on its own: close it, which retries.
     this.openDeadline = setTimeout(() => {
@@ -203,6 +208,7 @@ class TileStream {
   private onHeader(text: string): void {
     const h = parseStreamHeader(text);
     if (!h) return;
+    this.restarts.onHeader(text);
     this.crop = h.crop;
     this.grid = h.grid;
     this.configure(h.codec, h.width, h.height);
@@ -230,6 +236,7 @@ class TileStream {
     if (!p.ok) return;
     const f = p.frame;
     this.log.arrived(f.t, arrivedAt);
+    this.restarts.arrived(f);
     if (f.keyframe && (f.width !== this.codedW || f.height !== this.codedH || !this.decoder || this.decoder.state !== "configured")) {
       // A size change, or no header: take the codec from the keyframe's SPS.
       const sps = splitNals(f.data).find((n) => nalType(n) === NAL_SPS);
@@ -425,6 +432,11 @@ const drawTimes: number[] = [];
 /** Local ms at which each new common time was first drawn (the last 2 s): the wall's rate. */
 const newTimes: number[] = [];
 let lastFrameAt: number | null = null;
+/** The even schedule of a paced plan, and the display's refresh interval as measured (report). */
+const pacer = new FramePacer();
+let refreshMs = 1000 / 60;
+/** Slower than this is a throttled tab, not a display. */
+const MAX_REFRESH_MS = 1000 / 24;
 
 let mainTicks = false;
 /** Something other than a new common t needs a redraw (plan, size, a fade, a capture). */
@@ -583,6 +595,7 @@ function applyPlan(p: DrawPlan): void {
     posterRetired = false;
     posterUrl = null;
   }
+  if (p.paced !== plan.paced) pacer.reset();
   const genChanged = p.gen !== plan.gen;
   plan = p;
   // The opened VM's frame told to the page is no longer what this plan draws there (closed, or another VM).
@@ -774,6 +787,18 @@ function buffersOf(shown: DrawSource[]): { id: string; ts: number[] }[] {
     .map((src) => ({ id: src.id, ts: streamOf(src)!.frames.filter((h) => fitsPlan(h, src, plan)).map((h) => h.t) }));
 }
 
+/** When the last of the sources in step at a choice's t had its frame decoded, local Unix ms. */
+function readyMs(c: SyncChoice, sources: DrawSource[]): number | null {
+  let ms: number | null = null;
+  for (const src of sources) {
+    const show = c.show.get(src.id);
+    if (show?.kind !== "sync") continue;
+    const at = streamOf(src)!.log.decodedAt(show.t);
+    if (at !== null && (ms === null || at > ms)) ms = at;
+  }
+  return ms;
+}
+
 function draw(): void {
   if (!ctx || !canvas) return;
   const t0 = performance.now();
@@ -838,7 +863,13 @@ function draw(): void {
   const cap = nextPlan ? Math.min(switchCap(), nextPlan.atT - SAME_T_EPS) : switchCap();
   // The tiles in step on the previous draw may lag a little more before they stop holding the image (sync.ts).
   const inStep = new Set([...lastChoice.show].filter(([, sh]) => sh.kind === "sync").map(([id]) => id));
-  const choice = plan.paused && !unfrozen ? (acquired ?? lastChoice) : chooseCommonT(buffers, prevT, undefined, cap, inStep);
+  const pick = (maxT: number) => chooseCommonT(buffers, prevT, undefined, maxT, inStep);
+  const choice =
+    plan.paused && !unfrozen
+      ? (acquired ?? lastChoice)
+      : plan.paced
+        ? pacer.choose({ now: now(), refreshMs, prevT, maxT: cap, pick, readyMs: (c) => readyMs(c, drawable) })
+        : pick(cap);
   if (resuming) {
     // Back from hidden: the picture holds until every region has a frame at one
     // t (the mode switch's rule), then the live image fades in over it.
@@ -1077,6 +1108,7 @@ function report(): void {
   const at = now();
   while (drawTimes.length > 0 && drawTimes[0]! < at - 2000) drawTimes.shift();
   while (newTimes.length > 0 && newTimes[0]! < at - 2000) newTimes.shift();
+  if (rafMs.length > 0) refreshMs = Math.min(MAX_REFRESH_MS, pct(rafMs, 0.5));
   const tiles: Record<string, TileFrameStats> = {};
   let decoded = 0;
   let bytes = 0;
@@ -1100,6 +1132,7 @@ function report(): void {
       lag: s.log.summary(),
       bytes: s.bytes,
       failures: s.attempt,
+      restarts: s.restarts.count,
       retryAt: s.retryAt,
     };
   }

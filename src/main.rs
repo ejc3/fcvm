@@ -70,6 +70,11 @@ fn main() -> Result<()> {
     if let Some(result) = fcvm::network::netns_agent::main_if_agent() {
         return result;
     }
+    // The btrfs commit request's helper, `fcvm __btrfs-kick`, likewise: one ioctl and exit.
+    if let Some(code) = fcvm::storage::cleaner::main_if_helper() {
+        std::process::exit(code);
+    }
+    fcvm::storage::cleaner::enable();
 
     // Everything that mutates PROCESS-WIDE state runs here, on the one thread
     // that exists, before the tokio runtime is built.
@@ -91,11 +96,7 @@ fn main() -> Result<()> {
     // Parsed before the runtime exists, because the command decides the runtime's size.
     let cli = cli::Cli::parse();
 
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if let Some(workers) = fcvm::cli::runtime_workers(&cli.cmd) {
-        runtime.worker_threads(workers);
-    }
-    runtime.enable_all().build()?.block_on(run(cli))
+    fcvm::cli::build_runtime(&cli.cmd)?.block_on(run(cli))
 }
 
 async fn run(cli: cli::Cli) -> Result<()> {
@@ -111,15 +112,18 @@ async fn run(cli: cli::Cli) -> Result<()> {
     match &cli.cmd {
         Commands::Setup(_) => {
             // Setup handles its own path initialization after loading config
-            // Don't pre-initialize here since setup may create storage first
         }
+        // It runs the fcvm beside it, and reads and writes the same folders as that one.
+        Commands::Fleet(cli::FleetArgs {
+            cmd: cli::FleetCommand::Agent(_),
+        }) => paths::init_from_config()?,
         Commands::Completions(_)
         | Commands::Fleet(_)
         | Commands::Gpu(_)
         | Commands::Vm(cli::VmArgs {
             cmd: cli::VmCommands::NsHelper(_),
         }) => {
-            // Shell completions, the fleet control plane, the GPU pool commands and the
+            // Shell completions, the rest of the fleet, the GPU pool commands and the
             // raw VM's namespace helper don't need config
             paths::init_with_defaults();
         }
@@ -172,6 +176,8 @@ async fn run(cli: cli::Cli) -> Result<()> {
     // This must be done AFTER setting up the tracing subscriber
     let _ = LogTracer::init();
 
+    fcvm::sweep::warn_about_unknown_names();
+
     // A command that starts a VMM or a memory server moves this process into the VM's own
     // cgroup before it starts anything, so what its children allocate is charged there and
     // not to the caller's session (#1028, `fcvm::cgroup`).
@@ -190,6 +196,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
     // Dispatch to appropriate command handler
     let result = match cli.cmd {
         Commands::Ls(args) => commands::cmd_ls(args).await,
+        Commands::Paths(args) => commands::cmd_paths(args),
         Commands::Podman(args) => commands::cmd_podman(*args).await,
         Commands::Snapshot(args) => commands::cmd_snapshot(args).await,
         Commands::Snapshots(args) => commands::cmd_snapshots(args).await,
@@ -205,7 +212,14 @@ async fn run(cli: cli::Cli) -> Result<()> {
         Commands::Fleet(args) => fcvm::fleet::cmd_fleet(args).await,
         Commands::Vm(args) => commands::cmd_vm(args).await,
         Commands::Netpool(args) => match args.cmd {
-            cli::NetpoolCommands::Serve(serve) => fcvm::netpool::server::serve(serve.slots).await,
+            cli::NetpoolCommands::Serve(serve) => {
+                fcvm::netpool::server::serve(
+                    serve.slots,
+                    serve.rootless_stack,
+                    std::time::Duration::from_secs(serve.stop_budget_secs),
+                )
+                .await
+            }
             cli::NetpoolCommands::Stats => fcvm::netpool::client::print_stats().await,
         },
     };

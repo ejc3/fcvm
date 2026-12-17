@@ -1106,12 +1106,9 @@ fn test_sigkill_reaps_a_namespace_pools_holders_and_pastas() -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let mut children: Vec<(String, Tracked)> = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{pool_pid}/task"))?.flatten() {
-        let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        for pid in list.split_whitespace().filter_map(|pid| pid.parse().ok()) {
-            if let Some(tracked) = Tracked::capture(pid) {
-                children.push((proc_comm(pid).unwrap_or_default(), tracked));
-            }
+    for pid in common::children_of(pool_pid) {
+        if let Some(tracked) = Tracked::capture(pid) {
+            children.push((proc_comm(pid).unwrap_or_default(), tracked));
         }
     }
     let holders = children
@@ -1706,7 +1703,7 @@ fn test_sigterm_cleanup_routed() -> Result<()> {
     // Start fcvm in routed mode with port forwarding
     let fcvm_path = common::find_fcvm_binary()?;
     let (vm_name, _, _, _) = common::unique_names("cleanup-routed");
-    let host_port = common::find_available_high_port().context("finding available port")?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish_arg = format!("{}:80", host_port);
 
     let mut cmd = Command::new(&fcvm_path);
@@ -2370,61 +2367,74 @@ fn test_bench_fast_teardown_leaks_nothing_clone() -> Result<()> {
         );
 
         // State files are keyed by vm_id (a UUID), NOT by the VM's name — find a VM's
-        // file by its recorded fcvm pid, the same way reqbench.py does. The data
-        // directory is `<data_root>/vm-disks/<vm_id>`.
-        let artifacts_for =
-            |want_pid: u32| -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
-                let dir = fcvm::paths::state_dir();
-                for entry in std::fs::read_dir(&dir).context("reading state dir")? {
-                    let path = entry?.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                        continue;
-                    }
-                    let Ok(text) = std::fs::read_to_string(&path) else {
-                        continue;
-                    };
-                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-                    if v.get("pid").and_then(|p| p.as_u64()) == Some(want_pid as u64) {
-                        // NEVER default this. `vm_runtime_dir("")` is `<data_dir>/vm-disks`
-                        // ITSELF, and this test later calls `remove_dir_all` on that path — so
-                        // a state file missing `vm_id` would delete every VM's disks on the
-                        // machine, including those of tests running concurrently in CI. A
-                        // missing id means the state file is not what we think it is; fail
-                        // loudly instead of computing a path that is catastrophic when wrong.
-                        let vm_id = v
-                            .get("vm_id")
-                            .and_then(|s| s.as_str())
-                            .filter(|s| !s.is_empty())
-                            .with_context(|| {
-                                format!(
-                                    "state file {} matched PID {} but carries no vm_id; \
+        // file by its recorded fcvm pid, the same way reqbench.py does. A VM has two
+        // directories: its disk directory `<data_root>/vm-disks/<bucket>/<vm_id>` on the
+        // store, and its runtime directory (sockets, pid files) where its state records it.
+        let artifacts_for = |want_pid: u32| -> Result<
+            Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>,
+        > {
+            let dir = fcvm::paths::state_dir();
+            for path in fcvm::state::StateManager::new(dir).state_files()? {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if v.get("pid").and_then(|p| p.as_u64()) == Some(want_pid as u64) {
+                    // NEVER default this. `vm_disk_dir("")` is a bucket of
+                    // `<data_dir>/vm-disks` ITSELF, and this test later calls
+                    // `remove_dir_all` on that path, so a state file missing `vm_id`
+                    // would delete every disk in that bucket on the machine, including those of tests running concurrently in CI. A
+                    // missing id means the state file is not what we think it is; fail
+                    // loudly instead of computing a path that is catastrophic when wrong.
+                    let vm_id = v
+                        .get("vm_id")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .with_context(|| {
+                            format!(
+                                "state file {} matched PID {} but carries no vm_id; \
                                  refusing to derive a runtime directory from an empty id",
-                                    path.display(),
-                                    want_pid
-                                )
-                            })?
-                            .to_string();
-                        let dir = fcvm::paths::vm_runtime_dir(&vm_id);
-                        anyhow::ensure!(
-                            dir.starts_with(fcvm::paths::data_dir().join("vm-disks"))
-                                && dir != fcvm::paths::data_dir().join("vm-disks"),
-                            "refusing to treat {} as a per-VM runtime directory",
-                            dir.display()
-                        );
-                        return Ok(Some((path, dir)));
-                    }
+                                path.display(),
+                                want_pid
+                            )
+                        })?
+                        .to_string();
+                    let dir = fcvm::paths::vm_disk_dir(&vm_id);
+                    anyhow::ensure!(
+                        dir.parent().and_then(|bucket| bucket.parent())
+                            == Some(fcvm::paths::vm_disks_dir().as_path()),
+                        "refusing to treat {} as a per-VM disk directory",
+                        dir.display()
+                    );
+                    let runtime = v
+                        .pointer("/config/vm_runtime_dir")
+                        .and_then(|s| s.as_str())
+                        .map(std::path::PathBuf::from)
+                        .with_context(|| {
+                            format!("state file {} records no vm_runtime_dir", path.display())
+                        })?;
+                    anyhow::ensure!(
+                        runtime == fcvm::paths::vm_runtime_dir(&vm_id),
+                        "refusing to treat {} as {vm_id}'s runtime directory",
+                        runtime.display()
+                    );
+                    return Ok(Some((path, dir, runtime)));
                 }
-                Ok(None)
-            };
+            }
+            Ok(None)
+        };
         // The clone's pair must survive the SIGKILL (asserted below).
-        let (state_file, data_dir) =
+        let (state_file, data_dir, runtime_dir) =
             artifacts_for(clone_pid)?.context("no state file recorded for the clone")?;
         // The BASELINE's pair, captured now so the fixture's own teardown can be
         // held to the same standard. It is torn down gracefully, so fcvm's
         // `cleanup_vm` runs and BOTH of these must be GONE afterwards.
-        let base_artifacts = artifacts_for(base_pid)?;
+        // Required, and asserted after the teardown below with the other verdicts: an
+        // early return here would skip the baseline's and the serve's shutdown.
+        let base_artifacts = artifacts_for(base_pid)
+            .and_then(|found| found.context("no state file recorded for the baseline"));
 
         // THE FAST TEARDOWN: one signal to fcvm. Nothing else is signalled by us.
         send_signal(clone_pid, "KILL").context("SIGKILL to clone fcvm")?;
@@ -2516,13 +2526,16 @@ fn test_bench_fast_teardown_leaks_nothing_clone() -> Result<()> {
         let snapshot_leaked = common::snapshot_exists(&snapshot_name);
         std::fs::remove_file(&state_file).ok();
         std::fs::remove_dir_all(&data_dir).ok();
+        std::fs::remove_dir_all(&runtime_dir).ok();
 
         let base_leak = base_artifacts
             .as_ref()
-            .map(|(s, d)| (s.exists(), d.is_dir()));
-        if let Some((s, d)) = &base_artifacts {
+            .ok()
+            .map(|(s, d, r)| (s.exists(), d.is_dir() || r.is_dir()));
+        if let Ok((s, d, r)) = &base_artifacts {
             std::fs::remove_file(s).ok();
             std::fs::remove_dir_all(d).ok();
+            std::fs::remove_dir_all(r).ok();
         }
 
         assert!(
@@ -2607,17 +2620,22 @@ fn test_bench_fast_teardown_leaks_nothing_clone() -> Result<()> {
         // its artifacts must be gone. With the old `Child::kill()` teardown they
         // both survived — by this test's own state_survived/data_survived logic —
         // and every run leaked a state file plus a multi-GB reflinked rootfs.
-        if let (Some((s, d)), Some((s_left, d_left))) = (&base_artifacts, base_leak) {
+        {
+            let (s, d, r) = base_artifacts
+                .as_ref()
+                .unwrap_or_else(|error| panic!("the baseline's artifacts: {error:#}"));
+            let (s_left, d_left) = base_leak.expect("measured whenever the artifacts were found");
             assert!(
                 !s_left && !d_left,
                 "the BASELINE VM's teardown leaked: state_file_left={} ({}) \
-                 data_dir_left={} ({}). It must be shut down with SIGTERM so fcvm's \
+                 vm_dirs_left={} ({}, {}). It must be shut down with SIGTERM so fcvm's \
                  cleanup_vm runs; Child::kill() is SIGKILL and cleanup_vm cannot \
                  survive it.",
                 s_left,
                 s.display(),
                 d_left,
-                d.display()
+                d.display(),
+                r.display()
             );
         }
 
@@ -2657,30 +2675,33 @@ fn test_bench_fast_teardown_leaks_nothing_clone() -> Result<()> {
     })
 }
 
-/// `vm_runtime_dir("")` is the shared `vm-disks` directory, not a per-VM one.
+/// `vm_disk_dir("")` is a shared bucket of `vm-disks`, not a per-VM directory.
 ///
-/// A test that derives a runtime directory from a state file and then `remove_dir_all`s it
-/// must never accept an empty id: doing so deletes EVERY VM's disks on the machine,
+/// A test that derives a disk directory from a state file and then `remove_dir_all`s it
+/// must never accept an empty id: doing so deletes every VM's disks in that bucket,
 /// including those of tests running concurrently in CI. This pins the arithmetic so the
 /// guard above cannot be simplified away by someone who has not thought about it.
 #[test]
-fn an_empty_vm_id_resolves_to_the_shared_disk_root_and_must_be_rejected() {
-    let shared = fcvm::paths::data_dir().join("vm-disks");
+fn an_empty_vm_id_resolves_to_a_shared_bucket_and_must_be_rejected() {
+    let shared = fcvm::paths::vm_disks_dir();
+    let bucket = shared.join(fcvm::paths::vm_bucket(""));
 
     assert_eq!(
-        fcvm::paths::vm_runtime_dir(""),
-        shared,
-        "an empty vm_id collapses to the SHARED vm-disks root. Any caller that deletes its \
-         computed runtime directory would wipe every VM on the host — which is why the \
-         lookup rejects an empty id rather than defaulting it."
+        fcvm::paths::vm_disk_dir(""),
+        bucket,
+        "an empty vm_id collapses to a SHARED bucket of vm-disks, not a VM directory. Any \
+         caller that deletes its computed disk directory would wipe every VM in that \
+         bucket, which is why the lookup rejects an empty id rather than defaulting it."
     );
+    assert_eq!(bucket.parent(), Some(shared.as_path()));
+    let dir = fcvm::paths::vm_disk_dir("vm-abc123");
     assert_ne!(
-        fcvm::paths::vm_runtime_dir("vm-abc123"),
-        shared,
-        "a real vm_id must resolve BELOW the shared root, never to it"
+        dir, bucket,
+        "a real vm_id must resolve BELOW its bucket, never to the shared bucket"
     );
-    assert!(
-        fcvm::paths::vm_runtime_dir("vm-abc123").starts_with(&shared),
-        "a per-VM directory must still live under the shared root"
+    assert_eq!(
+        dir.parent().and_then(|b| b.parent()),
+        Some(shared.as_path()),
+        "a per-VM directory lives one bucket below the shared root"
     );
 }

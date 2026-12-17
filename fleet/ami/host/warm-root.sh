@@ -9,7 +9,8 @@
 #   agent never restores it: every slot of every woken host cold-booted a VM and took a
 #   snapshot of its own first (8 s of the 27 to 40 s first restore, 2026-10-27).
 # - $2: every file outside the store, /proc, /sys, /dev, /run and /tmp that the launch opened
-#   or ran (strace), which fcvm-fleet-prefetch.service reads at boot. The root volume is
+#   or ran (strace), which boot-list.py appends to the boot's prefetch list (boot-init.c reads
+#   it from the kernel's first run of init). The root volume is
 #   restored from the AMI's snapshot and reads each block from S3 the first time: the first
 #   launch after a wake spent 34 s in `podman image inspect` (podman and its libraries, 130 MB
 #   in 181 files, read at 4 to 9 MB/s).

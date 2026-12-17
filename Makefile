@@ -23,7 +23,7 @@ CARGO_BIN ?= cargo
 # exclusively before pruning idle artifacts, so age-check -> delete cannot race
 # a build.  `override` prevents `make CARGO=cargo ...` from silently bypassing
 # the safety protocol; CARGO_BIN remains available for toolchain selection.
-override CARGO = "$(MAKEFILE_DIR)scripts/cargo-target-run.sh" $(CARGO_BIN) $(CARGO_LOCAL_CONFIG)
+override CARGO = "$(MAKEFILE_DIR)scripts/cargo-target-run.sh" $(CARGO_BIN) $(CARGO_LOCAL_CONFIG) $(CARGO_CI_CONFIG)
 
 # Custom dependencies bin directory
 CUSTOM_DEPS_BIN := /mnt/fcvm-btrfs/deps/bin
@@ -45,8 +45,21 @@ test-runner-acceptance:
 
 # Offline CI trust and AWS argument regressions. No credentials or builds.
 .PHONY: test-ci-scope
+# The tests run record under the real strace, so they get the patched one
+# (scripts/ci-install-strace.sh, #2410) first on PATH, built once into ~/.cache.
 test-ci-scope:
-	python3 scripts/test-ci-stack-scope.py
+	bin=$$(bash scripts/ci-install-strace.sh) && PATH="$$bin:$$PATH" python3 scripts/test-ci-stack-scope.py
+
+# scripts/ci-pool/ci_pool.py (pooled CI, docs/ci-pool.md) against a fake gh and temporary
+# git repositories. Needs git, jq and Python 3.9 or later; no network.
+.PHONY: test-ci-pool
+test-ci-pool:
+	python3 scripts/test-ci-pool.py
+
+# scripts/vmm-artifacts.py (vmm.yml's publisher and digest recorder) against fixtures. No network.
+.PHONY: test-vmm-artifacts
+test-vmm-artifacts:
+	python3 scripts/test-vmm-artifacts.py
 
 # scripts/check-runner-kernel.py against fixture repositories. Needs git 2.29 and Python 3.11.4
 # (tomllib, tarfile's extraction filter, fetch --no-write-fetch-head) or later.
@@ -68,11 +81,20 @@ FUSER ?= /home/ubuntu/fuser
 
 # Container settings
 CONTAINER_TAG := fcvm-test:latest
-CONTAINER_ARCH ?= $(shell uname -m)
 
 # Per-mode data directories (prevents UID conflicts between test modes)
 ROOT_DATA_DIR := /mnt/fcvm-btrfs/root
 CONTAINER_DATA_DIR := /mnt/fcvm-btrfs/container
+# Where fcvm inside the test container keeps its VM states (FCVM_RUNTIME_DIR). The
+# container's fcvm is root with a /run of its own, made new for every run, so by default
+# its states would go there, and the data directory, which outlives the run, records where
+# its states are: the next run in the same boot would be refused a data directory whose
+# runtime directory it cannot see. So the container is given a base on the store, the same
+# in every run. It is short because the namespace pool binds each slot's pasta control
+# socket at <base>/<key>/boot-<boot>/netpool/<user>/slots/<n>/pasta.ctl, which must fit
+# sockaddr_un's 107 bytes: under $(CONTAINER_DATA_DIR)/runtime-dirs it was 114 and every
+# pool test timed out (the pool now refuses such a base at start).
+CONTAINER_RUNTIME_DIR := /mnt/fcvm-btrfs/crt
 
 # Test options: FILTER=pattern STREAM=1 LIST=1 IGNORED=1
 FILTER ?=
@@ -101,17 +123,19 @@ endif
 # Nested tests are the arm64 long pole and do NOT parallelize — they degrade ~3.7x under
 # mutual contention (measured before #770 dropped the dsb(sy) patch; see the
 # [test-groups.nested-tests] comment in .config/nextest.toml), so concurrency can't shrink
-# them. Instead CI runs four that cover the distinct nested risks and skips the rest
+# them. Instead CI runs five that cover the distinct nested risks and skips the rest
 # (which still run locally with a normal `make test-root`):
 #   - test_nested_run_fcvm_inside_vm  : nesting works at all + /dev/kvm usable in the guest
 #   - test_nested_l2_with_large_files : FUSE-over-FUSE data integrity at unbounded max_write
 #   - test_nested_l2_nfs              : the NFS-share data path under nesting
 #   - test_vsock_integrity_nested     : 2.5 GB of L2 vsock traffic checked byte for byte (arm64)
+#   - test_nested_l2_user_space_reads_the_kernels_counter : L1's and L2's EL0 counter against
+#                                       the kernel's, 17 to 110 s (arm64; #2249)
 # Skipped in CI (still run locally): test_nested_l2_fuse (FUSE path is covered by large_files),
 # test_nested_l2_network_fuse / _network_nfs (iperf throughput — the slowest AND flakiest under
-# any contention), test_utimensat_pjdfstest_nested_kernel, the three L3 tests (627 to 810 s
-# each, #660) and test_podman_load_over_fuse. test_nested_l4 and the benchmark test are
-# #[ignore]'d.
+# any contention), test_utimensat_pjdfstest_nested_kernel, the three L3 tests (97 to 225 s
+# each), test_nested_l4 (1227 to 1424 s) and test_podman_load_over_fuse. The benchmark test
+# is #[ignore]'d.
 # Gated on CI=true (set by GitHub Actions). Override anytime with an explicit FILTER=...
 # Scoped to package(fcvm) so fuse-pipe's fast test_nested_file unit test is NOT excluded.
 # Mutually exclusive with IPV6_FILTER in practice — CI runners have an IPv4 route, so
@@ -119,8 +143,8 @@ endif
 CI ?=
 ifndef FILTER
 ifeq ($(CI),true)
-# Base test-root CI filter: the nested subset (exclude all nested except the 3 kept).
-CI_ROOT_BASE := (not (package(fcvm) & (test(/nested/) | test(/podman_load_over_fuse/))) | test(=test_nested_run_fcvm_inside_vm) | test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested))
+# Base test-root CI filter: the nested subset (exclude all nested except the five kept).
+CI_ROOT_BASE := (not (package(fcvm) & (test(/nested/) | test(/podman_load_over_fuse/))) | test(=test_nested_run_fcvm_inside_vm) | test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested) | test(=test_nested_l2_user_space_reads_the_kernels_counter))
 ifeq ($(FCVM_NO_SNAPSHOT),)
 # SnapshotEnabled mode (FCVM_NO_SNAPSHOT unset): ALSO drop test_nested_l2_with_large_files.
 # It guards FUSE-over-FUSE DATA INTEGRITY (the corruption the dropped #630 DSB patches once
@@ -180,7 +204,12 @@ MAKEFILE_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 # Use one absolute path for Cargo, provenance, and the container bind mount.
 FUSE_BACKEND_RS_OVERRIDE_PATH := $(if $(strip $(FUSE_BACKEND_RS_OVERRIDE)),$(shell realpath -m -- "$(FUSE_BACKEND_RS_OVERRIDE)"))
 CARGO_LOCAL_CONFIG = $(if $(FUSE_BACKEND_RS_OVERRIDE_PATH),--config 'patch."https://github.com/ejc3/fuse-backend-rs.git".fuse-backend-rs.path="$(FUSE_BACKEND_RS_OVERRIDE_PATH)"')
-# cargo-deny 0.18.9 cannot consume Cargo's CLI patch configuration.
+# CI's build profile for this workspace (ci.yml sets FCVM_CI_PROFILE=light): codegen-units=16 and
+# no LTO, given to this workspace's cargo commands only. Environment overrides
+# (CARGO_PROFILE_RELEASE_*) would also reach the Firecracker and Cloud Hypervisor builds that
+# `fcvm setup` runs, which keep their own profiles. Unset, cargo builds the shipped profile.
+CARGO_CI_CONFIG = $(if $(filter light,$(FCVM_CI_PROFILE)),--config profile.release.codegen-units=16 --config 'profile.release.lto="off"')
+# The pinned cargo-deny cannot consume Cargo's CLI patch configuration.
 ifneq ($(FUSE_BACKEND_RS_OVERRIDE_PATH),)
 ifneq ($(filter lint,$(MAKECMDGOALS)),)
 $(error lint audits the locked Git graph; unset FUSE_BACKEND_RS_OVERRIDE and run make dependency-metadata first, or use make clippy for local code)
@@ -192,7 +221,7 @@ endif
 # (a prerequisite of every build/test target).
 export CARGO_TARGET_DIR := target
 # Cargo does not forward global --config to external subcommands.
-NEXTEST := $(CARGO) nextest $(NEXTEST_CMD) $(CARGO_LOCAL_CONFIG) --release
+NEXTEST := $(CARGO) nextest $(NEXTEST_CMD) $(CARGO_LOCAL_CONFIG) $(CARGO_CI_CONFIG) --release
 TEST_CONFIG_WRAPPER := ./scripts/with-test-config.sh
 # sudo resets the environment, so a caller's FCVM_CONFIG_DIR has to be passed
 # through explicitly; without it `fcvm setup` under sudo regenerates and reads
@@ -239,17 +268,24 @@ CRITERION_HOME ?= $(CURDIR)/target/criterion
 # PR_SET_PDEATHSIG; see that script's header for the measurements.
 ROOT_TEST_RUNNER := sudo -E env PATH=$(PATH) $(CURDIR)/scripts/root-test-runner.sh
 
+# Trust class of this run (scripts/ci-trust-class.sh): empty outside CI, else main or pr. The
+# container's target directory is keyed by it like the host's (scripts/cargo-target-link.sh), so a
+# pull_request job's build output is never mounted into a main job.
+CI_TRUST_CLASS := $(shell "$(MAKEFILE_DIR)scripts/ci-trust-class.sh")
+CONTAINER_TARGET_SUFFIX := $(if $(CI_TRUST_CLASS),-ci-$(CI_TRUST_CLASS))
+
 # Optional cargo cache directory (for CI caching)
 CARGO_CACHE_DIR ?=
 ifneq ($(CARGO_CACHE_DIR),)
 # CI mode: use cache directory for both registry and target
+CONTAINER_TARGET_DIR := $(CARGO_CACHE_DIR)/target$(CONTAINER_TARGET_SUFFIX)
 CARGO_CACHE_MOUNT := -v $(CARGO_CACHE_DIR)/registry:/usr/local/cargo/registry
-TARGET_MOUNT := -v $(CARGO_CACHE_DIR)/target:/workspace/fcvm/target
 else
 # Local mode: use temp directory for target (avoids permission conflicts)
+CONTAINER_TARGET_DIR := /tmp/fcvm-container-target$(CONTAINER_TARGET_SUFFIX)
 CARGO_CACHE_MOUNT :=
-TARGET_MOUNT := -v /tmp/fcvm-container-target:/workspace/fcvm/target
 endif
+TARGET_MOUNT := -v $(CONTAINER_TARGET_DIR):/workspace/fcvm/target
 
 # Test log directory (mounted into container)
 TEST_LOG_DIR := /tmp/fcvm-test-logs
@@ -260,6 +296,8 @@ TEST_LOG_DIR := /tmp/fcvm-test-logs
 # as arguments instead would need FILTER's own quotes (-E 'test(...)') quoted again.
 # Without this, `make container-test-unit FILTER=x` ran every test.
 CONTAINER_TEST_OPTIONS := -e FILTER -e STREAM -e LIST -e IGNORED
+# CI's build profile (CARGO_CI_CONFIG); unset outside CI, so the container builds the shipped one.
+CONTAINER_TEST_OPTIONS += -e FCVM_CI_PROFILE
 
 # Container run command (base)
 # Note: Use -v instead of --device for /dev/kvm to preserve group permissions in rootless mode
@@ -278,7 +316,7 @@ CONTAINER_RUN_BASE := "$(MAKEFILE_DIR)scripts/cargo-target-run.sh" \
 	--ulimit nofile=65536:65536 --ulimit nproc=-1:-1 \
 	-v /mnt/fcvm-btrfs:/mnt/fcvm-btrfs \
 	-v $(TEST_LOG_DIR):$(TEST_LOG_DIR) $(CARGO_CACHE_MOUNT) \
-	-e FCVM_DATA_DIR=$(CONTAINER_DATA_DIR) $(CONTAINER_TEST_OPTIONS)
+	-e FCVM_DATA_DIR=$(CONTAINER_DATA_DIR) -e FCVM_RUNTIME_DIR=$(CONTAINER_RUNTIME_DIR) $(CONTAINER_TEST_OPTIONS)
 
 # Container run with high process limits (for parallel test suites)
 CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=65536
@@ -288,8 +326,8 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	_test-unit _test-agent-unit _test-fast _test-all _test-root _setup-fcvm _bench \
 	container-build container-test container-test-unit container-test-fast container-test-all container-test-fc-mock \
 	container-setup-fcvm container-shell container-clean container-bench \
-	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
-	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request \
+	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu gpu-host setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
+	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench \
 	bench-start-rate-prep bench-start-rate-run bench-start-rate-churn bench-start-rate-teardown test-start-rate \
 	bench-start-pieces-build bench-start-pieces test-start-pieces \
 	bench-chromium-request-build bench-webkit-request-build bench-webkit-request-golden bench-webkit-request-verify bench-webkit-request-run test-chromium bench-chromium-request-golden bench-chromium-request-verify \
@@ -340,6 +378,7 @@ help:
 	@echo "  setup-btrfs        Create btrfs loopback at /mnt/fcvm-btrfs"
 	@echo "  setup-fcvm         Download kernel and create rootfs"
 	@echo "  setup-gpu          Build the gpu profile kernel and NVIDIA driver image"
+	@echo "  gpu-host           Ready the host's GPUs as a fleet host's boot does (vfio-pci, lock files, hugepages)"
 	@echo "  setup-phone        Build the phone profile (gpu + KVM) kernel, Firecracker and driver image"
 	@echo "  phone-emulator     Build the Android Emulator from source for the phone (about 25 min once)"
 	@echo "  phone-system-image Build the phone's Android system image and tools from AOSP source (x86_64 host)"
@@ -352,6 +391,16 @@ help:
 	@echo "  setup-lint-tools   Install cargo-audit and cargo-deny"
 	@echo "  install-host-kernel  Build and install host kernel with patches (requires reboot)"
 	@echo "  check-host-kernel-build  Check packages and free space install-host-kernel needs"
+	@echo ""
+	@echo "Formal models (verify/, Lean 4):"
+	@echo "  verify             Check the models: every proof and every recorded break (lake build), the axiom"
+	@echo "                     sweeps, the gate tests, the 19 small wake-up searches, the boundary drift check and search"
+	@echo "  verify-search      Run all 76 wake-up searches against search.expected (45 min of CPU, 3.3 GB; JOBS=7: 8 min, 3.3 GB each)"
+	@echo "  verify-harness     Compare the model's kernel rules with the kernel's own functions"
+	@echo "  verify-gate-search Run the exhaustive search of the snapshot network boundary (about 5 seconds)"
+	@echo "  verify-gate-drift  Compare the boundary model's restore order with the order fc-agent's tests pin"
+	@echo "  verify-resume-search Run the exhaustive search of arm64 timer and interrupt state across restore (RESUME_ARGS=traces|spins|mutants)"
+	@echo "  verify-counter-probe Measure what a counter write does on this host's arm64 KVM (needs kvm-arm.mode=nested)"
 	@echo ""
 	@echo "Kernel patches:"
 	@echo "  kernel-patch-create PROFILE=nested NAME=0004-fix FILE=fs/fuse/dir.c"
@@ -405,12 +454,7 @@ help:
 	@echo "  bench-start-rate-churn                The start rate held with ALIVE clones up, each for LIFETIME, in a namespace pool (PREP=, OUT=, ALIVE=, LIFETIME=, CONCURRENCY=, DURATION=)"
 	@echo "  bench-start-pieces[-build]            One piece of a clone start, N times at C (PIECE=, OUT=, COUNT=, CONCURRENCY=, ALIVE=)"
 	@echo ""
-	@echo "CI merge train (pooled CI for a batch of PRs, see docs/ci-train.md):"
-	@echo "  train-create PRS=\"689 690\"  Build the ci-train branch from a batch of PRs"
-	@echo "  train-dispatch     Push the train and dispatch ONE full CI matrix for the batch"
-	@echo "  train-status       Show the train run's state"
-	@echo "  train-land         After a green run, merge every batch PR in order"
-	@echo "  train-bisect       Split a red train into two half-trains (recurse with TRAIN=ci-train-a)"
+	@echo "Pooled CI (docs/ci-pool.md): python3 scripts/ci-pool/ci_pool.py build|publish|flush|status|bisect|land|cost|failures"
 	@echo ""
 	@echo "Other:"
 	@echo "  lint               Run linting (auto-installs tools if needed)"
@@ -505,8 +549,12 @@ check-disk: cargo-target-link
 # Clean leftover test data (VM disks, snapshots, state files)
 # Preserves cached assets (kernels, rootfs, initrd, image-cache)
 # CRITICAL: Uses fcvm's proper cleanup commands to handle btrfs CoW correctly
+# CLEAN_PRUNE=0 skips `fcvm snapshots prune` and therefore the build it needs; the rm lines
+# below remove the same directories. The Container job uses it: it builds fcvm only inside
+# the container. cargo-target-link stays: TARGET_LEASE_SHELL refuses to run without target/.
+CLEAN_PRUNE ?= 1
 clean-test-data: private SHELL := $(TARGET_LEASE_SHELL)
-clean-test-data: build
+clean-test-data: cargo-target-link $(if $(filter 1,$(CLEAN_PRUNE)),build)
 	@echo "==> Killing stale VM processes from previous runs..."
 	@sudo pkill -9 firecracker 2>/dev/null; sudo pkill -9 pasta 2>/dev/null; sudo kill -9 $$(pgrep -x sleep -P 1) 2>/dev/null; sleep 1; true
 	@echo "==> Cleaning stale network namespaces..."
@@ -519,10 +567,10 @@ clean-test-data: build
 	@mount | grep fuse | grep -E '/tmp|/var/tmp' | cut -d' ' -f3 | xargs -r -I{} fusermount3 -u -z {} 2>/dev/null || true
 	@echo "==> Cleaning snapshots via fcvm (handles btrfs CoW properly)..."
 	@# Use fcvm's snapshot prune for proper cleanup - handles reflinks correctly
-	sudo ./target/release/fcvm snapshots prune --all --force 2>/dev/null || true
+	[ "$(CLEAN_PRUNE)" != 1 ] || sudo ./target/release/fcvm snapshots prune --all --force 2>/dev/null || true
 	@# Also clean per-mode directories
-	sudo FCVM_DATA_DIR=$(ROOT_DATA_DIR) ./target/release/fcvm snapshots prune --all --force 2>/dev/null || true
-	sudo FCVM_DATA_DIR=$(CONTAINER_DATA_DIR) ./target/release/fcvm snapshots prune --all --force 2>/dev/null || true
+	[ "$(CLEAN_PRUNE)" != 1 ] || sudo FCVM_DATA_DIR=$(ROOT_DATA_DIR) ./target/release/fcvm snapshots prune --all --force 2>/dev/null || true
+	[ "$(CLEAN_PRUNE)" != 1 ] || sudo FCVM_DATA_DIR=$(CONTAINER_DATA_DIR) ./target/release/fcvm snapshots prune --all --force 2>/dev/null || true
 	@# Fallback: remove any snapshots that prune couldn't parse (stale/incompatible configs)
 	sudo rm -rf /mnt/fcvm-btrfs/snapshots/*
 	sudo rm -rf $(ROOT_DATA_DIR)/snapshots/* $(CONTAINER_DATA_DIR)/snapshots/*
@@ -530,9 +578,17 @@ clean-test-data: build
 	sudo rm -rf /mnt/fcvm-btrfs/vm-disks/*
 	sudo rm -rf $(ROOT_DATA_DIR)/vm-disks/* $(CONTAINER_DATA_DIR)/vm-disks/*
 	@echo "==> Cleaning state files..."
-	sudo rm -rf /mnt/fcvm-btrfs/state/*.json /mnt/fcvm-btrfs/state/*.lock
-	sudo rm -rf $(ROOT_DATA_DIR)/state/*.json $(ROOT_DATA_DIR)/state/*.lock
-	sudo rm -rf $(CONTAINER_DATA_DIR)/state/*.json $(CONTAINER_DATA_DIR)/state/*.lock
+	@# The VMs were killed above, so their states (in the runtime directories) and each
+	@# data directory's record of its runtime directory go together: the next fcvm binds
+	@# a new one. What an older layout kept in the data directory goes too.
+	@# A runtime directory is /run/fcvm-<uid>/<key> or <data_dir>/run, the key being
+	@# 16 hex digits of the SHA-256 of the data directory's canonical path
+	@# (src/runtime_dir.rs).
+	for d in /mnt/fcvm-btrfs $(ROOT_DATA_DIR) $(CONTAINER_DATA_DIR); do \
+		key=$$(printf %s "$$(realpath -m $$d)" | sha256sum | cut -c1-16); \
+		sudo rm -rf /run/fcvm-*/$$key $$d/run $(CONTAINER_RUNTIME_DIR) \
+			$$d/state/runtime $$d/state/vms $$d/state/names $$d/state/pids $$d/state/*.json* $$d/state/sweep.*; \
+	done
 	@echo "==> Removing root owner records that root does not own..."
 	@# A reclaim/0 owned by another uid was written by a rootless container's root (host uid
 	@# 1000), and every root fcvm on this host refuses it. Root's own records stay for reclaim.
@@ -576,6 +632,8 @@ dep-provenance:
 # embedded at compile time and only needs pushing to the user config dir), so
 # `test -x` is what states that the binary must exist; `|| true` on the sync
 # would otherwise let `make build` report success with no target/release/fcvm.
+# The config goes in target/release/build-config, beside this checkout's binary, which reads
+# it before the user-wide file: that file is shared by every checkout (#2288).
 build: private SHELL := $(TARGET_LEASE_SHELL)
 build: cargo-target-link dep-provenance
 	@echo "==> Building..."
@@ -591,7 +649,7 @@ build: cargo-target-link dep-provenance
 		exit 1; \
 	fi; \
 	test -x target/release/fcvm; \
-	./target/release/fcvm setup --generate-config --force 2>/dev/null || true
+	./target/release/fcvm setup --generate-config --build-config --force > /dev/null
 
 # Host-native tools used by the kernel-builder AMI/workflow. Unlike `build`,
 # this does not require a musl Rust target for the guest agent.
@@ -678,6 +736,16 @@ potato-image: cargo-target-link
 	cp target/$(MUSL_TARGET)/release/potato fleet/potato/Containerfile "$$ctx/" && \
 	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(POTATO_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
 
+# The starts split-flap guest (fleet/starts): a static vsock ping/state binary in a small image.
+STARTS_IMAGE ?= localhost/fcvm-starts:dev
+.PHONY: starts-image
+starts-image: private SHELL := $(TARGET_LEASE_SHELL)
+starts-image: cargo-target-link
+	CARGO_TARGET_DIR=target $(CARGO) build --locked --release -p fleet-starts --bin starts-guest --target $(MUSL_TARGET)
+	ctx=$$(mktemp -d) && trap 'rm -rf "$$ctx"' EXIT && \
+	cp target/$(MUSL_TARGET)/release/starts-guest fleet/starts/Containerfile "$$ctx/" && \
+	podman build $(PODMAN_BUILD_PROXY) --squash-all -t $(STARTS_IMAGE) -f "$$ctx/Containerfile" "$$ctx"
+
 # The Minecraft mode's tile (fleet/minecraft, docs/fleet/minecraft.md): Pumpkin built from
 # PUMPKIN_COMMIT of the ejc3/Pumpkin fork (upstream plus a login timeout), and mctile. Its own
 # Cargo workspace on its own pinned toolchains (azalea, the bot client, needs nightly); the build
@@ -732,8 +800,11 @@ clean:
 _test-unit: cargo-target-link
 	$(TEST_CONFIG_WRAPPER) $(NEXTEST) --no-default-features $(FILTER)
 
+# fc-agent's unit tests read no fcvm config, so they run without the test config wrapper,
+# which needs ./target/release/fcvm to make one: the lane works in a tree where fcvm was
+# never built.
 _test-agent-unit: cargo-target-link
-	$(TEST_CONFIG_WRAPPER) $(NEXTEST) -p fc-agent $(FILTER)
+	$(NEXTEST) -p fc-agent $(FILTER)
 
 _test-fast: cargo-target-link
 	RUST_LOG="$(TEST_LOG)" \
@@ -767,6 +838,56 @@ test-unit: show-notes check-disk build _test-unit
 test-agent-unit: show-notes check-disk cargo-target-link _test-agent-unit
 test-fast: show-notes check-disk setup-fcvm _test-fast
 test-all: show-notes check-disk setup-fcvm _test-all
+
+# --confine's CI gate (src/confine.rs): the rootless VM tests that cover each restore path
+# and device, with every VMM confined (FCVM_CONFINE=required) and its syscall allowlist
+# enforcing, run through scripts/confine-gate.sh. An unlisted syscall kills the VMM; the gate
+# runs each test once (no retry, so a stop on one try of two cannot pass as flaky), fails on
+# any policy stop in the lane's output or its per-test logs, fails when a test passed
+# without asserting its VMM confined (tests/common assert_vmm_confined_under_the_gate), and
+# fails when the filter matches fewer tests than CONFINE_TEST_MIN. Needs a kernel with
+# Landlock ABI 9 or later; below it every confined start is refused. It runs the default
+# feature set (integration-fast and integration-slow): the snapshot clone and FUSE snapshot
+# matrix tests are integration-slow. Hugepage tests are privileged-tests, and a root start is
+# not confined yet, so they are not here.
+CONFINE_TEST_FILTER ?= -E 'test(/^test_confine_/) | test(=the_compiled_filter_traps_a_syscall_the_policy_does_not_list) | test(=firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported) | test(=test_sanity_rootless) | test(=test_large_boot_plan_rootless) | test(=test_first_firecracker_log_line_from_the_api_thread_rootless) | test(=test_exec_rootless) | (test(/^test_pmem_/) & !test(/sudo/)) | test(/^test_fuse_snapshot_matrix_/) | test(/snapshot_clone/) | test(=test_clone_while_baseline_running_rootless)'
+# How many tests that filter matches. A filter that matches fewer fails the gate; raise it
+# with the filter.
+CONFINE_TEST_MIN ?= 38
+# The tests in the filter that start no VMM through the test helpers: one loads the compiled
+# filter in a child process, one runs a Firecracker that serves no guest, and one starts a
+# VMM that fcvm has to kill.
+CONFINE_NO_VMM_TESTS ?= the_compiled_filter_traps_a_syscall_the_policy_does_not_list firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported test_confine_cold_boot_kills_a_vmm_whose_filter_installs_nothing
+# The tests in the filter whose VM has to fail its boot: it never turns healthy, so the gate
+# takes a VMM read as confined while the VM was starting for these and for no other test.
+CONFINE_BOOT_FAILS_TESTS ?= test_pmem_covered_through_a_guest_symlink_fails_the_boot test_pmem_covering_an_earlier_disk_through_a_guest_symlink_fails_the_boot
+test-confine: show-notes check-disk setup-fcvm
+	CONFINE_GATE_NO_VMM_TESTS="$(CONFINE_NO_VMM_TESTS)" CONFINE_GATE_BOOT_FAILS_TESTS="$(CONFINE_BOOT_FAILS_TESTS)" \
+		./scripts/confine-gate.sh $(CONFINE_TEST_MIN) \
+		$(MAKE) --no-print-directory _test-all FILTER="$(CONFINE_TEST_FILTER)"
+
+# The confined seccomp policies are generated: the fork's shipped filters for the pinned
+# Firecracker commit (resources/seccomp/fork-*.json) plus resources/seccomp/confined-changes.json.
+# confine-seccomp-refresh fetches the fork's filters for [firecracker] commit after a repin;
+# confine-seccomp-policy writes the policies; the confine:: unit tests fail until both are done.
+confine-seccomp-refresh:
+	@commit=$$(awk '/^\[firecracker\]/{f=1;next} /^\[/{f=0} f && /^commit *=/{gsub(/[" ]/,"",$$3); print $$3}' rootfs-config.toml); \
+	repo=$$(awk '/^\[firecracker\]/{f=1;next} /^\[/{f=0} f && /^repo *=/{gsub(/[" ]/,"",$$3); print $$3}' rootfs-config.toml); \
+	test -n "$$commit" && test -n "$$repo" || { echo "no [firecracker] repo/commit in rootfs-config.toml" >&2; exit 1; }; \
+	for arch in x86_64 aarch64; do \
+	  curl -fsSL "https://raw.githubusercontent.com/$$repo/$$commit/resources/seccomp/$$arch-unknown-linux-musl.json" \
+	    -o resources/seccomp/fork-$$arch-unknown-linux-musl.json || exit 1; \
+	done; \
+	echo "fetched $$repo@$$commit; set fork.commit in resources/seccomp/confined-changes.json and CONFINED_FIRECRACKER_COMMIT in src/confine.rs to it, then make confine-seccomp-policy"
+confine-seccomp-policy:
+	FCVM_WRITE_SECCOMP_POLICY=1 $(MAKE) --no-print-directory test-unit FILTER=the_confined_policies_are_the_fork_filters_plus_the_declared_changes
+
+# Discovery tool for the policy, not a gate: the same tests in log mode, failing on any
+# syscall the policy does not list. Needs auditd: without it the kernel prints the
+# type=1326 records to the kernel log through printk_ratelimit, so a run can drop records
+# and a clean result would mean nothing; the script refuses to run without it.
+test-confine-audit: show-notes check-disk setup-fcvm
+	./scripts/confine-seccomp-audit.sh $(MAKE) --no-print-directory _test-all FILTER="$(CONFINE_TEST_FILTER)"
 test-root: show-notes check-disk setup-fcvm setup-pjdfstest setup-hugepages setup-cloud-hypervisor _test-root
 test: test-root
 
@@ -877,15 +998,16 @@ container-test-all: check-disk container-setup-fcvm
 container-test: container-test-all
 
 CONTAINER_CACHE_REPO ?= ghcr.io/ejc3/fcvm-cache
-# Only push cache if authenticated to ghcr.io (CI has login, local dev doesn't)
-CACHE_TO_FLAG := $(shell podman login --get-login ghcr.io >/dev/null 2>&1 && echo "--cache-to $(CONTAINER_CACHE_REPO)" || echo "")
+# Only push cache if authenticated to ghcr.io (CI has login, local dev doesn't), and never
+# from a pull_request run: a later build on main pulls these layers (scripts/ci-trust-class.sh).
+CACHE_TO_FLAG := $(shell [ "$(CI_TRUST_CLASS)" != pr ] && podman login --get-login ghcr.io >/dev/null 2>&1 && echo "--cache-to $(CONTAINER_CACHE_REPO)" || echo "")
 
 container-build:
 	@sudo mkdir -p /mnt/fcvm-btrfs 2>/dev/null || true
-	@mkdir -p /tmp/fcvm-container-target
-	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile --build-arg ARCH=$(CONTAINER_ARCH) \
+	@mkdir -p "$(CONTAINER_TARGET_DIR)"
+	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) $(CACHE_TO_FLAG) . \
-	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile --build-arg ARCH=$(CONTAINER_ARCH) \
+	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) .
 
 container-shell: cargo-target-link container-build
@@ -976,6 +1098,9 @@ setup-default: build setup-btrfs
 	@# previous rootfs under sudo (root keeps the stale SHA).
 	$(SUDO_FCVM) ./target/release/fcvm setup --generate-config --force
 	./target/release/fcvm setup --kernel-profile default --build-kernels --config "$(CURDIR)/rootfs-config.toml"
+	@# VM states on tmpfs (/run/fcvm-<uid>, remade at every boot by a tmpfiles.d rule).
+	@# Without it the store keeps them in <data_dir>/run, and starts are slower.
+	$(SUDO_FCVM) ./target/release/fcvm setup --runtime-dir --config "$(CURDIR)/rootfs-config.toml"
 
 # The default kernel as a publishable release artifact.
 #
@@ -1019,6 +1144,23 @@ setup-gpu: private SHELL := $(TARGET_LEASE_SHELL)
 setup-gpu: build setup-btrfs
 	./target/release/fcvm setup --kernel-profile gpu --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 
+# The host's GPUs as a fleet host's boot leaves them (fleet/ami/host/bind-vfio.sh, run by
+# fcvm-fleet-vfio.service): every NVIDIA function on vfio-pci, each GPU's lock and handoff
+# files under /var/lib/fcvm/gpu (a GPU run refuses a GPU without its lock file, and a
+# rootless run cannot create one), and the surplus hugepage ceiling GPU restores take
+# their prefilled memory from (without it they fall back to the File backend). The GPU
+# tests depend on it, so they run the same way on any host as on a fleet host, and running
+# one rebinds every NVIDIA GPU on the host to vfio-pci. It prints each change it makes, a
+# second run changes nothing, and it refuses to unbind a GPU a process has open through its
+# driver, naming the process. A fleet host's agent runs as root and creates its own spare
+# directory; a rootless run cannot create one under root's /dev/hugepages, and without it
+# every GPU restore falls back to the File backend, so gpu-host makes the caller's.
+gpu-host:
+	sudo ./fleet/ami/host/bind-vfio.sh
+	@d=/dev/hugepages/fcvm-$$(id -u); \
+	test "$$(stat -f -c %T /dev/hugepages 2>/dev/null)" = hugetlbfs || { echo "gpu-host: /dev/hugepages is not a hugetlbfs mount" >&2; exit 1; }; \
+	test -d "$$d" || { sudo install -d -m 0755 -o "$$(id -u)" -g "$$(id -g)" "$$d" && echo "gpu-host: created $$d for this user's hugepage spares"; }
+
 # Phone guest (x86_64): the gpu profile's kernel plus KVM, the Firecracker fork that keeps a
 # guest's nested virtualization state in snapshots, and the NVIDIA driver image for that
 # kernel (docs/fleet/ARCHITECTURE.md, "Phones mode").
@@ -1048,7 +1190,7 @@ phone-system-image:
 # takes its actions (scripts/phone/scene-test.sh). The web browser (scripts/phone/browser.sh)
 # opens www.nvidia.com through the phone web proxy and comes to the front in the clone.
 phone-test: private SHELL := $(TARGET_LEASE_SHELL)
-phone-test: $(if $(strip $(GPU)),setup-phone phone-emulator)
+phone-test: $(if $(strip $(GPU)),gpu-host setup-phone phone-emulator)
 	@test -n "$(GPU)" && test -n "$(GPU2)" || { echo "usage: make phone-test GPU=<pci address> GPU2=<another pci address>" >&2; exit 2; }
 	./scripts/phone/test-aosp-lock.sh
 	./scripts/phone/test-gpu-hook.sh
@@ -1071,7 +1213,7 @@ phone-app-test:
 # --ipv6-address they were given on eth0 and reach the internet over IPv6
 # (scripts/gpu-routed/run.sh). Needs root, a GPU on vfio-pci and a routable prefix.
 gpu-routed-test: private SHELL := $(TARGET_LEASE_SHELL)
-gpu-routed-test: $(if $(strip $(GPU)),setup-gpu)
+gpu-routed-test: $(if $(strip $(GPU)),gpu-host setup-gpu)
 	@test -n "$(GPU)" || { echo "usage: make gpu-routed-test GPU=<pci address>" >&2; exit 2; }
 	sudo -E FCVM=./target/release/fcvm ./scripts/gpu-routed/run.sh "$(GPU)"
 
@@ -1079,7 +1221,7 @@ gpu-routed-test: $(if $(strip $(GPU)),setup-gpu)
 # GPU's memory with a marker and ends, the next VM on that GPU counts the marker
 # in fresh allocations. Needs a host with the GPU on vfio-pci.
 gpu-residue-test: private SHELL := $(TARGET_LEASE_SHELL)
-gpu-residue-test: setup-gpu
+gpu-residue-test: $(if $(strip $(GPU)),gpu-host setup-gpu)
 	@test -n "$(GPU)" || { echo "usage: make gpu-residue-test GPU=<pci address> [RESIDUE_OUT=<dir>]" >&2; exit 2; }
 	FCVM=./target/release/fcvm ./scripts/gpu-residue/run.sh "$(GPU)" $(RESIDUE_OUT)
 
@@ -1142,7 +1284,7 @@ bench-computesdk: setup-default
 
 # Cache-hit GPU VM restore latency: N `fcvm podman run --gpu` runs, rotating over the host's
 # vfio-pci bound NVIDIA GPUs. Knobs: N (default 104), IMAGE, OUT.
-bench-gpu-restore: setup-gpu
+bench-gpu-restore: gpu-host setup-gpu
 	@bash bench/gpu-restore/run.sh
 
 # Chromium shared-nothing benchmark: per-request clone latency + memory density
@@ -1502,6 +1644,10 @@ test-chromium-request:
 	@python3 -m unittest discover -s bench/chromium -p 'test_reqbench.py' \
 		$(if $(FILTER),-k '$(FILTER)',)
 
+test-potatobench:
+	@python3 -m unittest discover -s fleet/potato/bench -p 'test_*.py' \
+		$(if $(FILTER),-k '$(FILTER)',)
+
 test-chromium-scale:
 	@python3 -m unittest discover -s bench/chromium -p 'test_reqscale.py' \
 		$(if $(FILTER),-k '$(FILTER)',)
@@ -1710,15 +1856,19 @@ bench-protocol: build
 bench-quick: BENCH_ARGS := --sample-size 10 --warm-up-time 1 --measurement-time 3
 bench-quick: bench
 
-# VM benchmarks (exec, clone) - require KVM, Firecracker, setup
+# VM benchmarks (exec, clone) - require KVM, Firecracker, setup. Each benchmark runs once
+# (criterion's --test). They are built as `cargo test --release` with test-root's features
+# and package set, not with `cargo bench`: the bench profile is a separate profile, so
+# `cargo bench` rebuilt the workspace crates after test-root had built them (7.6 to 7.9
+# min in the SnapshotEnabled lanes, run 45935858819). This way only the two bench
+# binaries are compiled.
+BENCH_VM_CARGO = CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='$(ROOT_TEST_RUNNER)' \
+	CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='$(ROOT_TEST_RUNNER)' \
+	$(CARGO) test --release --features privileged-tests
 bench-vm: build setup-default
 	@echo "==> Running VM benchmarks..."
-	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='$(ROOT_TEST_RUNNER)' \
-	CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='$(ROOT_TEST_RUNNER)' \
-	$(CARGO) bench --bench exec -- --test
-	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='$(ROOT_TEST_RUNNER)' \
-	CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='$(ROOT_TEST_RUNNER)' \
-	$(CARGO) bench --bench clone -- --test
+	$(BENCH_VM_CARGO) --bench exec -- --test
+	$(BENCH_VM_CARGO) --bench clone -- --test
 
 # Hugepages benchmark: compare clone speed with 4KB vs 2MB pages
 # Full mode: 32GB VM, 16GB dirty memory (~20 min)
@@ -1841,8 +1991,8 @@ _bench: cargo-target-link
 	$(call run_unprivileged_bench,protocol)
 
 # Lint tools versions (keep in sync with CI)
-CARGO_AUDIT_VERSION := 0.22.0
-CARGO_DENY_VERSION := 0.18.9
+CARGO_AUDIT_VERSION := 0.23.0
+CARGO_DENY_VERSION := 0.22.3
 
 setup-lint-tools: cargo-target-link
 	@which cargo-audit > /dev/null || (echo "Installing cargo-audit..." && $(CARGO) install cargo-audit@$(CARGO_AUDIT_VERSION) --locked)
@@ -1865,36 +2015,6 @@ update-dependency: cargo-target-link
 .PHONY: dependency-metadata
 dependency-metadata: cargo-target-link
 	@$(CARGO) metadata --format-version 1 $(METADATA_FLAGS)
-
-# CI merge train - pooled CI for a batch of independent low-risk PRs.
-# One full CI matrix validates the whole batch instead of one per PR.
-# Protocol, cost math, and when (not) to pool: docs/ci-train.md
-# TRAIN selects the branch (default ci-train; bisect halves are ci-train-a/-b).
-TRAIN ?= ci-train
-
-.PHONY: train-create train-dispatch train-status train-land train-bisect
-train-create:
-	@if [ -n "$(CONTINUE)" ]; then \
-		./scripts/ci-train.sh --branch $(TRAIN) create --continue; \
-	elif [ -n "$(PRS)" ]; then \
-		./scripts/ci-train.sh --branch $(TRAIN) create $(PRS); \
-	else \
-		echo 'ERROR: PRS required (e.g., make train-create PRS="689 690"),'; \
-		echo '       or CONTINUE=1 to resume after a manual conflict resolution'; \
-		exit 1; \
-	fi
-
-train-dispatch:
-	./scripts/ci-train.sh --branch $(TRAIN) dispatch
-
-train-status:
-	./scripts/ci-train.sh --branch $(TRAIN) status
-
-train-land:
-	./scripts/ci-train.sh --branch $(TRAIN) land
-
-train-bisect:
-	./scripts/ci-train.sh --branch $(TRAIN) bisect
 
 fmt: cargo-target-link
 	$(CARGO) fmt
@@ -1923,3 +2043,58 @@ kernel-patch-edit:
 
 kernel-patch-validate:
 	./scripts/kernel-patch.sh validate $(PROFILE)
+
+# ---- Formal models (verify/): the vCPU wake-up path, the snapshot network boundary, arm64 resume ----
+# Lean 4, toolchain pinned in verify/lean-toolchain. elan installs lake under ~/.elan/bin.
+VERIFY_LAKE ?= $(shell command -v lake 2>/dev/null || echo $(HOME)/.elan/bin/lake)
+
+.PHONY: verify verify-search verify-harness verify-lake verify-gate-search verify-gate-drift verify-resume-search verify-counter-probe
+verify-lake:
+	@test -x "$(VERIFY_LAKE)" || { \
+		echo "BLOCKED: lake not found. Install elan (https://github.com/leanprover/elan); it reads verify/lean-toolchain." >&2; \
+		exit 2; }
+
+# What the CI job (.github/workflows/verify.yml) runs, in the same order. check-imports.sh and
+# check-sweep.sh are what `lake build` cannot check about itself; the two test scripts and the
+# quick comparison are the gates of the search and of the harness (verify/README.md, "CI"); the
+# last two are the boundary model's drift check and its search against GateVerify/search.expected.
+verify: verify-lake
+	verify/check-imports.sh
+	cd verify && "$(VERIFY_LAKE)" build
+	PATH="$(dir $(VERIFY_LAKE)):$$PATH" verify/check-sweep.sh
+	PATH="$(dir $(VERIFY_LAKE)):$$PATH" verify/test-search.sh
+	PATH="$(dir $(VERIFY_LAKE)):$$PATH" verify/harness/test-run.sh
+	PATH="$(dir $(VERIFY_LAKE)):$$PATH" verify/search-expected.sh quick
+	cd verify && "$(VERIFY_LAKE)" exe gate-seq check ../fc-agent/src/snapshot_network.rs $(GATE_BOOK)
+	cd verify && LEAN_ABORT_ON_PANIC=1 "$(VERIFY_LAKE)" exe gate-breaks summary | diff GateVerify/search.expected -
+	set -o pipefail; cd verify && LEAN_ABORT_ON_PANIC=1 "$(VERIFY_LAKE)" exe resume-breaks | diff ResumeVerify/search.expected -
+	set -o pipefail; cd verify && LEAN_ABORT_ON_PANIC=1 "$(VERIFY_LAKE)" exe resume-breaks mutants | diff ResumeVerify/mutants.expected -
+	set -o pipefail; cd verify && LEAN_ABORT_ON_PANIC=1 "$(VERIFY_LAKE)" exe resume-breaks traces | ./gen-resume-breaks.py | diff ResumeVerify/Breaks.lean -
+	set -o pipefail; cd verify && LEAN_ABORT_ON_PANIC=1 "$(VERIFY_LAKE)" exe resume-breaks mutants traces | ./gen-resume-breaks.py mutants | diff ResumeVerify/MutantBreaks.lean -
+
+# All 76 searches, compared with verify/WakeVerify/search.expected. JOBS=7 runs one process a
+# rule book. For the step-by-step runs: cd verify && LEAN_ABORT_ON_PANIC=1 lake exe breaks [PATTERN]
+verify-search: verify-lake
+	cd verify && "$(VERIFY_LAKE)" build breaks
+	PATH="$(dir $(VERIFY_LAKE)):$$PATH" JOBS=$(or $(JOBS),1) verify/search-expected.sh full
+
+verify-harness: verify-lake
+	PATH="$(dir $(VERIFY_LAKE)):$$PATH" verify/harness/run.sh
+
+# RESUME_ARGS=traces prints every shortest run; RESUME_ARGS=spins lists the spinning states;
+# RESUME_ARGS=mutants searches each mutant and fails if one has no break.
+verify-resume-search: verify-lake
+	cd verify && "$(VERIFY_LAKE)" exe resume-breaks $(RESUME_ARGS)
+
+# What a userspace write of the guest counters does on this host's KVM (arm64, /dev/kvm,
+# kvm-arm.mode=nested): a measurement of the host kernel, run by hand.
+verify-counter-probe:
+	verify/probe/run.sh
+
+verify-gate-search: verify-lake
+	cd verify && "$(VERIFY_LAKE)" exe gate-breaks $(GATE_ARGS)
+
+# The rule book of this tree's fc-agent (verify/GateVerify/Today.lean).
+GATE_BOOK ?= owed
+verify-gate-drift: verify-lake
+	cd verify && "$(VERIFY_LAKE)" exe gate-seq check ../fc-agent/src/snapshot_network.rs $(GATE_BOOK)

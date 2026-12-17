@@ -213,7 +213,7 @@ class Summary(unittest.TestCase):
         self.assertIn("the whole campaign", self.refused([("one", "a", 0.0, 0.0)]))
 
     def test_a_teardown_that_counts_sockets_left_must_count_none(self):
-        """The module's teardown does not count sockets it left yet; a record that does must say zero."""
+        """A record that counts the sockets its sweep could not remove must count none."""
         ok = {"cgroups_left": [], "resources_left": 0, "run_dir_left": False, "sockets_left": 0}
         write_run(self.root, "ok", left=ok)
         renders_campaign.summarize(self.root, "c", [("one", "ok", 0.0, 0.0)])
@@ -221,6 +221,16 @@ class Summary(unittest.TestCase):
             with self.subTest(value=value):
                 write_run(self.root, f"s{i}", left=dict(ok, sockets_left=value))
                 self.refused([("one", f"s{i}", 0.0, 0.0)])
+
+    def test_a_teardown_whose_state_sweep_did_not_run_is_refused(self):
+        """state_unswept true means killed clones' state files may be left (#2352)."""
+        ok = {"cgroups_left": [], "resources_left": 0, "run_dir_left": False, "sockets_left": 0}
+        write_run(self.root, "ok", left=dict(ok, state_unswept=False))
+        renders_campaign.summarize(self.root, "c", [("one", "ok", 0.0, 0.0)])
+        for i, value in enumerate((True, "false", None)):
+            with self.subTest(value=value):
+                write_run(self.root, f"u{i}", left=dict(ok, state_unswept=value))
+                self.refused([("one", f"u{i}", 0.0, 0.0)])
 
     def test_no_regime_or_a_label_twice_is_refused(self):
         write_run(self.root, "a")
@@ -245,6 +255,43 @@ class Summary(unittest.TestCase):
         doc = json.loads(first)
         self.assertEqual([r["window"]["last_s"] for r in doc["regimes"]], [0.0, 5.0])
         self.assertEqual(doc["regimes"][0]["window"]["skip_s"], 2.0)
+
+    def test_the_summary_is_never_a_part_of_a_document_to_a_reader(self):
+        write_run(self.root, "a")
+        out = os.path.join(self.root, "summary.json")
+        with open(out, "w") as handle:
+            handle.write("old\n")
+        seen = []
+        real_replace = os.replace
+
+        def replace(source, target):
+            # at the rename the published file still holds the old document, and the
+            # new one is whole under another name
+            with open(out) as published, open(source) as staged:
+                seen.append((published.read(), json.loads(staged.read())["campaign"], source, target))
+            real_replace(source, target)
+
+        args = [self.root, "--name", "c", "--regime", "one=a,skip=2", "--out", out]
+        with mock.patch.object(os, "replace", replace):
+            self.assertEqual(renders_campaign.main(args), 0)
+        self.assertEqual(len(seen), 1, "the summary was not renamed into place")
+        old, name, source, target = seen[0]
+        self.assertEqual((old, name, target), ("old\n", "c", out))
+        self.assertNotEqual(source, out)
+        self.assertEqual(json.load(open(out))["campaign"], "c")
+        self.assertEqual(sorted(os.listdir(self.root)).count("summary.json"), 1)
+        self.assertEqual([n for n in os.listdir(self.root) if n.endswith(".tmp")], [])
+
+    def test_a_summary_that_cannot_be_renamed_leaves_the_old_one_and_no_temporary(self):
+        write_run(self.root, "a")
+        out = os.path.join(self.root, "summary.json")
+        with open(out, "w") as handle:
+            handle.write("old\n")
+        with mock.patch.object(os, "replace", side_effect=OSError("no")):
+            with self.assertRaises(OSError):
+                renders_campaign.main([self.root, "--name", "c", "--regime", "one=a,skip=2", "--out", out])
+        self.assertEqual(open(out).read(), "old\n")
+        self.assertEqual([n for n in os.listdir(self.root) if n.endswith(".tmp")], [])
 
     def test_a_regime_argument_is_label_run_and_a_window(self):
         self.assertEqual(renders_campaign.parse_regime("held=c-held-a,skip=60"), ("held", "c-held-a", 60.0, 0.0))

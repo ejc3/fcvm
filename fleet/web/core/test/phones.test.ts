@@ -15,6 +15,7 @@ import {
   phonesView,
   PHONE_ASPECT,
   restoreText,
+  screenAspect,
   screenYScale,
   statsOf,
   STATS_STALE_MS,
@@ -308,7 +309,7 @@ describe("the draw plan", () => {
     // A phone that is restoring has no stream to open; the other two do, in the viewer's family.
     expect(plan.direct.map((d) => d.id)).toEqual(["d:phone:1", "d:phone:3"]);
     expect(plan.direct[0]!.baseUrl).toBe("ws://example-host:1/frames/phone-1");
-    expect(plan.direct[0]!.url).toMatch(/^ws:\/\/example-host:1\/frames\/phone-1\?h=\d+$/);
+    expect(plan.direct[0]!.url).toMatch(/^ws:\/\/example-host:1\/frames\/phone-1\?h=\d+&q=lo$/);
     expect(plan.direct[0]!.box).toEqual(v.layout!.phones[0]!.box);
     expect(plan.tiles.map((x) => [x.id, x.dark])).toEqual([["phone:1", false], ["phone:2", true], ["phone:3", false]]);
   });
@@ -330,16 +331,19 @@ describe("the draw plan", () => {
 
   it("a viewer who came when every seat was held is told so, and opens no phone stream the streamer would refuse", () => {
     const st = stateWith(phonesOf(2));
-    const late = (seatFree: boolean) =>
+    const late = (more: object) =>
       ({
         ...st,
-        admission: { seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: seatFree, capacity: 500 },
+        admission: { seat: null, locked: true, reason: "50 pages on your network are showing live video, the most one network may have.", direct: null, broadcast: null, seat_free: false, movable: false, capacity: 500, verify: false, ...more },
       }) as ClientState;
-    const v = phonesView(input(late(false)));
+    const v = phonesView(input(late({})));
     expect(v.plan.direct).toEqual([]);
-    expect(v.banner).toBe("Direct streams are full. Phones stream only to viewers with a direct seat, so they stay dark on this page until one is free.");
-    expect(phonesView(input(late(true))).banner).toBe("Direct streams are full. A direct seat is free now: reload the page to take it and see the phones.");
-    // a seated viewer sees no such banner
+    expect(v.noVideo).toEqual({ text: "50 pages on your network are showing live video, the most one network may have. It starts here by itself as soon as there is room.", button: null });
+    // this browser's other tab has it: one press brings it here
+    expect(phonesView(input(late({ movable: true, reason: "You moved the live video to another tab." }))).noVideo).toEqual({ text: "You moved the live video to another tab.", button: "Watch here instead" });
+    // the check's own card says what to do
+    expect(phonesView(input(late({ verify: true }))).noVideo).toBeNull();
+    expect(phonesView(input(st)).noVideo).toBeNull();
     expect(phonesView(input(st)).banner).toBeNull();
   });
 
@@ -656,6 +660,14 @@ describe("where the GPU mirror draws", () => {
     expect(m.box.w / m.box.h).toBeCloseTo(720 / 1272, 2);
   });
 
+  it("closes with the video when the tab stops streaming or loses its place", () => {
+    const url = (s: ClientState) => phonesView(input(s, { openId: "phone:1", takeover: "both" })).mirror!.url;
+    const told = (s: ClientState, msg: object) => reduce(s, { type: "message", text: JSON.stringify(msg), at: EPOCH });
+    expect(url(held())).not.toBeNull();
+    expect(url(told(reduce(held(), { type: "ui", patch: { hiddenSince: EPOCH } }), { type: "pause" }))).toBeNull();
+    expect(url(told(held(), { type: "admission", seat: null, locked: true, reason: "You moved the live video to another tab.", direct: null, broadcast: null, seat_free: false }))).toBeNull();
+  });
+
   it("draws a screen with no band (Settings, an app's own interface) whole, in its box", () => {
     const v = phonesView(input(held(), { openId: "phone:1", takeover: "mirror", mirrorPicture: { id: "phone:1", w: 720, h: 1280, banded: false } }));
     const m = v.mirror!;
@@ -684,6 +696,22 @@ describe("taps on the held phone's screen", () => {
     // the drawn picture leaves out the stamp band: its bottom edge is the band's top
     expect(tapPoint({ ...t, yScale: 1272 / 1280 }, 200, 690)!.y).toBeCloseTo(1272 / 1280, 4);
     expect(tapPoint({ ...t, box: { ...t.box, w: 0 } }, 100, 60)).toBeNull();
+  });
+
+  it("keeps the held screen where it is when the stream's next frame comes at another size of the same shape", () => {
+    const s = held();
+    const box = (width: number, height: number) => {
+      const frames = { at: EPOCH, tiles: { "d:phone:1": { connected: true, fps: 30, newestT: 1, width, height, fullHeight: height, behind: false, decodeMs: null, lag: null } } };
+      return viewOf({ ...s, frames: frames as unknown as ClientState["frames"] }, { takeover: "video" }).taps!.targets[0]!.box;
+    };
+    // one phone asked at two sizes: the encoder's whole pixels put the pictures 0.564 and 0.566
+    expect(box(158, 280)).toEqual(box(162, 286));
+    expect(box(720, 1272)).toEqual(box(162, 286));
+    // a turned phone still turns, and a picture of another shape is drawn at its own
+    const turned = box(286, 162);
+    expect(turned.w).toBeGreaterThan(turned.h);
+    expect(screenAspect(1280, 720)).toBe(1 / PHONE_ASPECT);
+    expect(screenAspect(1000, 1000)).toBe(1);
   });
 
   it("scales a cropped picture's height into the whole screen's", () => {
@@ -845,5 +873,38 @@ describe("taps on the held phone's screen", () => {
     expect(read()).toEqual(["browser", "app"]);
     state.phones.tiles[0]!["front"] = "settings";
     expect(read()).toEqual([null, "app"]);
+  });
+});
+
+describe("the phones' streams fit the link", () => {
+  const asked = (v: ReturnType<typeof phonesView>) => v.plan.direct.map((d) => new URL(d.url!).searchParams.get("q") ?? "std");
+  const at = (n: number, over: Partial<PhonesInput> = {}) => phonesView(input(stateWith(phonesOf(n)), over));
+
+  it("asks for every phone at lo first, and at std once the budget holds them all", () => {
+    expect(asked(at(2))).toEqual(["lo", "lo"]);
+    expect(asked(at(2, { budgetBps: 20_000_000 }))).toEqual(["lo", "lo"]);
+    expect(asked(at(2, { budgetBps: 40_000_000 }))).toEqual(["std", "std"]);
+    expect(asked(at(4, { budgetBps: 40_000_000 }))).toEqual(["lo", "lo", "lo", "lo"]);
+  });
+
+  it("gives an opened phone std on a budget that holds the overview at lo", () => {
+    expect(asked(at(4, { budgetBps: 20_000_000 }))).toEqual(["lo", "lo", "lo", "lo"]);
+    expect(asked(at(4, { budgetBps: 20_000_000, openId: "phone:2" }))).toEqual(["std"]);
+  });
+
+  it("counts a phone's stream at the whole screen it sends: 6.9 Mbit/s at lo and 20 at std", () => {
+    const lo = at(4).plan;
+    expect(lo.estimatedBps / 4).toBeCloseTo(6.912e6, 0);
+    expect(lo.bestBps).toBe(80_000_000);
+    expect(at(4, { budgetBps: 80_000_000 }).plan.estimatedBps).toBe(80_000_000);
+  });
+
+  it("draws on the even schedule, except a phone this viewer holds, whose taps should show at once", () => {
+    expect(at(2).plan.paced).toBe(true);
+    expect(at(2, { openId: "phone:1" }).plan.paced).toBe(true);
+    const mine = phonesOf(2);
+    mine.tiles[0]!.borrowed = { until: EPOCH + 60_000, viewer: "v-1", session: "s-1" };
+    expect(phonesView(input(stateWith(mine), { openId: "phone:1" })).plan.paced).toBe(false);
+    expect(phonesView(input(stateWith(mine))).plan.paced).toBe(true);
   });
 });

@@ -630,7 +630,7 @@ async fn test_custom_vsock_source_restores_live_and_keeps_independent_control() 
         );
         // The clone's listener is its own: in its runtime directory, neither the
         // custom directory nor the still-live source's listener.
-        let clone_listener = fcvm::paths::vm_runtime_dir(&clone_state.vm_id).join("vsock.sock");
+        let clone_listener = clone_state.vm_runtime_dir().join("vsock.sock");
         assert_eq!(
             clone_state.config.vsock_socket_path.as_deref(),
             Some(clone_listener.as_path()),
@@ -1097,6 +1097,7 @@ async fn test_prepare_and_run_share_the_pre_start_snapshot_across_health_checks(
         // of it replays one (#955).
         let sidecar = fcvm::uffd::WorkingSetStore::path_for(
             &fcvm::paths::snapshot_dir().join(&tag).join("memory.bin"),
+            &fcvm::uffd::WorkingSetKey::UNKEYED,
         );
         anyhow::ensure!(
             std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 72),
@@ -3090,7 +3091,7 @@ async fn test_clone_port_forward_rootless() -> Result<()> {
     let fcvm_path = common::find_fcvm_binary()?;
 
     // Allocate port before baseline so it's baked into the snapshot
-    let host_port = common::find_available_high_port().context("finding available port")?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish_arg = format!("{}:80", host_port);
 
     let verdict: Result<()> = async {
@@ -3195,8 +3196,9 @@ async fn test_clone_port_forward_rootless() -> Result<()> {
         let serve_start_time = serve_state
             .pid_start_time
             .context("memory server state has no process start time")?;
-        serve_state_path =
-            Some(fcvm::paths::state_dir().join(format!("{}.json", serve_state.vm_id)));
+        serve_state_path = Some(
+            fcvm::state::StateManager::new(fcvm::paths::state_dir()).state_file(&serve_state.vm_id),
+        );
         serve_socket_path = Some(fcvm::uffd::UffdServer::socket_path_for(
             &fcvm::paths::data_dir(),
             &snapshot_name,
@@ -3333,7 +3335,7 @@ async fn test_clone_port_forward_routed() -> Result<()> {
     let fcvm_path = common::find_fcvm_binary()?;
 
     // Allocate port before baseline so it's baked into the snapshot
-    let host_port = common::find_available_high_port().context("finding available port")?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish_arg = format!("{}:80", host_port);
 
     // Step 1: Start baseline VM with nginx (routed) and port forwarding
@@ -3450,12 +3452,7 @@ async fn test_clone_port_forward_routed() -> Result<()> {
 
     // Step 6: a second clone chooses where it publishes. Guest port 80 is one the
     // snapshot published, so this clone may put it on an address and port of its own.
-    let moved_port = loop {
-        let port = common::find_available_high_port().context("finding available port")?;
-        if port != host_port {
-            break port;
-        }
-    };
+    let (_moved_port_held, moved_port) = common::test_ports::reserved_port_number();
     let moved_ip = common::private_loopback_ip();
     let moved_publish = format!("{}:{}:80", moved_ip, moved_port);
     let moved_name = format!("{}-moved", clone_name);
@@ -3728,7 +3725,11 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
         .await
         .context("loading the clone's state")?;
     if cfg!(target_arch = "x86_64") && clone_state.config.hypervisor.is_firecracker() {
-        let vmm_log_path = fcvm::paths::vm_runtime_dir(&clone_state.vm_id).join("firecracker.log");
+        // At Info, the level given to the child above, the log is in the runtime directory.
+        // Not `firecracker_log`, which would place it by this process's own level.
+        let vmm_log_path = clone_state
+            .vm_runtime_dir()
+            .join(fcvm::firecracker::FIRECRACKER_LOG);
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(
@@ -3784,6 +3785,126 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
     }
 }
 
+/// The `Dirty:` line of a guest's /proc/meminfo, in MiB.
+fn guest_dirty_mib(meminfo: &str) -> Result<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Dirty:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .map(|kib| kib / 1024)
+        .with_context(|| format!("no Dirty line in the guest's /proc/meminfo: {meminfo:?}"))
+}
+
+/// A snapshot holds no dirty page cache: the prepare writes the guest's page cache to its
+/// disks before the pause. A snapshot that held dirty pages made every clone write them
+/// back to its own disk once they aged past the guest's dirty expiry, 2000 times over in a
+/// ramp of 2000 clones. The source writes 32 MiB without syncing, under the guest's
+/// background write-back threshold (10 percent of its 1 GiB) and well inside its 30 s dirty
+/// expiry, and the clone restored from the snapshot taken right after must not hold them
+/// dirty.
+#[tokio::test]
+async fn test_a_clone_inherits_no_dirty_page_cache() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("dirty-cache");
+    let fcvm_path = common::find_fcvm_binary()?;
+
+    let (_baseline_child, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--mem",
+            "1024",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await
+    .context("spawning baseline VM")?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+
+    let written = common::exec_in_vm(
+        baseline_pid,
+        &[
+            "dd if=/dev/urandom of=/var/lib/fcvm-dirty-cache-test bs=1M count=32 2>/dev/null \
+           && cat /proc/meminfo",
+        ],
+    )
+    .await
+    .context("writing 32 MiB in the source")?;
+    let source_dirty = guest_dirty_mib(&written)?;
+    println!("source: Dirty {source_dirty} MiB after writing 32 MiB");
+    // The instrument: the pages the check is about are dirty in the source before the
+    // snapshot. Below 24 MiB, the guest wrote most of them back on its own and the
+    // clone's reading below would say little about the prepare.
+    anyhow::ensure!(
+        source_dirty >= 24,
+        "the source holds {source_dirty} MiB dirty after writing 32 MiB; expected at least 24"
+    );
+
+    let output = tokio::process::Command::new(&fcvm_path)
+        .args([
+            "snapshot",
+            "create",
+            "--pid",
+            &baseline_pid.to_string(),
+            "--tag",
+            &snapshot_name,
+        ])
+        .env("RUST_LOG", "warn,fcvm=info")
+        .output()
+        .await
+        .context("running snapshot create")?;
+    common::kill_process(baseline_pid).await;
+    anyhow::ensure!(
+        output.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The prepare's report reaches the create's log, so a host can see what the
+    // write-back cost.
+    let create_log = String::from_utf8_lossy(&output.stderr);
+    anyhow::ensure!(
+        create_log.contains("snapshot prepare wrote the page cache back"),
+        "the snapshot create's log does not carry the prepare's write-back report:\n{create_log}"
+    );
+
+    let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+        ],
+        &clone_name,
+    )
+    .await
+    .context("spawning the clone")?;
+    let result = async {
+        common::poll_health_by_pid(clone_pid, 120).await?;
+        let meminfo = common::exec_in_vm(clone_pid, &["cat", "/proc/meminfo"])
+            .await
+            .context("reading the clone's /proc/meminfo")?;
+        let clone_dirty = guest_dirty_mib(&meminfo)?;
+        println!("clone: Dirty {clone_dirty} MiB right after its restore");
+        anyhow::ensure!(
+            clone_dirty < 16,
+            "the clone holds {clone_dirty} MiB dirty right after its restore: the snapshot \
+             kept the source's {source_dirty} MiB of dirty page cache, which every clone \
+             writes back to its own disk"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(clone_pid).await;
+    result
+}
+
 /// The regular files of a snapshot's directory with their lengths, by path relative to it.
 fn snapshot_files(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, u64)>> {
     let mut files = Vec::new();
@@ -3804,6 +3925,13 @@ fn snapshot_files(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, u64)
     Ok(files)
 }
 
+/// The 4 KiB page offsets the `(offset, length)` runs of a working set cover.
+fn working_set_pages(runs: &[(u64, u64)]) -> std::collections::BTreeSet<u64> {
+    runs.iter()
+        .flat_map(|(offset, len)| (*offset..offset + len).step_by(4096))
+        .collect()
+}
+
 /// The working set a memory server of the snapshot `tag` loads when it starts, as the
 /// `(offset, length)` of its runs, with the store it was read through.
 fn snapshot_working_set(tag: &str) -> Result<(fcvm::uffd::WorkingSetStore, Vec<(u64, u64)>)> {
@@ -3817,6 +3945,7 @@ fn snapshot_working_set(tag: &str) -> Result<(fcvm::uffd::WorkingSetStore, Vec<(
         len,
         &root.join(tag).join("config.json"),
         &root.join(format!("{tag}.lock")),
+        &fcvm::uffd::WorkingSetKey::UNKEYED,
     )?;
     let runs = store
         .to_prefetch()
@@ -3867,26 +3996,37 @@ async fn test_snapshot_export_delete_import_restores() -> Result<()> {
         baseline_running = false;
 
         // What a memory server leaves beside the memory image after its first clone: a
-        // working set under this snapshot's key, written by the store's own transaction.
-        let recorded = vec![(0, 16 * 4096), (1 << 20, 4096)];
-        {
+        // working set under this snapshot's key, written by the store's own transaction. A
+        // create from a VM with no parent snapshot (cold-booted, as in the SnapshotDisabled
+        // lane) has already recorded one through its probe. A create from a restored VM may
+        // inherit its parent's write set and run no probe. So the pages are added to whatever
+        // the create left, and the sidecar must then hold exactly the union of the two.
+        let created = snapshots.load_snapshot(&snapshot_name).await?;
+        let added = vec![(0, 16 * 4096), (1 << 20, 4096)];
+        let before = {
             let (store, before) = snapshot_working_set(&snapshot_name)?;
             anyhow::ensure!(
-                before.is_empty(),
-                "the snapshot has a working set before any was recorded: {before:?}"
+                created.parent_snapshot.is_some() || !before.is_empty(),
+                "the snapshot of a VM with no parent has no working set after its create, so \
+                 the create's probe recorded none"
             );
             let mut pages = store.recorder();
-            for (offset, len) in &recorded {
+            for (offset, len) in &added {
                 pages.insert_range(*offset, *len);
             }
             anyhow::ensure!(
                 store.merge_and_persist(&pages)?.persisted,
                 "the working set was not written"
             );
-        }
+            before
+        };
+        let recorded = snapshot_working_set(&snapshot_name)?.1;
+        let mut union = working_set_pages(&before);
+        union.extend(working_set_pages(&added));
         anyhow::ensure!(
-            snapshot_working_set(&snapshot_name)?.1 == recorded,
-            "the exported snapshot's working set did not read back"
+            working_set_pages(&recorded) == union,
+            "the exported snapshot's working set did not read back as the create's set \
+             {before:?} with {added:?} added: {recorded:?}"
         );
 
         let mut export = tokio::process::Command::new(&fcvm_path);
@@ -3947,13 +4087,19 @@ async fn test_snapshot_export_delete_import_restores() -> Result<()> {
         );
         let imported_files = snapshot_files(&snapshot_dir)?;
         // The config is rewritten, and the working set's lock file belongs to the host: an
-        // archive does not carry it and an import makes none.
+        // archive does not carry it and an import makes none. Nor does it carry a write set
+        // (the snapshot's own, its claim, or the provisional one a snapshot of a restored VM
+        // starts with): each is named for this host's generation key, and the imported
+        // snapshot's first File-backend clone records its own.
         let without_config = |files: &[(std::path::PathBuf, u64)]| {
             files
                 .iter()
                 .filter(|(name, _)| {
                     name != std::path::Path::new("config.json")
                         && name != std::path::Path::new("memory.bin.working-set.lock")
+                        && !name
+                            .to_string_lossy()
+                            .contains(fcvm::storage::write_set::SIDECAR_MARK)
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -4124,7 +4270,8 @@ async fn test_snapshot_create_stop_never_resumes_the_source() -> Result<()> {
         "the VM's fcvm {baseline_pid} is still running (state {state:?}) after snapshot create --stop returned"
     );
 
-    // The source's Firecracker log, copied when its fcvm tore it down.
+    // The source's Firecracker log, copied when its fcvm tore it down (the test helpers set
+    // FCVM_KEEP_FIRECRACKER_LOG). The VM is gone by now, so its own log is too.
     let log_path = format!("/tmp/fcvm-firecracker-{vm_id}.log");
     let log = std::fs::read_to_string(&log_path).with_context(|| format!("reading {log_path}"))?;
     let lines: Vec<&str> = log.lines().collect();
@@ -4132,6 +4279,10 @@ async fn test_snapshot_create_stop_never_resumes_the_source() -> Result<()> {
         .iter()
         .rposition(|l| l.contains("snapshot' API request took"))
         .context("the Firecracker log has no snapshot request, so the check cannot fire")?;
+    anyhow::ensure!(
+        log.contains("API request took"),
+        "the Firecracker log holds no API request: {log_path}"
+    );
     let resumed: Vec<&&str> = lines[saved..]
         .iter()
         .filter(|l| l.contains("'resume vm' API request took"))
@@ -4989,6 +5140,26 @@ async fn test_snapshot_clone_working_set_replay_uffd_minor() -> Result<()> {
     working_set_replay_impl("minor").await
 }
 
+/// `snapshot create` of a cold snapshot gives it a working set, recorded by its probe clone. A
+/// test of a clone's own recording starts from none, so it removes that set first and checks
+/// that it is gone. Returns the working set's path.
+fn drop_the_creates_working_set(mem_path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let path = fcvm::uffd::WorkingSetStore::path_for(mem_path, &fcvm::uffd::WorkingSetKey::UNKEYED);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("removing {}", path.display()));
+        }
+    }
+    anyhow::ensure!(
+        !path.exists(),
+        "the snapshot still carries a working set at {}",
+        path.display()
+    );
+    Ok(path)
+}
+
 /// A memory server stopped right after its only clone exits still publishes that clone's
 /// recording. The writer is held at `working_set.pre_persist` for 3 s, so the serve's SIGTERM
 /// arrives while the publication is pending; the serve must wait for it (bounded) instead of
@@ -5024,7 +5195,7 @@ async fn test_serve_stopped_after_its_clone_keeps_the_recording() -> Result<()> 
     let checked: Result<()> = async {
         let snapshots = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir());
         let mem_path = snapshots.load_snapshot(&snapshot_name).await?.memory_path;
-        let working_set_path = fcvm::uffd::WorkingSetStore::path_for(&mem_path);
+        let working_set_path = drop_the_creates_working_set(&mem_path)?;
         let (mut serve, serve_pid, serve_log) = common::spawn_fcvm_with_env_and_log_path(
             &working_set_serve_args(&snapshot_name, "copy"),
             &[("FCVM_FAILPOINT", "working_set.pre_persist:sleep:3000")],
@@ -5118,12 +5289,7 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
         let snapshots = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir());
         let mem_path = snapshots.load_snapshot(&snapshot_name).await?.memory_path;
         let mem_len = tokio::fs::metadata(&mem_path).await?.len();
-        let working_set_path = fcvm::uffd::WorkingSetStore::path_for(&mem_path);
-        anyhow::ensure!(
-            !working_set_path.exists(),
-            "a freshly created snapshot must not already carry a working set: {}",
-            working_set_path.display()
-        );
+        let working_set_path = drop_the_creates_working_set(&mem_path)?;
 
         let serve_args = working_set_serve_args(&snapshot_name, uffd_mode);
         let serve_log_name = format!("uffd-serve-wsreplay-{uffd_mode}");
@@ -5165,6 +5331,7 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
             mem_len,
             &snapshot_dir.join("config.json"),
             &generation_lock_path,
+            &fcvm::uffd::WorkingSetKey::UNKEYED,
         )?
         .to_prefetch()
         .len();
@@ -5562,7 +5729,11 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
             .await
             .context("loading the source VM's state")?
             .vm_id;
-        let vmm_log_path = fcvm::paths::vm_runtime_dir(&source_vm_id).join("firecracker.log");
+        let vmm_log_path = fcvm::firecracker::firecracker_log(
+            &fcvm::paths::vm_runtime_dir(&source_vm_id),
+            &fcvm::paths::vm_disk_dir(&source_vm_id),
+        )?
+        .path;
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(
@@ -8749,77 +8920,42 @@ async fn a_cache_hit_without_a_hook_runs_none() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A snapshot keeps its disks in a `disk/` directory that is a btrfs subvolume, and
-/// a clone whose disks have more than `REFLINK_MAX_EXTENTS` extents gets them as one
-/// subvolume snapshot of it: the clone's disk directory is itself a subvolume holding
-/// the disk under the rootfs name and the snapshot's extra disks, and nothing else. A
-/// reflink of the disk costs one extent reference per extent (9 to 11 s on a 154 GB
-/// disk with 860,177 extents, which is what a 128 GiB guest's root disk grows into); a
-/// subvolume snapshot costs the same whatever the extent count (20 ms measured on that
-/// disk). A test VM's disk is small, so the limit is set to 0 for this one.
+/// A snapshot keeps its disks in a `disk/` directory that is a btrfs subvolume, and a
+/// clone gets them as one subvolume snapshot of it: the clone's disk directory is a
+/// snapshot of the snapshot's (its parent UUID is that directory's UUID) holding the disk
+/// under the rootfs name and the snapshot's extra disks, and nothing else. A reflink of the
+/// disk costs one extent reference per extent (9 to 11 s on a 154 GB disk with 860,177
+/// extents), and reflinks of a small disk run one after another (230 to 250 per second at
+/// any concurrency), while subvolume snapshots batch into shared commits.
+///
+/// A clone reflinks a small disk instead while a snapshot create runs on the store
+/// (`a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs` in src/storage/disk.rs),
+/// into a plain directory (#2338). In a parallel run another
+/// test's create can be running at any moment, so this test holds a create's mark across
+/// the clone, which makes that window open on every run, and runs the clone with an extent
+/// limit of 0 (`FCVM_REFLINK_MAX_EXTENTS`), which no disk is under.
 ///
 /// RED BEFORE THE FIX: the snapshot held its disk beside the memory image in an
 /// ordinary directory (inode not 256) and the clone's disk directory held a reflink.
 #[tokio::test]
 #[cfg_attr(not(feature = "privileged-tests"), ignore)]
 async fn clone_disks_are_subvolume_snapshots_of_the_snapshot_directory() -> anyhow::Result<()> {
-    // nextest runs each test in a process of its own; the fcvm processes it starts inherit this
-    std::env::set_var(fcvm::storage::disk::REFLINK_MAX_EXTENTS_ENV, "0");
-    let (snapshot_ino, extra_disk_names, disks_ino, entries, served) =
-        clone_disks_case("subvol", false).await?;
+    let case = clone_disks_case("subvol").await?;
     assert_eq!(
-        snapshot_ino, 256,
-        "the snapshot's disk directory is not a btrfs subvolume (inode {snapshot_ino})"
+        case.snapshot_ino, 256,
+        "the snapshot's disk directory is not a btrfs subvolume (inode {})",
+        case.snapshot_ino
     );
     assert_eq!(
-        disks_ino, 256,
-        "the clone's disk directory is not a subvolume snapshot (inode {disks_ino})"
-    );
-    clone_disks_hold_the_snapshots_disks(entries, extra_disk_names, &served);
-    Ok(())
-}
-
-/// A clone whose disks have at most `REFLINK_MAX_EXTENTS` extents (a test VM's do) gets
-/// them as reflinks into an ordinary directory while one of the snapshot's
-/// `REFLINK_SLOTS` reflink slots is free, with no subvolume snapshot and so no btrfs
-/// commit on the restore's path; the snapshot's own disk directory is still a subvolume.
-#[tokio::test]
-#[cfg_attr(not(feature = "privileged-tests"), ignore)]
-async fn clone_disks_with_few_extents_are_reflinks() -> anyhow::Result<()> {
-    let (snapshot_ino, extra_disk_names, disks_ino, entries, served) =
-        clone_disks_case("reflinked", false).await?;
-    assert_eq!(
-        snapshot_ino, 256,
-        "the snapshot's disk directory is not a btrfs subvolume (inode {snapshot_ino})"
-    );
-    assert_ne!(
-        disks_ino, 256,
-        "the clone of a small disk got a subvolume snapshot, not reflinks"
-    );
-    clone_disks_hold_the_snapshots_disks(entries, extra_disk_names, &served);
-    Ok(())
-}
-
-/// A clone of a small disk that finds every reflink slot of its snapshot held (that many
-/// reflinks of the disk queued, each waiting for the last on the source inode's lock)
-/// takes the subvolume snapshot instead.
-///
-/// RED BEFORE THE FIX: the clone reflinked whatever the queue.
-#[tokio::test]
-#[cfg_attr(not(feature = "privileged-tests"), ignore)]
-async fn a_clone_that_finds_every_reflink_slot_held_takes_the_subvolume_snapshot(
-) -> anyhow::Result<()> {
-    let (snapshot_ino, extra_disk_names, disks_ino, entries, served) =
-        clone_disks_case("slotsheld", true).await?;
-    assert_eq!(
-        snapshot_ino, 256,
-        "the snapshot's disk directory is not a btrfs subvolume (inode {snapshot_ino})"
+        case.disks_ino, 256,
+        "the clone's disk directory is not a subvolume (inode {})",
+        case.disks_ino
     );
     assert_eq!(
-        disks_ino, 256,
-        "with every reflink slot held the clone reflinked (inode {disks_ino})"
+        case.disks.parent_uuid, case.snapshot.uuid,
+        "the clone's disk directory is not a subvolume snapshot of the snapshot's: the disk was reflinked"
     );
-    clone_disks_hold_the_snapshots_disks(entries, extra_disk_names, &served);
+    clone_disks_hold_the_snapshots_disks(case.entries, case.extra_disk_names, &case.served);
     Ok(())
 }
 
@@ -8839,14 +8975,24 @@ fn clone_disks_hold_the_snapshots_disks(entries: Vec<String>, extra: Vec<String>
     );
 }
 
-/// A VM with one extra disk, its snapshot, and a clone of it (made while this test holds
-/// every reflink slot of the snapshot when `hold_slots`): the inode of the snapshot's
-/// disk directory, the snapshot's extra disk names, the inode of the clone's disk
-/// directory and what it holds, and what the clone read from the extra disk.
-async fn clone_disks_case(
-    prefix: &str,
-    hold_slots: bool,
-) -> anyhow::Result<(u64, Vec<String>, u64, Vec<String>, String)> {
+/// What [`clone_disks_case`] observed.
+struct CloneDisksCase {
+    /// the inode and subvolume identity of the snapshot's disk directory
+    snapshot_ino: u64,
+    snapshot: fcvm::storage::disk::SubvolumeIds,
+    /// the snapshot's extra disk names
+    extra_disk_names: Vec<String>,
+    /// the inode, subvolume identity and entries of the clone's disk directory
+    disks_ino: u64,
+    disks: fcvm::storage::disk::SubvolumeIds,
+    entries: Vec<String>,
+    /// what the clone read from the extra disk
+    served: String,
+}
+
+/// A VM with one extra disk, its snapshot, and a clone of it made while a snapshot create's
+/// mark is held on the store.
+async fn clone_disks_case(prefix: &str) -> anyhow::Result<CloneDisksCase> {
     use std::os::unix::fs::MetadataExt;
 
     let (vm_name, clone_name, snap_tag, _) = common::unique_names(prefix);
@@ -8881,6 +9027,7 @@ async fn clone_disks_case(
             &fcvm::paths::snapshot_dir().join(&snap_tag),
         );
         let snapshot_ino = std::fs::metadata(&snapshot_disk_dir)?.ino();
+        let snapshot_ids = fcvm::storage::disk::subvolume_ids(&snapshot_disk_dir)?;
         let snapshot = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir())
             .load_snapshot(&snap_tag)
             .await?;
@@ -8894,28 +9041,33 @@ async fn clone_disks_case(
             extra_disk_names.len() == 1,
             "the snapshot records {extra_disk_names:?} extra disks, wanted one"
         );
-        let mut slots = Vec::new();
-        if hold_slots {
-            for _ in 0..fcvm::storage::disk::REFLINK_SLOTS {
-                slots.push(
-                    fcvm::storage::disk::take_reflink_slot(
-                        &snapshot_disk_dir,
-                        fcvm::storage::disk::REFLINK_SLOTS,
-                    )?
-                    .ok_or_else(|| anyhow::anyhow!("a reflink slot was already held"))?,
-                );
-            }
-        }
         let (mut serve, serve_pid) = common::start_memory_server(&snap_tag).await?;
+        let _create =
+            fcvm::storage::creates_in_flight::mark_create_in_flight(&fcvm::paths::snapshot_dir())?;
         let clone = async {
             common::poll_serve_ready(&snap_tag, serve_pid, 60).await?;
-            let (mut clone, clone_pid) = common::spawn_clone(serve_pid, &clone_name).await?;
+            let serve_pid_text = serve_pid.to_string();
+            // With an extent limit of 0 no disk is cheaper to reflink, so the clone takes the
+            // subvolume snapshot whether or not a create runs.
+            let (mut clone, clone_pid) = common::spawn_fcvm_with_env(
+                &[
+                    "snapshot",
+                    "run",
+                    "--pid",
+                    &serve_pid_text,
+                    "--name",
+                    &clone_name,
+                ],
+                &[(fcvm::storage::disk::REFLINK_MAX_EXTENTS_ENV, "0")],
+            )
+            .await?;
             let result = async {
                 common::poll_health(&mut clone, 300).await?;
                 let states = fcvm::state::StateManager::new(fcvm::paths::state_dir());
                 let clone_state = states.load_state_by_pid(clone_pid).await?;
-                let disks = fcvm::paths::vm_runtime_dir(&clone_state.vm_id).join("disks");
+                let disks = clone_state.vm_disk_dir().join("disks");
                 let disks_ino = std::fs::metadata(&disks)?.ino();
+                let disks_ids = fcvm::storage::disk::subvolume_ids(&disks)?;
                 let mut entries: Vec<String> = std::fs::read_dir(&disks)?
                     .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
                     .collect::<Result<_, _>>()?;
@@ -8923,7 +9075,7 @@ async fn clone_disks_case(
                 // The clone still serves from those disks.
                 let served =
                     common::exec_in_container(clone_pid, &["cat", "/data/test.txt"]).await?;
-                anyhow::Ok((disks_ino, entries, served))
+                anyhow::Ok((disks_ino, disks_ids, entries, served))
             }
             .await;
             common::kill_process(clone_pid).await;
@@ -8933,8 +9085,7 @@ async fn clone_disks_case(
         .await;
         common::kill_process(serve_pid).await;
         let _ = serve.wait().await;
-        drop(slots);
-        anyhow::Ok((snapshot_ino, extra_disk_names, clone?))
+        anyhow::Ok((snapshot_ino, snapshot_ids, extra_disk_names, clone?))
     }
     .await;
 
@@ -8943,8 +9094,16 @@ async fn clone_disks_case(
     let _ = common::delete_snapshot(&snap_tag).await;
     tokio::fs::remove_dir_all(&extra_dir).await.ok();
 
-    let (snapshot_ino, extra_disk_names, (disks_ino, entries, served)) = outcome?;
-    Ok((snapshot_ino, extra_disk_names, disks_ino, entries, served))
+    let (snapshot_ino, snapshot, extra_disk_names, (disks_ino, disks, entries, served)) = outcome?;
+    Ok(CloneDisksCase {
+        snapshot_ino,
+        snapshot,
+        extra_disk_names,
+        disks_ino,
+        disks,
+        entries,
+        served,
+    })
 }
 
 /// Wait, up to two minutes, until the log at `path` contains `marker`.
@@ -9127,11 +9286,7 @@ async fn test_routed_clone_ipv6_ingress_is_clear_at_the_ack() -> Result<()> {
     );
     let rules = common::exec_in_vm(
         clone_pid,
-        &[
-            "sh",
-            "-c",
-            "/usr/sbin/iptables -w -S; /usr/sbin/ip6tables -w -S",
-        ],
+        &["/usr/sbin/iptables -w -S; /usr/sbin/ip6tables -w -S"],
     )
     .await?;
     anyhow::ensure!(
@@ -9611,32 +9766,47 @@ async fn a_file_clone_records_its_write_set_and_the_next_clone_populates_it() ->
                     anyhow::ensure!(ranges > 0, "the recorded write set is empty");
                     recorded = Some(ranges);
                 }
-                anyhow::Ok(vm_id)
+                if round > 0 {
+                    // The clone's own log, read while it runs: teardown copies nothing to
+                    // /tmp unless asked, and removes this directory.
+                    let log_path = fcvm::firecracker::firecracker_log(
+                        &fcvm::paths::vm_runtime_dir(&vm_id),
+                        &fcvm::paths::vm_disk_dir(&vm_id),
+                    )?
+                    .path;
+                    let log = std::fs::read_to_string(&log_path)
+                        .with_context(|| format!("reading {}", log_path.display()))?;
+                    anyhow::ensure!(
+                        log.contains("API request took"),
+                        "the Firecracker log holds no API request, so the check cannot fire: {}",
+                        log_path.display()
+                    );
+                    if round == 1 {
+                        let line = log
+                            .lines()
+                            .find(|l| l.contains("populated the write set"))
+                            .with_context(|| {
+                                format!(
+                                    "the second clone populated no write set: {}",
+                                    log_path.display()
+                                )
+                            })?;
+                        let wanted = format!("{} ranges", recorded.unwrap());
+                        anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
+                    } else {
+                        anyhow::ensure!(
+                            log.contains("did not populate the write set"),
+                            "a garbage write set was not reported: {}",
+                            log_path.display()
+                        );
+                    }
+                }
+                anyhow::Ok(())
             }
             .await;
             common::kill_process(clone_pid).await;
             let _ = clone.wait().await;
-            let vm_id = result?;
-            if round > 0 {
-                let log_path = format!("/tmp/fcvm-firecracker-{vm_id}.log");
-                let log = std::fs::read_to_string(&log_path)
-                    .with_context(|| format!("reading {log_path}"))?;
-                if round == 1 {
-                    let line = log
-                        .lines()
-                        .find(|l| l.contains("populated the write set"))
-                        .with_context(|| {
-                            format!("the second clone populated no write set: {log_path}")
-                        })?;
-                    let wanted = format!("{} ranges", recorded.unwrap());
-                    anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
-                } else {
-                    anyhow::ensure!(
-                        log.contains("did not populate the write set"),
-                        "a garbage write set was not reported: {log_path}"
-                    );
-                }
-            }
+            result?;
         }
         anyhow::Ok(())
     }
@@ -9648,6 +9818,440 @@ async fn a_file_clone_records_its_write_set_and_the_next_clone_populates_it() ->
     Ok(())
 }
 
+/// The write set of the snapshot `name` and its provisional set's path.
+fn write_set_paths(name: &str) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let dir = fcvm::paths::snapshot_dir().join(name);
+    let sidecar = fcvm::storage::write_set::sidecar_path(
+        &dir,
+        &dir.join("memory.bin"),
+        &dir.join("config.json"),
+    )?;
+    let mut provisional = sidecar.clone().into_os_string();
+    provisional.push(".provisional");
+    Ok((sidecar, provisional.into()))
+}
+
+/// Waits for `path` to exist, for at most two minutes.
+async fn await_file(path: &std::path::Path, what: &str) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !path.is_file() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "{what}: no {} in 120 s",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+/// A snapshot of a File clone starts with the set of the snapshot the clone was restored from,
+/// as a provisional one, and the provisional set does not stop the recording: the new
+/// snapshot's first clone is restored without any set and records its own, which every later
+/// restore takes. (That a restore during the recording takes the provisional set, and still
+/// finds it at its load, is `storage::write_set`'s
+/// `a_provisional_set_is_replaced_by_the_first_clones_own` and
+/// `a_restore_planned_during_the_recording_finds_its_set_at_its_load`.)
+#[tokio::test]
+async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_records_one(
+) -> Result<()> {
+    let (baseline_name, clone_name, parent_name, _) = common::unique_names("wsinherit");
+    let child_name = format!("{parent_name}-child");
+    let (_baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+    common::create_snapshot_by_pid(baseline_pid, &parent_name).await?;
+    common::kill_process(baseline_pid).await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (parent_set, _) = write_set_paths(&parent_name)?;
+        let run = |name: String, snapshot: String| async move {
+            let (child, pid) = common::spawn_fcvm_with_logs(
+                &["snapshot", "run", "--snapshot", &snapshot, "--name", &name],
+                &name,
+            )
+            .await?;
+            common::poll_health_by_pid(pid, 120).await?;
+            let vm_id = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(pid)
+                .await?
+                .vm_id;
+            anyhow::Ok((child, pid, vm_id))
+        };
+        // The parent's own set, recorded by its first clone, which stays up and is snapshotted.
+        let (source, source_pid, _) = run(format!("{clone_name}-src"), parent_name.clone()).await?;
+        clones.push((source, source_pid));
+        await_file(&parent_set, "the parent's first clone").await?;
+        let parent_text = std::fs::read_to_string(&parent_set)?;
+        // A source whose parent has a set inherits it: the create runs no write-set probe.
+        let (status, said) = snapshot_create_said(source_pid, &child_name, &[]).await?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        anyhow::ensure!(
+            said.contains("gave the snapshot its parent's write set"),
+            "the create did not report the inherited set: {said}"
+        );
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set"),
+            "the create ran a write-set probe for a snapshot with a parent set: {said}"
+        );
+
+        let (sidecar, provisional) = write_set_paths(&child_name)?;
+        anyhow::ensure!(
+            !sidecar.exists(),
+            "the new snapshot has a set of its own already"
+        );
+        anyhow::ensure!(
+            std::fs::read_to_string(&provisional).ok().as_deref() == Some(parent_text.as_str()),
+            "the new snapshot did not start with its parent's set as a provisional one"
+        );
+
+        // Its first clone claims the recording before its restore and gets no set.
+        let (first, first_pid, first_id) =
+            run(format!("{clone_name}-0"), child_name.clone()).await?;
+        clones.push((first, first_pid));
+        await_file(&sidecar, "the new snapshot's first clone").await?;
+        // The clone's own Firecracker log, read while it runs: its restore is over once the
+        // clone is healthy, so a populate would be in it by now.
+        let path = fcvm::firecracker::firecracker_log(
+            &fcvm::paths::vm_runtime_dir(&first_id),
+            &fcvm::paths::vm_disk_dir(&first_id),
+        )?
+        .path;
+        let log = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        anyhow::ensure!(
+            log.contains("API request took"),
+            "{} holds no API request, so the check below cannot fire",
+            path.display()
+        );
+        anyhow::ensure!(
+            !log.contains("populated the write set"),
+            "the recording clone was restored with a set: {}",
+            path.display()
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&child_name).await;
+    let _ = common::delete_snapshot(&parent_name).await;
+    outcome
+}
+
+/// A snapshot of a File clone into the tag it was restored from (a potato player's sleep)
+/// replaces the generation it inherits from. The new generation still starts with that
+/// generation's set as a provisional one, and the create runs no write-set probe (#2482).
+#[tokio::test]
+async fn a_snapshot_into_the_tag_its_clone_was_restored_from_keeps_the_tags_write_set() -> Result<()>
+{
+    let (baseline_name, clone_name, tag, _) = common::unique_names("wssametag");
+    let (_baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+    common::create_snapshot_by_pid(baseline_pid, &tag).await?;
+    common::kill_process(baseline_pid).await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (parent_set, _) = write_set_paths(&tag)?;
+        let (child, pid) = common::spawn_fcvm_with_logs(
+            &["snapshot", "run", "--snapshot", &tag, "--name", &clone_name],
+            &clone_name,
+        )
+        .await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        // The tag's own set, recorded by this clone.
+        await_file(&parent_set, "the tag's first clone").await?;
+        let parent_text = std::fs::read_to_string(&parent_set)?;
+
+        let (status, said) = snapshot_create_said(pid, &tag, &[]).await?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set"),
+            "the create ran a write-set probe although the generation it replaced had a set: \
+             {said}"
+        );
+        anyhow::ensure!(
+            said.contains("gave the snapshot its parent's write set"),
+            "the create did not report the inherited set: {said}"
+        );
+        let (sidecar, provisional) = write_set_paths(&tag)?;
+        anyhow::ensure!(
+            sidecar != parent_set,
+            "the create did not replace the tag's generation"
+        );
+        anyhow::ensure!(
+            !sidecar.exists(),
+            "the new generation has a set of its own already"
+        );
+        anyhow::ensure!(
+            std::fs::read_to_string(&provisional).ok().as_deref() == Some(parent_text.as_str()),
+            "the new generation did not start with the replaced generation's set"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&tag).await;
+    outcome
+}
+
+/// `snapshot create --no-probe` of a cold-booted source returns without restoring the snapshot:
+/// it has no write set, and its first clone records one.
+#[tokio::test]
+async fn a_create_with_no_probe_leaves_the_recording_to_the_first_clone() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("wsnoprobe");
+    let (mut baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    let created = async {
+        common::poll_health_by_pid(baseline_pid, 120).await?;
+        snapshot_create_said(baseline_pid, &snapshot_name, &["--no-probe"]).await
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline.wait().await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (status, said) = created?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        let (sidecar, provisional) = write_set_paths(&snapshot_name)?;
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set") && !provisional.exists(),
+            "the create restored the snapshot to record its sets: {said}"
+        );
+        anyhow::ensure!(!sidecar.exists(), "the snapshot has a write set already");
+        let (child, pid) = common::spawn_fcvm_with_logs(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot_name,
+                "--name",
+                &clone_name,
+            ],
+            &clone_name,
+        )
+        .await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        await_file(&sidecar, "the snapshot's first clone").await
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&snapshot_name).await;
+    outcome
+}
+
+/// `snapshot create` of a cold-booted source, which has no parent set to inherit, returns with
+/// a provisional write set and a UFFD working set, both recorded by one probe clone of its own,
+/// with no flag asked. The probe restores through a memory server that records the working set
+/// and tracks the clone's writes. It stops itself once it has recorded, well inside its hang
+/// guard, and leaves no VM behind. Its
+/// set acts as an inherited one: a clone that does not hold the recording's claim is restored
+/// with it, and the next clone to take the claim restores with no set, records the generation's
+/// own, which every later restore takes. (A source whose parent has a set inherits it and runs
+/// no probe: `a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_records_one`.)
+#[tokio::test]
+async fn a_cold_snapshot_has_its_write_set_before_its_first_clone() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("wsprobe");
+    let (mut baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    let created = async {
+        common::poll_health_by_pid(baseline_pid, 120).await?;
+        snapshot_create_said(baseline_pid, &snapshot_name, &[]).await
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline.wait().await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (status, said) = created?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        anyhow::ensure!(
+            said.contains("recorded a provisional write set"),
+            "the create did not report its probe's recording: {said}"
+        );
+        anyhow::ensure!(
+            !said.contains("did not finish within"),
+            "the probe did not stop itself: {said}"
+        );
+        let (sidecar, provisional) = write_set_paths(&snapshot_name)?;
+        let ranges = std::fs::read_to_string(&provisional)
+            .with_context(|| format!("the create returned without a provisional set: {said}"))?
+            .lines()
+            .count();
+        anyhow::ensure!(ranges > 0, "the probe recorded an empty write set");
+        anyhow::ensure!(
+            !sidecar.exists(),
+            "the probe's set is the generation's own, so no clone would record one"
+        );
+        let (_, working_set) = snapshot_working_set(&snapshot_name)?;
+        anyhow::ensure!(
+            !working_set.is_empty(),
+            "the create returned without a working set, so the snapshot's first clones fault \
+             every page in on demand: {said}"
+        );
+        let probes: Vec<Option<String>> = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+            .list_vms()
+            .await?
+            .into_iter()
+            .filter(|vm| vm.config.snapshot_name.as_deref() == Some(snapshot_name.as_str()))
+            .map(|vm| vm.name)
+            .collect();
+        anyhow::ensure!(probes.is_empty(), "the probe left VMs behind: {probes:?}");
+
+        // The clone's own Firecracker log, read while it runs (its restore is over once it is
+        // healthy).
+        let restore_log = |pid: u32| async move {
+            let vm_id = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(pid)
+                .await?
+                .vm_id;
+            let path = fcvm::firecracker::firecracker_log(
+                &fcvm::paths::vm_runtime_dir(&vm_id),
+                &fcvm::paths::vm_disk_dir(&vm_id),
+            )?
+            .path;
+            let log = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            anyhow::ensure!(
+                log.contains("API request took"),
+                "{} holds no API request, so the checks on it cannot fire",
+                path.display()
+            );
+            anyhow::Ok((log, path))
+        };
+        let run = |name: String| {
+            let snapshot_name = snapshot_name.clone();
+            async move {
+                common::spawn_fcvm_with_logs(
+                    &[
+                        "snapshot",
+                        "run",
+                        "--snapshot",
+                        &snapshot_name,
+                        "--name",
+                        &name,
+                    ],
+                    &name,
+                )
+                .await
+            }
+        };
+
+        // While another clone holds the recording's claim (this test holds it), a clone is
+        // restored with the probe's set.
+        let mut claim_path = sidecar.clone().into_os_string();
+        claim_path.push(".claim");
+        let claim = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&claim_path)?;
+        // SAFETY: flock on a descriptor this test owns.
+        let locked = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&claim),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        anyhow::ensure!(locked == 0, "the recording's claim is held already");
+        let (child, pid) = run(format!("{clone_name}-0")).await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        let (log, path) = restore_log(pid).await?;
+        let line = log
+            .lines()
+            .find(|l| l.contains("populated the write set"))
+            .with_context(|| {
+                format!("a clone that did not record got no set: {}", path.display())
+            })?;
+        let wanted = format!("{ranges} ranges");
+        anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
+        drop(claim);
+
+        // The next clone takes the claim, restores with no set and records the generation's own,
+        // which replaces the probe's.
+        let (child, pid) = run(format!("{clone_name}-1")).await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        let (log, path) = restore_log(pid).await?;
+        anyhow::ensure!(
+            !log.contains("populated the write set"),
+            "the recording clone was restored with the probe's set: {}",
+            path.display()
+        );
+        await_file(&sidecar, "the first recording clone").await?;
+        anyhow::Ok(())
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&snapshot_name).await;
+    outcome
+}
+
 /// What a restoring clone's guest shows of its restore, one `key=value` per line: the
 /// snapshot gate's two chains, the socket manifest, the container's freeze, the boundary
 /// lock and the connections to the container's port 80.
@@ -9656,7 +10260,7 @@ echo "ingress_rules=$(echo "$rules" | grep -c FCVM_SNAPSHOT_IN)"
 echo "egress_rules=$(echo "$rules" | grep -c FCVM_SNAPSHOT_OUT)"
 test -e /run/fcvm/snapshot-network.json && echo manifest=present || echo manifest=absent
 frozen=0
-for f in /sys/fs/cgroup/system.slice/fc-agent.service/libpod-payload-*/cgroup.freeze; do
+for f in /sys/fs/cgroup/system.slice/fc-agent.service/container/libpod-payload-*/cgroup.freeze; do
   [ "$(cat "$f")" = 1 ] && frozen=1
 done
 echo "container_frozen=$frozen"
@@ -9788,7 +10392,7 @@ async fn a_snapshot_of_a_clone_is_refused_until_its_restore_is_acknowledged() ->
     let failed_name = format!("{clone_name}-failed");
     let reported_name = format!("{clone_name}-reported");
     let reported_tag = format!("{clone_snap_tag}-reported");
-    let host_port = common::find_available_high_port().context("finding a host port")?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish = format!("{host_port}:80");
     let teardown_go = std::env::temp_dir().join(format!("{failed_name}-teardown-go"));
     let _ = std::fs::remove_file(&teardown_go);
@@ -10255,4 +10859,113 @@ async fn a_snapshot_of_a_clone_is_refused_until_its_restore_is_acknowledged() ->
         let _ = common::delete_snapshot(tag).await;
     }
     checked
+}
+
+/// A read-only `--map` moved between two runs shares the pre-start snapshot, and the
+/// second run's container reads the second run's directory (#2239).
+///
+/// The pre-start key holds a read-only map's guest path and mode, not its host path, and a
+/// hit serves the map from the run's own directory. The two directories hold the same tree
+/// with different content, so a guest that served the first run's files (from the snapshot's
+/// memory or from the first directory) reads the wrong bytes. The snapshot's inode table for
+/// the volume is printed: what the guest held at the pre-start snapshot is what a moved
+/// directory must still hold.
+#[tokio::test]
+async fn test_a_read_only_map_moved_between_runs_shares_the_pre_start_snapshot() -> Result<()> {
+    let (first_name, second_name, _, _) = common::unique_names("romap-move");
+    let unique = format!("ROMAP_ID={first_name}");
+    let root = tempfile::tempdir().context("making the map directories")?;
+    let dirs = [root.path().join("a"), root.path().join("b")];
+    for (dir, content) in dirs.iter().zip(["first", "second"]) {
+        std::fs::create_dir_all(dir.join("sub"))?;
+        std::fs::write(dir.join("which"), format!("{content}\n"))?;
+        std::fs::write(dir.join("sub").join("which"), format!("{content}\n"))?;
+    }
+    let mut running: Vec<u32> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let result = async {
+        let mut reads = Vec::new();
+        let mut choices = Vec::new();
+        for (name, dir) in [(&first_name, &dirs[0]), (&second_name, &dirs[1])] {
+            let map = format!("{}:/data:ro", dir.display());
+            let (_child, pid, log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
+                &[
+                    "podman",
+                    "run",
+                    "--name",
+                    name,
+                    "--map",
+                    &map,
+                    "--env",
+                    &unique,
+                    common::TEST_IMAGE,
+                ],
+                &[],
+            )
+            .await
+            .with_context(|| format!("spawning {name}"))?;
+            running.push(pid);
+            common::poll_health_by_pid(pid, 300)
+                .await
+                .with_context(|| format!("{name} never turned healthy"))?;
+            let read = common::exec_in_container(pid, &["cat /data/which /data/sub/which"])
+                .await
+                .with_context(|| format!("reading the map in {name}"))?;
+            common::kill_process(pid).await;
+            running.retain(|p| *p != pid);
+            let choice = common::cache_choice(&log)
+                .with_context(|| format!("{name}'s log names no cache choice"))?;
+            if !keys.contains(&choice.1) {
+                keys.push(choice.1.clone());
+            }
+            reads.push(read.split_whitespace().collect::<Vec<_>>().join(" "));
+            choices.push(choice);
+        }
+        let config = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir())
+            .load_snapshot(&choices[0].1)
+            .await
+            .context("loading the pre-start snapshot")?;
+        let generation = config.memory_path.parent().context("memory path")?;
+        for volume in &config.metadata.volumes {
+            let table = generation.join(fcvm::volume::inode_table_file_name(volume.vsock_port));
+            println!(
+                "  pre-start inode table of {}: {}",
+                volume.guest_path,
+                std::fs::read_to_string(&table).unwrap_or_else(|e| format!("({e})"))
+            );
+        }
+        anyhow::ensure!(
+            choices[0].0 == "cold boot",
+            "control: the first run starts from a cold cache and started from a {}",
+            choices[0].0
+        );
+        anyhow::ensure!(
+            choices[1] == ("pre-start snapshot", choices[0].1.clone()),
+            "the run with the map moved did not restore the first run's pre-start snapshot \
+             {}: {:?}",
+            choices[0].1,
+            choices[1]
+        );
+        anyhow::ensure!(
+            reads[0] == "first first",
+            "the first run read {:?}",
+            reads[0]
+        );
+        anyhow::ensure!(
+            reads[1] == "second second",
+            "the second run read {:?}, not its own directory's files",
+            reads[1]
+        );
+        Ok(())
+    }
+    .await;
+    for pid in running {
+        common::kill_process(pid).await;
+    }
+    for key in keys {
+        if common::snapshot_exists(&key) {
+            let _ = common::delete_snapshot(&key).await;
+        }
+    }
+    result
 }

@@ -292,7 +292,7 @@ function meterOf(r: number): string | null {
 }
 
 /** Each side's mark positions on the strip, stacked in lanes where renders overlap. */
-export function marksOf(marks: readonly Mark[], hostNow: number | null): MarkView[] {
+export function pageMarksOf(marks: readonly Mark[], hostNow: number | null): MarkView[] {
   if (hostNow === null) return [];
   const from = hostNow - STRIP_WINDOW_MS;
   const laneEnd: number[] = Array.from({ length: STRIP_LANES }, () => -Infinity);
@@ -521,7 +521,7 @@ export function pagesView(inp: PagesInput): PagesView {
       age: status !== null && reportAge !== null && rt ? ago(reportAge) : null,
       img: src,
       dim: status === T.UNREACHABLE && src !== null,
-      marks: fr ? marksOf(fr.marks, hostNowOf(inp.frames, inp.now)) : [],
+      marks: fr ? pageMarksOf(fr.marks, hostNowOf(inp.frames, inp.now)) : [],
     };
   };
 

@@ -47,12 +47,11 @@ pub fn server_config(bytes: &[u8]) -> Result<Arc<ServerConfig>> {
     }
     let key = PrivateKeyDer::from_pem_slice(f.key.as_bytes())
         .context("`key` is not a PEM private key")?;
-    let mut c =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .context("the certificate and key do not form a server identity")?;
+    let mut c = ServerConfig::builder_with_provider(Arc::new(crate::tls_provider::provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("the certificate and key do not form a server identity")?;
     // WebSocket upgrades are HTTP/1.1.
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(c))

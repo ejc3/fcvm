@@ -34,6 +34,11 @@ impl FirecrackerClient {
         })
     }
 
+    /// The API socket this client talks to.
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
     /// Return a clone with a different request timeout.
     /// Use for long-running operations like snapshot create/load.
     pub fn with_timeout(&self, timeout: Duration) -> Self {
@@ -321,6 +326,39 @@ pub struct MachineConfig {
     pub huge_pages: Option<String>,
 }
 
+/// Where Firecracker serves a drive's queue.
+///
+/// Firecracker's VMM thread serves every device that has no thread of its own: vsock (and so
+/// every FUSE volume), the network, and, by default, each drive. Its synchronous drive engine
+/// writes inside that thread, so while a guest writes out its page cache the thread sits in
+/// `write` and a volume operation of the guest waits behind it: measured in a nested guest
+/// whose disk file is on a FUSE volume, operations of 50 ms or more summed to 8.1 to 10.0 s
+/// over one 700 MiB write-out, the longest 0.8 to 2.1 s, and to 0.9 to 1.5 s (longest 0.10 to
+/// 0.15 s) with the queue on a worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveQueue {
+    /// Each of this many queues on a worker thread of the drive's own (`num_queues`; Firecracker
+    /// names queue N's thread `fc_qN_<drive id>`). Only a build whose version says
+    /// `block-queues` takes the field.
+    Workers(u16),
+    /// On the VMM thread: what a build that does not take the field does.
+    VmmThread,
+}
+
+impl DriveQueue {
+    /// The same place with `count` queues, for a VM launched with `--drive-queues`. An error for
+    /// a build that takes no queue count, which would serve one queue without a word.
+    pub fn with_count(self, count: u16) -> Result<Self> {
+        match self {
+            Self::Workers(_) => Ok(Self::Workers(count)),
+            Self::VmmThread if count == 1 => Ok(self),
+            Self::VmmThread => anyhow::bail!(
+                "--drive-queues {count} needs a Firecracker whose --version says block-queues"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Drive {
     pub drive_id: String,
@@ -331,6 +369,36 @@ pub struct Drive {
     pub partuuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limiter: Option<RateLimiter>,
+    /// The drive's queue count. Set, the queues are served by worker threads; left out, the
+    /// one queue is served by the VMM thread. Firecracker's drive config refuses a field it
+    /// does not know, so this is sent only to a build that takes it ([`DriveQueue`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_queues: Option<u16>,
+}
+
+impl Drive {
+    /// The config of a drive, the only place one is built: every drive fcvm attaches takes
+    /// its queue's place from the binary it is attached to.
+    pub fn new(
+        drive_id: String,
+        path_on_host: String,
+        is_root_device: bool,
+        is_read_only: bool,
+        queue: DriveQueue,
+    ) -> Self {
+        Drive {
+            drive_id,
+            path_on_host,
+            is_root_device,
+            is_read_only,
+            partuuid: None,
+            rate_limiter: None,
+            num_queues: match queue {
+                DriveQueue::Workers(count) => Some(count),
+                DriveQueue::VmmThread => None,
+            },
+        }
+    }
 }
 
 /// Body of `PUT /pmem/{id}`. Firecracker's PmemConfig is `deny_unknown_fields`, so
@@ -643,5 +711,59 @@ mod tests {
             no_target.is_err(),
             "a device that does not say its target was read as {no_target:?}"
         );
+    }
+
+    /// A drive for a build that takes a queue count asks for one queue, which Firecracker
+    /// serves on a worker thread. A drive for any other build leaves the member out:
+    /// Firecracker's drive config refuses a member it does not know, and without the
+    /// member the queue is served by the VMM thread.
+    #[test]
+    fn a_drive_asks_for_a_worker_thread_only_of_a_build_that_has_them() {
+        let drive = |queue| {
+            serde_json::to_value(Drive::new(
+                "rootfs".to_string(),
+                "/data/rootfs.raw".to_string(),
+                true,
+                false,
+                queue,
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            drive(DriveQueue::Workers(1)),
+            serde_json::json!({
+                "drive_id": "rootfs",
+                "path_on_host": "/data/rootfs.raw",
+                "is_root_device": true,
+                "is_read_only": false,
+                "num_queues": 1,
+            })
+        );
+        assert_eq!(
+            drive(DriveQueue::VmmThread),
+            serde_json::json!({
+                "drive_id": "rootfs",
+                "path_on_host": "/data/rootfs.raw",
+                "is_root_device": true,
+                "is_read_only": false,
+            })
+        );
+        assert_eq!(drive(DriveQueue::Workers(8))["num_queues"], 8);
+    }
+
+    /// A build that takes no queue count would serve one queue and say nothing, so asking it
+    /// for several is an error. One queue is what it has.
+    #[test]
+    fn several_queues_are_refused_for_a_build_that_takes_no_count() {
+        assert_eq!(
+            DriveQueue::Workers(1).with_count(8).unwrap(),
+            DriveQueue::Workers(8)
+        );
+        assert_eq!(
+            DriveQueue::VmmThread.with_count(1).unwrap(),
+            DriveQueue::VmmThread
+        );
+        let error = DriveQueue::VmmThread.with_count(8).unwrap_err().to_string();
+        assert!(error.contains("block-queues"), "{error}");
     }
 }

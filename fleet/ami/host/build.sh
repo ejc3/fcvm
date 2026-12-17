@@ -156,16 +156,33 @@ X
   # kernel's default since 4.20, set here so a host never depends on it).
   echo 'options kvm_intel nested=1' > /etc/modprobe.d/fcvm-fleet-nested.conf
   echo vfio-pci > /etc/modules-load.d/vfio-pci.conf
+  # The base image holds the kernels of earlier builds; they filled /boot (ejc3/aws#1315).
+  bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"
   update-initramfs -u
-  update-grub
   install -d /usr/local/lib/fcvm-fleet /var/lib/fcvm-fleet /etc/fcvm-fleet
-  install -m 0755 "$HERE/bind-vfio.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/prefetch.sh" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" /usr/local/lib/fcvm-fleet/
+  # The boot's prefetch starts from init= (boot-init.c), the first program the kernel runs
+  # from the root: the host boots without an initramfs. The kernel panics when init= cannot be
+  # run, so both static binaries are in place before the boot line names one of them.
+  gcc -O2 -Wall -static -pthread -o /usr/local/lib/fcvm-fleet/prefetch "$HERE/../tile/prefetch.c"
+  gcc -O2 -Wall -static -o /usr/local/lib/fcvm-fleet/boot-init "$HERE/boot-init.c"
+  echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT init=/usr/local/lib/fcvm-fleet/boot-init"' > /etc/default/grub.d/91-fcvm-fleet-boot-init.cfg
+  update-grub
+  # The reboot after prep records the boot's reads (the build phase's first step), so it must
+  # read on its own: a base image's lists, and its older prefetch unit, go.
+  rm -f /etc/fcvm-fleet/boot-prefetch.list /etc/fcvm-fleet/prefetch.list
+  if [ -e /etc/systemd/system/fcvm-fleet-prefetch.service ]; then systemctl disable fcvm-fleet-prefetch.service; fi
+  rm -f /etc/systemd/system/fcvm-fleet-prefetch.service /usr/local/lib/fcvm-fleet/prefetch.sh
+  install -m 0755 "$HERE/bind-vfio.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" "$HERE/log-ship.py" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/fcvm-fleet-vfio.service" "$HERE/fcvm-fleet-store.service" "$HERE/fcvm-fleet-agent.service" \
-    "$HERE/fcvm-fleet-prefetch.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-log-ship.service" /etc/systemd/system/
   systemctl daemon-reload
-  # The agent starts once the store is restored, on a host whose boot wrote agent.env. The
-  # prefetch reads the agent's launch files from the root volume first (warm-root.sh).
-  systemctl enable fcvm-fleet-vfio.service fcvm-fleet-store.service fcvm-fleet-agent.service fcvm-fleet-prefetch.service
+  # Conditional on the log.env a launch's user data writes; the builder has none.
+  systemctl enable fcvm-fleet-log-ship.service
+  # The agent starts once the store is restored, on a host whose boot wrote agent.env.
+  systemctl enable fcvm-fleet-vfio.service fcvm-fleet-store.service
+  # reenable: the agent is wanted by the store, and a builder from a base image still holds
+  # the multi-user.target symlink an older image enabled.
+  systemctl reenable fcvm-fleet-agent.service
   # Units a GPU host does not use. At the first boot each reads its files from the lazily
   # loaded root volume while the store is restored (podman's own units, apport, fwupd,
   # ModemManager, udisks2 and the rest started within 1 s of the store on a cold boot).
@@ -207,6 +224,13 @@ build)
   for _ in $(seq 1 30); do [ -S "/run/user/$(id -u "$U")/bus" ] && break; sleep 1; done
   /usr/local/lib/fcvm-fleet/bind-vfio.sh
   store_settled   # a base image's store, restored at boot; else the empty NVMe store
+  # What this boot read from the root volume, before this phase reads anything else: the boot
+  # after prep ran with no prefetch list (prep removed it), so the page cache holds the boot's
+  # own reads: systemd and its generators, cloud-init, networkd, the store's restore and its
+  # tools. boot-init.c reads these pieces at the next boot of the image (bake adds the GPU VM
+  # launch's files), in boot-list.py's order.
+  python3 "$HERE/../tile/resident.py" "$S/boot-pieces.list" / /var/lib/fcvm-fleet/store/ /home/ /root/ /boot/ /usr/src/
+  python3 "$HERE/boot-list.py" order "$S/boot-pieces.list"
   # A builder from a base image carries that image's packed store on its root volume
   # (/var/lib/fcvm-fleet/store: 24 GB for the 853eb034 image, whose store holds a Windows
   # installation). The boot restore has unpacked it, bake removes and rewrites it, and in
@@ -263,8 +287,9 @@ build)
   as_user "cd $SRC && make build"
   as_user "cd $SRC && make setup-gpu"
   as_user "cd $SRC && make -C fleet/renderer image TAG=fleet"
-  # fcvm finds fc-agent (the guest agent, musl) beside its own executable.
-  for b in fcvm fc-agent; do install -m 0755 "$(as_user "cd $SRC && readlink -f target/release/$b")" /usr/local/bin/$b; done
+  # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
+  # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
+  bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
   # One GPU VM to first frame, as fleet/tools/gpurun.sh warms a host: exports the renderer
   # image into the store and leaves the pre-start snapshot that later starts restore from.
   G0=
@@ -276,19 +301,26 @@ build)
   as_user "bash $HERE/warm.sh $G0 $L/warm.log"
   # The tile AMI loads this export; build-ami.sh uploads it with a fresh presigned URL.
   as_user "podman save --format oci-archive localhost/fcvm-renderer:fleet -o /mnt/fcvm-btrfs/renderer.oci.tar"
-  # The agent runs as root (routed VMs): root's podman store needs the image, and root's fcvm
-  # the same config as the build user's.
+  # The agent runs as root (routed VMs): root's podman store needs the image. Its fcvm, the one
+  # installed above, reads the config installed beside it.
   podman load -q -i /mnt/fcvm-btrfs/renderer.oci.tar
-  install -D -m 0644 "$UH/.config/fcvm/rootfs-config.toml" /root/.config/fcvm/rootfs-config.toml
   # One GPU VM as root, launched as the agent launches a slot: the pre-start snapshot the
-  # agent's restores hit, and the list of root volume files the prefetch reads at boot.
-  bash "$HERE/warm-root.sh" "$G0" /etc/fcvm-fleet/prefetch.list
+  # agent's restores hit, and the list of root volume files the launch read, which bake adds to
+  # the boot's prefetch list.
+  bash "$HERE/warm-root.sh" "$G0" "$S/launch-files.list"
   # Potato mode (docs/fleet/ARCHITECTURE.md, "Potato mode"): the player image, in root's store
   # for the agent (--potato-players). The agent makes its player snapshot when it starts.
   as_user "cd $SRC && make potato-image POTATO_IMAGE=localhost/fcvm-potato:fleet"
   as_user "podman save --format oci-archive localhost/fcvm-potato:fleet -o /mnt/fcvm-btrfs/potato.oci.tar"
   podman load -q -i /mnt/fcvm-btrfs/potato.oci.tar
   rm -f /mnt/fcvm-btrfs/potato.oci.tar
+  # Starts mode: the vsock ping/state guest image, in root's store for the agent (--starts-image).
+  # The starts-demo child makes its base snapshot when it starts.
+  as_user "cd $SRC && make starts-image STARTS_IMAGE=localhost/fcvm-starts:fleet"
+  as_user "podman save --format oci-archive localhost/fcvm-starts:fleet -o /mnt/fcvm-btrfs/starts.oci.tar"
+  podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar
+  rm -f /mnt/fcvm-btrfs/starts.oci.tar
+  printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet"\n' > /etc/fcvm-fleet/starts.env
   # Minecraft mode: the tile image, in root's store for the agent (--minecraft), started after
   # the checkout. The agent makes its gold snapshot when it starts.
   bg_wait fleet-ami-minecraft-image "$L/minecraft-image.log"
@@ -304,6 +336,12 @@ build)
     grep -qF 'pub const LOGIN_TIMEOUT_SECS: u64' "$SRC/fleet/minecraft/src/pumpkin.rs"; then
     limits='MINECRAFT_JOIN_LIMITS=enforced\n'
   fi
+  # It also says how many servers the image's agent runs on one host, when its Minecraft range of
+  # fleet/published-ports.json is not published (each server's IPv4 path is the front on 443,
+  # #2119). The host bootstrap gives --minecraft past 4 only to an image with this line: an agent
+  # from before it published 4 Minecraft ports and refuses a fifth server.
+  servers=$(jq -r '[.gpu_host_ipv4.ranges[] | select(.mode == "minecraft" and .published == false) | .count] | first // empty' "$SRC/fleet/published-ports.json")
+  [ -z "$servers" ] || limits="${limits}MINECRAFT_SERVERS_MAX=$servers\n"
   printf "$limits" > /etc/fcvm-fleet/minecraft.env
   # Phones (docs/fleet/ARCHITECTURE.md, "Phones mode"): the phone profile, the emulator and the
   # system image built from source, and Robot Park, built with the AOSP build's tools.
@@ -354,11 +392,17 @@ build)
 bake)
   bash "$HERE/../common/install-ip-options.sh"
   pkill -TERM -x fcvm || true; sleep 2
-  install -m 0755 "$HERE/warm.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/prefetch.sh" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" /usr/local/lib/fcvm-fleet/
-  install -m 0644 "$HERE/fcvm-fleet-prefetch.service" "$HERE/fcvm-fleet-agent.service" /etc/systemd/system/
+  install -m 0755 "$HERE/warm.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" "$HERE/log-ship.py" /usr/local/lib/fcvm-fleet/
+  install -m 0644 "$HERE/fcvm-fleet-agent.service" "$HERE/fcvm-fleet-log-ship.service" /etc/systemd/system/
   systemctl daemon-reload
-  systemctl enable fcvm-fleet-prefetch.service
-  [ -s /etc/fcvm-fleet/prefetch.list ] || { echo "no /etc/fcvm-fleet/prefetch.list: run the build phase (warm-root.sh)"; exit 1; }
+  systemctl enable fcvm-fleet-log-ship.service
+  # The pieces boot-init.c reads at boot: the boot's own reads (recorded at the build phase's
+  # start), then the files a GPU VM launch reads (warm-root.sh), which the agent's first launches
+  # after a wake need. boot-list.py refuses a boot list without the store's tools unless the
+  # build env (sourced, not exported) sets BOOT_LIST_WITHOUT_STORE=1 for a lineage's first image.
+  BOOT_LIST_WITHOUT_STORE="${BOOT_LIST_WITHOUT_STORE:-}" python3 "$HERE/boot-list.py" assemble "$S/boot-pieces.list" "$S/launch-files.list" /etc/fcvm-fleet/boot-prefetch.list
+  grep -q 'init=/usr/local/lib/fcvm-fleet/boot-init' /proc/cmdline && [ -x /usr/local/lib/fcvm-fleet/boot-init ] ||
+    { echo "this boot did not start from /usr/local/lib/fcvm-fleet/boot-init (prep installs it)"; exit 1; }
   [ -s /etc/fcvm-fleet/phone.env ] || { echo "no /etc/fcvm-fleet/phone.env: run the build phase (warm-phone.sh)"; exit 1; }
   [ -s /etc/fcvm-fleet/windows.env ] || { echo "no /etc/fcvm-fleet/windows.env: run the build phase (the Windows image)"; exit 1; }
   # Where the store's parts are fetched at boot (<prefix><part>.tar.zst); they are uploaded
@@ -412,6 +456,7 @@ bake)
   rm -f "$SRC/target"
   $APT clean
   cloud-init clean --logs --seed
+  rm -f /var/lib/fcvm-fleet/log-ship.json
   truncate -s 0 /etc/machine-id
   rm -f /var/lib/fleet-ami/env
   # Every boot empties /tmp (systemd-tmpfiles-setup, `D /tmp`), and the store waits for it

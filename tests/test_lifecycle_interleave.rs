@@ -222,14 +222,10 @@ fn find_descendants_with_comm_prefix(ancestor: u32, prefix: &str) -> Vec<Tracked
 
 /// Does any state file in the state dir belong to `vm_name`?
 fn state_file_for_name_exists(vm_name: &str) -> bool {
-    let Ok(rd) = std::fs::read_dir(fcvm::paths::state_dir()) else {
-        return false;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
+    for p in fcvm::state::StateManager::new(fcvm::paths::state_dir())
+        .state_files()
+        .expect("listing the state files")
+    {
         let Ok(content) = std::fs::read_to_string(&p) else {
             continue;
         };
@@ -248,7 +244,22 @@ struct VmArtifacts {
     state: fcvm::state::VmState,
     state_path: PathBuf,
     lock_path: PathBuf,
+    /// The VM's runtime directory (sockets), on tmpfs.
     data_dir: PathBuf,
+    /// The VM's disk directory (disks, log), in vm-disks.
+    disk_dir: PathBuf,
+}
+
+impl VmArtifacts {
+    /// Both of the VM's directories.
+    fn dirs(&self) -> [PathBuf; 2] {
+        [self.data_dir.clone(), self.disk_dir.clone()]
+    }
+}
+
+/// Whether none of `dirs` exists.
+fn all_gone(dirs: &[PathBuf]) -> bool {
+    dirs.iter().all(|dir| !dir.exists())
 }
 
 /// An exact process identity captured immediately after spawn. Signals go
@@ -330,19 +341,8 @@ fn artifacts_for_name(vm_name: &str) -> Result<Option<VmArtifacts>> {
     let state_dir = fcvm::paths::state_dir();
     let mut found = None;
 
-    for entry in std::fs::read_dir(&state_dir)
-        .with_context(|| format!("reading state directory {}", state_dir.display()))?
-    {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).context("reading state directory entry"),
-        };
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-
+    // The states are in buckets under the state directory.
+    for path in fcvm::state::StateManager::new(state_dir.clone()).state_files()? {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -366,17 +366,29 @@ fn artifacts_for_name(vm_name: &str) -> Result<Option<VmArtifacts>> {
             path.display()
         );
         anyhow::ensure!(
-            path == state_dir.join(format!("{}.json", state.vm_id)),
+            path == fcvm::state::StateManager::new(state_dir.clone()).state_file(&state.vm_id),
             "state file {} does not match its recorded vm_id {}",
             path.display(),
             state.vm_id
         );
 
         let lock_path = path.with_extension("json.lock");
-        let data_dir = fcvm::paths::vm_runtime_dir(&state.vm_id);
-        let vm_disks = fcvm::paths::data_dir().join("vm-disks");
+        let data_dir = state.vm_runtime_dir();
+        let disk_dir = state.vm_disk_dir();
+        let vm_disks = fcvm::paths::vm_disks_dir();
         anyhow::ensure!(
-            data_dir.parent() == Some(vm_disks.as_path()) && data_dir != vm_disks,
+            disk_dir.parent().and_then(|bucket| bucket.parent()) == Some(vm_disks.as_path())
+                && disk_dir != vm_disks,
+            "refusing to treat {} as one VM's disk directory",
+            disk_dir.display()
+        );
+        anyhow::ensure!(
+            data_dir == fcvm::paths::vm_runtime_dir(&state.vm_id)
+                && data_dir
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .and_then(std::path::Path::file_name)
+                    == Some(std::ffi::OsStr::new("vm")),
             "refusing to treat {} as one VM's runtime directory",
             data_dir.display()
         );
@@ -386,6 +398,7 @@ fn artifacts_for_name(vm_name: &str) -> Result<Option<VmArtifacts>> {
             state_path: path,
             lock_path,
             data_dir,
+            disk_dir,
         });
     }
 
@@ -406,6 +419,7 @@ async fn wait_for_artifacts(
             if artifacts.state_path.is_file()
                 && artifacts.lock_path.is_file()
                 && artifacts.data_dir.is_dir()
+                && artifacts.disk_dir.is_dir()
             {
                 return Ok(artifacts);
             }
@@ -433,20 +447,23 @@ async fn wait_for_artifacts_removed(artifacts: &VmArtifacts, timeout: Duration) 
         let state_exists = artifacts.state_path.exists();
         let lock_exists = artifacts.lock_path.exists();
         let data_exists = artifacts.data_dir.exists();
-        if !state_exists && !lock_exists && !data_exists {
+        let disk_exists = artifacts.disk_dir.exists();
+        if !state_exists && !lock_exists && !data_exists && !disk_exists {
             return Ok(());
         }
         if Instant::now() > deadline {
             anyhow::bail!(
-                "clone {} left artifacts after orderly exit: state={}, lock={}, data={}\n\
-                 state_path={}\nlock_path={}\ndata_dir={}",
+                "clone {} left artifacts after orderly exit: state={}, lock={}, data={}, \
+                 disk={}\nstate_path={}\nlock_path={}\ndata_dir={}\ndisk_dir={}",
                 artifacts.vm_id,
                 state_exists,
                 lock_exists,
                 data_exists,
+                disk_exists,
                 artifacts.state_path.display(),
                 artifacts.lock_path.display(),
-                artifacts.data_dir.display()
+                artifacts.data_dir.display(),
+                artifacts.disk_dir.display()
             );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -527,11 +544,13 @@ fn confirmed_exit_ignores_only_pidfd_esrch() {
 /// assertion. This is test-fixture hygiene, never part of the passing oracle.
 fn cleanup_exact_artifacts(artifacts: &VmArtifacts) -> Result<()> {
     let state_dir = fcvm::paths::state_dir();
-    let vm_disks = fcvm::paths::data_dir().join("vm-disks");
     anyhow::ensure!(
-        artifacts.state_path == state_dir.join(format!("{}.json", artifacts.vm_id))
-            && artifacts.lock_path == state_dir.join(format!("{}.json.lock", artifacts.vm_id))
-            && artifacts.data_dir == vm_disks.join(&artifacts.vm_id)
+        artifacts.state_path
+            == fcvm::state::StateManager::new(state_dir.clone()).state_file(&artifacts.vm_id)
+            && artifacts.lock_path
+                == fcvm::state::StateManager::new(state_dir.clone()).lock_file(&artifacts.vm_id)
+            && artifacts.data_dir == fcvm::paths::vm_runtime_dir(&artifacts.vm_id)
+            && artifacts.disk_dir == fcvm::paths::vm_disk_dir(&artifacts.vm_id)
             && !artifacts.vm_id.is_empty(),
         "refusing cleanup for paths that are not one exact VM's artifacts: {artifacts:?}"
     );
@@ -543,11 +562,11 @@ fn cleanup_exact_artifacts(artifacts: &VmArtifacts) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
         }
     }
-    match std::fs::remove_dir_all(&artifacts.data_dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("removing {}", artifacts.data_dir.display()))
+    for dir in artifacts.dirs() {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", dir.display())),
         }
     }
     Ok(())
@@ -974,7 +993,7 @@ async fn test_lifecycle_interleave_healthy_means_live_dataplane() -> Result<()> 
     // snapshot is CREATED this run (a warm start would skip the pause and
     // make this test vacuous).
     let env_unique = format!("ILV_ID={}", vm_name);
-    let host_port = common::find_available_high_port()?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish_arg = format!("{}:80", host_port);
 
     let (mut child, pid, vm_log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
@@ -1016,7 +1035,7 @@ async fn test_lifecycle_interleave_healthy_means_live_dataplane() -> Result<()> 
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    let state_path = fcvm::paths::state_dir().join(format!("{}.json", vm_id));
+    let state_path = fcvm::state::StateManager::new(fcvm::paths::state_dir()).state_file(&vm_id);
 
     // 50ms poll for the FIRST Healthy observation.
     let poll_deadline = Instant::now() + Duration::from_secs(300);
@@ -1706,7 +1725,7 @@ async fn test_lifecycle_interleave_early_connection_cannot_poison_restored_ingre
     let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("ilv-early-ingress");
     let go_file = PathBuf::from(format!("/tmp/{clone_name}-restore-go"));
     remove_file_if_exists(&go_file).context("removing stale restore go-file")?;
-    let host_port = common::find_available_high_port()?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish_arg = format!("{host_port}:80");
 
     let mut baseline: Option<(tokio::process::Child, PinnedProcess)> = None;
@@ -2291,7 +2310,7 @@ async fn test_lifecycle_interleave_resumed_source_survives_late_ack() -> Result<
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    let state_path = fcvm::paths::state_dir().join(format!("{}.json", vm_id));
+    let state_path = fcvm::state::StateManager::new(fcvm::paths::state_dir()).state_file(&vm_id);
     let poll_deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let healthy = std::fs::read_to_string(&state_path)
@@ -2440,9 +2459,9 @@ async fn test_lifecycle_interleave_source_teardown_does_not_wait_for_a_restoring
         common::poll_health_by_pid(baseline_pid, 300)
             .await
             .context("waiting for baseline health")?;
-        let baseline_dir = artifacts_for_name(&baseline_name)?
+        let baseline_dirs = artifacts_for_name(&baseline_name)?
             .context("baseline published no state")?
-            .data_dir;
+            .dirs();
         common::create_snapshot_by_pid(baseline_pid, &snapshot_name)
             .await
             .context("creating the snapshot the clone restores")?;
@@ -2494,9 +2513,10 @@ async fn test_lifecycle_interleave_source_teardown_does_not_wait_for_a_restoring
             "baseline exited unsuccessfully: {baseline_status:?}"
         );
         anyhow::ensure!(
-            !baseline_dir.exists(),
-            "the baseline's teardown left {}",
-            baseline_dir.display()
+            all_gone(&baseline_dirs),
+            "the baseline's teardown left {} or {}",
+            baseline_dirs[0].display(),
+            baseline_dirs[1].display()
         );
         anyhow::ensure!(
             search_log_from(
@@ -2621,8 +2641,8 @@ async fn probe_guest_initiated_vsock(clone_pid: u32, listener_path: &Path) -> Re
 }
 
 /// A clone's VMM connects each guest-initiated vsock stream to `<uds>_<port>`, where
-/// `<uds>` is the path its vsock device holds: the source VM's
-/// `vm-disks/<source>/vsock.sock` unless the snapshot load overrode it (Firecracker
+/// `<uds>` is the path its vsock device holds: the source VM's `vsock.sock` as the snapshot
+/// recorded it (in its runtime directory) unless the snapshot load overrode it (Firecracker
 /// 1.16.0 and later). Cloud Hypervisor takes no override, so its clones resolve that
 /// path in their mount namespace for their whole life, and a running source VM's
 /// teardown removes the directory it names (issue 1187).
@@ -2665,9 +2685,9 @@ async fn clone_vsock_outlives_its_source(prefix: &str, hypervisor: &str) -> Resu
         common::poll_health_by_pid(baseline_pid, 300)
             .await
             .context("waiting for baseline health")?;
-        let baseline_dir = artifacts_for_name(&baseline_name)?
+        let baseline_dirs = artifacts_for_name(&baseline_name)?
             .context("baseline published no state")?
-            .data_dir;
+            .dirs();
         common::create_snapshot_by_pid(baseline_pid, &snapshot_name)
             .await
             .context("snapshotting the baseline")?;
@@ -2714,9 +2734,10 @@ async fn clone_vsock_outlives_its_source(prefix: &str, hypervisor: &str) -> Resu
             .context("stopping the baseline")?;
         baseline = None;
         anyhow::ensure!(
-            !baseline_dir.exists(),
-            "the baseline's teardown left {}",
-            baseline_dir.display()
+            all_gone(&baseline_dirs),
+            "the baseline's teardown left {} or {}",
+            baseline_dirs[0].display(),
+            baseline_dirs[1].display()
         );
 
         probe_guest_initiated_vsock(clone_pid, &listener_path)
@@ -2941,11 +2962,11 @@ async fn restore_never_recreates_the_source_dir(prefix: &str, hypervisor: &str) 
         .context("spawning rootless baseline")?;
         let baseline_process =
             PinnedProcess::capture(baseline_pid).context("pinning rootless baseline")?;
-        let seeded: Result<PathBuf> = async {
+        let seeded: Result<[PathBuf; 2]> = async {
             common::poll_health_by_pid(baseline_pid, 300).await?;
             let dir = artifacts_for_name(&baseline_name)?
                 .context("baseline published no state")?
-                .data_dir;
+                .dirs();
             common::create_snapshot_by_pid(baseline_pid, &snapshot_name).await?;
             Ok(dir)
         }
@@ -2954,11 +2975,12 @@ async fn restore_never_recreates_the_source_dir(prefix: &str, hypervisor: &str) 
         stop_test_child(&mut baseline_child, &baseline_process)
             .await
             .context("stopping the baseline")?;
-        let baseline_dir = seeded.context("snapshotting the baseline")?;
+        let baseline_dirs = seeded.context("snapshotting the baseline")?;
         anyhow::ensure!(
-            !baseline_dir.exists(),
-            "the baseline's teardown left {}",
-            baseline_dir.display()
+            all_gone(&baseline_dirs),
+            "the baseline's teardown left {} or {}",
+            baseline_dirs[0].display(),
+            baseline_dirs[1].display()
         );
 
         let (clone_child, clone_pid, clone_log) = common::spawn_fcvm_with_env_and_log_path(
@@ -2990,9 +3012,10 @@ async fn restore_never_recreates_the_source_dir(prefix: &str, hypervisor: &str) 
             "the clone published no state"
         );
         anyhow::ensure!(
-            !baseline_dir.exists(),
-            "the restore made the source directory {} on the host while the clone runs",
-            baseline_dir.display()
+            all_gone(&baseline_dirs),
+            "the restore made the source directory {} or {} on the host while the clone runs",
+            baseline_dirs[0].display(),
+            baseline_dirs[1].display()
         );
         let (clone_child, clone_process) = clone.as_mut().context("clone fixture disappeared")?;
         stop_test_child(clone_child, clone_process)
@@ -3000,9 +3023,10 @@ async fn restore_never_recreates_the_source_dir(prefix: &str, hypervisor: &str) 
             .context("stopping the clone")?;
         clone = None;
         anyhow::ensure!(
-            !baseline_dir.exists(),
-            "the restore left the source directory {}",
-            baseline_dir.display()
+            all_gone(&baseline_dirs),
+            "the restore left the source directory {} or {}",
+            baseline_dirs[0].display(),
+            baseline_dirs[1].display()
         );
         Ok(())
     }
@@ -3059,7 +3083,9 @@ async fn vm_snapshot_lock_path(pid: u32) -> Result<PathBuf> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(state) = ls_vm_by_pid(pid).await? {
-            return Ok(fcvm::paths::vm_runtime_dir(&state.vm_id).join("snapshot.lock"));
+            return Ok(fcvm::commands::common::vm_snapshot_lock_path(
+                &state.vm_runtime_dir(),
+            ));
         }
         anyhow::ensure!(
             Instant::now() < deadline,
@@ -3276,15 +3302,10 @@ async fn test_lifecycle_interleave_bridged_subnet_lock_spans_data_dirs() -> Resu
     let (a_name, b_name, _, _) = common::unique_names("ilv-hostlock");
     let scratch = tempfile::tempdir().context("creating the go-file directory")?;
     let go = scratch.path().join("go");
-    let data_dir = |tag: &str| {
-        // Short: a VM's sockets sit under <data>/vm-disks/vm-<32 hex>/, and AF_UNIX paths
-        // stop at 108 bytes.
-        fcvm::paths::data_dir().join(format!(
-            "rt-{tag}{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..7]
-        ))
-    };
-    let (a_dir, b_dir) = (data_dir("a"), data_dir("b"));
+    let (a_dir, b_dir) = (
+        common::short_data_dir(&fcvm::paths::data_dir(), "ra"),
+        common::short_data_dir(&fcvm::paths::data_dir(), "rb"),
+    );
     let a_fp = format!("bridged.subnet_locked:block_until_file:{}", go.display());
     let b_fp = "bridged.subnet_locked:sleep:0".to_string();
     let mut children: Vec<tokio::process::Child> = Vec::new();
@@ -3471,4 +3492,356 @@ async fn test_lifecycle_interleave_snapshot_create_waits_behind_an_export_of_the
     let _ = wait_exit(&mut vm, Duration::from_secs(60)).await;
     common::delete_snapshot(&snapshot).await.ok();
     result
+}
+
+// ---------------------------------------------------------------------------
+// CASE: killed_snapshot_create_resumes_its_source
+// ---------------------------------------------------------------------------
+
+/// Pins #1936: a `snapshot create` killed while its source is paused leaves nothing paused.
+///
+/// Interleaving: the create is held at `snapshot.post_save_pre_resume`, where the source's
+/// VMM is paused and its guest gate shut, and is SIGKILLed there. A SIGKILL runs none of
+/// the create's own reopen paths. Oracle: within 15 s the guest answers an exec and the
+/// published port answers, and a following create of the same VM succeeds.
+///
+/// RED BEFORE THE FIX: nothing resumed the source; the exec and the port stayed dead, and
+/// the next create failed to reach fc-agent.
+async fn killed_snapshot_create_resumes_its_source(prefix: &str, hypervisor: &str) -> Result<()> {
+    let (vm_name, _, snapshot, second_snapshot) = common::unique_names(prefix);
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
+    let publish = format!("{host_port}:80");
+    let (mut vm, vm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--hypervisor",
+        hypervisor,
+        "--no-snapshot",
+        "--publish",
+        &publish,
+        common::TEST_IMAGE,
+    ])
+    .await?;
+    // Outside the case, so every way out of it kills and reaps the create: one left held at
+    // its failpoint keeps the snapshot's generation lock, which the cleanup's delete waits on.
+    let mut held_create: Option<tokio::process::Child> = None;
+
+    let result = async {
+        common::poll_health_by_pid(vm_pid, 300).await?;
+        let ip = common::get_loopback_ip(vm_pid).await?;
+        // Healthy is the container started, not nginx listening: on Cloud Hypervisor the
+        // first request after it was reset by pasta in 2 of 2 runs. Wait for the first answer.
+        let listening_by = Instant::now() + Duration::from_secs(120);
+        loop {
+            let before = common::curl_check(&ip, host_port, 5).await;
+            if before.success {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < listening_by,
+                "the published port did not answer within 120 s of the VM turning healthy: {}",
+                before.error
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let scratch = tempfile::tempdir().context("creating the hold directory")?;
+        let hold = format!(
+            "snapshot.post_save_pre_resume:block_until_file:{}",
+            scratch.path().join("never").display()
+        );
+        let (create, create_pid, create_log) = common::spawn_fcvm_with_env_and_log_path(
+            &[
+                "snapshot",
+                "create",
+                "--pid",
+                &vm_pid.to_string(),
+                "--tag",
+                &snapshot,
+            ],
+            &[("FCVM_FAILPOINT", &hold)],
+        )
+        .await?;
+        let create = held_create.insert(create);
+        wait_for_marker(
+            &create_log,
+            "FAILPOINT snapshot.post_save_pre_resume reached",
+            0,
+            Duration::from_secs(180),
+        )
+        .await?;
+
+        // Non-vacuity: the source is paused while the create is held.
+        let held = common::curl_check(&ip, host_port, 2).await;
+        anyhow::ensure!(
+            !held.success,
+            "the published port answered while the create held the source paused"
+        );
+
+        let deadline = Duration::from_secs(15);
+        let in_time = |what: &str, at: Duration| {
+            if at <= deadline {
+                Ok(at)
+            } else {
+                Err(format!(
+                    "{what} answered {at:?} after the SIGKILL, past {deadline:?}"
+                ))
+            }
+        };
+        let killed_at = Instant::now();
+        // SAFETY: kill(2) on the create's pid, which this test spawned and has not reaped.
+        anyhow::ensure!(
+            unsafe { libc::kill(create_pid as libc::pid_t, libc::SIGKILL) } == 0,
+            "SIGKILL of the create: {}",
+            std::io::Error::last_os_error()
+        );
+        let status = wait_exit(create, Duration::from_secs(10)).await?;
+        anyhow::ensure!(
+            !status.success(),
+            "the held create exited on its own: {status}"
+        );
+
+        let give_up = killed_at + deadline;
+        let exec = loop {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(5),
+                common::exec_in_vm(vm_pid, &["/bin/true"]),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(_)) => break in_time("exec", killed_at.elapsed()),
+                Ok(Err(error)) if Instant::now() >= give_up => break Err(format!("{error:#}")),
+                Err(_) if Instant::now() >= give_up => break Err("exec timed out".to_string()),
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        let port = loop {
+            let attempt = common::curl_check(&ip, host_port, 2).await;
+            if attempt.success {
+                break in_time("port", killed_at.elapsed());
+            }
+            if Instant::now() >= give_up {
+                break Err(attempt.error);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        println!("after the SIGKILL: guest exec {exec:?}, published port {port:?}");
+        anyhow::ensure!(
+            exec.is_ok() && port.is_ok(),
+            "the source did not answer within 15 s of the create's SIGKILL: exec {exec:?}, \
+             port {port:?}; create log tail:\n{}",
+            log_tail(&create_log, 40)
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(300),
+            common::create_snapshot_by_pid(vm_pid, &second_snapshot),
+        )
+        .await
+        .context("the following create did not finish within 300 s")?
+        .context("the following create of the same VM")?;
+        Ok(())
+    }
+    .await;
+
+    if let Some(mut create) = held_create.take() {
+        let _ = create.start_kill();
+        let _ = wait_exit(&mut create, Duration::from_secs(10)).await;
+    }
+    sigterm(vm_pid).await;
+    let _ = wait_exit(&mut vm, Duration::from_secs(60)).await;
+    common::delete_snapshot(&snapshot).await.ok();
+    common::delete_snapshot(&second_snapshot).await.ok();
+    result
+}
+
+// ---------------------------------------------------------------------------
+// CASE: killed_disk_only_create_thaws_its_source
+// ---------------------------------------------------------------------------
+
+/// Pins #1939's disk-only half: a `snapshot create --disk-only` killed while its source's
+/// filesystems are frozen leaves nothing frozen.
+///
+/// Interleaving: the create is held at `snapshot.disk_only.frozen`, after `fsfreeze --freeze`
+/// of the guest's container storage and root filesystem and before the reflink, and is
+/// SIGKILLed there. A SIGKILL runs none of the create's own unfreeze paths. Oracle: within
+/// 15 s a file can be created on the guest's root filesystem, and a following disk-only
+/// create of the same VM succeeds.
+///
+/// RED BEFORE THE FIX: nothing thawed the guest; every write to its root filesystem blocked
+/// past the deadline.
+async fn killed_disk_only_create_thaws_its_source(prefix: &str) -> Result<()> {
+    let (vm_name, _, snapshot, second_snapshot) = common::unique_names(prefix);
+    let (mut vm, vm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--no-snapshot",
+        common::TEST_IMAGE,
+    ])
+    .await?;
+    // Outside the case, so every way out of it kills and reaps the create: one left held at
+    // its failpoint keeps the snapshot's generation lock, which the cleanup's delete waits on.
+    let mut held_create: Option<tokio::process::Child> = None;
+    // A file the guest creates on its root filesystem: blocks while that filesystem is
+    // frozen. The 5 s cap on each try is this test's, so a blocked try is abandoned.
+    let write_probe = |name: &str| {
+        let cmd = format!("echo thawed > /root/{name} && cat /root/{name}");
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), common::exec_in_vm(vm_pid, &[&cmd])).await
+        }
+    };
+
+    let result = async {
+        common::poll_health_by_pid(vm_pid, 300).await?;
+        // The probe works on the healthy source before anything is frozen.
+        let before = write_probe("fcvm-thaw-probe-before")
+            .await
+            .context("the write probe did not answer on the healthy source")??;
+        anyhow::ensure!(
+            before.contains("thawed"),
+            "the write probe printed {before:?} on the healthy source"
+        );
+
+        let scratch = tempfile::tempdir().context("creating the hold directory")?;
+        let hold = format!(
+            "snapshot.disk_only.frozen:block_until_file:{}",
+            scratch.path().join("never").display()
+        );
+        let (create, create_pid, create_log) = common::spawn_fcvm_with_env_and_log_path(
+            &[
+                "snapshot",
+                "create",
+                "--pid",
+                &vm_pid.to_string(),
+                "--tag",
+                &snapshot,
+                "--disk-only",
+            ],
+            &[("FCVM_FAILPOINT", &hold)],
+        )
+        .await?;
+        let create = held_create.insert(create);
+        wait_for_marker(
+            &create_log,
+            "FAILPOINT snapshot.disk_only.frozen reached",
+            0,
+            Duration::from_secs(180),
+        )
+        .await?;
+
+        // Non-vacuity: the source's root filesystem is frozen while the create is held.
+        anyhow::ensure!(
+            write_probe("fcvm-thaw-probe-held").await.is_err(),
+            "a file was created on the guest's root filesystem while the create held it frozen"
+        );
+
+        let deadline = Duration::from_secs(15);
+        let killed_at = Instant::now();
+        // SAFETY: kill(2) on the create's pid, which this test spawned and has not reaped.
+        anyhow::ensure!(
+            unsafe { libc::kill(create_pid as libc::pid_t, libc::SIGKILL) } == 0,
+            "SIGKILL of the create: {}",
+            std::io::Error::last_os_error()
+        );
+        let status = wait_exit(create, Duration::from_secs(10)).await?;
+        anyhow::ensure!(
+            !status.success(),
+            "the held create exited on its own: {status}"
+        );
+
+        let give_up = killed_at + deadline;
+        let thawed = loop {
+            match write_probe("fcvm-thaw-probe-after").await {
+                Ok(Ok(out)) if out.contains("thawed") => {
+                    let at = killed_at.elapsed();
+                    break if at <= deadline {
+                        Ok(at)
+                    } else {
+                        Err(format!(
+                            "the write answered {at:?} after the SIGKILL, past {deadline:?}"
+                        ))
+                    };
+                }
+                outcome if Instant::now() >= give_up => {
+                    break Err(format!(
+                        "{:?}",
+                        outcome.map(|r| r.map_err(|e| format!("{e:#}")))
+                    ))
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        println!("after the SIGKILL: guest root filesystem write {thawed:?}");
+        anyhow::ensure!(
+            thawed.is_ok(),
+            "the source's root filesystem was not writable within 15 s of the create's SIGKILL: \
+             {thawed:?}; create log tail:\n{}",
+            log_tail(&create_log, 40)
+        );
+
+        let fcvm_path = common::find_fcvm_binary()?;
+        let second = tokio::time::timeout(
+            Duration::from_secs(300),
+            tokio::process::Command::new(&fcvm_path)
+                .args([
+                    "snapshot",
+                    "create",
+                    "--pid",
+                    &vm_pid.to_string(),
+                    "--tag",
+                    &second_snapshot,
+                    "--disk-only",
+                ])
+                .output(),
+        )
+        .await
+        .context("the following disk-only create did not finish within 300 s")?
+        .context("running the following disk-only create")?;
+        anyhow::ensure!(
+            second.status.success(),
+            "the following disk-only create of the same VM failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        Ok(())
+    }
+    .await;
+
+    if let Some(mut create) = held_create.take() {
+        let _ = create.start_kill();
+        let _ = wait_exit(&mut create, Duration::from_secs(10)).await;
+    }
+    sigterm(vm_pid).await;
+    let _ = wait_exit(&mut vm, Duration::from_secs(60)).await;
+    common::delete_snapshot(&snapshot).await.ok();
+    common::delete_snapshot(&second_snapshot).await.ok();
+    result
+}
+
+#[tokio::test]
+async fn test_lifecycle_interleave_killed_disk_only_create_thaws_its_source() -> Result<()> {
+    killed_disk_only_create_thaws_its_source("ilv-killed-disk-only").await
+}
+
+#[tokio::test]
+async fn test_lifecycle_interleave_killed_snapshot_create_resumes_its_source() -> Result<()> {
+    killed_snapshot_create_resumes_its_source("ilv-killed-create", "firecracker").await
+}
+
+/// The same on Cloud Hypervisor, whose create pauses its VMM the same way.
+// Host-Root CI provisions Cloud Hypervisor; container-test-all does not.
+#[cfg(feature = "privileged-tests")]
+#[tokio::test]
+async fn test_lifecycle_interleave_cloud_hypervisor_killed_snapshot_create_resumes_its_source(
+) -> Result<()> {
+    fcvm::commands::common::find_cloud_hypervisor()
+        .context("this test requires the Cloud Hypervisor backend")?;
+    killed_snapshot_create_resumes_its_source("ilv-ch-killed-create", "cloud-hypervisor").await
 }

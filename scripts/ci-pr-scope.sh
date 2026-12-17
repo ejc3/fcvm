@@ -8,7 +8,7 @@
 # the top of the stack, whose head holds every lower PR's commits. The top's run
 # classifies the whole stack's diff against the default branch, not only its own
 # files, so a docs-only top PR cannot skip the matrix for code changed lower down.
-# `ci-stack-coverage.sh` then marks the lower PRs' heads as covered.
+# `scripts/ci-pool/ci_pool.py mark` then puts a `ci/pool` status on the lower PRs' heads.
 #
 # Every lookup that fails runs the full matrix: a scope that cannot be computed
 # must not skip anything.
@@ -19,7 +19,11 @@ set -euo pipefail
 GH=${GH:-gh}
 
 emit() {
-  # run reason code bench fleet web
+  # run reason code bench fleet web confine
+  # confine: the change touches the VMM's confinement (the seccomp policies, their
+  # generator, the launch that applies them or their gate), so a pull request also runs
+  # Host-x64, whose test-confine step is the only place the x86_64 policy is exercised
+  # under real confinement.
   {
     echo "run=$1"
     echo "reason=$2"
@@ -27,8 +31,9 @@ emit() {
     echo "bench=$4"
     echo "fleet=$5"
     echo "web=$6"
+    echo "confine=$7"
   } >> "$GITHUB_OUTPUT"
-  echo "run=$1 code_changed=$3 bench_changed=$4 fleet_changed=$5 web_changed=$6: $2"
+  echo "run=$1 code_changed=$3 bench_changed=$4 fleet_changed=$5 web_changed=$6 confine_changed=$7: $2"
 }
 
 # Only a pull_request has a well-defined changed-file set here; every
@@ -41,7 +46,7 @@ emit() {
 # after cancelling the PR-side run. Summary counts skipped as
 # non-failure, so that read as green.
 if [ "$EVENT" != "pull_request" ]; then
-  emit true "event $EVENT: running the full matrix" true true true true
+  emit true "event $EVENT: running the full matrix" true true true true true
   exit 0
 fi
 
@@ -51,12 +56,12 @@ stackable=true
 [ "$HEAD_REPO" = "$REPO" ] || stackable=false
 
 if [ "${ACTION:-}" = "closed" ]; then
-  emit false "closed: this run only cancels the PR's earlier runs" false false false false
+  emit false "closed: this run only cancels the PR's earlier runs" false false false false false
   exit 0
 fi
 
 if [ "$DRAFT" = "true" ]; then
-  emit false "draft: CI runs when the PR is marked ready" false false false false
+  emit false "draft: CI runs when the PR is marked ready" false false false false false
   exit 0
 fi
 
@@ -86,7 +91,7 @@ elif children=$("$GH" api --paginate "repos/$REPO/pulls?state=open&base=$HEAD_RE
     fi
   done <<< "$children"
   if [ -n "$covering" ]; then
-    emit false "stacked under #${covering// /, #}: CI runs on the top of the stack" false false false false
+    emit false "stacked under #${covering// /, #}: CI runs on the top of the stack" false false false false false
     exit 0
   fi
 else
@@ -112,7 +117,7 @@ else
       --jq '(.files | length), (.files[] | .filename, (.previous_filename // empty))'); then
     count=$(head -n1 <<< "$compared")
     if [ "$count" -ge 300 ]; then
-      emit true "$scope: $count files, more than the compare API lists; running the full matrix" true true true true
+      emit true "$scope: $count files, more than the compare API lists; running the full matrix" true true true true true
       exit 0
     fi
     files=$(tail -n +2 <<< "$compared")
@@ -122,7 +127,7 @@ else
 fi
 if [ -z "$files" ]; then
   # An empty or failed file list is unexpected, so fail toward running everything.
-  emit true "$scope: no changed files reported; running the full matrix" true true true true
+  emit true "$scope: no changed files reported; running the full matrix" true true true true true
   exit 0
 fi
 
@@ -137,6 +142,7 @@ code=false
 bench=false
 fleet=false
 web=false
+confine=false
 while IFS= read -r f; do
   # `bench/*` MUST precede the docs arm. A shell `case` glob matches
   # `/`, so `*.md` swallows bench/chromium/README.md and that PR
@@ -153,10 +159,19 @@ while IFS= read -r f; do
   # matcher — which is why this was easy to miss.
   case "$f" in
     scripts/claude-assistant/*|.github/workflows/claude*.yml|.claude/*) ;;
+    # Each path-gated job runs its steps through this tracer and ends with a check that asks
+    # this script, through test-ci-stack-scope.py's fake gh, whether each file its tests
+    # read runs it. A change to any of them, or to ci.yml, runs every path-gated job, so a
+    # route it drops is caught by the job it drops it from. Rust tests read this script, so
+    # it also runs the matrix.
+    scripts/ci-trigger-paths.py|scripts/strace/*) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    # The strace those jobs trace with; tests/test_ci_workflow_coverage.rs also reads it.
+    scripts/ci-install-strace.sh) code=true; bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py) code=true; bench=true; fleet=true; web=true; echo "decides which jobs run: $f" ;;
     # Docs that TESTS READ are code, whatever their extension.
     # tests/test_documented_make_targets.rs reads README.md and
     # PERFORMANCE.md and fails when they name make targets that do not
-    # exist; it runs ungated under `make test-unit` in the host job. A
+    # exist; it runs ungated in every test build of the host job. A
     # PR editing only those files was getting zero gating jobs while
     # the very lints that check them sat unrun -- the same hole this
     # file fixes for bench/, one directory up.
@@ -167,8 +182,13 @@ while IFS= read -r f; do
     # It runs `make -pq` against this file, so a Makefile-only change
     # is exactly the class that can break it.
     Makefile) code=true; bench=true; echo "makefile: $f" ;;
+    # The Makefile runs it on every make, so whatever runs make reads it (bench-tests among them).
+    scripts/ci-trust-class.sh) code=true; bench=true; echo "the Makefile runs it: $f" ;;
     # bench/start-rate/pieces is a workspace member: lint builds and formats it.
     bench/start-rate/pieces/*) code=true; bench=true; echo "code path (workspace member): $f" ;;
+    # The recorded renders campaign: fleet/ami/test_pipeline.py (test_the_flavor_runs_the_recorded_campaigns_configuration,
+    # in fleet-renderer) reads its summary and host records, and fleet/web's reference file is generated from the summary.
+    bench/chromium/results/renders-*) bench=true; fleet=true; web=true; echo "recorded renders campaign: $f" ;;
     bench/*) bench=true; echo "bench path: $f" ;;
     # fleet/core is a workspace member that fcvm builds, so it is code.
     # The rest of fleet/ (renderer, media, shots, tools, PROTOCOL.md)
@@ -180,6 +200,8 @@ while IFS= read -r f; do
     # them, and the mock's shape test compares against it), so a change there runs fleet-web.
     fleet/core/*) code=true; web=true; echo "code path (fleet web reads it): $f" ;;
     # fleet/potato is a workspace member too (the potato player); lint formats it.
+    # fleet/potato/bench holds python tests (test_potatobench.py) that bench-tests runs.
+    fleet/potato/bench/*) code=true; bench=true; echo "code path, and a bench test: $f" ;;
     fleet/potato/*) code=true; echo "code path: $f" ;;
     # The fleet web page is TypeScript with its own suite (fleet-web);
     # the VM matrix does not build or run it. Like bench/, it precedes
@@ -189,9 +211,48 @@ while IFS= read -r f; do
     fleet/PROTOCOL.md) web=true; fleet=true; echo "fleet web reads it: $f" ;;
     fleet/*|.github/workflows/fleet-coordinator-deploy.yml) fleet=true; echo "fleet path, no matrix: $f" ;;
     # This file holds the fleet-renderer and fleet-web jobs, so a change here runs them too.
-    .github/workflows/ci.yml) code=true; web=true; fleet=true; echo "ci workflow: $f" ;;
+    .github/workflows/ci.yml) code=true; bench=true; web=true; fleet=true; echo "ci workflow: $f" ;;
     docs/*|*.md) ;;
     *) code=true; echo "code path: $f" ;;
   esac
+  # A second question about the same path, kept out of the arms above (which say which
+  # jobs a path needs): whether it is part of the VMM's confinement. The policies and
+  # their generator, the launch and the pre_exec that hand the filter over
+  # (src/utils.rs: keep_fds and the process layer), the preflight and the restore's thread
+  # check (src/commands/common.rs), setup's filter compile and digest
+  # (src/setup/kernel.rs), the gate, its script and the assertion every gate test makes
+  # (tests/common/mod.rs), the Makefile, which holds the gate's filter and count, the
+  # config, which pins the Firecracker the policies are derived for and holds [confine],
+  # its parser (src/setup/rootfs.rs), and the two commands that call the preflight.
+  case "$f" in
+    resources/seccomp/*|src/confine.rs|src/firecracker/vm.rs|src/hypervisor/firecracker.rs|src/utils.rs|src/commands/common.rs|src/commands/snapshot.rs|src/commands/podman/mod.rs|src/setup/kernel.rs|src/setup/rootfs.rs|rootfs-config.toml|scripts/confine-*|tests/test_confine*.rs|tests/common/mod.rs|Makefile)
+      confine=true; echo "confinement path: $f" ;;
+  esac
+  # A third question about the same path: whether the fleet-renderer job's tests read it.
+  # They hash the sources the images are built from (the workspace's crates, Cargo.toml,
+  # .cargo, the Makefile and the cargo-target scripts), read the kernel tables in
+  # rootfs-config.toml, the recorded renders campaign and the scripts that ran it, and
+  # every workflow, and fleet/core and fleet/potato, which the arms above send elsewhere. A
+  # change to one of these can fail them, so it runs the job. A pull request that moved the
+  # host kernel in rootfs-config.toml ran without the job and left the default branch
+  # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
+  # tracked file its tests opened is not sent here.
+  case "$f" in
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-trust-class.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+      fleet=true; echo "the fleet renderer's tests read it: $f" ;;
+  esac
+  # A fourth: whether the bench harness's tests read it. They pin constants, texts and
+  # build inputs in these files. The bench job's last step (scripts/ci-trigger-paths.py
+  # check) fails when a tracked file its tests opened is not sent to it.
+  case "$f" in
+    src/uffd/*|src/commands/common.rs|src/commands/snapshot.rs|src/setup/kernel.rs|src/setup/libseccomp.rs|rootfs-config.toml|Containerfile.chromium-bench|Containerfile.webkit-bench|.github/workflows/pages.yml|docs/index.html|docs/boot-race.html|fleet/web/app/boot-race/summary.json|.gitignore|fleet/web/core/renders-reference.gen.ts|scripts/check-host-kernel-build.sh|scripts/test-packaging.sh)
+      bench=true; echo "the bench harness's tests read it: $f" ;;
+  esac
+  # A fifth: whether fleet web's tests read it outside the paths the arms above send to it.
+  # The fleet-web-reads job's last step fails when a tracked file they opened is not sent here.
+  case "$f" in
+    .gitignore|fleet/minecraft/src/*|src/fleet/coord/*)
+      web=true; echo "the fleet web tests read it: $f" ;;
+  esac
 done <<< "$files"
-emit true "$scope" "$code" "$bench" "$fleet" "$web"
+emit true "$scope" "$code" "$bench" "$fleet" "$web" "$confine"

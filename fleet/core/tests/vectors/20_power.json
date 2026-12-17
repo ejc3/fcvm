@@ -399,7 +399,7 @@
         "id": "rn",
         "name": "restart_now",
         "outcome": "refused",
-        "summary": "the GPUs are asleep",
+        "summary": "restart_now refused",
         "viewer": "v1"
       },
       {

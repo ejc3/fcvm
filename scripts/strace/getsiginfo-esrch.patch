@@ -1,0 +1,55 @@
+Upstream strace commit 3a4f0c7c3969ec6e25e729ed6b36a0391764a375
+("strace: handle ESRCH from PTRACE_GETSIGINFO during termination",
+https://github.com/strace/strace/issues/433), the src/strace.c part only,
+applied to the v7.3 release by scripts/ci-install-strace.sh.
+
+diff --git a/src/strace.c b/src/strace.c
+index 0b174bfe..4212426e 100644
+--- a/src/strace.c
++++ b/src/strace.c
+@@ -3960,19 +3960,32 @@ next_event(void)
+ 				} else if (sig == syscall_trap_sig) {
+ 					wd->te = TE_SYSCALL_STOP;
+ 				} else {
+-					/*
+-					 * True if tracee is stopped by signal
+-					 * (as opposed to "tracee received
+-					 * signal").
+-					 * TODO: shouldn't we check for
+-					 * errno == EINVAL too?
+-					 * We can get ESRCH instead, you know...
+-					 */
+-					bool stopped = ptrace(PTRACE_GETSIGINFO,
+-						pid, 0, &wd->si) < 0;
+-
+-					wd->te = stopped ? TE_GROUP_STOP
+-							 : TE_SIGNAL_DELIVERY_STOP;
++					if (ptrace(PTRACE_GETSIGINFO,
++						   pid, 0, &wd->si) == 0) {
++						wd->te =
++							TE_SIGNAL_DELIVERY_STOP;
++					} else if (errno == EINVAL) {
++						/*
++						 * The kernel returns EINVAL if
++						 * last_siginfo is NULL, as in a
++						 * legacy group-stop.
++						 */
++						wd->te = TE_GROUP_STOP;
++					} else if (errno == ESRCH) {
++						/*
++						 * The task may still exist but
++						 * not be in ptrace-stop, or
++						 * have a fatal signal pending.
++						 * Ignore this stale stop and
++						 * wait for the next event, not
++						 * restart the tracee.
++						 */
++						wd->te = TE_NEXT;
++					} else {
++						perror_msg_and_die(
++							"PTRACE_GETSIGINFO: %d",
++							pid);
++					}
+ 				}
+ 				break;
+ 			case PTRACE_EVENT_STOP:

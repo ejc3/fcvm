@@ -333,7 +333,7 @@
         "/receipts/t6/outcome": "refused",
         "/receipts/t6/reason": "the text check refused it: not for this wall",
         "/view/actions/5/args": {},
-        "/view/actions/5/summary": "the text check refused it: not for this wall",
+        "/view/actions/5/summary": "renders_overlay refused",
         "/view/renders/overlay/text": "hello there"
       },
       "note": "and so is one the check refused, whose text is in no snapshot"
@@ -422,7 +422,7 @@
         "id": "t2",
         "name": "renders_transform",
         "outcome": "refused",
-        "summary": "one change every 30 s",
+        "summary": "renders_transform refused",
         "viewer": "v1"
       },
       {
@@ -431,7 +431,7 @@
         "id": "t3",
         "name": "renders_transform",
         "outcome": "refused",
-        "summary": "the pages changed less than 10 s ago; try again",
+        "summary": "renders_transform refused",
         "viewer": "v2"
       },
       {
@@ -451,7 +451,7 @@
         "id": "t5",
         "name": "renders_overlay",
         "outcome": "refused",
-        "summary": "the text check did not run",
+        "summary": "renders_overlay refused",
         "viewer": "v3"
       },
       {
@@ -460,7 +460,7 @@
         "id": "t6",
         "name": "renders_overlay",
         "outcome": "refused",
-        "summary": "the text check refused it: not for this wall",
+        "summary": "renders_overlay refused",
         "viewer": "v3"
       },
       {
@@ -469,7 +469,7 @@
         "id": "t7",
         "name": "renders_transform",
         "outcome": "refused",
-        "summary": "args.name must be one of mirror, flip, rotate, scale, zoom, skew, invert, tilt, blur",
+        "summary": "renders_transform refused",
         "viewer": "v3"
       },
       {
@@ -478,7 +478,7 @@
         "id": "t8",
         "name": "renders_clear",
         "outcome": "refused",
-        "summary": "nothing is set",
+        "summary": "renders_clear refused",
         "viewer": "v3"
       },
       {
@@ -507,7 +507,7 @@
         "id": "t11",
         "name": "renders_transform",
         "outcome": "refused",
-        "summary": "no host runs the pages now",
+        "summary": "renders_transform refused",
         "viewer": "v1"
       }
     ],

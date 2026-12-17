@@ -330,10 +330,12 @@ fn kernel_versions(value: &toml::Value, path: &str, found: &mut Vec<(String, Str
 /// (05984ba6), which a 6.18 host does not emulate. On one c8g.metal, host 7.3.1
 /// with guest 7.3.1 passed 15 of 15 nested checks and host 7.3.1 with guest
 /// 6.18.60 passed 9 of 9, while host 6.18.60 with any guest from 6.19 wedged.
-/// So the arm64 nested host kernel moves to 7.3.3 first, and the guests stay on
-/// the 6.18 longterm line until the hosts that run them are on 7.3.
+/// So the arm64 nested host kernel moved to the 7.3 series first (7.3.3, then 7.3.6). The
+/// x86_64 guests stayed on the 6.18 longterm line until the hosts that run them were on
+/// 7.3. Every deployable guest profile and both host kernels pin 7.3.8 now, the newest
+/// stable release.
 ///
-/// Within that line the pin has a floor.
+/// A profile on the 6.18 line has a floor.
 ///
 /// The floor is 6.18.45. Older releases re-place the running entity in
 /// `reweight_entity()` with `place_entity()`, which upstream reverted
@@ -343,7 +345,7 @@ fn kernel_versions(value: &toml::Value, path: &str, found: &mut Vec<(String, Str
 /// worker among them, no CPU for as long as the flood lasts.
 /// `tests/test_exec_flood.rs` holds the behaviour.
 ///
-/// The exact guest pin is 6.18.60. The arm64 patches that touch
+/// The arm64 patches that touch
 /// `arch/arm64/kvm/nested.c` are verified against excerpts of the pinned
 /// release (`tests/fixtures/vncr/`, `tests/fixtures/nv2-s2-tracking-<series>/`), and
 /// each fixture's test fails when its header names another release, so a pin
@@ -396,33 +398,23 @@ fn deployable_kernel_profiles_pin_a_supported_working_kernel() {
         );
     }
 
-    for profile in [
-        "kernel_profiles.default.arm64",
-        "kernel_profiles.nested.arm64",
-        "kernel_profiles.nested.arm64.host_kernel",
-        "kernel_profiles.btrfs.arm64",
-        "kernel_profiles.btrfs.amd64",
-        "kernel_profiles.nested.amd64.host_kernel",
+    for (profile, release) in [
+        ("kernel_profiles.default.arm64", "7.3.8"),
+        ("kernel_profiles.default.amd64", "7.3.8"),
+        ("kernel_profiles.nested.arm64", "7.3.8"),
+        ("kernel_profiles.nested.arm64.host_kernel", "7.3.8"),
+        ("kernel_profiles.nested.amd64", "7.3.8"),
+        ("kernel_profiles.nested.amd64.host_kernel", "7.3.8"),
+        ("kernel_profiles.btrfs.arm64", "7.3.8"),
+        ("kernel_profiles.btrfs.amd64", "7.3.8"),
     ] {
         assert!(
             toml_section(&config, profile)
                 .lines()
-                .any(|line| line.trim() == "kernel_version = \"7.3.3\""),
-            "[{profile}] must pin Linux 7.3.3: an arm64 nested host older than its L1 guest \
-             wedges L2 (#659), and 7.3.1 hosts passed every nested check with 7.3.1 guests"
-        );
-    }
-
-    for profile in [
-        "kernel_profiles.default.amd64",
-        "kernel_profiles.nested.amd64",
-    ] {
-        let section = toml_section(&config, profile);
-        assert!(
-            section
-                .lines()
-                .any(|line| line.trim() == "kernel_version = \"6.18.60\""),
-            "deployable profile [{profile}] must pin exact supported longterm Linux 6.18.60"
+                .any(|line| line.trim() == format!("kernel_version = \"{release}\"")),
+            "[{profile}] must pin Linux {release}: an arm64 nested host of an older series \
+             than its L1 guest wedges L2 (#659), and 7.3.1 hosts passed every nested check \
+             with 7.3.1 guests"
         );
     }
 }

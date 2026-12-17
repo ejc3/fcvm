@@ -4,7 +4,7 @@ import { DETAIL_TILE_PX, layoutMosaic, neighbour, readingOrder, streamHeightFor,
 import { ZOOM_DIM_NEAR, ZOOM_SHEET_W, zoomInsetsFor } from "../core/view.ts";
 import { IVS_PLAYER_URL } from "../core/broadcast.ts";
 import { streamBitrate } from "../core/bandwidth.ts";
-import { COORD, SEAM_MIN_PAIRS, admin, fleetNow, focusError, holdSeamCamera, mockState, openWall, raceOver, seamReport, setSkew, setTimeOfDay } from "./helpers.ts";
+import { COORD, SEAM_MIN_PAIRS, admin, expectLanding, fleetNow, focusError, holdSeamCamera, mockState, openWall, raceOver, seamReport, setSkew, setTimeOfDay } from "./helpers.ts";
 
 const view = (page: Page) =>
   page.evaluate(() => {
@@ -61,7 +61,7 @@ test("the mosaic draws every GPU live, 15 tiles at one common t, each side as wi
   await expect(page.locator(".dark-tile")).toHaveCount(0);
 });
 
-test("the render is the page: the image fills the screen, the controls sit over it and fade when the pointer rests", async ({ page }) => {
+test("the render is the page: the image fills the screen, everything over it fades when the pointer rests", async ({ page }) => {
   await openWall(page, 15);
   const vp = page.viewportSize()!;
   const L = await page.evaluate(() => window.__fleet!.view().layout!);
@@ -91,16 +91,15 @@ test("the render is the page: the image fills the screen, the controls sit over 
   }
   // The spec line, from live numbers: the image in device pixels, the GPUs, the frame rate.
   await expect(page.getByTestId("spec")).toHaveText(new RegExp(`^${Math.round(L.image.w)}×${Math.round(L.image.h)} · 15 × .+ · \\d+ fps · path traced$`));
-  await expect(page.getByTestId("live")).toHaveText("LIVE");
+  await expect(page.getByTestId("live")).toHaveText("Live");
   // The first time the pointer is over the image, a hint says what a click does; once per browser.
   const t = (await view(page)).tiles.find((x) => x.id === "fcvm:3")!.box!;
   await page.mouse.move(t.x + t.w / 2, t.y + t.h / 2);
   await expect(page.getByTestId("hint")).toHaveText("Click a square to look at its VM.");
   await expect(page.getByTestId("hint")).toHaveCount(0, { timeout: 8000 });
-  // At rest the controls fade, but not the title; any pointer move brings them back.
-  await expect(page.locator(".wall")).toHaveClass(/\bidle\b/, { timeout: 6000 });
-  expect(await page.locator(".hud-top .actions").evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
-  expect(await page.locator(".brand").evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  // At rest only the picture and what is drawn on it are left; any pointer move brings the rest back.
+  await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
+  await expect(page.getByTestId("side-fcvm")).toBeVisible();
   // Resting over the image, the seams and the outline have gone too.
   await expect(page.getByTestId("seams")).toHaveAttribute("data-visible", "0");
   await expect(page.getByTestId("hover-outline")).toHaveCount(0);
@@ -112,6 +111,72 @@ test("the render is the page: the image fills the screen, the controls sit over 
   await page.mouse.move(t.x + t.w / 2, t.y + t.h / 2 + 3);
   await page.waitForTimeout(500);
   await expect(page.getByTestId("hint")).toHaveCount(0);
+});
+
+/**
+ * The parts of the two rows over the image (the rows themselves, with their scrims, and
+ * everything in them) that are not drawn at `opacity`, an element's being its own times its
+ * ancestors'.
+ */
+const rowsNotAt = (page: Page, opacity: 0 | 1) =>
+  page.evaluate((want) => {
+    const drawn = (el: Element | null): number => (el === null ? 1 : Number(getComputedStyle(el).opacity) * drawn(el.parentElement));
+    const parts = [...document.querySelectorAll(".hud-top, .hud-bottom, .hud-top *, .hud-bottom *")].filter((el) => !el.closest("svg"));
+    if (parts.length < 10) return [`only ${parts.length} parts found`];
+    return parts.filter((el) => drawn(el) !== want).map((el) => el.getAttribute("data-testid") ?? (el.className || el.tagName));
+  }, opacity);
+
+/** Longer than the page waits with nothing moving, plus the fade. */
+const REST_MS = 4500;
+
+test("after a click on a control everything around the picture fades at rest and one move brings it back; the keyboard or an open panel holds it", async ({ page }) => {
+  await openWall(page, 1);
+  // The click leaves focus on the button, which must not hold the rows.
+  await page.getByTestId("pause").click();
+  await expect(page.getByTestId("pause")).toBeFocused();
+  await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
+  const fade = () => page.locator(".hud-top").evaluate((el) => getComputedStyle(el).transitionDuration);
+  expect(await fade()).toBe("0.5s");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await fade()).toBe("0s");
+  await page.emulateMedia({ reducedMotion: null });
+  // Back at once: no fade in once the page has seen the move.
+  await page.mouse.move(300, 300);
+  await expect(page.locator(".wall")).not.toHaveClass(/\bidle\b/);
+  expect(await rowsNotAt(page, 1)).toEqual([]);
+
+  // Faded, the controls are still in the Tab order, and the one with the keyboard on it stays.
+  await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
+  await page.keyboard.press("Tab");
+  await expect(page.getByTestId("github-link")).toBeFocused();
+  await page.waitForTimeout(REST_MS);
+  expect(await rowsNotAt(page, 1)).toEqual([]);
+
+  // An open panel holds them too, and closing it lets them go.
+  for (const id of ["landing-button", "menu"]) {
+    await page.getByTestId(id).click();
+    await expect(page.getByTestId(id)).toHaveAttribute("aria-expanded", "true");
+    await page.waitForTimeout(REST_MS);
+    expect(await rowsNotAt(page, 1), `${id} open`).toEqual([]);
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000, message: `${id} closed` }).toEqual([]);
+  }
+});
+
+test("touch: a tap where a faded control sits brings the controls back without pressing it", async ({ browser }) => {
+  const ctx = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 1000, height: 700 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  await openWall(page, 1);
+  const b = (await page.getByTestId("mode-phones").boundingBox())!;
+  const tap = () => page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2);
+  await expect(page.locator(".wall")).toHaveClass(/\bidle\b/, { timeout: 8000 });
+  await tap();
+  await expect(page.locator(".wall")).not.toHaveClass(/\bidle\b/);
+  await page.waitForTimeout(500);
+  expect(new URL(page.url()).searchParams.get("mode")).toBeNull();
+  await tap();
+  await expect(page).toHaveURL(/mode=phones/);
+  await ctx.close();
 });
 
 test("every control stays on screen from just above the phone breakpoint up", async ({ page }) => {
@@ -257,6 +322,13 @@ test("the owner's schedule: a shared countdown, a restart by the schedule, a coo
   await expect(page.getByTestId("dark-ec2:1")).toHaveAttribute("data-kind", "capacity");
   await expect(page.locator(".key-grid button[aria-label^='EC2 VM 1,']")).toHaveAttribute("aria-label", /AWS had no spot GPU/);
   await expect(page.getByTestId("dark-ec2:1")).toHaveClass(/hatched/);
+  // and the hatching stops short of the row and the caption, whose words it would run through
+  const clear = await page.getByTestId("dark-ec2:1").evaluate((el) => {
+    const [top, , bottom] = (/^inset\((.*)\)$/.exec(getComputedStyle(el.parentElement!).clipPath)?.[1] ?? "0px 0px 0px").split(" ").map(Number.parseFloat);
+    const box = (s: string) => document.querySelector(s)!.getBoundingClientRect();
+    return { row: top! >= box(".hud-top .actions").bottom, caption: innerHeight - bottom! <= box(".page-caption").top };
+  });
+  expect(clear).toEqual({ row: true, caption: true });
   await raceOver();
   const st = await fleetNow();
   expect(st.relaunch_all!.by).toBe("schedule");
@@ -392,7 +464,7 @@ test("hovering the image fades in every seam, outlines the tile and labels it, o
   await expect(label).toContainText(/launch time not recorded|last restart \d/);
   // Under the seam's own labels: the hover label covers none of them.
   const top = v.tiles.find((x) => x.id === "fcvm:2")!;
-  await page.mouse.move(top.box!.x + top.box!.w / 2, top.box!.y + 12);
+  await page.mouse.move(top.box!.x + top.box!.w / 2, top.box!.y + 40); // just under the row, whose links take the pointer
   await expect(page.getByTestId("hover-outline")).toHaveAttribute("data-tile", "fcvm VM 2");
   const covered = await page.evaluate(() => {
     const l = document.querySelector(".hover-label")!.getBoundingClientRect();
@@ -662,31 +734,30 @@ test("the header links to the fcvm repository, with the address the isolation pa
   await expect(gh).toHaveAttribute("aria-label", "fcvm on GitHub");
   await expect(gh).toHaveAttribute("title", "fcvm on GitHub");
 
-  await page.getByTestId("isolation-link").click();
+  await page.getByTestId("menu").click();
   await expect(page.getByTestId("isolation-repo")).toHaveAttribute("href", (await gh.getAttribute("href")) ?? "missing");
 });
 
-test("the three header buttons open distinct panels, each at its top", async ({ page }) => {
+test("the two header buttons open distinct panels, each at its top; About also says how a square is isolated", async ({ page }) => {
   await openWall(page, 1);
   const drawer = page.getByTestId("drawer");
   const scrollTop = () => drawer.evaluate((el) => el.scrollTop);
-  // What only the controls have, what only About has, what only the isolation panel has.
-  const controls = [page.getByLabel("Write a word into the world"), page.getByTestId("streams-switch"), page.getByTestId("stats-switch")];
-  const about = [page.getByTestId("about"), page.getByTestId("sentence"), page.getByTestId("counter")];
-  const isolation = [page.getByTestId("isolation"), page.getByTestId("isolation-repo")];
-  const only = async (panel: "play" | "about" | "isolation") => {
+  // What only the controls have, and what only About has.
+  const controls = [page.getByLabel("Write a word into the world"), page.getByTestId("stream-mode"), page.getByTestId("streams-switch"), page.getByTestId("stats-switch")];
+  const about = [page.getByTestId("about"), page.getByTestId("sentence"), page.getByTestId("counter"), page.getByTestId("isolation"), page.getByTestId("isolation-repo")];
+  const only = async (panel: "play" | "about") => {
     await expect(drawer).toHaveCount(1);
-    for (const [name, els] of [["play", controls], ["about", about], ["isolation", isolation]] as const) {
+    for (const [name, els] of [["play", controls], ["about", about]] as const) {
       for (const el of els) await expect(el, `${name} content in the ${panel} panel`).toHaveCount(name === panel ? 1 : 0);
     }
     await expect(drawer).toHaveAttribute("data-panel", panel);
     expect(await scrollTop()).toBe(0);
   };
 
-  // Direct the scene: the controls, without About or the isolation text.
+  // Direct the scene: the controls, without About.
   await page.getByTestId("play").click();
   await only("play");
-  // Scroll the controls down; the other panels still open at their top.
+  // Scroll the controls down; the other panel still opens at its top.
   await drawer.evaluate((el) => {
     el.scrollTop = 300;
   });
@@ -697,25 +768,16 @@ test("the three header buttons open distinct panels, each at its top", async ({ 
   await only("about");
   await expect(page.locator("#about-title")).toBeFocused();
   await expect(page.getByTestId("counter")).toContainText("GPU VMs restored:");
-
-  // The (i): the isolation text only. Opening it replaced About.
-  await page.getByTestId("isolation-link").focus();
-  await page.keyboard.press("Enter");
-  await only("isolation");
-  await expect(page.locator("#isolation-title")).toBeFocused();
   await expect(page.getByTestId("isolation-repo")).toHaveAttribute("href", "https://github.com/ejc3/fcvm");
 
   // Escape closes the panel, and focus goes back to the button that opened it.
   await page.keyboard.press("Escape");
   await expect(drawer).toHaveCount(0);
-  await expect(page.getByTestId("isolation-link")).toBeFocused();
+  await expect(page.getByTestId("menu")).toBeFocused();
 
   // Each button opens its panel on its own, from closed, at the top.
   await page.getByTestId("menu").click();
   await only("about");
-  await page.keyboard.press("Escape");
-  await page.getByTestId("isolation-link").click();
-  await only("isolation");
   await page.getByRole("button", { name: "Close" }).click();
   await expect(drawer).toHaveCount(0);
   await page.getByTestId("play").click();
@@ -735,7 +797,7 @@ test("a word being typed survives switching to another panel and back", async ({
   await expect(page.getByLabel("Write a word into the world")).toHaveValue("half a thought");
 });
 
-test("the count of GPU VMs restored ticks as VMs restore; the isolation panel says how a square is isolated", async ({ page }) => {
+test("the count of GPU VMs restored ticks as VMs restore; About says how a square is isolated", async ({ page }) => {
   await openWall(page, 15);
   const counters = async () => ((await mockState()).state as unknown as { counters: { restores: number; scrubs: number } }).counters;
   const n0 = (await counters()).restores;
@@ -750,10 +812,6 @@ test("the count of GPU VMs restored ticks as VMs restore; the isolation panel sa
   await expect(page.getByTestId("counter-value")).toHaveText(thousands(n0 + 1), { timeout: 10_000 });
   // The new total arrives highlighted: it ticks.
   expect(await page.getByTestId("counter-value").evaluate((el) => getComputedStyle(el).animationName)).toBe("tick");
-  await page.getByRole("button", { name: "Close" }).click();
-  await page.getByTestId("isolation-link").click();
-  await expect(page.getByTestId("drawer")).toBeVisible();
-  await expect(page.locator("#isolation-title")).toBeFocused();
   const panel = page.getByTestId("isolation");
   await expect(panel.locator("p")).toHaveText([
     "Each square is its own virtual machine with its own Linux kernel.",
@@ -768,10 +826,6 @@ test("the count of GPU VMs restored ticks as VMs restore; the isolation panel sa
   try {
     await page.evaluate(() => window.__fleet!.client.send("relaunch", { tile: "fcvm:1" }));
     await expect(panel.locator("p").last()).toHaveText("GPU memory is cleared before a GPU moves to the next virtual machine.", { timeout: 10_000 });
-    // The count is About's, not the isolation panel's.
-    await expect(page.getByTestId("counter-scrubs")).toHaveCount(0);
-    await page.getByTestId("menu").focus();
-    await page.keyboard.press("Enter");
     await expect(page.getByTestId("counter-scrubs")).toHaveText("GPU memory scrubs: 1");
   } finally {
     await admin("/mock/schedule", { gpu_scrub: false });
@@ -1334,18 +1388,19 @@ test("broadcast mode: after a re-tile the keyboard grid keeps the tiles of the f
   }
 });
 
-test("beside Wall / Phones, the header names the streams the picture is drawn from", async ({ page }) => {
+test("over the stream switches, the panel names the streams the picture is drawn from", async ({ page }) => {
   await openWall(page, 15);
+  await page.getByTestId("play").click();
   const shown = await page.evaluate(() => window.__fleet!.client.getState().ui.shownMode);
   await expect(page.getByTestId("stream-mode")).toHaveText(shown === "aggregated" ? "Combined streams" : "Direct streams");
 });
 
-test("a saved broadcast says Broadcast beside Wall / Phones, and the label opens the stream switches", async ({ page }) => {
+test("a saved broadcast says Broadcast over the stream switches", async ({ page }) => {
   // Its own page: openWall's saved mode would be a second init script, run in no defined order.
   try {
     await openBroadcast(page, false);
+    await page.getByTestId("play").click();
     await expect(page.getByTestId("stream-mode")).toHaveText("Broadcast");
-    await page.getByTestId("stream-mode").click();
     await expect(page.getByTestId("broadcast-switch")).toBeVisible({ timeout: 1000 });
     await expect(page.getByTestId("broadcast-switch")).toHaveAttribute("aria-checked", "true");
   } finally {
@@ -1775,7 +1830,7 @@ const subscribers = async () => ((await (await fetch(`${COORD}/mock/render-stats
 
 test("a tab hidden past the limit closes every frame stream and keeps the coordinator socket; shorter, nothing changes", async ({ page }) => {
   await visibility.install(page);
-  // The limit is HIDDEN_PAUSE_MS (5 minutes); the debug page takes a shorter one.
+  // The limit is HIDDEN_PAUSE_MS (45 s); the debug page takes a shorter one.
   await page.addInitScript(() => window.localStorage.setItem("fleet-wall.mode", "direct"));
   await page.goto("/?debug=1&hidden_ms=1500");
   await page.waitForFunction(() => window.__fleet !== undefined);
@@ -2073,15 +2128,13 @@ test("phone: the image full width at the top, the strip under it, one button in 
   const dock = await page.getByTestId("restart-all").boundingBox();
   expect(dock!.y + dock!.height).toBeLessThanOrEqual(vh);
   expect(dock!.y).toBeGreaterThan(vh / 2);
-  // The header holds the GitHub link and the menu in one row with the title; no (i): About carries
-  // the isolation section on a phone.
+  // The header holds the GitHub link and the menu in one row with the title.
   const header = await page.locator(".phone header").boundingBox();
   for (const id of ["github-link", "menu"]) {
     const box = await page.getByTestId(id).boundingBox();
     expect(box!.x + box!.width, id).toBeLessThanOrEqual(vw);
     expect(box!.y + box!.height, id).toBeLessThanOrEqual(header!.y + header!.height);
   }
-  await expect(page.getByTestId("isolation-link")).toHaveCount(0);
   await expect(page.getByTestId("github-link")).toHaveAttribute("href", "https://github.com/ejc3/fcvm");
   await page.getByTestId("menu").click();
   await expect(page.getByTestId("drawer")).toHaveAttribute("data-panel", "about");
@@ -2180,3 +2233,59 @@ test("a probe that lands while the renderers are not accepting yet tries again: 
   expect((await page.evaluate(() => window.__fleet!.client.getState().net)).family).toBe("v6");
   await expect.poll(() => page.evaluate(() => window.__fleet!.client.bench?.tilesSynced ?? 0), { timeout: 30_000 }).toBeGreaterThanOrEqual(15);
 });
+
+test("the line under the title and the What is this? control", async ({ page }) => {
+  // The Wall moves the line from its header to under the image when `(max-width: 700px)` starts
+  // to match, on the media query's change event, some time after the resize. Here the page sees
+  // the new value only once the landing panel opens or 2 s have passed, so checks that do not wait
+  // for the phone layout open the panel on the header's copy, which the swap then removes with
+  // its panel. In CI the same race read the box of a header copy React had just removed (null).
+  await page.addInitScript(() => {
+    const query = "(max-width: 700px)";
+    const real = window.matchMedia.bind(window);
+    // What the page is told: the query's value as of the last release, so a render that a resize
+    // causes before the change event still sees the old layout.
+    let shown = real(query).matches;
+    const listeners = new Set<(e: MediaQueryListEvent) => void>();
+    const release = () => {
+      if (shown === real(query).matches) return;
+      shown = real(query).matches;
+      for (const fn of listeners) fn({ matches: shown, media: query } as MediaQueryListEvent);
+    };
+    real(query).addEventListener("change", () => setTimeout(release, 2000));
+    new MutationObserver(() => {
+      if (document.querySelector('[data-testid="landing-panel"]')) release();
+    }).observe(document, { childList: true, subtree: true });
+    window.matchMedia = (q: string) => {
+      const m = real(q);
+      if (q !== query) return m;
+      return new Proxy(m, {
+        get(target, key) {
+          if (key === "matches") return shown;
+          if (key === "addEventListener") return (_: string, fn: (e: MediaQueryListEvent) => void) => listeners.add(fn);
+          if (key === "removeEventListener") return (_: string, fn: (e: MediaQueryListEvent) => void) => listeners.delete(fn);
+          const v = Reflect.get(target, key);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    };
+  });
+  await openWall(page, 1);
+  await expectLanding(page, { phone: false });
+  await page.setViewportSize({ width: 360, height: 800 });
+  // The phone layout is in place: the line sits under the image.
+  await expect(page.locator(".phone").getByTestId("landing-line")).toBeVisible();
+  await expectLanding(page, { phone: true });
+});
+
+test("a tap on a tile with the About panel open only closes the panel", async ({ page }) => {
+  await openWall(page, 1);
+  await page.getByTestId("landing-button").click();
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  const t = await page.evaluate(() => window.__fleet!.view().tiles.find((x) => x.box !== null)!.box!);
+  await page.mouse.click(t.x + t.w / 2, t.y + t.h / 2);
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  await page.waitForTimeout(400);
+  await expect(page.getByTestId("focus"), "the tile under the tap did not open").toHaveCount(0);
+});
+

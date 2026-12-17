@@ -19,7 +19,7 @@ In order, for `fcvm snapshot run --pid <serve>` (UFFD) or `--snapshot <tag>` (Fi
 | 5 | listeners | volume servers, output listener, status listener, the restore boot-plan and completion listeners on the clone's vsock paths | `snapshot.rs:3570-4320` | not split out |
 | 6 | network config | `PastaNetwork::setup`: MAC, addresses, one `ip -6 addr show` fork per process for the host IPv6 | `src/network/pasta.rs:2202,1350` | `rootless-net` stage `config` |
 | 7 | namespace holder | `fcvm __netns-agent` unshares its user and network namespaces, then `newuidmap` and `newgidmap`, then the agent confirms it is ready | `spawn_namespace_holder`, `src/commands/common.rs`; `src/network/netns_agent.rs` | `holder`; `rootless-net` stage `holder` |
-| 8 | disk | the clone's disk directory as a reflink of `disk.raw` when its extent count is at most 4096 (`REFLINK_MAX_EXTENTS`) and one of the snapshot's 8 reflink slots (`REFLINK_SLOTS`) is free, else as a btrfs subvolume snapshot of the snapshot's `disk/`; runs beside 9 | `DiskManager::create_cow_disk`, `src/storage/disk.rs:587` | `disk` |
+| 8 | disk | the clone's disk directory as a btrfs subvolume snapshot of the snapshot's `disk/` (a reflink of `disk.raw` only where `disk/` is not a subvolume the clone can own, or the snapshot was refused); runs beside 9 | `DiskManager::create_cow_disk`, `src/storage/disk.rs:587` | `disk` |
 | 9 | links | one request to the holder, which makes the VMM's TAP and pasta's (both persistent), `br0` with its MAC and address, and sets the MTUs, over netlink in its own namespace (one request per TAP, four for the bridge); runs beside 8 | `PastaNetwork::build_namespace`, `netns_agent::build`, `src/network/rtnl.rs` | `rootless-net` stage `links` |
 | 10 | pasta | pasta spawned in the namespace, where it attaches to its TAP, and waited for through its PID file (ready once pasta has written its PID into it) | `PastaNetwork::post_start`, `start_pasta` | `rootless-net` stage `pasta` |
 | 11 | Firecracker spawn | fork/exec of Firecracker with `setns` into the holder's user and net namespaces in `pre_exec` (no `nsenter` hop), then a wait for its API socket | `VmManager::start`, `src/firecracker/vm.rs:258`; `install_namespace_pre_exec`, `src/utils.rs:1092` | `fc-spawn`; `vmm` stage `spawn` |
@@ -72,7 +72,7 @@ says `torn`. The driver:
 | `timed.per_op.cgroup_cpu_s` | the run's cgroup `usage_usec` delta / ops: every descendant, alive or reaped |
 | `timed.cgroup_cpu_s_per_op_net` | the same less the idle CPU, over the window, of everything held before it: the ALIVE instances and the COUNT prepared ones (null without a cgroup of its own) |
 | `timed.per_op.host_busy_cpu_s`, `host_cpu_s_per_op_net` | `/proc/stat` busy time / ops, which also counts kernel threads outside the cgroup (netns cleanup, RCU, btrfs commits, kworkers) |
-| `timed.per_op.ctxt`, `ipi` | host-wide context switches and IPIs (`/proc/interrupts` IPI rows) per op |
+| `timed.per_op.ctxt`, `ipi` | host-wide context switches and IPIs (`/proc/interrupts` IPI rows) per op; `ipi` and `ipi_total` are null when a row's total went down or a row disappeared between the samples (a CPU went offline) |
 
 The run needs a cgroup of its own, so the Makefile target starts it with
 `systemd-run --user --scope`; `drive` refuses to run in a cgroup that holds other processes.
@@ -86,7 +86,15 @@ the kernel has destroyed the cell's namespaces, which it does after the driver h
 it traces `rtnl_mutex` as a mutex: a probe on `rtnl_lock()` misses every hold taken inside
 rtnetlink.c, where that function is inlined. `rtnl.py CELL.bt OPS` prints the hold per op by
 holder, with the `rcu_barrier()` time under it apart.
-`perftop.sh` writes each cell's top frames, and `table.py` prints the table in `RESULTS.md`.
+`kernel.bt` uses fentry and fexit probes, which need the running kernel's BTF. fcvm's host kernels
+set no `CONFIG_DEBUG_INFO_BTF`, so on them `/sys/kernel/btf/vmlinux` is absent and `tracer.sh`
+(which `attribution.sh` and `netpool.sh` call, and which logs its choice) picks `kernel-kprobe.bt`
+instead. That file traces only the `rtnl_mutex` part, which is all `rtnl.py` reads; the RCU sync
+counts, namespace, KVM, fault and exec maps of `kernel.bt` are absent from its dumps. It matches an
+acquisition to its request by thread through a return probe, which the kernel can drop under
+load; the dropped return is left visible and `rtnl.py` refuses a dump whose requests and acquisitions differ by over 0.5%.
+`FCVM_BTF_PATH` overrides the BTF path `tracer.sh` checks. `attribution.sh` records the tracer in a cell's `.done` file and reruns a cell traced by the other one (so also a cell from before the marker named a tracer). `netpool.sh` does not record the tracer of its traced cells.
+`attribution.sh` marks a cell done (`CELL.done`) only after the tracer exited cleanly over it. `perftop.sh` writes each cell's top frames (both reports or neither), and `table.py` prints the table in `RESULTS.md`.
 The `kernel.bt` output of the first table's attribution pass (C=128, 1000 held, one file per
 piece; start, steady and teardown in one window) is in `traces/`.
 Those dumps were taken with the tracer stopped at the driver's exit and with probes on
@@ -104,7 +112,7 @@ anything only on a quiet box.
 | `disk` | `SNAPSHOT_DIR=` a snapshot directory (`.../snapshots/<tag>`) |
 | `fc-spawn` | `FIRECRACKER=` the Firecracker binary fcvm restores with |
 | `tap-attach` | nothing; `tap-floor.sh` runs its campaign |
-| `netpool` | `ARGS="--netpool-socket <data_dir>/netpool/<user>/pool.sock"` of a running `fcvm netpool serve`; `netpool.sh` runs its campaign |
+| `netpool` | `ARGS="--netpool-socket <socket>"`, the `socket` that `fcvm netpool stats` prints, of a running `fcvm netpool serve`; `netpool.sh` runs its campaign |
 | `vmm` | both; `UFFD_SOCKET=` a `snapshot serve` socket to load through UFFD |
 
 ## netpool: a namespace from the pool

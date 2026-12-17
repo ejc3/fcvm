@@ -1,0 +1,2402 @@
+From 43a3c8963c419429228d2d41d9350670fc6a80cb Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:06:13 +0000
+Subject: [PATCH] mm: shard lruvec lock and LRU lists across 16 PFN-hashed
+ shards
+
+On single-node high-core-count hosts running dense short-lived VM clones in
+one memory cgroup, a single spinlock (lruvec->lru_lock) serializes every
+folio_add_lru() and exit_mmap() folios_put_refs() call across all CPUs. On
+a 192-core host at 850 clone starts/s (~18M 4 KiB anon LRU add/del ops/s),
+that single spinlock accounts for 58.7% of all busy CPU (43.2% in
+folios_put_refs -> __page_cache_release and 14.3% in UFFDIO_COPY ->
+folio_add_lru) and creates a hard throughput cliff around 725 starts/s.
+
+Shard each lruvec's spinlock, classic LRU lists, MGLRU generation lists,
+MGLRU per-generation page counts, and memcg zone LRU sizes across 16
+cacheline-aligned struct lru_shard instances (1 shard on !CONFIG_SMP).
+Select a folio's shard via hash_long(folio_pfn(folio) >> MAX_PAGE_ORDER, 4):
+
+- The shard index is constant for the lifetime of a folio, so relocking
+  across folios never needs two shard locks held simultaneously.
+- Because MAX_PAGE_ORDER >= HPAGE_PMD_ORDER and pageblock_order, every
+  sub-folio produced by __folio_split() and every folio in a 2 MiB
+  compaction pageblock hashes to the same shard as the head folio.
+- Hot paths (folio_add_lru, folios_put_refs, folio_isolate_lru, mlock,
+  compaction, split_huge_page, and per-shard reclaim scanning) acquire only
+  a single shard lock. Holding any shard lock stabilizes lruvec-wide MGLRU
+  metadata (max_seq, min_seq, enabled, ctrl_pos averages) and blocks memcg
+  reparenting.
+- Rare lruvec-wide transitions (inc_max_seq, try_to_inc_min_seq,
+  lru_gen_change_state, and memcg_reparent_objcgs) acquire all 16 shards in
+  strict ascending index order 0..15 (under objcg_lock, child before parent
+  for reparenting), with per-shard lockdep keys so lockdep verifies order
+  within MAX_LOCK_DEPTH.
+---
+ include/linux/memcontrol.h | 190 +++++++++-----
+ include/linux/mm_inline.h  |  64 +++--
+ include/linux/mmzone.h     |  43 +++-
+ mm/compaction.c            |  46 ++--
+ mm/folio.c                 |  85 +++---
+ mm/huge_memory.c           |  14 +-
+ mm/memcontrol.c            | 114 ++++----
+ mm/mlock.c                 |  46 ++--
+ mm/mm_init.c               |   2 +-
+ mm/mmzone.c                |  40 ++-
+ mm/vmscan.c                | 515 ++++++++++++++++++++++---------------
+ 11 files changed, 698 insertions(+), 461 deletions(-)
+
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 6d1c9e9a2..2ef8cf167 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -11,6 +11,7 @@
+ #ifndef _LINUX_MEMCONTROL_H
+ #define _LINUX_MEMCONTROL_H
+ #include <linux/cgroup.h>
++#include <linux/hash.h>
+ #include <linux/vm_event_item.h>
+ #include <linux/hardirq.h>
+ #include <linux/jump_label.h>
+@@ -113,7 +114,6 @@ struct mem_cgroup_per_node {
+ 	/* Fields which get updated often at the end. */
+ 	struct lruvec		lruvec;
+ 	CACHELINE_PADDING(_pad2_);
+-	unsigned long		lru_zone_size[MAX_NR_ZONES][NR_LRU_LISTS];
+ 	struct mem_cgroup_reclaim_iter	iter;
+ 
+ 	/*
+@@ -752,6 +752,26 @@ static inline struct lruvec *folio_lruvec(struct folio *folio)
+ 	return mem_cgroup_lruvec(memcg, folio_pgdat(folio));
+ }
+ 
++static inline unsigned int folio_lru_shard_idx(const struct folio *folio)
++{
++#if LRU_SHARD_SHIFT > 0
++	return hash_long(folio_pfn(folio) >> LRU_SHARD_ORDER, LRU_SHARD_SHIFT);
++#else
++	return 0;
++#endif
++}
++
++static inline struct lru_shard *lruvec_folio_shard(struct lruvec *lruvec,
++						   const struct folio *folio)
++{
++	return &lruvec->shards[folio_lru_shard_idx(folio)];
++}
++
++static inline struct lru_shard *folio_lru_shard(struct folio *folio)
++{
++	return lruvec_folio_shard(folio_lruvec(folio), folio);
++}
++
+ struct mem_cgroup *mem_cgroup_from_task(struct task_struct *p);
+ 
+ struct mem_cgroup *get_mem_cgroup_from_mm(struct mm_struct *mm);
+@@ -760,10 +780,10 @@ struct mem_cgroup *get_mem_cgroup_from_current(void);
+ 
+ struct mem_cgroup *get_mem_cgroup_from_folio(struct folio *folio);
+ 
+-struct lruvec *folio_lruvec_lock(struct folio *folio);
+-struct lruvec *folio_lruvec_lock_irq(struct folio *folio);
+-struct lruvec *folio_lruvec_lock_irqsave(struct folio *folio,
+-						unsigned long *flags);
++struct lru_shard *folio_lru_shard_lock(struct folio *folio);
++struct lru_shard *folio_lru_shard_lock_irq(struct folio *folio);
++struct lru_shard *folio_lru_shard_lock_irqsave(struct folio *folio,
++					       unsigned long *flags);
+ 
+ static inline
+ struct mem_cgroup *mem_cgroup_from_css(struct cgroup_subsys_state *css){
+@@ -896,17 +916,19 @@ static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
+ 	return css_is_online(&memcg->css);
+ }
+ 
+-void mem_cgroup_update_lru_size(struct lruvec *lruvec, enum lru_list lru,
++void mem_cgroup_update_lru_size(struct lru_shard *shard, enum lru_list lru,
+ 		int zid, long nr_pages);
+ 
+ static inline
+ unsigned long mem_cgroup_get_zone_lru_size(struct lruvec *lruvec,
+ 		enum lru_list lru, int zone_idx)
+ {
+-	struct mem_cgroup_per_node *mz;
++	unsigned long size = 0;
++	unsigned int s;
+ 
+-	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
+-	return READ_ONCE(mz->lru_zone_size[zone_idx][lru]);
++	for (s = 0; s < NR_LRU_SHARDS; s++)
++		size += READ_ONCE(lruvec->shards[s].lru_zone_size[zone_idx][lru]);
++	return size;
+ }
+ 
+ void __mem_cgroup_handle_over_high(gfp_t gfp_mask);
+@@ -1255,32 +1277,52 @@ static inline void mem_cgroup_put(struct mem_cgroup *memcg)
+ {
+ }
+ 
+-static inline struct lruvec *folio_lruvec_lock(struct folio *folio)
++static inline unsigned int folio_lru_shard_idx(const struct folio *folio)
+ {
+-	struct pglist_data *pgdat = folio_pgdat(folio);
++#if LRU_SHARD_SHIFT > 0
++	return hash_long(folio_pfn(folio) >> LRU_SHARD_ORDER, LRU_SHARD_SHIFT);
++#else
++	return 0;
++#endif
++}
++
++static inline struct lru_shard *lruvec_folio_shard(struct lruvec *lruvec,
++						   const struct folio *folio)
++{
++	return &lruvec->shards[folio_lru_shard_idx(folio)];
++}
++
++static inline struct lru_shard *folio_lru_shard(struct folio *folio)
++{
++	return lruvec_folio_shard(folio_lruvec(folio), folio);
++}
++
++static inline struct lru_shard *folio_lru_shard_lock(struct folio *folio)
++{
++	struct lru_shard *shard = folio_lru_shard(folio);
+ 
+ 	rcu_read_lock();
+-	spin_lock(&pgdat->__lruvec.lru_lock);
+-	return &pgdat->__lruvec;
++	spin_lock(&shard->lock);
++	return shard;
+ }
+ 
+-static inline struct lruvec *folio_lruvec_lock_irq(struct folio *folio)
++static inline struct lru_shard *folio_lru_shard_lock_irq(struct folio *folio)
+ {
+-	struct pglist_data *pgdat = folio_pgdat(folio);
++	struct lru_shard *shard = folio_lru_shard(folio);
+ 
+ 	rcu_read_lock();
+-	spin_lock_irq(&pgdat->__lruvec.lru_lock);
+-	return &pgdat->__lruvec;
++	spin_lock_irq(&shard->lock);
++	return shard;
+ }
+ 
+-static inline struct lruvec *folio_lruvec_lock_irqsave(struct folio *folio,
++static inline struct lru_shard *folio_lru_shard_lock_irqsave(struct folio *folio,
+ 		unsigned long *flagsp)
+ {
+-	struct pglist_data *pgdat = folio_pgdat(folio);
++	struct lru_shard *shard = folio_lru_shard(folio);
+ 
+ 	rcu_read_lock();
+-	spin_lock_irqsave(&pgdat->__lruvec.lru_lock, *flagsp);
+-	return &pgdat->__lruvec;
++	spin_lock_irqsave(&shard->lock, *flagsp);
++	return shard;
+ }
+ 
+ static inline struct mem_cgroup *
+@@ -1497,13 +1539,52 @@ static inline struct lruvec *parent_lruvec(struct lruvec *lruvec)
+ 	return mem_cgroup_lruvec(memcg, lruvec_pgdat(lruvec));
+ }
+ 
+-static inline void lruvec_lock_irq(struct lruvec *lruvec)
++static inline void lru_shard_lock_irq(struct lru_shard *shard)
++{
++	rcu_read_lock();
++	spin_lock_irq(&shard->lock);
++}
++
++static inline void lru_shard_unlock(struct lru_shard *shard)
++{
++	spin_unlock(&shard->lock);
++	rcu_read_unlock();
++}
++
++static inline void lru_shard_unlock_irq(struct lru_shard *shard)
++{
++	spin_unlock_irq(&shard->lock);
++	rcu_read_unlock();
++}
++
++static inline void lru_shard_unlock_irqrestore(struct lru_shard *shard,
++					       unsigned long flags)
+ {
++	spin_unlock_irqrestore(&shard->lock, flags);
++	rcu_read_unlock();
++}
++
++static inline void lruvec_lock_all_irq(struct lruvec *lruvec)
++{
++	unsigned int s;
++
+ 	rcu_read_lock();
+-	spin_lock_irq(&lruvec->lru_lock);
++	spin_lock_irq(&lruvec->shards[0].lock);
++	for (s = 1; s < NR_LRU_SHARDS; s++)
++		spin_lock(&lruvec->shards[s].lock);
+ }
+ 
+-static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
++static inline void lruvec_unlock_all_irq(struct lruvec *lruvec)
++{
++	unsigned int s;
++
++	for (s = NR_LRU_SHARDS - 1; s > 0; s--)
++		spin_unlock(&lruvec->shards[s].lock);
++	spin_unlock_irq(&lruvec->shards[0].lock);
++	rcu_read_unlock();
++}
++
++static inline struct lru_shard *lruvec_live_lock_shard0_irq(struct lruvec *lruvec)
+ {
+ #ifdef CONFIG_MEMCG
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+@@ -1520,30 +1601,12 @@ static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
+ 		lruvec = mem_cgroup_lruvec(memcg, pgdat);
+ 	}
+ 
+-	spin_lock_irq(&lruvec->lru_lock);
++	spin_lock_irq(&lruvec->shards[0].lock);
+ #else
+-	lruvec_lock_irq(lruvec);
++	lru_shard_lock_irq(&lruvec->shards[0]);
+ #endif
+ 
+-	return lruvec;
+-}
+-
+-static inline void lruvec_unlock(struct lruvec *lruvec)
+-{
+-	spin_unlock(&lruvec->lru_lock);
+-	rcu_read_unlock();
+-}
+-
+-static inline void lruvec_unlock_irq(struct lruvec *lruvec)
+-{
+-	spin_unlock_irq(&lruvec->lru_lock);
+-	rcu_read_unlock();
+-}
+-
+-static inline void lruvec_unlock_irqrestore(struct lruvec *lruvec, unsigned long flags)
+-{
+-	spin_unlock_irqrestore(&lruvec->lru_lock, flags);
+-	rcu_read_unlock();
++	return &lruvec->shards[0];
+ }
+ 
+ /* Test requires a stable folio->memcg binding, see folio_memcg() */
+@@ -1554,32 +1617,39 @@ static inline bool folio_matches_lruvec(struct folio *folio,
+ 	       lruvec_memcg(lruvec) == folio_memcg(folio);
+ }
+ 
+-/* Don't lock again iff page's lruvec locked */
+-static inline struct lruvec *folio_lruvec_relock_irq(struct folio *folio,
+-		struct lruvec *locked_lruvec)
++static inline bool folio_matches_lru_shard(struct folio *folio,
++		struct lru_shard *shard)
++{
++	return folio_matches_lruvec(folio, shard->lruvec) &&
++	       shard->idx == folio_lru_shard_idx(folio);
++}
++
++/* Don't lock again iff folio's lru shard is already locked */
++static inline struct lru_shard *folio_lru_shard_relock_irq(struct folio *folio,
++		struct lru_shard *locked_shard)
+ {
+-	if (locked_lruvec) {
+-		if (folio_matches_lruvec(folio, locked_lruvec))
+-			return locked_lruvec;
++	if (locked_shard) {
++		if (folio_matches_lru_shard(folio, locked_shard))
++			return locked_shard;
+ 
+-		lruvec_unlock_irq(locked_lruvec);
++		lru_shard_unlock_irq(locked_shard);
+ 	}
+ 
+-	return folio_lruvec_lock_irq(folio);
++	return folio_lru_shard_lock_irq(folio);
+ }
+ 
+-/* Don't lock again iff folio's lruvec locked */
+-static inline void folio_lruvec_relock_irqsave(struct folio *folio,
+-		struct lruvec **lruvecp, unsigned long *flags)
++/* Don't lock again iff folio's lru shard is already locked */
++static inline void folio_lru_shard_relock_irqsave(struct folio *folio,
++		struct lru_shard **shardp, unsigned long *flags)
+ {
+-	if (*lruvecp) {
+-		if (folio_matches_lruvec(folio, *lruvecp))
++	if (*shardp) {
++		if (folio_matches_lru_shard(folio, *shardp))
+ 			return;
+ 
+-		lruvec_unlock_irqrestore(*lruvecp, *flags);
++		lru_shard_unlock_irqrestore(*shardp, *flags);
+ 	}
+ 
+-	*lruvecp = folio_lruvec_lock_irqsave(folio, flags);
++	*shardp = folio_lru_shard_lock_irqsave(folio, flags);
+ }
+ 
+ #ifdef CONFIG_CGROUP_WRITEBACK
+diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
+index 621c8653d..a94388cc7 100644
+--- a/include/linux/mm_inline.h
++++ b/include/linux/mm_inline.h
+@@ -30,13 +30,14 @@ static inline int folio_is_file_lru(const struct folio *folio)
+ 	return !folio_test_swapbacked(folio);
+ }
+ 
+-static __always_inline void __update_lru_size(struct lruvec *lruvec,
++static __always_inline void __update_lru_size(struct lru_shard *shard,
+ 				enum lru_list lru, enum zone_type zid,
+ 				long nr_pages)
+ {
++	struct lruvec *lruvec = shard->lruvec;
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+ 
+-	lockdep_assert_held(&lruvec->lru_lock);
++	lockdep_assert_held(&shard->lock);
+ 	WARN_ON_ONCE(nr_pages != (int)nr_pages);
+ 
+ 	mod_lruvec_state(lruvec, NR_LRU_BASE + lru, nr_pages);
+@@ -44,13 +45,13 @@ static __always_inline void __update_lru_size(struct lruvec *lruvec,
+ 				NR_ZONE_LRU_BASE + lru, nr_pages);
+ }
+ 
+-static __always_inline void update_lru_size(struct lruvec *lruvec,
++static __always_inline void update_lru_size(struct lru_shard *shard,
+ 				enum lru_list lru, enum zone_type zid,
+ 				long nr_pages)
+ {
+-	__update_lru_size(lruvec, lru, zid, nr_pages);
++	__update_lru_size(shard, lru, zid, nr_pages);
+ #ifdef CONFIG_MEMCG
+-	mem_cgroup_update_lru_size(lruvec, lru, zid, nr_pages);
++	mem_cgroup_update_lru_size(shard, lru, zid, nr_pages);
+ #endif
+ }
+ 
+@@ -172,6 +173,17 @@ static inline bool lru_gen_is_active(const struct lruvec *lruvec, int gen)
+ 	return gen == lru_gen_from_seq(max_seq) || gen == lru_gen_from_seq(max_seq - 1);
+ }
+ 
++static inline long lru_gen_nr_pages(const struct lruvec *lruvec,
++				    int gen, int type, int zone)
++{
++	long total = 0;
++	unsigned int s;
++
++	for (s = 0; s < NR_LRU_SHARDS; s++)
++		total += READ_ONCE(lruvec->shards[s].gen_nr_pages[gen][type][zone]);
++	return total;
++}
++
+ static inline void lru_gen_update_size(struct lruvec *lruvec, struct folio *folio,
+ 				       int old_gen, int new_gen)
+ {
+@@ -179,24 +191,24 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct folio *foli
+ 	int zone = folio_zonenum(folio);
+ 	int delta = folio_nr_pages(folio);
+ 	enum lru_list lru = type * LRU_INACTIVE_FILE;
+-	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	struct lru_shard *shard = lruvec_folio_shard(lruvec, folio);
+ 
+ 	VM_WARN_ON_ONCE(old_gen != -1 && old_gen >= MAX_NR_GENS);
+ 	VM_WARN_ON_ONCE(new_gen != -1 && new_gen >= MAX_NR_GENS);
+ 	VM_WARN_ON_ONCE(old_gen == -1 && new_gen == -1);
+ 
+ 	if (old_gen >= 0)
+-		WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
+-			   lrugen->nr_pages[old_gen][type][zone] - delta);
++		WRITE_ONCE(shard->gen_nr_pages[old_gen][type][zone],
++			   shard->gen_nr_pages[old_gen][type][zone] - delta);
+ 	if (new_gen >= 0)
+-		WRITE_ONCE(lrugen->nr_pages[new_gen][type][zone],
+-			   lrugen->nr_pages[new_gen][type][zone] + delta);
++		WRITE_ONCE(shard->gen_nr_pages[new_gen][type][zone],
++			   shard->gen_nr_pages[new_gen][type][zone] + delta);
+ 
+ 	/* addition */
+ 	if (old_gen < 0) {
+ 		if (lru_gen_is_active(lruvec, new_gen))
+ 			lru += LRU_ACTIVE;
+-		__update_lru_size(lruvec, lru, zone, delta);
++		__update_lru_size(shard, lru, zone, delta);
+ 		return;
+ 	}
+ 
+@@ -204,14 +216,14 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct folio *foli
+ 	if (new_gen < 0) {
+ 		if (lru_gen_is_active(lruvec, old_gen))
+ 			lru += LRU_ACTIVE;
+-		__update_lru_size(lruvec, lru, zone, -delta);
++		__update_lru_size(shard, lru, zone, -delta);
+ 		return;
+ 	}
+ 
+ 	/* promotion */
+ 	if (!lru_gen_is_active(lruvec, old_gen) && lru_gen_is_active(lruvec, new_gen)) {
+-		__update_lru_size(lruvec, lru, zone, -delta);
+-		__update_lru_size(lruvec, lru + LRU_ACTIVE, zone, delta);
++		__update_lru_size(shard, lru, zone, -delta);
++		__update_lru_size(shard, lru + LRU_ACTIVE, zone, delta);
+ 	}
+ 
+ 	/* demotion requires isolation, e.g., lru_deactivate_fn() */
+@@ -260,8 +272,10 @@ static inline bool lru_gen_add_folio(struct lruvec *lruvec, struct folio *folio,
+ 	int type = folio_is_file_lru(folio);
+ 	int zone = folio_zonenum(folio);
+ 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	struct lru_shard *shard = lruvec_folio_shard(lruvec, folio);
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(gen != -1, folio);
++	lockdep_assert_held(&shard->lock);
+ 
+ 	if (folio_test_unevictable(folio) || !lrugen->enabled)
+ 		return false;
+@@ -275,9 +289,9 @@ static inline bool lru_gen_add_folio(struct lruvec *lruvec, struct folio *folio,
+ 	lru_gen_update_size(lruvec, folio, -1, gen);
+ 	/* for folio_rotate_reclaimable() */
+ 	if (reclaiming)
+-		list_add_tail(&folio->lru, &lrugen->folios[gen][type][zone]);
++		list_add_tail(&folio->lru, &shard->gen_folios[gen][type][zone]);
+ 	else
+-		list_add(&folio->lru, &lrugen->folios[gen][type][zone]);
++		list_add(&folio->lru, &shard->gen_folios[gen][type][zone]);
+ 
+ 	return true;
+ }
+@@ -286,6 +300,9 @@ static inline bool lru_gen_del_folio(struct lruvec *lruvec, struct folio *folio,
+ {
+ 	unsigned long flags;
+ 	int gen = folio_lru_gen(folio);
++	struct lru_shard *shard = lruvec_folio_shard(lruvec, folio);
++
++	lockdep_assert_held(&shard->lock);
+ 
+ 	if (gen < 0)
+ 		return false;
+@@ -347,38 +364,43 @@ static __always_inline
+ void lruvec_add_folio(struct lruvec *lruvec, struct folio *folio)
+ {
+ 	enum lru_list lru = folio_lru_list(folio);
++	struct lru_shard *shard = lruvec_folio_shard(lruvec, folio);
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_matches_lruvec(folio, lruvec), folio);
++	VM_WARN_ON_ONCE_FOLIO(folio_order(folio) > LRU_SHARD_ORDER, folio);
+ 
+ 	if (lru_gen_add_folio(lruvec, folio, false))
+ 		return;
+ 
+-	update_lru_size(lruvec, lru, folio_zonenum(folio),
++	update_lru_size(shard, lru, folio_zonenum(folio),
+ 			folio_nr_pages(folio));
+ 	if (lru != LRU_UNEVICTABLE)
+-		list_add(&folio->lru, &lruvec->lists[lru]);
++		list_add(&folio->lru, &shard->lists[lru]);
+ }
+ 
+ static __always_inline
+ void lruvec_add_folio_tail(struct lruvec *lruvec, struct folio *folio)
+ {
+ 	enum lru_list lru = folio_lru_list(folio);
++	struct lru_shard *shard = lruvec_folio_shard(lruvec, folio);
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_matches_lruvec(folio, lruvec), folio);
++	VM_WARN_ON_ONCE_FOLIO(folio_order(folio) > LRU_SHARD_ORDER, folio);
+ 
+ 	if (lru_gen_add_folio(lruvec, folio, true))
+ 		return;
+ 
+-	update_lru_size(lruvec, lru, folio_zonenum(folio),
++	update_lru_size(shard, lru, folio_zonenum(folio),
+ 			folio_nr_pages(folio));
+ 	/* This is not expected to be used on LRU_UNEVICTABLE */
+-	list_add_tail(&folio->lru, &lruvec->lists[lru]);
++	list_add_tail(&folio->lru, &shard->lists[lru]);
+ }
+ 
+ static __always_inline
+ void lruvec_del_folio(struct lruvec *lruvec, struct folio *folio)
+ {
+ 	enum lru_list lru = folio_lru_list(folio);
++	struct lru_shard *shard = lruvec_folio_shard(lruvec, folio);
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_matches_lruvec(folio, lruvec), folio);
+ 
+@@ -387,7 +409,7 @@ void lruvec_del_folio(struct lruvec *lruvec, struct folio *folio)
+ 
+ 	if (lru != LRU_UNEVICTABLE)
+ 		list_del(&folio->lru);
+-	update_lru_size(lruvec, lru, folio_zonenum(folio),
++	update_lru_size(shard, lru, folio_zonenum(folio),
+ 			-folio_nr_pages(folio));
+ }
+ 
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index c28aaba3c..9b7f3ca2c 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -569,17 +569,12 @@ struct lru_gen_folio {
+ 	unsigned long min_seq[ANON_AND_FILE];
+ 	/* the birth time of each generation in jiffies */
+ 	unsigned long timestamps[MAX_NR_GENS];
+-	/* the multi-gen LRU lists, lazily sorted on eviction */
+-	struct list_head folios[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
+-	/* the multi-gen LRU sizes, eventually consistent */
+-	long nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
+ 	/* the exponential moving average of refaulted */
+ 	unsigned long avg_refaulted[ANON_AND_FILE][MAX_NR_TIERS];
+ 	/* the exponential moving average of evicted+protected */
+ 	unsigned long avg_total[ANON_AND_FILE][MAX_NR_TIERS];
+-	/* can only be modified under the LRU lock */
+-	unsigned long protected[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+-	/* can be modified without holding the LRU lock */
++	/* can be modified without holding all LRU shard locks */
++	atomic_long_t protected[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+ 	atomic_long_t evicted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+ 	atomic_long_t refaulted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+ 	/* whether the multi-gen LRU is enabled */
+@@ -765,10 +760,35 @@ struct lru_cost {
+ 	unsigned long		last_io;
+ };
+ 
+-struct lruvec {
++#ifdef CONFIG_SMP
++#define LRU_SHARD_SHIFT		4
++#else
++#define LRU_SHARD_SHIFT		0
++#endif
++#define NR_LRU_SHARDS		(1U << LRU_SHARD_SHIFT)
++#define LRU_SHARD_ORDER		MAX_PAGE_ORDER
++
++struct lru_shard {
++	spinlock_t			lock;
++	struct lruvec			*lruvec;
++	u8				idx;
+ 	struct list_head		lists[NR_LRU_LISTS];
+-	/* per lruvec lru_lock for memcg */
+-	spinlock_t			lru_lock;
++#ifdef CONFIG_LRU_GEN
++	/* the multi-gen LRU lists, lazily sorted on eviction */
++	struct list_head		gen_folios[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
++	/* the multi-gen LRU sizes, eventually consistent across shards */
++	long				gen_nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
++#endif
++#ifdef CONFIG_MEMCG
++	unsigned long			lru_zone_size[MAX_NR_ZONES][NR_LRU_LISTS];
++#endif
++} ____cacheline_aligned_in_smp;
++
++struct lruvec {
++	/* sharded LRU lists and locks indexed by hash(folio_pfn >> LRU_SHARD_ORDER) */
++	struct lru_shard		*shards;
++	/* round-robin cursor for reclaim scanning across shards */
++	atomic_t			scan_shard;
+ 	/*
+ 	 * These track the cost of reclaiming one LRU - file or anon -
+ 	 * over the other. As the observed cost of reclaiming one LRU
+@@ -1592,6 +1612,7 @@ typedef struct pglist_data {
+ 	 * Use mem_cgroup_lruvec() to look up lruvecs.
+ 	 */
+ 	struct lruvec		__lruvec;
++	struct lru_shard	__lru_shards[NR_LRU_SHARDS];
+ 
+ 	unsigned long		flags;
+ 
+@@ -1662,7 +1683,7 @@ enum meminit_context {
+ extern void init_currently_empty_zone(struct zone *zone, unsigned long start_pfn,
+ 				     unsigned long size);
+ 
+-extern void lruvec_init(struct lruvec *lruvec);
++extern void lruvec_init(struct lruvec *lruvec, struct lru_shard *shards);
+ 
+ static inline struct pglist_data *lruvec_pgdat(struct lruvec *lruvec)
+ {
+diff --git a/mm/compaction.c b/mm/compaction.c
+index a04941551..66d233ea2 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -519,22 +519,22 @@ static bool compact_lock_irqsave(spinlock_t *lock, unsigned long *flags,
+ 	return true;
+ }
+ 
+-static struct lruvec *
+-compact_folio_lruvec_lock_irqsave(struct folio *folio, unsigned long *flags,
+-				  struct compact_control *cc)
++static struct lru_shard *
++compact_folio_lru_shard_lock_irqsave(struct folio *folio, unsigned long *flags,
++				     struct compact_control *cc)
+ {
+-	struct lruvec *lruvec;
++	struct lru_shard *shard;
+ 
+ 	rcu_read_lock();
+ retry:
+-	lruvec = folio_lruvec(folio);
+-	compact_lock_irqsave(&lruvec->lru_lock, flags, cc);
+-	if (unlikely(lruvec_memcg(lruvec) != folio_memcg(folio))) {
+-		spin_unlock_irqrestore(&lruvec->lru_lock, *flags);
++	shard = folio_lru_shard(folio);
++	compact_lock_irqsave(&shard->lock, flags, cc);
++	if (unlikely(lruvec_memcg(shard->lruvec) != folio_memcg(folio))) {
++		spin_unlock_irqrestore(&shard->lock, *flags);
+ 		goto retry;
+ 	}
+ 
+-	return lruvec;
++	return shard;
+ }
+ 
+ /*
+@@ -857,9 +857,9 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ {
+ 	pg_data_t *pgdat = cc->zone->zone_pgdat;
+ 	unsigned long nr_scanned = 0, nr_isolated = 0;
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	unsigned long flags = 0;
+-	struct lruvec *locked = NULL;
++	struct lru_shard *locked = NULL;
+ 	struct folio *folio = NULL;
+ 	struct page *page = NULL, *valid_page = NULL;
+ 	struct address_space *mapping;
+@@ -931,7 +931,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 		 */
+ 		if (!(low_pfn % COMPACT_CLUSTER_MAX)) {
+ 			if (locked) {
+-				lruvec_unlock_irqrestore(locked, flags);
++				lru_shard_unlock_irqrestore(locked, flags);
+ 				locked = NULL;
+ 			}
+ 
+@@ -982,7 +982,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 			}
+ 			/* for alloc_contig case */
+ 			if (locked) {
+-				lruvec_unlock_irqrestore(locked, flags);
++				lru_shard_unlock_irqrestore(locked, flags);
+ 				locked = NULL;
+ 			}
+ 
+@@ -1071,7 +1071,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 			if (unlikely(page_has_movable_ops(page)) &&
+ 			    !PageMovableOpsIsolated(page)) {
+ 				if (locked) {
+-					lruvec_unlock_irqrestore(locked, flags);
++					lru_shard_unlock_irqrestore(locked, flags);
+ 					locked = NULL;
+ 				}
+ 
+@@ -1172,15 +1172,15 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 			goto isolate_fail_put;
+ 
+ 		if (locked)
+-			lruvec = folio_lruvec(folio);
++			shard = folio_lru_shard(folio);
+ 
+ 		/* If we already hold the lock, we can skip some rechecking */
+-		if (lruvec != locked || !locked) {
++		if (shard != locked || !locked) {
+ 			if (locked)
+-				lruvec_unlock_irqrestore(locked, flags);
++				lru_shard_unlock_irqrestore(locked, flags);
+ 
+-			lruvec = compact_folio_lruvec_lock_irqsave(folio, &flags, cc);
+-			locked = lruvec;
++			shard = compact_folio_lru_shard_lock_irqsave(folio, &flags, cc);
++			locked = shard;
+ 
+ 			/*
+ 			 * Try get exclusive access under lock. If marked for
+@@ -1214,7 +1214,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 			low_pfn += folio_nr_pages(folio) - 1;
+ 
+ 		/* Successfully isolated */
+-		lruvec_del_folio(lruvec, folio);
++		lruvec_del_folio(shard->lruvec, folio);
+ 		node_stat_mod_folio(folio,
+ 				NR_ISOLATED_ANON + folio_is_file_lru(folio),
+ 				folio_nr_pages(folio));
+@@ -1243,7 +1243,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ isolate_fail_put:
+ 		/* Avoid potential deadlock in freeing page under lru_lock */
+ 		if (locked) {
+-			lruvec_unlock_irqrestore(locked, flags);
++			lru_shard_unlock_irqrestore(locked, flags);
+ 			locked = NULL;
+ 		}
+ 		folio_put(folio);
+@@ -1259,7 +1259,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 		 */
+ 		if (nr_isolated) {
+ 			if (locked) {
+-				lruvec_unlock_irqrestore(locked, flags);
++				lru_shard_unlock_irqrestore(locked, flags);
+ 				locked = NULL;
+ 			}
+ 			putback_movable_pages(&cc->migratepages);
+@@ -1291,7 +1291,7 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 
+ isolate_abort:
+ 	if (locked)
+-		lruvec_unlock_irqrestore(locked, flags);
++		lru_shard_unlock_irqrestore(locked, flags);
+ 	if (folio) {
+ 		folio_set_lru(folio);
+ 		folio_put(folio);
+diff --git a/mm/folio.c b/mm/folio.c
+index e39c42b44..629aa11ca 100644
+--- a/mm/folio.c
++++ b/mm/folio.c
+@@ -64,12 +64,12 @@ static DEFINE_PER_CPU(struct cpu_fbatches, cpu_fbatches) = {
+ 	.lock_irq = INIT_LOCAL_LOCK(lock_irq),
+ };
+ 
+-static void __page_cache_release(struct folio *folio, struct lruvec **lruvecp,
++static void __page_cache_release(struct folio *folio, struct lru_shard **shardp,
+ 		unsigned long *flagsp)
+ {
+ 	if (folio_test_lru(folio)) {
+-		folio_lruvec_relock_irqsave(folio, lruvecp, flagsp);
+-		lruvec_del_folio(*lruvecp, folio);
++		folio_lru_shard_relock_irqsave(folio, shardp, flagsp);
++		lruvec_del_folio((*shardp)->lruvec, folio);
+ 		__folio_clear_lru_flags(folio);
+ 	}
+ }
+@@ -80,12 +80,12 @@ static void __page_cache_release(struct folio *folio, struct lruvec **lruvecp,
+  */
+ static void page_cache_release(struct folio *folio)
+ {
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	unsigned long flags;
+ 
+-	__page_cache_release(folio, &lruvec, &flags);
+-	if (lruvec)
+-		lruvec_unlock_irqrestore(lruvec, flags);
++	__page_cache_release(folio, &shard, &flags);
++	if (shard)
++		lru_shard_unlock_irqrestore(shard, flags);
+ }
+ 
+ void __folio_put(struct folio *folio)
+@@ -178,7 +178,7 @@ static void lru_add(struct lruvec *lruvec, struct folio *folio)
+ static void folio_batch_move_lru(struct folio_batch *fbatch, move_fn_t move_fn)
+ {
+ 	int i;
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	unsigned long flags = 0;
+ 	struct folio_batch free_fbatch;
+ 	bool is_lru_add = (move_fn == lru_add);
+@@ -216,14 +216,14 @@ static void folio_batch_move_lru(struct folio_batch *fbatch, move_fn_t move_fn)
+ 			continue;
+ 		}
+ 
+-		folio_lruvec_relock_irqsave(folio, &lruvec, &flags);
+-		move_fn(lruvec, folio);
++		folio_lru_shard_relock_irqsave(folio, &shard, &flags);
++		move_fn(shard->lruvec, folio);
+ 
+ 		folio_set_lru(folio);
+ 	}
+ 
+-	if (lruvec)
+-		lruvec_unlock_irqrestore(lruvec, flags);
++	if (shard)
++		lru_shard_unlock_irqrestore(shard, flags);
+ 
+ 	/* Cleanup filtered dead folios. */
+ 	if (is_lru_add) {
+@@ -334,14 +334,14 @@ static inline void folio_activate_drain(int cpu)
+ 
+ void folio_activate(struct folio *folio)
+ {
+-	struct lruvec *lruvec;
++	struct lru_shard *shard;
+ 
+ 	if (!folio_test_clear_lru(folio))
+ 		return;
+ 
+-	lruvec = folio_lruvec_lock_irq(folio);
+-	lru_activate(lruvec, folio);
+-	lruvec_unlock_irq(lruvec);
++	shard = folio_lru_shard_lock_irq(folio);
++	lru_activate(shard->lruvec, folio);
++	lru_shard_unlock_irq(shard);
+ 	folio_set_lru(folio);
+ }
+ #endif
+@@ -1007,7 +1007,7 @@ void lru_cache_disable(void)
+ void folios_put_refs(struct folio_batch *folios, unsigned int *refs)
+ {
+ 	int i, j;
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	unsigned long flags = 0;
+ 
+ 	for (i = 0, j = 0; i < folios->nr; i++) {
+@@ -1022,9 +1022,9 @@ void folios_put_refs(struct folio_batch *folios, unsigned int *refs)
+ 			continue;
+ 
+ 		if (folio_is_zone_device(folio)) {
+-			if (lruvec) {
+-				lruvec_unlock_irqrestore(lruvec, flags);
+-				lruvec = NULL;
++			if (shard) {
++				lru_shard_unlock_irqrestore(shard, flags);
++				shard = NULL;
+ 			}
+ 			if (folio_ref_sub_and_test(folio, nr_refs))
+ 				free_zone_device_folio(folio);
+@@ -1036,22 +1036,22 @@ void folios_put_refs(struct folio_batch *folios, unsigned int *refs)
+ 
+ 		/* hugetlb has its own memcg */
+ 		if (folio_test_hugetlb(folio)) {
+-			if (lruvec) {
+-				lruvec_unlock_irqrestore(lruvec, flags);
+-				lruvec = NULL;
++			if (shard) {
++				lru_shard_unlock_irqrestore(shard, flags);
++				shard = NULL;
+ 			}
+ 			free_huge_folio(folio);
+ 			continue;
+ 		}
+ 		folio_unqueue_deferred_split(folio);
+-		__page_cache_release(folio, &lruvec, &flags);
++		__page_cache_release(folio, &shard, &flags);
+ 
+ 		if (j != i)
+ 			folios->folios[j] = folio;
+ 		j++;
+ 	}
+-	if (lruvec)
+-		lruvec_unlock_irqrestore(lruvec, flags);
++	if (shard)
++		lru_shard_unlock_irqrestore(shard, flags);
+ 	if (!j) {
+ 		folio_batch_reinit(folios);
+ 		return;
+@@ -1150,24 +1150,31 @@ static void lruvec_reparent_lru(struct lruvec *child_lruvec,
+ 				enum lru_list lru, int nid)
+ {
+ 	int zid;
++	unsigned int s;
+ 	struct zone *zone;
+ 
+-	if (lru != LRU_UNEVICTABLE)
+-		list_splice_tail_init(&child_lruvec->lists[lru], &parent_lruvec->lists[lru]);
++	for (s = 0; s < NR_LRU_SHARDS; s++) {
++		struct lru_shard *child_shard = &child_lruvec->shards[s];
++		struct lru_shard *parent_shard = &parent_lruvec->shards[s];
+ 
+-	for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1) {
+-		unsigned long size = mem_cgroup_get_zone_lru_size(child_lruvec, lru, zid);
++		if (lru != LRU_UNEVICTABLE)
++			list_splice_tail_init(&child_shard->lists[lru],
++					      &parent_shard->lists[lru]);
+ 
+-		if (!size)
+-			continue;
++		for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1) {
++			unsigned long size = READ_ONCE(child_shard->lru_zone_size[zid][lru]);
+ 
+-		/*
+-		 * The folios are accounted to the parent from now on, so the
+-		 * size has to be moved, not just copied. Leaving it behind
+-		 * makes the dying child describe folios it no longer owns.
+-		 */
+-		mem_cgroup_update_lru_size(parent_lruvec, lru, zid, size);
+-		mem_cgroup_update_lru_size(child_lruvec, lru, zid, -(long)size);
++			if (!size)
++				continue;
++
++			/*
++			 * The folios are accounted to the parent from now on, so the
++			 * size has to be moved, not just copied. Leaving it behind
++			 * makes the dying child describe folios it no longer owns.
++			 */
++			mem_cgroup_update_lru_size(parent_shard, lru, zid, size);
++			mem_cgroup_update_lru_size(child_shard, lru, zid, -(long)size);
++		}
+ 	}
+ }
+ 
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 020fd8ab0..7ff192d53 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -3729,10 +3729,12 @@ static void remap_page(struct folio *folio, unsigned long nr, int flags)
+ }
+ 
+ static void lru_add_split_folio(struct folio *folio, struct folio *new_folio,
+-		struct lruvec *lruvec, struct list_head *list)
++		struct lru_shard *shard, struct list_head *list)
+ {
+ 	VM_BUG_ON_FOLIO(folio_test_lru(new_folio), folio);
+-	lockdep_assert_held(&lruvec->lru_lock);
++	VM_WARN_ON_ONCE_FOLIO(folio_lru_shard_idx(folio) != folio_lru_shard_idx(new_folio),
++			      new_folio);
++	lockdep_assert_held(&shard->lock);
+ 
+ 	if (folio_is_device_private(folio))
+ 		return;
+@@ -4105,7 +4107,7 @@ static int __folio_freeze_and_split_unmapped(struct folio *folio, unsigned int n
+ 	}
+ 	if (folio_ref_freeze(folio, folio_cache_ref_count(folio) + 1)) {
+ 		struct swap_cluster_info *ci = NULL;
+-		struct lruvec *lruvec;
++		struct lru_shard *shard;
+ 
+ 		if (dequeue_deferred) {
+ 			__list_lru_del(&deferred_split_lru, lru,
+@@ -4145,7 +4147,7 @@ static int __folio_freeze_and_split_unmapped(struct folio *folio, unsigned int n
+ 
+ 		/* lock lru list/PageCompound, ref frozen by page_ref_freeze */
+ 		if (do_lru)
+-			lruvec = folio_lruvec_lock(folio);
++			shard = folio_lru_shard_lock(folio);
+ 
+ 		ret = __split_unmapped_folio(folio, new_order, split_at, xas,
+ 					     mapping, split_type);
+@@ -4170,7 +4172,7 @@ static int __folio_freeze_and_split_unmapped(struct folio *folio, unsigned int n
+ 					   folio_cache_ref_count(new_folio) + 1);
+ 
+ 			if (do_lru)
+-				lru_add_split_folio(folio, new_folio, lruvec, list);
++				lru_add_split_folio(folio, new_folio, shard, list);
+ 
+ 			/*
+ 			 * Anonymous folio with swap cache.
+@@ -4213,7 +4215,7 @@ static int __folio_freeze_and_split_unmapped(struct folio *folio, unsigned int n
+ 		folio_ref_unfreeze(folio, folio_cache_ref_count(folio) + 1);
+ 
+ 		if (do_lru)
+-			lruvec_unlock(lruvec);
++			lru_shard_unlock(shard);
+ 
+ 		if (ci)
+ 			swap_cluster_unlock(ci);
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index b303bfc6b..d208e098a 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -278,15 +278,27 @@ static inline void reparent_state_local(struct mem_cgroup *memcg, struct mem_cgr
+ 
+ static inline void reparent_locks(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid)
+ {
++	struct lruvec *child_lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
++	struct lruvec *parent_lruvec = mem_cgroup_lruvec(parent, NODE_DATA(nid));
++	unsigned int s;
++
+ 	spin_lock_irq(&objcg_lock);
+-	spin_lock_nested(&mem_cgroup_lruvec(memcg, NODE_DATA(nid))->lru_lock, 1);
+-	spin_lock_nested(&mem_cgroup_lruvec(parent, NODE_DATA(nid))->lru_lock, 2);
++	for (s = 0; s < NR_LRU_SHARDS; s++)
++		spin_lock_nested(&child_lruvec->shards[s].lock, 1);
++	for (s = 0; s < NR_LRU_SHARDS; s++)
++		spin_lock_nested(&parent_lruvec->shards[s].lock, 2);
+ }
+ 
+ static inline void reparent_unlocks(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid)
+ {
+-	spin_unlock(&mem_cgroup_lruvec(parent, NODE_DATA(nid))->lru_lock);
+-	spin_unlock(&mem_cgroup_lruvec(memcg, NODE_DATA(nid))->lru_lock);
++	struct lruvec *child_lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
++	struct lruvec *parent_lruvec = mem_cgroup_lruvec(parent, NODE_DATA(nid));
++	int s;
++
++	for (s = NR_LRU_SHARDS - 1; s >= 0; s--)
++		spin_unlock(&parent_lruvec->shards[s].lock);
++	for (s = NR_LRU_SHARDS - 1; s >= 0; s--)
++		spin_unlock(&child_lruvec->shards[s].lock);
+ 	spin_unlock_irq(&objcg_lock);
+ }
+ 
+@@ -1438,7 +1450,7 @@ void mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
+ }
+ 
+ /**
+- * folio_lruvec_lock - Lock the lruvec for a folio.
++ * folio_lru_shard_lock - Lock the lruvec shard for a folio.
+  * @folio: Pointer to the folio.
+  *
+  * These functions are safe to use under any of the following conditions:
+@@ -1446,112 +1458,101 @@ void mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
+  * - folio_test_lru false
+  * - folio frozen (refcount of 0)
+  *
+- * Return: The lruvec this folio is on with its lock held and rcu read lock held.
++ * Return: The lru_shard this folio belongs to with its lock held and rcu read lock held.
+  */
+-struct lruvec *folio_lruvec_lock(struct folio *folio)
++struct lru_shard *folio_lru_shard_lock(struct folio *folio)
+ {
+-	struct lruvec *lruvec;
++	struct lru_shard *shard;
+ 
+ 	rcu_read_lock();
+ retry:
+-	lruvec = folio_lruvec(folio);
+-	spin_lock(&lruvec->lru_lock);
+-	if (unlikely(lruvec_memcg(lruvec) != folio_memcg(folio))) {
+-		spin_unlock(&lruvec->lru_lock);
++	shard = folio_lru_shard(folio);
++	spin_lock(&shard->lock);
++	if (unlikely(lruvec_memcg(shard->lruvec) != folio_memcg(folio))) {
++		spin_unlock(&shard->lock);
+ 		goto retry;
+ 	}
+ 
+-	return lruvec;
++	return shard;
+ }
+ 
+ /**
+- * folio_lruvec_lock_irq - Lock the lruvec for a folio.
++ * folio_lru_shard_lock_irq - Lock the lruvec shard for a folio.
+  * @folio: Pointer to the folio.
+  *
+- * These functions are safe to use under any of the following conditions:
+- * - folio locked
+- * - folio_test_lru false
+- * - folio frozen (refcount of 0)
+- *
+- * Return: The lruvec this folio is on with its lock held and interrupts
+- * disabled and rcu read lock held.
++ * Return: The lru_shard this folio belongs to with its lock held, interrupts
++ * disabled, and rcu read lock held.
+  */
+-struct lruvec *folio_lruvec_lock_irq(struct folio *folio)
++struct lru_shard *folio_lru_shard_lock_irq(struct folio *folio)
+ {
+-	struct lruvec *lruvec;
++	struct lru_shard *shard;
+ 
+ 	rcu_read_lock();
+ retry:
+-	lruvec = folio_lruvec(folio);
+-	spin_lock_irq(&lruvec->lru_lock);
+-	if (unlikely(lruvec_memcg(lruvec) != folio_memcg(folio))) {
+-		spin_unlock_irq(&lruvec->lru_lock);
++	shard = folio_lru_shard(folio);
++	spin_lock_irq(&shard->lock);
++	if (unlikely(lruvec_memcg(shard->lruvec) != folio_memcg(folio))) {
++		spin_unlock_irq(&shard->lock);
+ 		goto retry;
+ 	}
+ 
+-	return lruvec;
++	return shard;
+ }
+ 
+ /**
+- * folio_lruvec_lock_irqsave - Lock the lruvec for a folio.
++ * folio_lru_shard_lock_irqsave - Lock the lruvec shard for a folio.
+  * @folio: Pointer to the folio.
+  * @flags: Pointer to irqsave flags.
+  *
+- * These functions are safe to use under any of the following conditions:
+- * - folio locked
+- * - folio_test_lru false
+- * - folio frozen (refcount of 0)
+- *
+- * Return: The lruvec this folio is on with its lock held and interrupts
+- * disabled and rcu read lock held.
++ * Return: The lru_shard this folio belongs to with its lock held, interrupts
++ * disabled, and rcu read lock held.
+  */
+-struct lruvec *folio_lruvec_lock_irqsave(struct folio *folio,
+-		unsigned long *flags)
++struct lru_shard *folio_lru_shard_lock_irqsave(struct folio *folio,
++					       unsigned long *flags)
+ {
+-	struct lruvec *lruvec;
++	struct lru_shard *shard;
+ 
+ 	rcu_read_lock();
+ retry:
+-	lruvec = folio_lruvec(folio);
+-	spin_lock_irqsave(&lruvec->lru_lock, *flags);
+-	if (unlikely(lruvec_memcg(lruvec) != folio_memcg(folio))) {
+-		spin_unlock_irqrestore(&lruvec->lru_lock, *flags);
++	shard = folio_lru_shard(folio);
++	spin_lock_irqsave(&shard->lock, *flags);
++	if (unlikely(lruvec_memcg(shard->lruvec) != folio_memcg(folio))) {
++		spin_unlock_irqrestore(&shard->lock, *flags);
+ 		goto retry;
+ 	}
+ 
+-	return lruvec;
++	return shard;
+ }
+ 
+ /**
+  * mem_cgroup_update_lru_size - account for adding or removing an lru page
+- * @lruvec: mem_cgroup per zone lru vector
++ * @shard: lruvec shard being updated
+  * @lru: index of lru list the page is sitting on
+  * @zid: zone id of the accounted pages
+  * @nr_pages: positive when adding or negative when removing
+  *
+- * This function must be called under lru_lock, just before a page is added
++ * This function must be called under shard->lock, just before a page is added
+  * to or just after a page is removed from an lru list.
+  */
+-void mem_cgroup_update_lru_size(struct lruvec *lruvec, enum lru_list lru,
++void mem_cgroup_update_lru_size(struct lru_shard *shard, enum lru_list lru,
+ 				int zid, long nr_pages)
+ {
+-	struct mem_cgroup_per_node *mz;
+ 	unsigned long *lru_size;
+ 	long size;
+ 
+ 	if (mem_cgroup_disabled())
+ 		return;
+ 
+-	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
+-	lru_size = &mz->lru_zone_size[zid][lru];
++	lockdep_assert_held(&shard->lock);
++	lru_size = &shard->lru_zone_size[zid][lru];
+ 
+ 	if (nr_pages < 0)
+ 		*lru_size += nr_pages;
+ 
+ 	size = *lru_size;
+ 	if (WARN_ONCE(size < 0,
+-		"%s(%p, %d, %ld): lru_size %ld\n",
+-		__func__, lruvec, lru, nr_pages, size)) {
++		"%s(%p, %u, %d, %ld): lru_size %ld\n",
++		__func__, shard->lruvec, shard->idx, lru, nr_pages, size)) {
+ 		VM_BUG_ON(1);
+ 		*lru_size = 0;
+ 	}
+@@ -4102,6 +4103,7 @@ static void free_mem_cgroup_per_node_info(struct mem_cgroup_per_node *pn)
+ 	if (!pn)
+ 		return;
+ 
++	kvfree(pn->lruvec.shards);
+ 	free_percpu(pn->lruvec_stats_percpu);
+ 	kfree(pn->lruvec_stats);
+ 	kfree(pn);
+@@ -4110,6 +4112,7 @@ static void free_mem_cgroup_per_node_info(struct mem_cgroup_per_node *pn)
+ static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
+ {
+ 	struct mem_cgroup_per_node *pn;
++	struct lru_shard *shards;
+ 
+ 	pn = kmem_cache_alloc_node(memcg_pn_cachep, GFP_KERNEL | __GFP_ZERO,
+ 				   node);
+@@ -4126,9 +4129,14 @@ static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
+ 	if (!pn->lruvec_stats_percpu)
+ 		goto fail;
+ 
++	shards = kvzalloc_node(NR_LRU_SHARDS * sizeof(struct lru_shard),
++			       GFP_KERNEL_ACCOUNT, node);
++	if (!shards)
++		goto fail;
++
+ 	INIT_LIST_HEAD(&pn->objcg_list);
+ 
+-	lruvec_init(&pn->lruvec);
++	lruvec_init(&pn->lruvec, shards);
+ 	pn->memcg = memcg;
+ 
+ 	memcg->nodeinfo[node] = pn;
+diff --git a/mm/mlock.c b/mm/mlock.c
+index d88683ca2..ebd658002 100644
+--- a/mm/mlock.c
++++ b/mm/mlock.c
+@@ -58,13 +58,13 @@ EXPORT_SYMBOL(can_do_mlock);
+  * indicate the unevictable state.
+  */
+ 
+-static struct lruvec *__mlock_folio(struct folio *folio, struct lruvec *lruvec)
++static struct lru_shard *__mlock_folio(struct folio *folio, struct lru_shard *shard)
+ {
+ 	/* There is nothing more we can do while it's off LRU */
+ 	if (!folio_test_clear_lru(folio))
+-		return lruvec;
++		return shard;
+ 
+-	lruvec = folio_lruvec_relock_irq(folio, lruvec);
++	shard = folio_lru_shard_relock_irq(folio, shard);
+ 
+ 	if (unlikely(folio_evictable(folio))) {
+ 		/*
+@@ -73,9 +73,9 @@ static struct lruvec *__mlock_folio(struct folio *folio, struct lruvec *lruvec)
+ 		 * folio be unevictable?  I'm not sure, but move it now if so.
+ 		 */
+ 		if (folio_test_unevictable(folio)) {
+-			lruvec_del_folio(lruvec, folio);
++			lruvec_del_folio(shard->lruvec, folio);
+ 			folio_clear_unevictable(folio);
+-			lruvec_add_folio(lruvec, folio);
++			lruvec_add_folio(shard->lruvec, folio);
+ 
+ 			__count_vm_events(UNEVICTABLE_PGRESCUED,
+ 					  folio_nr_pages(folio));
+@@ -89,22 +89,22 @@ static struct lruvec *__mlock_folio(struct folio *folio, struct lruvec *lruvec)
+ 		goto out;
+ 	}
+ 
+-	lruvec_del_folio(lruvec, folio);
++	lruvec_del_folio(shard->lruvec, folio);
+ 	folio_clear_active(folio);
+ 	folio_set_unevictable(folio);
+ 	folio->mlock_count = !!folio_test_mlocked(folio);
+-	lruvec_add_folio(lruvec, folio);
++	lruvec_add_folio(shard->lruvec, folio);
+ 	__count_vm_events(UNEVICTABLE_PGCULLED, folio_nr_pages(folio));
+ out:
+ 	folio_set_lru(folio);
+-	return lruvec;
++	return shard;
+ }
+ 
+-static struct lruvec *__mlock_new_folio(struct folio *folio, struct lruvec *lruvec)
++static struct lru_shard *__mlock_new_folio(struct folio *folio, struct lru_shard *shard)
+ {
+ 	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
+ 
+-	lruvec = folio_lruvec_relock_irq(folio, lruvec);
++	shard = folio_lru_shard_relock_irq(folio, shard);
+ 
+ 	/* As above, this is a little surprising, but possible */
+ 	if (unlikely(folio_evictable(folio)))
+@@ -114,12 +114,12 @@ static struct lruvec *__mlock_new_folio(struct folio *folio, struct lruvec *lruv
+ 	folio->mlock_count = !!folio_test_mlocked(folio);
+ 	__count_vm_events(UNEVICTABLE_PGCULLED, folio_nr_pages(folio));
+ out:
+-	lruvec_add_folio(lruvec, folio);
++	lruvec_add_folio(shard->lruvec, folio);
+ 	folio_set_lru(folio);
+-	return lruvec;
++	return shard;
+ }
+ 
+-static struct lruvec *__munlock_folio(struct folio *folio, struct lruvec *lruvec)
++static struct lru_shard *__munlock_folio(struct folio *folio, struct lru_shard *shard)
+ {
+ 	int nr_pages = folio_nr_pages(folio);
+ 	bool isolated = false;
+@@ -128,7 +128,7 @@ static struct lruvec *__munlock_folio(struct folio *folio, struct lruvec *lruvec
+ 		goto munlock;
+ 
+ 	isolated = true;
+-	lruvec = folio_lruvec_relock_irq(folio, lruvec);
++	shard = folio_lru_shard_relock_irq(folio, shard);
+ 
+ 	if (folio_test_unevictable(folio)) {
+ 		/* Then mlock_count is maintained, but might undercount */
+@@ -150,15 +150,15 @@ static struct lruvec *__munlock_folio(struct folio *folio, struct lruvec *lruvec
+ 
+ 	/* folio_evictable() has to be checked *after* clearing Mlocked */
+ 	if (isolated && folio_test_unevictable(folio) && folio_evictable(folio)) {
+-		lruvec_del_folio(lruvec, folio);
++		lruvec_del_folio(shard->lruvec, folio);
+ 		folio_clear_unevictable(folio);
+-		lruvec_add_folio(lruvec, folio);
++		lruvec_add_folio(shard->lruvec, folio);
+ 		__count_vm_events(UNEVICTABLE_PGRESCUED, nr_pages);
+ 	}
+ out:
+ 	if (isolated)
+ 		folio_set_lru(folio);
+-	return lruvec;
++	return shard;
+ }
+ 
+ /*
+@@ -185,7 +185,7 @@ static inline struct folio *mlock_new(struct folio *folio)
+  */
+ static void mlock_folio_batch(struct folio_batch *fbatch)
+ {
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	unsigned long mlock;
+ 	struct folio *folio;
+ 	int i;
+@@ -197,15 +197,15 @@ static void mlock_folio_batch(struct folio_batch *fbatch)
+ 		fbatch->folios[i] = folio;
+ 
+ 		if (mlock & LRU_FOLIO)
+-			lruvec = __mlock_folio(folio, lruvec);
++			shard = __mlock_folio(folio, shard);
+ 		else if (mlock & NEW_FOLIO)
+-			lruvec = __mlock_new_folio(folio, lruvec);
++			shard = __mlock_new_folio(folio, shard);
+ 		else
+-			lruvec = __munlock_folio(folio, lruvec);
++			shard = __munlock_folio(folio, shard);
+ 	}
+ 
+-	if (lruvec)
+-		lruvec_unlock_irq(lruvec);
++	if (shard)
++		lru_shard_unlock_irq(shard);
+ 	folios_put(fbatch);
+ }
+ 
+diff --git a/mm/mm_init.c b/mm/mm_init.c
+index 36ec1ef07..56817058c 100644
+--- a/mm/mm_init.c
++++ b/mm/mm_init.c
+@@ -1339,7 +1339,7 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
+ 	for (i = 0; i < NR_VMSCAN_THROTTLE; i++)
+ 		init_waitqueue_head(&pgdat->reclaim_wait[i]);
+ 
+-	lruvec_init(&pgdat->__lruvec);
++	lruvec_init(&pgdat->__lruvec, pgdat->__lru_shards);
+ }
+ 
+ static void __meminit zone_init_internals(struct zone *zone, enum zone_type idx, int nid,
+diff --git a/mm/mmzone.c b/mm/mmzone.c
+index 65880396f..3966754dd 100644
+--- a/mm/mmzone.c
++++ b/mm/mmzone.c
+@@ -74,24 +74,42 @@ struct zoneref *__next_zones_zonelist(struct zoneref *z,
+ 	return z;
+ }
+ 
+-void lruvec_init(struct lruvec *lruvec)
++#ifdef CONFIG_LOCKDEP
++static struct lock_class_key lru_shard_keys[NR_LRU_SHARDS];
++#endif
++
++void lruvec_init(struct lruvec *lruvec, struct lru_shard *shards)
+ {
+ 	enum lru_list lru;
++	unsigned int s;
+ 
+ 	memset(lruvec, 0, sizeof(struct lruvec));
+-	spin_lock_init(&lruvec->lru_lock);
++	lruvec->shards = shards;
++	atomic_set(&lruvec->scan_shard, 0);
+ 	spin_lock_init(&lruvec->cost_lock);
+ 	zswap_lruvec_state_init(lruvec);
+ 
+-	for_each_lru(lru)
+-		INIT_LIST_HEAD(&lruvec->lists[lru]);
+-	/*
+-	 * The "Unevictable LRU" is imaginary: though its size is maintained,
+-	 * it is never scanned, and unevictable pages are not threaded on it
+-	 * (so that their lru fields can be reused to hold mlock_count).
+-	 * Poison its list head, so that any operations on it would crash.
+-	 */
+-	list_del(&lruvec->lists[LRU_UNEVICTABLE]);
++	for (s = 0; s < NR_LRU_SHARDS; s++) {
++		struct lru_shard *shard = &shards[s];
++
++		memset(shard, 0, sizeof(*shard));
++		spin_lock_init(&shard->lock);
++#ifdef CONFIG_LOCKDEP
++		lockdep_set_class(&shard->lock, &lru_shard_keys[s]);
++#endif
++		shard->lruvec = lruvec;
++		shard->idx = s;
++
++		for_each_lru(lru)
++			INIT_LIST_HEAD(&shard->lists[lru]);
++		/*
++		 * The "Unevictable LRU" is imaginary: though its size is maintained,
++		 * it is never scanned, and unevictable pages are not threaded on it
++		 * (so that their lru fields can be reused to hold mlock_count).
++		 * Poison its list head, so that any operations on it would crash.
++		 */
++		list_del(&shard->lists[LRU_UNEVICTABLE]);
++	}
+ 
+ 	lru_gen_init_lruvec(lruvec);
+ }
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 88fd31d13..5ed6371d8 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1640,7 +1640,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
+  * Update LRU sizes after isolating pages. The LRU size updates must
+  * be complete before mem_cgroup_update_lru_size due to a sanity check.
+  */
+-static __always_inline void update_lru_sizes(struct lruvec *lruvec,
++static __always_inline void update_lru_sizes(struct lru_shard *shard,
+ 			enum lru_list lru, unsigned long *nr_zone_taken)
+ {
+ 	int zid;
+@@ -1649,38 +1649,22 @@ static __always_inline void update_lru_sizes(struct lruvec *lruvec,
+ 		if (!nr_zone_taken[zid])
+ 			continue;
+ 
+-		update_lru_size(lruvec, lru, zid, -nr_zone_taken[zid]);
++		update_lru_size(shard, lru, zid, -nr_zone_taken[zid]);
+ 	}
+ 
+ }
+ 
+ /*
+- * Isolating page from the lruvec to fill in @dst list by nr_to_scan times.
++ * Isolating page from a single lru_shard to fill in @dst list by nr_to_scan times.
+  *
+- * lruvec->lru_lock is heavily contended.  Some of the functions that
+- * shrink the lists perform better by taking out a batch of pages
+- * and working on them outside the LRU lock.
+- *
+- * For pagecache intensive workloads, this function is the hottest
+- * spot in the kernel (apart from copy_*_user functions).
+- *
+- * Lru_lock must be held before calling this function.
+- *
+- * @nr_to_scan:	The number of eligible pages to look through on the list.
+- * @lruvec:	The LRU vector to pull pages from.
+- * @dst:	The temp list to put pages on to.
+- * @nr_scanned:	The number of pages that were scanned.
+- * @sc:		The scan_control struct for this reclaim session
+- * @lru:	LRU list id for isolating
+- *
+- * returns how many pages were moved onto *@dst.
++ * shard->lock must be held before calling this function.
+  */
+-static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
+-		struct lruvec *lruvec, struct list_head *dst,
++static unsigned long isolate_lru_folios_shard(unsigned long nr_to_scan,
++		struct lru_shard *shard, struct list_head *dst,
+ 		unsigned long *nr_scanned, struct scan_control *sc,
+ 		enum lru_list lru)
+ {
+-	struct list_head *src = &lruvec->lists[lru];
++	struct list_head *src = &shard->lists[lru];
+ 	unsigned long nr_taken = 0;
+ 	unsigned long nr_zone_taken[MAX_NR_ZONES] = { 0 };
+ 	unsigned long nr_skipped[MAX_NR_ZONES] = { 0, };
+@@ -1765,10 +1749,35 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
+ 	*nr_scanned = total_scan;
+ 	trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order, nr_to_scan,
+ 				    total_scan, skipped, nr_taken, lru);
+-	update_lru_sizes(lruvec, lru, nr_zone_taken);
++	update_lru_sizes(shard, lru, nr_zone_taken);
+ 	return nr_taken;
+ }
+ 
++static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
++		struct lruvec *lruvec, struct list_head *dst,
++		unsigned long *nr_scanned, struct scan_control *sc,
++		enum lru_list lru)
++{
++	unsigned int start = (unsigned int)atomic_fetch_inc(&lruvec->scan_shard) &
++			     (NR_LRU_SHARDS - 1);
++	unsigned long total_taken = 0, total_scanned = 0;
++	unsigned int i;
++
++	for (i = 0; i < NR_LRU_SHARDS && total_scanned < nr_to_scan; i++) {
++		struct lru_shard *shard = &lruvec->shards[(start + i) & (NR_LRU_SHARDS - 1)];
++		unsigned long scanned = 0;
++
++		lru_shard_lock_irq(shard);
++		total_taken += isolate_lru_folios_shard(nr_to_scan - total_scanned,
++							shard, dst, &scanned, sc, lru);
++		lru_shard_unlock_irq(shard);
++		total_scanned += scanned;
++	}
++
++	*nr_scanned = total_scanned;
++	return total_taken;
++}
++
+ /**
+  * folio_isolate_lru() - Try to isolate a folio from its LRU list.
+  * @folio: Folio to isolate from its LRU list.
+@@ -1799,12 +1808,12 @@ bool folio_isolate_lru(struct folio *folio)
+ 	VM_BUG_ON_FOLIO(!folio_ref_count(folio), folio);
+ 
+ 	if (folio_test_clear_lru(folio)) {
+-		struct lruvec *lruvec;
++		struct lru_shard *shard;
+ 
+ 		folio_get(folio);
+-		lruvec = folio_lruvec_lock_irq(folio);
+-		lruvec_del_folio(lruvec, folio);
+-		lruvec_unlock_irq(lruvec);
++		shard = folio_lru_shard_lock_irq(folio);
++		lruvec_del_folio(shard->lruvec, folio);
++		lru_shard_unlock_irq(shard);
+ 		ret = true;
+ 	}
+ 
+@@ -1865,20 +1874,20 @@ static bool too_many_isolated(struct pglist_data *pgdat, int file,
+ static unsigned int move_folios_to_lru(struct list_head *list)
+ {
+ 	int nr_pages, nr_moved = 0;
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	struct folio_batch free_folios;
+ 
+ 	folio_batch_init(&free_folios);
+ 	while (!list_empty(list)) {
+ 		struct folio *folio = lru_to_folio(list);
+ 
+-		lruvec = folio_lruvec_relock_irq(folio, lruvec);
++		shard = folio_lru_shard_relock_irq(folio, shard);
+ 		VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
+ 		list_del(&folio->lru);
+ 		if (unlikely(!folio_evictable(folio))) {
+-			lruvec_unlock_irq(lruvec);
++			lru_shard_unlock_irq(shard);
+ 			folio_putback_lru(folio);
+-			lruvec = NULL;
++			shard = NULL;
+ 			continue;
+ 		}
+ 
+@@ -1900,24 +1909,24 @@ static unsigned int move_folios_to_lru(struct list_head *list)
+ 
+ 			folio_unqueue_deferred_split(folio);
+ 			if (folio_batch_add(&free_folios, folio) == 0) {
+-				lruvec_unlock_irq(lruvec);
++				lru_shard_unlock_irq(shard);
+ 				mem_cgroup_uncharge_folios(&free_folios);
+ 				free_unref_folios(&free_folios);
+-				lruvec = NULL;
++				shard = NULL;
+ 			}
+ 
+ 			continue;
+ 		}
+ 
+-		lruvec_add_folio(lruvec, folio);
++		lruvec_add_folio(shard->lruvec, folio);
+ 		nr_pages = folio_nr_pages(folio);
+ 		nr_moved += nr_pages;
+ 		if (folio_test_active(folio))
+-			workingset_age_nonresident(lruvec, nr_pages);
++			workingset_age_nonresident(shard->lruvec, nr_pages);
+ 	}
+ 
+-	if (lruvec)
+-		lruvec_unlock_irq(lruvec);
++	if (shard)
++		lru_shard_unlock_irq(shard);
+ 
+ 	if (free_folios.nr) {
+ 		mem_cgroup_uncharge_folios(&free_folios);
+@@ -2008,18 +2017,14 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
+ 
+ 	lru_add_drain();
+ 
+-	lruvec_lock_irq(lruvec);
+-
+ 	nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
+ 				     &nr_scanned, sc, lru);
+ 
+-	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
++	mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
+ 	item = PGSCAN_KSWAPD + reclaimer_offset(sc);
+ 	mod_lruvec_state(lruvec, item, nr_scanned);
+ 	mod_lruvec_state(lruvec, PGSCAN_ANON + file, nr_scanned);
+ 
+-	lruvec_unlock_irq(lruvec);
+-
+ 	if (nr_taken == 0)
+ 		return 0;
+ 
+@@ -2079,17 +2084,13 @@ static void shrink_active_list(unsigned long nr_to_scan,
+ 
+ 	lru_add_drain();
+ 
+-	lruvec_lock_irq(lruvec);
+-
+ 	nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &l_hold,
+ 				     &nr_scanned, sc, lru);
+ 
+-	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
++	mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
+ 
+ 	mod_lruvec_state(lruvec, PGREFILL, nr_scanned);
+ 
+-	lruvec_unlock_irq(lruvec);
+-
+ 	while (!list_empty(&l_hold)) {
+ 		struct folio *folio;
+ 
+@@ -3208,10 +3209,10 @@ static void __noipa read_ctrl_pos(struct lruvec *lruvec, int type, int tier_min,
+ 	pos->refaulted = pos->total = 0;
+ 
+ 	for (i = tier_min; i <= tier_max; i++) {
+-		pos->refaulted += lrugen->avg_refaulted[type][i] +
++		pos->refaulted += READ_ONCE(lrugen->avg_refaulted[type][i]) +
+ 				  atomic_long_read(&lrugen->refaulted[hist][type][i]);
+-		pos->total += lrugen->avg_total[type][i] +
+-			      lrugen->protected[hist][type][i] +
++		pos->total += READ_ONCE(lrugen->avg_total[type][i]) +
++			      atomic_long_read(&lrugen->protected[hist][type][i]) +
+ 			      atomic_long_read(&lrugen->evicted[hist][type][i]);
+ 	}
+ }
+@@ -3223,7 +3224,7 @@ static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
+ 	bool clear = carryover ? NR_HIST_GENS == 1 : NR_HIST_GENS > 1;
+ 	unsigned long seq = carryover ? lrugen->min_seq[type] : lrugen->max_seq + 1;
+ 
+-	lockdep_assert_held(&lruvec->lru_lock);
++	lockdep_assert_held(&lruvec->shards[0].lock);
+ 
+ 	if (!carryover && !clear)
+ 		return;
+@@ -3239,7 +3240,7 @@ static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
+ 			WRITE_ONCE(lrugen->avg_refaulted[type][tier], sum / 2);
+ 
+ 			sum = lrugen->avg_total[type][tier] +
+-			      lrugen->protected[hist][type][tier] +
++			      atomic_long_read(&lrugen->protected[hist][type][tier]) +
+ 			      atomic_long_read(&lrugen->evicted[hist][type][tier]);
+ 			WRITE_ONCE(lrugen->avg_total[type][tier], sum / 2);
+ 		}
+@@ -3247,7 +3248,7 @@ static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
+ 		if (clear) {
+ 			atomic_long_set(&lrugen->refaulted[hist][type][tier], 0);
+ 			atomic_long_set(&lrugen->evicted[hist][type][tier], 0);
+-			WRITE_ONCE(lrugen->protected[hist][type][tier], 0);
++			atomic_long_set(&lrugen->protected[hist][type][tier], 0);
+ 		}
+ 	}
+ }
+@@ -3343,8 +3344,8 @@ static void update_batch_size(struct lru_gen_mm_walk *walk, struct folio *folio,
+ static void reset_batch_size(struct lru_gen_mm_walk *walk)
+ {
+ 	int gen, type, zone;
+-	struct lruvec *lruvec = lruvec_live_lock_irq(walk->lruvec);
+-	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	struct lru_shard *shard = lruvec_live_lock_shard0_irq(walk->lruvec);
++	struct lruvec *lruvec = shard->lruvec;
+ 
+ 	walk->batched = 0;
+ 
+@@ -3356,15 +3357,15 @@ static void reset_batch_size(struct lru_gen_mm_walk *walk)
+ 			continue;
+ 
+ 		walk->nr_pages[gen][type][zone] = 0;
+-		WRITE_ONCE(lrugen->nr_pages[gen][type][zone],
+-			   lrugen->nr_pages[gen][type][zone] + delta);
++		WRITE_ONCE(shard->gen_nr_pages[gen][type][zone],
++			   shard->gen_nr_pages[gen][type][zone] + delta);
+ 
+ 		if (lru_gen_is_active(lruvec, gen))
+ 			lru += LRU_ACTIVE;
+-		__update_lru_size(lruvec, lru, zone, delta);
++		__update_lru_size(shard, lru, zone, delta);
+ 	}
+ 
+-	lruvec_unlock_irq(lruvec);
++	lru_shard_unlock_irq(shard);
+ }
+ 
+ static int should_skip_vma(unsigned long start, unsigned long end, struct mm_walk *args)
+@@ -3917,32 +3918,38 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+ 
+ 	/* prevent cold/hot inversion if the type is evictable */
+ 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
+-		struct list_head *head = &lrugen->folios[old_gen][type][zone];
++		unsigned int s;
+ 
+-		while (!list_empty(head)) {
+-			struct folio *folio = lru_to_folio(head);
+-			int refs = folio_lru_refs(folio);
+-			bool workingset = folio_test_workingset(folio);
++		for (s = 0; s < NR_LRU_SHARDS; s++) {
++			struct lru_shard *shard = &lruvec->shards[s];
++			struct list_head *head = &shard->gen_folios[old_gen][type][zone];
+ 
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
++			while (!list_empty(head)) {
++				struct folio *folio = lru_to_folio(head);
++				int refs = folio_lru_refs(folio);
++				bool workingset = folio_test_workingset(folio);
+ 
+-			new_gen = folio_inc_gen(lruvec, folio);
+-			list_move_tail(&folio->lru, &lrugen->folios[new_gen][type][zone]);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
+ 
+-			/* don't count the workingset being lazily promoted */
+-			if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
+-				int tier = lru_tier_from_refs(refs, workingset);
+-				int delta = folio_nr_pages(folio);
++				new_gen = folio_inc_gen(lruvec, folio);
++				list_move_tail(&folio->lru,
++					       &shard->gen_folios[new_gen][type][zone]);
+ 
+-				WRITE_ONCE(lrugen->protected[hist][type][tier],
+-					   lrugen->protected[hist][type][tier] + delta);
+-			}
++				/* don't count the workingset being lazily promoted */
++				if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
++					int tier = lru_tier_from_refs(refs, workingset);
++					int delta = folio_nr_pages(folio);
++
++					atomic_long_add(delta,
++							&lrugen->protected[hist][type][tier]);
++				}
+ 
+-			if (!--remaining)
+-				return false;
++				if (!--remaining)
++					return false;
++			}
+ 		}
+ 	}
+ done:
+@@ -3955,6 +3962,7 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+ static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
+ {
+ 	int gen, type, zone;
++	unsigned int s;
+ 	bool seq_inc_flag = false;
+ 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+ 	DEFINE_MIN_SEQ(lruvec);
+@@ -3966,9 +3974,11 @@ static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
+ 		while (min_seq[type] + MIN_NR_GENS <= lrugen->max_seq) {
+ 			gen = lru_gen_from_seq(min_seq[type]);
+ 
+-			for (zone = 0; zone < MAX_NR_ZONES; zone++) {
+-				if (!list_empty(&lrugen->folios[gen][type][zone]))
+-					goto next;
++			for (s = 0; s < NR_LRU_SHARDS; s++) {
++				for (zone = 0; zone < MAX_NR_ZONES; zone++) {
++					if (!list_empty(&lruvec->shards[s].gen_folios[gen][type][zone]))
++						goto next;
++				}
+ 			}
+ 
+ 			min_seq[type]++;
+@@ -4014,7 +4024,7 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+ 	if (seq < READ_ONCE(lrugen->max_seq))
+ 		return false;
+ 
+-	lruvec_lock_irq(lruvec);
++	lruvec_lock_all_irq(lruvec);
+ 
+ 	VM_WARN_ON_ONCE(!seq_is_valid(lruvec));
+ 
+@@ -4029,7 +4039,7 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+ 		if (inc_min_seq(lruvec, type, swappiness))
+ 			continue;
+ 
+-		lruvec_unlock_irq(lruvec);
++		lruvec_unlock_all_irq(lruvec);
+ 		cond_resched();
+ 		goto restart;
+ 	}
+@@ -4046,14 +4056,14 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+ 	for (type = 0; type < ANON_AND_FILE; type++) {
+ 		for (zone = 0; zone < MAX_NR_ZONES; zone++) {
+ 			enum lru_list lru = type * LRU_INACTIVE_FILE;
+-			long delta = lrugen->nr_pages[prev][type][zone] -
+-				     lrugen->nr_pages[next][type][zone];
++			long delta = lru_gen_nr_pages(lruvec, prev, type, zone) -
++				     lru_gen_nr_pages(lruvec, next, type, zone);
+ 
+ 			if (!delta)
+ 				continue;
+ 
+-			__update_lru_size(lruvec, lru, zone, delta);
+-			__update_lru_size(lruvec, lru + LRU_ACTIVE, zone, -delta);
++			__update_lru_size(&lruvec->shards[0], lru, zone, delta);
++			__update_lru_size(&lruvec->shards[0], lru + LRU_ACTIVE, zone, -delta);
+ 		}
+ 	}
+ 
+@@ -4064,7 +4074,7 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+ 	/* make sure preceding modifications appear */
+ 	smp_store_release(&lrugen->max_seq, lrugen->max_seq + 1);
+ unlock:
+-	lruvec_unlock_irq(lruvec);
++	lruvec_unlock_all_irq(lruvec);
+ 
+ 	return success;
+ }
+@@ -4157,7 +4167,6 @@ static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness
+ {
+ 	int gen, type, zone;
+ 	unsigned long seq, total = 0;
+-	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+ 	DEFINE_MAX_SEQ(lruvec);
+ 	DEFINE_MIN_SEQ(lruvec);
+ 
+@@ -4165,7 +4174,7 @@ static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness
+ 		for (seq = min_seq[type]; seq <= max_seq; seq++) {
+ 			gen = lru_gen_from_seq(seq);
+ 			for (zone = 0; zone < MAX_NR_ZONES; zone++)
+-				total += max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
++				total += max(lru_gen_nr_pages(lruvec, gen, type, zone), 0L);
+ 		}
+ 	}
+ 
+@@ -4591,30 +4600,37 @@ void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
+ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec *parent_lruvec,
+ 				     int zone, int type)
+ {
+-	struct lru_gen_folio *child_lrugen, *parent_lrugen;
+ 	enum lru_list lru = type * LRU_INACTIVE_FILE;
+-	int i;
+-
+-	child_lrugen = &child_lruvec->lrugen;
+-	parent_lrugen = &parent_lruvec->lrugen;
++	int gen;
+ 
+-	for (i = 0; i < get_nr_gens(child_lruvec, type); i++) {
+-		int gen = lru_gen_from_seq(child_lrugen->max_seq - i);
+-		long nr_pages = child_lrugen->nr_pages[gen][type][zone];
++	for (gen = 0; gen < MAX_NR_GENS; gen++) {
++		long nr_pages = 0;
++		unsigned int s;
+ 		int child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
+ 		int parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
+ 
+-		/* Assuming that child pages are colder than parent pages */
+-		list_splice_tail_init(&child_lrugen->folios[gen][type][zone],
+-				      &parent_lrugen->folios[gen][type][zone]);
++		for (s = 0; s < NR_LRU_SHARDS; s++) {
++			struct lru_shard *child_shard = &child_lruvec->shards[s];
++			struct lru_shard *parent_shard = &parent_lruvec->shards[s];
++			long shard_pages = child_shard->gen_nr_pages[gen][type][zone];
+ 
+-		WRITE_ONCE(child_lrugen->nr_pages[gen][type][zone], 0);
+-		WRITE_ONCE(parent_lrugen->nr_pages[gen][type][zone],
+-			   parent_lrugen->nr_pages[gen][type][zone] + nr_pages);
++			/* Assuming that child pages are colder than parent pages */
++			list_splice_tail_init(&child_shard->gen_folios[gen][type][zone],
++					      &parent_shard->gen_folios[gen][type][zone]);
+ 
+-		if (lru_gen_is_active(child_lruvec, gen) != lru_gen_is_active(parent_lruvec, gen)) {
+-			__update_lru_size(child_lruvec, lru + child_lru_active, zone, -nr_pages);
+-			__update_lru_size(parent_lruvec, lru + parent_lru_active, zone, nr_pages);
++			if (shard_pages) {
++				WRITE_ONCE(child_shard->gen_nr_pages[gen][type][zone], 0);
++				WRITE_ONCE(parent_shard->gen_nr_pages[gen][type][zone],
++					   parent_shard->gen_nr_pages[gen][type][zone] + shard_pages);
++				nr_pages += shard_pages;
++			}
++		}
++
++		if (nr_pages && child_lru_active != parent_lru_active) {
++			__update_lru_size(&child_lruvec->shards[0],
++					  lru + child_lru_active, zone, -nr_pages);
++			__update_lru_size(&parent_lruvec->shards[0],
++					  lru + parent_lru_active, zone, nr_pages);
+ 		}
+ 	}
+ }
+@@ -4623,6 +4639,7 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
+ {
+ 	struct lruvec *child_lruvec, *parent_lruvec;
+ 	int type, zid;
++	unsigned int s;
+ 	struct zone *zone;
+ 	enum lru_list lru;
+ 
+@@ -4633,16 +4650,21 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
+ 		for (type = 0; type < ANON_AND_FILE; type++)
+ 			__lru_gen_reparent_memcg(child_lruvec, parent_lruvec, zid, type);
+ 
+-	for_each_lru(lru) {
+-		for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1) {
+-			unsigned long size = mem_cgroup_get_zone_lru_size(child_lruvec, lru, zid);
++	for (s = 0; s < NR_LRU_SHARDS; s++) {
++		struct lru_shard *child_shard = &child_lruvec->shards[s];
++		struct lru_shard *parent_shard = &parent_lruvec->shards[s];
+ 
+-			if (!size)
+-				continue;
++		for_each_lru(lru) {
++			for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1) {
++				unsigned long size = READ_ONCE(child_shard->lru_zone_size[zid][lru]);
++
++				if (!size)
++					continue;
+ 
+-			/* Move the accounting, do not duplicate it. */
+-			mem_cgroup_update_lru_size(parent_lruvec, lru, zid, size);
+-			mem_cgroup_update_lru_size(child_lruvec, lru, zid, -(long)size);
++				/* Move the accounting, do not duplicate it. */
++				mem_cgroup_update_lru_size(parent_shard, lru, zid, size);
++				mem_cgroup_update_lru_size(child_shard, lru, zid, -(long)size);
++			}
+ 		}
+ 	}
+ }
+@@ -4653,9 +4675,10 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
+  *                          the eviction
+  ******************************************************************************/
+ 
+-static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_control *sc,
++static bool sort_folio(struct lru_shard *shard, struct folio *folio, struct scan_control *sc,
+ 		       int tier_idx)
+ {
++	struct lruvec *lruvec = shard->lruvec;
+ 	int gen = folio_lru_gen(folio);
+ 	int type = folio_is_file_lru(folio);
+ 	int zone = folio_zonenum(folio);
+@@ -4673,21 +4696,20 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+ 
+ 	/* promoted */
+ 	if (gen != lru_gen_from_seq(lrugen->min_seq[type])) {
+-		list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
++		list_move(&folio->lru, &shard->gen_folios[gen][type][zone]);
+ 		return true;
+ 	}
+ 
+ 	/* protected */
+ 	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
+ 		gen = folio_inc_gen(lruvec, folio);
+-		list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
++		list_move(&folio->lru, &shard->gen_folios[gen][type][zone]);
+ 
+ 		/* don't count the workingset being lazily promoted */
+ 		if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
+ 			int hist = lru_hist_from_seq(lrugen->min_seq[type]);
+ 
+-			WRITE_ONCE(lrugen->protected[hist][type][tier],
+-				   lrugen->protected[hist][type][tier] + delta);
++			atomic_long_add(delta, &lrugen->protected[hist][type][tier]);
+ 		}
+ 		return true;
+ 	}
+@@ -4695,7 +4717,7 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+ 	/* ineligible */
+ 	if (zone > sc->reclaim_idx) {
+ 		gen = folio_inc_gen(lruvec, folio);
+-		list_move_tail(&folio->lru, &lrugen->folios[gen][type][zone]);
++		list_move_tail(&folio->lru, &shard->gen_folios[gen][type][zone]);
+ 		return true;
+ 	}
+ 
+@@ -4731,7 +4753,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 		       struct list_head *list, int *isolatedp)
+ {
+ 	int i;
+-	int gen;
++	unsigned int n, start;
+ 	enum node_stat_item item;
+ 	int sorted = 0;
+ 	int scanned = 0;
+@@ -4743,47 +4765,63 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 	VM_WARN_ON_ONCE(nr_to_scan > MAX_LRU_BATCH);
+ 	VM_WARN_ON_ONCE(!list_empty(list));
+ 
+-	if (get_nr_gens(lruvec, type) == MIN_NR_GENS)
+-		return 0;
++	start = (unsigned int)atomic_fetch_inc(&lruvec->scan_shard) & (NR_LRU_SHARDS - 1);
+ 
+-	gen = lru_gen_from_seq(lrugen->min_seq[type]);
++	for (n = 0; n < NR_LRU_SHARDS; n++) {
++		struct lru_shard *shard = &lruvec->shards[(start + n) & (NR_LRU_SHARDS - 1)];
++		int gen;
+ 
+-	for (i = MAX_NR_ZONES; i > 0; i--) {
+-		LIST_HEAD(moved);
+-		int skipped_zone = 0;
+-		int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
+-		struct list_head *head = &lrugen->folios[gen][type][zone];
++		lru_shard_lock_irq(shard);
+ 
+-		while (!list_empty(head)) {
+-			struct folio *folio = lru_to_folio(head);
+-			int delta = folio_nr_pages(folio);
++		if (get_nr_gens(lruvec, type) == MIN_NR_GENS) {
++			lru_shard_unlock_irq(shard);
++			break;
++		}
+ 
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
++		gen = lru_gen_from_seq(lrugen->min_seq[type]);
+ 
+-			scanned += delta;
++		for (i = MAX_NR_ZONES; i > 0; i--) {
++			LIST_HEAD(moved);
++			int skipped_zone = 0;
++			int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
++			struct list_head *head = &shard->gen_folios[gen][type][zone];
+ 
+-			if (sort_folio(lruvec, folio, sc, tier))
+-				sorted += delta;
+-			else if (isolate_folio(lruvec, folio, sc)) {
+-				list_add(&folio->lru, list);
+-				isolated += delta;
+-			} else {
+-				list_move(&folio->lru, &moved);
+-				skipped_zone += delta;
++			while (!list_empty(head)) {
++				struct folio *folio = lru_to_folio(head);
++				int delta = folio_nr_pages(folio);
++
++				VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
++
++				scanned += delta;
++
++				if (sort_folio(shard, folio, sc, tier))
++					sorted += delta;
++				else if (isolate_folio(lruvec, folio, sc)) {
++					list_add(&folio->lru, list);
++					isolated += delta;
++				} else {
++					list_move(&folio->lru, &moved);
++					skipped_zone += delta;
++				}
++
++				if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
++					break;
+ 			}
+ 
+-			if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
++			if (skipped_zone) {
++				list_splice(&moved, head);
++				__count_zid_vm_events(PGSCAN_SKIP, zone, skipped_zone);
++				skipped += skipped_zone;
++			}
++
++			if (!remaining || isolated >= MIN_LRU_BATCH)
+ 				break;
+ 		}
+ 
+-		if (skipped_zone) {
+-			list_splice(&moved, head);
+-			__count_zid_vm_events(PGSCAN_SKIP, zone, skipped_zone);
+-			skipped += skipped_zone;
+-		}
++		lru_shard_unlock_irq(shard);
+ 
+ 		if (!remaining || isolated >= MIN_LRU_BATCH)
+ 			break;
+@@ -4876,6 +4914,39 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 	return total_scanned;
+ }
+ 
++static bool lru_gen_min_gen_may_be_empty(struct lruvec *lruvec, int swappiness)
++{
++	int type, zone;
++	unsigned int s;
++	unsigned long max_seq = READ_ONCE(lruvec->lrugen.max_seq);
++
++	for_each_evictable_type(type, swappiness) {
++		unsigned long min_seq = READ_ONCE(lruvec->lrugen.min_seq[type]);
++		int gen;
++		bool empty = true;
++
++		if (min_seq + MIN_NR_GENS > max_seq)
++			continue;
++
++		gen = lru_gen_from_seq(min_seq);
++		for (s = 0; s < NR_LRU_SHARDS && empty; s++) {
++			for (zone = 0; zone < MAX_NR_ZONES; zone++) {
++				struct list_head *head =
++					&lruvec->shards[s].gen_folios[gen][type][zone];
++
++				if (READ_ONCE(head->next) != head) {
++					empty = false;
++					break;
++				}
++			}
++		}
++		if (empty)
++			return true;
++	}
++
++	return false;
++}
++
+ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 			struct scan_control *sc, int swappiness)
+ {
+@@ -4893,20 +4964,23 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+ 
+-	lruvec_lock_irq(lruvec);
+-
+ 	/* In case folio deletion left empty old gens, flush them */
+-	try_to_inc_min_seq(lruvec, swappiness);
++	if (lru_gen_min_gen_may_be_empty(lruvec, swappiness)) {
++		lruvec_lock_all_irq(lruvec);
++		try_to_inc_min_seq(lruvec, swappiness);
++		lruvec_unlock_all_irq(lruvec);
++	}
+ 
+ 	scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness,
+ 				 &list, &isolated, &type, &type_scanned);
+ 	nr_isolated = isolated;
+ 
+ 	/* Scanning may have emptied the oldest gen, flush it */
+-	if (scanned)
++	if ((scanned && lru_gen_min_gen_may_be_empty(lruvec, swappiness)) || !isolated) {
++		lruvec_lock_all_irq(lruvec);
+ 		try_to_inc_min_seq(lruvec, swappiness);
+-
+-	lruvec_unlock_irq(lruvec);
++		lruvec_unlock_all_irq(lruvec);
++	}
+ 
+ 	if (list_empty(&list))
+ 		return scanned;
+@@ -5285,20 +5359,25 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
+ static bool __maybe_unused state_is_valid(struct lruvec *lruvec)
+ {
+ 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	unsigned int s;
+ 
+ 	if (lrugen->enabled) {
+ 		enum lru_list lru;
+ 
+-		for_each_evictable_lru(lru) {
+-			if (!list_empty(&lruvec->lists[lru]))
+-				return false;
++		for (s = 0; s < NR_LRU_SHARDS; s++) {
++			for_each_evictable_lru(lru) {
++				if (!list_empty(&lruvec->shards[s].lists[lru]))
++					return false;
++			}
+ 		}
+ 	} else {
+ 		int gen, type, zone;
+ 
+-		for_each_gen_type_zone(gen, type, zone) {
+-			if (!list_empty(&lrugen->folios[gen][type][zone]))
+-				return false;
++		for (s = 0; s < NR_LRU_SHARDS; s++) {
++			for_each_gen_type_zone(gen, type, zone) {
++				if (!list_empty(&lruvec->shards[s].gen_folios[gen][type][zone]))
++					return false;
++			}
+ 		}
+ 	}
+ 
+@@ -5308,28 +5387,31 @@ static bool __maybe_unused state_is_valid(struct lruvec *lruvec)
+ static bool fill_evictable(struct lruvec *lruvec)
+ {
+ 	enum lru_list lru;
++	unsigned int s;
+ 	int remaining = MAX_LRU_BATCH;
+ 
+-	for_each_evictable_lru(lru) {
+-		int type = is_file_lru(lru);
+-		bool active = is_active_lru(lru);
+-		struct list_head *head = &lruvec->lists[lru];
++	for (s = 0; s < NR_LRU_SHARDS; s++) {
++		for_each_evictable_lru(lru) {
++			int type = is_file_lru(lru);
++			bool active = is_active_lru(lru);
++			struct list_head *head = &lruvec->shards[s].lists[lru];
+ 
+-		while (!list_empty(head)) {
+-			bool success;
+-			struct folio *folio = lru_to_folio(head);
++			while (!list_empty(head)) {
++				bool success;
++				struct folio *folio = lru_to_folio(head);
+ 
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio) != active, folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_lru_gen(folio) != -1, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio) != active, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_lru_gen(folio) != -1, folio);
+ 
+-			lruvec_del_folio(lruvec, folio);
+-			success = lru_gen_add_folio(lruvec, folio, false);
+-			VM_WARN_ON_ONCE(!success);
++				lruvec_del_folio(lruvec, folio);
++				success = lru_gen_add_folio(lruvec, folio, false);
++				VM_WARN_ON_ONCE(!success);
+ 
+-			if (!--remaining)
+-				return false;
++				if (!--remaining)
++					return false;
++			}
+ 		}
+ 	}
+ 
+@@ -5339,26 +5421,30 @@ static bool fill_evictable(struct lruvec *lruvec)
+ static bool drain_evictable(struct lruvec *lruvec)
+ {
+ 	int gen, type, zone;
++	unsigned int s;
+ 	int remaining = MAX_LRU_BATCH;
+ 
+-	for_each_gen_type_zone(gen, type, zone) {
+-		struct list_head *head = &lruvec->lrugen.folios[gen][type][zone];
++	for (s = 0; s < NR_LRU_SHARDS; s++) {
++		for_each_gen_type_zone(gen, type, zone) {
++			struct list_head *head =
++				&lruvec->shards[s].gen_folios[gen][type][zone];
+ 
+-		while (!list_empty(head)) {
+-			bool success;
+-			struct folio *folio = lru_to_folio(head);
++			while (!list_empty(head)) {
++				bool success;
++				struct folio *folio = lru_to_folio(head);
+ 
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
+-			VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
++				VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
+ 
+-			success = lru_gen_del_folio(lruvec, folio, false);
+-			VM_WARN_ON_ONCE(!success);
+-			lruvec_add_folio(lruvec, folio);
++				success = lru_gen_del_folio(lruvec, folio, false);
++				VM_WARN_ON_ONCE(!success);
++				lruvec_add_folio(lruvec, folio);
+ 
+-			if (!--remaining)
+-				return false;
++				if (!--remaining)
++					return false;
++			}
+ 		}
+ 	}
+ 
+@@ -5393,7 +5479,7 @@ static void lru_gen_change_state(bool enabled)
+ 		for_each_node(nid) {
+ 			struct lruvec *lruvec = get_lruvec(memcg, nid);
+ 
+-			lruvec_lock_irq(lruvec);
++			lruvec_lock_all_irq(lruvec);
+ 
+ 			VM_WARN_ON_ONCE(!seq_is_valid(lruvec));
+ 			VM_WARN_ON_ONCE(!state_is_valid(lruvec));
+@@ -5401,12 +5487,12 @@ static void lru_gen_change_state(bool enabled)
+ 			lruvec->lrugen.enabled = enabled;
+ 
+ 			while (!(enabled ? fill_evictable(lruvec) : drain_evictable(lruvec))) {
+-				lruvec_unlock_irq(lruvec);
++				lruvec_unlock_all_irq(lruvec);
+ 				cond_resched();
+-				lruvec_lock_irq(lruvec);
++				lruvec_lock_all_irq(lruvec);
+ 			}
+ 
+-			lruvec_unlock_irq(lruvec);
++			lruvec_unlock_all_irq(lruvec);
+ 		}
+ 
+ 		cond_resched();
+@@ -5581,7 +5667,7 @@ static void lru_gen_seq_show_full(struct seq_file *m, struct lruvec *lruvec,
+ 				s = "rep";
+ 				n[0] = atomic_long_read(&lrugen->refaulted[hist][type][tier]);
+ 				n[1] = atomic_long_read(&lrugen->evicted[hist][type][tier]);
+-				n[2] = READ_ONCE(lrugen->protected[hist][type][tier]);
++				n[2] = atomic_long_read(&lrugen->protected[hist][type][tier]);
+ 			}
+ 
+ 			for (i = 0; i < 3; i++)
+@@ -5617,7 +5703,6 @@ static int lru_gen_seq_show(struct seq_file *m, void *v)
+ 	unsigned long seq;
+ 	bool full = debugfs_get_aux_num(m->file);
+ 	struct lruvec *lruvec = v;
+-	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+ 	int nid = lruvec_pgdat(lruvec)->node_id;
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+ 	DEFINE_MAX_SEQ(lruvec);
+@@ -5654,7 +5739,7 @@ static int lru_gen_seq_show(struct seq_file *m, void *v)
+ 			char mark = full && seq < min_seq[type] ? 'x' : ' ';
+ 
+ 			for (zone = 0; zone < MAX_NR_ZONES; zone++)
+-				size += max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
++				size += max(lru_gen_nr_pages(lruvec, gen, type, zone), 0L);
+ 
+ 			seq_printf(m, " %10lu%c", size, mark);
+ 		}
+@@ -5882,6 +5967,7 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
+ {
+ 	int i;
+ 	int gen, type, zone;
++	unsigned int s;
+ 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+ 	struct lru_gen_mm_state *mm_state = get_mm_state(lruvec);
+ 
+@@ -5891,8 +5977,10 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
+ 	for (i = 0; i <= MIN_NR_GENS + 1; i++)
+ 		lrugen->timestamps[i] = jiffies;
+ 
+-	for_each_gen_type_zone(gen, type, zone)
+-		INIT_LIST_HEAD(&lrugen->folios[gen][type][zone]);
++	for (s = 0; s < NR_LRU_SHARDS; s++) {
++		for_each_gen_type_zone(gen, type, zone)
++			INIT_LIST_HEAD(&lruvec->shards[s].gen_folios[gen][type][zone]);
++	}
+ 
+ 	if (mm_state)
+ 		mm_state->seq = MIN_NR_GENS;
+@@ -5922,9 +6010,10 @@ void lru_gen_exit_memcg(struct mem_cgroup *memcg)
+ 	for_each_node(nid) {
+ 		struct lruvec *lruvec = get_lruvec(memcg, nid);
+ 		struct lru_gen_mm_state *mm_state = get_mm_state(lruvec);
++		int gen, type, zone;
+ 
+-		VM_WARN_ON_ONCE(memchr_inv(lruvec->lrugen.nr_pages, 0,
+-					   sizeof(lruvec->lrugen.nr_pages)));
++		for_each_gen_type_zone(gen, type, zone)
++			VM_WARN_ON_ONCE(lru_gen_nr_pages(lruvec, gen, type, zone) != 0);
+ 
+ 		lruvec->lrugen.list.next = LIST_POISON1;
+ 
+@@ -8084,7 +8173,7 @@ int user_proactive_reclaim(char *buf,
+  */
+ void check_move_unevictable_folios(struct folio_batch *fbatch)
+ {
+-	struct lruvec *lruvec = NULL;
++	struct lru_shard *shard = NULL;
+ 	int pgscanned = 0;
+ 	int pgrescued = 0;
+ 	int i;
+@@ -8099,20 +8188,20 @@ void check_move_unevictable_folios(struct folio_batch *fbatch)
+ 		if (!folio_test_clear_lru(folio))
+ 			continue;
+ 
+-		lruvec = folio_lruvec_relock_irq(folio, lruvec);
++		shard = folio_lru_shard_relock_irq(folio, shard);
+ 		if (folio_evictable(folio) && folio_test_unevictable(folio)) {
+-			lruvec_del_folio(lruvec, folio);
++			lruvec_del_folio(shard->lruvec, folio);
+ 			folio_clear_unevictable(folio);
+-			lruvec_add_folio(lruvec, folio);
++			lruvec_add_folio(shard->lruvec, folio);
+ 			pgrescued += nr_pages;
+ 		}
+ 		folio_set_lru(folio);
+ 	}
+ 
+-	if (lruvec) {
++	if (shard) {
+ 		__count_vm_events(UNEVICTABLE_PGRESCUED, pgrescued);
+ 		__count_vm_events(UNEVICTABLE_PGSCANNED, pgscanned);
+-		lruvec_unlock_irq(lruvec);
++		lru_shard_unlock_irq(shard);
+ 	} else if (pgscanned) {
+ 		count_vm_events(UNEVICTABLE_PGSCANNED, pgscanned);
+ 	}
+-- 
+2.43.0
+

@@ -1,7 +1,11 @@
+pub mod archive_socket;
+pub mod cleaner;
 pub mod compact;
+pub mod creates_in_flight;
 pub mod disk;
 pub mod disk_dir;
 pub mod extents;
+pub mod fs_handle;
 pub mod hugepage_spares;
 pub mod inherit;
 pub mod inode_flags;
@@ -9,6 +13,7 @@ pub mod pmem;
 pub mod pmem_store;
 pub mod snapshot;
 pub mod snapshot_archive;
+pub mod vm_disks;
 pub mod volume;
 pub mod write_set;
 
@@ -53,10 +58,11 @@ mod helper_spawn_tests {
     /// Every program the storage and snapshot paths run is a helper that the kernel kills
     /// when fcvm exits (`crate::utils::helper_command`). A create's `btrfs subvolume create`
     /// or `btrfs subvolume snapshot` spawned bare outlived a SIGKILLed create: stopped before
-    /// it made the staging directory, it made it after the next launch's reclaim pass had
+    /// it made the staging directory, it made it after the next sweep had
     /// removed the record of it, and nothing then removed the directory (#1918). The same
-    /// holds for the clone's subvolume snapshot and reflink, and for `truncate`, which
-    /// creates the disk it is asked to extend when the disk is gone.
+    /// holds for `truncate`, which creates the disk it is asked to extend when the disk is
+    /// gone. Subvolume snapshots and reflinks are ioctls fcvm makes itself, and spawn
+    /// nothing.
     #[test]
     fn storage_and_snapshot_helpers_die_with_fcvm() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/storage");
@@ -93,6 +99,27 @@ mod helper_spawn_tests {
             "src/commands/common.rs reflink_copy".into(),
             body_of(common, "pub(crate) async fn reflink_copy(").to_string(),
         ));
+        // `cleaner.rs` holds one spawn, the btrfs commit request's helper (`fcvm
+        // __btrfs-kick`), which is meant to outlive the call and fcvm itself: it changes no
+        // object by a name another VM can come to hold (one `BTRFS_IOC_START_SYNC`, which
+        // only starts a commit), and a teardown's request made just before fcvm exits must
+        // still be made. It runs in a session of its own and is reaped by a thread of fcvm.
+        let cleaner_path = dir.join("cleaner.rs");
+        let cleaner = checked
+            .iter_mut()
+            .find(|(path, _)| *path == cleaner_path)
+            .expect("no src/storage/cleaner.rs");
+        let kick = body_of(&cleaner.1, "pub fn drop_deleted_subvolumes(").to_string();
+        assert!(
+            kick.contains("std::process::Command::new(\"/proc/self/exe\")")
+                && kick.matches("Command::new(").count() == 1,
+            "drop_deleted_subvolumes spawns something besides its helper: {kick}"
+        );
+        assert!(
+            body_of(&cleaner.1, "fn spawn_helper(").contains("libc::setsid()"),
+            "the btrfs commit request's helper starts no session of its own"
+        );
+        cleaner.1 = cleaner.1.replacen(&kick, "", 1);
         let mut bare = Vec::new();
         for (path, source) in &checked {
             let code = without_test_modules(source);
@@ -109,15 +136,22 @@ mod helper_spawn_tests {
             bare.join("\n")
         );
         let disk = without_test_modules(include_str!("disk.rs"));
+        assert!(
+            body_of(&disk, "pub async fn create_dir_or_subvolume(")
+                .contains("crate::utils::helper_command(\"btrfs\")"),
+            "create_dir_or_subvolume spawns no helper_command"
+        );
+        // A subvolume snapshot is an ioctl of fcvm's own, so nothing outlives a killed fcvm:
+        // the kernel finishes the ioctl before the process exits.
         for function in [
-            "pub async fn create_dir_or_subvolume(",
             "pub async fn stage_from_parent_subvolume(",
             "pub async fn snapshot_disk_subvolume(",
             "async fn snapshot_base_subvolume(",
         ] {
+            let body = body_of(&disk, function);
             assert!(
-                body_of(&disk, function).contains("crate::utils::helper_command(\"btrfs\")"),
-                "{function} spawns no helper_command"
+                body.contains("snapshot_subvolume(") && !body.contains("helper_command("),
+                "{function} does not snapshot by the in-process ioctl"
             );
         }
     }

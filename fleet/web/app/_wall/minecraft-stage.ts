@@ -21,7 +21,7 @@ import {
   pixelScale,
   sceneOf,
   scenePlayer,
-  shotOf,
+  stillShotOf,
   shotCue,
   type ShotCue,
   skyOf,
@@ -246,7 +246,7 @@ export class McStage {
     this.everyMs = every;
     const step = this.budgetOn ? this.budget.step : 1;
     // A tile that moved is drawn in its new place at once, whatever the pace.
-    const layout = `${f.stage.x},${f.stage.y},${f.stage.w},${f.stage.h},${f.dpr}|${f.tiles.map((t) => (t.box ? `${t.id}:${t.box.x},${t.box.y},${t.box.w}` : "")).join()}`;
+    const layout = `${f.stage.x},${f.stage.y},${f.stage.w},${f.stage.h},${f.dpr}|${f.tiles.map((t) => (t.box ? `${t.id}:${t.box.x},${t.box.y},${t.box.w},${t.box.h}` : "")).join()}`;
     if (layout === this.lastLayout && now - this.lastDrawAt < every - 4) return false;
     this.lastLayout = layout;
     if (still) {
@@ -288,13 +288,19 @@ export class McStage {
     return true;
   }
 
+  /** Whether the tile's world is on the canvas. */
+  drew(id: string): boolean {
+    return this.shots.has(id);
+  }
+
   private draw(t: StageTile, s: TileState, now: number, box: Box, f: StageFrame, still: boolean, seed: number, step: number): McShot {
     const scene = this.scene(t, s, now, !f.reducedMotion, step);
     const players = s.players.map((p) => scenePlayer(s.world!.region, p));
     // The changed column this cut features is chosen when the cut begins and kept for it.
     const cue = still ? null : shotCue(this.cues.get(t.id) ?? null, { seed, timeMs: now, last: s.lastChange });
     if (cue !== null) this.cues.set(t.id, cue);
-    const shot = shotOf({ scene, players, seed, timeMs: now, still, mine: t.mine === true, cue: cue?.site ?? null });
+    // A tile that stands still keeps its view while its world changes (stillShotOf).
+    const shot = stillShotOf(this.shots.get(t.id) ?? null, { scene, players, seed, timeMs: now, still, mine: t.mine === true, cue: cue?.site ?? null });
     const sky = skyOf(s.dayTime);
     const figures: number[] = [];
     for (const p of players) figureBoxes(figures, p, botColor(p, s.botNames), shot.figScale, { glow: sky.night, beacon: shot.figScale >= 1.25 });

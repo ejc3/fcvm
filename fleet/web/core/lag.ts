@@ -47,6 +47,11 @@ export class FrameLog {
     if (e && e.decoded === null) e.decoded = at;
   }
 
+  /** Local Unix ms the frame at scene time `t` was decoded, or null (not decoded, or too long ago). */
+  decodedAt(t: number): number | null {
+    return this.byT.get(key(t))?.decoded ?? null;
+  }
+
   /** A draw showed this frame in step with the others. Only the first draw counts. */
   drawn(t: number, at: number): void {
     const e = this.byT.get(key(t));

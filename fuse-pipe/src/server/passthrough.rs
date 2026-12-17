@@ -16,7 +16,9 @@
 
 use super::handler::FilesystemHandler;
 use super::zerocopy::{SliceReader, VecWriter};
-use crate::protocol::{DirEntry, DirEntryPlus, FileAttr, VolumeRequest, VolumeResponse};
+use crate::protocol::{
+    DirEntry, DirEntryPlus, FileAttr, VolumeRequest, VolumeResponse, DOTDOT_OFFSET, DOT_OFFSET,
+};
 
 use fuse_backend_rs::abi::fuse_abi::{CreateIn, FsOptions};
 use fuse_backend_rs::api::filesystem::{Context, Entry, FileSystem, SetattrValid};
@@ -598,6 +600,7 @@ impl PassthroughFs {
             gid,
             pid: pid as i32,
             supplementary_groups,
+            supp_gid: None,
         }
     }
 
@@ -605,6 +608,29 @@ impl PassthroughFs {
     fn make_context_simple(uid: u32, gid: u32, pid: u32) -> Context {
         let groups = CURRENT_GROUPS.with(|g| g.borrow().clone());
         Self::make_context(uid, gid, pid, groups)
+    }
+
+    /// The inode of `ino`'s parent for its ".." entry: `ino` itself for the root, or when the
+    /// lookup fails.
+    fn parent_ino(&self, ctx: &Context, ino: u64) -> u64 {
+        if ino == 1 {
+            return 1;
+        }
+        let dotdot = CString::new("..").unwrap();
+        match self.inner.lookup(ctx, ino, &dotdot) {
+            Ok(entry) => {
+                // do_lookup() takes an inode reference, but the kernel never learns about this
+                // internal lookup (the value is only the d_ino of the synthetic ".." dirent, not
+                // a FUSE entry), so no FORGET will ever balance it. Release it here so repeated
+                // readdirs don't pin the parent's InodeData (and its O_PATH fd) for the lifetime
+                // of the server.
+                if entry.inode != 0 {
+                    self.inner.forget(ctx, entry.inode, 1);
+                }
+                entry.inode
+            }
+            Err(_) => ino,
+        }
     }
 
     /// Convert fuse-backend-rs Entry to our FileAttr.
@@ -668,11 +694,12 @@ impl FilesystemHandler for PassthroughFs {
             .iter()
             .map(|&g| g as libc::gid_t)
             .collect();
-        let groups_opt = if groups.is_empty() {
-            None
-        } else {
-            Some(groups)
-        };
+        // Some even when the caller has no supplementary groups: fuse-backend-rs switches
+        // to the caller's credentials for lookup, open, opendir, unlink, rmdir, rename,
+        // setattr and write only when the context carries a group list, as the fork did
+        // for every request. The mount's default_permissions makes the kernel's check
+        // first; this keeps the server's own check as the caller.
+        let groups_opt = Some(groups);
 
         CURRENT_GROUPS.with(|g| {
             *g.borrow_mut() = groups_opt;
@@ -845,127 +872,80 @@ impl FilesystemHandler for PassthroughFs {
         }
     }
 
-    fn readdir(&self, ino: u64, offset: u64, uid: u32, gid: u32, pid: u32) -> VolumeResponse {
-        tracing::debug!(target: "passthrough", ino, offset, uid, gid, "readdir");
+    fn readdir(
+        &self,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+    ) -> VolumeResponse {
+        tracing::debug!(target: "passthrough", ino, fh, offset, uid, gid, "readdir");
         let ctx = Self::make_context_simple(uid, gid, pid);
 
-        tracing::debug!(target: "passthrough", ino, "readdir opening directory");
-        // First open the directory
-        let (handle, _) = match self.inner.opendir(&ctx, ino, libc::O_RDONLY as u32) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::error!(target: "passthrough", error = ?e, "readdir opendir failed");
-                return VolumeResponse::error(e.raw_os_error().unwrap_or(libc::EIO));
-            }
+        // fuse-backend-rs leaves out the host's "." and "..", so the server lists its own at
+        // DOT_OFFSET and DOTDOT_OFFSET, and every offset up to DOTDOT_OFFSET starts the host
+        // listing at its beginning. Any other offset is a host cookie (`d_off`) this server
+        // handed out: the host resumes after that entry, whatever was unlinked before it. An
+        // offset that counted entries skipped one for every entry unlinked since (#2547).
+        let (dot, dotdot, host_offset) = match offset {
+            0 => (true, true, 0),
+            DOT_OFFSET => (false, true, 0),
+            DOTDOT_OFFSET => (false, false, 0),
+            cookie => (false, false, cookie),
         };
-        tracing::debug!(target: "passthrough", ino, handle = ?handle, "readdir directory opened");
 
         let mut entries = Vec::new();
-        let handle_id = handle.unwrap_or(0);
-
-        // Read directory entries in chunks until no new entries are returned.
-        // We ignore the incoming offset because the client sends index-based offsets,
-        // while fuse-backend-rs expects kernel d_off cookies.
-        let mut next_offset = 0u64;
-        loop {
-            let start_len = entries.len();
-            let mut last_offset = next_offset;
-
-            let mut add_entry =
-                |entry: fuse_backend_rs::api::filesystem::DirEntry| -> std::io::Result<usize> {
-                    let name = entry.name.to_vec();
-
-                    // Skip . and .. as we add them manually for offset 0
-                    if name != b"." && name != b".." {
-                        // Note: entry.type_ is already a d_type value (like DT_DIR=4),
-                        // NOT a mode value (like S_IFDIR=0o40000). Use it directly.
-                        entries.push(DirEntry {
-                            ino: entry.ino,
-                            name,
-                            file_type: entry.type_ as u8,
-                        });
-                    }
-
-                    last_offset = entry.offset;
-                    Ok(1)
-                };
-
-            tracing::debug!(target: "passthrough", ino, offset = next_offset, "readdir reading entries chunk");
-            if let Err(e) = self.inner.readdir(
-                &ctx,
-                ino,
-                handle_id,
-                READDIR_CHUNK_SIZE,
-                next_offset,
-                &mut add_entry,
-            ) {
-                tracing::error!(target: "passthrough", ino, handle = ?handle, error = ?e, "readdir read failed");
-                let _ = self.inner.releasedir(&ctx, ino, 0, handle_id);
-                return VolumeResponse::error(e.raw_os_error().unwrap_or(libc::EIO));
-            }
-
-            // No new entries => end of directory
-            if entries.len() == start_len {
-                break;
-            }
-
-            // Prevent infinite loops if the backend returns a non-advancing offset
-            if last_offset <= next_offset {
-                break;
-            }
-
-            next_offset = last_offset;
+        if dot {
+            entries.push(DirEntry::dot(ino));
         }
-        tracing::debug!(target: "passthrough", ino, count = entries.len(), "readdir collected entries");
+        if dotdot {
+            entries.push(DirEntry::dotdot(self.parent_ino(&ctx, ino)));
+        }
 
-        // Release the directory handle
-        let _ = self.inner.releasedir(&ctx, ino, 0, handle_id);
-
-        // Build full entry list with . and .. at the beginning
-        let mut full_entries = Vec::new();
-
-        // Get parent inode - for root, parent is self
-        let parent_ino = if ino == 1 {
-            1
-        } else {
-            tracing::debug!(target: "passthrough", ino, "readdir looking up parent");
-            let dotdot = CString::new("..").unwrap();
-            match self.inner.lookup(&ctx, ino, &dotdot) {
-                Ok(entry) => {
-                    // do_lookup() takes an inode reference, but the kernel never
-                    // learns about this internal lookup (the value is only used as
-                    // the d_ino of the synthetic ".." dirent, not returned as a FUSE
-                    // entry), so no FORGET will ever balance it. Release it here so
-                    // repeated readdirs don't pin the parent's InodeData (and its
-                    // O_PATH fd) for the lifetime of the server.
-                    if entry.inode != 0 {
-                        self.inner.forget(&ctx, entry.inode, 1);
-                    }
-                    entry.inode
-                }
-                Err(_) => ino, // Fallback to self if can't find parent
+        // Handle 0 is no handle (`RemapFs::inner_handle`): read through one opened for this call.
+        // A host cookie stays valid in another open of the directory on btrfs, ext4, xfs and tmpfs.
+        let temporary = fh == 0;
+        let handle = if temporary {
+            match self.inner.opendir(&ctx, ino, libc::O_RDONLY as u32) {
+                Ok((handle, _)) => handle.unwrap_or(0),
+                Err(e) => return VolumeResponse::error(e.raw_os_error().unwrap_or(libc::EIO)),
             }
+        } else {
+            fh
         };
 
-        full_entries.push(DirEntry::dot(ino));
-        full_entries.push(DirEntry::dotdot(parent_ino));
-        full_entries.extend(entries);
-
-        // Now apply offset: skip entries before offset and return the rest
-        // This implements the FUSE readdir contract where offset is the index
-        // of the first entry to return
-        let offset_usize = offset as usize;
-        let result_entries = if offset_usize >= full_entries.len() {
-            // Offset is past all entries - return empty to signal end of directory
-            Vec::new()
-        } else {
-            full_entries.into_iter().skip(offset_usize).collect()
-        };
-
-        tracing::debug!(target: "passthrough", ino, offset, total = result_entries.len(), "readdir succeeded");
-        VolumeResponse::DirEntries {
-            entries: result_entries,
+        // One chunk of the host directory; the kernel asks again from the last entry it took.
+        let mut add_entry =
+            |entry: fuse_backend_rs::api::filesystem::DirEntry| -> std::io::Result<usize> {
+                // entry.type_ is already a d_type value (DT_DIR=4), not a mode.
+                entries.push(DirEntry::new(
+                    entry.ino,
+                    entry.offset,
+                    entry.name.to_vec(),
+                    entry.type_ as u8,
+                ));
+                Ok(1)
+            };
+        let read = self.inner.readdir(
+            &ctx,
+            ino,
+            handle,
+            READDIR_CHUNK_SIZE,
+            host_offset,
+            &mut add_entry,
+        );
+        if temporary {
+            let _ = self.inner.releasedir(&ctx, ino, 0, handle);
         }
+        if let Err(e) = read {
+            tracing::error!(target: "passthrough", ino, fh, error = ?e, "readdir failed");
+            return VolumeResponse::error(e.raw_os_error().unwrap_or(libc::EIO));
+        }
+
+        tracing::debug!(target: "passthrough", ino, offset, count = entries.len(), "readdir succeeded");
+        VolumeResponse::DirEntries { entries }
     }
 
     fn mkdir(
@@ -1638,51 +1618,28 @@ impl FilesystemHandler for PassthroughFs {
 
         let mut entries = Vec::new();
 
-        // Iterate until the backend returns no new entries. See the note in
-        // readdir() for why we ignore the incoming offset.
-        let mut next_offset = 0u64;
-        loop {
-            let start_len = entries.len();
-            let mut last_offset = next_offset;
-
-            // Delegate to fuse-backend-rs readdirplus which handles everything
-            // including . and .. entries and does lookups for full attributes
-            let mut add_entry = |dir_entry: fuse_backend_rs::api::filesystem::DirEntry,
-                                 entry: Entry|
-             -> std::io::Result<usize> {
-                entries.push((dir_entry.name.to_vec(), entry));
-                last_offset = dir_entry.offset;
-                Ok(1)
-            };
-
-            if let Err(e) = self.inner.readdirplus(
-                &ctx,
-                ino,
-                fh,
-                READDIR_CHUNK_SIZE,
-                next_offset,
-                &mut add_entry,
-            ) {
-                tracing::error!(target: "passthrough", error = ?e, "readdirplus failed");
-                return VolumeResponse::error(e.raw_os_error().unwrap_or(libc::EIO));
-            }
-
-            if entries.len() == start_len {
-                break;
-            }
-
-            if last_offset <= next_offset {
-                break;
-            }
-
-            next_offset = last_offset;
+        // One chunk of the host directory from `offset`, a host cookie (`d_off`) this server
+        // handed out or 0, as in readdir(). fuse-backend-rs leaves out "." and ".." here and looks
+        // each entry up for its attributes.
+        let mut add_entry = |dir_entry: fuse_backend_rs::api::filesystem::DirEntry,
+                             entry: Entry|
+         -> std::io::Result<usize> {
+            entries.push((dir_entry.name.to_vec(), dir_entry.offset, entry));
+            Ok(1)
+        };
+        if let Err(e) =
+            self.inner
+                .readdirplus(&ctx, ino, fh, READDIR_CHUNK_SIZE, offset, &mut add_entry)
+        {
+            tracing::error!(target: "passthrough", error = ?e, "readdirplus failed");
+            return VolumeResponse::error(e.raw_os_error().unwrap_or(libc::EIO));
         }
 
         // The kernel drops a dentry, and every mount on it, when READDIRPLUS names another inode
         // for it, as a lookup does (`fuse_direntplus_link`), so a listing keeps mount points too.
         let entries = entries
             .into_iter()
-            .filter_map(|(name, entry)| {
+            .filter_map(|(name, offset, entry)| {
                 let entry = if name == b"." || name == b".." {
                     entry
                 } else {
@@ -1693,6 +1650,7 @@ impl FilesystemHandler for PassthroughFs {
                 };
                 Some(DirEntryPlus {
                     ino: entry.inode,
+                    offset,
                     attr: Self::entry_to_attr(&entry),
                     generation: entry.generation,
                     name,
@@ -2933,9 +2891,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fs = PassthroughFs::for_volume(dir.path(), false);
 
-        // Choose enough entries with long names to exceed a single READDIR chunk.
-        // Linux filename limit is 255 bytes, so use 200-char suffix (entry-NNN- is ~10 chars).
-        let file_count = 200usize;
+        // Choose enough entries with long names to exceed a single READDIR chunk (64 KiB of
+        // getdents64 records of about 232 bytes each).
+        let file_count = 400usize;
         let suffix = "y".repeat(200);
         for i in 0..file_count {
             let name = format!("entry-{i:03}-{suffix}");
@@ -2945,16 +2903,35 @@ mod tests {
         let uid = nix::unistd::Uid::effective().as_raw();
         let gid = nix::unistd::Gid::effective().as_raw();
 
-        let resp = fs.readdir(1, 0, uid, gid, 0);
-        let entries = match resp {
-            VolumeResponse::DirEntries { entries } => entries,
-            other => panic!("unexpected response: {:?}", other),
+        // Each call returns one chunk; read on from the last entry's offset, as the kernel does.
+        let handle = match fs.opendir(1, libc::O_RDONLY as u32, uid, gid, 0) {
+            VolumeResponse::Openeddir { fh } => fh,
+            other => panic!("opendir: {other:?}"),
         };
-
-        // Ignore the leading . and .. entries and ensure we saw every file we created.
+        let mut entries = Vec::new();
+        let mut calls = 0;
+        let mut offset = 0;
+        loop {
+            let batch = match fs.readdir(1, handle, offset, uid, gid, 0) {
+                VolumeResponse::DirEntries { entries } => entries,
+                other => panic!("unexpected response: {:?}", other),
+            };
+            let Some(last) = batch.last() else { break };
+            offset = last.offset;
+            calls += 1;
+            entries.extend(batch);
+        }
+        fs.releasedir(1, handle);
         assert!(
-            entries.len() >= file_count,
-            "expected at least {} entries, got {}",
+            calls > 1,
+            "the listing fit one chunk; the test needs more than one"
+        );
+
+        // Every file once, with the leading . and .. entries.
+        assert_eq!(
+            entries.len(),
+            file_count + 2,
+            "expected {} files with . and .., got {} entries",
             file_count,
             entries.len()
         );
@@ -3001,7 +2978,7 @@ mod tests {
         // Each readdir of the child resolves ".." (the parent) internally.
         // Those internal lookups must not leave extra references behind.
         for _ in 0..10 {
-            let resp = fs.readdir(child_ino, 0, uid, gid, 0);
+            let resp = fs.readdir(child_ino, 0, 0, uid, gid, 0);
             let entries = match resp {
                 VolumeResponse::DirEntries { entries } => entries,
                 other => panic!("readdir failed: {:?}", other),

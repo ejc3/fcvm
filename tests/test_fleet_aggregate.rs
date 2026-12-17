@@ -2,6 +2,11 @@
 //! no ffmpeg is needed): fake renderers stream tiles with crop margins, the aggregator
 //! joins them at one `t`, and a viewer checks every pixel of the region.
 
+// The library's `cfg(test)` module, by path: an address that refuses while the test holds
+// it, and a port for a program that binds it itself.
+#[path = "../src/test_ports.rs"]
+mod test_ports;
+
 use axum::extract::ws::{Message as AxMessage, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
@@ -231,7 +236,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
     let s2 = shared.clone();
     tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     let h: serde_json::Value = match next_msg(&mut ws).await {
@@ -328,7 +333,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
     }
 
     // A viewer joining later starts with the header and a keyframe.
-    let (mut late, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut late, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     assert!(matches!(next_msg(&mut late).await, Message::Text(_)));
@@ -340,7 +345,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
         "a joining viewer starts at a keyframe"
     );
 
-    let stats: serde_json::Value = reqwest::get(format!("http://{addr}/stats"))
+    let stats: serde_json::Value = fcvm::tls_provider::get(format!("http://{addr}/stats"))
         .await
         .unwrap()
         .json()
@@ -391,7 +396,7 @@ async fn a_region_with_no_tiles_streams_black() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router(shared)).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     let h: serde_json::Value = match next_msg(&mut ws).await {
@@ -492,7 +497,7 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
     let addr = l.local_addr().unwrap();
     let s2 = shared.clone();
     tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     let header = |m: Message| -> serde_json::Value {
@@ -659,7 +664,7 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
     let addr = l.local_addr().unwrap();
     let s2 = shared.clone();
     tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     assert!(matches!(next_msg(&mut ws).await, Message::Text(_)));
@@ -698,6 +703,209 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
     cancel.cancel();
 }
 
+/// A renderer across a re-tile (fleet/PROTOCOL.md, "Layout generations"): it reads a height
+/// under the rectangle it draws at that moment, and at frame `k` moves to its new rectangle
+/// keeping the whole image as tall as it was.
+#[derive(Clone)]
+struct MovingTile {
+    from: Rect,
+    to: Rect,
+    k: i64,
+    id_u: u8,
+    epoch: u64,
+    /// The newest header sent on each stream, in the order the streams were opened.
+    sent: Arc<Mutex<Vec<Option<Header>>>>,
+}
+
+impl MovingTile {
+    fn header(&self, rect: Rect, h: u32) -> Header {
+        let full_height = (h as f64 / rect.h).round() as u32;
+        let full_width = (full_height as f64 * 16.0 / 9.0).round() as u32;
+        Header {
+            codec: "raw".into(),
+            width: ((rect.w * full_width as f64).round() as u32 + 1) & !1,
+            height: h,
+            full_width,
+            full_height,
+            x0: (rect.x * full_width as f64).round() as u32,
+            y0: (rect.y * full_height as f64).round() as u32,
+            fps: FPS,
+            crop: Crop::default(),
+        }
+    }
+}
+
+async fn moving_tile_ws(
+    ws: WebSocketUpgrade,
+    Query(q): Query<HashMap<String, String>>,
+    State(t): State<MovingTile>,
+) -> impl IntoResponse {
+    let h: u32 = q["h"].parse().unwrap();
+    ws.on_upgrade(move |s| serve_moving_tile(s, t, h))
+}
+
+async fn serve_moving_tile(s: WebSocket, t: MovingTile, mut h: u32) {
+    let (mut tx, mut rx) = s.split();
+    let mut k = ((now_ms() - t.epoch) as f64 * FPS as f64 / 1000.0).ceil() as i64;
+    let mut moved = k >= t.k;
+    let mut shown: Option<Header> = None;
+    let stream = {
+        let mut sent = t.sent.lock().unwrap();
+        sent.push(None);
+        sent.len() - 1
+    };
+    loop {
+        let due = t.epoch as f64 + k as f64 * 1000.0 / FPS as f64;
+        let wait = Duration::from_micros(((due - now_ms() as f64).max(0.0) * 1000.0) as u64);
+        let slot = tokio::time::sleep(wait);
+        tokio::pin!(slot);
+        loop {
+            tokio::select! {
+                m = rx.next() => match m {
+                    Some(Ok(AxMessage::Text(m))) => {
+                        let m: serde_json::Value = serde_json::from_str(&m).unwrap();
+                        h = m["h"].as_u64().unwrap() as u32;
+                    }
+                    Some(Ok(_)) => {}
+                    _ => return,
+                },
+                () = &mut slot => break,
+            }
+        }
+        if k >= t.k && !moved {
+            moved = true;
+            let full = t.header(t.from, h).full_height;
+            h = ((full as f64 * t.to.h).round() as u32 + 1) & !1;
+        }
+        let header = t.header(if moved { t.to } else { t.from }, h);
+        if shown.as_ref() != Some(&header) {
+            let text = serde_json::to_string(&header).unwrap();
+            if tx.send(AxMessage::Text(text.into())).await.is_err() {
+                return;
+            }
+            t.sent.lock().unwrap()[stream] = Some(header.clone());
+            shown = Some(header.clone());
+        }
+        let f = Frame {
+            key: true,
+            width: header.width as u16,
+            height: header.height as u16,
+            t: k as f64 / FPS as f64,
+            number: k as u32,
+            au: tile_picture(&header, t.id_u, k).data,
+        };
+        if tx.send(AxMessage::Binary(f.encode().into())).await.is_err() {
+            return;
+        }
+        k += 1;
+    }
+}
+
+/// A new layout's streams are opened while the renderers still draw the old one, so the
+/// height in the URL is read under the old rectangle. Each stream still ends at its tile's
+/// size in the region's image, and the new composite has every tile over its whole cell from
+/// its first frame, whether its rectangle grew or shrank.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_tile_leaves_every_tile_at_the_size_of_its_cell() {
+    let epoch = now_ms() - 10_000;
+    let f = ((now_ms() - epoch) as f64 * FPS as f64 / 1000.0) as i64 + 45;
+    let rect = |y: f64, h: f64| Rect {
+        x: 0.0,
+        y,
+        w: 0.5,
+        h,
+    };
+    let (top, bottom) = (rect(0.0, 0.5), rect(0.5, 0.5));
+    let mut tiles = Vec::new();
+    let mut sent = Vec::new();
+    for (id, from, to, id_u) in [
+        ("slot-a", rect(0.0, 1.0 / 3.0), top, 60),
+        ("slot-b", rect(1.0 / 3.0, 2.0 / 3.0), bottom, 90),
+    ] {
+        let t = MovingTile {
+            from,
+            to,
+            k: f,
+            id_u,
+            epoch,
+            sent: Arc::default(),
+        };
+        sent.push(t.sent.clone());
+        let app = Router::new()
+            .route("/frames", get(moving_tile_ws))
+            .with_state(t);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        tiles.push((id, from, to, format!("ws://{a}/frames")));
+    }
+    let layout = |generation: u64, from_frame: i64, new: bool| Layout {
+        epoch_unix_ms: epoch,
+        image_aspect: 16.0 / 9.0,
+        region: rect(0.0, 1.0),
+        tiles: tiles
+            .iter()
+            .map(|(id, from, to, url)| TileSpec {
+                id: (*id).into(),
+                rect: if new { *to } else { *from },
+                url: Some(url.clone()),
+            })
+            .collect(),
+        generation,
+        from_frame,
+        admit_keys: Vec::new(),
+    };
+    let shared = Shared::new();
+    shared.set_layout(layout(1, 0, false));
+    let cancel = CancellationToken::new();
+    let opts = Options {
+        image_height: 72,
+        encode: EncodeParams {
+            keyint: 15,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    tokio::spawn(run(shared.clone(), Arc::new(Raw), opts, cancel.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let s2 = shared.clone();
+    tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
+        .await
+        .unwrap();
+    assert!(matches!(next_msg(&mut ws).await, Message::Text(_)));
+    shared.set_layout(layout(2, f, true));
+    while let Message::Binary(_) = next_msg(&mut ws).await {}
+    for n in 0..30 {
+        let Message::Binary(bytes) = next_msg(&mut ws).await else {
+            panic!("a frame of the new composite")
+        };
+        let pic = Picture {
+            width: 64,
+            height: 72,
+            data: Frame::parse(&bytes).unwrap().au,
+        };
+        for y in 0..72 {
+            for x in 0..64 {
+                let want = if y < 36 { 60 } else { 90 };
+                assert_eq!(pic.get(x, y)[1], want, "frame {n} at ({x},{y})");
+            }
+        }
+    }
+    for (s, (id, ..)) in sent.iter().zip(&tiles) {
+        let sent = s.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{id}: a stream for each layout");
+        let h = sent[1].clone().expect("a header");
+        assert_eq!(
+            (h.width, h.height, h.full_height),
+            (64, 36, 72),
+            "{id} streams at its cell's size"
+        );
+    }
+    cancel.cancel();
+}
+
 /// A self-signed certificate for `name`, as the agent's `tls.json` holds it, and the
 /// certificate alone (PEM) for a client to trust.
 fn cert_file(name: &str) -> (String, String) {
@@ -713,17 +921,17 @@ fn trusting(pem: &str) -> Arc<rustls::ClientConfig> {
         roots.add(c.unwrap()).unwrap();
     }
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(fcvm::tls_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     )
 }
 
-/// Open `/frames` at `addr` over TLS as `wss://<name>/frames`, trusting only `pem`.
+/// Open `/frames` at `addr` over TLS as `wss://<name>/frames`, trusting only `pem`. It
+/// passes its own connector, so it calls tokio-tungstenite directly.
+#[allow(clippy::disallowed_methods)]
 async fn open_wss(addr: std::net::SocketAddr, name: &str, pem: &str) -> anyhow::Result<Ws> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
     let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
@@ -792,10 +1000,9 @@ async fn the_public_listener_serves_frames_with_tls_and_no_control_routes() {
     assert!(matches!(next_msg(&mut ws).await, Message::Binary(_)));
 
     let http = |pem: &str| {
-        reqwest::Client::builder()
+        fcvm::tls_provider::client_builder()
             .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+            .tls_certs_only([reqwest::Certificate::from_pem(pem.as_bytes()).unwrap()])
             .resolve(NAME, addr)
             .no_proxy()
             .build()
@@ -838,11 +1045,8 @@ async fn the_public_listener_serves_frames_with_tls_and_no_control_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
     use fcvm::fleet::aggregate::child::{supervise_with, Supervision};
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let listen = format!("127.0.0.1:{port}");
+    let (_held, listen) = test_ports::reserved_port();
+    let listen = listen.to_string();
     let (tx, rx) = tokio::sync::watch::channel(None::<Layout>);
     let argv = vec![
         env!("CARGO_BIN_EXE_fcvm").to_string(),
@@ -863,7 +1067,10 @@ async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
             only_with_layout: true,
         },
     ));
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = fcvm::tls_provider::client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let healthy = |http: reqwest::Client, listen: String| async move {
         http.get(format!("http://{listen}/healthz"))
             .timeout(Duration::from_millis(500))
@@ -971,10 +1178,7 @@ async fn the_push_child_dies_with_its_aggregator() {
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let (_held, listen) = test_ports::reserved_port();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
     cmd.args([
         "fleet",
@@ -984,7 +1188,7 @@ async fn the_push_child_dies_with_its_aggregator() {
         "--image-height",
         "36",
     ])
-    .args(["--listen", &format!("127.0.0.1:{port}")])
+    .args(["--listen", &listen.to_string()])
     .arg("--ffmpeg")
     .arg(&fake)
     .args(["--push-url-env", "TEST_PUSH_URL"])
@@ -1132,7 +1336,7 @@ async fn with_admission_keys_frames_need_a_direct_token_and_tiles_get_one() {
             Some(r#"{"h":540}"#.to_string()),
         ),
     ] {
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(&url).await.unwrap();
         if let Some(m) = &msg {
             ws.send(Message::Text(m.clone().into())).await.unwrap();
         }
@@ -1143,7 +1347,7 @@ async fn with_admission_keys_frames_need_a_direct_token_and_tiles_get_one() {
             other => panic!("{url} {msg:?}: not closed with 1008: {other:?}"),
         }
     }
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     ws.send(Message::Text(first(Some(good)).unwrap().into()))
@@ -1275,7 +1479,7 @@ async fn the_public_listener_serves_nothing_before_the_first_layout() {
         _ => false,
     };
     assert!(refused(
-        tokio_tungstenite::connect_async(format!("ws://{addr}/frames")).await
+        fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames")).await
     ));
     let whole = Rect {
         x: 0.0,
@@ -1293,7 +1497,7 @@ async fn the_public_listener_serves_nothing_before_the_first_layout() {
         admit_keys: Vec::new(),
     });
     assert!(
-        tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+        fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
             .await
             .is_ok()
     );
@@ -1333,7 +1537,7 @@ async fn the_public_listener_streams_once_per_viewer_and_up_to_its_cap() {
         addr
     };
     async fn open(addr: std::net::SocketAddr, token: Option<String>) -> Ws {
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
             .await
             .unwrap();
         if let Some(t) = token {

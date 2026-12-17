@@ -601,8 +601,8 @@ def reduce_net_trace(events: list, load_ts, drain_ms: float) -> dict:
 
 
 def parse_viewport(text):
-    """(width, height) of a WIDTHxHEIGHT value, None for an empty one or None."""
-    if text is None or text == "":
+    """(width, height) of a WIDTHxHEIGHT value, None for an empty one, None, False or 0."""
+    if text is None or text is False or text == "" or (not isinstance(text, str) and text == 0):
         return None
     if not isinstance(text, str) or not text.isascii():
         raise ValueError(f"--viewport wants WIDTHxHEIGHT, got {text!r}")

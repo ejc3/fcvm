@@ -285,26 +285,18 @@ async fn test_diff_snapshot_cache_hit_fast() -> Result<()> {
 ///
 /// When a user creates a snapshot from a VM that was cloned from another snapshot,
 /// the new snapshot should use the source snapshot as its parent (creating a Diff).
-/// A test VM's disk has few extents, so the clone got it as a reflink and the
-/// snapshot reflinks it again.
+/// The clone starts while a snapshot create is held in flight, so on a btrfs store it
+/// reflinks its small disk into a plain directory (or takes a subvolume snapshot of the
+/// first snapshot's disk directory when every reflink slot is held), and the second
+/// snapshot reflinks the disks (or takes the subvolume whole).
 #[tokio::test]
 async fn test_user_snapshot_from_clone_uses_parent() -> Result<()> {
-    user_snapshot_from_clone_uses_parent("user-parent", false).await
+    user_snapshot_from_clone_uses_parent("user-parent").await
 }
 
-/// The same with `FCVM_REFLINK_MAX_EXTENTS=0`: the clone's disk directory is a subvolume
-/// snapshot of the first snapshot's, and the second snapshot takes it whole as a
-/// subvolume snapshot.
-#[tokio::test]
-async fn test_user_snapshot_from_a_clone_with_subvolume_disks_uses_parent() -> Result<()> {
-    // nextest runs each test in a process of its own; the fcvm processes it starts inherit this
-    std::env::set_var(fcvm::storage::disk::REFLINK_MAX_EXTENTS_ENV, "0");
-    user_snapshot_from_clone_uses_parent("user-parent-sv", true).await
-}
-
-/// A snapshot of a clone diffs against the clone's snapshot. `subvolume_disks`: the clone's
-/// disks are a subvolume snapshot (else reflinks), which the second snapshot takes whole.
-async fn user_snapshot_from_clone_uses_parent(prefix: &str, subvolume_disks: bool) -> Result<()> {
+/// A snapshot of a clone diffs against the clone's snapshot, and takes the clone's disk
+/// subvolume whole.
+async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
     println!("\nDiff Snapshot: User Snapshot from Clone");
     println!("========================================");
 
@@ -360,6 +352,12 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str, subvolume_disks: boo
 
     // Step 3: Clone from snapshot
     println!("\nStep 3: Creating clone from snapshot...");
+    // A snapshot create is in flight on the store while the clone starts (another test's, in
+    // CI; held here so that every run takes that path): the clone reflinks its disk into a
+    // plain directory (#2338), unless every reflink slot is held, and the second snapshot then
+    // reflinks the disks into a disk subvolume of its own (#2311).
+    let create_in_flight = fcvm::storage::creates_in_flight::mark_create_in_flight(&snapshot_dir())
+        .context("marking a snapshot create in flight")?;
     let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
         &[
             "snapshot",
@@ -376,6 +374,7 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str, subvolume_disks: boo
 
     println!("  Waiting for clone to become healthy...");
     common::poll_health_by_pid(clone_pid, 120).await?;
+    drop(create_in_flight);
     let clone_state = fcvm::state::StateManager::new(fcvm::paths::state_dir())
         .load_state_by_pid(clone_pid)
         .await
@@ -439,18 +438,15 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str, subvolume_disks: boo
             stderr.contains("staged as a subvolume snapshot of the parent"),
             "the diff was not staged from the parent's subvolume:\n{stderr}"
         );
-        // A clone whose disk directory is a subvolume snapshot of the first snapshot's disk/
-        // has it taken whole by the second snapshot; a clone of a small disk got reflinks,
-        // and the second snapshot reflinks them.
+        // A clone whose disk directory is a subvolume (it took the subvolume snapshot) has it
+        // taken whole by the second snapshot; one that reflinked while the create ran has a
+        // plain directory, whose disks the second snapshot reflinks.
+        let clone_disks = fcvm::paths::vm_disk_dir(&clone_state.vm_id).join("disks");
         assert_eq!(
             stderr.contains("snapshotted the VM's disk subvolume"),
-            subvolume_disks,
-            "the clone's disks were {} as a subvolume snapshot:\n{stderr}",
-            if subvolume_disks {
-                "not taken"
-            } else {
-                "taken"
-            }
+            fcvm::storage::disk::is_btrfs_subvolume(&clone_disks),
+            "the second snapshot did not take the clone's disks the way its disk directory {} allows:\n{stderr}",
+            clone_disks.display()
         );
         let snapshot2_dir = snapshot_dir().join(&snapshot2_name);
         assert!(
@@ -1578,12 +1574,11 @@ async fn test_snapshot_restore_survives_ancestor_dir_cleanup() -> Result<()> {
     // Same base resolution as snapshot_dir(): FCVM_DATA_DIR, falling back to
     // fcvm's config default (/mnt/fcvm-btrfs) — NOT the Makefile's per-suite
     // override, which only exists when FCVM_DATA_DIR is exported anyway.
-    let vm_disks = std::env::var("FCVM_DATA_DIR")
+    let data_dir = std::env::var("FCVM_DATA_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/mnt/fcvm-btrfs"))
-        .join("vm-disks");
+        .unwrap_or_else(|_| std::path::PathBuf::from("/mnt/fcvm-btrfs"));
     for id in [&vm_id_a, &vm_id_b] {
-        let dir = vm_disks.join(id);
+        let dir = fcvm::paths::vm_disk_dir_under(&data_dir, id);
         // Normal cleanup removes it within a few seconds of SIGTERM.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while dir.exists() && std::time::Instant::now() < deadline {

@@ -171,6 +171,12 @@ struct S2Port {
 /// from rootfs-config.toml, so the harness runs the patch the build applies,
 /// against excerpts of the release the build compiles.
 fn s2_ports() -> Vec<S2Port> {
+    nested_arm64_ports("nv2-targeted-shadow-s2-unmap.patch", "nv2-s2-tracking")
+}
+
+/// The arm64 nested guest kernel and its host kernel, each with `patch` from its own
+/// `patches_dir` and the fixture `tests/fixtures/<fixture>-<major>.<minor>` of its release.
+fn nested_arm64_ports(patch: &str, fixture: &str) -> Vec<S2Port> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let config: toml::Value = toml::from_str(
         &fs::read_to_string(root.join("rootfs-config.toml")).expect("read rootfs-config.toml"),
@@ -196,10 +202,8 @@ fn s2_ports() -> Vec<S2Port> {
         let series = release.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
         S2Port {
             table,
-            patch: root
-                .join(patches_dir)
-                .join("nv2-targeted-shadow-s2-unmap.patch"),
-            fixture: root.join(format!("tests/fixtures/nv2-s2-tracking-{series}")),
+            patch: root.join(patches_dir).join(patch),
+            fixture: root.join(format!("tests/fixtures/{fixture}-{series}")),
             release,
         }
     })
@@ -421,10 +425,219 @@ fn run_s2_tracking_harness(port: &S2Port) -> Vec<String> {
     failures
 }
 
+/// The kernel files `nv-treat-s1ptw-permission-faults-specially.patch` changes or calls into,
+/// excerpted in `tests/fixtures/nv-s1ptw-perm-<major>.<minor>`.
+const S1PTW_FILES: [&str; 4] = [
+    "arch/arm64/kvm/nested.c",
+    "arch/arm64/include/asm/kvm_emulate.h",
+    "arch/arm64/include/asm/kvm_nested.h",
+    "arch/arm64/include/asm/esr.h",
+];
+
+const S1PTW_PATCH: &str = "nv-treat-s1ptw-permission-faults-specially.patch";
+
+#[test]
+fn the_s1ptw_fixture_is_cut_from_the_pinned_arm64_kernels() {
+    for port in nested_arm64_ports(S1PTW_PATCH, "nv-s1ptw-perm") {
+        for file in S1PTW_FILES {
+            let text = fs::read_to_string(port.fixture.join(file)).unwrap_or_else(|e| {
+                panic!(
+                    "[{}] pins Linux {}, and {} has no {file} excerpt: {e}",
+                    port.table,
+                    port.release,
+                    port.fixture.display()
+                )
+            });
+            assert!(
+                text.contains(&format!("Linux v{} {file}", port.release)),
+                "{}/{file} is not cut from Linux {}, which [{}] pins. Cut the same line ranges \
+                 again from that release and record its SHA-256 in the header.",
+                port.fixture.display(),
+                port.release,
+                port.table
+            );
+        }
+    }
+}
+
+/// Run each pinned arm64 kernel's `kvm_s2_handle_perm_fault()`, with its own
+/// `nv-treat-s1ptw-permission-faults-specially.patch` applied to the excerpts in
+/// `tests/fixtures/nv-s1ptw-perm-<series>`, in a C harness that decides one stage-2
+/// permission fault of a nested guest per row (fcvm #2476).
+///
+/// A permission fault on L2's stage-1 walk (ESR_EL2.S1PTW) is on the page holding L2's
+/// descriptors, so L1's read and write permissions for that page decide whether L1 gets
+/// it. Without the patch an instruction abort with S1PTW set is checked against L1's
+/// exec permission instead: on a descriptor page L1 maps R|X the host keeps the fault,
+/// relaxes its shadow entry to R|X, which changes nothing, and L2 faults again (ESR
+/// 0x8200008f, about 950k host exits per second on an m7g.metal host). The harness
+/// fails on three rows without the patch; the other rows pin the instruction aborts
+/// without S1PTW and the data aborts, which the patch leaves as they were.
+#[test]
+fn an_s1ptw_permission_fault_goes_to_the_guest_hypervisor_when_its_stage_2_forbids_the_walk() {
+    let mut failures = Vec::new();
+    let mut ports = nested_arm64_ports(S1PTW_PATCH, "nv-s1ptw-perm");
+    // The host's patch is a link to the guest's: run each patch text and fixture once.
+    ports.dedup_by(|a, b| {
+        a.fixture == b.fixture && fs::read(&a.patch).ok() == fs::read(&b.patch).ok()
+    });
+    for port in ports {
+        let release = port.release.as_str();
+        let temp = tempfile::tempdir().expect("create the S1PTW fixture directory");
+        for file in S1PTW_FILES {
+            let dest = temp.path().join(file);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(port.fixture.join(file), &dest)
+                .unwrap_or_else(|e| panic!("copy the {file} excerpt: {e}"));
+        }
+        // Without the patch, run the release's own function and fail on what it decides.
+        if port.patch.exists() {
+            let applied = Command::new("patch")
+                .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+                .arg(&port.patch)
+                .current_dir(temp.path())
+                .output()
+                .expect("run patch");
+            assert!(
+                applied.status.success(),
+                "{} does not apply to the {release} excerpts:\n{}{}",
+                port.patch.display(),
+                String::from_utf8_lossy(&applied.stdout),
+                String::from_utf8_lossy(&applied.stderr)
+            );
+        }
+        fs::copy(
+            port.fixture.join("harness.c"),
+            temp.path().join("harness.c"),
+        )
+        .unwrap();
+        let harness = SanitizedHarness::build(
+            &temp.path().join("harness.c"),
+            &["-g", "-Werror=incompatible-pointer-types"],
+            &format!("the {release} S1PTW permission fault harness"),
+        );
+        let result = harness.run(&["matrix"]);
+        if !result.status.success() {
+            failures.push(format!(
+                "[{}] Linux {release} with{} {S1PTW_PATCH}:\n{}",
+                port.table,
+                if port.patch.exists() { "" } else { "out" },
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.patch";
+
+/// Run the nested arm64 guest kernel's `kvm_vcpu_load_debug()` and
+/// `kvm_debug_set_guest_ownership()`, with its own
+/// `nv-debug-ownership-needs-debug-enabled.vm.patch` applied to the excerpt in
+/// `tests/fixtures/nv-debug-ownership-<series>`, in a C harness that loads a vCPU and
+/// then takes one trapped debug register access per row.
+///
+/// Without the patch a trapped access makes the debug registers guest-owned even with
+/// MDSCR_EL1.KDE and MDE clear. A VHE guest hypervisor reads and writes MDSCR_EL1 on
+/// every world switch, and on a host without FEAT_FGT each access traps, so every level
+/// above it switched all its debug registers on each entry and exit. On a Graviton4 host
+/// L4 did not come up within 54 minutes of L3 starting it; with the patch
+/// `test_nested_l4` passed in 1227 and 1424 s. The harness fails on two rows without the
+/// patch; the others pin the load-time rule, the hand-over when the trapped write itself
+/// enables debug, and host ownership, which it leaves as they were. Only the guest kernel
+/// carries the patch: the host's patch set does not.
+#[test]
+fn a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled() {
+    let port = nested_arm64_ports(DEBUG_OWNERSHIP_PATCH, "nv-debug-ownership")
+        .into_iter()
+        .find(|p| p.table == "kernel_profiles.nested.arm64")
+        .expect("the nested arm64 guest kernel is a port");
+    let release = port.release.as_str();
+    let file = "arch/arm64/kvm/debug.c";
+    let excerpt = fs::read_to_string(port.fixture.join(file)).unwrap_or_else(|e| {
+        panic!(
+            "[{}] pins Linux {release}, and {} has no {file} excerpt: {e}",
+            port.table,
+            port.fixture.display()
+        )
+    });
+    assert!(
+        excerpt.contains(&format!("Linux v{release} {file}")),
+        "{}/{file} is not cut from Linux {release}, which [{}] pins. Cut the same line range \
+         again from that release and record its SHA-256 in the header.",
+        port.fixture.display(),
+        port.table
+    );
+    let temp = tempfile::tempdir().expect("create the debug ownership fixture directory");
+    let dest = temp.path().join(file);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, &excerpt).unwrap();
+    // Without the patch, run the release's own functions and fail on what they decide.
+    if port.patch.exists() {
+        let applied = Command::new("patch")
+            .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+            .arg(&port.patch)
+            .current_dir(temp.path())
+            .output()
+            .expect("run patch");
+        assert!(
+            applied.status.success(),
+            "{} does not apply to the {release} excerpt:\n{}{}",
+            port.patch.display(),
+            String::from_utf8_lossy(&applied.stdout),
+            String::from_utf8_lossy(&applied.stderr)
+        );
+    }
+    fs::copy(
+        port.fixture.join("harness.c"),
+        temp.path().join("harness.c"),
+    )
+    .unwrap();
+    let harness = SanitizedHarness::build(
+        &temp.path().join("harness.c"),
+        &["-g", "-Werror=incompatible-pointer-types"],
+        &format!("the {release} debug ownership harness"),
+    );
+    let result = harness.run(&["matrix"]);
+    assert!(
+        result.status.success(),
+        "Linux {release} with{} {DEBUG_OWNERSHIP_PATCH}:\n{}",
+        if port.patch.exists() { "" } else { "out" },
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 /// Committing the whole kernel tree leaves tens of thousands of loose objects, so
 /// git starts `gc --auto` in the background after the commit. `validate` then
 /// removes its work directory while that gc still writes into `.git`, and the
 /// removal fails with "Directory not empty", failing every validate run.
+/// `arm64.nv2` must tell a nested guest it has NV2 and nothing more.
+///
+/// ID_AA64MMFR4_EL1.NV_frac is 0 NV_NV2, 1 NV2_ONLY, 2 NV2P1, 3 NV3
+/// (arch/arm64/tools/sysreg, Linux 7.3.3). The alias set 2 until 2026-11-28, so every
+/// nested guest believed in FEAT_NV2p1 on hardware without it, and in L2 the kernel and
+/// user space then read counters 9 to 73 s apart
+/// (`test_nested_l2_user_space_reads_the_kernels_counter` is the runtime side).
+#[test]
+fn the_nv2_boot_parameter_claims_nv2_only() {
+    let patch = include_str!("../kernel/patches-arm64/mmfr4-override.vm.patch");
+    let aliases: Vec<&str> = patch
+        .lines()
+        .filter(|line| line.starts_with('+') && line.contains("\"arm64.nv2\""))
+        .collect();
+    assert_eq!(
+        aliases.len(),
+        1,
+        "the patch adds the arm64.nv2 alias once: {aliases:?}"
+    );
+    assert!(
+        aliases[0].contains("\"id_aa64mmfr4.nv_frac=1\""),
+        "arm64.nv2 must set ID_AA64MMFR4_EL1.NV_frac to 1 (NV2_ONLY); 2 is NV2P1 and 3 is NV3, \
+         features the CPUs fcvm runs on do not have: {}",
+        aliases[0]
+    );
+}
+
 #[test]
 fn the_kernel_source_repository_runs_no_background_gc() {
     let script = fs::read_to_string(
@@ -766,6 +979,112 @@ impl KernelPatchFixture {
     }
 }
 
+impl KernelPatchFixture {
+    /// `validate nested.host_kernel` with `workdir` as KERNEL_PATCH_WORKDIR, run from `cwd`.
+    /// A `curl` ahead of the real one on PATH stands in for the download: it writes the
+    /// fixture's release 9.9.9 source to the tarball the script asked for.
+    fn validate(&self, workdir: &std::ffi::OsStr, cwd: &Path) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.root.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("curl"),
+            "#!/bin/sh\n\
+             # kernel-patch.sh runs: curl -fL -o <tarball> <url>\n\
+             while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+             exec tar -cf \"$out\" -C \"$KERNEL_SOURCE_PARENT\" --exclude=.git linux-9.9.9\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new("bash")
+            .arg(self.root.path().join("scripts/kernel-patch.sh"))
+            .args(["validate", "nested.host_kernel"])
+            .current_dir(cwd)
+            .env("PATH", path)
+            .env("KERNEL_SOURCE_PARENT", self.work.path())
+            .env("KERNEL_PATCH_ARCH", "aarch64")
+            .env("KERNEL_PATCH_WORKDIR", workdir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run kernel-patch.sh validate")
+    }
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// KERNEL_PATCH_WORKDIR names the directory `validate` works under. `validate` removed
+/// the directory itself when it finished, so one that held anything else lost it: here,
+/// the source tree an `edit` left there and a file beside it.
+#[test]
+fn validate_removes_only_the_directory_it_made() {
+    let fixture = KernelPatchFixture::new();
+    let work = fixture.work.path();
+    fs::write(work.join("keep.txt"), "not validate's\n").unwrap();
+    let before = names_in(work);
+    let source = fixture.source();
+
+    let out = fixture.validate(work.as_os_str(), fixture.root.path());
+    assert!(out.status.success(), "{}", output_text(&out));
+    assert!(
+        output_text(&out).contains("All patches valid"),
+        "validate did not reach its patches:\n{}",
+        output_text(&out)
+    );
+    assert!(
+        work.join("keep.txt").exists(),
+        "validate deleted a file it did not make:\n{}",
+        output_text(&out)
+    );
+    assert_eq!(
+        names_in(work),
+        before,
+        "what validate left in its work directory"
+    );
+    assert_eq!(
+        fixture.source(),
+        source,
+        "validate patched a tree it did not extract"
+    );
+}
+
+/// A relative KERNEL_PATCH_WORKDIR is resolved where `validate` was started. It was
+/// resolved again for the cleanup, from inside the kernel tree, so nothing was removed.
+#[test]
+fn validate_cleans_up_under_a_relative_work_directory() {
+    let fixture = KernelPatchFixture::new();
+    let here = tempfile::tempdir().expect("create the directory validate starts in");
+
+    let out = fixture.validate(std::ffi::OsStr::new("scratch"), here.path());
+    assert!(out.status.success(), "{}", output_text(&out));
+    assert!(
+        output_text(&out).contains("All patches valid"),
+        "validate did not reach its patches:\n{}",
+        output_text(&out)
+    );
+    assert_eq!(names_in(here.path()), ["scratch"]);
+    assert_eq!(
+        names_in(&here.path().join("scratch")),
+        [] as [&str; 0],
+        "validate left its work behind:\n{}",
+        output_text(&out)
+    );
+}
+
 fn output_text(out: &std::process::Output) -> String {
     format!(
         "{}{}",
@@ -1025,6 +1344,76 @@ fn quiet_vgic_exits_leave_ich_hcr_el2_programmed_without_a_host_maintenance_inte
         "Linux {release} with{} {VGIC_HCR_PATCH}:\n{}",
         if patched { "" } else { "out" },
         failures.join("\n")
+    );
+}
+
+const LOAD_HW_MMU_FILES: [&str; 2] = [
+    "arch/arm64/kvm/nested.c",
+    "arch/arm64/include/asm/kvm_mmu.h",
+];
+
+const LOAD_HW_MMU_PATCH: &str = "nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch";
+
+/// Run the arm64 host kernel's `kvm_vcpu_load_hw_mmu()` with its own
+/// `nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch` applied, in a C harness
+/// that loads a vCPU in each context holding each MMU it can hold (fcvm #2179).
+///
+/// `kvm_arch_vcpu_create()` gives a vCPU the VM's canonical stage-2 MMU, and the load keeps
+/// any MMU the vCPU holds. A vCPU that userspace restores in its nested guest's context (an
+/// L1 snapshotted while L2 runs) therefore enters L2 on L1's own stage-2. Without the patch
+/// the harness fails on that row; the others pin the shadow MMU taken after a put, the one
+/// kept across a preemption with no second reference, and the guest hypervisor's context.
+/// `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` is the runtime side.
+#[test]
+fn a_vcpu_restored_in_its_nested_guests_context_loads_a_shadow_stage_2() {
+    let (release, patch, fixture) = host_kernel_port(LOAD_HW_MMU_PATCH, "nv-load-hw-mmu");
+    let temp = tempfile::tempdir().expect("create the load_hw_mmu fixture directory");
+    for file in LOAD_HW_MMU_FILES {
+        let text = fs::read_to_string(fixture.join(file)).unwrap_or_else(|e| {
+            panic!(
+                "the arm64 host pins Linux {release}, and {} has no {file} excerpt: {e}",
+                fixture.display()
+            )
+        });
+        assert!(
+            text.contains(&format!("Linux v{release} {file}")),
+            "{}/{file} is not cut from Linux {release}, which the arm64 host kernel pins. Cut \
+             the same line range again from that release and record its SHA-256 in the header.",
+            fixture.display()
+        );
+        let dest = temp.path().join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, text).unwrap();
+    }
+    // Without the patch, run the release's own function and fail on what it loads.
+    let patched = patch.exists();
+    if patched {
+        let applied = Command::new("patch")
+            .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+            .arg(&patch)
+            .current_dir(temp.path())
+            .output()
+            .expect("run patch");
+        assert!(
+            applied.status.success(),
+            "{} does not apply to the {release} excerpts:\n{}{}",
+            patch.display(),
+            String::from_utf8_lossy(&applied.stdout),
+            String::from_utf8_lossy(&applied.stderr)
+        );
+    }
+    fs::copy(fixture.join("harness.c"), temp.path().join("harness.c")).unwrap();
+    let harness = SanitizedHarness::build(
+        &temp.path().join("harness.c"),
+        &["-g", "-I", temp.path().to_str().unwrap()],
+        &format!("the {release} load_hw_mmu harness"),
+    );
+    let result = harness.run(&["matrix"]);
+    assert!(
+        result.status.success(),
+        "Linux {release} with{} {LOAD_HW_MMU_PATCH}:\n{}",
+        if patched { "" } else { "out" },
+        String::from_utf8_lossy(&result.stderr)
     );
 }
 
@@ -1743,16 +2132,10 @@ impl SanitizedHarness {
     /// implicit declarations as errors, and `flags`.
     fn build(source: &Path, flags: &[&str], what: &str) -> Self {
         let binary = source.with_extension("");
-        let compiled = Command::new("cc")
-            .args(["-std=gnu11", "-O1", "-Werror=implicit-function-declaration"])
-            .args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
-            .arg("-no-pie")
-            .args(flags)
-            .arg("-o")
-            .arg(&binary)
-            .arg(source)
-            .output()
-            .expect("run cc");
+        let compiled = Self::cc(source, &binary, flags);
+        if !compiled.status.success() {
+            Self::require_runtimes();
+        }
         assert!(
             compiled.status.success(),
             "{what} failed to compile:\n{}",
@@ -1762,6 +2145,38 @@ impl SanitizedHarness {
             binary,
             what: what.to_owned(),
         }
+    }
+
+    fn cc(source: &Path, binary: &Path, flags: &[&str]) -> std::process::Output {
+        Command::new("cc")
+            .args(["-std=gnu11", "-O1", "-Werror=implicit-function-declaration"])
+            .args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+            .arg("-no-pie")
+            .args(flags)
+            .arg("-o")
+            .arg(binary)
+            .arg(source)
+            .output()
+            .expect("run cc")
+    }
+
+    /// Fails, naming what to install, when `cc` cannot link an empty program the way it
+    /// builds a harness. Distributions ship the sanitizer runtimes apart from the
+    /// compiler: a CentOS Stream 10 host without them failed every harness with
+    /// "/usr/bin/ld: cannot find /usr/lib64/libasan.so.8.0.0" (#2605).
+    fn require_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("empty.c");
+        fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        let linked = Self::cc(&source, &dir.path().join("empty"), &[]);
+        assert!(
+            linked.status.success(),
+            "cc cannot link an empty program with AddressSanitizer and \
+             UndefinedBehaviorSanitizer, which every harness here is built with: install \
+             their runtimes (dnf install libasan libubsan on Fedora, CentOS Stream and RHEL; \
+             on Debian and Ubuntu gcc's libgcc-N-dev pulls them in). cc said:\n{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -1778,7 +2193,7 @@ impl SanitizedHarness {
 /// Two harnesses here were built as PIE executables and run with randomization on, and
 /// failed Container-x64 on main (runs 43337645689 and 43437338165) with
 /// "AddressSanitizer:DEADLYSIGNAL", while the two run under `setarch -R` passed in the
-/// same jobs. Any `-fsanitize` outside `SanitizedHarness::build`, in this file or another
+/// same jobs. Any `-fsanitize` outside `SanitizedHarness::cc`, in this file or another
 /// test, is a harness built without `-no-pie`.
 #[test]
 fn every_sanitizer_harness_is_built_by_sanitized_harness() {
@@ -1803,7 +2218,7 @@ fn every_sanitizer_harness_is_built_by_sanitized_harness() {
     let this = file!().rsplit('/').next().unwrap();
     assert!(
         sites.len() == 1 && sites[0].contains(this),
-        "sanitizer flags must appear only in SanitizedHarness::build, so every harness is \
+        "sanitizer flags must appear only in SanitizedHarness::cc, so every harness is \
          linked with -no-pie; found them at:\n{}",
         sites.join("\n")
     );

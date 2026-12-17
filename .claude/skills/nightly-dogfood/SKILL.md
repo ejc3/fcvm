@@ -32,7 +32,8 @@ under "For you" in the report.
 - **Machines.** Measure only on a pbox or gpubox you launched, never on this shared box. Carry each instance id, act
   only on your own, and take each one down as soon as its results are copied back. The moment you launch one, append
   a line to `$DOGFOOD_RUN_DIR/machines`: `pbox <slot> <instance id>`, or `gpubox <instance id> <region>` for a box
-  from `fleet/tools/gpubox.sh` (the two words `up` prints). run.sh sets `GPUBOX_REGION=us-west-2`; never change it to
+  from `fleet/tools/gpubox.sh` (the two words `up` prints). run.sh sets `PBOX_OWNER` for the session and its cleanup;
+  never change it. run.sh sets `GPUBOX_REGION=us-west-2`; never change it to
   us-east-1, the staging fleet's region and quota. A GPU check counts only on the live host image: compare the image
   `up` launched with `images.us-west-2.host` in SSM `/fcvm-fleet/ami-release-copies` (us-east-1), and if they differ
   (the release's copy still pending) record the GPU checks as not checked. Launch no other kind of instance. run.sh takes down whatever is listed and still running when the session ends, so a timeout
@@ -52,7 +53,8 @@ under "For you" in the report.
 - **Spend.** At most 16 pbox instance-hours and 4 gpubox instance-hours a night, on-demand only when spot cannot give
   a quiet box. Name the total in the report.
 - **Time.** Start no new work after four and a half hours. `run.sh` stops the session at six. Work in progress stays
-  as a draft PR linked from its issue, and tomorrow's run takes it first.
+  as a draft PR linked from its issue, and tomorrow's run takes it first. Post the report before your last turn ends:
+  an agent still running then is waited for, but nothing after it is written by you.
 
 ## 0. Set up
 

@@ -11,10 +11,12 @@ use crate::tile::{Player, Tile, unix_ms};
 use azalea::pathfinder::PathfinderClientExt;
 use azalea::pathfinder::goals::XZGoal;
 use azalea::prelude::*;
+use azalea::protocol::address::ResolvedAddr;
 use azalea::protocol::packets::game::ClientboundGamePacket;
 use azalea::swarm::prelude::*;
 use azalea::{BlockPos, WalkDirection};
 use rand::{Rng, SeedableRng};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -50,11 +52,27 @@ pub async fn run(tile: Arc<Tile>) {
             },
         );
     }
-    let server = tile.cfg.server.clone();
-    b.join_delay(Duration::from_millis(100))
-        .reconnect_after(Duration::from_millis(100))
-        .start(server.as_str())
-        .await;
+    let b = b
+        .join_delay(Duration::from_millis(100))
+        .reconnect_after(Duration::from_millis(100));
+    let server = tile.cfg.server.as_str();
+    match known(server) {
+        Some(addr) => b.start(&addr).await,
+        None => b.start(server).await,
+    };
+}
+
+/// The address to join when `server` is an IP and a port, which needs no DNS.
+///
+/// Azalea asks DNS for the SRV record of any server on port 25565, one given as an IP too, before
+/// it reads the IP. With a DNS server that never answers, the bots joined 30 s after the server
+/// listened (76 s in one VM); with the address resolved here they join in 0.1 s.
+fn known(server: &str) -> Option<ResolvedAddr> {
+    let socket: SocketAddr = server.parse().ok()?;
+    Some(ResolvedAddr {
+        server: socket.into(),
+        socket,
+    })
 }
 
 async fn handle(bot: Client, event: Event, state: BotState) -> anyhow::Result<()> {
@@ -744,6 +762,16 @@ fn status_tick(tile: &Tile, bots: &[Option<Client>], now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tile's own server is joined without a DNS query: azalea sends one for port 25565 when
+    /// it is given the address as text.
+    #[test]
+    fn a_server_given_as_an_ip_needs_no_dns() {
+        let addr = known("127.0.0.1:25565").expect("an IP and a port");
+        assert_eq!(addr.socket, SocketAddr::from(([127, 0, 0, 1], 25565)));
+        assert_eq!(addr.server.to_string(), "127.0.0.1:25565");
+        assert!(known("mc.example.com:25565").is_none());
+    }
 
     /// A bot with nothing dry in reach (the map loading, a region of water, a driven bot far
     /// outside the map) looked again at the very next tick, and each look was a whole search.

@@ -69,6 +69,8 @@ prep)
   # /dev/dri nodes owned by the video and render groups, which puts additionalGids in the
   # CDI spec, a field podman 4.9's CDI parser rejects ("unresolvable CDI devices").
   printf 'options nvidia NVreg_EnableGpuFirmware=0\ninstall nvidia_drm /bin/true\ninstall nvidia_modeset /bin/true\n' > /etc/modprobe.d/fcvm-fleet-nvidia.conf
+  # The base image holds the kernels of earlier builds; they filled /boot (ejc3/aws#1315).
+  bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"
   update-initramfs -u
   rmmod nouveau 2>/dev/null || true
   d=$(mktemp -d)

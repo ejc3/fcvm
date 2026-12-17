@@ -45,6 +45,8 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 const IPPROTO_TCP: u8 = 6;
 const TCP_TIME_WAIT: u8 = 6;
+pub const TCP_CLOSE: u8 = 7;
+pub const TCP_CLOSE_WAIT: u8 = 8;
 const TCP_LISTEN: u8 = 10;
 const TCP_STATE_MAX: u8 = 12;
 const INET_DIAG_NOCOOKIE: u32 = u32::MAX;
@@ -193,8 +195,7 @@ struct FileManifestStore {
     path: PathBuf,
 }
 
-fn acquire_boundary_lock_at(path: &Path) -> Result<std::fs::File> {
-    use fs2::FileExt;
+fn acquire_boundary_lock_at(path: &Path) -> Result<crate::flock::Held> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let parent = path
@@ -214,19 +215,18 @@ fn acquire_boundary_lock_at(path: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("opening snapshot network lock {}", path.display()))?;
-    FileExt::lock_exclusive(&file)
-        .with_context(|| format!("locking snapshot network transaction {}", path.display()))?;
-    Ok(file)
+    crate::flock::exclusive(file)
+        .with_context(|| format!("locking snapshot network transaction {}", path.display()))
 }
 
-fn acquire_boundary_lock() -> Result<std::fs::File> {
+fn acquire_boundary_lock() -> Result<crate::flock::Held> {
     acquire_boundary_lock_at(Path::new(BOUNDARY_LOCK_PATH))
 }
 
 /// What a try at the boundary lock found.
 enum BoundaryLock {
     /// Nobody held it; it is held here until the file is dropped.
-    Free(#[allow(dead_code)] std::fs::File),
+    Free(#[allow(dead_code)] crate::flock::Held),
     /// A prepare, a resume or a restore is inside its boundary.
     Held,
     /// The lock could not be opened or asked. Not "held": a caller that waits for the
@@ -235,7 +235,6 @@ enum BoundaryLock {
 }
 
 fn try_boundary_lock_at(path: &Path) -> BoundaryLock {
-    use fs2::FileExt;
     use std::os::unix::fs::OpenOptionsExt;
 
     let opened = path
@@ -253,9 +252,9 @@ fn try_boundary_lock_at(path: &Path) -> BoundaryLock {
     let Ok(file) = opened else {
         return BoundaryLock::Unknown;
     };
-    match FileExt::try_lock_exclusive(&file) {
-        Ok(()) => BoundaryLock::Free(file),
-        Err(error) if error.kind() == fs2::lock_contended_error().kind() => BoundaryLock::Held,
+    match crate::flock::try_exclusive(file) {
+        Ok(Some(held)) => BoundaryLock::Free(held),
+        Ok(None) => BoundaryLock::Held,
         Err(_) => BoundaryLock::Unknown,
     }
 }
@@ -281,42 +280,139 @@ fn try_boundary_lock_at(path: &Path) -> BoundaryLock {
 struct BoundaryMarks {
     owed: PathBuf,
     restore: PathBuf,
+    cancelled: PathBuf,
 }
 
 const BOUNDARY_OWED_PATH: &str = "/run/fcvm/snapshot-boundary-owed";
 const RESTORE_UNDER_WAY_PATH: &str = "/run/fcvm/restore-under-way";
+const BOUNDARY_CANCELLED_PATH: &str = "/run/fcvm/snapshot-boundary-cancelled";
 
 impl BoundaryMarks {
     fn system() -> Self {
         Self {
             owed: PathBuf::from(BOUNDARY_OWED_PATH),
             restore: PathBuf::from(RESTORE_UNDER_WAY_PATH),
+            cancelled: PathBuf::from(BOUNDARY_CANCELLED_PATH),
         }
     }
 
     fn mark(path: &Path) -> Result<()> {
+        Self::write_mark(path, "")
+    }
+
+    fn write_mark(path: &Path, content: &str) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        std::fs::write(path, b"").with_context(|| format!("writing {}", path.display()))
+        Self::write_mark_with(path, content, |staged, content| {
+            std::fs::write(staged, content)
+        })
+    }
+
+    /// Stage the mark's new content beside it and rename it over the mark: the content
+    /// says which snapshot's the boundary is, and a write that fails must leave the mark
+    /// that was there. The staged file's name is its writer's own (process id and a
+    /// count), so two writers never stage over each other, and it is removed when the
+    /// write or the rename fails. `write` is the write of the staged file.
+    fn write_mark_with(
+        path: &Path,
+        content: &str,
+        write: impl FnOnce(&Path, &str) -> io::Result<()>,
+    ) -> Result<()> {
+        static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let staged = path.with_extension(format!(
+            "staged.{}.{}",
+            std::process::id(),
+            STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let written = write(&staged, content).and_then(|()| std::fs::rename(&staged, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        written.with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Mark a source's boundary owed, with the token of the snapshot create that closed
+    /// it (`BOUNDARY_TOKEN_KEY`), when the host gave one.
+    fn mark_owed(&self, token: Option<&str>) -> Result<()> {
+        let content = token
+            .map(|token| format!("{BOUNDARY_TOKEN_KEY}{token}\n"))
+            .unwrap_or_default();
+        Self::write_mark(&self.owed, &content)
+    }
+
+    /// The token in the `owed` mark, if the mark is there and holds one.
+    fn owed_token(&self) -> Option<String> {
+        let mark = std::fs::read_to_string(&self.owed).ok()?;
+        mark.lines()
+            .find_map(|line| line.strip_prefix(BOUNDARY_TOKEN_KEY))
+            .map(str::to_string)
+    }
+
+    /// Whether a resume that carries `token` is the resume of the boundary owed here
+    /// (#2159).
+    ///
+    /// The host gives every snapshot create a token, passes it to the prepare, which
+    /// writes it into the mark, and to every resume of that create. A resume the host
+    /// gave up on can still arrive later: its exec thread goes on connecting after the
+    /// create has returned, and a delivered one-shot can wait here for the boundary lock.
+    /// Landing between a later create's prepare and its pause, it would open the gate and
+    /// retire the manifest, and the pause would save an image with the gate open. With
+    /// the token it finds another create's mark and does nothing.
+    ///
+    /// - A mark with a token: only the resume with that token.
+    /// - A mark with none (a prepare run by hand): only a resume with none.
+    /// - No mark: nothing is owed, and a resume changes nothing a boundary relies on. The
+    ///   mark is the first thing a prepare writes, under the lock every resume runs
+    ///   under, so there is no moment with a gate or a manifest and no mark.
+    ///
+    /// The token orders resumes. It is not a secret and keeps nobody out: the one-shot
+    /// runs as root, and whatever can run it can read the mark.
+    fn resume_is_for_the_owed_boundary(&self, token: Option<&str>) -> bool {
+        !self.owed.exists() || self.owed_token().as_deref() == token
+    }
+
+    /// Record that the resume of the create with `token` ran before that create's prepare
+    /// took the boundary lock (#1941). The prepare, when it gets the lock, finds its token
+    /// here and refuses: its create has already been reopened, by the create's own reopen
+    /// after a prepare it took for failed or by the guard of a create that died, and
+    /// nobody would reopen it again. One token is kept, the latest: every create has its
+    /// own, so an older one names a create that is over.
+    fn cancel(&self, token: &str) -> Result<()> {
+        Self::write_mark(&self.cancelled, &format!("{BOUNDARY_TOKEN_KEY}{token}\n"))
+    }
+
+    /// The token of the latest resume that ran with nothing owed.
+    fn cancelled_token(&self) -> Option<String> {
+        let record = std::fs::read_to_string(&self.cancelled).ok()?;
+        record
+            .lines()
+            .find_map(|line| line.strip_prefix(BOUNDARY_TOKEN_KEY))
+            .map(str::to_string)
     }
 
     /// Write into an `owed` mark that the agent which served its prepare is gone. Only
-    /// into a mark that is there: this never makes one.
+    /// into a mark that is there, and after what it holds: this never makes one.
     fn note_agent_restarted(&self) -> Result<()> {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&self.owed)
-            .and_then(|mut mark| mark.write_all(AGENT_RESTARTED_NOTE.as_bytes()))
-            .with_context(|| format!("writing {}", self.owed.display()))
+        let mut mark = std::fs::read_to_string(&self.owed)
+            .with_context(|| format!("reading {}", self.owed.display()))?;
+        if !mark.is_empty() && !mark.ends_with('\n') {
+            mark.push('\n');
+        }
+        mark.push_str(AGENT_RESTARTED_NOTE);
+        mark.push('\n');
+        Self::write_mark(&self.owed, &mark)
     }
 
     /// Whether the agent restarted while this boundary was owed.
     fn agent_restarted(&self) -> bool {
-        std::fs::read_to_string(&self.owed).is_ok_and(|mark| mark.trim() == AGENT_RESTARTED_NOTE)
+        std::fs::read_to_string(&self.owed)
+            .is_ok_and(|mark| mark.lines().any(|line| line == AGENT_RESTARTED_NOTE))
     }
 
     fn clear(path: &Path) -> Result<()> {
@@ -340,6 +436,62 @@ impl BoundaryMarks {
 /// What an agent that starts with a source's boundary owed writes into the `owed` mark.
 const AGENT_RESTARTED_NOTE: &str = "agent-restarted";
 
+/// The line of the `owed` mark that holds the token of the snapshot create which closed
+/// the gate.
+const BOUNDARY_TOKEN_KEY: &str = "token=";
+
+/// The token a boundary one-shot was given: the value after `--boundary`. Letters, digits
+/// and `-` only, so the mark stays one line a key.
+pub fn boundary_token(args: &[String]) -> Result<Option<&str>> {
+    let Some(flag) = args.iter().position(|arg| arg == "--boundary") else {
+        return Ok(None);
+    };
+    let token = args
+        .get(flag + 1)
+        .map(String::as_str)
+        .filter(|token| {
+            !token.is_empty()
+                && token.len() <= 64
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .context("--boundary takes a token of letters, digits and '-'")?;
+    Ok(Some(token))
+}
+
+/// A resume was given the token of another snapshot create than the one whose boundary
+/// is owed here, and did nothing (#2159).
+///
+/// The refusal says which token the owed boundary has, on the stderr the host reads
+/// (`OWED_TOKEN_REPORT`): the host's state can hold another, and an operator who has to
+/// open the gate by hand cannot read the mark any other way from a guest whose restarted
+/// agent serves the resume alone. The token orders resumes and is not a secret.
+#[derive(Debug)]
+pub struct StaleResume {
+    /// The token in the `owed` mark, if it has one.
+    pub owed: Option<String>,
+}
+
+/// What precedes the owed boundary's token in a stale refusal: the token, or `none` for a
+/// mark without one. The host finds it by this text (`OWED_TOKEN_REPORT` in
+/// src/commands/common.rs).
+pub(crate) const OWED_TOKEN_REPORT: &str = "owed-boundary-token=";
+
+impl std::fmt::Display for StaleResume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refused: this resume is not the one the boundary owed in this guest is waiting \
+             for (another snapshot's token, or none where the boundary has one); nothing \
+             was changed. {OWED_TOKEN_REPORT}{}",
+            self.owed.as_deref().unwrap_or("none")
+        )
+    }
+}
+
+impl std::error::Error for StaleResume {}
+
 /// What the resume one-shot reports, on the stderr the host reads, when the agent that
 /// served the prepare died before the resume: the image the host has just taken may hold
 /// a dead or starting agent and a killed container, and the host discards it
@@ -348,12 +500,66 @@ const AGENT_RESTARTED_NOTE: &str = "agent-restarted";
 pub(crate) const AGENT_RESTARTED_REPORT: &str =
     "the agent that served this snapshot's prepare died before its resume";
 
+/// How long a restarted agent waits for the boundary lock before it gives up on its note:
+/// `NOTE_LOCK_TRIES` tries, `NOTE_LOCK_PAUSE` apart.
+const NOTE_LOCK_TRIES: u32 = 100;
+const NOTE_LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// An agent that starts and finds a source's boundary owed says so in the mark, for the
-/// resume that comes.
-pub fn note_the_agent_restarted_in_a_boundary() {
-    if let Err(error) = BoundaryMarks::system().note_agent_restarted() {
-        eprintln!("[fc-agent] WARNING: {error:#}; the host will not learn that the agent restarted in the middle of its snapshot");
+/// resume that comes. Before it opens exec, so no resume it serves misses the note.
+pub async fn note_the_agent_restarted_in_a_boundary() {
+    let noted = note_agent_restart_under_the_lock(
+        &BoundaryMarks::system(),
+        Path::new(BOUNDARY_LOCK_PATH),
+        NOTE_LOCK_TRIES,
+        NOTE_LOCK_PAUSE,
+    )
+    .await;
+    if let Err(error) = noted {
+        eprintln!(
+            "[fc-agent] WARNING: {error:#}; the host will not learn that the agent restarted \
+             in the middle of its snapshot"
+        );
     }
+}
+
+/// Write the restarted-agent note into the `owed` mark, under the boundary lock. `true`
+/// when it was written, `false` when no source's boundary is owed any more.
+///
+/// The note is a read of the mark and a write of it. Every other writer of the mark (a
+/// prepare, a resume, a restore's dispatch aside) holds the boundary lock, so without it
+/// the note could write back a mark a resume had just cleared, or put an older prepare's
+/// token over a newer one's. Under the lock, and with the mark looked at again there,
+/// it cannot.
+///
+/// Who can hold the lock when an agent starts: a one-shot that the agent before this one
+/// started. With the unit's default kill mode systemd kills it with that agent, a second
+/// before this one starts, and the kernel drops its lock, so the first try gets the lock.
+/// A unit that leaves the dead agent's children running (`KillMode=process`) lets such a
+/// one-shot outlive the restart; it is short (a prepare, or a resume's few tries), and
+/// this waits for it. A lock still held after the wait leaves the note unwritten, with a
+/// warning.
+async fn note_agent_restart_under_the_lock(
+    marks: &BoundaryMarks,
+    lock: &Path,
+    tries: u32,
+    pause: std::time::Duration,
+) -> Result<bool> {
+    for attempt in 1..=tries {
+        if let BoundaryLock::Free(_held) = try_boundary_lock_at(lock) {
+            if !marks.source_owed() {
+                return Ok(false);
+            }
+            return marks.note_agent_restarted().map(|()| true);
+        }
+        if attempt < tries {
+            tokio::time::sleep(pause).await;
+        }
+    }
+    bail!(
+        "the snapshot boundary's lock stayed held for {tries} tries, so the restarted \
+         agent's note was not written"
+    )
 }
 
 /// Whether any part of the snapshot gate is installed, in either family: a gate chain,
@@ -371,12 +577,56 @@ async fn gate_is_installed_with<R: CommandRunner>(runner: &R) -> Result<bool> {
                 command_failure(program, &args, &output)
             );
         }
-        let rules = String::from_utf8_lossy(&output.stdout);
-        if rules.contains(GATE_INPUT_CHAIN) || rules.contains(GATE_OUTPUT_CHAIN) {
+        if rules_hold_the_gate(&String::from_utf8_lossy(&output.stdout)) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether an `iptables -S` listing holds a gate chain or a jump to one: `-N <chain>`,
+/// `-A <chain>`, `-j <chain>` or `-g <chain>`. A chain's name anywhere else on a line (a
+/// rule's comment) is not the gate.
+fn rules_hold_the_gate(rules: &str) -> bool {
+    rules.lines().any(|line| {
+        let words = rule_words(line);
+        words.windows(2).any(|pair| {
+            matches!(pair[0], Some("-N" | "-A" | "-j" | "-g"))
+                && matches!(pair[1], Some(GATE_INPUT_CHAIN | GATE_OUTPUT_CHAIN))
+        })
+    })
+}
+
+/// The words of one `iptables -S` line. A word the listing wrote in double quotes (a
+/// comment of several words; `\"` and `\\` are escaped inside) is `None`: it is an
+/// argument's text and never an option or a chain's name, whatever it holds.
+fn rule_words(line: &str) -> Vec<Option<&str>> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut end = quoted.len();
+            let mut escaped = false;
+            for (at, c) in quoted.char_indices() {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => {
+                        end = at;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            words.push(None);
+            rest = quoted.get(end + 1..).unwrap_or("").trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            words.push(Some(&rest[..end]));
+            rest = rest[end..].trim_start();
+        }
+    }
+    words
 }
 
 /// How often the hold on the container's start looks at the boundary.
@@ -517,6 +767,14 @@ where
 #[derive(Debug)]
 pub struct RestoreUnderWay(&'static str);
 
+#[cfg(test)]
+impl RestoreUnderWay {
+    /// The refusal of `what` (a one-shot) in a guest whose restore is under way.
+    pub fn of(what: &'static str) -> Self {
+        Self(what)
+    }
+}
+
 impl std::fmt::Display for RestoreUnderWay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -530,6 +788,24 @@ impl std::fmt::Display for RestoreUnderWay {
 
 impl std::error::Error for RestoreUnderWay {}
 
+/// A prepare whose create's resume already ran in this guest (#1941), and that did
+/// nothing: the create took the prepare for failed or is gone, and its reopen has been
+/// and gone, so a gate this closed would stay closed.
+#[derive(Debug)]
+pub struct PrepareCancelled;
+
+impl std::fmt::Display for PrepareCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refused: this snapshot's resume already ran in this guest, so nothing would \
+             reopen a gate this prepare closed; nothing was changed"
+        )
+    }
+}
+
+impl std::error::Error for PrepareCancelled {}
+
 /// A restore's epoch was dispatched: the boundary this guest was captured behind is the
 /// restore's from here to its publication. Before anything else of the restore.
 pub fn begin_restore_boundary() -> Result<()> {
@@ -542,20 +818,105 @@ fn begin_restore_boundary_in(marks: &BoundaryMarks) -> Result<()> {
     BoundaryMarks::clear(&marks.owed)
 }
 
-/// The restore published: the guest's boundary is nobody's.
-pub fn end_restore_boundary() {
-    if let Err(error) = BoundaryMarks::clear(&BoundaryMarks::system().restore) {
-        eprintln!(
-            "[fc-agent] WARNING: {error:#}; snapshots of this clone are refused until it is \
-             removed"
-        );
-    }
+/// The restore published: the guest's boundary is nobody's. A mark that is already gone
+/// is removed; one that cannot be removed is the caller's to fail the restore on.
+pub fn end_restore_boundary() -> Result<()> {
+    end_restore_boundary_in(&BoundaryMarks::system())
+}
+
+fn end_restore_boundary_in(marks: &BoundaryMarks) -> Result<()> {
+    BoundaryMarks::clear(&marks.restore)
+        .context("removing the restore-under-way mark at publication")
+}
+
+/// Whether a restore's epoch was dispatched in this guest and has not published.
+pub fn restore_is_under_way() -> bool {
+    BoundaryMarks::system().restore_under_way()
 }
 
 /// Whether a prepare closed this guest's gate and no resume has opened it (and no restore
 /// has taken the boundary over).
 pub fn source_boundary_is_owed() -> bool {
     BoundaryMarks::system().source_owed()
+}
+
+/// Whether a source's boundary is owed with its gate still installed: what the freeze
+/// watchdog gives the host's asking time to. The mark alone does not get it. It outlives
+/// its gate when a resume was killed after it opened the gate, and the container frozen
+/// behind that open gate is thawed at the watchdog's usual deadline. A gate that cannot
+/// be read is taken for installed, as the hold on the container's start takes it; the
+/// allowance is bounded either way. Runs `iptables`, so not on a runtime worker: the
+/// watchdog is a thread of its own.
+pub fn source_gate_is_owed() -> bool {
+    source_gate_is_owed_with(&BoundaryMarks::system(), gate_is_installed_blocking)
+}
+
+fn source_gate_is_owed_with(
+    marks: &BoundaryMarks,
+    gate_is_installed: impl FnOnce() -> Result<bool>,
+) -> bool {
+    marks.source_owed() && gate_is_installed().unwrap_or(true)
+}
+
+/// How long the watchdog gives one rules listing before it kills it.
+const GATE_LISTING_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The gate's state for the freeze watchdog, from a thread: each listing is bounded
+/// twice. `-w 2` gives up on the xtables lock after two seconds, where the plain `-w` of
+/// the one-shots waits for good, and a listing that has not ended after
+/// `GATE_LISTING_LIMIT` is killed. Either is an error, which the caller takes for an
+/// installed gate.
+fn gate_is_installed_blocking() -> Result<bool> {
+    gate_is_installed_from(|program| output_within(program, &["-w", "2", "-S"], GATE_LISTING_LIMIT))
+}
+
+/// Whether either family's listing holds the gate. `listing` gives one family's rules.
+fn gate_is_installed_from(mut listing: impl FnMut(&str) -> Result<String>) -> Result<bool> {
+    for program in ["iptables", "ip6tables"] {
+        if rules_hold_the_gate(&listing(program)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Run `program` and return what it wrote to stdout, killing it when it has not ended
+/// within `limit`. An exit status other than 0 is an error.
+fn output_within(program: &str, args: &[&str], limit: std::time::Duration) -> Result<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning {program}"))?;
+    let mut stdout = child.stdout.take().context("the child has no stdout")?;
+    // Read on a thread of its own: a listing longer than the pipe holds would otherwise
+    // block the child until it is killed for it.
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waiting for the child")? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{program} {args:?} did not end within {limit:?} and was killed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if !status.success() {
+        bail!("{program} {args:?} exited with {status}");
+    }
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("reading {program}'s output panicked"))
 }
 
 /// Whether a snapshot boundary is being worked on right now: a prepare, a resume or a
@@ -684,9 +1045,9 @@ trait FirewallGate {
     /// or only INPUT after `open_egress()`.
     async fn open(&self) -> Result<()>;
     /// Restore side only: also refuse client-direction UDP while ingress is
-    /// gated (`udp_ingress_rule_args`). The snapshot side never calls this: a
-    /// snapshot must not disturb the VM it is taken from, and this rule would
-    /// answer a live client's datagram with an ICMP unreachable.
+    /// gated (`crate::nftables::UDP_GATE_TABLE`, see `IptablesGate::install_udp_gate`). The
+    /// snapshot side never calls this: a snapshot must not disturb the VM it
+    /// is taken from, and this gate would drop a live client's datagram.
     async fn gate_udp_ingress(&self) -> Result<()>;
     /// Restore side only: stop the guest's listeners completing a handshake from a SYN
     /// cookie, until `open()` publishes the clone and puts the setting back.
@@ -980,39 +1341,19 @@ struct IptablesGate<R, N: NetfilterOpener = SystemNetfilter> {
     /// What each gate operation of this transaction cost.
     timings: std::sync::Mutex<GateTimings>,
     /// What iptables writes for the gate, learned at boot (`GateTemplate`).
-    /// With it the restore verifies the gate and inserts the UDP rule over
-    /// nfnetlink; without it, with iptables.
+    /// With it the restore verifies the gate over nfnetlink; without it, with
+    /// iptables.
     template: Option<std::sync::Arc<GateTemplate>>,
     /// The kernel's SYN cookie setting, for `refuse_syn_cookies`. None leaves it alone.
     syn_cookies: Option<std::path::PathBuf>,
     /// What the setting held before `refuse_syn_cookies` wrote 0, for `open()` to put
     /// back. Guards the value only, never held across an await.
     syn_cookies_before: std::sync::Mutex<Option<String>>,
+    /// Whether `gate_udp_ingress` installed the UDP gate's table, which the
+    /// ingress half's removal then deletes in the same commit. A source's gate
+    /// has none and its removal touches no such table.
+    udp_gated: std::sync::atomic::AtomicBool,
 }
-
-/// Whether `dump`, `iptables -S` in the scratch namespace after the UDP rule
-/// was inserted over nfnetlink, shows the INPUT gate chain as the gate's rules
-/// with `udp_ingress_rule_args` third.
-fn scratch_rendering_matches(dump: &str, loopback_network: &str) -> bool {
-    let mut expected = gate_chain_rules("-s", loopback_network);
-    expected.insert(
-        2,
-        udp_ingress_rule_args(loopback_network)
-            .map(str::to_string)
-            .to_vec(),
-    );
-    parse_gate_state(dump).input_rules.is_some_and(|rules| {
-        rules.len() == expected.len()
-            && rules
-                .iter()
-                .zip(&expected)
-                .all(|(observed, wanted)| sorted_tokens(observed) == sorted_tokens(wanted))
-    })
-}
-
-/// The chain that holds the UDP rule while the template is learned. It exists
-/// only in the scratch namespace.
-const TEMPLATE_UDP_CHAIN: &str = "FCVM_SNAPSHOT_UDP";
 
 /// The template, once boot has learned it; `None` inside when learning failed.
 static GATE_TEMPLATE: std::sync::OnceLock<Option<std::sync::Arc<GateTemplate>>> =
@@ -1025,7 +1366,7 @@ fn gate_template() -> Option<std::sync::Arc<GateTemplate>> {
 
 /// Learn the gate template on a thread of its own, without holding up boot. A
 /// restore that runs before it is learned, or after learning failed, verifies
-/// the gate and adds the UDP rule with iptables, as before.
+/// the gate with iptables, as before.
 pub fn learn_gate_template_in_background() {
     let spawned = std::thread::Builder::new()
         .name("gate-template".into())
@@ -1055,13 +1396,11 @@ pub fn learn_gate_template_in_background() {
     }
 }
 
-/// Install the gate's chains, and the UDP rule in a chain of its own, with
-/// iptables-restore in a new network namespace, read back what nf_tables holds,
-/// and check that the UDP rule inserted over nfnetlink renders in `iptables -S`
-/// exactly as `udp_ingress_rule_args` writes it. Runs on the calling thread,
-/// whose network namespace it replaces: call it only from a thread of its own.
+/// Install the gate's chains with iptables-restore in a new network namespace
+/// and read back what nf_tables holds. Runs on the calling thread, whose
+/// network namespace it replaces: call it only from a thread of its own.
 fn learn_gate_template_in_scratch_namespace() -> Result<GateTemplate> {
-    use crate::nftables::{commit, generation, insertion_batch, read_rules, Commit, Insertion};
+    use crate::nftables::read_rules;
 
     // SAFETY: unshare(2) takes plain flags. It moves this thread alone into a
     // new network namespace, and the processes it starts inherit it.
@@ -1099,17 +1438,7 @@ fn learn_gate_template_in_scratch_namespace() -> Result<GateTemplate> {
         (Family::Ipv4, "iptables", IPV4_LOOPBACK),
         (Family::Ipv6, "ip6tables", IPV6_LOOPBACK),
     ] {
-        let mut input = gate_chains_restore_input(network);
-        let commit_line = input
-            .rfind("COMMIT\n")
-            .context("restore input has no COMMIT")?;
-        input.insert_str(
-            commit_line,
-            &format!(
-                ":{TEMPLATE_UDP_CHAIN} - [0:0]\n-A {TEMPLATE_UDP_CHAIN} {}\n",
-                udp_ingress_rule_args(network).join(" ")
-            ),
-        );
+        let input = gate_chains_restore_input(network);
         run(
             &format!("{program}-restore"),
             &["-w", "--noflush"],
@@ -1120,41 +1449,17 @@ fn learn_gate_template_in_scratch_namespace() -> Result<GateTemplate> {
         };
         let ingress = read_rules(&mut channel, family, GATE_INPUT_CHAIN)?;
         let egress = read_rules(&mut channel, family, GATE_OUTPUT_CHAIN)?;
-        let mut udp = read_rules(&mut channel, family, TEMPLATE_UDP_CHAIN)?;
         anyhow::ensure!(
             ingress.len() == gate_chain_rules("-s", network).len()
-                && egress.len() == gate_chain_rules("-d", network).len()
-                && udp.len() == 1,
-            "{} holds {} ingress, {} egress and {} UDP rules",
+                && egress.len() == gate_chain_rules("-d", network).len(),
+            "{} holds {} ingress and {} egress rules",
             family.name(),
             ingress.len(),
-            egress.len(),
-            udp.len()
-        );
-        let udp = udp.remove(0).body;
-        let generation = generation(&mut channel)?;
-        let (batch, _, end) = insertion_batch(
-            &[Insertion {
-                family,
-                chain: GATE_INPUT_CHAIN,
-                before: ingress[2].handle,
-                body: &udp,
-            }],
-            generation,
-        );
-        anyhow::ensure!(
-            commit(&mut channel, &batch, end)? == Commit::Committed,
-            "the scratch ruleset moved under the UDP rule"
-        );
-        let dump = run(program, &["-w", "-S"], None)?;
-        anyhow::ensure!(
-            scratch_rendering_matches(&dump, network),
-            "{program} renders the UDP rule inserted over nfnetlink differently:\n{dump}"
+            egress.len()
         );
         families.push(FamilyTemplate {
             input: bodies(ingress),
             output: bodies(egress),
-            udp,
         });
     }
     let ipv6 = families.pop().context("no ip6 template")?;
@@ -1165,8 +1470,7 @@ fn learn_gate_template_in_scratch_namespace() -> Result<GateTemplate> {
 }
 
 /// What iptables-nft writes in nf_tables for the gate, per family: the rules of
-/// each gate chain and the restored clone's UDP rule, as the kernel encoded
-/// them. Learned once at boot, in a network namespace of its own, by running
+/// each gate chain, as the kernel encoded them. Learned once at boot, in a network namespace of its own, by running
 /// the same iptables-restore input `close()` uses
 /// (`learn_gate_template_in_scratch_namespace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1179,7 +1483,6 @@ pub(crate) struct GateTemplate {
 struct FamilyTemplate {
     input: Vec<crate::nftables::RuleBody>,
     output: Vec<crate::nftables::RuleBody>,
-    udp: crate::nftables::RuleBody,
 }
 
 /// Lends out the netlink socket nf_tables batches are sent on.
@@ -1231,14 +1534,14 @@ impl NetfilterOpener for SystemNetfilter {
 /// Milliseconds each gate operation of one restore took, carried into the
 /// restore ACK's phase record so a regression in any one of them is visible
 /// per restore. With the boot-time template (`netlink`), verification is a
-/// read of the gate's rules per family and the UDP rule one commit for both
-/// families; without it, both are process spawns per family. Each removal is
-/// a read of the rule handles and one commit for both families.
+/// read of the gate's rules per family; without it, a process spawn per
+/// family. The UDP gate is one commit for both families either way. Each
+/// removal is a read of the rule handles and one commit for both families.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GateTimings {
-    /// Verification and the UDP rule went over nfnetlink with the boot-time
-    /// template, not through iptables. The UDP rule is then one commit for
-    /// both families, timed in `udp_ipv4_ms`.
+    /// Verification went over nfnetlink with the boot-time template, not
+    /// through iptables. The UDP gate is one commit for both families, timed
+    /// in `udp_ipv4_ms`.
     pub netlink: bool,
     pub verify_ipv4_ms: f64,
     pub verify_ipv6_ms: f64,
@@ -1266,6 +1569,7 @@ impl<R, N: NetfilterOpener> IptablesGate<R, N> {
             template: None,
             syn_cookies: None,
             syn_cookies_before: std::sync::Mutex::new(None),
+            udp_gated: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1397,9 +1701,10 @@ const IPV6_LOOPBACK: &str = "::1/128";
 ///
 /// These are the rules both the snapshot side and the restore side carry, and
 /// what verification expects. UDP ingress is not among them: a restored clone
-/// adds its own UDP rejection to INPUT with `gate_udp_ingress` (see there), which
-/// the snapshot side must not install, because it would answer a live client's
-/// datagram on the source VM with an ICMP unreachable during the cookie dump.
+/// adds its own UDP gate, in a table of its own, with `gate_udp_ingress` (see
+/// `IptablesGate::install_udp_gate`), which the snapshot side must not install,
+/// because it would drop a live client's datagram on the source VM during the
+/// cookie dump.
 ///
 /// OUTPUT also rejects the guest's own NTP requests (UDP to port 123). chronyd
 /// steps the clock at any update (`makestep 1 -1`), and a restored clone is
@@ -1485,8 +1790,8 @@ fn gate_chain_rules(loopback_flag: &str, loopback_network: &str) -> Vec<Vec<Stri
 /// Matching the flags closes both, and nothing in these chains uses connection
 /// tracking any more, so closing the gate no longer attaches it: a snapshot
 /// leaves the source's tracking table as it found it. The restored clone's UDP
-/// rule (`udp_ingress_rule_args`) is the one that still does, on the restore
-/// side only.
+/// gate keeps its own record of peers and attaches none either
+/// (`IptablesGate::install_udp_gate`).
 ///
 /// The reject stays a TCP reset in both directions. On ingress a client must
 /// see a definitive refusal at once, not a SYN that times out; on egress it is
@@ -1546,53 +1851,6 @@ fn port_unreachable(loopback_network: &str) -> &'static str {
     } else {
         "icmp-port-unreachable"
     }
-}
-
-/// The restored clone's UDP rejection, inserted into the INPUT gate chain below
-/// the two loopback exemptions: a published UDP port reaches the workload
-/// through the port forwarders like a TCP one, and a client's datagram while
-/// ingress is gated would read or change state the restore hook is about to
-/// repair. The match is the flow's direction, not the conntrack state, because
-/// a client that exchanged traffic before the snapshot inherits an ESTABLISHED
-/// entry in the restored guest and a NEW-only rule would pass it. Replies to
-/// the guest's own outbound UDP are reply-direction and pass; OUTPUT gates no
-/// UDP but NTP (`gate_chain_rules`), so DNS works throughout. Removed with the
-/// chain when ingress opens.
-///
-/// What this does and does not promise. UDP has no segment that begins a flow,
-/// so unlike the TCP rule (`TCP_NEW_FLOW_REJECT`) this one cannot be read off
-/// the packet, and it is the one rule of the gate that needs connection
-/// tracking:
-///
-/// - Refused until publication: a datagram that begins a flow from outside,
-///   and a datagram on a flow a client began, however long ago, because a
-///   stale entry for that flow still has the client as its origin.
-/// - Passed: a datagram from an address and port the guest itself sent to from
-///   that local port within the tracker's timeout (30 s, or 120 s once both
-///   sides have sent), measured in guest run time, so an exchange shortly
-///   before the snapshot counts. That is what a reply is, and the rule cannot
-///   tell a late reply from a peer speaking again.
-/// - Not gated at all, on either side: ICMP and every protocol other than TCP
-///   and UDP. The boundary's claim is about TCP sockets (the cookie manifest
-///   holds nothing else), plus this rule and the NTP one for UDP.
-///
-/// Because it uses tracking, the tracker is attached in a restored clone from
-/// this rule's insertion until the ingress chain is removed, and connections
-/// open at that moment keep their entries. The snapshot side has no such rule.
-fn udp_ingress_rule_args(loopback_network: &str) -> [&'static str; 10] {
-    let unreachable = port_unreachable(loopback_network);
-    [
-        "-p",
-        "udp",
-        "-m",
-        "conntrack",
-        "--ctdir",
-        "ORIGINAL",
-        "-j",
-        "REJECT",
-        "--reject-with",
-        unreachable,
-    ]
 }
 
 /// The one rule that routes a built-in chain into a gate chain, as `-S`
@@ -1836,50 +2094,78 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
         Ok(closed)
     }
 
-    /// The UDP rule over nfnetlink: the template's rule, ahead of the third
-    /// rule of the INPUT gate chain in both families, in one commit pinned to
-    /// the generation the handles were read under.
-    fn gate_udp_over_netlink(&self, template: &GateTemplate) -> Result<()> {
-        use crate::nftables::{commit, generation, insertion_batch, read_rules, Commit, Insertion};
-        const ATTEMPTS: usize = 8;
+    /// The restored clone's UDP gate, in a table of its own
+    /// (`crate::nftables::UDP_GATE_TABLE`, both families, installed over nfnetlink
+    /// by `gate_udp_ingress` and deleted whole with the ingress half). A published
+    /// UDP port reaches the workload through the port forwarders like a TCP one,
+    /// and a client's datagram while ingress is gated would read or change state
+    /// the restore hook is about to repair.
+    ///
+    /// UDP has no packet that begins a flow, so the TCP rule's way
+    /// (`TCP_NEW_FLOW_REJECT`, read off the packet) is not open to it, and the
+    /// gate keeps its own record in place of connection tracking: a rule on the
+    /// output hook adds the peer of each datagram the guest sends to a set (but not
+    /// of one that leaves on `lo`), and the input hook drops a datagram from a peer
+    /// that is not in it. The set holds
+    /// `(peer address, peer port, local port)` for 120 s after the guest's last
+    /// datagram to the peer, counted in guest run time, and at most 8192 peers.
+    /// Nothing in the gate attaches connection tracking to the guest, so a restore
+    /// leaves its tracking table as it found it.
+    ///
+    /// What this does and does not promise:
+    ///
+    /// - Dropped until publication: a datagram from a peer the guest has not sent
+    ///   to since the gate was installed, from a different port of that peer, or to a
+    ///   different local port than the guest sent from. A fragment after the first
+    ///   of an IPv6 datagram passes, since it holds no ports and IPv6 reassembles after
+    ///   this hook when nothing else in the guest does it earlier; the datagram it
+    ///   belongs to is whole only if its first fragment passed. Tracked state from before
+    ///   the snapshot is not carried over: a reply to a datagram the guest sent
+    ///   before the snapshot is dropped, and its sender retries. A client that
+    ///   exchanged traffic before the snapshot is no more admitted than a new one.
+    /// - Passed: a datagram from the address and port the guest sent to, to the
+    ///   port it sent from, within the set's timeout. That is what a reply is, and
+    ///   the gate cannot tell a late reply from a peer speaking again. Any process
+    ///   of the guest sending admits its peer, a restored server that sends on its
+    ///   own to a client it had before the snapshot included: from then on that
+    ///   client's datagrams to the server's port pass before publication. (The
+    ///   conntrack rule did the same in a guest that tracked nothing before the
+    ///   snapshot; in one that did, the client stayed the flow's origin and was
+    ///   refused.) Replies to
+    ///   the guest's own outbound UDP pass, and OUTPUT gates no UDP but NTP
+    ///   (`gate_chain_rules`), so DNS works throughout. Datagrams on `lo` or from a
+    ///   loopback address pass.
+    /// - Dropped, where the old rule answered with ICMP port unreachable: the gate
+    ///   is in nf_tables' own table and the guest kernel has no reject expression
+    ///   there, so a refused datagram is lost and its sender sees no error.
+    /// - Not gated at all, on either side: ICMP and every protocol other than TCP
+    ///   and UDP. The boundary's claim is about TCP sockets (the cookie manifest
+    ///   holds nothing else), plus this gate and the NTP rule for UDP.
+    ///
+    /// It was an iptables rule, `-m conntrack --ctdir ORIGINAL`, until #2112. That
+    /// rule attached connection tracking for the length of the restore, and a
+    /// connection open when the ingress chain went kept its entry for the 5 days an
+    /// established flow may idle, in every later snapshot of the guest.
+    ///
+    /// Over nfnetlink: its table in both families, in one commit. The batch reads
+    /// nothing, so it is pinned to no generation.
+    fn install_udp_gate(&self) -> Result<()> {
+        use crate::nftables::{commit, udp_gate_install_batch, Commit};
         let started = std::time::Instant::now();
         let mut channel = self.netfilter.take()?;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let generation = generation(&mut channel)?;
-            let mut insertions = Vec::new();
-            for family in Family::BOTH {
-                let rules = read_rules(&mut channel, family, GATE_INPUT_CHAIN)?;
-                let before = rules.get(2).with_context(|| {
-                    format!(
-                        "the {} {GATE_INPUT_CHAIN} chain holds {} rules, too few for the UDP rule",
-                        family.name(),
-                        rules.len()
-                    )
-                })?;
-                insertions.push(Insertion {
-                    family,
-                    chain: GATE_INPUT_CHAIN,
-                    before: before.handle,
-                    body: &template.families[family_index(family)].udp,
-                });
-            }
-            let (batch, _, end) = insertion_batch(&insertions, generation);
-            match commit(&mut channel, &batch, end)
-                .context("adding the UDP rule to the snapshot network gate in both families")?
-            {
-                Commit::Committed => break,
-                Commit::GenerationMoved if attempt < ATTEMPTS => continue,
-                Commit::GenerationMoved => bail!(
-                    "adding the UDP rule to the snapshot network gate: the ruleset changed \
-                     under each of {ATTEMPTS} attempts"
-                ),
+        let (batch, _, end) = udp_gate_install_batch();
+        match commit(&mut channel, &batch, end)
+            .context("adding the UDP gate to the snapshot network gate in both families")?
+        {
+            Commit::Committed => {}
+            Commit::GenerationMoved => {
+                bail!("adding the UDP gate: nf_tables reported a moved generation for a batch pinned to none")
             }
         }
         self.netfilter.give_back(channel);
+        self.udp_gated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut timings = self.timings.lock().unwrap();
-        timings.netlink = true;
         // One commit covers both families.
         timings.udp_ipv4_ms = started.elapsed().as_secs_f64() * 1000.0;
         timings.udp_ipv6_ms = 0.0;
@@ -2029,7 +2315,10 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
             }
             let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
             let commit_started = std::time::Instant::now();
-            let Some((batch, _begin, end)) = crate::nftables::removal_batch(&removals, generation)
+            let udp_gate = directions.contains(&Direction::Input)
+                && self.udp_gated.load(std::sync::atomic::Ordering::SeqCst);
+            let Some((batch, _begin, end)) =
+                crate::nftables::removal_batch(&removals, udp_gate, generation)
             else {
                 break (read_ms, commit_started);
             };
@@ -2051,6 +2340,10 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
         self.netfilter.give_back(channel);
         for family in Family::BOTH {
             self.mark(family, directions, HalfKnown::Removed);
+        }
+        if directions.contains(&Direction::Input) {
+            self.udp_gated
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let mut timings = self.timings.lock().unwrap();
         if directions.contains(&Direction::Input) {
@@ -2132,35 +2425,7 @@ impl<R: CommandRunner + Sync, N: NetfilterOpener + Sync> FirewallGate for Iptabl
     }
 
     async fn gate_udp_ingress(&self) -> Result<()> {
-        if let Some(template) = &self.template {
-            match self.gate_udp_over_netlink(template) {
-                Ok(()) => return Ok(()),
-                // A refused batch changed nothing, so iptables can still add
-                // the rule.
-                Err(error) => eprintln!(
-                    "[fc-agent] WARNING: adding the UDP rule over nfnetlink failed, \
-                     using iptables: {error:#}"
-                ),
-            }
-        }
-        for (program, network) in [("iptables", IPV4_LOOPBACK), ("ip6tables", IPV6_LOOPBACK)] {
-            // Position 3: below the loopback exemptions (rules 1 and 2), above
-            // the TCP rejection. The chain is removed whole on open, so the
-            // rule needs no removal of its own.
-            let started = std::time::Instant::now();
-            let mut args = vec!["-w", "-I", GATE_INPUT_CHAIN, "3"];
-            args.extend(udp_ingress_rule_args(network));
-            self.required(program, &args)
-                .await
-                .with_context(|| format!("gating client-direction UDP in {program}"))?;
-            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-            let mut timings = self.timings.lock().unwrap();
-            match family_of(program) {
-                Family::Ipv4 => timings.udp_ipv4_ms = elapsed,
-                Family::Ipv6 => timings.udp_ipv6_ms = elapsed,
-            }
-        }
-        Ok(())
+        self.install_udp_gate()
     }
 
     async fn is_closed(&self) -> Result<bool> {
@@ -2519,6 +2784,90 @@ fn append_diag_message(bytes: &mut Vec<u8>, message: InetDiagMessage) {
 fn open_diag_channel() -> Result<KernelChannel> {
     KernelChannel::open(NETLINK_SOCK_DIAG, "NETLINK_SOCK_DIAG")
         .context("opening a sock_diag socket (guest kernel needs CONFIG_INET_DIAG=y)")
+}
+
+/// The state of the TCP socket `fd`: the first byte of its TCP_INFO.
+pub fn tcp_state(fd: std::os::fd::RawFd) -> io::Result<u8> {
+    let mut state = 0u8;
+    let mut length = 1 as libc::socklen_t;
+    // SAFETY: the kernel writes at most `length` bytes, the size of `state`.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut state as *mut u8).cast(),
+            &mut length,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(state)
+}
+
+/// Whether the TCP socket from `local` to `remote` in this network namespace is one no
+/// process holds, as after a close(2). A socket that is not there is not such a one: it
+/// can be in another namespace.
+pub fn tcp_socket_has_no_owner(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> Result<bool> {
+    let words = |ip: IpAddr| -> [u32; 4] {
+        match ip {
+            IpAddr::V4(v4) => [u32::from_ne_bytes(v4.octets()), 0, 0, 0],
+            IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                std::array::from_fn(|i| {
+                    u32::from_ne_bytes(std::array::from_fn(|j| octets[i * 4 + j]))
+                })
+            }
+        }
+    };
+    let family = if local.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    let request = InetDiagRequest {
+        family: family as u8,
+        protocol: IPPROTO_TCP,
+        extensions: 0,
+        pad: 0,
+        states: u32::MAX,
+        id: InetDiagSockId {
+            source_port_be: local.port().to_be(),
+            destination_port_be: remote.port().to_be(),
+            source: words(local.ip()),
+            destination: words(remote.ip()),
+            interface_id: 0,
+            cookie: [INET_DIAG_NOCOOKIE; 2],
+        },
+    };
+    let sequence = NEXT_NETLINK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut message = Vec::with_capacity(DIAG_REQUEST_MESSAGE_LEN);
+    append_diag_request_message(
+        &mut message,
+        SOCK_DIAG_BY_FAMILY,
+        NLM_F_REQUEST,
+        &request,
+        sequence,
+    );
+    let mut channel = open_diag_channel()?;
+    channel.send(&message)?;
+    let mut unowned = false;
+    for_each_netlink_message(channel.receive()?, |header, payload| {
+        if header.message_type == NLMSG_ERROR {
+            let (error, _) = decode_netlink_error(payload)?;
+            if error != -libc::ENOENT {
+                bail!("SOCK_DIAG lookup: {}", io::Error::from_raw_os_error(-error));
+            }
+        } else if header.message_type == SOCK_DIAG_BY_FAMILY {
+            unowned = read_unaligned::<InetDiagMessage>(payload)?.inode == 0;
+        }
+        Ok(false)
+    })?;
+    Ok(unowned)
 }
 
 /// Bytes of one netlink message carrying an `InetDiagRequest`. Already
@@ -3090,12 +3439,12 @@ async fn restore_boundary_with<
 /// `tcp_cleanup_ms` and outside the boundary's own sub-timers, so each is timed
 /// into the report (#1090). The lock is returned still held.
 async fn restore_locked_boundary_with<G, B, D, S, F, Fut>(
-    acquire_lock: impl FnOnce() -> Result<std::fs::File>,
+    acquire_lock: impl FnOnce() -> Result<crate::flock::Held>,
     construct: impl FnOnce() -> (G, B, D, S),
     budget: std::time::Duration,
     before_egress: F,
     announce: impl FnOnce(&RestoreNetworkReport),
-) -> Result<(std::fs::File, G, RestoreNetworkReport)>
+) -> Result<(crate::flock::Held, G, RestoreNetworkReport)>
 where
     G: FirewallGate,
     B: PacketReceiveBarrier,
@@ -3172,16 +3521,21 @@ pub struct PrepareFailure {
 ///    its gate, its manifest and its container's freeze are the restore's (#2138). The
 ///    check comes before the freeze, so a refusal neither freezes a restoring clone's
 ///    container nor has anything to thaw.
-/// 2. `owed` is written (`BoundaryMarks`): from here a resume has to open the gate.
-/// 3. The container is frozen, so it opens no socket and faults no page while the
+/// 2. A prepare whose create's resume already ran here refuses, under the lock and before
+///    anything changes: nothing would reopen a gate it closed (#1941, `cancel`).
+/// 3. `owed` is written (`BoundaryMarks`): from here a resume has to open the gate.
+/// 4. The container is frozen, so it opens no socket and faults no page while the
 ///    boundary closes, and a restored clone starts with it frozen.
-/// 4. The gate, the barrier, the manifest (`prepare_with`), then the console hold.
+/// 5. The gate, the barrier, the manifest (`prepare_with`), then the console hold.
 pub async fn prepare_snapshot_network(
+    token: Option<&str>,
     freeze: impl FnOnce(),
 ) -> std::result::Result<(), PrepareFailure> {
+    crate::snapshot_flush::flush_dirty_page_cache(crate::snapshot_flush::FLUSH_BUDGET).await;
     prepare_snapshot_network_in(
         &BoundaryMarks::system(),
         Path::new(BOUNDARY_LOCK_PATH),
+        token,
         freeze,
         || gate_is_installed_with(&SystemCommandRunner),
         || async {
@@ -3214,6 +3568,7 @@ pub async fn prepare_snapshot_network(
 async fn prepare_snapshot_network_in<F, Fut, G, GFut>(
     marks: &BoundaryMarks,
     lock: &Path,
+    token: Option<&str>,
     freeze: impl FnOnce(),
     gate_is_installed: G,
     boundary: F,
@@ -3233,7 +3588,14 @@ where
     if marks.restore_under_way() {
         return Err(refused(RestoreUnderWay("a snapshot's prepare").into()));
     }
-    BoundaryMarks::mark(&marks.owed)
+    // This create's resume ran first (#1941): nothing would reopen what this closed.
+    if let Some(token) = token {
+        if marks.cancelled_token().as_deref() == Some(token) {
+            return Err(refused(PrepareCancelled.into()));
+        }
+    }
+    marks
+        .mark_owed(token)
         .context("recording that this snapshot's boundary is owed a resume")
         .map_err(refused)?;
     freeze();
@@ -3282,24 +3644,68 @@ pub fn resume_host_time(args: &[String]) -> Option<&str> {
 /// (`BoundaryMarks`), the container stays frozen (`SourceResume::gate_open`), and the
 /// one-shot exits non-zero. The host runs it again until the gate is open or its bound
 /// has passed, and then says which VM is left gated.
-pub async fn resume_source_network(host_time: Option<&str>) -> SourceResume {
+pub async fn resume_source_network(host_time: Option<&str>, token: Option<&str>) -> SourceResume {
     let marks = BoundaryMarks::system();
+    resume_source_network_in(&marks, Path::new(BOUNDARY_LOCK_PATH), token, || async {
+        let gate = IptablesGate::new(SystemCommandRunner);
+        let store = FileManifestStore::default();
+        let rcu = (
+            Path::new(RCU_EXPEDITED_KNOB),
+            Path::new(RCU_EXPEDITED_RECORD),
+        );
+        resume_source_network_with(&gate, &store, &marks, rcu, host_time).await
+    })
+    .await
+}
+
+/// The checks every resume passes before it touches anything, with the resume itself as
+/// a parameter.
+async fn resume_source_network_in<F, Fut>(
+    marks: &BoundaryMarks,
+    lock: &Path,
+    token: Option<&str>,
+    resume: F,
+) -> SourceResume
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SourceResume>,
+{
     // Before the lock, which a restore holds until it publishes: the host's reopen after
     // a refused prepare is answered at once, not when the restore is over. And again
     // under it, for a restore dispatched meanwhile (#2138).
     if marks.restore_under_way() {
         return SourceResume::owed(RestoreUnderWay("a source's resume").into());
     }
-    let _transaction_lock = match acquire_boundary_lock() {
+    let _transaction_lock = match acquire_boundary_lock_at(lock) {
         Ok(lock) => lock,
         Err(error) => return SourceResume::owed(error),
     };
     if marks.restore_under_way() {
         return SourceResume::owed(RestoreUnderWay("a source's resume").into());
     }
-    let gate = IptablesGate::new(SystemCommandRunner);
-    let store = FileManifestStore::default();
-    resume_source_network_with(&gate, &store, &marks, host_time).await
+    // Under the lock: the mark is the one the boundary now owed was given.
+    if !marks.resume_is_for_the_owed_boundary(token) {
+        return SourceResume::owed(
+            StaleResume {
+                owed: marks.owed_token(),
+            }
+            .into(),
+        );
+    }
+    // Nothing is owed: this create's prepare has not taken the lock, or failed before its
+    // mark. Recorded, so that a prepare of this create that takes the lock later refuses
+    // (#1941). A record that cannot be written is a failed resume: the host asks again,
+    // and reports the source gated if it never lands.
+    if !marks.owed.exists() {
+        if let Some(token) = token {
+            if let Err(error) = marks.cancel(token) {
+                return SourceResume::owed(
+                    error.context("recording that this snapshot's prepare is cancelled"),
+                );
+            }
+        }
+    }
+    resume().await
 }
 
 /// What a source's resume did, for its caller's thaw.
@@ -3330,15 +3736,13 @@ async fn resume_source_network_with<G: FirewallGate, S: ManifestStore>(
     gate: &G,
     store: &S,
     marks: &BoundaryMarks,
+    (rcu_knob, rcu_record): (&Path, &Path),
     host_time: Option<&str>,
 ) -> SourceResume {
     let started = std::time::Instant::now();
     // A barrier that was killed with `rcu_expedited` on (#2141). This one-shot holds the
     // boundary lock, which every barrier runs under.
-    ExpeditedGracePeriods::put_back(
-        Path::new(RCU_EXPEDITED_KNOB),
-        Path::new(RCU_EXPEDITED_RECORD),
-    );
+    ExpeditedGracePeriods::put_back(rcu_knob, rcu_record);
     // The pause is over (or never happened, after a failed prepare). A failure only
     // leaves the agent's lines held until the hold's cap.
     if let Err(error) = crate::console::request_source_release().await {
@@ -3365,6 +3769,21 @@ async fn resume_source_network_with<G: FirewallGate, S: ManifestStore>(
     // still closed, leaving the source unpublished until an operator noticed --
     // the same "snapshot disturbed the source" failure this boundary exists to
     // avoid, arriving by the error path instead.
+    // A restore dispatched while this one-shot waited above takes the boundary without
+    // the lock (`begin_restore_boundary`). Looked at once more, after the last wait and
+    // before anything of the gate or the manifest is touched. That narrows the window
+    // and does not close it: a restore dispatched while the gate is being removed below,
+    // or before the manifest is retired, still meets this resume. No path of fcvm sends
+    // a resume to a VM whose restore it has yet to dispatch; closing the window would
+    // take the restore waiting for this lock, which it must not.
+    if marks.restore_under_way() {
+        if chronyd_offline {
+            if let Err(error) = chronyc(&["online"]).await {
+                eprintln!("[fc-agent] WARNING: {error:#}; chronyd stays offline until set online");
+            }
+        }
+        return SourceResume::owed(RestoreUnderWay("a source's resume").into());
+    }
     let reopened = reopen_owed_gate(gate, REOPEN_PAUSE).await;
     if let Some(host_time) = host_time {
         crate::bootplan::advance_system_clock(host_time, started.elapsed());
@@ -3376,8 +3795,11 @@ async fn resume_source_network_with<G: FirewallGate, S: ManifestStore>(
     }
     // Read before the mark goes.
     let agent_restarted = marks.agent_restarted();
-    let resumed = retire_source_boundary(reopened, store, marks);
-    if resumed.result.is_err() {
+    let resumed = retire_source_boundary(reopened, store, marks, REOPEN_PAUSE).await;
+    // A gate that is open is a source back in service, whatever became of the manifest
+    // and the mark: what follows is for the running source and is done either way. The
+    // caller thaws on `gate_open` and exits with `OPEN_UNCLEAN_EXIT` on the error.
+    if !resumed.gate_open {
         return resumed;
     }
     eprintln!(
@@ -3426,10 +3848,11 @@ async fn reopen_owed_gate<G: FirewallGate>(gate: &G, pause: std::time::Duration)
 /// The gate open: the manifest and `owed` go. One that cannot be removed is still an
 /// error (a stale manifest keeps the restore watcher on the restore-only control
 /// generation), with the source at least back in service.
-fn retire_source_boundary<S: ManifestStore>(
+async fn retire_source_boundary<S: ManifestStore>(
     reopened: Result<()>,
     store: &S,
     marks: &BoundaryMarks,
+    pause: std::time::Duration,
 ) -> SourceResume {
     if let Err(reopen) = reopened {
         return SourceResume::owed(reopen.context(
@@ -3437,15 +3860,31 @@ fn retire_source_boundary<S: ManifestStore>(
              is kept and the container stays frozen until a resume opens the gate",
         ));
     }
-    let retired = store
-        .remove()
-        .context("retiring source snapshot network manifest after publication")
-        .and_then(|()| BoundaryMarks::clear(&marks.owed));
+    // Tried `RETIRE_TRIES` times: the host takes "open, and not cleaned up" for final and
+    // does not ask again, and a manifest left in a running source keeps its restore
+    // watcher on the restore-only control generation until the next prepare.
+    let mut retired = Ok(());
+    for attempt in 1..=RETIRE_TRIES {
+        retired = store
+            .remove()
+            .context("retiring source snapshot network manifest after publication")
+            .and_then(|()| BoundaryMarks::clear(&marks.owed));
+        if retired.is_ok() {
+            break;
+        }
+        if attempt < RETIRE_TRIES {
+            tokio::time::sleep(pause).await;
+        }
+    }
     SourceResume {
         gate_open: true,
         result: retired,
     }
 }
+
+/// How many times a resume that opened the gate tries to remove the manifest and the
+/// mark.
+const RETIRE_TRIES: u32 = 3;
 
 /// What a restored clone runs at publication: after the snapshot-time sockets
 /// are retired and the gate's egress half is open, and before the ingress half
@@ -3660,9 +4099,9 @@ fn timeout_message(
 ///   container, and the hook hands it to the same `crun exec`.
 ///
 /// podman builds a session's process from the spec in its database, and the
-/// config crun holds is that spec after the start added to it, so two things in
-/// the config are not in a session: `HOSTNAME`, unless the image or the plan
-/// sets it, and some supplementary groups. [`exec_process`] takes both out as
+/// config crun holds is that spec after the start added to it, so the config
+/// differs from a session in its supplementary groups, its rlimits and
+/// `HOSTNAME`. [`exec_process`] makes a session's of each, the last as
 /// [`crate::container::ExecSession`] says, from what the agent gave podman.
 pub struct ContainerRestoreHook {
     pub command: String,
@@ -3781,7 +4220,7 @@ const HOOK_PROCESS_DIR: &str = "/run/fcvm-restore-hook";
 
 /// The OCI process `crun exec` runs for the hook, as podman makes one for an exec
 /// session with no user, directory or environment of its own
-/// (`prepareProcessExec`, podman 4.9): the container's own process, from the
+/// (`prepareProcessExec`, podman 6): the container's own process, from the
 /// `config.json` its runtime holds, with
 ///
 /// - `args` as the command and no terminal;
@@ -3789,10 +4228,16 @@ const HOOK_PROCESS_DIR: &str = "/run/fcvm-restore-hook";
 ///   container's bounding set as effective and permitted and nothing
 ///   inheritable; for any other user the container's effective set as effective,
 ///   permitted, inheritable and ambient;
-/// - the supplementary groups of a session: the container's without the primary
-///   group when the container was created with a user, none when it was created
-///   with none, and none when that is unknown, which is never more than a
-///   session has;
+/// - the supplementary groups of a session: the user's primary group, the
+///   groups the image's `/etc/group` gives the user and those of `--group-add`,
+///   sorted and without repeats. The start gave the container the same groups,
+///   less the primary one when the container has no user, so a session's are
+///   the container's and its primary group;
+/// - only the rlimits the container was created with
+///   ([`crate::container::CONTAINER_ULIMITS`]). The start added RLIMIT_NOFILE and
+///   RLIMIT_NPROC when the container was created without them, and a session
+///   has neither: it keeps the limits of the process that runs it, which for the
+///   hook is the agent, as it is for a `podman exec` the agent runs;
 /// - no `HOSTNAME` when neither the image nor the plan sets one. Unknown keeps
 ///   the variable, which the container's own processes have.
 fn exec_process(
@@ -3838,15 +4283,39 @@ fn exec_process(
         .get_mut("user")
         .and_then(serde_json::Value::as_object_mut)
     {
-        let primary = user.get("gid").cloned();
-        match (session.user_set, user.get_mut("additionalGids")) {
-            (Some(true), Some(serde_json::Value::Array(groups))) => {
-                groups.retain(|group| Some(group) != primary.as_ref());
-            }
-            _ => {
-                user.remove("additionalGids");
-            }
-        }
+        let mut groups: Vec<u64> = user
+            .get("additionalGids")
+            .and_then(serde_json::Value::as_array)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(serde_json::Value::as_u64)
+                    .collect()
+            })
+            .unwrap_or_default();
+        groups.push(
+            user.get("gid")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+        groups.sort_unstable();
+        groups.dedup();
+        user.insert("additionalGids".to_string(), serde_json::json!(groups));
+    }
+    if let Some(rlimits) = process
+        .get_mut("rlimits")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        rlimits.retain(|rlimit| {
+            rlimit
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| {
+                    crate::container::CONTAINER_ULIMITS
+                        .iter()
+                        .any(|(created, _)| *created == kind)
+                })
+        });
     }
     if session.hostname_set == Some(false) {
         if let Some(env) = process
@@ -3950,6 +4419,78 @@ fn write_hook_process(process: &str, owner: Option<(u32, u32)>) -> Result<std::p
     Ok(path)
 }
 
+/// The agent unit's cgroup, below the cgroup2 root: the parent of the cgroup podman's client
+/// runs in ([`crate::container::CONTAINER_CGROUP`]).
+fn agent_unit_cgroup() -> &'static str {
+    let container = crate::container::CONTAINER_CGROUP
+        .strip_prefix("/sys/fs/cgroup")
+        .expect("CONTAINER_CGROUP is below the cgroup2 root");
+    container
+        .rsplit_once('/')
+        .map(|(unit, _)| unit)
+        .expect("CONTAINER_CGROUP has a parent")
+}
+
+/// The cgroup a container user's container runs in, from crun's `status` for container
+/// `id`, when it is the one crun makes for it: a child of the agent's unit named by the id.
+/// With no `cgroupsPath` in the spec (rootless podman with the cgroupfs manager gives none)
+/// crun makes the container's cgroup beside the cgroup it runs in, which is podman's
+/// ([`crate::container::CONTAINER_CGROUP`]). None when crun recorded no cgroup, or another
+/// one, which is left to crun.
+fn users_container_cgroup(status: &[u8], id: &str) -> Result<Option<PathBuf>> {
+    let status: serde_json::Value =
+        serde_json::from_slice(status).context("parsing crun's status of the container")?;
+    let Some(path) = status
+        .get("cgroup-path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected = format!("{}/{id}", agent_unit_cgroup());
+    if !crate::container::is_container_id(id) || path != expected {
+        eprintln!(
+            "[fc-agent] WARNING: crun put the container in cgroup {path}, not {expected}; \
+             leaving its ownership as it is"
+        );
+        return Ok(None);
+    }
+    Ok(Some(
+        Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')),
+    ))
+}
+
+/// Give a container user the cgroup its container runs in, so the hook's `crun exec`, run as
+/// that user, can move its process there (#2158). crun made that cgroup as the root of
+/// podman's user namespace, so a subordinate uid owns it; podman's own exec sessions, run
+/// in that namespace, can write it, and the user outside it cannot. The unit's cgroup,
+/// the common ancestor of the agent's cgroup the hook starts in and the container's, is
+/// the user's already (`container::create_vm_user`). Nothing to do for a root container.
+async fn hand_the_container_cgroup_to_its_user(
+    runtime: &crate::container::ContainerRuntime,
+    id: &str,
+) -> Result<()> {
+    let Some((uid, gid)) = runtime.owner else {
+        return Ok(());
+    };
+    let status_path = runtime.crun_root.join(id).join("status");
+    let Some(status) = read_container_file(&status_path, HOOK_CONFIG_LIMIT).await? else {
+        return Ok(());
+    };
+    let Some(cgroup) = users_container_cgroup(&status, id)? else {
+        return Ok(());
+    };
+    for path in [
+        cgroup.clone(),
+        cgroup.join("cgroup.procs"),
+        cgroup.join("cgroup.threads"),
+    ] {
+        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
+            .with_context(|| format!("handing {} to uid {uid}", path.display()))?;
+    }
+    Ok(())
+}
+
 impl ContainerRestoreHook {
     /// `crun`, run as podman runs it: as root, or as the container's user under
     /// the prefix podman runs under, against the state root podman's crun uses.
@@ -4000,6 +4541,7 @@ impl ContainerRestoreHook {
             .await?
             .with_context(|| format!("{} does not exist", config_path.display()))?;
         let process = exec_process(&config, &self.args(), runtime.session)?;
+        hand_the_container_cgroup_to_its_user(runtime, id).await?;
         let process_file = write_hook_process(&process, runtime.owner)?;
         let output = run_bounded(
             &Self::exec_argv(runtime, id, &process_file),
@@ -4216,11 +4758,11 @@ impl RestoreHook for ContainerRestoreHook {
 /// A restored clone's network between the two phases of its boundary: the
 /// snapshot-time sockets are retired and egress is open, ingress is still
 /// gated, and the guest-wide boundary lock is held until `publish` opens it.
-/// The restore sequence does its other work (the clock step, the journald
-/// restart, the NFS remount, the exec and egress-proxy waits) in between, so
+/// The restore sequence does its other work (the clock step, the NFS remount,
+/// the exec and egress-proxy waits) in between, so
 /// the hook runs with everything a workload may need already restored.
 pub struct RestoredNetwork {
-    _transaction_lock: std::fs::File,
+    _transaction_lock: crate::flock::Held,
     gate: IptablesGate<SystemCommandRunner>,
     report: RestoreNetworkReport,
 }
@@ -4690,7 +5232,6 @@ mod tests {
     #[test]
     fn a_lone_loopback_end_is_named_and_retired_whatever_its_state() {
         const TCP_SYN_SENT: u8 = 2;
-        const TCP_CLOSE_WAIT: u8 = 8;
         let empty = SnapshotNetworkManifest {
             version: MANIFEST_VERSION,
             routes: Vec::new(),
@@ -5507,8 +6048,10 @@ mod tests {
         let step = body
             .find("crate::bootplan::advance_system_clock(host_time, started.elapsed())")
             .expect("the source no longer steps its clock to the host's");
+        // The last one: a resume refused for a restore, before the reopen, also sets
+        // chronyd online again on its way out.
         let online = body
-            .find("chronyc(&[\"online\"])")
+            .rfind("chronyc(&[\"online\"])")
             .expect("the source no longer brings chronyd back online");
         assert!(
             offline < reopen && reopen < step && step < online,
@@ -5594,33 +6137,117 @@ mod tests {
     }
 
     /// The restored clone also refuses client-direction UDP while its ingress is
-    /// gated: a published UDP port reaches the workload like a TCP one, and a client
-    /// whose flow predates the snapshot is ESTABLISHED in the restored guest, so the
-    /// match is the flow's direction, not its state. The rule is inserted after the
-    /// inherited gate is verified, below the loopback exemptions, and the ingress
-    /// open removes it with the chain. The snapshot side never installs it.
+    /// gated: a published UDP port reaches the workload like a TCP one. The gate
+    /// is a table of its own, added over nfnetlink in one commit for both families
+    /// after the inherited gate is verified, with no process started, and the
+    /// ingress open deletes it in the commit that removes the INPUT half. The
+    /// snapshot side never installs it, and its open touches no such table.
     ///
-    /// RED BEFORE THE FIX: the rule was part of every close(), the source VM's too.
+    /// RED BEFORE THE CHANGE: the rule was an iptables rule inserted with a
+    /// process per family.
     #[tokio::test]
-    async fn the_udp_rejection_is_installed_on_restore_only() {
+    async fn the_udp_gate_is_a_table_added_on_restore_and_deleted_with_the_ingress_half() {
+        use crate::nftables::model::Kernel;
+        let template = Arc::new(model_template());
+        let kernel = template_armed_model(&template);
         let runner = RecordingRunner::default();
         let calls = runner.0.clone();
-        IptablesGate::new(runner).gate_udp_ingress().await.unwrap();
-        let calls = calls.lock().unwrap().join("\n");
+        let gate = IptablesGate::with_netfilter(runner, ModelNetfilter::new(kernel.clone()))
+            .with_template(Some(template.clone()));
+
+        gate.gate_udp_ingress().await.unwrap();
+        assert_eq!(calls.lock().unwrap().clone(), Vec::<String>::new());
+        {
+            let k = kernel.lock().unwrap();
+            assert_eq!(k.commits.len(), 1, "{:?}", k.commits);
+            let ops = k.commits[0].join("; ");
+            assert!(
+                ops.contains("ip add table fcvm_snapshot_udp")
+                    && ops.contains("ip6 add table fcvm_snapshot_udp"),
+                "{ops}"
+            );
+            let udp = |kernel: &Kernel, family: Family| match family {
+                Family::Ipv4 => kernel.udp_ipv4.clone(),
+                Family::Ipv6 => kernel.udp_ipv6.clone(),
+            };
+            for family in Family::BOTH {
+                let table = udp(&k, family).expect("the UDP gate's table");
+                assert!(table.set, "{}", family.name());
+                assert_eq!(
+                    table.chains,
+                    vec![("out".to_string(), 3), ("in".to_string(), 1)],
+                    "{}",
+                    family.name()
+                );
+                let rules = |chain: &str| table.rules.iter().filter(|(c, _)| c == chain).count();
+                assert_eq!((rules("out"), rules("in")), (2, 4), "{}", family.name());
+                // The iptables gate is as it was: no UDP rule joins it.
+                assert_eq!(
+                    chain_bodies(&k, family, GATE_INPUT_CHAIN).len(),
+                    4,
+                    "{}",
+                    family.name()
+                );
+            }
+        }
+        gate.open_egress().await.unwrap();
+        {
+            let k = kernel.lock().unwrap();
+            assert!(
+                k.udp_ipv4.is_some() && k.udp_ipv6.is_some(),
+                "the egress half's removal took the UDP gate"
+            );
+        }
+        gate.open().await.unwrap();
+        let k = kernel.lock().unwrap();
         assert!(
-            calls.contains(
-                "iptables -w -I FCVM_SNAPSHOT_IN 3 -p udp -m conntrack --ctdir ORIGINAL -j REJECT \
-                 --reject-with icmp-port-unreachable"
-            ) && calls.contains(
-                "ip6tables -w -I FCVM_SNAPSHOT_IN 3 -p udp -m conntrack --ctdir ORIGINAL -j REJECT \
-                 --reject-with icmp6-port-unreachable"
-            ),
-            "client-direction UDP passes the restored clone's closed ingress gate:\n{calls}"
+            k.udp_ipv4.is_none() && k.udp_ipv6.is_none(),
+            "publication left the UDP gate in place"
         );
+        for table in [&k.ipv4, &k.ipv6] {
+            assert!(!holds_gate(table, GATE_INPUT_CHAIN), "{table:?}");
+        }
+    }
+
+    /// A source's gate has no UDP table, and opening it names none: the
+    /// resume must not touch the VM it reopens beyond the gate it closed.
+    #[tokio::test]
+    async fn a_sources_reopen_touches_no_udp_table() {
+        let template = Arc::new(model_template());
+        let kernel = template_armed_model(&template);
+        let gate = IptablesGate::with_netfilter(
+            RecordingRunner::default(),
+            ModelNetfilter::new(kernel.clone()),
+        )
+        .with_template(Some(template));
+        gate.open().await.unwrap();
+        let k = kernel.lock().unwrap();
+        let ops = k.commits.iter().flatten().cloned().collect::<Vec<_>>();
         assert!(
-            !calls.contains("--ctstate NEW") && !calls.contains("FCVM_SNAPSHOT_OUT"),
-            "the UDP rule must match direction, not state, and never gate egress:\n{calls}"
+            ops.iter().all(|op| !op.contains("fcvm_snapshot_udp")),
+            "{ops:?}"
         );
+        assert!(k.udp_ipv4.is_none() && k.udp_ipv6.is_none());
+    }
+
+    /// A commit that lands between the ingress removal's read and its commit
+    /// refuses the batch whole, and the removal reads and sends it again with the
+    /// UDP gate's table in it: it is deleted once, not left.
+    #[tokio::test]
+    async fn the_udp_gate_is_deleted_when_the_ingress_removal_is_sent_again() {
+        let template = Arc::new(model_template());
+        let kernel = template_armed_model(&template);
+        let gate = IptablesGate::with_netfilter(
+            RecordingRunner::default(),
+            ModelNetfilter::new(kernel.clone()),
+        )
+        .with_template(Some(template));
+        gate.gate_udp_ingress().await.unwrap();
+        kernel.lock().unwrap().before_batch = Some(Box::new(|k| k.genid += 1));
+        gate.open().await.unwrap();
+        let k = kernel.lock().unwrap();
+        assert_eq!(k.refused, 1);
+        assert!(k.udp_ipv4.is_none() && k.udp_ipv6.is_none());
     }
 
     /// What the tracker would say of a packet, for the rules that ask it.
@@ -5642,8 +6269,6 @@ mod tests {
         on_lo: bool,
         destination_port: u16,
         tracked: Tracked,
-        /// Whether the packet runs the way its flow began.
-        original_direction: bool,
     }
 
     const SYN: Packet = Packet {
@@ -5653,7 +6278,6 @@ mod tests {
         on_lo: false,
         destination_port: 7070,
         tracked: Tracked::New,
-        original_direction: true,
     };
 
     #[derive(PartialEq, Debug)]
@@ -5697,12 +6321,6 @@ mod tests {
                         matches &= match value() {
                             "NEW" => packet.tracked == Tracked::New,
                             other => panic!("the model does not know --ctstate {other}"),
-                        }
-                    }
-                    "--ctdir" => {
-                        matches &= match value() {
-                            "ORIGINAL" => packet.original_direction,
-                            other => panic!("the model does not know --ctdir {other}"),
                         }
                     }
                     "-j" => target = Some(value().to_string()),
@@ -5813,63 +6431,248 @@ mod tests {
         }
     }
 
-    /// Closing the gate must not attach connection tracking: no rule of the
-    /// chains a snapshot installs names it. The restored clone's UDP rule is
-    /// the one rule that does, and it is not among them.
+    /// Nothing the snapshot side or the restore installs may attach connection
+    /// tracking: no rule of the chains `close()` installs names it, and the
+    /// restored clone's UDP gate runs no iptables process and holds only
+    /// expressions that read the packet or the gate's own set. The tracker
+    /// attaches for as long as any rule needs it and leaves entries for flows
+    /// open when it detaches (#2112).
     ///
-    /// RED BEFORE THE FIX: the TCP rule of every chain was `-m conntrack`.
-    #[test]
-    fn no_rule_the_snapshot_side_installs_uses_connection_tracking() {
+    /// RED BEFORE THE CHANGE: the restore's UDP rule was
+    /// `-m conntrack --ctdir ORIGINAL`.
+    #[tokio::test]
+    async fn no_rule_the_snapshot_side_or_the_restore_installs_uses_connection_tracking() {
         for network in [IPV4_LOOPBACK, IPV6_LOOPBACK] {
             let input = gate_chains_restore_input(network);
             assert!(
                 !input.contains("conntrack") && !input.contains("--ct"),
                 "closing the gate attaches connection tracking:\n{input}"
             );
-            assert!(
-                udp_ingress_rule_args(network).contains(&"conntrack"),
-                "the model below assumes the UDP rule is the tracked one"
-            );
+        }
+        let kernel = Arc::new(Mutex::new(crate::nftables::model::Kernel::default()));
+        let runner = RecordingRunner::default();
+        let calls = runner.0.clone();
+        let gate = IptablesGate::with_netfilter(runner, ModelNetfilter::new(kernel.clone()));
+        gate.gate_udp_ingress().await.unwrap();
+        let calls = calls.lock().unwrap().join("\n");
+        assert!(
+            !calls.contains("conntrack") && !calls.contains("--ct"),
+            "the restore's UDP gate attaches connection tracking:\n{calls}"
+        );
+        let k = kernel.lock().unwrap();
+        for table in [&k.udp_ipv4, &k.udp_ipv6] {
+            let table = table.as_ref().expect("the UDP gate's table");
+            assert!(!table.rules.is_empty());
+            for (chain, expressions) in &table.rules {
+                for name in crate::nftables::expression_names(expressions).unwrap() {
+                    assert!(
+                        ["meta", "cmp", "payload", "dynset", "lookup", "immediate"]
+                            .contains(&name.as_str()),
+                        "the {chain} chain's rule holds the {name} expression"
+                    );
+                }
+            }
         }
     }
 
-    /// What the restored clone's UDP rule refuses and what it passes, with the
-    /// rule in its place in the INPUT chain. A datagram from outside is refused
-    /// whether its flow is new or one a client began before the snapshot; a
-    /// datagram on a flow the guest began passes, which is what a reply is.
+    /// What the restored clone's UDP gate refuses and what it passes, run over
+    /// the rules it installs (`UDP_GATE_OUTPUT`, `UDP_GATE_INPUT`) with the set
+    /// they keep. A datagram from outside is refused whether or not a client
+    /// had exchanged traffic with the guest before the snapshot; a datagram from
+    /// the address and port the guest sent to, to the port it sent from, passes,
+    /// which is what a reply is. Nothing else the guest sent opens the way.
     #[test]
-    fn the_udp_rule_refuses_by_direction_and_passes_replies() {
-        for network in [IPV4_LOOPBACK, IPV6_LOOPBACK] {
-            let mut rules = gate_chain_rules("-s", network);
-            rules.insert(
-                2,
-                udp_ingress_rule_args(network).map(str::to_string).to_vec(),
-            );
-            let datagram = Packet {
-                protocol: "udp",
-                flags: &[],
-                ..SYN
-            };
-            let unreachable = Verdict::Rejected(port_unreachable(network).to_string());
-            for tracked in [Tracked::New, Tracked::Established] {
-                let from_a_client = Packet {
-                    tracked,
-                    ..datagram
-                };
-                assert_eq!(through(&rules, "-s", from_a_client), unreachable);
-            }
-            let reply = Packet {
-                tracked: Tracked::Established,
-                original_direction: false,
-                ..datagram
-            };
-            assert_eq!(through(&rules, "-s", reply), Verdict::Passed);
-            let own = Packet {
-                on_lo: true,
-                ..datagram
-            };
-            assert_eq!(through(&rules, "-s", own), Verdict::Passed);
+    fn the_udp_gate_refuses_a_peer_the_guest_has_not_sent_to_and_passes_replies() {
+        use crate::nftables::{UdpGateRule, UDP_GATE_INPUT, UDP_GATE_OUTPUT};
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy)]
+        struct Datagram {
+            peer: u8,
+            peer_port: u16,
+            local_port: u16,
+            udp: bool,
+            on_lo: bool,
+            from_loopback: bool,
+            /// A fragment after the first of an IPv6 datagram: no UDP header.
+            later_fragment: bool,
         }
+        let datagram = Datagram {
+            peer: 9,
+            peer_port: 6000,
+            local_port: 5000,
+            udp: true,
+            on_lo: false,
+            from_loopback: false,
+            later_fragment: false,
+        };
+        #[derive(Default)]
+        struct Guest {
+            peers: HashSet<(u8, u16, u16)>,
+        }
+        impl Guest {
+            /// The guest sends `sent`, as seen from the guest.
+            fn sends(&mut self, sent: Datagram) {
+                for rule in UDP_GATE_OUTPUT {
+                    match rule {
+                        UdpGateRule::SkipLoopbackInterface if sent.on_lo => return,
+                        UdpGateRule::SkipLoopbackInterface => {}
+                        UdpGateRule::Record if sent.udp => {
+                            self.peers
+                                .insert((sent.peer, sent.peer_port, sent.local_port));
+                        }
+                        UdpGateRule::Record => {}
+                        other => panic!("{other:?} is not an output rule"),
+                    }
+                }
+            }
+            /// Whether `got` reaches the guest.
+            fn receives(&self, got: Datagram) -> bool {
+                for rule in UDP_GATE_INPUT {
+                    match rule {
+                        UdpGateRule::PassLoopbackInterface if got.on_lo => return true,
+                        UdpGateRule::PassLoopbackSource if got.from_loopback => return true,
+                        UdpGateRule::PassKnownPeer
+                            if got.udp
+                                && !got.later_fragment
+                                && self.peers.contains(&(
+                                    got.peer,
+                                    got.peer_port,
+                                    got.local_port,
+                                )) =>
+                        {
+                            return true
+                        }
+                        UdpGateRule::DropUdp if got.udp && !got.later_fragment => return false,
+                        UdpGateRule::PassLoopbackInterface
+                        | UdpGateRule::PassLoopbackSource
+                        | UdpGateRule::PassKnownPeer
+                        | UdpGateRule::DropUdp => {}
+                        UdpGateRule::Record | UdpGateRule::SkipLoopbackInterface => {
+                            panic!("{rule:?} is not an input rule")
+                        }
+                    }
+                }
+                true
+            }
+        }
+
+        // A datagram the guest sends on `lo` takes no place in the set: the input
+        // chain passes `lo` without asking it, and a guest busy with local UDP would
+        // otherwise fill the 8192 places and leave a real peer's reply no room.
+        let mut local = Guest::default();
+        local.sends(Datagram {
+            on_lo: true,
+            ..datagram
+        });
+        assert!(
+            local.peers.is_empty(),
+            "a datagram on lo took a place in the set: {:?}",
+            local.peers
+        );
+
+        let mut guest = Guest::default();
+        assert!(!guest.receives(datagram), "a datagram from outside");
+        guest.sends(datagram);
+        assert!(guest.receives(datagram), "the reply to what the guest sent");
+        assert!(
+            !guest.receives(Datagram {
+                peer_port: 6001,
+                ..datagram
+            }),
+            "another port of the peer"
+        );
+        assert!(
+            !guest.receives(Datagram {
+                local_port: 5001,
+                ..datagram
+            }),
+            "another local port"
+        );
+        assert!(
+            !guest.receives(Datagram {
+                peer: 10,
+                ..datagram
+            }),
+            "another peer"
+        );
+        assert!(
+            guest.receives(Datagram {
+                udp: false,
+                ..datagram
+            }),
+            "only UDP is gated"
+        );
+        assert!(
+            guest.receives(Datagram {
+                later_fragment: true,
+                ..datagram
+            }),
+            "a later fragment of a reply passes, or the reply never reassembles"
+        );
+        assert!(guest.receives(Datagram {
+            on_lo: true,
+            peer: 1,
+            ..datagram
+        }));
+        assert!(guest.receives(Datagram {
+            from_loopback: true,
+            peer: 1,
+            ..datagram
+        }));
+    }
+
+    /// The gate's expressions, by rule: which header fields each reads. The
+    /// pinned list is what the real kernel accepted and answered correctly
+    /// when the gate was written (`nft list ruleset` prints these rules as
+    /// `update @peers { ip daddr . udp dport . udp sport }` on the output hook
+    /// and `ip saddr . udp sport . udp dport @peers return` on the input hook).
+    /// The drop rule loads the transport header before it drops: that load fails on
+    /// a later IPv6 fragment, which ends the rule and passes the fragment. Without the
+    /// load a known peer's fragmented reply lost every fragment after the first, as
+    /// measured in a network namespace (a 4000-byte reply from a peer the guest had
+    /// sent to was dropped, and arrived with the load).
+    ///
+    /// RED BEFORE THE FIX: the drop rule was `meta`, `cmp`, `immediate`.
+    #[test]
+    fn the_udp_gate_rules_name_the_expressions_the_kernel_was_checked_with() {
+        use crate::nftables::{expression_names, UdpGateRule, UDP_GATE_INPUT, UDP_GATE_OUTPUT};
+        let (batch, _, _) = crate::nftables::udp_gate_install_batch();
+        assert!(!batch.is_empty());
+        let names = |rule| {
+            [Family::Ipv4, Family::Ipv6].map(|family| {
+                expression_names(&crate::nftables::udp_rule_expressions(family, rule)).unwrap()
+            })
+        };
+        let expected = |list: &[&str]| {
+            let one = list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            [one.clone(), one]
+        };
+        assert_eq!(
+            names(UdpGateRule::Record),
+            expected(&["meta", "cmp", "payload", "payload", "payload", "dynset"])
+        );
+        assert_eq!(
+            names(UdpGateRule::PassKnownPeer),
+            expected(&[
+                "meta",
+                "cmp",
+                "payload",
+                "payload",
+                "payload",
+                "lookup",
+                "immediate"
+            ])
+        );
+        assert_eq!(
+            names(UdpGateRule::DropUdp),
+            expected(&["meta", "cmp", "payload", "immediate"])
+        );
+        assert_eq!(
+            names(UdpGateRule::SkipLoopbackInterface),
+            expected(&["meta", "cmp", "immediate"])
+        );
+        assert_eq!(UDP_GATE_OUTPUT.len() + UDP_GATE_INPUT.len(), 6);
     }
 
     /// Runner that answers `-S` with a canned dump and records every call.
@@ -6489,7 +7292,7 @@ mod tests {
             .retain(|(chain, _, _)| *chain != "INPUT");
         let before = kernel.lock().unwrap().ipv4.clone();
         let generation = crate::nftables::generation(&mut channel).unwrap();
-        let (batch, _, end) = crate::nftables::removal_batch(&removals, generation).unwrap();
+        let (batch, _, end) = crate::nftables::removal_batch(&removals, false, generation).unwrap();
         let error = crate::nftables::commit(&mut channel, &batch, end).unwrap_err();
         assert!(format!("{error:#}").contains("No such file"), "{error:#}");
         let k = kernel.lock().unwrap();
@@ -7235,7 +8038,7 @@ mod tests {
         let locked = prepare
             .find("let _transaction_lock = acquire_boundary_lock_at(lock)")
             .expect("the prepare takes no boundary lock");
-        assert!(locked < prepare.find("BoundaryMarks::mark(").unwrap());
+        assert!(locked < prepare.find(".mark_owed(token)").unwrap());
         assert!(locked < prepare.find("freeze();").unwrap());
         assert!(locked < prepare.find("boundary()").unwrap());
         assert!(
@@ -7243,7 +8046,7 @@ mod tests {
                 .contains("Path::new(BOUNDARY_LOCK_PATH),")
         );
         let restored = function_body(source, "pub struct RestoredNetwork {");
-        assert!(restored.contains("_transaction_lock: std::fs::File,"));
+        assert!(restored.contains("_transaction_lock: crate::flock::Held,"));
         assert!(restored.contains("gate: IptablesGate<SystemCommandRunner>,"));
         // A clone whose restore or publication failed keeps the 0 and is powered off:
         // both steps are inside `handle_clone_restore`, and its failure shuts the VM down.
@@ -8281,13 +9084,64 @@ mod tests {
         ));
     }
 
+    /// The cgroup handed to a container user is the one crun records for the container
+    /// and makes beside podman's: the unit's child named by the id. A status with no
+    /// cgroup, or with any other, hands nothing over. The status is what crun 1.14 wrote
+    /// for a `--userns=keep-id` container started in the unit's `container/` cgroup.
+    #[test]
+    fn a_users_container_cgroup_is_the_units_child_named_by_the_id() {
+        let id = "5fc72ddd9a477c7e893940e14db3af53627e2625855456cca16cd1b55d0428eb";
+        let status = |cgroup: &str| {
+            format!(
+                r#"{{"pid": 550, "process-start-time": 196, "cgroup-path": "{cgroup}",
+                     "scope": "", "systemd-cgroup": false, "owner": "root"}}"#
+            )
+        };
+        let own = format!("/system.slice/fc-agent.service/{id}");
+        assert_eq!(
+            super::users_container_cgroup(status(&own).as_bytes(), id).unwrap(),
+            Some(std::path::PathBuf::from(format!("/sys/fs/cgroup{own}")))
+        );
+        for other in [
+            String::new(),
+            "/".to_string(),
+            "/system.slice/fc-agent.service".to_string(),
+            "/system.slice/fc-agent.service/agent".to_string(),
+            format!("/system.slice/fc-agent.service/container/{id}"),
+            format!("/user.slice/user-1000.slice/{id}"),
+            format!("/system.slice/fc-agent.service/{id}/../agent"),
+        ] {
+            assert_eq!(
+                super::users_container_cgroup(status(&other).as_bytes(), id).unwrap(),
+                None,
+                "{other:?}"
+            );
+        }
+        let no_cgroup = r#"{"pid": 550, "owner": "root"}"#;
+        assert_eq!(
+            super::users_container_cgroup(no_cgroup.as_bytes(), id).unwrap(),
+            None
+        );
+        // An id that is not one is never made into a path.
+        assert_eq!(
+            super::users_container_cgroup(
+                status("/system.slice/fc-agent.service/..").as_bytes(),
+                ".."
+            )
+            .unwrap(),
+            None
+        );
+        assert!(super::users_container_cgroup(b"not json", id).is_err());
+    }
+
     /// The process `crun exec` runs for the hook is the container's own (its
-    /// environment, working directory, user, rlimits and labels, as its runtime
-    /// holds them) with the hook's command and no terminal, and with what podman
-    /// gives an exec session in place of what the start gave the container: the
-    /// session's capability sets, its supplementary groups, and no `HOSTNAME` the
-    /// start added. The configs are what podman 4.9.3 wrote for a root container
-    /// of an Alpine image and for a `--userns=keep-id` one, cut to their process.
+    /// environment, working directory, user and labels, as its runtime holds them)
+    /// with the hook's command and no terminal, and with what podman 6 gives an exec
+    /// session in place of what the start gave the container: the session's
+    /// capability sets, its supplementary groups, no rlimit the container was not
+    /// created with, and no `HOSTNAME` the start added. The configs are the shape
+    /// podman writes for a root container of an Alpine image and for a
+    /// `--userns=keep-id` one, cut to their process.
     #[test]
     fn the_hook_process_is_a_podman_exec_sessions() {
         use crate::container::ExecSession;
@@ -8295,10 +9149,7 @@ mod tests {
             command: "mctile restored".to_string(),
         }
         .args();
-        let session = |user_set, hostname_set| ExecSession {
-            user_set,
-            hostname_set,
-        };
+        let session = |hostname_set| ExecSession { hostname_set };
         let made = |config: &str, session| -> serde_json::Value {
             serde_json::from_str(&exec_process(config.as_bytes(), &args, session).unwrap()).unwrap()
         };
@@ -8309,21 +9160,15 @@ mod tests {
             "user":{{"uid":0,"gid":0,"umask":18,"additionalGids":[0,1,2,3,4,6,10,11,20,26,27]}},
             "args":["sleep","600"],"env":["PATH=/usr/bin","container=podman","FOO=bar","HOME=/root","HOSTNAME=tile"],
             "cwd":"/srv","capabilities":{{"bounding":{caps},"effective":["CAP_KILL"],"permitted":["CAP_KILL"],"inheritable":["CAP_KILL"]}},
-            "rlimits":[{{"type":"RLIMIT_NOFILE","hard":65536,"soft":65536}}],
+            "rlimits":[{{"type":"RLIMIT_NOFILE","hard":65536,"soft":65536}},{{"type":"RLIMIT_NPROC","hard":1048576,"soft":1048576}}],
             "apparmorProfile":"containers-default-0.57.4","oomScoreAdj":0,"noNewPrivileges":true}},
             "root":{{"path":"/merged"}},"hostname":"tile"}}"#
         );
         let config: serde_json::Value = serde_json::from_str(&root).unwrap();
-        let process = made(&root, session(Some(false), Some(false)));
+        let process = made(&root, session(Some(false)));
         assert_eq!(process["args"], serde_json::json!(args));
         assert_eq!(process["terminal"], false);
-        for kept in [
-            "cwd",
-            "rlimits",
-            "apparmorProfile",
-            "oomScoreAdj",
-            "noNewPrivileges",
-        ] {
+        for kept in ["cwd", "apparmorProfile", "oomScoreAdj", "noNewPrivileges"] {
             assert_eq!(process[kept], config["process"][kept], "{kept}");
         }
         let caps: serde_json::Value = serde_json::from_str(caps).unwrap();
@@ -8335,11 +9180,19 @@ mod tests {
             serde_json::json!([])
         );
         assert!(process["capabilities"].get("ambient").is_none());
-        // A session of a container with no user has no supplementary groups, and no
-        // HOSTNAME that only the start set.
+        // The container was created with a nofile ulimit and no nproc one: the
+        // start added RLIMIT_NPROC, and a session carries only the nofile limit.
+        assert_eq!(
+            process["rlimits"],
+            serde_json::json!([{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}])
+        );
+        // A session of a container with no user has root's primary group and the
+        // groups the image's /etc/group gives root, and no HOSTNAME that only the
+        // start set.
         assert_eq!(
             process["user"],
-            serde_json::json!({"uid": 0, "gid": 0, "umask": 18})
+            serde_json::json!({"uid": 0, "gid": 0, "umask": 18,
+                "additionalGids": [0, 1, 2, 3, 4, 6, 10, 11, 20, 26, 27]})
         );
         assert_eq!(
             process["env"],
@@ -8349,32 +9202,21 @@ mod tests {
         // origin is unknown stays, as the container's own processes have it.
         for hostname_set in [Some(true), None] {
             assert_eq!(
-                made(&root, session(Some(false), hostname_set))["env"],
+                made(&root, session(hostname_set))["env"],
                 config["process"]["env"],
                 "{hostname_set:?}"
             );
         }
-        // An image that names root as its user: the session has root's groups, less
-        // the primary one the start added.
-        assert_eq!(
-            made(&root, session(Some(true), Some(false)))["user"]["additionalGids"],
-            serde_json::json!([1, 2, 3, 4, 6, 10, 11, 20, 26, 27])
-        );
-        // Unknown takes none: never more groups than a session has.
-        assert!(made(&root, session(None, None))["user"]
-            .get("additionalGids")
-            .is_none());
-
         // A container user other than root holds what the container's effective set
-        // holds, here nothing: no exec session of it gets the bounding set. Its
-        // primary group is not among a session's supplementary groups.
+        // holds, here nothing: no exec session of it gets the bounding set. A session
+        // has its primary group and its groups, sorted, as the start gave them.
         let user = r#"{"process":{"user":{"uid":1000,"gid":1000,"umask":18,"additionalGids":[1000,44]},
             "args":["sleep","600"],"env":["HOME=/home/app"],"cwd":"/",
             "capabilities":{"bounding":["CAP_CHOWN","CAP_KILL"]}}}"#;
-        let process = made(user, session(Some(true), Some(false)));
+        let process = made(user, session(Some(false)));
         assert_eq!(
             process["user"],
-            serde_json::json!({"uid": 1000, "gid": 1000, "umask": 18, "additionalGids": [44]})
+            serde_json::json!({"uid": 1000, "gid": 1000, "umask": 18, "additionalGids": [44, 1000]})
         );
         assert_eq!(
             process["capabilities"]["bounding"],
@@ -9215,6 +10057,7 @@ mod tests {
         BoundaryMarks {
             owed: dir.join("run").join("owed"),
             restore: dir.join("run").join("restore"),
+            cancelled: dir.join("run").join("cancelled"),
         }
     }
 
@@ -9251,7 +10094,8 @@ mod tests {
             vec!["gate-open-failed"; REOPEN_TRIES as usize],
             "the reopen is tried a bounded number of times"
         );
-        let resumed = retire_source_boundary(reopened, &store, &marks);
+        let resumed =
+            retire_source_boundary(reopened, &store, &marks, std::time::Duration::ZERO).await;
         assert!(
             !resumed.gate_open,
             "the caller would thaw behind a closed gate"
@@ -9268,7 +10112,8 @@ mod tests {
         // The host runs the one-shot again, and the gate opens on its second try.
         state.lock().unwrap().failing_gate_opens = 1;
         let reopened = reopen_owed_gate(&gate, std::time::Duration::ZERO).await;
-        let resumed = retire_source_boundary(reopened, &store, &marks);
+        let resumed =
+            retire_source_boundary(reopened, &store, &marks, std::time::Duration::ZERO).await;
         assert!(resumed.gate_open);
         resumed.result.unwrap();
         assert!(store.load().is_err());
@@ -9280,7 +10125,7 @@ mod tests {
         let resume = function_body(source, "async fn resume_source_network_with<");
         let reopen = resume.find("reopen_owed_gate(gate, REOPEN_PAUSE)").unwrap();
         let retire = resume
-            .find("retire_source_boundary(reopened, store, marks)")
+            .find("retire_source_boundary(reopened, store, marks, REOPEN_PAUSE)")
             .unwrap();
         assert!(reopen < retire);
         assert!(
@@ -9319,6 +10164,7 @@ mod tests {
                 prepare_snapshot_network_in(
                     marks,
                     lock,
+                    Some("create-a"),
                     || {
                         assert!(marks.owed.exists(), "frozen before the boundary is owed");
                         events.lock().unwrap().push("freeze");
@@ -9492,7 +10338,7 @@ mod tests {
         // later snapshot create's prepare): the count starts again, so the hold is not
         // abandoned inside that create's boundary.
         let cap = crate::payload_freeze::UNCOUNTED_LOOKS_CAP;
-        let working: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+        let working: std::sync::Mutex<Option<crate::flock::Held>> = std::sync::Mutex::new(None);
         looks.store(0, Ordering::SeqCst);
         let end = hold_the_container_start_with(
             &marks,
@@ -9591,7 +10437,7 @@ mod tests {
         // reads the note before it retires the mark.
         let agent = include_str!("agent.rs").replace(char::is_whitespace, "");
         let noted = agent
-            .find("crate::snapshot_network::note_the_agent_restarted_in_a_boundary();")
+            .find("crate::snapshot_network::note_the_agent_restarted_in_a_boundary().await;")
             .expect("the agent notes its restart");
         assert!(
             noted
@@ -9604,12 +10450,626 @@ mod tests {
         let resume = &resume[..resume.find("\nasync fn reopen_owed_gate<").unwrap()];
         let read = resume.find("marks.agent_restarted()").unwrap();
         let retired = resume
-            .find("retire_source_boundary(reopened, store, marks)")
+            .find("retire_source_boundary(reopened, store, marks, REOPEN_PAUSE)")
             .unwrap();
         let reported = resume
             .find("eprintln!(\"[fc-agent] {AGENT_RESTARTED_REPORT}\")")
             .unwrap();
         assert!(read < retired && retired < reported);
+    }
+
+    /// The gate is a chain or a jump to one, in a rules listing: not the chain's name in
+    /// some other rule's comment, which held a restarted agent's container start for 300
+    /// looks on an open gate.
+    #[test]
+    fn a_gate_is_a_chain_or_a_jump_to_one_not_a_name_in_a_comment() {
+        for gate in [
+            "-N FCVM_SNAPSHOT_IN",
+            "-P INPUT ACCEPT\n-A INPUT -j FCVM_SNAPSHOT_IN",
+            "-A OUTPUT -p tcp -j FCVM_SNAPSHOT_OUT",
+            "-A FCVM_SNAPSHOT_OUT -p tcp -j REJECT --reject-with tcp-reset",
+            "-A INPUT -g FCVM_SNAPSHOT_IN",
+        ] {
+            assert!(rules_hold_the_gate(gate), "{gate}");
+        }
+        for not_gate in [
+            "",
+            "-P INPUT ACCEPT\n-P OUTPUT ACCEPT",
+            "-A INPUT -m comment --comment FCVM_SNAPSHOT_IN -j ACCEPT",
+            "-A INPUT -m comment --comment \"before FCVM_SNAPSHOT_OUT\" -j ACCEPT",
+            // a comment of several words that reads like a jump: the listing quotes it
+            "-A INPUT -m comment --comment \"x -j FCVM_SNAPSHOT_IN y\" -j ACCEPT",
+            "-A INPUT -m comment --comment \"a \\\" -j FCVM_SNAPSHOT_IN\" -j ACCEPT",
+            "-A INPUT -m comment --comment \"-j\" -j ACCEPT",
+            "-N FCVM_SNAPSHOT_INNER\n-A INPUT -j FCVM_SNAPSHOT_INNER",
+        ] {
+            assert!(!rules_hold_the_gate(not_gate), "{not_gate}");
+        }
+    }
+
+    /// A restore whose `restore-under-way` mark cannot be removed is not acknowledged:
+    /// with the mark left, the clone would refuse every snapshot for the rest of its
+    /// life while its host believed it restored. A mark that is already gone is fine.
+    ///
+    /// RED BEFORE THE FIX: the failure was a warning, and the acknowledgement followed.
+    #[test]
+    fn a_restore_whose_mark_cannot_be_removed_is_not_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        end_restore_boundary_in(&marks).expect("a mark already gone is removed");
+        begin_restore_boundary_in(&marks).unwrap();
+        end_restore_boundary_in(&marks).unwrap();
+        assert!(!marks.restore_under_way());
+        // a mark that cannot be removed: a directory with something in it
+        std::fs::create_dir_all(marks.restore.join("held")).unwrap();
+        assert!(end_restore_boundary_in(&marks).is_err());
+
+        let watcher: String = include_str!("mmds.rs").split_whitespace().collect();
+        let ended = watcher
+            .find("ifletErr(error)=crate::snapshot_network::end_restore_boundary(){signals.restore_status.fail();")
+            .expect("the watcher does not fail the restore on the mark");
+        assert!(
+            ended
+                < watcher
+                    .find("crate::vsock::notify_restore_complete(current,&phases)")
+                    .unwrap()
+        );
+    }
+
+    /// The resume looks for a restore once more after its last wait and before it touches
+    /// the gate, which narrows the window in which the two meet and does not close it; and
+    /// what follows an open gate is done whatever became of the cleanup.
+    ///
+    /// - A restore takes the boundary at its dispatch without the lock, so one dispatched
+    ///   while a resume waited for the console's release found the resume already past its
+    ///   checks: the resume then opened the gate and retired the manifest of a clone in
+    ///   the middle of its restore.
+    /// - A resume that opened the gate and could not clear `owed` returned before it asked
+    ///   the output writer to reconnect, and the container's output after the snapshot was
+    ///   lost.
+    #[test]
+    fn a_resume_looks_for_a_restore_before_the_gate_and_recovers_behind_an_open_one() {
+        let source = include_str!("snapshot_network.rs");
+        let resume = &source[source.find("async fn resume_source_network_with<").unwrap()..];
+        let resume = &resume[..resume.find("\nasync fn reopen_owed_gate<").unwrap()];
+        let released = resume
+            .find("crate::console::request_source_release().await")
+            .unwrap();
+        let offline = resume.find("chronyc(&[\"offline\"]).await").unwrap();
+        let looked = resume.rfind("if marks.restore_under_way() {").unwrap();
+        let reopened = resume
+            .find("reopen_owed_gate(gate, REOPEN_PAUSE).await")
+            .unwrap();
+        assert!(released < looked && offline < looked && looked < reopened);
+        let closed = resume
+            .find("if !resumed.gate_open {\n        return resumed;")
+            .unwrap();
+        assert!(!resume.contains("if resumed.result.is_err() {"));
+        assert!(closed < resume.find("crate::output::request_reconnect()").unwrap());
+        assert!(closed < resume.find("chrony_burst().await").unwrap());
+    }
+
+    /// The watchdog's allowance for the host's asking is for an owed boundary whose gate
+    /// is still installed. A mark with its gate open (a resume killed after it opened the
+    /// gate, the host gone) gets none: the container frozen behind that open gate is
+    /// thawed at the usual deadline, as before the allowance existed.
+    #[test]
+    fn the_hosts_asking_time_is_for_an_owed_boundary_behind_its_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        let unread = || -> Result<bool> { panic!("the gate was read with nothing owed") };
+        assert!(!source_gate_is_owed_with(&marks, unread));
+        marks.mark_owed(Some("create-a")).unwrap();
+        assert!(source_gate_is_owed_with(&marks, || Ok(true)));
+        assert!(!source_gate_is_owed_with(&marks, || Ok(false)));
+        // a gate that cannot be read is taken for installed; the allowance is bounded
+        assert!(source_gate_is_owed_with(&marks, || bail!("iptables")));
+        // a restore's boundary is not a source's
+        begin_restore_boundary_in(&marks).unwrap();
+        assert!(!source_gate_is_owed_with(&marks, unread));
+        let watchdog = include_str!("payload_freeze.rs");
+        assert!(watchdog.contains("source_owed: &crate::snapshot_network::source_gate_is_owed,"));
+    }
+
+    /// The `owed` mark is replaced whole or not at all, and a write that fails leaves
+    /// nothing behind. Its content says which snapshot's boundary is owed and whether the
+    /// agent restarted in it; written in place, a write that failed after the truncation
+    /// left an empty mark, which any tokenless resume may act on. Staged under one fixed
+    /// name, two writers staged over each other, and a failed write left its staged file.
+    #[test]
+    fn a_failed_write_of_the_owed_mark_leaves_the_mark_that_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        marks.mark_owed(Some("create-a")).unwrap();
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(marks.owed.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let only_the_mark = files();
+        assert_eq!(only_the_mark.len(), 1);
+
+        // the staged file is written in part and the write fails (a full /run)
+        let staged_names = Mutex::new(Vec::new());
+        for _ in 0..2 {
+            let failed =
+                BoundaryMarks::write_mark_with(&marks.owed, "token=create-b\n", |staged, _| {
+                    staged_names.lock().unwrap().push(staged.to_path_buf());
+                    std::fs::write(staged, "tok")?;
+                    Err(io::Error::other("no space left on device"))
+                });
+            assert!(failed.is_err());
+            assert_eq!(marks.owed_token().as_deref(), Some("create-a"));
+            assert_eq!(
+                files(),
+                only_the_mark,
+                "a failed write left its staged file"
+            );
+        }
+        // each write stages under a name of its own, beside the mark
+        let staged_names = staged_names.into_inner().unwrap();
+        assert_ne!(staged_names[0], staged_names[1]);
+        assert!(staged_names
+            .iter()
+            .all(|staged| staged.parent() == marks.owed.parent() && *staged != marks.owed));
+        // the rename fails: the same
+        let in_the_way = dir.path().join("in-the-way");
+        std::fs::create_dir_all(in_the_way.join("kept")).unwrap();
+        assert!(BoundaryMarks::write_mark(&in_the_way, "x").is_err());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "a failed rename left its staged file"
+        );
+
+        // every writer of the mark goes through it
+        marks.note_agent_restarted().unwrap();
+        assert_eq!(marks.owed_token().as_deref(), Some("create-a"));
+        assert!(marks.agent_restarted());
+        assert_eq!(files(), only_the_mark);
+        let source = include_str!("snapshot_network.rs");
+        let marks_impl = &source[source.find("\nimpl BoundaryMarks {").unwrap()..];
+        let marks_impl = &marks_impl[..marks_impl.find("\n}\n").unwrap()];
+        assert_eq!(
+            marks_impl.matches("std::fs::write(").count(),
+            1,
+            "a mark is written in place"
+        );
+        assert!(marks_impl.contains("std::fs::write(staged, content)"));
+    }
+
+    /// The restarted agent's note is written under the boundary lock, with the mark
+    /// looked at again there. It is a read of the mark and a write of it, and every other
+    /// writer holds the lock: without it the note wrote back a mark a resume had just
+    /// cleared, or put an older prepare's token over a newer one's.
+    #[tokio::test]
+    async fn the_restarted_agents_note_waits_for_the_boundary_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        let lock = dir.path().join("run").join("lock");
+        let pause = std::time::Duration::from_millis(5);
+        let note = |tries: u32| note_agent_restart_under_the_lock(&marks, &lock, tries, pause);
+
+        // nothing owed: nothing written, no mark made
+        assert!(!note(1).await.unwrap());
+        assert!(!marks.owed.exists());
+        // a source's boundary, nobody at work on it: noted, the token kept
+        marks.mark_owed(Some("create-a")).unwrap();
+        assert!(note(1).await.unwrap());
+        assert!(marks.agent_restarted());
+        assert_eq!(marks.owed_token().as_deref(), Some("create-a"));
+
+        // A resume holds the lock. The note does not touch the mark while it does; the
+        // resume clears the mark and lets go; the note finds nothing owed and writes
+        // nothing back.
+        marks.mark_owed(Some("create-b")).unwrap();
+        let held = acquire_boundary_lock_at(&lock).unwrap();
+        let before = std::fs::read_to_string(&marks.owed).unwrap();
+        let resume = async {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            assert_eq!(
+                std::fs::read_to_string(&marks.owed).unwrap(),
+                before,
+                "the note was written while a one-shot held the boundary lock"
+            );
+            BoundaryMarks::clear(&marks.owed).unwrap();
+            drop(held);
+        };
+        let (noted, ()) = tokio::join!(note(2_000), resume);
+        assert!(!noted.unwrap());
+        assert!(
+            !marks.owed.exists(),
+            "the note wrote back a mark a resume had cleared"
+        );
+
+        // a lock that stays held: given up on, the mark as it was
+        marks.mark_owed(Some("create-c")).unwrap();
+        let before = std::fs::read_to_string(&marks.owed).unwrap();
+        let held = acquire_boundary_lock_at(&lock).unwrap();
+        assert!(note(3).await.is_err());
+        assert_eq!(std::fs::read_to_string(&marks.owed).unwrap(), before);
+        drop(held);
+        // a restore's boundary is not a source's
+        begin_restore_boundary_in(&marks).unwrap();
+        assert!(!note(1).await.unwrap());
+    }
+
+    /// The gate's state as the freeze watchdog reads it: either family's listing, with a
+    /// failed listing an error, and a listing that does not end killed at its limit.
+    #[test]
+    fn the_watchdogs_gate_read_is_bounded() {
+        let asked = Mutex::new(Vec::new());
+        let read = |v4: Result<&'static str>, v6: Result<&'static str>| {
+            let mut answers = vec![v6, v4];
+            gate_is_installed_from(|program| {
+                asked.lock().unwrap().push(program.to_string());
+                answers.pop().unwrap().map(str::to_string)
+            })
+        };
+        assert!(!read(Ok("-P INPUT ACCEPT"), Ok("-P INPUT ACCEPT")).unwrap());
+        assert!(read(Ok("-P INPUT ACCEPT"), Ok("-N FCVM_SNAPSHOT_OUT")).unwrap());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["iptables", "ip6tables", "iptables", "ip6tables"]
+        );
+        assert!(read(
+            Ok("-A INPUT -j FCVM_SNAPSHOT_IN"),
+            Err(anyhow::anyhow!("unread"))
+        )
+        .unwrap());
+        assert!(read(Ok("-P INPUT ACCEPT"), Err(anyhow::anyhow!("xtables lock"))).is_err());
+        assert!(read(Err(anyhow::anyhow!("xtables lock")), Ok("")).is_err());
+
+        let limit = std::time::Duration::from_secs(20);
+        assert_eq!(
+            output_within("sh", &["-c", "printf '%s\\n' '-N FCVM_SNAPSHOT_IN'"], limit).unwrap(),
+            "-N FCVM_SNAPSHOT_IN\n"
+        );
+        assert!(output_within("sh", &["-c", "exit 4"], limit).is_err());
+        assert!(output_within("fcvm-no-such-program", &[], limit).is_err());
+        // one that does not end is killed, and the read returns
+        let started = std::time::Instant::now();
+        let hung = output_within("sleep", &["60"], std::time::Duration::from_millis(200));
+        assert!(format!("{:#}", hung.unwrap_err()).contains("was killed"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // what the watchdog runs: a wait for the xtables lock that ends by itself
+        let source = include_str!("snapshot_network.rs");
+        assert!(
+            source.contains("output_within(program, &[\"-w\", \"2\", \"-S\"], GATE_LISTING_LIMIT)")
+        );
+    }
+
+    /// A resume that opened the gate tries the cleanup more than once before it settles
+    /// for "open, and not cleaned up", which the host takes for final.
+    #[tokio::test]
+    async fn a_resume_retries_the_cleanup_behind_an_open_gate() {
+        struct FailingRemoves(MemoryStore, AtomicU32);
+        impl ManifestStore for FailingRemoves {
+            fn save(&self, manifest: &SnapshotNetworkManifest) -> Result<()> {
+                self.0.save(manifest)
+            }
+            fn load(&self) -> Result<SnapshotNetworkManifest> {
+                self.0.load()
+            }
+            fn remove(&self) -> Result<()> {
+                if self.1.fetch_sub(1, Ordering::SeqCst) > 0 {
+                    bail!("injected manifest retirement failure");
+                }
+                self.1.store(0, Ordering::SeqCst);
+                self.0.remove()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        let marks = &marks;
+        let retire = |failures: u32| async move {
+            let store = FailingRemoves(MemoryStore::default(), AtomicU32::new(failures));
+            marks.mark_owed(Some("create-a")).unwrap();
+            retire_source_boundary(Ok(()), &store, marks, std::time::Duration::ZERO).await
+        };
+        // a failure that passes: clean
+        let resumed = retire(RETIRE_TRIES - 1).await;
+        assert!(resumed.gate_open && resumed.result.is_ok());
+        assert!(!marks.owed.exists());
+        // one that does not: open, with the error, the mark left
+        let resumed = retire(RETIRE_TRIES).await;
+        assert!(resumed.gate_open && resumed.result.is_err());
+        assert!(marks.owed.exists());
+        // a gate that did not open: nothing is retired
+        let store = MemoryStore::default();
+        let closed = retire_source_boundary(
+            Err(anyhow::anyhow!("nf_tables")),
+            &store,
+            marks,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        assert!(!closed.gate_open && marks.owed.exists());
+    }
+
+    /// A resume that finds a restore under way after its waits touches nothing: the gate
+    /// is not asked to open and the manifest stays. Run, with a model gate.
+    #[tokio::test]
+    async fn a_resume_that_meets_a_restore_after_its_waits_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        let store = MemoryStore::default();
+        store
+            .save(&SnapshotNetworkManifest {
+                version: MANIFEST_VERSION,
+                routes: Vec::new(),
+                sockets: Vec::new(),
+            })
+            .unwrap();
+        let state = Arc::new(Mutex::new(ModelState {
+            gate_closed: true,
+            egress_closed: true,
+            ..Default::default()
+        }));
+        let gate = ModelGate(state.clone());
+        // the restore was dispatched while the resume waited: its mark is there now
+        begin_restore_boundary_in(&marks).unwrap();
+        // The `rcu_expedited` switch and its record are a directory's here, not the
+        // machine's.
+        let rcu = (
+            dir.path().join("rcu_expedited"),
+            dir.path().join("rcu-before"),
+        );
+        let resumed =
+            resume_source_network_with(&gate, &store, &marks, (&rcu.0, &rcu.1), None).await;
+        assert!(!rcu.0.exists() && !rcu.1.exists());
+        assert!(!resumed.gate_open);
+        assert!(resumed
+            .result
+            .is_err_and(|error| error.downcast_ref::<RestoreUnderWay>().is_some()));
+        let state = state.lock().unwrap();
+        assert!(state.events.is_empty(), "{:?}", state.events);
+        assert!(state.gate_closed);
+        assert!(store.load().is_ok(), "the restore's manifest was retired");
+    }
+
+    /// A resume acts only on the boundary it was sent for (#2159).
+    ///
+    /// The host gives every snapshot create a token. The prepare writes it into the
+    /// `owed` mark and every resume of that create carries it. A resume with another
+    /// create's token, or with none where the mark has one, changes nothing: the resume
+    /// itself is not run, the result says the gate is not open (so the one-shot thaws
+    /// nothing), and the mark is as it was.
+    ///
+    /// The case this is for: a resume the host gave up on, delivered late, between a
+    /// later create's prepare and its pause.
+    ///
+    /// A clone inherits its source's mark, token included, until its restore is
+    /// dispatched and clears it. Before that a resume with the source's token would be
+    /// obeyed, as any resume was before; no path sends one (the source's host addresses
+    /// the source's vsock, and a create of the clone carries a token of its own, which
+    /// this refuses). After the dispatch both one-shots are refused for the restore.
+    ///
+    /// RED BEFORE THE FIX: every resume acted on whatever boundary was owed.
+    #[tokio::test]
+    async fn a_resume_acts_only_on_the_boundary_it_was_sent_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        let lock = dir.path().join("run").join("lock");
+        let ran = AtomicU32::new(0);
+        let resume = |token: Option<&'static str>| {
+            resume_source_network_in(&marks, &lock, token, || async {
+                ran.fetch_add(1, Ordering::SeqCst);
+                SourceResume {
+                    gate_open: true,
+                    result: Ok(()),
+                }
+            })
+        };
+        let refused = |resumed: SourceResume| {
+            !resumed.gate_open
+                && resumed
+                    .result
+                    .is_err_and(|error| error.downcast_ref::<StaleResume>().is_some())
+        };
+        // The refusal names the owed boundary's token, where the host reads it: the
+        // host's state can hold another, and a restarted agent serves no `cat`.
+        let reported = |resumed: SourceResume| {
+            let said = format!("{:#}", resumed.result.unwrap_err());
+            said.split_once(OWED_TOKEN_REPORT)
+                .map(|(_, token)| token.to_string())
+        };
+
+        // create B's prepare; create A's resume arrives late, and so does one with no token
+        marks.mark_owed(Some("create-b")).unwrap();
+        let mark = std::fs::read_to_string(&marks.owed).unwrap();
+        assert_eq!(
+            reported(resume(Some("create-a")).await).as_deref(),
+            Some("create-b")
+        );
+        assert!(refused(resume(Some("create-a")).await));
+        assert!(refused(resume(None).await));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "a stale resume ran");
+        assert_eq!(std::fs::read_to_string(&marks.owed).unwrap(), mark);
+        // B's own resume, also after its agent restarted in the boundary
+        marks.note_agent_restarted().unwrap();
+        assert!(marks.agent_restarted());
+        assert_eq!(marks.owed_token().as_deref(), Some("create-b"));
+        assert!(resume(Some("create-b")).await.gate_open);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+        // a prepare with no token (run by hand): only a resume with none
+        marks.mark_owed(None).unwrap();
+        assert_eq!(
+            reported(resume(Some("create-a")).await).as_deref(),
+            Some("none")
+        );
+        assert!(refused(resume(Some("create-a")).await));
+        let host = include_str!("../../src/commands/common.rs");
+        assert!(host.contains(&format!(
+            "const OWED_TOKEN_REPORT: &str = \"{OWED_TOKEN_REPORT}\";"
+        )));
+        assert!(resume(None).await.gate_open);
+
+        // nothing owed: a resume opens nothing a boundary relies on, whatever it carries
+        BoundaryMarks::clear(&marks.owed).unwrap();
+        assert!(resume(Some("create-a")).await.gate_open);
+        assert!(resume(None).await.gate_open);
+        assert_eq!(ran.load(Ordering::SeqCst), 4);
+
+        // a restore under way refuses first, as before
+        begin_restore_boundary_in(&marks).unwrap();
+        let refused_for_the_restore = resume(Some("create-b")).await;
+        assert!(refused_for_the_restore
+            .result
+            .is_err_and(|error| error.downcast_ref::<RestoreUnderWay>().is_some()));
+
+        // the token as the one-shots read it
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            boundary_token(&args(&["fc-agent", "--resume-snapshot-network"])).unwrap(),
+            None
+        );
+        assert_eq!(
+            boundary_token(&args(&[
+                "fc-agent",
+                "--prepare-snapshot-network",
+                "--boundary",
+                "a1-b2"
+            ]))
+            .unwrap(),
+            Some("a1-b2")
+        );
+        for bad in [
+            &["--boundary"][..],
+            &["--boundary", ""],
+            &["--boundary", "a b"],
+            &["--boundary", "a\nagent-restarted"],
+        ] {
+            assert!(boundary_token(&args(bad)).is_err(), "{bad:?}");
+        }
+        // The check is under the lock every prepare marks under, and both refusals exit
+        // with the status the host does not retry.
+        let source = include_str!("snapshot_network.rs");
+        let checks = &source[source.find("async fn resume_source_network_in<").unwrap()..];
+        let checks = &checks[..checks.find("\n}\n").unwrap()];
+        assert!(
+            checks.find("acquire_boundary_lock_at(lock)").unwrap()
+                < checks
+                    .find("resume_is_for_the_owed_boundary(token)")
+                    .unwrap()
+        );
+        // Each refusal has its own exit status: `a_refused_one_shot_exits_with_the_status_
+        // the_host_reads` (main.rs) runs both through the function that picks it.
+    }
+
+    /// A create's resume that runs before the create's prepare has taken the boundary lock
+    /// cancels that prepare (#1941). The create's own reopen after a prepare it took for
+    /// failed, and the guard of a create that died, both send a resume that can overtake a
+    /// prepare already sent: the guest serves each exec on its own task, and the prepare can
+    /// still be waiting for the lock. Without the record the late prepare marked the
+    /// boundary owed, froze the container and closed the gate after its create's last
+    /// reopen, and nothing opened it again.
+    ///
+    /// - The resume with the create's token, nothing owed: it runs, and records the token.
+    /// - That create's prepare then refuses before its mark and its freeze, and says it
+    ///   froze nothing, so its caller thaws nothing.
+    /// - Another create's prepare goes on as before, and its resume finds its own mark.
+    /// - A resume with no token (run by hand) records nothing, and a prepare with none is
+    ///   never refused for a record.
+    #[tokio::test]
+    async fn a_prepare_its_creates_resume_overtook_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = marks_in(dir.path());
+        let lock = dir.path().join("run").join("lock");
+        let froze = AtomicU32::new(0);
+        let closed = AtomicU32::new(0);
+        let prepare = |token: Option<&'static str>| {
+            prepare_snapshot_network_in(
+                &marks,
+                &lock,
+                token,
+                || {
+                    froze.fetch_add(1, Ordering::SeqCst);
+                },
+                || async { Ok(false) },
+                || async {
+                    closed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        };
+        let resume = |token: Option<&'static str>| {
+            resume_source_network_in(&marks, &lock, token, || async {
+                SourceResume {
+                    gate_open: true,
+                    result: Ok(()),
+                }
+            })
+        };
+
+        // create A: its resume overtakes its prepare
+        assert!(resume(Some("create-a")).await.gate_open);
+        assert_eq!(marks.cancelled_token().as_deref(), Some("create-a"));
+        let refused = prepare(Some("create-a")).await.unwrap_err();
+        assert!(
+            refused.error.downcast_ref::<PrepareCancelled>().is_some(),
+            "{:#}",
+            refused.error
+        );
+        assert!(!refused.thaw, "a refused prepare's caller would thaw");
+        assert!(
+            !marks.owed.exists(),
+            "the cancelled prepare marked the boundary owed"
+        );
+        assert_eq!(
+            froze.load(Ordering::SeqCst),
+            0,
+            "the cancelled prepare froze"
+        );
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            0,
+            "the cancelled prepare closed the gate"
+        );
+
+        // create B, in order: prepared, and resumed by its own token
+        prepare(Some("create-b")).await.unwrap();
+        assert_eq!(marks.owed_token().as_deref(), Some("create-b"));
+        assert_eq!(
+            (froze.load(Ordering::SeqCst), closed.load(Ordering::SeqCst)),
+            (1, 1)
+        );
+        assert!(resume(Some("create-b")).await.gate_open);
+        assert_eq!(
+            marks.cancelled_token().as_deref(),
+            Some("create-a"),
+            "a resume that found its mark recorded a cancellation"
+        );
+
+        // by hand: no token, no record, no refusal
+        BoundaryMarks::clear(&marks.owed).unwrap();
+        BoundaryMarks::clear(&marks.cancelled).unwrap();
+        assert!(resume(None).await.gate_open);
+        assert!(!marks.cancelled.exists());
+        prepare(None).await.unwrap();
+        assert_eq!(froze.load(Ordering::SeqCst), 2);
+
+        // Both are decided under the lock: the record after the resume's lock, the check
+        // after the prepare's and before its mark.
+        let source = include_str!("snapshot_network.rs");
+        let resume_checks = function_body(source, "async fn resume_source_network_in<");
+        assert!(
+            resume_checks
+                .find("acquire_boundary_lock_at(lock)")
+                .unwrap()
+                < resume_checks.find("marks.cancel(token)").unwrap()
+        );
+        let prepare_checks = function_body(source, "async fn prepare_snapshot_network_in<");
+        let locked = prepare_checks
+            .find("acquire_boundary_lock_at(lock)")
+            .unwrap();
+        let checked = prepare_checks.find("marks.cancelled_token()").unwrap();
+        let marked = prepare_checks.find(".mark_owed(token)").unwrap();
+        assert!(locked < checked && checked < marked);
     }
 
     /// The host fails a snapshot create on the restarted agent's report, which it finds
@@ -9742,14 +11202,14 @@ mod tests {
         let begin = at("crate::snapshot_network::begin_restore_boundary()");
         assert!(begin < at("crate::console::release_source_snapshot_hold("));
         assert!(begin < at("signals.restore_status.begin()"));
-        let end = at("crate::snapshot_network::end_restore_boundary();");
+        let end = at("crate::snapshot_network::end_restore_boundary()");
         assert!(at("crate::restore::handle_clone_restore(") < end);
         assert!(end < at("crate::vsock::notify_restore_complete("));
         // The resume one-shot refuses before it waits for the lock, which a restore holds
         // until it publishes, and again under it.
         let source = include_str!("snapshot_network.rs");
-        let resume = function_body(source, "pub async fn resume_source_network(");
-        let locked = resume.find("acquire_boundary_lock()").unwrap();
+        let resume = function_body(source, "async fn resume_source_network_in<");
+        let locked = resume.find("acquire_boundary_lock_at(lock)").unwrap();
         let refusal = "RestoreUnderWay(\"a source's resume\")";
         assert!(resume.find(refusal).unwrap() < locked);
         assert!(resume.rfind(refusal).unwrap() > locked);
@@ -9796,7 +11256,6 @@ mod tests {
         let family = |base: u8| FamilyTemplate {
             input: (0..4).map(|i| body(base + i, 0)).collect(),
             output: (0..4).map(|i| body(base + 10 + i, 0)).collect(),
-            udp: body(base + 20, 0),
         };
         GateTemplate {
             families: [family(10), family(110)],
@@ -9841,11 +11300,11 @@ mod tests {
             .collect()
     }
 
-    /// A restored clone verifies its inherited gate and adds the UDP rule over
+    /// A restored clone verifies its inherited gate and adds the UDP gate over
     /// the nfnetlink socket it keeps, and starts no process for either: the
     /// four iptables processes they took were 8 to 12 ms of a 17 to 24 ms
-    /// restore on m8g.metal-24xl. The UDP rule lands in both families in one
-    /// commit, below the two loopback exemptions, and the gate still opens.
+    /// restore on m8g.metal-24xl. The UDP gate lands in both families in one
+    /// commit, and the gate still opens.
     ///
     /// RED BEFORE THE CHANGE: verification ran `iptables -S` per family, so
     /// with a runner that answers nothing it read an empty table and reported
@@ -9867,28 +11326,12 @@ mod tests {
         assert_eq!(
             calls.lock().unwrap().clone(),
             Vec::<String>::new(),
-            "verification and the UDP rule started processes"
+            "verification and the UDP gate started processes"
         );
         {
             let k = kernel.lock().unwrap();
             assert_eq!(k.commits.len(), 1, "{:?}", k.commits);
-            let ops = k.commits[0].join("; ");
-            assert!(
-                ops.contains("ip insert rule FCVM_SNAPSHOT_IN")
-                    && ops.contains("ip6 insert rule FCVM_SNAPSHOT_IN"),
-                "{ops}"
-            );
-            for family in Family::BOTH {
-                let wanted = &template.families[family_index(family)];
-                let rules = chain_bodies(&k, family, GATE_INPUT_CHAIN);
-                assert_eq!(rules.len(), 5, "{} {rules:?}", family.name());
-                assert_eq!(
-                    rules[2],
-                    crate::nftables::model::Rule::Body(wanted.udp.clone()),
-                    "{}: the UDP rule is not third",
-                    family.name()
-                );
-            }
+            assert!(k.udp_ipv4.is_some() && k.udp_ipv6.is_some());
         }
         gate.open_egress().await.unwrap();
         gate.open().await.unwrap();
@@ -9955,61 +11398,5 @@ mod tests {
                 "{case}"
             );
         }
-    }
-
-    /// The UDP rule's batch is pinned to the generation its handles were read
-    /// under. A commit that lands in between refuses it whole, and it is read
-    /// and sent again: one UDP rule per family, never two.
-    #[tokio::test]
-    async fn the_udp_rule_is_read_and_sent_again_when_the_ruleset_moves() {
-        let template = Arc::new(model_template());
-        let kernel = template_armed_model(&template);
-        kernel.lock().unwrap().before_batch = Some(Box::new(|k| k.genid += 1));
-        let gate = IptablesGate::with_netfilter(
-            RecordingRunner::default(),
-            ModelNetfilter::new(kernel.clone()),
-        )
-        .with_template(Some(template.clone()));
-        gate.gate_udp_ingress().await.unwrap();
-        let k = kernel.lock().unwrap();
-        assert_eq!(k.refused, 1);
-        assert_eq!(k.commits.len(), 1, "{:?}", k.commits);
-        for family in Family::BOTH {
-            let udp = crate::nftables::model::Rule::Body(
-                template.families[family_index(family)].udp.clone(),
-            );
-            let rules = chain_bodies(&k, family, GATE_INPUT_CHAIN);
-            assert_eq!(rules.iter().filter(|r| **r == udp).count(), 1, "{rules:?}");
-        }
-    }
-
-    /// The template is used only when iptables renders a gate with the
-    /// inserted UDP rule exactly as `udp_ingress_rule_args` spells it, third in
-    /// the INPUT gate chain.
-    #[test]
-    fn the_template_is_used_only_when_iptables_renders_the_inserted_rule() {
-        let rendered = |udp: &str| {
-            let mut dump = String::from("-P INPUT ACCEPT\n-N FCVM_SNAPSHOT_IN\n");
-            for (index, rule) in gate_chain_rules("-s", IPV4_LOOPBACK).iter().enumerate() {
-                if index == 2 {
-                    dump.push_str(&format!("-A FCVM_SNAPSHOT_IN {udp}\n"));
-                }
-                dump.push_str(&format!("-A FCVM_SNAPSHOT_IN {}\n", rule.join(" ")));
-            }
-            dump
-        };
-        let written = udp_ingress_rule_args(IPV4_LOOPBACK).join(" ");
-        assert!(scratch_rendering_matches(
-            &rendered(&written),
-            IPV4_LOOPBACK
-        ));
-        assert!(!scratch_rendering_matches(
-            &rendered("-p udp -m conntrack --ctdir ORIGINAL -j DROP"),
-            IPV4_LOOPBACK
-        ));
-        assert!(!scratch_rendering_matches(
-            "-P INPUT ACCEPT\n-N FCVM_SNAPSHOT_IN\n",
-            IPV4_LOOPBACK
-        ));
     }
 }

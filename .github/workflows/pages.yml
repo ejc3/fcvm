@@ -26,7 +26,10 @@ concurrency:
 jobs:
   # Runs repository code (wrap_page.py), so it holds no deploy permission.
   build:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -49,7 +52,7 @@ jobs:
   deploy:
     needs: build
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       pages: write
       id-token: write

@@ -83,7 +83,11 @@ pub struct PreparedRestore {
 pub struct VmContext {
     pub vm_id: String,
     pub vm_name: String,
+    /// The VM's runtime directory (`paths::vm_runtime_dir`): sockets and markers.
     pub data_dir: PathBuf,
+    /// The VM's disk directory (`paths::vm_disk_dir`): disks, and the logs the runtime
+    /// directory does not hold.
+    pub disk_dir: PathBuf,
     pub vm_manager: Box<dyn Hypervisor>,
     pub holder_child: Option<tokio::process::Child>,
     /// Boot-plan vsock listener task. Every backend binds one: it carries the plan for
@@ -1217,11 +1221,48 @@ mod tests {
             mount_overlay_image.contains("let mount_path = IMAGE_STORE_PATH;"),
             "fc-agent does not mount the image store at IMAGE_STORE_PATH"
         );
+        // The four `create_dir_all(dir)` below make /run/fcvm, each for a file of its
+        // own. Each is held inside its function, so moving one elsewhere (to a mount
+        // point) fails here even though the count below stays the same.
+        const MAKES_RUN_FCVM: &str =
+            "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;";
+        for function in [
+            "pub fn record_exit_code(",
+            "pub fn mark_taken_over(",
+            "pub fn mark_restored(",
+            "    pub fn store(&self, path: &Path) -> Result<()> {",
+        ] {
+            let body = &container[container
+                .find(function)
+                .unwrap_or_else(|| panic!("{function} is not in container.rs"))..];
+            let end = if function.starts_with("    ") {
+                "\n    }\n"
+            } else {
+                "\n}\n"
+            };
+            let body = &body[..body.find(end).unwrap()];
+            assert_eq!(
+                body.matches(MAKES_RUN_FCVM).count(),
+                1,
+                "{function} no longer makes the directory of the file it writes"
+            );
+        }
         assert_eq!(
             fatal_creations("container.rs"),
             [
                 "std::fs::create_dir_all(mount_path).context(\"creating image store mount point\")?;",
                 "std::fs::create_dir_all(IMAGE_STORE_RAW_PATH)",
+                // Not mount points (#2158): the container's cgroup on cgroupfs, made before
+                // podman starts (`start_in_cgroup`), and /run/fcvm for the launch record and
+                // the take-over mark, whose failures do not fail the boot, for the
+                // container's exit code (`record_exit_code`, #2305), whose failure is a
+                // warning, and for the restore's mark (`mark_restored`, #2305), written by a
+                // restore and not by the boot.
+                "std::fs::create_dir_all(cgroup)?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
             ],
             "fc-agent/src/container.rs creates another directory whose failure fails the boot. \
              If it does so after the volumes are mounted, add it to guest_mount_points"

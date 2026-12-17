@@ -78,6 +78,63 @@ fn firecracker_log_level(requested: Option<&str>) -> Result<&'static str> {
         })
 }
 
+/// The name of a VM's VMM log, in whichever of its directories [`firecracker_log`] puts it.
+pub const FIRECRACKER_LOG: &str = "firecracker.log";
+
+/// The most of a Firecracker log fcvm keeps in a VM's runtime directory: 1 MiB. The runtime
+/// directory is tmpfs, so the log costs memory, and a host running thousands of VMs holds
+/// thousands of logs. At Info a whole log is far below it (the largest of 382 kept on one test
+/// host was 129 KiB); the follower drops the oldest part of a longer one
+/// ([`FirecrackerLogCap`]).
+pub const FIRECRACKER_LOG_RUNTIME_CAP: u64 = 1 << 20;
+
+/// Where a Firecracker VMM writes its log (`--log-path`), and the most of it fcvm keeps there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirecrackerLog {
+    pub path: PathBuf,
+    /// None: the whole log is kept.
+    pub cap: Option<u64>,
+}
+
+/// Where the Firecracker VMM of the VM with these directories writes its log, at the level
+/// `FCVM_FIRECRACKER_LOG_LEVEL` names.
+///
+/// Below Debug the log goes to the runtime directory (tmpfs), held to
+/// [`FIRECRACKER_LOG_RUNTIME_CAP`]. On the store, every VM start created and wrote the log on
+/// btrfs, where the create joined the running transaction and waited for the commit a clone's
+/// subvolume snapshot starts. At Debug the log stays on the store and is kept whole: Firecracker
+/// writes one line per vsock packet there, gigabytes an hour, which tmpfs cannot hold.
+pub fn firecracker_log(vm_runtime_dir: &Path, vm_disk_dir: &Path) -> Result<FirecrackerLog> {
+    let level = firecracker_log_level(std::env::var(FIRECRACKER_LOG_LEVEL_ENV).ok().as_deref())?;
+    Ok(firecracker_log_at(level, vm_runtime_dir, vm_disk_dir))
+}
+
+fn firecracker_log_at(level: &str, vm_runtime_dir: &Path, vm_disk_dir: &Path) -> FirecrackerLog {
+    if level == "Debug" {
+        FirecrackerLog {
+            path: vm_disk_dir.join(FIRECRACKER_LOG),
+            cap: None,
+        }
+    } else {
+        FirecrackerLog {
+            path: vm_runtime_dir.join(FIRECRACKER_LOG),
+            cap: Some(FIRECRACKER_LOG_RUNTIME_CAP),
+        }
+    }
+}
+
+/// How long the threads of a confined VMM have to install their seccomp filters after
+/// Firecracker reports the VM built ([`VmManager::verify_confined`]). Measured: the check
+/// waited 0 to 6 ms over the 180 confined starts of each architecture's gate run
+/// (`waited_ms` on the line the check logs). The deadline is also how long the guest of an
+/// unfiltered VMM can run on a cold boot before the VMM is killed.
+const SECCOMP_VERIFY_DEADLINE: std::time::Duration = if cfg!(test) {
+    // The tests check a stand-in that never installs one.
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
 /// Fails when `FCVM_FIRECRACKER_LOG_LEVEL` names no Firecracker log level. `main` calls this
 /// before a command prepares anything, and [`VmManager::start`] checks again for callers of the
 /// library.
@@ -142,14 +199,16 @@ struct FirecrackerLogErrors {
 }
 
 impl FirecrackerLogErrors {
-    /// Reads what was appended since the last call and returns the ERROR lines to repeat. A
-    /// line is returned once it is complete, and only the first [`REPEATED_FIRECRACKER_ERRORS`]
-    /// are; later ones are counted in `counted`. A file shorter than what was read is read again
-    /// from its start.
+    /// Reads what was appended since the last call and adds the ERROR lines to repeat to
+    /// `lines`. A line is added once it is complete, and only the first
+    /// [`REPEATED_FIRECRACKER_ERRORS`] are; later ones are counted in `counted`. A file shorter
+    /// than what was read is read again from its start. A read that fails part way still adds
+    /// the lines it read before the failure.
     fn read_new<F: std::io::Read + std::io::Seek>(
         &mut self,
         file: &mut F,
-    ) -> std::io::Result<Vec<String>> {
+        lines: &mut Vec<String>,
+    ) -> std::io::Result<()> {
         use std::io::{Read, SeekFrom};
         let len = file.seek(SeekFrom::End(0))?;
         if len < self.offset {
@@ -157,13 +216,13 @@ impl FirecrackerLogErrors {
             self.partial.clear();
         }
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut appended = Vec::new();
-        file.take(FIRECRACKER_LOG_READ_MAX)
-            .read_to_end(&mut appended)?;
-        self.last_read = appended.len() as u64;
+        // On a failure, read_to_end keeps in `partial` what it read before it.
+        let held = self.partial.len();
+        let read = file
+            .take(FIRECRACKER_LOG_READ_MAX)
+            .read_to_end(&mut self.partial);
+        self.last_read = (self.partial.len() - held) as u64;
         self.offset += self.last_read;
-        self.partial.extend_from_slice(&appended);
-        let mut lines = Vec::new();
         let mut start = 0;
         while let Some(end) = self.partial[start..].iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&self.partial[start..start + end]);
@@ -182,20 +241,21 @@ impl FirecrackerLogErrors {
         if self.partial.len() > FIRECRACKER_LOG_LINE_MAX {
             self.partial.clear();
         }
-        Ok(lines)
+        read.map(|_| ())
     }
 
     /// [`Self::read_new`] until the end of the file, in reads of at most
-    /// [`FIRECRACKER_LOG_READ_MAX`], for the last read when the VMM has stopped.
+    /// [`FIRECRACKER_LOG_READ_MAX`], for the last read when the VMM has stopped. A failed read
+    /// ends it, and the lines read before the failure stay in `lines`.
     fn read_rest<F: std::io::Read + std::io::Seek>(
         &mut self,
         file: &mut F,
-    ) -> std::io::Result<Vec<String>> {
-        let mut lines = Vec::new();
+        lines: &mut Vec<String>,
+    ) -> std::io::Result<()> {
         loop {
-            lines.extend(self.read_new(file)?);
+            self.read_new(file, lines)?;
             if self.last_read < FIRECRACKER_LOG_READ_MAX {
-                return Ok(lines);
+                return Ok(());
             }
         }
     }
@@ -225,6 +285,133 @@ fn clear_log_before_launch(path: &Path) -> Result<()> {
         .with_context(|| format!("emptying {} before launching Firecracker", path.display()))
 }
 
+/// Opens the log `path` names for reading, or `None` while it does not exist. It is opened
+/// non-blocking and its type is read from the open descriptor, so a FIFO with no writer cannot
+/// block the caller (on the last poll, the thread stopping the VM), whatever replaced the file.
+/// Anything but a regular file is an error of kind [`std::io::ErrorKind::InvalidInput`].
+fn open_regular_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// The granule [`FirecrackerLogCap`] drops in: a page, so a dropped range frees whole pages.
+const FIRECRACKER_LOG_DROP_GRANULE: u64 = 4096;
+
+/// Holds the data in a Firecracker log to a cap by dropping its oldest part.
+///
+/// Firecracker opens its log for writing without `O_APPEND`, keeps the descriptor, and writes
+/// at its own offset, so fcvm cannot truncate the file under it: the next write would land at
+/// the old offset anyway. Instead the start of the file is punched out
+/// (`FALLOC_FL_PUNCH_HOLE`), which frees its pages and keeps the length and Firecracker's
+/// offset. The dropped part reads as zeros, and teardown's copy starts after it
+/// ([`crate::commands::common::publish_log`]). The follower calls this every poll, so the data
+/// held is at most the cap, rounded up to a page, plus what Firecracker writes in one poll
+/// and what the follower has not read yet: nothing is dropped before it is read.
+#[derive(Debug)]
+struct FirecrackerLogCap {
+    cap: u64,
+    /// Bytes from the start of the file dropped so far: the end of the punched range.
+    dropped: u64,
+    writer: Option<std::fs::File>,
+    /// Whether dropping failed, after which nothing more is dropped.
+    failed: bool,
+}
+
+impl FirecrackerLogCap {
+    fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            dropped: 0,
+            writer: None,
+            failed: false,
+        }
+    }
+
+    /// Drops the start of the log at `path` past the last `cap` bytes, in whole pages, and
+    /// never at or past `read`, the bytes of it the reader has consumed: a line is read before
+    /// it can be dropped, however far a backlog runs ahead of one read. Returns the bytes
+    /// this call dropped. A missing log drops nothing.
+    fn enforce(&mut self, path: &Path, read: u64) -> std::io::Result<u64> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if self.failed {
+            return Ok(0);
+        }
+        if self.writer.is_none() {
+            let file = match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
+            };
+            if !file.metadata()?.is_file() {
+                self.failed = true;
+                return Ok(0);
+            }
+            self.writer = Some(file);
+        }
+        let writer = self.writer.as_ref().expect("opened above");
+        let len = writer.metadata()?.len();
+        let end = len.saturating_sub(self.cap).min(read) / FIRECRACKER_LOG_DROP_GRANULE
+            * FIRECRACKER_LOG_DROP_GRANULE;
+        if end <= self.dropped {
+            return Ok(0);
+        }
+        // SAFETY: fallocate on a descriptor this struct owns, with no pointers.
+        let punched = unsafe {
+            libc::fallocate(
+                writer.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                self.dropped as libc::off_t,
+                (end - self.dropped) as libc::off_t,
+            )
+        };
+        if punched != 0 {
+            self.failed = true;
+            return Err(std::io::Error::last_os_error());
+        }
+        let now = end - self.dropped;
+        self.dropped = end;
+        Ok(now)
+    }
+}
+
+/// The messages for one read of Firecracker's log: each ERROR line it found, then, if the read
+/// failed, that the log cannot be read.
+fn read_messages(lines: Vec<String>, read: std::io::Result<()>) -> Vec<String> {
+    let mut messages: Vec<String> = lines
+        .into_iter()
+        .map(|line| format!("Firecracker logged an error: {line}"))
+        .collect();
+    if let Err(error) = read {
+        messages.push(format!(
+            "cannot read Firecracker's log ({error}), so its errors are no longer repeated here"
+        ));
+    }
+    messages
+}
+
 /// Repeats Firecracker's ERROR lines in fcvm's log while the VMM runs, under fcvm's own target,
 /// so they survive a filter on fcvm's targets (`RUST_LOG=fcvm=info`).
 struct FirecrackerLogFollower {
@@ -232,22 +419,56 @@ struct FirecrackerLogFollower {
     vm_id: String,
     file: Option<std::fs::File>,
     errors: FirecrackerLogErrors,
-    /// Whether a read failed, after which nothing more is read.
+    /// Whether a read failed or the log is not a regular file, after which nothing more is read.
     failed: bool,
+    /// Whether an open that may succeed later (any refusal but "not a regular file") was
+    /// reported. The follower keeps trying it and reports it once.
+    open_refusal_reported: bool,
     /// Whether the last poll ran. A read the follower's task queued before it was stopped can
     /// run after it, when the log may already hold the next process's lines.
     stopped: bool,
+    /// The cap the log is held to, when it has one ([`FirecrackerLog::cap`]).
+    cap: Option<FirecrackerLogCap>,
 }
 
 impl FirecrackerLogFollower {
-    fn new(path: PathBuf, vm_id: String) -> Self {
+    fn new(path: PathBuf, vm_id: String, cap: Option<u64>) -> Self {
         Self {
             path,
             vm_id,
             file: None,
             errors: FirecrackerLogErrors::default(),
             failed: false,
+            open_refusal_reported: false,
             stopped: false,
+            cap: cap.map(FirecrackerLogCap::new),
+        }
+    }
+
+    /// Holds the log to its cap, dropping only what was read. Says so the first time
+    /// anything is dropped, and if dropping fails.
+    fn hold_to_cap(&mut self, messages: &mut Vec<String>) {
+        let Some(cap) = self.cap.as_mut() else {
+            return;
+        };
+        let before = cap.dropped;
+        match cap.enforce(&self.path, self.errors.offset) {
+            Ok(0) => {}
+            Ok(_) => {
+                if before == 0 {
+                    messages.push(format!(
+                        "Firecracker's log passed the {} KiB fcvm keeps of it in the VM's runtime \
+                         directory, so its oldest lines are dropped from here on \
+                         (FCVM_FIRECRACKER_LOG_LEVEL=Debug keeps the whole log on the store)",
+                        cap.cap >> 10
+                    ));
+                }
+            }
+            Err(error) => messages.push(format!(
+                "cannot drop the oldest part of Firecracker's log ({error}), so it is no longer \
+                 held to {} KiB",
+                cap.cap >> 10
+            )),
         }
     }
 
@@ -262,29 +483,47 @@ impl FirecrackerLogFollower {
         }
         self.stopped = last;
         if !self.failed && self.file.is_none() {
-            self.file = std::fs::File::open(&self.path).ok();
-        }
-        if let (false, Some(file)) = (self.failed, self.file.as_mut()) {
-            let read = if last {
-                self.errors.read_rest(file)
-            } else {
-                self.errors.read_new(file)
-            };
-            match read {
-                Ok(lines) => {
-                    messages.extend(
-                        lines
-                            .into_iter()
-                            .map(|line| format!("Firecracker logged an error: {line}")),
-                    );
+            match open_regular_file(&self.path) {
+                Ok(file) => self.file = file,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    self.failed = true;
+                    messages.extend(read_messages(Vec::new(), Err(error)));
                 }
                 Err(error) => {
-                    self.failed = true;
-                    messages.push(format!(
-                        "cannot read Firecracker's log ({error}), so its errors are no longer repeated here"
-                    ));
+                    if !self.open_refusal_reported {
+                        self.open_refusal_reported = true;
+                        messages.push(format!(
+                            "cannot open Firecracker's log ({error}); fcvm keeps trying"
+                        ));
+                    }
                 }
             }
+            if last && !self.failed && self.file.is_none() && !self.open_refusal_reported {
+                messages.push(
+                    "Firecracker's log was never created, so none of its errors were repeated here"
+                        .to_string(),
+                );
+            }
+        }
+        // Read first, then drop: the drop stops at what was read (`FirecrackerLogCap::enforce`),
+        // so reading first lets this poll's drop take what it just read.
+        if let (false, Some(file)) = (self.failed, self.file.as_mut()) {
+            let mut lines = Vec::new();
+            let read = if last {
+                self.errors.read_rest(file, &mut lines)
+            } else {
+                self.errors.read_new(file, &mut lines)
+            };
+            self.failed = read.is_err();
+            messages.extend(read_messages(lines, read));
+        }
+        self.hold_to_cap(&mut messages);
+        if let Some(cap) = self.cap.as_ref().filter(|cap| last && cap.dropped > 0) {
+            messages.push(format!(
+                "dropped the oldest {} bytes of Firecracker's log to hold it to {} KiB",
+                cap.dropped,
+                cap.cap >> 10
+            ));
         }
         if last && self.errors.counted > 0 {
             messages.push(format!(
@@ -320,6 +559,8 @@ pub struct VmManager {
     vm_name: Option<String>,
     socket_path: PathBuf,
     log_path: Option<PathBuf>,
+    /// The cap the follower holds the log to ([`FirecrackerLog::cap`]).
+    log_cap: Option<u64>,
     /// What `FCVM_FIRECRACKER_LOG_LEVEL` held when this manager was made, checked in `start`.
     firecracker_log_level: Option<String>,
     namespace_id: Option<String>,
@@ -331,6 +572,7 @@ pub struct VmManager {
     decision: crate::confine::Decision,  // confined or not, from confine::resolve
     tap_owner: Option<String>,           // confined: the TAP its pre_exec makes the VMM's own
     process: Option<Child>,
+    pidfd: crate::utils::ChildPidfdSlot,
     stderr_tail: Arc<Mutex<VecDeque<String>>>, // last few Firecracker stderr lines, for launch failure errors
     // Reader task for the child's stderr pipe. Awaited (bounded) before rendering
     // `stderr_tail` on a launch failure, so the tail is complete rather than
@@ -346,6 +588,9 @@ pub struct VmManager {
     /// its page cache alone. It belongs to the VMM process, not to fcvm: it is dropped when
     /// that process exits or is reaped, and when [`Self::start`] launches another one.
     memory_in_use: Option<std::fs::File>,
+    /// The read-ahead of the memory file this VMM maps (`firecracker::file_warmup`), ended with
+    /// the mark by [`Self::release_memory`].
+    memory_read_ahead: Option<crate::firecracker::file_warmup::Reader>,
     /// Repeats the running VMM's ERROR lines from its log ([`FirecrackerLogFollower`]); stopped
     /// with the process, after one last read.
     log_follower: Option<(
@@ -368,6 +613,7 @@ impl VmManager {
             vm_name: None,
             socket_path,
             log_path,
+            log_cap: None,
             firecracker_log_level: std::env::var(FIRECRACKER_LOG_LEVEL_ENV).ok(),
             namespace_id: None,
             holder_pid: None,
@@ -378,13 +624,32 @@ impl VmManager {
             decision,
             tap_owner: None,
             process: None,
+            pidfd: crate::utils::ChildPidfdSlot::default(),
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             stderr_reader: None,
             console_lines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             client: None,
             memory_in_use: None,
+            memory_read_ahead: None,
             log_follower: None,
         }
+    }
+
+    /// [`Self::new`] with the VMM's log where [`firecracker_log`] put it, held to its cap.
+    pub fn with_log(
+        vm_id: String,
+        socket_path: PathBuf,
+        log: FirecrackerLog,
+        decision: crate::confine::Decision,
+    ) -> Self {
+        let mut vm = Self::new(vm_id, socket_path, Some(log.path), decision);
+        vm.log_cap = log.cap;
+        vm
+    }
+
+    /// The file Firecracker writes its log to (`--log-path`), if it has one.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
     }
 
     /// Mark the snapshot memory file this VMM maps in use for as long as this VMM process
@@ -408,6 +673,21 @@ impl VmManager {
             .with_context(|| format!("marking {} in use", memory_path.display()))?;
         self.memory_in_use = Some(file);
         Ok(())
+    }
+
+    /// Read the memory file this VMM maps into the page cache, once per memory file across
+    /// restores (`firecracker::file_warmup`), holding the read-ahead lock in `lock_dir` for as long
+    /// as this VMM process runs. Ends with the process, as the in-use mark does, so a cold
+    /// boot after a rejected load does not keep reading the deleted file.
+    pub fn read_memory_ahead(&mut self, memory_path: &Path, lock_dir: &Path) {
+        self.memory_read_ahead = crate::firecracker::file_warmup::start(memory_path, lock_dir);
+    }
+
+    /// End the in-use mark and the read-ahead of the memory file: the VMM process that maps
+    /// it exited, was reaped, or is being replaced.
+    fn release_memory(&mut self) {
+        self.memory_in_use = None;
+        self.memory_read_ahead = None;
     }
 
     /// Counter of guest serial console lines seen since the Firecracker child
@@ -522,8 +802,32 @@ impl VmManager {
                 refused.join("; ")
             );
         }
+        // A confined VMM is handed the filter fcvm setup compiled for this binary, as bytes
+        // read once and checked against the digest setup recorded, in a sealed memfd: also
+        // before anything is cleared or removed. A confined decision that names no seccomp
+        // mode has no filter to hand over and is refused.
+        let filter_fd = match self.decision.confinement() {
+            None => None,
+            Some(confinement) => {
+                let mode = confinement.seccomp.with_context(|| {
+                    format!(
+                        "the VMM of {} is confined, and its decision names no seccomp mode",
+                        self.vm_id
+                    )
+                })?;
+                // Two small files and the directories above them, read on the blocking pool.
+                let binary = firecracker_bin.to_owned();
+                let bytes = tokio::task::spawn_blocking(move || {
+                    crate::confine::verified_filter_bytes(&binary, mode)
+                })
+                .await
+                .context("the read of the confined seccomp filter did not finish")?
+                .with_context(|| format!("the VMM of {} is confined", self.vm_id))?;
+                Some(crate::confine::sealed_memfd(&bytes)?)
+            }
+        };
         // A relaunch is another VMM process, and it maps no snapshot the previous one did.
-        self.memory_in_use = None;
+        self.release_memory();
         self.stop_log_follower();
         if let Some(log_path) = &self.log_path {
             clear_log_before_launch(log_path)?;
@@ -607,6 +911,20 @@ impl VmManager {
                 self.vm_id
             );
         }
+        // A confined VMM gets fcvm's syscall allowlist for this build in place of the
+        // default policy, which for a gnu build allows every syscall.
+        let mut keep_fds = self.keep_fds.clone();
+        if let Some(filter_fd) = &filter_fd {
+            use std::os::fd::AsRawFd as _;
+            // The VMM opens the memfd by the number it inherits; the launch's pre_exec
+            // leaves that descriptor open across the exec (NamespaceParams::keep_fds).
+            cmd.arg("--seccomp-filter")
+                .arg(format!("/proc/self/fd/{}", filter_fd.as_raw_fd()));
+            keep_fds.push(filter_fd.as_raw_fd());
+            // One malloc arena and a zone that names no file, so glibc makes the calls the
+            // musl build the policy is derived from makes (confine::CONFINED_VMM_ENV).
+            cmd.envs(crate::confine::CONFINED_VMM_ENV.iter().copied());
+        }
         if std::env::var("FCVM_NO_SECCOMP").is_ok() {
             warn!("Seccomp disabled via FCVM_NO_SECCOMP - reduced security");
             cmd.arg("--no-seccomp");
@@ -630,7 +948,7 @@ impl VmManager {
         // Traces ioctl, mmap, and signal syscalls by default.
         // Set FCVM_STRACE_FC=all for full trace.
         if let Ok(trace_filter) = std::env::var("FCVM_STRACE_FC") {
-            let strace_log = format!("/tmp/fcvm-strace-fc-{}.log", &self.vm_id);
+            let strace_log = format!("/tmp/fcvm-strace-fc-{}.log", self.vm_id);
             let filter = if trace_filter == "all" {
                 String::new()
             } else if trace_filter.contains('=') || trace_filter.contains(',') {
@@ -670,7 +988,7 @@ impl VmManager {
                 user_namespace_path: self.user_namespace_path.clone(),
                 net_namespace_path: self.net_namespace_path.clone(),
                 mount_redirects: self.mount_redirects.clone(),
-                keep_fds: self.keep_fds.clone(),
+                keep_fds,
                 decision: self.decision.clone(),
                 tap_owner: self.tap_owner.clone(),
             },
@@ -702,7 +1020,10 @@ impl VmManager {
         })
         .context("spawning Firecracker process")?;
 
-        self.process = Some(spawned.child);
+        let child = spawned.child;
+        self.pidfd.clear();
+        let _ = self.pidfd.get_or_open(&child);
+        self.process = Some(child);
         self.stderr_reader = Some(spawned.stderr_reader);
         self.start_log_follower();
 
@@ -802,9 +1123,24 @@ impl VmManager {
                 break;
             }
 
+            let pidfd = self
+                .process
+                .as_ref()
+                .and_then(|child| self.pidfd.get_or_open(child));
+            let wait_exit = async {
+                match pidfd {
+                    Some(p) => p.exited().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
             if refused {
-                // Liveness verified above — retry the connect at 1ms.
-                sleep(Duration::from_millis(1)).await;
+                // Liveness verified above; retry the connect at 1ms, waking early if the
+                // child exits.
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(1)) => {}
+                    _ = wait_exit => {}
+                }
                 continue;
             }
 
@@ -818,6 +1154,10 @@ impl VmManager {
                             sleep(SOCKET_WAIT_RETRY_DELAY).await;
                         }
                     }
+                    _ = wait_exit => {
+                        // Child exited; the next loop iteration re-probes once and then
+                        // try_wait() reaps and reports the exit status + stderr.
+                    }
                     _ = tokio::time::sleep_until(deadline) => {}
                     _ = sleep(Duration::from_millis(100)) => {
                         // Safety tick: re-check child liveness + socket
@@ -825,7 +1165,10 @@ impl VmManager {
                     }
                 }
             } else {
-                sleep(SOCKET_WAIT_RETRY_DELAY).await;
+                tokio::select! {
+                    _ = sleep(SOCKET_WAIT_RETRY_DELAY) => {}
+                    _ = wait_exit => {}
+                }
             }
         }
 
@@ -866,18 +1209,143 @@ impl VmManager {
         }
     }
 
+    /// After a confined VMM was reaped, however it ended (it exits on its own after its
+    /// SIGSYS handler logs the syscall, or fcvm kills it when a restore it was serving
+    /// fails): if its policy stopped it, say so at ERROR, naming the thread and the syscall
+    /// from Firecracker's log, so a syscall the policy misses fails loudly and names itself.
+    async fn report_confinement_stop(&self) {
+        let Some(path) = self.confined_log() else {
+            return;
+        };
+        // One bounded read of the log's end (confine::last_trapped_syscall), on the blocking
+        // pool: the reap returns after it, so the report is never lost, and no runtime
+        // worker waits on the file. A pool that is shutting down leaves the read here.
+        let read = {
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || crate::confine::last_trapped_syscall(&path))
+        };
+        let trapped = match read.await {
+            Ok(trapped) => trapped,
+            Err(_) => crate::confine::last_trapped_syscall(path),
+        };
+        self.log_confinement_stop(trapped);
+    }
+
+    /// [`Self::report_confinement_stop`] for the reap that cannot wait
+    /// ([`Self::try_wait`]): the same bounded read, made in place.
+    fn report_confinement_stop_now(&self) {
+        if let Some(path) = self.confined_log() {
+            self.log_confinement_stop(crate::confine::last_trapped_syscall(path));
+        }
+    }
+
+    /// The Firecracker log of a confined VMM.
+    fn confined_log(&self) -> Option<&Path> {
+        self.decision.confinement()?;
+        self.log_path.as_deref()
+    }
+
+    fn log_confinement_stop(&self, trapped: Option<crate::confine::TrappedSyscall>) {
+        if let Some(trapped) = trapped {
+            error!(
+                target: "vm",
+                vm_id = %self.vm_id,
+                thread = %trapped.thread,
+                syscall = trapped.number,
+                "{}",
+                crate::confine::trapped_syscall_report(&trapped)
+            );
+        }
+    }
+
+    /// For a confined VMM, once Firecracker has built the VM (a boot or a snapshot load):
+    /// every thread of the process runs under a seccomp filter of its own (more filters
+    /// than fcvm's own threads have, which a child inherits), or an error names the threads
+    /// that do not. Firecracker installs each thread's filter as the thread starts
+    /// and reports nothing about it: an empty program in the filter file, a launch that
+    /// passed no filter, or a thread that started before its class's filter would otherwise
+    /// run unfiltered under a VM recorded as confined. The threads get
+    /// [`SECCOMP_VERIFY_DEADLINE`] to install them, since the API call that builds the VM
+    /// can return before a new thread has run its first instruction. The caller must not
+    /// let the guest run on after an error: a boot, whose guest is already running, goes
+    /// through [`Self::verify_confined`], which kills the VMM; a restore checks before it
+    /// resumes the guest, and its failure path kills the VMM.
+    pub async fn check_confined(&self) -> Result<()> {
+        if self.decision.confinement().is_none() {
+            return Ok(());
+        }
+        let pid = self.pid()?;
+        // What fcvm itself runs under is inherited by the VMM and is no filter of its own.
+        let inherited = tokio::task::spawn_blocking(crate::confine::own_seccomp_filters)
+            .await
+            .context("the read of fcvm's own seccomp filters did not finish")??;
+        let started = std::time::Instant::now();
+        loop {
+            // /proc reads, on the blocking pool; made here if the pool is shutting down.
+            let threads = tokio::task::spawn_blocking(move || {
+                crate::confine::unfiltered_threads(pid, inherited)
+            })
+            .await
+            .unwrap_or_else(|_| crate::confine::unfiltered_threads(pid, inherited));
+            match threads {
+                Ok(unfiltered) if unfiltered.is_empty() => {
+                    info!(
+                        target: "vm",
+                        vm_id = %self.vm_id,
+                        waited_ms = started.elapsed().as_millis(),
+                        "every thread of the confined VMM runs under its seccomp filter"
+                    );
+                    return Ok(());
+                }
+                Ok(unfiltered) if started.elapsed() >= SECCOMP_VERIFY_DEADLINE => bail!(
+                    "the VMM of {} is confined, and these threads run without a seccomp \
+                     filter of their own {:?} after Firecracker built the VM (fcvm itself \
+                     runs under {inherited}, which each inherits): {}",
+                    self.vm_id,
+                    SECCOMP_VERIFY_DEADLINE,
+                    unfiltered.join(", ")
+                ),
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                Err(error) => bail!(
+                    "the VMM of {} is confined, and its threads cannot be read: {error:#}",
+                    self.vm_id
+                ),
+            }
+        }
+    }
+
+    /// [`Self::check_confined`], killing the VMM when it fails.
+    pub async fn verify_confined(&mut self) -> Result<()> {
+        let Err(error) = self.check_confined().await else {
+            return Ok(());
+        };
+        if let Err(kill) = self.kill().await {
+            warn!(target: "vm", vm_id = %self.vm_id, error = %kill, "killing the unfiltered VMM");
+        }
+        Err(error.context("the confined VMM was killed"))
+    }
+
     /// Non-blocking check if the VM process has exited.
     /// Returns Some(ExitStatus) if the process has exited, None if still running.
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
         if let Some(ref mut process) = self.process {
+            // Gate wait4(WNOHANG) on pidfd readiness so polling liveness does not acquire
+            // tasklist_lock while Firecracker is still running.
+            if let Some(pidfd) = self.pidfd.get_or_open(process) {
+                if !pidfd.has_exited() {
+                    return Ok(None);
+                }
+            }
             match process
                 .try_wait()
                 .context("checking Firecracker process status")?
             {
                 Some(status) => {
                     self.process = None;
-                    self.memory_in_use = None;
+                    self.pidfd.clear();
+                    self.release_memory();
                     self.stop_log_follower();
+                    self.report_confinement_stop_now();
                     Ok(Some(status))
                 }
                 None => Ok(None),
@@ -893,14 +1361,19 @@ impl VmManager {
     /// Use `kill()` to terminate and cleanup the process.
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
         if let Some(ref mut process) = self.process {
+            if let Some(pidfd) = self.pidfd.get_or_open(process) {
+                pidfd.exited().await;
+            }
             let status = process
                 .wait()
                 .await
                 .context("waiting for Firecracker process")?;
             // Process exited naturally, clear the handle
             self.process = None;
-            self.memory_in_use = None;
+            self.pidfd.clear();
+            self.release_memory();
             self.stop_log_follower();
+            self.report_confinement_stop().await;
             Ok(status)
         } else {
             bail!("VM process not running")
@@ -916,6 +1389,7 @@ impl VmManager {
         let follower = Arc::new(Mutex::new(FirecrackerLogFollower::new(
             path,
             self.vm_id.clone(),
+            self.log_cap,
         )));
         let polled = Arc::clone(&follower);
         let task = tokio::spawn(async move {
@@ -965,11 +1439,25 @@ impl VmManager {
     /// The bulk of the wait is the kernel reclaiming the guest's address space, so this
     /// returning means the guest memory is genuinely released — not just signalled.
     pub async fn reap(&mut self) {
-        if let Some(mut process) = self.process.take() {
+        let reaped = if let Some(mut process) = self.process.take() {
+            let pidfd = self
+                .pidfd
+                .take_for(&process)
+                .or_else(|| crate::utils::ChildPidfd::for_child(&process));
+            if let Some(pidfd) = pidfd {
+                pidfd.exited().await;
+            }
             let _ = process.wait().await;
-        }
-        self.memory_in_use = None;
+            true
+        } else {
+            self.pidfd.clear();
+            false
+        };
+        self.release_memory();
         self.stop_log_follower();
+        if reaped {
+            self.report_confinement_stop().await;
+        }
     }
 
     /// SIGKILL the Firecracker process and reap it. For callers that have nothing else to
@@ -1052,6 +1540,65 @@ fn log_firecracker_line(clean: &str, is_stderr: bool) {
 #[cfg(test)]
 mod tests {
 
+    /// Every function that reaps the Firecracker process reports a syscall the confined
+    /// policy stopped, whatever the exit status: on an x64 runner fcvm killed a VMM its
+    /// policy had stopped (the restore it served failed first), and the exit-status check
+    /// that stood here said nothing.
+    #[test]
+    fn every_reap_of_the_vmm_reports_a_trapped_syscall() {
+        let source = include_str!("vm.rs");
+        let body = |signature: &str| {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature}"));
+            let rest = &source[start..];
+            &rest[..rest.find("\n    }\n").unwrap()]
+        };
+        let code = &source[..source.find(concat!("#[cfg", "(test)]")).unwrap()];
+        let reaps = code.matches(concat!(".wait", "()")).count()
+            + code.matches(concat!(".try", "_wait()")).count()
+            - code.matches(concat!("self.try", "_wait()")).count();
+        let reapers = [
+            "pub fn try_wait(&mut self)",
+            "pub async fn wait(&mut self)",
+            "pub async fn reap(&mut self)",
+        ];
+        assert_eq!(
+            reaps,
+            reapers.len(),
+            "a new place reaps the VMM: add it here"
+        );
+        for signature in reapers {
+            assert!(
+                body(signature).contains(concat!("self.report_confinement", "_stop")),
+                "{signature} does not report a trapped syscall"
+            );
+        }
+    }
+
+    /// The launch that hands a VMM the confined filter also gives it the confined
+    /// environment: one malloc arena. Without it glibc grows a thread's own arena with
+    /// mprotect, which the policy's api and vcpu classes do not list: a large boot plan
+    /// stopped the VMM (tests/test_sanity.rs, test_large_boot_plan_rootless).
+    #[test]
+    fn a_confined_launch_sets_the_confined_environment() {
+        let source = include_str!("vm.rs");
+        let code = &source[..source.find(concat!("#[cfg", "(test)]")).unwrap()];
+        let filter = code
+            .find(concat!("cmd.arg(\"--seccomp", "-filter\")"))
+            .expect("the launch passes the confined filter");
+        let block = &code[filter..];
+        let block = &block[..block.find("\n        }\n").unwrap()];
+        assert!(
+            block.contains(concat!("cmd.envs(crate::confine::CONFINED", "_VMM_ENV")),
+            "the confined launch does not set the confined environment: {block}"
+        );
+        assert!(crate::confine::CONFINED_VMM_ENV.contains(&("MALLOC_ARENA_MAX", "1")));
+        // A zone that names no file: glibc then reads no zone file at the first log line,
+        // which the api and vcpu classes could not do (lseek, read).
+        assert!(crate::confine::CONFINED_VMM_ENV.contains(&("TZ", "<UTC>0")));
+    }
+
     /// A confined manager refuses launch arguments that turn seccomp off or set a filter,
     /// before it touches its log or socket, whatever the caller resolved.
     #[tokio::test]
@@ -1067,6 +1614,7 @@ mod tests {
                 landlock_abi: crate::confine::LANDLOCK_ABI_FLOOR,
                 layers: vec![crate::confine::Layer::Process],
                 core_limit: 1,
+                seccomp: None,
             })),
         );
         for args in ["--no-seccomp", "--enable-nv2 --seccomp-filter /x.bpf"] {
@@ -1087,12 +1635,22 @@ mod tests {
     use super::*;
     use crate::utils::DirEventSource;
     use std::future::{poll_fn, Future};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::pin::Pin;
     use std::task::Poll;
 
     const BLOCK_ENOSPC: &str = "2026-11-23T00:09:21.211902195 [anonymous-instance:main:ERROR:src/vmm/src/devices/virtio/block/virtio/request.rs:121] Failed to execute Out virtio block request: FileEngine(Sync(Transfer(IOError(Os { code: 28, kind: StorageFull, message: \"No space left on device\" }))))";
     const INFO_LINE: &str = "2026-11-23T00:04:33.374854932 [anonymous-instance:main:INFO:src/vmm/src/devices/virtio/device.rs:228] [Block:rootfs] notifying queues";
+
+    /// The lines one [`FirecrackerLogErrors::read_new`] adds, for a read that must succeed.
+    fn read_new_lines<F: std::io::Read + std::io::Seek>(
+        errors: &mut FirecrackerLogErrors,
+        file: &mut F,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        errors.read_new(file, &mut lines).unwrap();
+        lines
+    }
 
     #[test]
     fn firecracker_error_lines_are_picked_by_their_level() {
@@ -1111,14 +1669,14 @@ mod tests {
         let mut errors = FirecrackerLogErrors::default();
         file.get_mut()
             .extend_from_slice(format!("{INFO_LINE}\n{}", &BLOCK_ENOSPC[..40]).as_bytes());
-        assert!(errors.read_new(&mut file).unwrap().is_empty());
+        assert!(read_new_lines(&mut errors, &mut file).is_empty());
         file.get_mut()
             .extend_from_slice(format!("{}\n{INFO_LINE}\n", &BLOCK_ENOSPC[40..]).as_bytes());
         assert_eq!(
-            errors.read_new(&mut file).unwrap(),
+            read_new_lines(&mut errors, &mut file),
             vec![BLOCK_ENOSPC.to_string()]
         );
-        assert!(errors.read_new(&mut file).unwrap().is_empty());
+        assert!(read_new_lines(&mut errors, &mut file).is_empty());
     }
 
     #[test]
@@ -1129,10 +1687,351 @@ mod tests {
         let mut file = std::io::Cursor::new(lines.into_bytes());
         let mut errors = FirecrackerLogErrors::default();
         assert_eq!(
-            errors.read_new(&mut file).unwrap().len(),
+            read_new_lines(&mut errors, &mut file).len(),
             REPEATED_FIRECRACKER_ERRORS
         );
         assert_eq!(errors.counted, 5);
+    }
+
+    /// Serves `inner` until a read starts at or past `fail_at`, then fails every read.
+    struct FailingLog {
+        inner: std::io::Cursor<Vec<u8>>,
+        fail_at: u64,
+    }
+
+    impl std::io::Read for FailingLog {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inner.position() >= self.fail_at {
+                return Err(std::io::Error::other("injected read failure"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl std::io::Seek for FailingLog {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn read_rest_keeps_the_errors_it_read_before_a_failed_read() {
+        let backlog = format!("{INFO_LINE}\n")
+            .repeat((FIRECRACKER_LOG_READ_MAX as usize / (INFO_LINE.len() + 1)) + 10);
+        let mut file = FailingLog {
+            inner: std::io::Cursor::new(format!("{BLOCK_ENOSPC}\n{backlog}").into_bytes()),
+            fail_at: FIRECRACKER_LOG_READ_MAX,
+        };
+        let mut errors = FirecrackerLogErrors::default();
+        let mut lines = Vec::new();
+        let read = errors.read_rest(&mut file, &mut lines);
+        assert_eq!(lines, vec![BLOCK_ENOSPC.to_string()]);
+        assert!(read.is_err());
+    }
+
+    #[test]
+    fn read_rest_keeps_the_errors_read_inside_the_piece_that_fails() {
+        let head = format!("{BLOCK_ENOSPC}\n");
+        let mut file = FailingLog {
+            inner: std::io::Cursor::new(format!("{head}{INFO_LINE}\n").into_bytes()),
+            fail_at: head.len() as u64,
+        };
+        let mut errors = FirecrackerLogErrors::default();
+        let mut lines = Vec::new();
+        let read = errors.read_rest(&mut file, &mut lines);
+        assert_eq!(lines, vec![BLOCK_ENOSPC.to_string()]);
+        assert!(read.is_err());
+    }
+
+    #[test]
+    fn the_follower_keeps_trying_a_log_it_could_not_open() {
+        if nix::unistd::geteuid().is_root() {
+            // Root opens a mode-000 file, so the refusal this test needs cannot happen.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firecracker.log");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), None);
+        let refused = follower.poll(false);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            follower.poll(false).is_empty(),
+            "the refusal is reported once"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&path, format!("{BLOCK_ENOSPC}\n")).unwrap();
+        assert_eq!(
+            follower.poll(true),
+            vec![format!("Firecracker logged an error: {BLOCK_ENOSPC}")]
+        );
+    }
+
+    #[test]
+    fn the_last_poll_says_when_the_log_never_appeared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut follower = FirecrackerLogFollower::new(
+            dir.path().join("firecracker.log"),
+            "vm-test".to_string(),
+            None,
+        );
+        assert!(follower.poll(false).is_empty());
+        let last = follower.poll(true);
+        assert_eq!(last.len(), 1, "{last:?}");
+        assert!(last[0].contains("never created"), "{last:?}");
+    }
+
+    /// Below Debug, Firecracker's log goes to the VM's runtime directory (tmpfs), held to
+    /// [`FIRECRACKER_LOG_RUNTIME_CAP`]. At Debug it stays on the store, whole: Firecracker
+    /// writes one line per vsock packet, gigabytes an hour, which tmpfs cannot hold.
+    #[test]
+    fn each_log_level_puts_firecrackers_log_where_it_belongs() {
+        let runtime = Path::new("/run/fcvm/vm/3c/0123456789ab");
+        let disk = Path::new("/store/vm-disks/3c/vm-0123456789abcdef");
+        let in_runtime = FirecrackerLog {
+            path: runtime.join(FIRECRACKER_LOG),
+            cap: Some(FIRECRACKER_LOG_RUNTIME_CAP),
+        };
+        let on_store = FirecrackerLog {
+            path: disk.join(FIRECRACKER_LOG),
+            cap: None,
+        };
+        // What the environment names, through the parse `firecracker_log` reads it with.
+        for (requested, expected) in [
+            (None, &in_runtime),
+            (Some(""), &in_runtime),
+            (Some("Error"), &in_runtime),
+            (Some("warning"), &in_runtime),
+            (Some("Info"), &in_runtime),
+            (Some("debug"), &on_store),
+            (Some("Debug"), &on_store),
+        ] {
+            let level = firecracker_log_level(requested).unwrap();
+            assert_eq!(
+                &firecracker_log_at(level, runtime, disk),
+                expected,
+                "FCVM_FIRECRACKER_LOG_LEVEL={requested:?}"
+            );
+        }
+    }
+
+    /// A directory on tmpfs when the host has one (the runtime directory is tmpfs), else the
+    /// default temporary directory.
+    fn tmpfs_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/dev/shm").unwrap_or_else(|_| tempfile::tempdir().unwrap())
+    }
+
+    /// A log with a cap is held to it while Firecracker keeps writing at its own offset: the
+    /// follower drops the oldest part, says so the first time and at the end, still repeats an
+    /// ERROR line written after the drop, and the teardown copy starts after the dropped part
+    /// with a line that says how much was dropped.
+    ///
+    /// RED BEFORE THE FIX: nothing dropped anything, so the file held all it was written.
+    #[tokio::test]
+    async fn the_follower_holds_a_log_to_its_cap_and_says_so() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        const CAP: u64 = 64 << 10;
+        let dir = tmpfs_dir();
+        let path = dir.path().join(FIRECRACKER_LOG);
+        // Firecracker's descriptor: opened for writing without O_APPEND, written at its own
+        // offset, never reopened.
+        let mut vmm = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let line = |n: usize| {
+            format!(
+                "2026-12-13T00:00:00.000000000 [anonymous-instance:main:INFO:src/vmm/src/lib.rs:1] \
+                 request {n:08} took 12 us\n"
+            )
+        };
+        let mut written = 0u64;
+        let mut write = |vmm: &mut std::fs::File, text: &str| {
+            vmm.write_all(text.as_bytes()).unwrap();
+            written += text.len() as u64;
+        };
+        for n in 0..8192 {
+            write(&mut vmm, &line(n));
+        }
+        let mut follower =
+            FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), Some(CAP));
+        let first = follower.poll(false);
+        assert!(
+            first.iter().any(|m| m.contains("passed the 64 KiB")),
+            "{first:?}"
+        );
+        let held = |path: &Path| std::fs::metadata(path).unwrap().blocks() * 512;
+        assert!(
+            held(&path) <= CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE,
+            "{} bytes held of a log capped at {CAP}, {written} written",
+            held(&path)
+        );
+
+        // Firecracker writes on at its offset; an error it logs now is still repeated.
+        write(&mut vmm, &format!("{BLOCK_ENOSPC}\n"));
+        for n in 8192..16384 {
+            write(&mut vmm, &line(n));
+        }
+        let second = follower.poll(false);
+        assert_eq!(
+            second,
+            vec![format!("Firecracker logged an error: {BLOCK_ENOSPC}")],
+            "the first drop is announced once"
+        );
+        assert!(held(&path) <= CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), written);
+        let last = follower.poll(true);
+        assert!(
+            last.iter()
+                .any(|m| m.starts_with("dropped the oldest ") && m.contains("to hold it to 64 KiB")),
+            "{last:?}"
+        );
+
+        // Teardown's copy starts after the dropped part and says how much it was.
+        let dest = dir.path().join("kept.log");
+        crate::commands::common::publish_log(&path, &dest, Some(16 << 20))
+            .await
+            .unwrap();
+        let kept = std::fs::read(&dest).unwrap();
+        assert!(
+            !kept.contains(&0),
+            "the copy holds the dropped part's zeros"
+        );
+        let text = String::from_utf8(kept).unwrap();
+        let mut lines = text.lines();
+        let not_kept = lines.next().unwrap();
+        assert!(
+            not_kept.starts_with("fcvm: the first ")
+                && not_kept.ends_with(&format!(" of this log's {written} bytes were not kept")),
+            "{not_kept}"
+        );
+        let dropped = lines.next().unwrap();
+        assert!(
+            dropped.starts_with("fcvm: ")
+                && dropped.ends_with(
+                    " of them were dropped while the VM ran, to hold the log in the VM's \
+                     runtime directory to its cap"
+                ),
+            "{dropped}"
+        );
+        // Whole lines from there on, to the last one written.
+        let rest: Vec<&str> = lines.collect();
+        assert!(rest.len() > 100, "{} lines kept", rest.len());
+        assert!(
+            rest.iter()
+                .all(|l| l.len() + 1 == line(0).len() && l.ends_with(" took 12 us")),
+            "a kept line is not a whole one"
+        );
+        assert!(text.ends_with(&line(16383)));
+        assert!((text.len() as u64) < CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE + 256);
+    }
+
+    /// The cap drops only what the follower has read. A backlog larger than one read
+    /// ([`FIRECRACKER_LOG_READ_MAX`]) with an ERROR line past the first read: the first poll
+    /// reads 16 MiB, and the drop it makes must stop there, so the next poll still finds the
+    /// error.
+    ///
+    /// RED BEFORE THE FIX: the drop reached the file's last `cap` bytes, past the unread error,
+    /// and moved the reading past it, so the error was never repeated.
+    #[test]
+    fn the_cap_drops_nothing_the_follower_has_not_read() {
+        use std::io::Write;
+        const CAP: u64 = 64 << 10;
+        let dir = tmpfs_dir();
+        let path = dir.path().join(FIRECRACKER_LOG);
+        let mut vmm = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let info =
+            "2026-12-13T00:00:00.000000000 [anonymous-instance:main:INFO:src/vmm/src/lib.rs:1] \
+                    request took 12 us\n";
+        let mut text = String::new();
+        while (text.len() as u64) < FIRECRACKER_LOG_READ_MAX + (1 << 20) {
+            text.push_str(info);
+        }
+        text.push_str(BLOCK_ENOSPC);
+        text.push('\n');
+        for _ in 0..4096 {
+            text.push_str(info);
+        }
+        vmm.write_all(text.as_bytes()).unwrap();
+        let mut follower =
+            FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), Some(CAP));
+        let first = follower.poll(false);
+        assert!(
+            !first.iter().any(|m| m.contains("Failed to execute")),
+            "the first poll reads only {FIRECRACKER_LOG_READ_MAX} bytes: {first:?}"
+        );
+        let dropped = follower.cap.as_ref().unwrap().dropped;
+        assert!(
+            dropped <= follower.errors.offset,
+            "dropped {dropped} bytes, past the {} the follower read",
+            follower.errors.offset
+        );
+        let second = follower.poll(false);
+        assert!(
+            second
+                .iter()
+                .any(|m| m == &format!("Firecracker logged an error: {BLOCK_ENOSPC}")),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn the_follower_says_once_when_its_log_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firecracker.log");
+        std::fs::create_dir(&path).unwrap();
+        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string(), None);
+        let first = follower.poll(false);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("not a regular file"), "{first:?}");
+        assert!(follower.poll(true).is_empty());
+    }
+
+    #[test]
+    fn the_follower_reports_a_fifo_without_blocking_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firecracker.log");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), None);
+        let (done, polled) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(follower.poll(true));
+        });
+        let result = polled.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            // A regression that blocks in open: release it so the thread can finish.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+        }
+        let messages = result.expect("polling a FIFO with no writer blocked");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("not a regular file"), "{messages:?}");
+    }
+
+    #[test]
+    fn a_failed_read_reports_its_errors_before_the_failure() {
+        let messages = read_messages(
+            vec![BLOCK_ENOSPC.to_string()],
+            Err(std::io::Error::other("injected read failure")),
+        );
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(
+            messages[0],
+            format!("Firecracker logged an error: {BLOCK_ENOSPC}")
+        );
+        assert!(messages[1].starts_with("cannot read Firecracker's log (injected read failure)"));
     }
 
     #[test]
@@ -1142,7 +2041,7 @@ mod tests {
         let backlog = format!("{INFO_LINE}\n")
             .repeat((FIRECRACKER_LOG_READ_MAX as usize / (INFO_LINE.len() + 1)) + 10);
         std::fs::write(&path, format!("{backlog}{BLOCK_ENOSPC}\n")).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string(), None);
         assert_eq!(
             follower.poll(true),
             vec![format!("Firecracker logged an error: {BLOCK_ENOSPC}")]
@@ -1153,13 +2052,12 @@ mod tests {
     fn firecracker_log_errors_read_rest_reads_a_log_that_shrank_from_its_start() {
         let mut file = std::io::Cursor::new(format!("{INFO_LINE}\n{INFO_LINE}\n").into_bytes());
         let mut errors = FirecrackerLogErrors::default();
-        assert!(errors.read_new(&mut file).unwrap().is_empty());
+        assert!(read_new_lines(&mut errors, &mut file).is_empty());
         let short = "t [i:main:ERROR:f.rs:1] x";
         *file.get_mut() = format!("{short}\n").into_bytes();
-        assert_eq!(
-            errors.read_rest(&mut file).unwrap(),
-            vec![short.to_string()]
-        );
+        let mut lines = Vec::new();
+        errors.read_rest(&mut file, &mut lines).unwrap();
+        assert_eq!(lines, vec![short.to_string()]);
     }
 
     #[test]
@@ -1167,7 +2065,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("firecracker.log");
         std::fs::write(&path, format!("{INFO_LINE}\n")).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), None);
         assert!(follower.poll(true).is_empty());
         // A read the stopped follower's task had already queued runs after the relaunch emptied
         // the log and the next process wrote an error: that error is the new follower's.
@@ -1209,7 +2107,10 @@ mod tests {
         std::io::Write::write_all(&mut log, format!("{short}\n").as_bytes()).unwrap();
         let mut errors = FirecrackerLogErrors::default();
         let mut file = std::fs::File::open(&path).unwrap();
-        assert_eq!(errors.read_new(&mut file).unwrap(), vec![short.to_string()]);
+        assert_eq!(
+            read_new_lines(&mut errors, &mut file),
+            vec![short.to_string()]
+        );
         clear_log_before_launch(&dir.path().join("missing.log")).unwrap();
         assert!(!dir.path().join("missing.log").exists());
     }
@@ -1223,7 +2124,7 @@ mod tests {
             format!("{BLOCK_ENOSPC}\n").repeat(REPEATED_FIRECRACKER_ERRORS + 5),
         )
         .unwrap();
-        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string(), None);
         assert_eq!(follower.poll(false).len(), REPEATED_FIRECRACKER_ERRORS);
         // Reading a directory fails with EISDIR.
         follower.file = Some(std::fs::File::open(dir.path()).unwrap());
@@ -1239,12 +2140,15 @@ mod tests {
     fn firecracker_log_errors_reads_a_truncated_log_from_its_start() {
         let mut file = std::io::Cursor::new(format!("{INFO_LINE}\n{INFO_LINE}\n").into_bytes());
         let mut errors = FirecrackerLogErrors::default();
-        assert!(errors.read_new(&mut file).unwrap().is_empty());
+        assert!(read_new_lines(&mut errors, &mut file).is_empty());
         let short = "t [i:main:ERROR:f.rs:1] x";
         assert!(short.len() + 1 < 2 * (INFO_LINE.len() + 1));
         *file.get_mut() = format!("{short}\n").into_bytes();
         file.set_position(0);
-        assert_eq!(errors.read_new(&mut file).unwrap(), vec![short.to_string()]);
+        assert_eq!(
+            read_new_lines(&mut errors, &mut file),
+            vec![short.to_string()]
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -1517,6 +2421,207 @@ mod tests {
         );
     }
 
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    fn forbid_wait_syscalls_with_eperm() {
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+        let filter = [
+            // Load seccomp_data.nr (offset 0).
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // If nr == SYS_wait4 -> DENY.
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: libc::SYS_wait4 as u32,
+            },
+            // If nr == SYS_waitid -> DENY, else ALLOW.
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_waitid as u32,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: setting NO_NEW_PRIVS and installing a static valid BPF program on this thread.
+        unsafe {
+            assert_eq!(
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+                0,
+                "PR_SET_NO_NEW_PRIVS: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    &prog as *const SockFprog,
+                    0,
+                    0
+                ),
+                0,
+                "PR_SET_SECCOMP: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// Polling `VmManager::try_wait` and waiting in `wait_for_socket_with` while the VMM is
+    /// alive must not invoke `wait4` or `waitid` (which acquire `tasklist_lock`).
+    #[test]
+    fn try_wait_and_wait_for_socket_do_not_call_wait4_while_child_is_alive() {
+        const CHILD_ENV: &str = "FCVM_TEST_FORBID_WAIT4_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current_thread runtime");
+            rt.block_on(async {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let mut vm = manager_with_live_child(dir.path().join("api.sock"));
+                forbid_wait_syscalls_with_eperm();
+
+                for _ in 0..20 {
+                    let status = vm
+                        .try_wait()
+                        .expect("try_wait must not call wait4/waitid while child is alive");
+                    assert!(status.is_none(), "live child reported as exited");
+                }
+
+                let mut probe = ScriptedProbe::once([
+                    ProbeStep::NotFound,
+                    ProbeStep::Refused,
+                    ProbeStep::Refused,
+                    ProbeStep::Ready,
+                ]);
+                let mut events = ScriptedEvents::new([EventStep::Wake]);
+                vm.wait_for_socket_with(&mut probe, &mut events)
+                    .await
+                    .expect("wait_for_socket_with must not call wait4/waitid while child is alive");
+                assert_eq!(probe.calls, 4);
+
+                let _ = vm.start_kill();
+                // Exit before teardown so runtime Drop does not need wait4.
+                unsafe { libc::_exit(0) };
+            });
+            unreachable!();
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "firecracker::vm::tests::try_wait_and_wait_for_socket_do_not_call_wait4_while_child_is_alive",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn seccomp child test");
+        assert!(
+            output.status.success(),
+            "child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// When a VMM exits before creating its API socket while `wait_for_socket_with` is parked
+    /// on inotify, the pidfd wakes the wait immediately instead of waiting for the 100ms
+    /// safety tick.
+    #[tokio::test]
+    async fn wait_for_socket_wakes_on_child_exit_before_safety_tick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut command = crate::utils::helper_command("sh");
+        command
+            .arg("-c")
+            .arg("read line; exit 17")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn pipe-gated child");
+        let stdin = child.stdin.take().expect("child stdin pipe");
+
+        let mut vm = VmManager::new(
+            "exit-wake-test".to_string(),
+            dir.path().join("api.sock"),
+            None,
+            crate::confine::Decision::for_test(None),
+        );
+        vm.process = Some(child);
+
+        let mut watch = Some(crate::utils::DirWatch::new(dir.path()).expect("DirWatch"));
+        let mut probe = ScriptedProbe::repeating(ProbeStep::NotFound);
+
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let closed_at = std::time::Instant::now();
+            drop(stdin);
+            closed_at
+        });
+
+        let err = vm
+            .wait_for_socket_with(&mut probe, &mut watch)
+            .await
+            .expect_err("exited child must fail wait_for_socket_with");
+        let closed_at = trigger.await.expect("trigger task");
+        let elapsed = closed_at.elapsed();
+        let msg = format!("{err:#}");
+
+        assert!(
+            msg.contains("Firecracker exited with exit status: 17"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "wait_for_socket_with waited {:?} after child exit (expected pidfd wake well before 100ms safety tick)",
+            elapsed
+        );
+    }
+
     #[test]
     fn firecracker_logs_at_info_unless_asked_otherwise() {
         assert_eq!(firecracker_log_level(None).unwrap(), "Info");
@@ -1666,9 +2771,9 @@ mod tests {
     /// Whether something holds `path` in use: a release pass's exclusive lock is refused.
     fn marked(path: &Path) -> bool {
         let pass = std::fs::File::open(path).expect("open as a release pass does");
-        match fs2::FileExt::try_lock_exclusive(&pass) {
+        match pass.try_lock().map_err(std::io::Error::from) {
             Ok(()) => {
-                fs2::FileExt::unlock(&pass).expect("unlock");
+                pass.unlock().expect("unlock");
                 false
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
@@ -1749,6 +2854,45 @@ mod tests {
         assert!(!open_here(&memory), "the memory file is still open");
     }
 
+    /// Whether this process has a descriptor open on anything in `dir`.
+    fn open_in(dir: &Path) -> bool {
+        let dir = dir.canonicalize().expect("canonical directory");
+        std::fs::read_dir("/proc/self/fd")
+            .expect("list this process's descriptors")
+            .flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(&dir)))
+    }
+
+    /// The memory file's read-ahead ends with the VMM, as the mark does: a load Firecracker
+    /// rejects ends in this kill, and the cache path then deletes the snapshot and cold-boots
+    /// in the same process. RED BEFORE THE FIX (Codex on #2532, src/uffd/file_warmup.rs:182):
+    /// the reader was detached and kept its lock, open, for the life of the process.
+    #[tokio::test]
+    async fn the_read_ahead_ends_when_the_vmm_is_killed() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let memory = memory_file(dir.path());
+        let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).expect("lock directory");
+        let mut vm = manager_with_live_child(dir.path().join("api.sock"));
+        vm.mark_memory_in_use(&memory).await.expect("mark");
+        vm.read_memory_ahead(&memory, &locks);
+        let guard = std::time::Instant::now() + Duration::from_secs(120);
+        while !open_in(&locks) {
+            assert!(
+                std::time::Instant::now() < guard,
+                "the read-ahead never took its lock"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        vm.kill().await.expect("kill");
+        assert!(
+            !open_in(&locks),
+            "the read-ahead's lock outlived the killed VMM"
+        );
+        assert!(!open_here(&memory), "the memory file is still open");
+    }
+
     /// A relaunch starts another VMM process, which maps no snapshot: it does not inherit
     /// the mark of the one before it, whether or not the start succeeds.
     #[tokio::test]
@@ -1825,5 +2969,624 @@ mod tests {
             super::log_firecracker_line(ordinary, false);
         });
         assert!(!console_target.contains("FATAL"), "{console_target:?}");
+    }
+
+    /// (An alias: `a_decision_is_made_only_here` reads every source file for the type's
+    /// name followed by a brace.)
+    type Confined = crate::confine::Decision;
+
+    fn confined_enforce() -> Confined {
+        crate::confine::Decision::for_test(Some(crate::confine::Confinement {
+            landlock_abi: crate::confine::LANDLOCK_ABI_FLOOR,
+            layers: vec![
+                crate::confine::Layer::Process,
+                crate::confine::Layer::Seccomp,
+            ],
+            core_limit: crate::confine::core_limit_for(crate::confine::core_hard_limit()),
+            seccomp: Some(crate::confine::SeccompMode::Enforce),
+        }))
+    }
+
+    /// A temporary directory only its owner can write. `tempfile` makes one with the
+    /// umask's mode, which is group-writable under a umask of 002, and a filter in such a
+    /// directory is refused.
+    fn store_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// An executable stand-in for Firecracker at `dir/firecracker` running `script`. The
+    /// launch first asks the binary for its version (`firecracker_takes_numa_window`); the
+    /// stand-in answers that with nothing, and runs `script` only when launched as the VMM.
+    fn stand_in(dir: &Path, script: &str) -> PathBuf {
+        let path = dir.join("firecracker");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n{script}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// `filter` under the enforce filter's name beside `firecracker`, with a record of
+    /// `recorded`'s digest when given.
+    fn install_filter(firecracker: &Path, filter: &[u8], recorded: Option<&[u8]>) {
+        let path = crate::confine::filter_path(firecracker, crate::confine::SeccompMode::Enforce);
+        crate::confine::write_store_file(&path, filter).unwrap();
+        if let Some(recorded) = recorded {
+            crate::confine::write_store_file(
+                &crate::confine::filter_digest_path(&path),
+                crate::confine::filter_bytes_digest(recorded).as_bytes(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A confined launch whose filter is not the one `fcvm setup` recorded is refused
+    /// before the previous log is cleared, the old socket is removed or anything is
+    /// spawned: a missing filter, a file that only has the filter's name, and a file whose
+    /// record is of other bytes. So is a confined decision that names no seccomp mode.
+    #[tokio::test]
+    async fn a_confined_launch_refuses_a_filter_setup_did_not_record() {
+        let dir = store_dir();
+        let ran = dir.path().join("ran");
+        let firecracker = stand_in(dir.path(), &format!("touch '{}'\nexit 2", ran.display()));
+        let log = dir.path().join("firecracker.log");
+        let socket = dir.path().join("api.sock");
+        let refusal = |decision: crate::confine::Decision| {
+            let (log, socket, firecracker) = (log.clone(), socket.clone(), firecracker.clone());
+            async move {
+                std::fs::write(&log, "kept").unwrap();
+                std::fs::write(&socket, "previous").unwrap();
+                let mut vm = VmManager::new(
+                    "confined".to_string(),
+                    socket.clone(),
+                    Some(log.clone()),
+                    decision,
+                );
+                let error = format!(
+                    "{:#}",
+                    vm.start(&firecracker, None, None).await.unwrap_err()
+                );
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), "kept", "{error}");
+                assert_eq!(
+                    std::fs::read_to_string(&socket).unwrap(),
+                    "previous",
+                    "{error}"
+                );
+                error
+            }
+        };
+
+        let missing = refusal(confined_enforce()).await;
+        assert!(
+            missing.contains("the confined seccomp filter is unusable"),
+            "{missing}"
+        );
+        install_filter(&firecracker, b"three empty programs", None);
+        let unrecorded = refusal(confined_enforce()).await;
+        assert!(
+            unrecorded.contains("the digest fcvm setup records"),
+            "{unrecorded}"
+        );
+        install_filter(
+            &firecracker,
+            b"three empty programs",
+            Some(b"the compiled filter"),
+        );
+        let replaced = refusal(confined_enforce()).await;
+        assert!(
+            replaced.contains("is not the one setup compiled"),
+            "{replaced}"
+        );
+
+        // With a filter that would pass: a decision that names no seccomp mode.
+        install_filter(
+            &firecracker,
+            b"the compiled filter",
+            Some(b"the compiled filter"),
+        );
+        let modeless = refusal(crate::confine::Decision::for_test(Some(
+            crate::confine::Confinement {
+                landlock_abi: crate::confine::LANDLOCK_ABI_FLOOR,
+                layers: vec![crate::confine::Layer::Process],
+                core_limit: 1,
+                seccomp: None,
+            },
+        )))
+        .await;
+        assert!(modeless.contains("names no seccomp mode"), "{modeless}");
+        assert!(!ran.exists(), "a refused launch ran the VMM");
+    }
+
+    /// A rootless namespace holder for a confined stand-in to enter.
+    async fn holder() -> (tokio::process::Child, u32) {
+        crate::commands::common::spawn_namespace_holder()
+            .await
+            .expect("spawning the namespace holder")
+    }
+
+    async fn drop_holder(mut holder: tokio::process::Child, pid: u32) {
+        let _ = holder.start_kill();
+        let _ = holder.wait().await;
+        crate::companion::forget(pid);
+        crate::network::netns_agent::forget(pid);
+    }
+
+    /// What the VMM is handed is the verified bytes in a descriptor it inherits, not the
+    /// store path: the stand-in reads its `--seccomp-filter` argument after the file in the
+    /// store was replaced, and gets what the launch verified. It also gets the confined
+    /// environment.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_confined_launch_hands_the_vmm_the_bytes_it_verified() {
+        let dir = store_dir();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let go = dir.path().join("go");
+        // Waits for the test to replace the stored filter, then reads its argument.
+        let firecracker = stand_in(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{out}/argv'\n\
+                 printf '%s %s\\n' \"$MALLOC_ARENA_MAX\" \"$TZ\" > '{out}/env'\n\
+                 : > '{out}/started'\n\
+                 n=0; while [ ! -e '{go}' ] && [ $n -lt 500 ]; do sleep 0.01; n=$((n+1)); done\n\
+                 while [ $# -gt 0 ]; do\n\
+                 if [ \"$1\" = --seccomp-filter ]; then cat \"$2\" > '{out}/filter'; fi\n\
+                 shift\n\
+                 done\n\
+                 exit 2",
+                out = out.display(),
+                go = go.display()
+            ),
+        );
+        install_filter(
+            &firecracker,
+            b"the compiled filter",
+            Some(b"the compiled filter"),
+        );
+        let (holder_child, holder_pid) = holder().await;
+        let mut vm = VmManager::new(
+            "confined".to_string(),
+            dir.path().join("api.sock"),
+            Some(dir.path().join("firecracker.log")),
+            confined_enforce(),
+        );
+        vm.set_user_namespace_path(format!("/proc/{holder_pid}/ns/user").into());
+        let replace = {
+            let (out, go, firecracker) = (out.clone(), go.clone(), firecracker.clone());
+            tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !out.join("started").exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                install_filter(
+                    &firecracker,
+                    b"three empty programs",
+                    Some(b"three empty programs"),
+                );
+                std::fs::write(&go, "").unwrap();
+            })
+        };
+        let started = vm.start(&firecracker, None, None).await;
+        replace.await.unwrap();
+        drop_holder(holder_child, holder_pid).await;
+        assert!(started.is_err(), "the stand-in exits, so the start fails");
+
+        let argv = std::fs::read_to_string(out.join("argv")).unwrap_or_else(|e| {
+            panic!("the stand-in did not run ({e}): {:#}", started.unwrap_err())
+        });
+        let argv: Vec<&str> = argv.lines().collect();
+        let at = argv.iter().position(|a| *a == "--seccomp-filter").unwrap();
+        assert!(argv[at + 1].starts_with("/proc/self/fd/"), "{argv:?}");
+        assert_eq!(
+            std::fs::read(out.join("filter")).unwrap(),
+            b"the compiled filter",
+            "the VMM read other bytes than the launch verified"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("env")).unwrap(),
+            "1 <UTC>0\n"
+        );
+    }
+
+    const FAKE_VMM_ENV: &str = "FCVM_FAKE_VMM_CHILD";
+
+    /// Put every thread of this process under one more seccomp filter that allows every
+    /// syscall (and so under `no_new_privs`).
+    fn allow_everything_on_every_thread() {
+        let allow = [libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: libc::SECCOMP_RET_ALLOW,
+        }];
+        let program = libc::sock_fprog {
+            len: 1,
+            filter: allow.as_ptr().cast_mut(),
+        };
+        // SAFETY: prctl with integers, and seccomp with a program that outlives the call.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let rc = libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_TSYNC,
+                &program as *const libc::sock_fprog,
+            );
+            assert_eq!(rc, 0, "seccomp: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    /// A process that answers on an API socket as a VMM would and runs no guest: under an
+    /// allow-all seccomp filter on every thread (`filtered`) or under none (`unfiltered`).
+    /// It is a test so that a stand-in script can exec this binary as the VMM; run any
+    /// other way it returns.
+    #[test]
+    fn fake_vmm_child() {
+        let Ok(spec) = std::env::var(FAKE_VMM_ENV) else {
+            return;
+        };
+        let (mode, socket) = spec.split_once(' ').unwrap();
+        if mode == "filtered" {
+            allow_everything_on_every_thread();
+        }
+        let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+
+    /// A confined manager whose VMM is [`fake_vmm_child`] in `mode`, started.
+    async fn confined_fake_vmm(dir: &Path, mode: &str, holder_pid: u32) -> VmManager {
+        let dir = dir.join(mode);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("api.sock");
+        let firecracker = stand_in(
+            &dir,
+            &format!(
+                "{env}='{mode} {socket}' exec '{exe}' --exact firecracker::vm::tests::fake_vmm_child \
+                 --nocapture --test-threads=1",
+                env = FAKE_VMM_ENV,
+                socket = socket.display(),
+                exe = std::env::current_exe().unwrap().display()
+            ),
+        );
+        install_filter(
+            &firecracker,
+            b"the compiled filter",
+            Some(b"the compiled filter"),
+        );
+        let mut vm = VmManager::new(
+            format!("fake-{mode}"),
+            socket,
+            Some(dir.join("firecracker.log")),
+            confined_enforce(),
+        );
+        vm.set_user_namespace_path(format!("/proc/{holder_pid}/ns/user").into());
+        vm.start(&firecracker, None, None)
+            .await
+            .unwrap_or_else(|e| panic!("starting the {mode} stand-in: {e:#}"));
+        vm
+    }
+
+    /// Once the VM is built, a confined VMM with a thread under no seccomp filter is killed
+    /// and the start fails naming the thread; one whose threads all run under a filter
+    /// passes. Firecracker installs nothing for an empty program and says nothing, so this
+    /// is the only place such a start is caught.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_confined_vmm_with_an_unfiltered_thread_is_killed() {
+        let dir = store_dir();
+        let (holder_child, holder_pid) = holder().await;
+        let checked = check_the_fake_vmms(dir.path(), holder_pid).await;
+        drop_holder(holder_child, holder_pid).await;
+        checked.assert_under(crate::confine::own_seccomp_filters().unwrap());
+
+        // An unconfined VMM is not checked.
+        let mut open = VmManager::new(
+            "open".to_string(),
+            dir.path().join("open.sock"),
+            None,
+            crate::confine::Decision::for_test(None),
+        );
+        open.verify_confined().await.unwrap();
+    }
+
+    /// What [`VmManager::verify_confined`] made of two stand-in VMMs: one that puts its
+    /// threads under a filter of its own, and one that installs nothing.
+    struct FakeVmmsChecked {
+        filtered: Result<()>,
+        filtered_still_runs: bool,
+        unfiltered: Result<()>,
+        unfiltered_pid: u32,
+        unfiltered_killed: bool,
+    }
+
+    impl FakeVmmsChecked {
+        /// The first passed and runs on; the second was refused, named with the `own`
+        /// filters it inherited from this process and no more, and killed.
+        fn assert_under(self, own: u32) {
+            self.filtered.unwrap();
+            assert!(
+                self.filtered_still_runs,
+                "a VMM that passed the check was killed"
+            );
+            let refused = format!("{:#}", self.unfiltered.unwrap_err());
+            let state = if own == 0 { 0 } else { 2 };
+            assert!(
+                refused.contains("run without a seccomp filter of their own")
+                    && refused.contains(&format!("Seccomp: {state}, Seccomp_filters: {own})"))
+                    && refused.contains(&format!("fcvm itself runs under {own},"))
+                    && refused.contains("the confined VMM was killed"),
+                "{refused}"
+            );
+            assert!(
+                self.unfiltered_killed,
+                "the unfiltered VMM {} is still running",
+                self.unfiltered_pid
+            );
+        }
+    }
+
+    async fn check_the_fake_vmms(dir: &Path, holder_pid: u32) -> FakeVmmsChecked {
+        let mut filtered = confined_fake_vmm(dir, "filtered", holder_pid).await;
+        let passed = filtered.verify_confined().await;
+        let filtered_still_runs = filtered.pid().is_ok();
+        let _ = filtered.kill().await;
+
+        let mut unfiltered = confined_fake_vmm(dir, "unfiltered", holder_pid).await;
+        let unfiltered_pid = unfiltered.pid().unwrap();
+        let refused = unfiltered.verify_confined().await;
+        let unfiltered_killed = unfiltered.pid().is_err()
+            && !Path::new(&format!("/proc/{unfiltered_pid}/task")).exists();
+        let _ = unfiltered.kill().await;
+        FakeVmmsChecked {
+            filtered: passed,
+            filtered_still_runs,
+            unfiltered: refused,
+            unfiltered_pid,
+            unfiltered_killed,
+        }
+    }
+
+    const FILTERED_FCVM_ENV: &str = "FCVM_FILTERED_FCVM_CHILD";
+
+    /// The child of [`a_vmm_with_only_the_filters_fcvm_runs_under_is_killed`]: this process
+    /// puts itself under a filter that allows everything, as fcvm runs under a systemd
+    /// unit's `SystemCallFilter=` or a container's default profile, and then checks the
+    /// two stand-ins. Run any other way it has no parent to answer and returns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_filtered_fcvm_child() {
+        if std::env::var_os(FILTERED_FCVM_ENV).is_none() {
+            return;
+        }
+        let dir = store_dir();
+        // The holder first: its ID mapping uses setuid helpers, which no_new_privs stops.
+        let (holder_child, holder_pid) = holder().await;
+        allow_everything_on_every_thread();
+        let own = crate::confine::own_seccomp_filters().unwrap();
+        assert!(own >= 1, "this process runs under {own} filters");
+        let checked = check_the_fake_vmms(dir.path(), holder_pid).await;
+        drop_holder(holder_child, holder_pid).await;
+        checked.assert_under(own);
+        println!("CHECKED-UNDER-A-FILTER {own}");
+    }
+
+    /// Where fcvm itself runs under a seccomp filter, every child shows `Seccomp: 2` and
+    /// fcvm's filter count without installing anything. Such a VMM is not confined: the
+    /// check requires more filters than fcvm's own threads have, and kills it. (It passed
+    /// when the check asked for filter mode and one filter.)
+    #[test]
+    fn a_vmm_with_only_the_filters_fcvm_runs_under_is_killed() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "firecracker::vm::tests::a_filtered_fcvm_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(FILTERED_FCVM_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("CHECKED-UNDER-A-FILTER "),
+            "the child under a filter: {}\nstdout: {stdout}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Both ways a VM is built check the confined VMM's threads before the guest runs: a
+    /// boot after InstanceStart, a restore between the snapshot load and the resume.
+    #[test]
+    fn a_confined_vmm_is_checked_after_the_vm_is_built_on_both_paths() {
+        let check = concat!("verify", "_confined().await");
+        let restore_check = concat!("check", "_confined().await");
+        let boot = include_str!("../hypervisor/firecracker.rs");
+        let body = &boot[boot.find("async fn boot(&mut self)").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let start = body.find("InstanceAction::InstanceStart").unwrap();
+        assert!(
+            body[start..].contains(check),
+            "boot() does not check the confined VMM after InstanceStart: {body}"
+        );
+
+        let restore = include_str!("../commands/common.rs");
+        let load = restore.find(".load_snapshot(SnapshotLoad {").unwrap();
+        let checked = load
+            + restore[load..]
+                .find(restore_check)
+                .expect("the restore checks the VMM");
+        let resume = load
+            + restore[load..]
+                .find(".patch_vm_state(ApiVmState {")
+                .expect("the restore resumes the VM");
+        let drive = load
+            + restore[load..]
+                .find(".patch_drive(")
+                .expect("the restore patches the root drive");
+        assert!(
+            checked < drive && drive < resume,
+            "the restore patches the drive or resumes the guest before it checks the \
+             confined VMM"
+        );
+
+        // In `snapshot run`: the filter preflight, then the restore (the launch, the load
+        // and the check above), then the wait for the guest's acknowledgement. A start the
+        // check kills fails inside the restore, so it has no acknowledgement to take back,
+        // and whatever the command does once the guest has acknowledged comes after it.
+        let run = include_str!("../commands/snapshot.rs");
+        let run = &run[run.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let at = |what: &str| run.find(what).unwrap_or_else(|| panic!("no {what}"));
+        let steps = [
+            at("require_confined_filter(&decision, &runtime_config)"),
+            at("super::common::restore_from_snapshot("),
+            at("wait_for_restore_completion("),
+        ];
+        assert!(
+            steps.windows(2).all(|pair| pair[0] < pair[1]),
+            "the preflight, the restore and the wait for the acknowledgement are out of \
+             order: {steps:?}"
+        );
+    }
+
+    /// The report of a trapped syscall reads the end of the log off the runtime's workers:
+    /// the awaiting reaps go through the blocking pool, and nothing reads the whole file.
+    #[test]
+    fn the_stop_report_reads_the_end_of_the_log_off_the_runtime() {
+        let source = include_str!("vm.rs");
+        let code = &source[..source.find(concat!("#[cfg", "(test)]\nmod tests")).unwrap()];
+        let report = &code[code
+            .find("async fn report_confinement_stop(&self)")
+            .unwrap()..];
+        let report = &report[..report.find("\n    }\n").unwrap()];
+        assert!(
+            report.contains("spawn_blocking") && report.contains("last_trapped_syscall"),
+            "{report}"
+        );
+        assert!(
+            !code.contains(concat!("read_to", "_string(path)")),
+            "something reads a whole log into memory"
+        );
+    }
+
+    /// Trap, exit and report, end to end with the real Firecracker: a copy of the default
+    /// build runs under the confined policy less `accept4` for its API thread, compiled by
+    /// the store's `seccompiler-bin` and installed with its digest, so the launch verifies
+    /// it and hands it over as it does the real one. The first connection to the API socket
+    /// makes the API thread call `accept4`: the kernel traps it, Firecracker's handler logs
+    /// the syscall and exits, and the reap reports the thread and the syscall at ERROR.
+    /// Needs `fcvm setup` (the Firecracker of the policy's commit and its compiler).
+    #[cfg(feature = "integration-fast")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_trapped_syscall_stops_the_vmm_and_is_reported() {
+        use crate::confine::{SeccompMode, TrappedSyscall};
+        let profile = crate::setup::get_kernel_profile("default")
+            .unwrap()
+            .expect("the default kernel profile");
+        let store = crate::setup::get_configured_firecracker_for_profile(&profile, "default")
+            .await
+            .unwrap()
+            .expect("the default profile's Firecracker");
+        let dir = store_dir();
+        let firecracker = dir.path().join("firecracker-copy");
+        std::fs::copy(&store, &firecracker).unwrap();
+
+        let mut policy: serde_json::Value =
+            serde_json::from_str(&crate::confine::seccomp_policy(SeccompMode::Enforce)).unwrap();
+        let api = policy["api"]["filter"].as_array_mut().unwrap();
+        let before = api.len();
+        api.retain(|rule| rule["syscall"] != "accept4");
+        assert!(api.len() < before, "the api class does not list accept4");
+        let policy_path = dir.path().join("policy.json");
+        std::fs::write(&policy_path, policy.to_string()).unwrap();
+        let compiled = dir.path().join("compiled.bpf");
+        let status = std::process::Command::new(crate::confine::seccompiler_path(&store))
+            .arg("--input-file")
+            .arg(&policy_path)
+            .args(["--target-arch", crate::confine::SECCOMP_ARCH])
+            .arg("--output-file")
+            .arg(&compiled)
+            .status()
+            .expect("running the store's seccompiler-bin");
+        assert!(status.success(), "seccompiler-bin: {status}");
+        let filter = std::fs::read(&compiled).unwrap();
+        install_filter(&firecracker, &filter, Some(&filter));
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let subscriber = {
+            let captured = captured.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || Capture(captured.clone()))
+                .finish()
+        };
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let (holder_child, holder_pid) = holder().await;
+        let log = dir.path().join("firecracker.log");
+        let mut vm = VmManager::new(
+            "trapped".to_string(),
+            dir.path().join("api.sock"),
+            Some(log.clone()),
+            confined_enforce(),
+        );
+        vm.set_user_namespace_path(format!("/proc/{holder_pid}/ns/user").into());
+        // The launch's own probe of the API socket is the connection that traps, so the
+        // start may see the socket answer first or the process exit first.
+        let started = vm.start(&firecracker, None, None).await;
+        let status = match &started {
+            Ok(()) => Some(
+                tokio::time::timeout(std::time::Duration::from_secs(30), vm.wait())
+                    .await
+                    .expect("the trapped VMM did not exit")
+                    .unwrap(),
+            ),
+            Err(_) => None,
+        };
+        vm.reap().await;
+        drop_holder(holder_child, holder_pid).await;
+
+        let firecracker_log = std::fs::read_to_string(&log).unwrap_or_default();
+        let trapped = crate::confine::last_trapped_syscall(&log);
+        assert_eq!(
+            trapped,
+            Some(TrappedSyscall {
+                thread: "fc_api".into(),
+                number: libc::SYS_accept4 as u64,
+            }),
+            "start: {started:?}; Firecracker's log: {firecracker_log}"
+        );
+        if let Some(status) = status {
+            assert!(!status.success(), "the trapped VMM exited with {status}");
+        }
+        let reported = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        let expected = format!(
+            "Firecracker was stopped by its confinement policy: its fc_api thread made syscall {}",
+            libc::SYS_accept4
+        );
+        assert_eq!(
+            reported.matches(&expected).count(),
+            1,
+            "the reap reports the trap once, at ERROR: {reported}"
+        );
+        assert!(
+            reported
+                .lines()
+                .any(|line| line.contains("ERROR") && line.contains(&expected)),
+            "{reported}"
+        );
     }
 }

@@ -18,6 +18,9 @@ pub const STATUS_PORT: u32 = 4999;
 pub const EXEC_PORT: u32 = 4998;
 pub const OUTPUT_PORT: u32 = 4997;
 pub const RESTORE_COMPLETE_PORT: u32 = 4994;
+/// The port the host connects to after it resumes a restored Cloud Hypervisor guest.
+/// Must match `fcvm::commands::common::VSOCK_RESTORE_NUDGE_PORT`.
+pub const RESTORE_NUDGE_PORT: u32 = 4993;
 pub const EGRESS_PROXY_PORT: u32 = 52000;
 
 /// Implement AsyncRead for a type with `inner: Arc<AsyncFd<OwnedFd>>`.
@@ -114,7 +117,8 @@ const _: () = assert!(
 /// (Firecracker connects to the host's listener, then answers the guest) for at most
 /// Linux's default of 2 s, and blocks the calling thread meanwhile. Every other fc-agent
 /// connection keeps that default. The restore ACK, which fails closed, uses
-/// [`connect_blocking_within`] on a blocking thread instead (#1080).
+/// [`connect_blocking_within`] on a blocking thread instead (#1080), and the boot-plan
+/// reads use it through [`VsockStream::connect_within`].
 pub fn connect_blocking(cid: u32, port: u32) -> Result<OwnedFd> {
     let fd = vsock_socket(None)?;
     connect_vsock(&fd, cid, port).context("connecting vsock")?;
@@ -230,6 +234,21 @@ impl VsockStream {
     /// AsyncFd.
     pub fn connect(cid: u32, port: u32) -> Result<Self> {
         Self::from_connected(connect_blocking(cid, port)?)
+    }
+
+    /// Connect to `cid` on `port`, waiting up to `timeout` for the answer on a blocking
+    /// thread ([`connect_blocking_within`]), and return the stream with how long its connect
+    /// syscalls blocked.
+    pub async fn connect_within(
+        cid: u32,
+        port: u32,
+        timeout: std::time::Duration,
+    ) -> Result<(Self, std::time::Duration)> {
+        let (fd, blocked) =
+            tokio::task::spawn_blocking(move || connect_blocking_within(cid, port, timeout))
+                .await
+                .context("joining the vsock connect thread")??;
+        Ok((Self::from_connected(fd)?, blocked))
     }
 
     /// Wrap a connected blocking vsock socket for async I/O.
@@ -403,10 +422,13 @@ impl VsockListener {
             bind, listen, socket, AddressFamily, SockFlag, SockType, VsockAddr,
         };
 
+        // Close-on-exec: a process the agent starts (the container's podman client, an
+        // exec session's command) outlives an agent that dies (`KillMode=process`), and one
+        // that held the listener kept the port from the next agent (#2158).
         let fd = socket(
             AddressFamily::Vsock,
             SockType::Stream,
-            SockFlag::SOCK_NONBLOCK,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
             None,
         )
         .context("creating vsock listener socket")?;
@@ -510,7 +532,7 @@ pub fn send_status(message: &[u8]) -> bool {
     let fd = match socket(
         AddressFamily::Vsock,
         SockType::Stream,
-        SockFlag::empty(),
+        SockFlag::SOCK_CLOEXEC,
         None,
     ) {
         Ok(fd) => fd,
@@ -721,6 +743,78 @@ pub fn notify_container_started(healthcheck: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every vsock socket the agent makes is close-on-exec. A process the agent starts
+    /// outlives an agent that dies (`KillMode=process`, #2158), and one that inherited the
+    /// exec listener kept port 4998 bound, so the next agent could not serve exec. The
+    /// sockets of the FUSE volumes, which fuse-pipe's vsock transport makes in the agent's
+    /// process, count too (#2305).
+    #[test]
+    fn every_vsock_socket_is_close_on_exec() {
+        // The call that starts at `at`, to its closing parenthesis.
+        fn call(code: &str, at: usize) -> &str {
+            let mut depth = 0;
+            for (i, c) in code[at..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 1 => return &code[at..at + i + 1],
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            panic!("an unterminated call at {at}");
+        }
+        let mut made = 0;
+        let mut raw = 0;
+        for (name, source) in [
+            ("vsock.rs", include_str!("vsock.rs")),
+            ("container.rs", include_str!("container.rs")),
+            ("exec.rs", include_str!("exec.rs")),
+            ("output.rs", include_str!("output.rs")),
+            ("proxy.rs", include_str!("proxy.rs")),
+            ("restore_nudge.rs", include_str!("restore_nudge.rs")),
+            ("tty.rs", include_str!("tty.rs")),
+            (
+                "fuse-pipe/src/transport/vsock.rs",
+                include_str!("../../fuse-pipe/src/transport/vsock.rs"),
+            ),
+        ] {
+            let code = &source[..source.find("\n#[cfg(test)]").unwrap_or(source.len())];
+            for (at, _) in code.match_indices("AddressFamily::Vsock,") {
+                let call = &code[at..at + code[at..].find(')').unwrap()];
+                assert!(
+                    call.contains("SOCK_CLOEXEC"),
+                    "{name} makes a vsock socket without SOCK_CLOEXEC: {call}"
+                );
+                made += 1;
+            }
+            // Sockets made with libc directly: a vsock socket's call names SOCK_CLOEXEC,
+            // and every accept is an accept4 that does.
+            for (at, _) in code.match_indices("libc::socket(") {
+                let call = call(code, at);
+                if call.contains("AF_VSOCK") {
+                    assert!(
+                        call.contains("SOCK_CLOEXEC"),
+                        "{name} makes a vsock socket without SOCK_CLOEXEC: {call}"
+                    );
+                    raw += 1;
+                }
+            }
+            assert!(
+                !code.contains("libc::accept("),
+                "{name} accepts a connection with accept(), which cannot make it close-on-exec"
+            );
+            for (at, _) in code.match_indices("libc::accept4(") {
+                let call = call(code, at);
+                assert!(
+                    call.contains("SOCK_CLOEXEC"),
+                    "{name} accepts a connection without SOCK_CLOEXEC: {call}"
+                );
+            }
+        }
+        assert!(made >= 4, "the vsock sockets moved: {made} found");
+        assert!(raw >= 2, "fuse-pipe's vsock sockets moved: {raw} found");
+    }
 
     /// A vsock socket made with a connect timeout reports that timeout back. Linux's
     /// default is 2 s (#1080), so a socket that skipped the option would read 2 s here.

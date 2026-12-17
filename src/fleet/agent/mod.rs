@@ -47,6 +47,8 @@ pub struct Agent {
     pub spot_poll: Duration,
     /// Run an aggregator for this host's band.
     pub aggregate: Option<AggregateCfg>,
+    /// Run the Starts split-flap showcase (`fcvm fleet starts-demo`) on this host.
+    pub starts: Option<StartsCfg>,
     /// A file the host's boot writes once its store is mounted; its modification time is
     /// reported in the hello.
     pub store_ready_file: Option<std::path::PathBuf>,
@@ -117,6 +119,201 @@ impl AggregateCfg {
             v4_port: ipv4.as_ref().and(p.map(|p| p.v4_port)),
             ipv4,
         }
+    }
+}
+
+/// The host's Starts split-flap showcase (`fcvm fleet starts-demo`).
+#[derive(Debug, Clone)]
+pub struct StartsCfg {
+    /// Its private listener (`--listen <publish ip>:<port>`): `/healthz` and host-local readers.
+    pub port: u16,
+    /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
+    pub argv: Vec<String>,
+    /// Serving browsers with TLS (same wildcard cert and dual-stack model as the aggregator).
+    pub public: Option<AggregatePublic>,
+}
+
+impl StartsCfg {
+    /// The starts-demo command with its listeners.
+    pub fn command(&self, publish_ip: &str) -> (Vec<String>, String) {
+        let listen = format!("{}:{}", bracket(publish_ip), self.port);
+        let mut argv = self.argv.clone();
+        if let Some(p) = &self.public {
+            argv.push("--tls-file".into());
+            argv.push(p.tls_file.to_string_lossy().into_owned());
+            argv.push("--tls-listen".into());
+            argv.push(format!("{}:{}", bracket(publish_ip), p.v4_port));
+            if let Some(a) = p.ipv6 {
+                argv.push("--tls-listen".into());
+                argv.push(format!("[{a}]:{}", tls::PORT));
+            }
+        }
+        (argv, listen)
+    }
+
+    /// The message that reports it serving.
+    pub fn report(&self, stream_url: String) -> AgentMsg {
+        let p = self.public.as_ref();
+        let ipv4 = p.and_then(|p| p.ipv4.clone());
+        AgentMsg::Starts {
+            stream_url,
+            ipv6: p.and_then(|p| p.ipv6).map(|a| a.to_string()),
+            v4_port: ipv4.as_ref().and(p.map(|p| p.v4_port)),
+            ipv4,
+        }
+    }
+}
+
+/// Keep `argv` (`fcvm fleet starts-demo ...`; `--listen <listen>` is added) running, push the
+/// coordinator's admission keys from `scene_rx` whenever the child starts or the scene rotates,
+/// call `on_ready` when `/healthz` answers, and call `on_stopped` whenever a previously ready
+/// child exits or fails to restart so the coordinator retracts stale endpoints.
+async fn supervise_starts(
+    argv: Vec<String>,
+    listen: String,
+    mut scene_rx: watch::Receiver<Option<SharedScene>>,
+    on_ready: impl Fn() + Send + 'static,
+    on_stopped: impl Fn() + Send + 'static,
+) {
+    let http = crate::tls_provider::client_builder()
+        .no_proxy()
+        .build()
+        .expect("an HTTP client");
+    let base = format!(
+        "http://{}",
+        crate::fleet::aggregate::child::connect_addr(&listen)
+    );
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let mut backoff = Duration::from_secs(1);
+    let mut reported_ready = false;
+    loop {
+        let started = std::time::Instant::now();
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .args(["--listen", &listen])
+            .env(crate::fleet::starts::ADMIT_TOKEN_ENV, &token)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+        crate::fleet::aggregate::child::arm_pdeathsig(cmd.as_std_mut());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(cmd = ?argv, error = %e, "cannot start starts-demo");
+                if reported_ready {
+                    on_stopped();
+                    reported_ready = false;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        // First boot creates the base snapshot (~5-15 s on NVMe); allow up to 120 s before
+        // giving up on startup, exiting immediately if the child dies early.
+        let mut ready = false;
+        for _ in 0..1200 {
+            if http
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                ready = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if ready {
+            let mut pending_keys = scene_rx
+                .borrow_and_update()
+                .as_ref()
+                .map(|s| s.admit_keys.clone());
+            let mut initial_keys_delivered = false;
+            let mut retry_after: Option<tokio::time::Instant> = None;
+            loop {
+                if retry_after.is_none() {
+                    if let Some(keys) = pending_keys.clone() {
+                        match http
+                            .post(format!("{base}/admit-keys"))
+                            .bearer_auth(&token)
+                            .json(&keys)
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                        {
+                            Ok(_) => {
+                                pending_keys = None;
+                                initial_keys_delivered = true;
+                                if !reported_ready {
+                                    on_ready();
+                                    reported_ready = true;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "admit keys not posted to starts-demo; retrying"
+                                );
+                                retry_after =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    status = child.wait() => {
+                        tracing::warn!(?status, "starts-demo exited");
+                        break;
+                    }
+                    changed = scene_rx.changed() => {
+                        if changed.is_err() {
+                            let _ = child.kill().await;
+                            if reported_ready {
+                                on_stopped();
+                            }
+                            return;
+                        }
+                        if let Some(keys) = scene_rx
+                            .borrow_and_update()
+                            .as_ref()
+                            .map(|s| s.admit_keys.clone())
+                        {
+                            pending_keys = Some(keys);
+                            retry_after = None;
+                        }
+                    }
+                    _ = async {
+                        match retry_after {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        retry_after = None;
+                    }
+                }
+                let _ = initial_keys_delivered;
+            }
+            if reported_ready {
+                on_stopped();
+                reported_ready = false;
+            }
+        } else {
+            let _ = child.kill().await;
+            if reported_ready {
+                on_stopped();
+                reported_ready = false;
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -194,6 +391,19 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         Some(spec) => inventory::parse_gpus(spec)?,
         None => inventory::vfio_gpus(&args.sysfs_root)?,
     };
+    // Pages mode's host offers nothing of the wall's: the coordinator refuses a hello that
+    // says both (`hello_fits`), so say so here, before anything starts.
+    if args.renders {
+        if let Some(conflict) = renders_conflict(
+            gpus.len(),
+            args.phones,
+            args.windows,
+            args.minecraft,
+            args.potato_players,
+        ) {
+            anyhow::bail!("--renders runs pages mode and offers nothing of the wall's, but this agent has {conflict}");
+        }
+    }
     // Phones mode: the last --phones GPUs run phones, the rest the wall.
     anyhow::ensure!(
         args.phones <= gpus.len(),
@@ -292,10 +502,11 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             })?;
             let port = ports::declared().gpu_host_ipv4.sni_port;
             Some(
-                sni::Front::bind(
+                sni::Front::bind_with_starts(
                     (ip, port).into(),
                     port,
                     fleet_core::state::aggregate_id(&host),
+                    fleet_core::state::starts_id(&host),
                 )
                 .await?,
             )
@@ -307,10 +518,29 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         None => std::env::current_exe().context("locating this fcvm binary")?,
     };
     let potato = if args.potato_players > 0 {
-        let prefix = ipv6_prefix.clone().context(
-            "--potato-players needs the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds)",
-        )?;
-        prefix.player_address(args.potato_players - 1)?;
+        let net = match &ipv6_prefix {
+            Some(prefix) => {
+                prefix.player_address(args.potato_players - 1)?;
+                potato::Net::Routed(prefix.clone())
+            }
+            // The host ports after every other place's: the GPUs' and the phones', the
+            // sandboxes', the Minecraft servers' and their gold VM's.
+            None => {
+                let before = gpus.len()
+                    + phones.len()
+                    + args.windows as usize
+                    + args.minecraft as usize
+                    + usize::from(args.minecraft > 0);
+                potato::Net::Rootless {
+                    ports_from: u16::try_from(before)
+                        .ok()
+                        .and_then(|n| args.base_port.checked_add(n))
+                        .context("--base-port leaves no port for the potato players")?,
+                    players: args.potato_players,
+                }
+            }
+        };
+        net.host_ports()?;
         let cpus = ring_cpus::allotment(args.potato_cpus)?;
         let cgroup = match ring_cpus::RingCgroup::for_this_agent(cpus) {
             Ok(cgroup) => {
@@ -326,7 +556,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             fcvm: fcvm.clone(),
             image: args.potato_image.clone(),
             players: args.potato_players,
-            prefix,
+            net,
             mem_mib: args.potato_mem,
             sleep_memory_dir: Some(args.potato_sleep_memory_dir.clone())
                 .filter(|dir| !dir.as_os_str().is_empty()),
@@ -355,8 +585,14 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 "--windows-idle-cpu {} is not a share of one core between 0 and 1",
                 args.windows_idle_cpu
             );
+            // The build every sandbox of this agent runs on: the agent's fcvm commands
+            // resolve it the same way, from the same config and environment.
+            let ch = crate::commands::common::find_cloud_hypervisor()
+                .context("the Windows sandboxes run on Cloud Hypervisor")?;
+            let vmm = crate::commands::common::cloud_hypervisor_version(&ch)
+                .with_context(|| format!("{} failed `--version`", ch.display()))?;
             Some(windows::WindowsCfg {
-                gold_key: windows::gold_key(dir, &manifest)?,
+                gold_key: windows::gold_key(dir, &manifest, &vmm)?,
                 image_check: Duration::from_secs(60),
                 bridge_stop: Duration::from_secs(10),
                 count: args.windows,
@@ -381,44 +617,75 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         _ => None,
     };
     let minecraft = if args.minecraft > 0 {
-        anyhow::ensure!(
-            ipv6_prefix.is_some(),
-            "--minecraft needs the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds)"
-        );
-        // Everything else this agent may run shares the host's neighbour tables: a wall tile
-        // for each place, the phones, the potato players and the sandboxes. They refuse
-        // nothing and are only warned about.
-        let other_vms = args.capacity.unwrap_or(gpus.len())
-            + phones.len()
-            + args.potato_players as usize
-            + args.windows as usize;
-        for warning in minecraft::check_neighbour_room(
-            args.minecraft,
-            u32::try_from(other_vms).unwrap_or(u32::MAX),
-            &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT))?,
-            &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT_V4))?,
-        )? {
-            tracing::warn!(target: "fcvm::fleet::minecraft", "{warning}");
+        // The neighbour tables bound routed servers only, and a rootless agent may run where the
+        // limits cannot be read (docs/fleet/minecraft.md, "Without an IPv6 prefix").
+        if ipv6_prefix.is_some() {
+            // Everything else this agent may run shares the host's neighbour tables: a wall tile
+            // for each place, the phones, the potato players and the sandboxes. They refuse
+            // nothing and are only warned about.
+            let other_vms = args.capacity.unwrap_or(gpus.len())
+                + phones.len()
+                + args.potato_players as usize
+                + args.windows as usize;
+            for warning in minecraft::check_neighbour_room(
+                args.minecraft,
+                u32::try_from(other_vms).unwrap_or(u32::MAX),
+                &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT))?,
+                &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT_V4))?,
+            )? {
+                tracing::warn!(target: "fcvm::fleet::minecraft", "{warning}");
+            }
         }
-        let (image_id, server) =
-            minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?;
+        let rootless = ipv6_prefix.is_none();
+        let publish_tls = tls_on && args.tls_publish_base.is_some();
+        let tls_dir = tls_on.then(|| args.tls_dir.clone());
+        // What the fcvm this agent runs uses, from the same environment, unless told otherwise.
+        let snapshot_dir = args
+            .minecraft_snapshot_dir
+            .clone()
+            .unwrap_or_else(crate::paths::snapshot_dir);
+        let image = match &args.minecraft_snapshot {
+            Some(tag) => {
+                let record = minecraft::given_gold(
+                    &snapshot_dir,
+                    tag,
+                    rootless,
+                    tls_dir.as_deref(),
+                    publish_tls,
+                )?;
+                minecraft::Image {
+                    run: args.minecraft_image.clone(),
+                    id: String::new(),
+                    server: record.server,
+                }
+            }
+            None => {
+                let (podman, cache) = (&args.windows_podman, crate::paths::image_cache_dir());
+                minecraft::inspect_image(podman, &args.minecraft_image, &cache).await?
+            }
+        };
         Some(minecraft::MinecraftCfg {
             count: args.minecraft,
-            image: args.minecraft_image.clone(),
-            image_id,
-            server,
+            image: image.run,
+            image_id: image.id,
+            server: image.server,
             mem_mib: args.minecraft_mem,
             cpus: args.minecraft_cpus,
             bots: args.minecraft_bots,
-            snapshot_dir: args.minecraft_snapshot_dir.clone(),
-            tls_dir: tls_on.then(|| args.tls_dir.clone()),
-            publish_tls: tls_on && args.tls_publish_base.is_some(),
+            snapshot_dir,
+            tls_dir,
+            publish_tls,
             gold_deadline: Duration::from_secs(300),
             ready_deadline: Duration::from_secs(60),
             snapshot_deadline: Duration::from_secs(120),
             poll: Duration::from_millis(20),
             up_attempt: minecraft::UP_PROBE_TIMEOUT,
             steady: 5,
+            restores: minecraft::restores_at_once(
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+            ),
+            rootless,
+            snapshot: args.minecraft_snapshot.clone(),
         })
     } else {
         None
@@ -445,12 +712,58 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
+    let starts = if !args.renders {
+        if let Some(image) = args.starts_image.as_ref() {
+            let mut argv = vec![
+                fcvm.to_string_lossy().into_owned(),
+                "fleet".into(),
+                "starts-demo".into(),
+                "--idle-pause".into(),
+                "--image".into(),
+                image.clone(),
+                "--rate".into(),
+                args.starts_rate.to_string(),
+                "--max-inflight-per-store".into(),
+                "32".into(),
+            ];
+            if !args.starts_memory_dir.as_os_str().is_empty() {
+                argv.push("--remember-memory-dir".into());
+                argv.push(args.starts_memory_dir.to_string_lossy().into_owned());
+            }
+            let v4_port = if tls_on {
+                args.tls_publish_base
+                    .and_then(|b| ports::port(b, ports::Mode::Starts, 0).ok())
+            } else {
+                None
+            };
+            let ipv6 = ipv6_prefix
+                .as_ref()
+                .map(addr::Prefix::starts_address)
+                .transpose()?;
+            let public = v4_port.map(|v4_port| AggregatePublic {
+                tls_file: args.tls_dir.join(tls::FILE),
+                v4_port,
+                ipv4: public_ipv4.clone(),
+                ipv6,
+            });
+            Some(StartsCfg {
+                port: args.starts_port,
+                argv,
+                public,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let agent = Agent {
         renders,
         ipv4_front,
         minecraft,
         windows,
         potato,
+        starts,
         host,
         capacity: args.capacity.unwrap_or(gpus.len()),
         gpus,
@@ -523,6 +836,15 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     {
         addr::add_host_address(a).await?;
     }
+    // The starts server listens on its own IPv6 address, so the host must hold it first.
+    if let Some(a) = agent
+        .starts
+        .as_ref()
+        .and_then(|s| s.public.as_ref())
+        .and_then(|p| p.ipv6)
+    {
+        addr::add_host_address(a).await?;
+    }
     let Some(url) = args.dial else {
         return serve(agent, tokio::io::stdin(), tokio::io::stdout()).await;
     };
@@ -577,6 +899,9 @@ where
         agent.windows.as_ref().map_or(0, |w| w.count) as usize,
         agent.minecraft.as_ref().map_or(0, |m| m.count) as usize,
     )?;
+    // Every host port this agent and its VMs listen on, checked before anything starts.
+    let mut listeners: Vec<(String, u16)> = Vec::new();
+    let tls_listener = |what: &str, port: Option<u16>| port.map(|p| (format!("{what} (TLS)"), p));
     for (i, g) in all.iter().enumerate() {
         let port = u16::try_from(i)
             .ok()
@@ -588,59 +913,123 @@ where
             Some(p) => Some(p.slot_address(i)?),
             None => None,
         };
+        listeners.push((format!("GPU {i}"), port));
+        listeners.extend(tls_listener(&format!("GPU {i}"), tls.slots[i]));
         ports.insert(g.sbdf.clone(), (port, addr, tls.slots[i]));
     }
     // Windows sandboxes take the ports and addresses after every GPU's, by their index.
     let mut places = Vec::new();
-    for k in 0..agent.windows.as_ref().map_or(0, |w| w.count) as usize {
+    let window_count = agent.windows.as_ref().map_or(0, |w| w.count) as usize;
+    for (k, &tls_port) in tls.windows[..window_count].iter().enumerate() {
         let i = all.len() + k;
+        let port = u16::try_from(i)
+            .ok()
+            .and_then(|i| agent.base_port.checked_add(i))
+            .with_context(|| {
+                format!(
+                    "--base-port {} leaves no port for sandbox {k}",
+                    agent.base_port
+                )
+            })?;
+        listeners.push((format!("sandbox {k}"), port));
+        listeners.extend(tls_listener(&format!("sandbox {k}"), tls_port));
         places.push(windows::Place {
-            port: u16::try_from(i)
-                .ok()
-                .and_then(|i| agent.base_port.checked_add(i))
-                .with_context(|| {
-                    format!(
-                        "--base-port {} leaves no port for sandbox {k}",
-                        agent.base_port
-                    )
-                })?,
+            port,
             ipv6: match &agent.cfg.ipv6_prefix {
                 Some(p) => Some(p.slot_address(i)?),
                 None => None,
             },
-            tls_port: tls.windows[k],
+            tls_port,
         });
     }
-    // Minecraft servers take the addresses after the sandboxes', and the gold VM the one after
-    // the last server's.
+    // Minecraft servers take the addresses, or without a prefix the host ports, after the
+    // sandboxes', and the gold VM the one after the last server's.
     let base = all.len() + agent.windows.as_ref().map_or(0, |w| w.count) as usize;
     let mut mc_places = Vec::new();
     let mut mc_gold = None;
     if let Some(m) = &agent.minecraft {
-        let prefix = agent
-            .cfg
-            .ipv6_prefix
-            .as_ref()
-            .context("Minecraft mode needs the host's IPv6 prefix")?;
+        let place = |k: usize, host: &str, tls_port: Option<u16>| -> Result<minecraft::Place> {
+            let i = base + k;
+            if let Some(prefix) = &agent.cfg.ipv6_prefix {
+                return Ok(minecraft::Place::routed(prefix.slot_address(i)?, tls_port));
+            }
+            let port = u16::try_from(i)
+                .ok()
+                .and_then(|i| agent.base_port.checked_add(i))
+                .with_context(|| {
+                    format!(
+                        "--base-port {} leaves no port for Minecraft server {k}",
+                        agent.base_port
+                    )
+                })?;
+            let http = format!("{host}:{port}").parse().with_context(|| {
+                format!("--publish-ip {} is not an IP address", agent.cfg.publish_ip)
+            })?;
+            Ok(minecraft::Place::rootless(http, tls_port))
+        };
+        let host = agent.cfg.health_host();
         // The view sockets' IPv4 path, in the servers' declared range, when the servers have a
         // certificate to serve it with.
-        for k in 0..m.count as usize {
-            let i = base + k;
-            let port = tls.minecraft[k].filter(|_| m.publish_tls);
-            mc_places.push(minecraft::Place::routed(prefix.slot_address(i)?, port));
+        for (k, tls_port) in tls.minecraft[..m.count as usize].iter().enumerate() {
+            let p = place(k, &host, tls_port.filter(|_| m.publish_tls))?;
+            let what = format!("Minecraft server {k}");
+            if p.ipv6.is_none() {
+                listeners.push((what.clone(), p.http.port()));
+            }
+            listeners.extend(tls_listener(&what, p.tls_port));
+            mc_places.push(p);
         }
-        // The gold takes no viewers. It publishes guest port 443 on loopback at the first
-        // server's port (it runs before any server) so that every restore can move it.
-        mc_gold = Some(minecraft::Place::routed(
-            prefix.slot_address(base + m.count as usize)?,
-            mc_places.first().and_then(|p| p.tls_port),
+        // The gold takes no viewers, so what it publishes is on loopback. It publishes guest port
+        // 443 at the first server's port (it runs before any server) so that every restore can
+        // move it. An agent given a gold snapshot starts no such VM.
+        if m.snapshot.is_none() {
+            let gold = place(
+                m.count as usize,
+                "127.0.0.1",
+                mc_places.first().and_then(|p| p.tls_port),
+            )?;
+            if gold.ipv6.is_none() {
+                listeners.push(("the Minecraft gold VM".into(), gold.http.port()));
+            }
+            mc_gold = Some(gold);
+        }
+    }
+    if let Some(a) = &agent.aggregate {
+        listeners.push(("the aggregator".into(), a.port));
+        listeners.extend(tls_listener(
+            "the aggregator",
+            a.public.as_ref().map(|p| p.v4_port),
         ));
-        // The servers take public joins (TCP 25565 over IPv6, routed through this host): no server
-        // starts without the per-source limits in place (joinguard.rs).
-        joinguard::install("FORWARD", joinguard::JOIN_PORT)
-            .context("installing the public join limits for Minecraft mode")?;
-        // Netavark puts its own FORWARD jump first when the Windows bridge containers start.
-        tokio::spawn(joinguard::keep_first("FORWARD", joinguard::JOIN_PORT));
+    }
+    if let Some(s) = &agent.starts {
+        listeners.push(("the starts demo".into(), s.port));
+        listeners.extend(tls_listener(
+            "the starts demo",
+            s.public.as_ref().map(|p| p.v4_port),
+        ));
+    }
+    if agent.ipv4_front.is_some() {
+        let port = ports::declared().gpu_host_ipv4.sni_port;
+        listeners.push(("the IPv4 front".into(), port));
+    }
+    if (agent.cfg.phone.as_ref()).is_some_and(|p| p.browser_apk.is_some()) {
+        listeners.push(("the phones' web proxy".into(), webproxy::PORT));
+    }
+    if let Some(p) = &agent.potato {
+        listeners.extend(p.net.host_ports()?);
+        listeners.push(("the potato ring's reports".into(), potato::REPORT_PORT));
+    }
+    ports::check_distinct(&listeners)?;
+    if let Some(m) = &agent.minecraft {
+        if !m.rootless {
+            // The servers take public joins (TCP 25565 over IPv6, routed through this host): no
+            // server starts without the per-source limits in place (joinguard.rs). A rootless
+            // server's game port is not published, so nothing outside its VM can join.
+            joinguard::install("FORWARD", joinguard::JOIN_PORT)
+                .context("installing the public join limits for Minecraft mode")?;
+            // Netavark puts its own FORWARD jump first when the Windows bridge containers start.
+            tokio::spawn(joinguard::keep_first("FORWARD", joinguard::JOIN_PORT));
+        }
     }
     let (out, writer) = spawn_writer::<AgentMsg, _>(output, "coordinator");
     // Every report passes the front, which reports each place's IPv4 path on its own port.
@@ -685,7 +1074,7 @@ where
             }
         })
     });
-    let http = reqwest::Client::builder()
+    let http = crate::tls_provider::client_builder()
         .no_proxy()
         .build()
         .context("building the HTTP client")?;
@@ -714,8 +1103,8 @@ where
             scene_rx.clone(),
         )
     });
-    let mut servers = match (agent.minecraft, mc_gold) {
-        (Some(m), Some(gold)) => Some(
+    let mut servers = match agent.minecraft {
+        Some(m) => Some(
             minecraft::Minecraft::start(
                 Arc::new(m),
                 cfg.clone(),
@@ -724,7 +1113,7 @@ where
                     .map(|p| p.to_string())
                     .unwrap_or_default(),
                 mc_places,
-                gold,
+                mc_gold,
                 out.clone(),
                 http.clone(),
                 scene_rx.clone(),
@@ -746,6 +1135,24 @@ where
             layout_rx,
             move || {
                 let _ = out.send(report.clone());
+            },
+        ))
+    });
+    let starts_task = agent.starts.clone().map(|s| {
+        let (argv, listen) = s.command(&cfg.publish_ip);
+        let stream_url = format!("ws://{}:{}/starts/v1", bracket(&cfg.frame_host), s.port);
+        let report = s.report(stream_url);
+        let out_ready = out.clone();
+        let out_stopped = out.clone();
+        tokio::spawn(supervise_starts(
+            argv,
+            listen,
+            scene_rx.clone(),
+            move || {
+                let _ = out_ready.send(report.clone());
+            },
+            move || {
+                let _ = out_stopped.send(AgentMsg::StartsStopped);
             },
         ))
     });
@@ -878,6 +1285,9 @@ where
     }
     if let Some(a) = aggregator {
         a.abort();
+    }
+    if let Some(s) = starts_task {
+        s.abort();
     }
     // The ring is told to stop here and waited for below, with the slots, the sandboxes and
     // the servers. Its own wait (SIGTERM, then SIGKILL: `potato::run`) used to run first, and
@@ -1041,6 +1451,231 @@ fn assign(
                 desired: tx,
                 task,
             },
+        );
+    }
+}
+
+/// What an agent started with `--renders` also has of the wall's (the GPUs the host binds to
+/// vfio-pci, or another mode's count), as the coordinator's `hello_fits` words it.
+fn renders_conflict(
+    gpus: usize,
+    phones: usize,
+    windows: u32,
+    minecraft: u32,
+    potato_players: u32,
+) -> Option<String> {
+    let found: Vec<String> = [
+        (gpus, "GPUs bound to vfio-pci"),
+        (phones, "phones"),
+        (windows as usize, "Windows sandboxes"),
+        (minecraft as usize, "Minecraft servers"),
+        (potato_players as usize, "potato players"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::renders_conflict;
+
+    #[test]
+    fn a_renders_agent_refuses_the_walls_gpus_and_other_modes_at_its_start() {
+        assert_eq!(renders_conflict(0, 0, 0, 0, 0), None);
+        assert_eq!(
+            renders_conflict(2, 0, 0, 0, 0).as_deref(),
+            Some("2 GPUs bound to vfio-pci")
+        );
+        assert_eq!(
+            renders_conflict(0, 1, 3, 0, 4).as_deref(),
+            Some("1 phones, 3 Windows sandboxes, 4 potato players")
+        );
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let refuse = source
+            .find("if let Some(conflict) = renders_conflict(")
+            .unwrap();
+        let phones = source.find("let phones = gpus.split_off").unwrap();
+        assert!(refuse < phones, "refused before the GPUs are split");
+    }
+
+    #[tokio::test]
+    async fn supervise_starts_pushes_admit_keys_and_retracts_on_exit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Reserve a dedicated loopback address+port that no other parallel test can steal.
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys_file = dir.path().join("admit-keys.txt");
+        let script = dir.path().join("fake-starts.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, os, sys, threading
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+expected = "Bearer " + os.environ["FCVM_STARTS_ADMIT_TOKEN"]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n).decode()
+        if self.headers.get("Authorization") != expected:
+            self.send_response(403); self.end_headers(); return
+        with open({keys_file:?}, "w") as f: f.write(body)
+        self.send_response(200); self.end_headers()
+        threading.Timer(0.15, lambda: os._exit(0)).start()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                keys_file = keys_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let scene = fleet_core::protocol::SharedScene {
+            epoch_unix_ms: 0,
+            image_aspect: 16.0 / 9.0,
+            camera: vec![],
+            time_of_day: 0.5,
+            words: vec![],
+            lights: vec![],
+            admit_keys: vec!["01020304".into()],
+            weather: vec![],
+            mirror_keys: vec![],
+        };
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene));
+        let ready_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let stopped_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let r_c = ready_count.clone();
+        let s_c = stopped_count.clone();
+
+        let sup = tokio::spawn(super::supervise_starts(
+            vec!["python3".into(), script.to_string_lossy().into_owned()],
+            listen_addr.to_string(),
+            scene_rx,
+            move || {
+                r_c.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                s_c.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stopped_count.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        sup.abort();
+        drop(scene_tx);
+
+        assert!(ready_count.load(Ordering::SeqCst) >= 1, "expected on_ready");
+        assert!(
+            stopped_count.load(Ordering::SeqCst) >= 1,
+            "expected on_stopped retraction when child exited"
+        );
+        let posted = std::fs::read_to_string(&keys_file).unwrap_or_default();
+        assert!(
+            posted.contains("01020304"),
+            "expected admit_keys posted, got {posted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_starts_retries_failed_admit_key_post_before_reporting_ready() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("post-count.txt");
+        let script = dir.path().join("flaky-starts.py");
+        // Fails the first POST /admit-keys with HTTP 500, then succeeds on attempt 2 (and any
+        // later scene update).
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, os, sys
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+expected = "Bearer " + os.environ["FCVM_STARTS_ADMIT_TOKEN"]
+posts = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        global posts
+        n = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(n)
+        if self.headers.get("Authorization") != expected:
+            self.send_response(403); self.end_headers(); return
+        posts += 1
+        with open({count_file:?}, "w") as f: f.write(str(posts))
+        if posts == 1:
+            self.send_response(500); self.end_headers(); return
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                count_file = count_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let scene = fleet_core::protocol::SharedScene {
+            epoch_unix_ms: 0,
+            image_aspect: 16.0 / 9.0,
+            camera: vec![],
+            time_of_day: 0.5,
+            words: vec![],
+            lights: vec![],
+            admit_keys: vec!["aabbccdd".into()],
+            weather: vec![],
+            mirror_keys: vec![],
+        };
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene));
+        let ready_post_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let ready_flag = std::sync::Arc::new(AtomicUsize::new(0));
+        let r_cnt = ready_post_count.clone();
+        let r_flg = ready_flag.clone();
+        let cf_for_cb = count_file.clone();
+
+        let sup = tokio::spawn(super::supervise_starts(
+            vec!["python3".into(), script.to_string_lossy().into_owned()],
+            listen_addr.to_string(),
+            scene_rx,
+            move || {
+                let n = std::fs::read_to_string(&cf_for_cb)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                r_cnt.store(n, Ordering::SeqCst);
+                r_flg.fetch_add(1, Ordering::SeqCst);
+            },
+            || {},
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ready_flag.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        sup.abort();
+        drop(scene_tx);
+
+        assert!(
+            ready_flag.load(Ordering::SeqCst) >= 1,
+            "expected on_ready after admit-key retry succeeded"
+        );
+        assert!(
+            ready_post_count.load(Ordering::SeqCst) >= 2,
+            "on_ready fired after failed POST #1 (count={}) instead of retrying until 200",
+            ready_post_count.load(Ordering::SeqCst)
         );
     }
 }

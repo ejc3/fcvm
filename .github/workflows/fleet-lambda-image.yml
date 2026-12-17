@@ -22,24 +22,28 @@ on:
       - 'scripts/cargo-target-run.sh'
       - 'scripts/cargo-target-link.sh'
       - 'scripts/cargo-target-lib.sh'
+      - 'scripts/ci-trust-class.sh'
       - 'rust-toolchain.toml'
       - '.cargo/config.toml'
       - 'fleet/published-ports.json'
-      - 'scripts/conmon-exec-console-race.patch'
-      - 'scripts/passt-udp-sock-errs-null-flow.patch'
-      - 'scripts/passt-no-neigh-notify.patch'
-      - 'scripts/passt-control-reset-status.patch'
+      - 'resources/seccomp/**'
+      - 'scripts/container-runtime/**'
+      - 'scripts/container-runtime-build.sh'
       - 'fleet/ami/host/bind-vfio.sh'
       - 'fleet/ami/host/warm-phone.sh'
       - 'fleet/windows/fcvm-agent.ps1'
-      - 'fc-agent/src/gpu.rs'
-      - 'fc-agent/src/types.rs'
+      # The trees the package's sources include files from by path (include!, include_str!): the
+      # guest agent's sources and the tests' shared helpers. Whole directories, so a new include
+      # into one of them needs no edit here.
+      - 'fc-agent/**'
+      - 'tests/common/**'
       - 'fc-mock/src/main.rs'
       - 'fuse-pipe/**'
       - 'exec-proto/**'
       - 'failpoint/**'
       - 'fleet/core/**'
       - 'fleet/potato/**'
+      - 'fleet/starts/**'
       - 'fleet/lambda/**'
       # The renderer and its build contexts (test-host reads fleet/core/tests and the page's
       # stream heights).
@@ -57,24 +61,25 @@ on:
       - 'scripts/cargo-target-run.sh'
       - 'scripts/cargo-target-link.sh'
       - 'scripts/cargo-target-lib.sh'
+      - 'scripts/ci-trust-class.sh'
       - 'rust-toolchain.toml'
       - '.cargo/config.toml'
       - 'fleet/published-ports.json'
-      - 'scripts/conmon-exec-console-race.patch'
-      - 'scripts/passt-udp-sock-errs-null-flow.patch'
-      - 'scripts/passt-no-neigh-notify.patch'
-      - 'scripts/passt-control-reset-status.patch'
+      - 'resources/seccomp/**'
+      - 'scripts/container-runtime/**'
+      - 'scripts/container-runtime-build.sh'
       - 'fleet/ami/host/bind-vfio.sh'
       - 'fleet/ami/host/warm-phone.sh'
       - 'fleet/windows/fcvm-agent.ps1'
-      - 'fc-agent/src/gpu.rs'
-      - 'fc-agent/src/types.rs'
+      - 'fc-agent/**'
+      - 'tests/common/**'
       - 'fc-mock/src/main.rs'
       - 'fuse-pipe/**'
       - 'exec-proto/**'
       - 'failpoint/**'
       - 'fleet/core/**'
       - 'fleet/potato/**'
+      - 'fleet/starts/**'
       - 'fleet/lambda/**'
       - 'fleet/renderer/**'
       - 'fleet/web/core/layout.ts'
@@ -156,7 +161,7 @@ jobs:
       # The role and the repository carry account ids, so they are secrets (a step header prints
       # vars.* unmasked). The role can push to the lane repository and read its images; it
       # cannot delete one (ejc3/aws fcvm-fleet-ci.tf).
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1

@@ -18,6 +18,7 @@ import {
   initialState,
   intentsToResend,
   LinkBudget,
+  WALL_LINK,
   makeIntent,
   needsVerify,
   nextPingDelay,
@@ -27,12 +28,15 @@ import {
   reduce,
   seatMessage,
   shouldPing,
+  takeSeatMessage,
   type ClientEvent,
   type ClientState,
   type DrawPlan,
   type Family,
   type FleetState,
   type IntentName,
+  type LinkPolicy,
+  type LinkReport,
   type HistoryEntry,
   type ShownFrame,
   type Tile,
@@ -60,6 +64,36 @@ function saveSeat(seat: string | null): void {
   } catch {
     // Not kept: a reconnect is admitted afresh.
   }
+}
+
+/** How long the page waits for the browser's id before it connects without one. */
+const BROWSER_ID_WAIT_MS = 1_000;
+
+/**
+ * A random id every tab of this browser reads. With it the coordinator moves the live video
+ * between two tabs of one person, and never takes it from someone else behind the same address.
+ * It is made where the database is, in the upgrade that IndexedDB runs once for all tabs: with
+ * localStorage, two tabs opened together could each make their own. Null without storage:
+ * nothing can be moved.
+ */
+function browserId(): Promise<string | null> {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(null), BROWSER_ID_WAIT_MS);
+    try {
+      const open = window.indexedDB.open("fleet-wall", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("browser").put(newId(), "id");
+      open.onerror = () => resolve(null);
+      open.onsuccess = () => {
+        const db = open.result;
+        const get = db.transaction("browser").objectStore("browser").get("id");
+        get.onsuccess = () => resolve(typeof get.result === "string" ? get.result : null);
+        get.onerror = () => resolve(null);
+        db.close();
+      };
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 /**
@@ -93,6 +127,10 @@ export class WallClient {
   /** A socket of this page has opened before: the next one is a reconnect, not a new viewer. */
   private opened = false;
   private stopped = false;
+  /** Counts start(): only the latest one connects. */
+  private starts = 0;
+  /** This browser's id, the same in every tab (browserId); set before the first connect. */
+  browser: string | null = null;
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private noticeTimer: ReturnType<typeof setInterval> | null = null;
@@ -106,8 +144,10 @@ export class WallClient {
   lateShare: number | null = null;
   private lateSamples: number[] = [];
   /** The direct streams' budget from what this link carries (core/linkbudget.ts). */
-  private readonly link = new LinkBudget();
-  linkBudgetBps: number = this.link.budgetBps;
+  private readonly link: LinkBudget;
+  linkBudgetBps: number;
+  /** What the plan in force would cost with every stream at its best (DrawPlan.bestBps). */
+  private bestBps: number | undefined = undefined;
   private traceWaiters = new Map<number, (e: TraceEntry[]) => void>();
   /** The canvas has painted the poster or a frame. */
   painted = false;
@@ -139,14 +179,27 @@ export class WallClient {
     return this.urls[this.live.index]!;
   }
 
-  /** `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility. */
-  constructor(url: string, probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles, directUrl: string | null = null, minecraft = false) {
+  /**
+   * `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility.
+   * `link`: how its streams' budget follows the link. `waits`: this page has no broadcast, so the
+   * coordinator seats it as soon as there is room.
+   */
+  constructor(
+    url: string,
+    probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles,
+    directUrl: string | null = null,
+    { minecraft = false, link = WALL_LINK, waits = false }: { minecraft?: boolean; link?: LinkPolicy; waits?: boolean } = {},
+  ) {
+    this.link = new LinkBudget(link);
+    this.linkBudgetBps = this.link.budgetBps;
     this.urls = directUrl === null ? [url] : [directUrl, url];
     this.probeTiles = probeTiles;
     this.minecraft = minecraft;
+    this.waits = waits;
   }
 
   private readonly minecraft: boolean;
+  private readonly waits: boolean;
 
   /** The visibility message: a page that shows Minecraft mode says so, and only then (an older coordinator ignores it). */
   private visibilityText(): string {
@@ -198,7 +251,12 @@ export class WallClient {
 
   start(): void {
     this.stopped = false;
-    this.connect();
+    const start = ++this.starts;
+    void browserId().then((id) => {
+      if (this.stopped || start !== this.starts) return;
+      this.browser = id;
+      this.connect();
+    });
     this.noticeTimer = setInterval(() => this.dispatch({ type: "notice-expired", before: now() - NOTICE_MS }), 1000);
   }
 
@@ -316,6 +374,11 @@ export class WallClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(playbackMessage());
   }
 
+  /** Show the live video in this tab: a free place, or the one another tab of this browser holds. */
+  takeSeat(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(takeSeatMessage());
+  }
+
   /** Tell the coordinator whether this tab is visible (also sent on every connect). */
   setVisible(visible: boolean): void {
     this.visible = visible;
@@ -368,7 +431,7 @@ export class WallClient {
       this.attempt = 0;
       this.live = { index: this.live.index, failedInRow: 0 };
       this.dispatch({ type: "socket", status: "open", at: now() });
-      ws.send(seatMessage(savedSeat(), this.opened));
+      ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits));
       this.opened = true;
       ws.send(this.visibilityText());
       for (const intent of intentsToResend(this.state)) ws.send(JSON.stringify(intent));
@@ -467,13 +530,14 @@ export class WallClient {
           if (this.lateSamples.length > 20) this.lateSamples.shift();
           if (this.lateSamples.length >= 10) this.lateShare = this.lateSamples.reduce((a, b) => a + b, 0) / this.lateSamples.length;
         }
-        const tiles: Record<string, { arriveMs: number; fps: number }> = {};
-        for (const [id, t] of Object.entries(m.stats.tiles)) if (t.connected && t.lag) tiles[id] = { arriveMs: t.lag.arrive, fps: t.fps };
+        const tiles: LinkReport["tiles"] = {};
+        for (const [id, t] of Object.entries(m.stats.tiles)) if (t.connected && t.lag) tiles[id] = { arriveMs: t.lag.arrive, fps: t.fps, restarts: t.restarts };
         this.linkBudgetBps = this.link.observe({
           at: m.stats.at,
           direct: this.state.ui.shownMode === "direct",
           tiles,
           behindShare: m.bench.tilesDrawn > 0 ? m.bench.tilesBehind / m.bench.tilesDrawn : null,
+          bestBps: this.bestBps,
         });
         this.dispatch({ type: "frame-stats", stats: m.stats });
       } else if (m.type === "camera-drawn") {
@@ -522,6 +586,7 @@ export class WallClient {
 
   plan(plan: DrawPlan, settings: DrawSettings): void {
     if (!this.worker) return;
+    this.bestBps = plan.bestBps;
     const key = JSON.stringify([plan, settings]);
     if (key === this.lastPlan) return;
     this.lastPlan = key;

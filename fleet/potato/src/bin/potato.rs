@@ -170,14 +170,26 @@ fn read_line(conn: &TcpStream) -> Option<String> {
     Some(line)
 }
 
+/// How long a throw's first attempt waits for its answer before the next is made; each attempt
+/// cut that way doubles it.
+const FIRST_ANSWER_WAIT: Duration = Duration::from_millis(10);
+
 /// Throw `ball` to its next catcher, trying until `flight` has passed since the first try.
 /// It tries once however short the flight window is.
+///
+/// An attempt can connect and then hear nothing: a rootless catcher's port is held by its host
+/// before the catcher itself is awake. So an attempt that is not answered gives way to another
+/// one. A ball that did arrive is caught once, whatever is sent after it.
 fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
     let to = ball.ring[(ball.seq % ball.ring.len() as u64) as usize].clone();
     let line = serde_json::to_string(&Inbound::Ball(ball.clone())).unwrap();
     let start = Instant::now();
     let deadline = start + flight;
     let mut attempts = 0u32;
+    // The last failure that was not a cut: an attempt cut by the window has no answer, and must
+    // not replace the reason the earlier attempts failed for.
+    let mut last_answer: Option<String> = None;
+    let mut answer_wait = FIRST_ANSWER_WAIT;
     let last_err = loop {
         attempts += 1;
         let t = Instant::now();
@@ -191,10 +203,17 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
                 .ok_or_else(|| std::io::Error::other("no address"))?;
             let mut c = TcpStream::connect_timeout(&sa, left.min(Duration::from_millis(200)))?;
             c.set_nodelay(true)?;
-            c.set_read_timeout(Some(left))?;
+            c.set_read_timeout(Some(left.min(answer_wait)))?;
             writeln!(c, "{line}")?;
-            let ack = read_line(&c).unwrap_or_default();
-            Reply::ok(&ack).map_err(std::io::Error::other)
+            // A read the window cuts has no answer to decode; it is not a refusal.
+            let ack = read_line(&c).filter(|l| !l.trim().is_empty());
+            match ack {
+                Some(ack) => Reply::ok(&ack).map_err(std::io::Error::other),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no answer before the flight window ended",
+                )),
+            }
         })();
         match result {
             Ok(()) => {
@@ -213,8 +232,20 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
                 return;
             }
             Err(e) => {
+                let cut = e.kind() == std::io::ErrorKind::TimedOut
+                    && e.to_string().starts_with("no answer");
+                if cut {
+                    answer_wait = answer_wait.saturating_mul(2);
+                } else {
+                    last_answer = Some(e.to_string());
+                }
                 if Instant::now() + Duration::from_millis(2) >= deadline {
-                    break e.to_string();
+                    break match (cut, last_answer) {
+                        (true, Some(answer)) => {
+                            format!("{answer} (the last attempt was cut by the flight window)")
+                        }
+                        _ => e.to_string(),
+                    };
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -365,9 +396,12 @@ fn handle(mut conn: TcpStream, shared: &Shared) {
             let caught_at = Instant::now();
             let stepped = {
                 let mut s = state.lock().unwrap();
-                if s.last == Some((ball.round, ball.seq)) {
+                if s.last
+                    .is_some_and(|(round, seq)| round == ball.round && ball.seq <= seq)
+                {
                     // the thrower did not see the acknowledgement of this catch and sent it
-                    // again: the catch stands, once
+                    // again: the catch stands, once. The copy may be read after a later catch of
+                    // the round, so every ball up to the last one caught is such a copy
                     Err(None)
                 } else if ball.round < s.floor {
                     Err(Some("that round is over"))

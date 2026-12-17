@@ -82,11 +82,24 @@ pub struct VmState {
     pub vsock_epoch: u64,
     /// A snapshot create closed this VM's network gate and could not open it again: the
     /// guest refuses every new TCP connection, in and out, and keeps the ones it has.
-    /// Set when the create gives up (`commands::common::reopen_source_network`); a later
+    /// Written before a create's first ask of the guest to reopen and cleared by the ask
+    /// that opens the gate (`commands::common::reopen_until_open`), so it is also true
+    /// while a create is asking, and stays true when the guest refuses a resume as
+    /// another boundary's. A later
     /// `snapshot create` asks the guest once more and is refused while the gate stays
     /// closed. Absent from a state file while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_gate_closed: bool,
+    /// The token of the snapshot create whose boundary this VM's guest last was, or still
+    /// is, owed a resume for (#2159). The create writes it before its prepare, which puts
+    /// it into the guest's `owed` mark, and every resume carries it; it is cleared when
+    /// the guest reports its gate open. While `network_gate_closed` it is what a later
+    /// create's one ask sends. It can differ from the guest's mark (a prepare that failed
+    /// before it wrote the mark, over an older boundary's): the guest then refuses the
+    /// resume as stale and the create reports it. It orders resumes and is not a secret.
+    /// Absent while none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_token: Option<String>,
     pub created_at: jiff::Timestamp,
     pub last_updated: jiff::Timestamp,
     pub config: VmConfig,
@@ -251,6 +264,17 @@ pub struct VmConfig {
     /// `source_vsock_socket_path`, since the source may use `--vsock-dir`.
     #[serde(default)]
     pub original_vsock_vm_id: Option<String>,
+    /// This VM's runtime directory (`paths::vm_runtime_dir` when it started, on tmpfs: its
+    /// API socket, vsock sockets, markers), recorded so a later fcvm finds it where the build
+    /// that started the VM put it, whatever layout that build used
+    /// (`VmState::vm_runtime_dir`). None in a state written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_runtime_dir: Option<std::path::PathBuf>,
+    /// This VM's disk directory (`paths::vm_disk_dir` when it started, on the store: its
+    /// disks, and the logs its runtime directory does not hold). None in a state written before the two were apart, whose runtime
+    /// directory held both (`VmState::vm_disk_dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_disk_dir: Option<std::path::PathBuf>,
     /// Actual host-side base socket used for this running VM's vsock device.
     ///
     /// This may live outside the per-VM runtime directory when `--vsock-dir`
@@ -359,6 +383,10 @@ pub struct VmConfig {
     /// guest accepted. False for a VM with no balloon device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
+    /// Queues of each drive when the VM was booted with more than one (--drive-queues). A
+    /// snapshot of the VM records it for the cold boots made from that snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// Host PCI addresses (SSSS:BB:DD.F) passed through to this VM (--gpu). They
     /// were attached when the VM was restored; a VM with them can not be snapshotted.
     #[serde(default)]
@@ -442,6 +470,25 @@ impl VmConfig {
 }
 
 impl VmState {
+    /// This VM's runtime directory: the one its state recorded when it started. Every fcvm
+    /// that puts a VM's directory in a bucket of `vm-disks` records it, so a state without
+    /// the record was written by a build that put it directly in `vm-disks`.
+    pub fn vm_runtime_dir(&self) -> std::path::PathBuf {
+        match &self.config.vm_runtime_dir {
+            Some(dir) => dir.clone(),
+            None => crate::paths::vm_disks_dir().join(&self.vm_id),
+        }
+    }
+
+    /// This VM's disk directory: the one its state recorded, else its runtime directory,
+    /// which held the disks too in a state written before the two were apart.
+    pub fn vm_disk_dir(&self) -> std::path::PathBuf {
+        match &self.config.vm_disk_dir {
+            Some(dir) => dir.clone(),
+            None => self.vm_runtime_dir(),
+        }
+    }
+
     pub fn new(vm_id: String, image: String, vcpu: u8, memory_mib: u32) -> Self {
         let now = jiff::Timestamp::now();
         Self {
@@ -460,9 +507,12 @@ impl VmState {
             confinement: None,
             vsock_epoch: 0,
             network_gate_closed: false,
+            boundary_token: None,
             created_at: now,
             last_updated: now,
             config: VmConfig {
+                vm_runtime_dir: None,
+                vm_disk_dir: None,
                 image,
                 vcpu,
                 memory_mib,
@@ -504,6 +554,7 @@ impl VmState {
                 firecracker_bin: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 gpus: Vec::new(),
                 container_start_version: Some(
                     crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
@@ -520,6 +571,67 @@ impl VmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every start records its VM's runtime directory and disk directory before it writes
+    /// the VM's first state (`claim_name`): a reader of a running VM's directory (exec,
+    /// health, the memory server writing why it refused a clone, snapshot create reading the
+    /// disks) takes it from the state, and one written without it is read as an older
+    /// layout, a directory the VM does not have.
+    #[test]
+    fn every_start_records_its_runtime_directory_before_the_first_state() {
+        let sources = [
+            ("podman/mod.rs", include_str!("../commands/podman/mod.rs")),
+            ("snapshot.rs", include_str!("../commands/snapshot.rs")),
+            ("vm.rs", include_str!("../commands/vm.rs")),
+        ];
+        let mut claims = 0;
+        for (file, source) in sources {
+            for (at, _) in source.match_indices(".claim_name(&mut vm_state)") {
+                if source[..at].ends_with('"') {
+                    continue;
+                }
+                let function = ["\nfn ", "\npub fn ", "\nasync fn ", "\npub async fn "]
+                    .iter()
+                    .filter_map(|start| source[..at].rfind(start))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    source[function..at].contains("config.vm_runtime_dir = Some("),
+                    "{file}: the state is first written at byte {at} before its runtime \
+                     directory is recorded"
+                );
+                assert!(
+                    source[function..at].contains("config.vm_disk_dir = Some("),
+                    "{file}: the state is first written at byte {at} before its disk \
+                     directory is recorded"
+                );
+                claims += 1;
+            }
+        }
+        assert_eq!(
+            claims, 4,
+            "podman run, snapshot run, the raw restore and vm run"
+        );
+    }
+
+    /// A state that records no disk directory was written when the runtime directory held
+    /// the disks too, so the disks are looked for there; one that records it is believed.
+    #[test]
+    fn a_state_without_a_disk_directory_finds_its_disks_in_its_runtime_directory() {
+        let mut state = VmState::new("vm-123".to_string(), "image".to_string(), 1, 512);
+        let old = std::path::PathBuf::from("/srv/store/vm-disks/ab/vm-123");
+        state.config.vm_runtime_dir = Some(old.clone());
+        assert_eq!(state.vm_disk_dir(), old);
+        let disk = std::path::PathBuf::from("/srv/store/vm-disks/cd/vm-123");
+        state.config.vm_runtime_dir = Some("/run/fcvm-0/k/boot-b/vm/123".into());
+        state.config.vm_disk_dir = Some(disk.clone());
+        assert_eq!(state.vm_disk_dir(), disk);
+        let json = serde_json::to_value(&state.config).unwrap();
+        assert_eq!(json["vm_disk_dir"], "/srv/store/vm-disks/cd/vm-123");
+        state.config.vm_disk_dir = None;
+        let json = serde_json::to_value(&state.config).unwrap();
+        assert!(json.get("vm_disk_dir").is_none(), "{json}");
+    }
 
     #[test]
     fn test_vm_state_new() {

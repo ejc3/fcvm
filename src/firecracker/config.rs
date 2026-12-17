@@ -161,6 +161,12 @@ pub struct FirecrackerConfig {
     /// --balloon are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon: Option<BalloonDevice>,
+    /// Queues of each drive, from --drive-queues, when the run asks for more than one. The guest
+    /// sizes its block layer by them at boot and the saved device state holds them, so a restore
+    /// cannot change the number. None (one queue, the default) is skip-serialized so existing
+    /// keys are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// Whether fc-agent straces the container (fc_agent_strace=1 on the kernel
     /// cmdline, from --strace-agent). Guest-visible boot behavior baked into
     /// snapshots, so part of the cache key. false is skip-serialized so
@@ -285,6 +291,7 @@ impl Default for FirecrackerConfig {
             guest_failpoint: None,
             dns_server: None,
             balloon: None,
+            drive_queues: None,
             agent_strace: false,
             extra_boot_args: None,
             image_disk_identity: None,
@@ -433,6 +440,15 @@ pub fn static_boot_args() -> &'static str {
     }
 }
 
+/// A read-only `HOST:GUEST:ro` map as the pre-start key holds it, `:GUEST:ro`, or `None` for
+/// a read-write map or a spec that is not a map (both stay in the key as given).
+fn read_only_map_guest_side(spec: &str) -> Option<String> {
+    match spec.split(':').collect::<Vec<_>>().as_slice() {
+        [_, guest, "ro"] => Some(format!(":{guest}:ro")),
+        _ => None,
+    }
+}
+
 /// Whether a `KEY=value` env entry is one a restore sets for itself, and so no part
 /// of the snapshot key: `HOST_IPV6`, the host identity address fc-agent adds to lo.
 fn is_restore_set_env(entry: &str) -> bool {
@@ -445,9 +461,21 @@ impl FirecrackerConfig {
     /// Healthy and so when its startup snapshot is taken. The pre-start snapshot is taken
     /// before the container starts, and a restore of it monitors the restoring run's own
     /// check, so runs and prepares that differ only in the URL share it (#953).
+    ///
+    /// Nor does it hold a read-only map's host path, only its guest path and mode: a restore
+    /// serves each read-only map from the restoring run's own directory (`snapshot run --map`),
+    /// so runs that map one guest path read-only from different host directories share the
+    /// pre-start snapshot (#2239). The startup snapshot keeps the host path, because its
+    /// container already read the map's files. A read-write map keeps its host path in both:
+    /// a restore cannot move it.
     pub fn snapshot_key(&self) -> String {
         let mut pre_start = self.keyed().into_owned();
         pre_start.health_check_url = None;
+        for map in &mut pre_start.volume_mounts {
+            if let Some(guest_side) = read_only_map_guest_side(map) {
+                *map = guest_side;
+            }
+        }
         pre_start.key_of()
     }
 
@@ -532,12 +560,14 @@ impl FirecrackerConfig {
     /// block mappings to 4K).
     ///
     /// `pci_transport`: Firecracker was started with its PCI transport on.
+    /// `drive_queue`: where the started binary serves a drive's queue.
     pub async fn apply(
         &self,
         client: &super::api::FirecrackerClient,
         runtime_boot_args: &str,
         track_dirty_pages: bool,
         pci_transport: bool,
+        drive_queue: super::api::DriveQueue,
     ) -> Result<()> {
         let full_boot_args = launch_boot_args(
             &self.boot_source.boot_args,
@@ -574,14 +604,13 @@ impl FirecrackerConfig {
             client
                 .add_drive(
                     &drive.drive_id,
-                    super::api::Drive {
-                        drive_id: drive.drive_id.clone(),
-                        path_on_host: drive.path_on_host.display().to_string(),
-                        is_root_device: drive.is_root_device,
-                        is_read_only: drive.is_read_only,
-                        partuuid: None,
-                        rate_limiter: None,
-                    },
+                    super::api::Drive::new(
+                        drive.drive_id.clone(),
+                        drive.path_on_host.display().to_string(),
+                        drive.is_root_device,
+                        drive.is_read_only,
+                        drive_queue,
+                    ),
                 )
                 .await?;
         }
@@ -669,6 +698,7 @@ impl FirecrackerConfig {
                     "ntp_servers": runtime.ntp_servers,
                     "transparent_hugepage": runtime.transparent_hugepage,
                     "guest_mtu": runtime.guest_mtu,
+                    "gateway_through_egress_proxy": runtime.gateway_through_egress_proxy,
                 },
             }
         });
@@ -729,6 +759,9 @@ pub struct MmdsRuntime {
     /// The MTU fc-agent sets on eth0 before the container starts
     /// (`NetworkConfig::guest_mtu`), or none to keep the guest's own.
     pub guest_mtu: Option<u32>,
+    /// Whether fc-agent sends guest TCP to the gateway through the egress proxy
+    /// (`NetworkConfig::gateway_through_egress_proxy`).
+    pub gateway_through_egress_proxy: bool,
 }
 
 #[cfg(test)]
@@ -795,6 +828,7 @@ mod tests {
             host_clock: std::time::Duration::ZERO,
             transparent_hugepage: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: false,
             ntp_servers: vec![],
         }
     }
@@ -941,6 +975,25 @@ mod tests {
         );
     }
 
+    /// A restored drive has the queues it was booted with, so a run that asks for another number
+    /// must not be served by that snapshot. One queue is what every key before the option meant,
+    /// and leaves it as it was.
+    #[test]
+    fn the_key_names_the_drive_queues_when_there_are_several() {
+        let config = |drive_queues| {
+            let mut config = test_config();
+            config.drive_queues = drive_queues;
+            config
+        };
+        assert_ne!(config(None).snapshot_key(), config(Some(8)).snapshot_key());
+        assert_ne!(
+            config(Some(4)).snapshot_key(),
+            config(Some(8)).snapshot_key()
+        );
+        let json = serde_json::to_value(config(None)).unwrap();
+        assert_eq!(json.get("drive_queues"), None);
+    }
+
     /// A pmem device is recorded in the snapshot, so --pmem is part of the key, and
     /// a --pmem spec does not collide with a --disk of the same text.
     #[test]
@@ -1032,6 +1085,39 @@ mod tests {
         let mut config2 = test_config();
         config2.volume_mounts = vec!["/tmp/data:/data:ro".to_string()];
         assert_ne!(config1.snapshot_key(), config2.snapshot_key());
+    }
+
+    /// A read-only map's host path is in no pre-start key: a restore serves each read-only map
+    /// from the restoring run's own directory (`snapshot run --map`), so runs that map the same
+    /// guest path read-only from different host directories, as every `make` run does with its
+    /// own test-config directory, share the pre-start snapshot (#2239). The startup snapshot
+    /// keeps the host path: its container already read the map's files. A read-write map stays
+    /// keyed by its host path, since a restore cannot move it, and so do its mode and guest path.
+    #[test]
+    fn a_read_only_maps_host_path_is_in_no_pre_start_key() {
+        let with = |maps: &[&str]| {
+            let mut config = test_config();
+            config.volume_mounts = maps.iter().map(|m| m.to_string()).collect();
+            config
+        };
+        let a = with(&["/run/a/cfg:/root/.config/fcvm:ro", "/data:/data"]);
+        let b = with(&["/run/b/cfg:/root/.config/fcvm:ro", "/data:/data"]);
+        assert_eq!(a.snapshot_key(), b.snapshot_key());
+        assert_ne!(a.startup_snapshot_base_key(), b.startup_snapshot_base_key());
+        for other in [
+            with(&["/run/a/cfg:/root/.config/fcvm:ro", "/elsewhere:/data"]),
+            with(&["/run/a/cfg:/root/.config/fcvm", "/data:/data"]),
+            with(&["/run/a/cfg:/root/.config/other:ro", "/data:/data"]),
+            with(&["/data:/data", "/run/a/cfg:/root/.config/fcvm:ro"]),
+            with(&["/data:/data"]),
+        ] {
+            assert_ne!(
+                a.snapshot_key(),
+                other.snapshot_key(),
+                "{:?}",
+                other.volume_mounts
+            );
+        }
     }
 
     #[test]
@@ -1465,6 +1551,7 @@ mod tests {
             ntp_servers: vec![],
             transparent_hugepage: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: false,
         });
 
         assert_eq!(
@@ -1476,6 +1563,22 @@ mod tests {
             plan.pointer("/latest/container-plan/published_guest_ports"),
             Some(&serde_json::json!(["80", "81"]))
         );
+    }
+
+    /// fc-agent reads `container-plan.gateway_through_egress_proxy` (fc-agent
+    /// `Plan.gateway_through_egress_proxy`) to route guest TCP to the gateway.
+    #[test]
+    fn mmds_carries_the_gateway_route() {
+        for through_proxy in [true, false] {
+            let plan = test_config().to_mmds_json(MmdsRuntime {
+                gateway_through_egress_proxy: through_proxy,
+                ..test_mmds_runtime()
+            });
+            assert_eq!(
+                plan.pointer("/latest/container-plan/gateway_through_egress_proxy"),
+                Some(&serde_json::json!(through_proxy))
+            );
+        }
     }
 
     /// fc-agent reads `container-plan.guest_mtu` (fc-agent `Plan.guest_mtu`) and sets
@@ -1520,6 +1623,7 @@ mod tests {
             ntp_servers: vec![],
             transparent_hugepage: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: false,
         };
         let plan = test_config().to_mmds_json(runtime(Some("/dev/vdc")));
         assert_eq!(

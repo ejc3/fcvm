@@ -201,6 +201,8 @@ pub struct Completed {
     pub ms: f64,
     /// Renders in flight on its side when it started.
     pub level: u32,
+    /// The side's search epoch when it started ([`Wall::epochs`]).
+    pub epoch: u64,
     /// Why it failed, when it did.
     pub error: Option<String>,
 }
@@ -237,6 +239,14 @@ impl Wall {
     pub fn cap(&mut self, side: usize, most: u32) {
         if let Some(s) = self.pair.sides.get_mut(side) {
             s.set_max_in_flight(most);
+        }
+    }
+
+    /// `side` runs nothing on this host: it has no level, reports none, and the other side
+    /// takes its baselines without waiting for it.
+    pub fn off(&mut self, side: usize) {
+        if let Some(s) = self.pair.sides.get_mut(side) {
+            s.set_off();
         }
     }
 
@@ -281,6 +291,11 @@ impl Wall {
         }
     }
 
+    /// Each side's search epoch now: a render started from here is tagged with it.
+    pub fn epochs(&self) -> [u64; 2] {
+        [self.pair.sides[0].epoch(), self.pair.sides[1].epoch()]
+    }
+
     pub fn render(&mut self, r: &Completed) {
         if r.side > 1 {
             return;
@@ -290,6 +305,7 @@ impl Wall {
             ms: r.ms,
             ok: r.error.is_none(),
             level: r.level,
+            epoch: r.epoch,
         });
         self.meters[r.side].render(r.at, r.page, r.ms, r.error.as_deref());
     }
@@ -355,6 +371,7 @@ impl Wall {
             at: now,
             frame_url,
             frame_url_v4,
+            serving: None,
             sides,
             tiles,
             overlay_seq: self.serving_seq,
@@ -367,7 +384,7 @@ impl Wall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renders::{OrderOverlay, SearchPhase};
+    use crate::renders::{OrderOverlay, Search, SearchPhase};
 
     fn pages() -> Vec<RendersPage> {
         ["example", "hn"]
@@ -391,15 +408,27 @@ mod tests {
         w
     }
 
-    fn ok(side: usize, page: usize, at: u64, ms: f64, level: u32) -> Completed {
+    fn ok(w: &Wall, side: usize, page: usize, at: u64, ms: f64, level: u32) -> Completed {
         Completed {
             side,
             page,
             at,
             ms,
             level,
+            epoch: w.epochs()[side],
             error: None,
         }
+    }
+
+    #[test]
+    fn a_side_that_is_off_reports_no_level() {
+        let mut w = running(0);
+        w.cap(0, 4);
+        w.off(0);
+        assert_eq!(w.step(1_000, [None, None])[0], 0);
+        let r = w.report(1_000, None, None);
+        assert_eq!(r.sides[SIDE_FCVM].search, Search::default());
+        assert_eq!(r.sides[SIDE_FCVM].search.limit, None);
     }
 
     #[test]
@@ -454,11 +483,12 @@ mod tests {
                 for page in 0..4 {
                     at += 100;
                     let ms = if page < 2 { 300.0 } else { 700.0 };
-                    w.render(&ok(0, page, at, ms, 1));
+                    w.render(&ok(&w, 0, page, at, ms, 1));
                 }
             }
             // and one render more, of a fast page or of a slow one
             w.render(&ok(
+                &w,
                 0,
                 extra,
                 at + 100,
@@ -479,7 +509,7 @@ mod tests {
         // 40 renders in 20 s on the fcvm side: 30 of page 0 at 200 ms, 10 of page 1 at 1,000
         for i in 0..40u64 {
             let (page, ms) = if i % 4 == 3 { (1, 1000.0) } else { (0, 200.0) };
-            w.render(&ok(0, page, 500 * (i + 1), ms, 1));
+            w.render(&ok(&w, 0, page, 500 * (i + 1), ms, 1));
         }
         // 26 CPU-seconds over those 20 s
         w.cpu(0, 20_000, 26_000_000);
@@ -520,6 +550,7 @@ mod tests {
                 at: 1_000 + i,
                 ms: 5.0,
                 level: 1,
+                epoch: w.epochs()[1],
                 error: Some("navigate: connection reset".into()),
             });
         }
@@ -534,7 +565,7 @@ mod tests {
             ("stopped", Some("navigate: connection reset"), 5)
         );
         assert_eq!(r.sides[SIDE_KITESURF].failed, 5);
-        w.render(&ok(1, 1, 3_000, 300.0, 1));
+        w.render(&ok(&w, 1, 1, 3_000, 300.0, 1));
         let r = w.report(3_000, None, None);
         assert_eq!(r.tiles[3].state, "rendering");
         w.unsupported(1, 0, "Kitesurf doesn't support WebGL".into());
@@ -554,7 +585,7 @@ mod tests {
                 let level = w.report(now, None, None).sides[*name].search.in_flight;
                 for page in 0..2 {
                     for _ in 0..3 {
-                        w.render(&ok(side, page, now, 100.0, level));
+                        w.render(&ok(&w, side, page, now, 100.0, level));
                     }
                 }
             }

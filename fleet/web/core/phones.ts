@@ -2,6 +2,7 @@
 // bezels, and the panel of one opened phone. Pure: the page measures the stage and passes
 // it in, and draws what comes back (PROTOCOL.md, "Phones mode").
 
+import { landingView, type LandingView } from "./landing.ts";
 import {
   easeZoom,
   fitContain,
@@ -12,13 +13,15 @@ import {
   ZOOM_MS,
   type Box,
 } from "./layout.ts";
-import { streamBitrate } from "./bandwidth.ts";
+import { pictureBitrate, streamBitrate, type Quality } from "./bandwidth.ts";
 import * as fmt from "./format.ts";
 import { frameSocketUrl, mirrorSocketUrl, streamUrl } from "./net.ts";
+import { PHONES_LINK } from "./linkbudget.ts";
 import { megabytes, mbits } from "./meter.ts";
-import { sameViewer, type Admission, type GpuInfo, type VmStats, type PhoneTile, type Phones, type Tile } from "./protocol.ts";
+import { sameViewer, type GpuInfo, type VmStats, type PhoneTile, type Phones, type Tile } from "./protocol.ts";
 import { serverNow } from "./clock.ts";
 import type { ClientState, Notice } from "./store.ts";
+import { noVideo, type NoVideo } from "./novideo.ts";
 import {
   COLORS,
   noneListedText,
@@ -35,11 +38,25 @@ import {
 } from "./view.ts";
 
 export const PHONES_TITLE = "Phones";
-export const PHONES_SENTENCE = "Each phone is an Android emulator in its own virtual machine, drawing on its own NVIDIA GPU. Zoom out to see the phones apart.";
 export const NO_PHONES = "This fleet runs no phones.";
 
-/** A phone's screen, width over height (720 x 1280). */
-export const PHONE_ASPECT = 720 / 1280;
+/** A phone's screen, pixels. */
+export const PHONE_SCREEN = { w: 720, h: 1280 } as const;
+/** A phone's screen, width over height. */
+export const PHONE_ASPECT = PHONE_SCREEN.w / PHONE_SCREEN.h;
+/** How far a stream's picture may stray from the phone's screen shape before the page draws it as
+ *  another shape. The page asks each stream at the size it draws, and the encoder rounds that size to
+ *  whole pixels, so the first frame after a resize has a width over height a few thousandths off the
+ *  last frame's (158 x 280 is 0.564, 162 x 286 is 0.566). Drawn as is, the screen, and the tap target
+ *  over it, moved by half a pixel under a click aimed a moment earlier (e2e/phones.spec.ts, 2026-11-27). */
+export const ASPECT_SNAP = 0.02;
+/** The aspect a phone's screen is drawn at, from a picture `w` wide and `h` high: the phone's own
+ *  shape, upright or turned, when the picture is within ASPECT_SNAP of it, else the picture's own. */
+export function screenAspect(w: number, h: number): number {
+  const a = w / h;
+  for (const own of [PHONE_ASPECT, 1 / PHONE_ASPECT]) if (Math.abs(a / own - 1) <= ASPECT_SNAP) return own;
+  return Math.round(a * 1000) / 1000;
+}
 
 /** The phone body around the screen, as fractions of the screen's short side. */
 export const BEZEL = {
@@ -356,6 +373,10 @@ export interface PhonesPlanInput {
   reducedMotion: boolean;
   /** A phone whose video this viewer does not receive (its holder chose the GPU mirror alone). */
   noVideo?: string | null;
+  /** What the streams may add up to, bits per second (core/linkbudget.ts); the budget's start when absent. */
+  budgetBps?: number;
+  /** The phone shown is this viewer's to tap: its frames are drawn as they arrive, not on the even schedule. */
+  live?: boolean;
 }
 
 export interface DirectPlanInput {
@@ -424,9 +445,23 @@ export function directPlan(inp: DirectPlanInput): DrawPlan {
   };
 }
 
-/** The phones' plan: one direct stream per phone placed. */
+/** What one phone's stream costs: its streamer sends the whole screen, whatever height is asked. */
+export function phoneBitrate(q: Quality): number {
+  return pictureBitrate(PHONE_SCREEN.w * PHONE_SCREEN.h, q);
+}
+
+/**
+ * The quality of `n` phones' streams on a budget: std when all of them fit at std, else lo, so
+ * phones side by side never differ. An opened phone is the only one placed, so it has std on a
+ * budget that holds the overview at lo. Nothing under lo exists to ask for.
+ */
+export function phonesQuality(n: number, budgetBps: number): Quality {
+  return n * phoneBitrate("std") <= budgetBps ? "std" : "lo";
+}
+
+/** The phones' plan: one direct stream per phone placed, at the quality the budget allows. */
 export function phonesPlan(inp: PhonesPlanInput): DrawPlan {
-  return directPlan({
+  const plan = directPlan({
     state: inp.state,
     tiles: inp.phones.tiles,
     imageAspect: inp.phones.image_aspect,
@@ -435,6 +470,15 @@ export function phonesPlan(inp: PhonesPlanInput): DrawPlan {
     reducedMotion: inp.reducedMotion,
     noVideo: inp.noVideo ?? null,
   });
+  const n = plan.direct.length;
+  const quality = phonesQuality(n, inp.budgetBps ?? PHONES_LINK.startBps);
+  return {
+    ...plan,
+    direct: plan.direct.map((d) => ({ ...d, url: d.url === null ? null : frameSocketUrl(d.url, d.height, quality) })),
+    estimatedBps: n * phoneBitrate(quality),
+    bestBps: n * phoneBitrate("std"),
+    paced: inp.live !== true,
+  };
 }
 
 // ---- the view -----------------------------------------------------------------------
@@ -718,6 +762,8 @@ export interface PhonesInput {
   mirrorPicture?: MirrorPicture | null;
   /** Why this browser cannot show the mirror (no WebGL2), or null. */
   mirrorUnavailable?: string | null;
+  /** The phones' streams' bandwidth budget, bits per second (the budget's start when absent). */
+  budgetBps?: number;
 }
 
 /**
@@ -784,7 +830,7 @@ export interface MirrorPlacement {
 
 export interface PhonesView {
   title: string;
-  sentence: string;
+  landing: LandingView;
   online: boolean;
   /** Why there is nothing to show, when there is nothing. */
   empty: string | null;
@@ -801,6 +847,8 @@ export interface PhonesView {
   taps: TapView | null;
   /** Asleep or waking, with the Wake button while asleep (the wall's card). */
   sleep: SleepView | null;
+  /** Over the stage while this page has no live video, with phones running. */
+  noVideo: NoVideo | null;
 }
 
 export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
@@ -823,17 +871,6 @@ export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
   atT: 0,
 });
 
-/**
- * The banner of a viewer who came when every direct seat was held. The wall shows such a viewer
- * the broadcast; phones have none, and their streams admit only a direct seat's token.
- */
-function seatsFull(a: Admission): string {
-  const why = a.reason ?? "Direct streams are full.";
-  return a.seat_free
-    ? `${why} A direct seat is free now: reload the page to take it and see the phones.`
-    : `${why} Phones stream only to viewers with a direct seat, so they stay dark on this page until one is free.`;
-}
-
 export function phonesView(inp: PhonesInput): PhonesView {
   const s = inp.state;
   const phones = s.accepted?.phones ?? null;
@@ -841,7 +878,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
   const srvNow = serverNow(s.clock, inp.now);
   const common = {
     title: PHONES_TITLE,
-    sentence: PHONES_SENTENCE,
+    landing: landingView("phones"),
     online,
     verify: verifyView(s),
     notice: phoneNotice(s.notices),
@@ -851,8 +888,6 @@ export function phonesView(inp: PhonesInput): PhonesView {
   const zoom = { label: zoomOut ? "Zoom in" : "Zoom out", out: zoomOut, disabled: !online || phones === null };
   const banner = !inp.canDecode
     ? "This browser cannot decode H.264 with WebCodecs, so the picture stays still. Chrome, Edge and Safari 16.4 or later can."
-    : s.admission?.locked === true
-      ? seatsFull(s.admission)
     : s.accepted !== null && !online
       ? `${RECONNECTING_NOTE} The picture still streams straight from the phones; the controls are paused until it is back.`
       : null;
@@ -861,6 +896,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
       ...common,
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : noneListedText(s.accepted, NO_PHONES, "phones"),
       banner,
+      noVideo: null,
       zoom,
       layout: null,
       cards: [],
@@ -876,7 +912,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
   const aspects: Record<string, number> = {};
   for (const t of phones.tiles) {
     const fs = s.frames?.tiles[`d:${t.id}`];
-    if (fs && fs.width > 0 && fs.height > 0 && fs.newestT !== null) aspects[t.id] = Math.round((fs.width / fs.height) * 1000) / 1000;
+    if (fs && fs.width > 0 && fs.height > 0 && fs.newestT !== null) aspects[t.id] = screenAspect(fs.width, fs.height);
   }
   // The phone this viewer holds, opened with the GPU mirror in view: side by side with its video
   // ("both"), or in the video's place ("mirror").
@@ -884,7 +920,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
   const mp = inp.mirrorPicture ?? null;
   const shown = (p: MirrorPicture) => p.h - (p.banded ? STAMP_ROWS : 0);
   // with the mirror alone there is no video to say what shape the screen is: the mirror says
-  if (takeover === "mirror" && mp && mp.w > 0 && shown(mp) > 0) aspects[mp.id] = Math.round((mp.w / shown(mp)) * 1000) / 1000;
+  if (takeover === "mirror" && mp && mp.w > 0 && shown(mp) > 0) aspects[mp.id] = screenAspect(mp.w, shown(mp));
   const heldTile = open === null ? null : (phones.tiles.find((t) => t.id === open && t.borrowed !== null && sameViewer(t.borrowed.viewer ?? null, s.you)) ?? null);
   const mirrorView = heldTile !== null && heldTile.borrowed?.session !== undefined && takeover !== "video" ? takeover : null;
   const opened = open !== null && stage ? openedArea(stage, inp.narrow) : null;
@@ -927,7 +963,9 @@ export function phonesView(inp: PhonesInput): PhonesView {
   let mirror: MirrorPlacement | null = null;
   const heldBox = heldTile ? placed.get(heldTile.id)?.box : undefined;
   if (mirrorView !== null && heldTile !== null && heldBox && opened !== null) {
-    const base = streamUrl(heldTile, s.net.family);
+    // it closes with the video: a paused tab's place may be another's already
+    const closed = s.ui.suspended || s.admission?.locked === true;
+    const base = closed ? null : streamUrl(heldTile, s.net.family);
     const pic = mp && mp.id === heldTile.id && mp.banded && shown(mp) > 0 ? mp : null;
     mirror = {
       tileId: heldTile.id,
@@ -978,12 +1016,13 @@ export function phonesView(inp: PhonesInput): PhonesView {
     ...common,
     empty: null,
     banner,
+    noVideo: inp.canDecode && common.sleep === null && phones.tiles.some((t) => t.phase === "running") ? noVideo(s) : null,
     zoom,
     layout,
     cards,
     panel,
     plan: layout
-      ? phonesPlan({ state: s, phones, layout, dpr: inp.dpr, reducedMotion: inp.reducedMotion, noVideo: mirrorView === "mirror" ? heldTile!.id : null })
+      ? phonesPlan({ state: s, phones, layout, dpr: inp.dpr, reducedMotion: inp.reducedMotion, noVideo: mirrorView === "mirror" ? heldTile!.id : null, budgetBps: inp.budgetBps, live: heldTile !== null })
       : BLANK_PLAN(s, inp.dpr),
     mirror,
     taps,

@@ -29,6 +29,8 @@ pub struct FirecrackerBackend {
     vsock_path: Option<PathBuf>,
     /// Firecracker was spawned with its PCI transport on (`--enable-pci`).
     pci_transport: bool,
+    /// Where the spawned binary serves a drive's queue, read from its version at spawn.
+    drive_queue: api::DriveQueue,
 }
 
 impl FirecrackerBackend {
@@ -36,13 +38,14 @@ impl FirecrackerBackend {
     pub fn new(
         vm_id: String,
         socket_path: PathBuf,
-        log_path: Option<PathBuf>,
+        log: crate::firecracker::vm::FirecrackerLog,
         decision: crate::confine::Decision,
     ) -> Self {
         Self {
-            vm: VmManager::new(vm_id, socket_path, log_path, decision),
+            vm: VmManager::with_log(vm_id, socket_path, log, decision),
             vsock_path: None,
             pci_transport: false,
+            drive_queue: api::DriveQueue::VmmThread,
         }
     }
 
@@ -54,6 +57,7 @@ impl FirecrackerBackend {
             vm,
             vsock_path: None,
             pci_transport: false,
+            drive_queue: api::DriveQueue::VmmThread,
         }
     }
 
@@ -81,6 +85,10 @@ impl Hypervisor for FirecrackerBackend {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::firecracker()
+    }
+
+    fn vmm_log_path(&self) -> Option<&std::path::Path> {
+        self.vm.log_path()
     }
 
     async fn spawn(&mut self, spec: &ProcessSpec) -> Result<()> {
@@ -111,6 +119,7 @@ impl Hypervisor for FirecrackerBackend {
             self.vm.set_tap_owner(spec.tap_owner.clone());
         }
         self.pci_transport = crate::gpu::pci_transport_enabled(spec.extra_args.as_deref());
+        self.drive_queue = crate::commands::common::firecracker_drive_queue(&spec.binary);
         self.vm
             .start(&spec.binary, None, spec.extra_args.as_deref())
             .await
@@ -150,9 +159,19 @@ impl Hypervisor for FirecrackerBackend {
         runtime_boot_args: &str,
         track_dirty: bool,
     ) -> Result<()> {
+        // Every drive of the VM gets the count: the root drive below, and those added after it.
+        self.drive_queue = self
+            .drive_queue
+            .with_count(config.drive_queues.unwrap_or(1))?;
         let client = self.vm.client()?;
         config
-            .apply(client, runtime_boot_args, track_dirty, self.pci_transport)
+            .apply(
+                client,
+                runtime_boot_args,
+                track_dirty,
+                self.pci_transport,
+                self.drive_queue,
+            )
             .await
     }
 
@@ -161,14 +180,13 @@ impl Hypervisor for FirecrackerBackend {
             .client()?
             .add_drive(
                 &drive.drive_id,
-                api::Drive {
-                    drive_id: drive.drive_id.clone(),
-                    path_on_host: drive.path_on_host.display().to_string(),
-                    is_root_device: drive.is_root_device,
-                    is_read_only: drive.is_read_only,
-                    partuuid: None,
-                    rate_limiter: None,
-                },
+                api::Drive::new(
+                    drive.drive_id.clone(),
+                    drive.path_on_host.display().to_string(),
+                    drive.is_root_device,
+                    drive.is_read_only,
+                    self.drive_queue,
+                ),
             )
             .await
     }
@@ -252,7 +270,10 @@ impl Hypervisor for FirecrackerBackend {
         self.vm
             .client()?
             .put_action(api::InstanceAction::InstanceStart)
-            .await
+            .await?;
+        // Firecracker installs the seccomp filters as the VM starts: a confined VMM is
+        // checked here, before the boot is reported.
+        self.vm.verify_confined().await
     }
 
     async fn pause(&self) -> Result<()> {

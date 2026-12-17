@@ -178,7 +178,7 @@
         "/receipts/w3/outcome": "refused",
         "/receipts/w3/reason": "the text check refused it: not suitable",
         "/view/actions/2/args": {},
-        "/view/actions/2/summary": "the text check refused it: not suitable",
+        "/view/actions/2/summary": "word refused",
         "/view/scene/words/1": null
       }
     },
@@ -222,7 +222,8 @@
     "actions": [
       {
         "args": {
-          "text": "hello"
+          "text": "hello",
+          "text_style": "lockup"
         },
         "at": 2000,
         "id": "w1",
@@ -237,7 +238,7 @@
         "id": "w2",
         "name": "word",
         "outcome": "refused",
-        "summary": "one word per 5 s per client",
+        "summary": "word refused",
         "viewer": "v1"
       },
       {
@@ -246,7 +247,7 @@
         "id": "w3",
         "name": "word",
         "outcome": "refused",
-        "summary": "the text check refused it: not suitable",
+        "summary": "word refused",
         "viewer": "v2"
       },
       {
@@ -255,7 +256,7 @@
         "id": "w4",
         "name": "word",
         "outcome": "refused",
-        "summary": "couldn't check that word, try again",
+        "summary": "word refused",
         "viewer": "v2"
       },
       {
@@ -264,7 +265,7 @@
         "id": "w5",
         "name": "word",
         "outcome": "refused",
-        "summary": "the text check did not run",
+        "summary": "word refused",
         "viewer": "v2"
       },
       {
@@ -273,12 +274,13 @@
         "id": "w6",
         "name": "word",
         "outcome": "refused",
-        "summary": "text is 29 characters; the limit is 28",
+        "summary": "word refused",
         "viewer": "v2"
       },
       {
         "args": {
-          "text": "  two   words "
+          "text": "two words",
+          "text_style": "lockup"
         },
         "at": 9200,
         "id": "w7",
@@ -293,7 +295,7 @@
         "id": "w8",
         "name": "word",
         "outcome": "refused",
-        "summary": "the words in the sky changed while this one was checked; send it again",
+        "summary": "word refused",
         "viewer": "v3"
       }
     ],

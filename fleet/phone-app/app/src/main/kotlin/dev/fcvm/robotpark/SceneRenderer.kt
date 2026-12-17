@@ -312,6 +312,8 @@ class SceneRenderer(private val assets: AssetManager) {
         }
         // Particles, blended (premultiplied alpha), over the whole image: under the scissor the
         // T4 blended a few of their pixels 1 level differently from the unscissored whole image.
+        // Each fragment adds whole 8-bit levels or covers (particle.frag, emit), so overlapping
+        // particles blend to the same bytes in any order the GPU takes them (#2550).
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)

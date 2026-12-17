@@ -291,3 +291,77 @@ fn every_setup_step_reads_this_checkouts_config() {
         shared.join("\n")
     );
 }
+
+/// `make build` does not write the user-wide config (#2288): that file is shared by every
+/// checkout, so a build in one rewrote the kernel tables another checkout's hand-run
+/// `fcvm` read. The build writes the config beside its own binary instead.
+#[test]
+fn make_build_writes_the_config_beside_its_binary_not_the_user_wide_one() {
+    let makefile = makefile().replace("\\\n", " ");
+    let start = makefile
+        .find("\nbuild: private SHELL")
+        .expect("the build target");
+    let recipe = &makefile[start..];
+    let recipe = &recipe[..recipe.find("\n\n").unwrap()];
+    let generate: Vec<&str> = recipe
+        .lines()
+        .filter(|line| line.contains("--generate-config"))
+        .collect();
+    assert_eq!(
+        generate.len(),
+        1,
+        "the build recipe generates one config: {recipe}"
+    );
+    assert!(
+        generate[0].contains("--build-config"),
+        "make build writes the shared user-wide config: {}",
+        generate[0]
+    );
+    assert!(
+        !generate[0].contains("|| true"),
+        "a build that cannot write its config or its checkout's path reports success: {}",
+        generate[0]
+    );
+}
+
+/// The recipe lines of `target`: the tab-indented lines after its rule line (the one
+/// that is not a target-specific variable assignment).
+fn recipe<'a>(makefile: &'a str, target: &str) -> Vec<&'a str> {
+    let rule = format!("{target}:");
+    let lines: Vec<&str> = makefile.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with(&rule) && !line.contains(":="))
+        .unwrap_or_else(|| panic!("no rule for {target}"));
+    lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| line.starts_with('\t'))
+        .collect()
+}
+
+/// `make setup-default`, and `make setup-fcvm` and every test target through it, leave
+/// the tmpfs base for VM states made. A host set up without it keeps its states in the
+/// data directory, where starts are slower (the quickstart's step 8 has the numbers).
+#[test]
+fn setup_default_makes_the_tmpfs_base_for_vm_states() {
+    let makefile = makefile();
+    let lines = recipe(&makefile, "setup-default");
+    assert!(
+        lines.iter().any(|line| forwards_config_dir(line)
+            && line.contains("./target/release/fcvm setup --runtime-dir")),
+        "setup-default does not run `$(SUDO_FCVM) ./target/release/fcvm setup --runtime-dir`:\n{}",
+        lines.join("\n")
+    );
+    let fcvm = makefile
+        .lines()
+        .find(|line| line.starts_with("setup-fcvm:") && !line.contains(":="))
+        .expect("a rule for setup-fcvm");
+    assert!(
+        fcvm.split_whitespace()
+            .skip(1)
+            .any(|word| word == "setup-default"),
+        "setup-fcvm no longer depends on setup-default, so the quickstart's \
+         `make setup-fcvm` would not make the base: {fcvm}"
+    );
+}

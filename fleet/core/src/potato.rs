@@ -30,6 +30,10 @@ pub struct PotatoRound {
     /// the awake players, and a throw after it arrives holds no longer than this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_ms: Option<u64>,
+    /// The coordinator wants [`SnapshotReport`]s. One built before them sends no such field,
+    /// and would close the connection on the message, so the agent sends it none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_steps: bool,
 }
 
 /// One thing that happened to a player, on the host's clock (`at`, Unix ms).
@@ -146,6 +150,34 @@ pub enum PotatoKind {
     Listening { round: u64, seq: u64, after_ms: f64 },
     /// A sleep, a wake or a first boot failed.
     Failed { stage: String, error: String },
+}
+
+/// A step of making the snapshot every player starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotStep {
+    /// One player's machine is starting.
+    Boot,
+    /// The machine is up and is being saved.
+    Save,
+    /// The last try failed, and the next starts in a while.
+    Retry,
+    /// The snapshot is there.
+    Ready,
+}
+
+/// The step the host is at, and for how long it has been.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotReport {
+    pub step: SnapshotStep,
+    pub for_ms: u64,
+}
+
+/// `step` started at `at`, on the coordinator's clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotSince {
+    pub step: SnapshotStep,
+    pub at: u64,
 }
 
 /// The ring's CPUs as the agent counted them when it read a catch (its own ledger, not a
@@ -649,6 +681,10 @@ pub struct Potato {
     pub host: Option<String>,
     #[serde(default)]
     pub capacity: u32,
+    /// What the potato host still does for the snapshot every player starts from; none once
+    /// the snapshot is there.
+    #[serde(default)]
+    pub snapshot: Option<SnapshotSince>,
     /// The CPU allotment of the host that played the ladder last, and whether its ring was
     /// confined to that many host CPUs. None from an agent that reports no allotment.
     #[serde(default)]
@@ -789,6 +825,7 @@ impl Potato {
         self.players.clear();
         self.host = None;
         self.capacity = 0;
+        self.snapshot = None;
         self.next_round_at = None;
     }
 
@@ -837,8 +874,19 @@ impl Potato {
         self.played.clear();
         self.host = Some(host.to_string());
         self.capacity = players;
+        self.snapshot = None;
         self.players.clear();
         self.next_round_at = Some(at + 1000);
+    }
+
+    /// The potato host is at this step of the players' snapshot.
+    pub fn snapshot_report(&mut self, host: &str, report: &SnapshotReport, at: u64) {
+        if self.host.as_deref() == Some(host) {
+            self.snapshot = (report.step != SnapshotStep::Ready).then(|| SnapshotSince {
+                step: report.step,
+                at: at.saturating_sub(report.for_ms),
+            });
+        }
     }
 
     /// The potato host disconnected. Its round ends with what it achieved counted (the size's
@@ -868,6 +916,7 @@ impl Potato {
         self.players.clear();
         self.host = None;
         self.capacity = 0;
+        self.snapshot = None;
         self.next_round_at = None;
     }
 
@@ -888,6 +937,7 @@ impl Potato {
             flight_ms: r.flight_ms,
             colours: r.colours,
             pace_ms: r.pace_ms,
+            snapshot_steps: true,
         })
     }
 
@@ -1056,6 +1106,8 @@ impl Potato {
         if self.host.as_deref() != Some(host) {
             return;
         }
+        // A player runs, so its snapshot is there, also when the host's word of it was lost.
+        self.snapshot = None;
         let colours = self.round.as_ref().map_or(cfg.colours, |r| r.colours);
         let in_ring = self
             .round
@@ -1524,6 +1576,9 @@ pub struct PotatoView {
     pub colours: u32,
     /// The players the potato host runs; 0 while none is connected.
     pub capacity: u32,
+    /// The step of making the players' snapshot the host is at, and since when; null once the
+    /// snapshot is there. No player can start before.
+    pub snapshot: Option<SnapshotSince>,
     /// K, the CPU allotment the ladder shown was played under, and whether the ring's
     /// machines were confined to that many host CPUs (a cpuset) or only counted. Null from
     /// an agent that reports no allotment.
@@ -1687,6 +1742,7 @@ impl Potato {
             next_round_at: self.next_round_at,
             colours: self.round.as_ref().map_or(cfg.colours, |r| r.colours),
             capacity: self.capacity,
+            snapshot: self.snapshot.clone(),
             cpus: self.cpus,
             confined: self.confined,
             host: self.host.clone(),
@@ -2337,8 +2393,38 @@ mod tests {
         assert_eq!(r.verified_through, Some(2));
     }
 
+    /// The page shows the step the potato host is at until the snapshot is there. A step of
+    /// another host, or of one that left, is not shown.
+    #[test]
+    fn the_view_has_the_step_of_the_players_snapshot_until_it_is_there() {
+        let cfg = PotatoConfig::default();
+        let mut g = Potato::default();
+        g.agent_hello("h", 4, 8, false, 0, &cfg);
+        let report = |step, for_ms| SnapshotReport { step, for_ms };
+        let since = |step, at| Some(SnapshotSince { step, at });
+        let shown = |g: &Potato| g.view(&cfg).unwrap().snapshot;
+        assert_eq!(shown(&g), None);
+        g.snapshot_report("h", &report(SnapshotStep::Boot, 1500), 2000);
+        g.snapshot_report("other", &report(SnapshotStep::Save, 0), 2100);
+        assert_eq!(shown(&g), since(SnapshotStep::Boot, 500));
+        g.snapshot_report("h", &report(SnapshotStep::Ready, 0), 3000);
+        assert_eq!(shown(&g), None);
+        g.snapshot_report("h", &report(SnapshotStep::Save, 0), 3100);
+        let boot = PotatoEvent {
+            at: 9,
+            player: 0,
+            kind: PotatoKind::Waking { cpu_wait_ms: None },
+        };
+        g.event("h", &boot, 3200, &cfg);
+        assert_eq!(shown(&g), None, "a player runs");
+        g.snapshot_report("h", &report(SnapshotStep::Save, 0), 4000);
+        g.agent_gone("h", 5000, &cfg);
+        assert_eq!(g.snapshot, None);
+    }
+
     /// The host leaving ends its round with what it achieved counted, and the ladder stays at
     /// that size for a host that comes back.
+
     #[test]
     fn a_host_that_leaves_keeps_its_rounds_statistics_and_its_size() {
         let (mut g, cfg, mut proofs) = game(2);

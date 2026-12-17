@@ -156,14 +156,12 @@
         "viewer": "v3"
       },
       {
-        "args": {
-          "target": "nowhere"
-        },
+        "args": {},
         "at": 1300,
         "id": "n4",
         "name": "nudge",
         "outcome": "refused",
-        "summary": "\"nowhere\" is not offered; the choices are [\"ridges\", \"western-sea\", \"peak-close\"]",
+        "summary": "nudge refused",
         "viewer": "v1"
       },
       {

@@ -66,7 +66,7 @@ pub fn parse_public_ip(xml: &str) -> Option<String> {
 pub async fn task_addresses(region: &str) -> Result<TaskAddresses> {
     let uri = std::env::var("ECS_CONTAINER_METADATA_URI_V4")
         .context("ECS_CONTAINER_METADATA_URI_V4 is not set: not an ECS task")?;
-    let http = reqwest::Client::builder()
+    let http = crate::tls_provider::client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()?;
@@ -90,7 +90,7 @@ pub async fn task_addresses(region: &str) -> Result<TaskAddresses> {
     let ipv4 = match filter {
         Some((name, value)) => {
             let chain = CredentialChain::new()?;
-            let ec2 = reqwest::Client::builder()
+            let ec2 = crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?;
             let body = format!(

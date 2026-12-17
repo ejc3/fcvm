@@ -66,6 +66,8 @@ export interface TileFrameStats {
   bytes?: number;
   /** Sockets that closed (or missed their open deadline) since the stream last decoded a frame. */
   failures?: number;
+  /** Times the renderer dropped this stream's queue and restarted it at a keyframe (core/stream.ts, RestartCounter). */
+  restarts?: number;
   /** Local Unix ms the next socket opens, while the stream waits out its reconnect delay; null otherwise. */
   retryAt?: number | null;
 }
@@ -132,8 +134,13 @@ export interface UiState {
   textStyle: "lockup" | "skywriting" | "landmark";
 }
 
-/** A tab hidden this long stops its frame streams; the coordinator socket stays. */
-export const HIDDEN_PAUSE_MS = 5 * 60_000;
+/**
+ * A tab hidden this long stops its frame streams; the coordinator socket stays. The pages look
+ * every HIDDEN_CHECK_MS, so the streams are closed before the coordinator gives the tab's seat to
+ * another viewer (SEAT_GRACE, 60 s, src/fleet/coord/admission.rs).
+ */
+export const HIDDEN_PAUSE_MS = 45_000;
+export const HIDDEN_CHECK_MS = 10_000;
 
 /**
  * Whether the streams should be closed: hidden for at least the limit, judged
@@ -534,6 +541,10 @@ export function reduce(s: ClientState, e: ClientEvent): ClientState {
           const verified = s.turnstile.verified || (s.turnstile.sitekey !== null && !admission.verify);
           return { ...s, admission, turnstile: verified === s.turnstile.verified ? s.turnstile : { ...s.turnstile, verified, verifying: false, error: null } };
         }
+        case "pause":
+          // Hidden since long ago, so the page's own check keeps the streams closed until it is
+          // shown. A page shown meanwhile is being admitted again.
+          return s.ui.hiddenSince === null ? s : { ...s, ui: { ...s.ui, hiddenSince: 0, suspended: true } };
         case "verified":
           return {
             ...s,

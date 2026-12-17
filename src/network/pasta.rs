@@ -45,6 +45,11 @@ fn namespace_mac() -> [u8; 6] {
 const GUEST_IPV6: &str = "fd00::100";
 const GUEST_IPV6_GATEWAY: &str = "fd00::2";
 
+/// [`GUEST_GATEWAY`] and [`GUEST_IPV6_GATEWAY`] as addresses: the gateway the guest
+/// reaches the host's loopback through.
+pub const GUEST_GATEWAY_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub const GUEST_GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
 /// Bridge device name
 const BRIDGE_DEVICE: &str = "br0";
 
@@ -65,6 +70,13 @@ pub const GUEST_MTU: u32 = 65520;
 
 /// TAP device name for pasta
 const PASTA_DEVICE_NAME: &str = "pasta0";
+
+/// The TUN device that is the namespace's way out with the TUN stack.
+const TUN_DEVICE_NAME: &str = "tun0";
+
+/// The bridge's IPv6 address with the TUN stack, where [`NAMESPACE_IP`] is its IPv4 one: the
+/// namespace's own address, which fc-agent's egress redirect leaves alone.
+const NAMESPACE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
 
 /// What a VM in a pooled namespace reports when the pool ends its lease.
 const LEASE_ENDED: &str = "the namespace pool ended this VM's lease: the pool exited, or the \
@@ -152,37 +164,36 @@ struct TcpAnswer {
 /// Total wall-clock budget for the post-failure forensic dump.
 const FORENSICS_BUDGET_SECS: u64 = 4;
 
-/// Describe a probe that got no answer, so the reason is never blank.
+/// What one connect to the guest says. `attempt` is `None` when it ran out of `waited`.
 ///
-/// `timeout` kills the probing bash mid-connect, so a silent guest leaves
-/// stderr EMPTY — indistinguishable from "the prober itself printed nothing",
-/// a different failure. Exit 124 means no SYN-ACK and no RST were OBSERVED
-/// before the deadline, and that is all it means: a dropped SYN, a guest
-/// firewall DROP, and a lost reply are equally consistent with it, so this
-/// must not claim the guest never received the packet.
-fn describe_silent_probe(code: Option<i32>, stderr: &str) -> String {
-    let code = code
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| "signal".to_string());
-    let meaning = if code == "124" {
-        "timeout: no SYN-ACK or RST observed before the deadline"
-    } else {
-        "probe error"
+/// A connection or a refusal (the guest's kernel sent an RST: it is alive, and nothing is
+/// bound on the port yet) is an answer. Everything else is silence with its reason, which is
+/// never blank. Running out of time means that no SYN-ACK and no RST were OBSERVED, and that
+/// is all it means: a dropped SYN, a guest firewall DROP and a lost reply are equally
+/// consistent with it, so this must not claim the guest never received the packet.
+fn tcp_answer(attempt: Option<Result<()>>, waited: std::time::Duration) -> TcpAnswer {
+    let refused = |error: &anyhow::Error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
     };
-    if stderr.is_empty() {
-        format!("exit={code} ({meaning}), prober said nothing")
-    } else {
-        format!("exit={code} ({meaning}): {stderr}")
+    let detail = match attempt {
+        Some(Ok(())) => String::new(),
+        Some(Err(error)) if refused(&error) => String::new(),
+        Some(Err(error)) => format!("the connect failed: {error:#}"),
+        None => format!("no SYN-ACK or RST observed in {waited:?}"),
+    };
+    TcpAnswer {
+        answered: detail.is_empty(),
+        detail,
     }
 }
 
 /// Run a bounded probe command, killing its whole process GROUP on expiry.
 ///
-/// `kill_on_drop` reaps only the immediate child. The probe is
-/// `nsenter -> env -> timeout -> bash`, so dropping the future kills the
-/// leader and leaves `bash` with nobody to deliver the KILL that `timeout -k`
-/// promised. Each expiry could then strand a process holding a reference to
-/// the VM's network namespace, once per retry.
+/// `kill_on_drop` reaps only the immediate child, so a command that forks would
+/// leave its own children behind. Each expiry could then strand a process holding
+/// a reference to the VM's network namespace, once per retry.
 ///
 /// The child leads its own process group (`process_group(0)`, so pgid == pid),
 /// which makes the whole subtree addressable with one `killpg`.
@@ -355,17 +366,15 @@ async fn run_probe_until(
     }
 }
 
-/// Production [`GuestProbe`]: runs the probes inside the VM's network namespace
-/// via the holder PID.
-struct NsenterGuestProbe {
+/// Production [`GuestProbe`]: probes from inside the VM's network namespace. The connect is
+/// fcvm's own, on a socket the namespace holder makes there ([`super::netns_agent`]), so it
+/// starts no process.
+struct NamespaceGuestProbe {
+    agent: std::sync::Arc<super::netns_agent::Client>,
     nsenter_prefix: Vec<String>,
 }
 
-impl NsenterGuestProbe {
-    fn new(nsenter_prefix: Vec<String>) -> Self {
-        Self { nsenter_prefix }
-    }
-
+impl NamespaceGuestProbe {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.nsenter_prefix[0]);
         command
@@ -376,55 +385,21 @@ impl NsenterGuestProbe {
     }
 }
 
-impl GuestProbe for NsenterGuestProbe {
+impl GuestProbe for NamespaceGuestProbe {
     async fn answers_tcp(&mut self, port: u16, budget: std::time::Duration) -> Result<TcpAnswer> {
-        // `bash -c 'exec 3<>/dev/tcp/…'` is a plain connect(2) with bash's
-        // error reporting, run single-threaded through nsenter — which matters:
-        // joining the holder's USER namespace (required to enter its net
-        // namespace without root) is impossible from this multithreaded
-        // process, so the probe must be a subprocess. `timeout` bounds the
-        // no-answer case; refused comes back in one RTT.
-        let probe_timeout = budget.as_secs_f64().clamp(0.05, 0.5);
-        let script = format!("exec 3<>/dev/tcp/{GUEST_IP}/{port}");
-        let mut command = self.command(&[
-            "env",
-            "LC_ALL=C",
-            "timeout",
-            // SIGKILL shortly after the TERM. `kill_on_drop` reaps only the
-            // direct child, so an abandoned attempt's `bash` is reachable only
-            // through this timeout; if TERM alone did not land, one process per
-            // retry would sit in the namespace holding a socket.
-            "-k",
-            "0.1",
-            &format!("{probe_timeout:.2}"),
-            "bash",
-            "-c",
-            &script,
-        ]);
-        command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let output = run_probe_bounded(command, budget, "the TCP probe").await?;
-
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        // Exit 0: connected (SYN-ACK). "Connection refused": the guest's kernel
-        // sent an RST — it is alive, nothing is bound on the port yet, and that
-        // is still an answer. Exit 124 is `timeout` reporting silence; anything
-        // else (no route, probe misconfiguration) is treated as silence and
-        // retried, with the detail carried into the deadline error.
-        let answered = output.status.success() || stderr.contains("Connection refused");
-        // Always name the exit status. `timeout` kills bash mid-connect, so a
-        // silent guest leaves stderr EMPTY — and an empty detail then reads
-        // identically to "the probe itself produced nothing", which is a
-        // different failure. Distinguishing them is the whole diagnosis: exit
-        // 124 with no RST means packets are not reaching the guest's TCP stack
-        // (an L3/L4 path problem), whereas an RST would have counted as an
-        // answer and passed. Observed 2026-08-15 as `detail=` with no way to
-        // tell the two apart.
-        let detail = if answered {
-            String::new()
-        } else {
-            describe_silent_probe(output.status.code(), &stderr)
-        };
-        Ok(TcpAnswer { answered, detail })
+        let wait = budget.clamp(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(500),
+        );
+        let guest: std::net::IpAddr = GUEST_IP.parse().expect("GUEST_IP is an IP address");
+        let attempt = tokio::time::timeout(wait, async {
+            let socket = self.agent.tcp_socket(&guest).await?;
+            socket.connect((guest, port).into()).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .ok();
+        Ok(tcp_answer(attempt, wait))
     }
 
     async fn neighbor(&mut self, budget: std::time::Duration) -> Result<String> {
@@ -800,6 +775,33 @@ fn guest_unanswered_error(
     }
 }
 
+/// Run the TUN forwarder over `tun` on a task of its own, until `cancel` fires or the TUN
+/// fails. `lease`, for a namespace lent by the pool, is a descriptor of its lease, which the
+/// task keeps open for as long as it runs. The pool lends a namespace again only once every
+/// descriptor of its lease is closed, so a forwarder that outlives its network (dropped
+/// without a cleanup, in a process that goes on) still keeps the next clone's guest off the
+/// TUN it reads.
+fn spawn_forwarder(
+    tun: std::os::fd::OwnedFd,
+    cancel: tokio_util::sync::CancellationToken,
+    lease: Option<std::os::fd::OwnedFd>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let config = super::tun_forward::ForwarderConfig::default();
+    tokio::spawn(async move {
+        let _lease = lease;
+        super::tun_forward::run(tun, config, cancel).await
+    })
+}
+
+/// What a VM reports when its TUN forwarder ended, from the forwarder task's outcome.
+fn forwarder_ended(outcome: Result<Result<()>, tokio::task::JoinError>) -> String {
+    match outcome {
+        Ok(Ok(())) => "the TUN forwarder stopped".to_string(),
+        Ok(Err(error)) => format!("the TUN forwarder failed: {error:#}"),
+        Err(error) => format!("the TUN forwarder's task ended: {error}"),
+    }
+}
+
 fn pasta_pid_file(vm_id: &str) -> PathBuf {
     paths::vm_runtime_dir(vm_id).join("pasta.pid")
 }
@@ -918,6 +920,24 @@ pub struct PastaNetwork {
     // The pooled namespace this VM runs in, when it claimed one (`crate::netpool`). The pool
     // owns that namespace's holder and pasta; this network starts and stops neither.
     lease: Option<crate::netpool::client::Lease>,
+    // No pasta: the namespace's way out is a TUN device fcvm's forwarder reads
+    // (`with_tun_stack`, `--rootless-stack tun`).
+    tun: bool,
+    // The host's IPv6 address to build with, when the builder probed it itself
+    // (`with_host_ipv6`); otherwise this process's first answer (`detect_host_ipv6`).
+    host_ipv6_given: Option<Option<String>>,
+    // The forwarder task over the TUN, from `post_start` until cleanup, and what stops it.
+    forwarder: Option<tokio::task::JoinHandle<Result<()>>>,
+    forwarder_cancel: Option<tokio_util::sync::CancellationToken>,
+    // With the TUN stack, fcvm forwards the published ports itself (`start_publish`): the
+    // host listeners of the TCP mappings, which a restore in this process may take over
+    // (`take_port_listeners`); listeners a torn-down VM handed this one
+    // (`with_port_listeners`); the host sockets of the UDP mappings; and the relays.
+    port_listeners: super::tcp_proxy::PortListeners,
+    handed_listeners: super::tcp_proxy::PortListeners,
+    udp_sockets: Vec<std::net::UdpSocket>,
+    publish_relays: Vec<super::tcp_proxy::Relay>,
+    publish_limit_per_source: Option<usize>,
 }
 
 impl PastaNetwork {
@@ -1036,7 +1056,55 @@ impl PastaNetwork {
             attached_tap: false,
             pooling: false,
             lease: None,
+            tun: false,
+            host_ipv6_given: None,
+            forwarder: None,
+            forwarder_cancel: None,
+            port_listeners: Default::default(),
+            handed_listeners: Default::default(),
+            udp_sockets: Vec::new(),
+            publish_relays: Vec::new(),
+            publish_limit_per_source: None,
         }
+    }
+
+    /// Run with no pasta (`--rootless-stack tun`). The namespace's way out is a TUN device
+    /// ([`super::netns_agent::TunShape`]): guest TCP goes over vsock to the egress proxy,
+    /// as it does under pasta, and every other packet the guest sends beyond the namespace
+    /// reaches fcvm's forwarder ([`super::tun_forward`]), which sends it from a host
+    /// socket. The guest's addresses, gateways and MTU are the ones pasta gives it.
+    pub fn with_tun_stack(mut self) -> Self {
+        self.tun = true;
+        self
+    }
+
+    /// Listeners a VM torn down in this process handed over
+    /// ([`NetworkManager::take_port_listeners`]). With the TUN stack a TCP mapping listens
+    /// on the one bound to its address instead of binding again, so the port stays open
+    /// across the teardown. Under pasta, which binds its own, they are closed at setup.
+    pub fn with_port_listeners(mut self, listeners: super::tcp_proxy::PortListeners) -> Self {
+        self.handed_listeners = listeners;
+        self
+    }
+
+    /// `--publish-limit-per-source`: with the TUN stack, which relays published TCP ports
+    /// through fcvm, each source holds at most this many connections on them
+    /// (`tcp_proxy::SourceCap`). pasta has no such limit.
+    pub fn with_publish_limit_per_source(mut self, limit: Option<usize>) -> Self {
+        self.publish_limit_per_source = limit;
+        self
+    }
+
+    /// Whether the TUN stack's forwarder is running.
+    pub fn is_forwarding(&self) -> bool {
+        self.forwarder
+            .as_ref()
+            .is_some_and(|forwarder| !forwarder.is_finished())
+    }
+
+    /// Whether this namespace's way out is a TUN device ([`Self::with_tun_stack`]).
+    pub fn is_tun(&self) -> bool {
+        self.tun
     }
 
     /// Start pasta with a control socket beside its PID file (`pasta -c`), over which
@@ -1085,6 +1153,19 @@ impl PastaNetwork {
         super::pesto::reset(&self.control_socket()?).await
     }
 
+    /// After a pooled namespace's lease: have its way out forget the last guest. pasta is
+    /// reset through its control socket ([`Self::reset_pasta`]). A TUN namespace's way out
+    /// is the forwarder of the clone it is lent to, which ended with the clone's lease, so
+    /// there is nothing to reset: its flows and their host sockets went with it, and the
+    /// holder empties the TUN's queue before the next lessee can read it (`netns_agent`,
+    /// `adopt`).
+    pub async fn reset_way_out(&self) -> Result<()> {
+        if self.tun {
+            return Ok(());
+        }
+        self.reset_pasta().await
+    }
+
     /// Build the namespace with the VMM's TAP attached, its queue held by the holder
     /// ([`super::netns_agent::Shape::tap_attached`]): what a pool builds, for VMMs that take
     /// the queue as a descriptor.
@@ -1117,23 +1198,28 @@ impl PastaNetwork {
     /// only to a VM whose key equals the key of the network the pool builds
     /// ([`crate::netpool`]), so a pooled namespace is the one this VM would have built.
     pub fn pool_key(&self) -> String {
-        self.pool_key_of(&PoolHost::of(Self::detect_host_ipv6()))
+        self.pool_key_of(&PoolHost::of(self.host_ipv6()))
     }
 
-    /// [`Self::pool_key`] with the host probed now. A pool lives for days: what it found
-    /// when it started (the host's IPv6 address, its resolver file) may no longer be what a
-    /// clone that starts now finds.
-    ///
-    /// `None` when the host's address could not be probed: a key made from a failed probe
-    /// would say the host has no IPv6 address.
-    pub fn pool_key_now(&self) -> Option<String> {
-        match Self::probe_host_ipv6() {
-            Ok(ipv6) => Some(self.pool_key_of(&PoolHost::of(ipv6))),
-            Err(error) => {
-                warn!(%error, "probing the host's IPv6 address failed");
-                None
-            }
+    /// Build with `ipv6` as the host's IPv6 address, and key with it ([`Self::pool_key`]),
+    /// instead of the address this process first found. For the namespace pool, which
+    /// lives for days and builds for the host as it is when it builds.
+    pub fn with_host_ipv6(mut self, ipv6: Option<String>) -> Self {
+        self.host_ipv6_given = Some(ipv6);
+        self
+    }
+
+    /// The host's IPv6 address this network is built with.
+    fn host_ipv6(&self) -> Option<String> {
+        match &self.host_ipv6_given {
+            Some(given) => given.clone(),
+            None => Self::detect_host_ipv6(),
         }
+    }
+
+    /// Probe the host's global IPv6 address now, ignoring what this process found before.
+    pub fn host_ipv6_now() -> std::io::Result<Option<String>> {
+        Self::probe_host_ipv6()
     }
 
     fn pool_key_of(&self, host: &PoolHost) -> String {
@@ -1142,23 +1228,28 @@ impl PastaNetwork {
         shape.tap = String::new();
         // A pooled namespace's TAP is attached, whatever this VM would build for itself.
         shape.tap_attached = true;
+        let mut hash = sha2::Sha256::new();
+        hash.update(serde_json::to_vec(&shape).expect("a shape is plain data"));
+        // Who the holder's user namespace maps: a namespace a root pool built for one sudo
+        // invoker does not map another's uid, and that clone's VMM could not open what
+        // its own namespace would let it.
+        hash.update([0u8]);
+        hash.update(host.id_maps.as_bytes());
+        if self.tun {
+            // A TUN namespace runs no pasta, and its forwarder is the clone's own: nothing
+            // in it was made from pasta's command line or the host's resolver files.
+            return hex::encode(hash.finalize());
+        }
         let args = self.build_pasta_args(
             Path::new("/"),
             0,
             host.ipv6.as_deref(),
             nix::unistd::geteuid().is_root(),
         );
-        let mut hash = sha2::Sha256::new();
-        hash.update(serde_json::to_vec(&shape).expect("a shape is plain data"));
         for arg in &args {
             hash.update([0u8]);
             hash.update(arg.as_encoded_bytes());
         }
-        // Who the holder's user namespace maps: a namespace a root pool built for one sudo
-        // invoker does not map another's uid, and that clone's VMM could not open what
-        // its own namespace would let it.
-        hash.update([0u8]);
-        hash.update(host.id_maps.as_bytes());
         // The resolver file pasta read when it started.
         hash.update([0u8]);
         hash.update(host.resolv_conf.as_bytes());
@@ -1166,8 +1257,8 @@ impl PastaNetwork {
     }
 
     /// Whether this VM asks a pool for its namespace: its caller allowed it
-    /// ([`Self::with_pooling`]), and it is a restored VM with pasta and no published port.
-    /// A pooled pasta has no forwards, and a cold boot keeps its own namespace.
+    /// ([`Self::with_pooling`]), and it is a restored VM with no published port, on either
+    /// stack. A pooled namespace has no forwards, and a cold boot keeps its own namespace.
     fn poolable(&self) -> bool {
         self.pooling && self.restore_mode && !self.isolated && self.port_mappings.is_empty()
     }
@@ -1240,18 +1331,34 @@ impl PastaNetwork {
     /// The links of this VM's namespace: its TAP and, unless isolated, pasta's TAP on `br0`,
     /// which holds 10.0.2.1/24 under the pinned [`NAMESPACE_MAC`]. An isolated namespace
     /// ([`Self::isolated`]) has no pasta TAP and the kernel's default MTU.
+    ///
+    /// With the TUN stack ([`Self::with_tun_stack`]) there is no pasta TAP: the bridge holds
+    /// 10.0.2.1 as a /32 and the TUN is the namespace's way out ([`super::netns_agent::TunShape`]).
     pub fn shape(&self) -> super::netns_agent::Shape {
         super::netns_agent::Shape {
             tap: self.tap_device.clone(),
-            pasta_tap: (!self.isolated).then(|| self.pasta_device.clone()),
+            pasta_tap: (!self.isolated && !self.tun).then(|| self.pasta_device.clone()),
             bridge: BRIDGE_DEVICE.to_string(),
             bridge_mac: namespace_mac(),
             bridge_address: NAMESPACE_IP
                 .parse()
                 .expect("NAMESPACE_IP is an IPv4 address"),
-            bridge_prefix: 24,
+            bridge_prefix: if self.tun { 32 } else { 24 },
             mtu: self.links_mtu(),
             tap_attached: self.attached_tap,
+            tun: self.tun.then(|| super::netns_agent::TunShape {
+                name: TUN_DEVICE_NAME.to_string(),
+                guest_v4: GUEST_IP.parse().expect("GUEST_IP is an IPv4 address"),
+                guest_v6: GUEST_IPV6.parse().expect("GUEST_IPV6 is an IPv6 address"),
+                bridge_v6: NAMESPACE_IPV6,
+                // The address the kernel would generate from the bridge's MAC, installed
+                // without duplicate detection as routed mode installs its own: the same in
+                // every namespace, so a clone's inherited neighbour entry for it stays right.
+                bridge_link_local: super::routed::link_local_from_mac(NAMESPACE_MAC)
+                    .and_then(|address| address.parse().ok())
+                    .expect("NAMESPACE_MAC has an EUI-64 link-local address"),
+                gateway_v6: GUEST_GATEWAY_V6,
+            }),
         }
     }
 
@@ -1270,37 +1377,18 @@ impl PastaNetwork {
             .build(&self.shape())
             .await
             .context("building the namespace's links")?;
-        let gate = self.restore_udp_gate_script();
-        if !gate.is_empty() {
-            let prefix = self.build_nsenter_prefix(holder_pid);
-            let output = Command::new(&prefix[0])
-                .args(&prefix[1..])
-                .args(["sh", "-c", &gate])
-                .output()
-                .await
-                .context("running tc to close the clone's UDP gate")?;
-            if !output.status.success() {
-                anyhow::bail!(
-                    "closing the clone's UDP gate on {} failed: {}",
-                    self.tap_device,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-        }
-        Ok(())
+        let prefix = self.build_nsenter_prefix(holder_pid);
+        let enter: Vec<&str> = prefix.iter().map(String::as_str).collect();
+        super::udp_gate::close(&enter, &self.tap_device, &self.gated_udp_ports()).await
     }
 
-    /// In restore mode, the shell lines that drop datagrams to the published UDP guest
-    /// ports on the clone's TAP until the restore is acknowledged
-    /// ([`super::udp_gate`]). Empty outside restore mode or without a UDP mapping.
-    fn restore_udp_gate_script(&self) -> String {
+    /// In restore mode, the published UDP guest ports that stay closed on the clone's TAP
+    /// until the restore is acknowledged ([`super::udp_gate`]). None outside restore mode.
+    fn gated_udp_ports(&self) -> Vec<u16> {
         if !self.restore_mode {
-            return String::new();
+            return Vec::new();
         }
-        super::udp_gate::close_script(
-            &self.tap_device,
-            &super::udp_gate::published_udp_guest_ports(&self.port_mappings),
-        )
+        super::udp_gate::published_udp_guest_ports(&self.port_mappings)
     }
 
     /// Build the nsenter prefix command for running processes in the namespace
@@ -1333,13 +1421,6 @@ impl PastaNetwork {
     /// ([`Self::remembered`]).
     fn detect_host_ipv6() -> Option<String> {
         Self::remembered(&HOST_IPV6, Self::probe_host_ipv6)
-    }
-
-    /// Probe the host's IPv6 address now unless this process already has its answer, and
-    /// fail when the probe does. For a process whose key and namespaces last for days (the
-    /// namespace pool): it must not start on "no address" because one probe failed.
-    pub fn host_ipv6_known() -> std::io::Result<()> {
-        Self::remembered_or_error(&HOST_IPV6, Self::probe_host_ipv6).map(drop)
     }
 
     /// `probe`'s answer, kept in `kept` once there is one. A probe that fails is logged
@@ -1726,7 +1807,7 @@ impl PastaNetwork {
             }
         }
 
-        let host_ipv6 = Self::detect_host_ipv6();
+        let host_ipv6 = self.host_ipv6();
 
         info!(
             namespace_pid = namespace_pid,
@@ -1958,6 +2039,156 @@ impl PastaNetwork {
         }
     }
 
+    /// With the TUN stack, bind the host side of every published port: a listener per TCP
+    /// mapping and a socket per UDP mapping, each on its HOSTIP or on the VM's loopback
+    /// address, or the one `handed` holds for that address. An IPv6 one takes IPv6 clients
+    /// only, as pasta's do, which is what `PortMapping::require_bindable` checks rootless
+    /// mappings against. Bound
+    /// at setup, before any VM starts, so a port another process holds fails the launch
+    /// as it does under pasta.
+    fn bind_publish(&mut self, handed: super::tcp_proxy::PortListeners) -> Result<()> {
+        let loopback = self.loopback_ip.as_deref().unwrap_or("127.0.0.1");
+        let tcp: Vec<PortMapping> = self
+            .port_mappings
+            .iter()
+            .filter(|mapping| mapping.proto == Protocol::Tcp)
+            .cloned()
+            .collect();
+        let mut listeners = super::tcp_proxy::bind_port_forwards_as(loopback, &tcp, handed, true)?;
+        self.udp_sockets =
+            super::udp_publish::bind_udp_forwards(loopback, &self.port_mappings, &mut listeners)?;
+        // What the torn-down VM handed over and no mapping took is closed here.
+        self.port_listeners = listeners.with_udp(Vec::new());
+        Ok(())
+    }
+
+    /// The guest address a published port is forwarded to: the guest's IPv6 address for a
+    /// mapping bound to an IPv6 address, as pasta targets it, and its IPv4 address
+    /// otherwise. The connection leaves the namespace's bridge, so the guest sees it come
+    /// from 10.0.2.1 or fd00::1.
+    fn publish_target(&self, mapping: &PortMapping) -> std::net::SocketAddr {
+        let loopback = self.loopback_ip.as_deref().unwrap_or("127.0.0.1");
+        let bound_v6 = mapping
+            .host_ip
+            .as_deref()
+            .unwrap_or(loopback)
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|address| address.to_ipv4_mapped().is_none());
+        let guest: IpAddr = if bound_v6 {
+            self.guest_ipv6.parse().expect("the guest's IPv6 address")
+        } else {
+            self.guest_ip.parse().expect("the guest's IPv4 address")
+        };
+        std::net::SocketAddr::new(guest, mapping.guest_port)
+    }
+
+    /// With the TUN stack, relay the published ports ([`Self::bind_publish`]) to the guest,
+    /// through sockets the namespace holder makes in the namespace: a TCP connection per
+    /// client connection, and a UDP flow per client address ([`super::udp_publish`]).
+    fn start_publish(&mut self, holder_pid: u32) -> Result<()> {
+        if self.port_mappings.is_empty() {
+            return Ok(());
+        }
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let tcp: Vec<PortMapping> = self
+            .port_mappings
+            .iter()
+            .filter(|mapping| mapping.proto == Protocol::Tcp)
+            .cloned()
+            .collect();
+        let tcp_agent = agent.clone();
+        let mut relays = super::tcp_proxy::start_port_forwards_with(
+            &self.port_listeners,
+            &tcp,
+            |mapping| self.publish_target(mapping),
+            self.publish_limit_per_source,
+            move |target: std::net::SocketAddr| {
+                let agent = tcp_agent.clone();
+                async move {
+                    let socket = agent.tcp_socket(&target.ip()).await?;
+                    socket
+                        .connect(target)
+                        .await
+                        .with_context(|| format!("connecting to the guest at {target}"))
+                }
+            },
+        )?;
+        relays.extend(super::udp_publish::start_udp_forwards_with(
+            &self.udp_sockets,
+            &self.port_mappings,
+            |mapping| self.publish_target(mapping),
+            move |target: std::net::SocketAddr| {
+                let agent = agent.clone();
+                async move { agent.udp_socket(&target.ip()).await }
+            },
+        )?);
+        self.publish_relays = relays;
+        info!(
+            vm_id = %self.vm_id,
+            mappings = self.port_mappings.len(),
+            "forwarding the published ports through the namespace holder's sockets"
+        );
+        Ok(())
+    }
+
+    /// Start the forwarder over the namespace's TUN, which the holder made in
+    /// [`Self::build_namespace`] and hands over as a copy.
+    async fn start_forwarder(&mut self, holder_pid: u32) -> Result<()> {
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let tun = agent
+            .tun()
+            .await
+            .context("getting the namespace's TUN from its holder")?;
+        // A leased namespace's forwarder holds the lease for as long as it runs.
+        let lease = self
+            .lease
+            .as_ref()
+            .map(crate::netpool::client::Lease::try_clone_connection)
+            .transpose()
+            .context("duplicating the lease's descriptor for the forwarder")?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.forwarder = Some(spawn_forwarder(tun, cancel.clone(), lease));
+        self.forwarder_cancel = Some(cancel);
+        info!(
+            holder_pid = holder_pid,
+            "TUN forwarder + bridge setup complete"
+        );
+        Ok(())
+    }
+
+    /// Stop the forwarder and wait for it, bounded: the task owns host sockets the guest's
+    /// flows were sent from, and a cleanup that returned Ok while it ran would leave them.
+    async fn stop_forwarder(&mut self) -> Result<()> {
+        if let Some(cancel) = self.forwarder_cancel.take() {
+            cancel.cancel();
+        }
+        let Some(mut forwarder) = self.forwarder.take() else {
+            return Ok(());
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut forwarder).await;
+        if waited.is_err() {
+            // The aborted task is dropped at its next await, and with it the TUN and the
+            // lease it holds; the handle resolves once that has happened. Its flows'
+            // receive tasks are tasks of their own: each keeps its host socket until its
+            // next datagram, whose handover to the gone forwarder fails and ends it.
+            forwarder.abort();
+            let _ = forwarder.await;
+        }
+        match waited {
+            Ok(Ok(Ok(()))) => {
+                info!(vm_id = %self.vm_id, "TUN forwarder stopped");
+                Ok(())
+            }
+            Ok(Ok(Err(error))) => Err(error.context("the TUN forwarder failed")),
+            Ok(Err(error)) => Err(anyhow::anyhow!("the TUN forwarder's task ended: {error}")),
+            Err(_) => anyhow::bail!("the TUN forwarder did not stop within 5 s of its cancel"),
+        }
+    }
+
     /// Render the captured pasta stderr tail for error messages.
     fn stderr_tail_message(&self) -> String {
         self.stderr_tail.render("pasta")
@@ -2137,8 +2368,25 @@ fn port_forward_deadline_error(addr: &str, budget: std::time::Duration) -> anyho
 impl NetworkManager for PastaNetwork {
     async fn companion_exited(&mut self) -> std::io::Result<std::process::ExitStatus> {
         if let Some(lease) = &self.lease {
-            lease.ended().await;
-            return Err(std::io::Error::other(LEASE_ENDED));
+            // A leased TUN namespace's way out is this process's forwarder: its end is the
+            // companion's end too.
+            let Some(forwarder) = self.forwarder.as_mut() else {
+                lease.ended().await;
+                return Err(std::io::Error::other(LEASE_ENDED));
+            };
+            let outcome = tokio::select! {
+                () = lease.ended() => return Err(std::io::Error::other(LEASE_ENDED)),
+                outcome = forwarder => outcome,
+            };
+            self.forwarder = None;
+            return Err(std::io::Error::other(forwarder_ended(outcome)));
+        }
+        if let Some(forwarder) = self.forwarder.as_mut() {
+            // Awaiting the handle through a reference is cancel-safe: a select that drops
+            // this future leaves the task and its handle as they were.
+            let outcome = forwarder.await;
+            self.forwarder = None;
+            return Err(std::io::Error::other(forwarder_ended(outcome)));
         }
         let Some(child) = self.pasta_process.as_mut() else {
             return std::future::pending().await;
@@ -2167,7 +2415,7 @@ impl NetworkManager for PastaNetwork {
                     &self.stderr_tail,
                 )
             }
-            Err(error) if self.lease.is_some() => error.to_string(),
+            Err(error) if self.lease.is_some() || self.tun => error.to_string(),
             Err(error) => format!("pasta could not be watched: {error}"),
         }
     }
@@ -2182,7 +2430,13 @@ impl NetworkManager for PastaNetwork {
                 ..Default::default()
             });
         }
-        info!(vm_id = %self.vm_id, "setting up rootless networking with pasta (bridge mode)");
+        let handed = std::mem::take(&mut self.handed_listeners);
+        if self.tun {
+            info!(vm_id = %self.vm_id, "setting up rootless networking with fcvm's TUN forwarder (no pasta)");
+            self.bind_publish(handed)?;
+        } else {
+            info!(vm_id = %self.vm_id, "setting up rootless networking with pasta (bridge mode)");
+        }
 
         let mut tap_fd = None;
         // A namespace from the pool, when one serves this data directory and has a free
@@ -2235,7 +2489,7 @@ impl NetworkManager for PastaNetwork {
             Some(self.guest_ipv6.clone()),
             Some(GUEST_IPV6_GATEWAY.to_string()),
         );
-        let guest_ipv6_local_only = Self::detect_host_ipv6().is_none();
+        let guest_ipv6_local_only = self.host_ipv6().is_none();
 
         // Each scheme gets its own proxy; one without a variable uses the other's, as
         // the guest's single URL did before they could differ.
@@ -2272,15 +2526,21 @@ impl NetworkManager for PastaNetwork {
             https_proxy,
             namespace_name: None,
             guest_mtu: self.links_mtu(),
+            gateway_through_egress_proxy: Some(self.tun),
         })
     }
 
     async fn post_start(&mut self, holder_pid: u32) -> Result<()> {
         self.holder_pid = Some(holder_pid);
         if let Some(lease) = &self.lease {
-            // The pool built the namespace and runs its pasta. What this process needs is
+            // The pool built the namespace, and runs its pasta. What this process needs is
             // its channel to the holder, where every other user of a holder looks for it.
             super::netns_agent::register(holder_pid, lease.agent.clone());
+            if self.tun {
+                // A TUN namespace's way out is a forwarder, which the clone runs for its
+                // own guest as an unpooled clone does: the pool runs none.
+                return self.start_forwarder(holder_pid).await;
+            }
             info!(holder_pid = holder_pid, "pasta + bridge setup complete");
             return Ok(());
         }
@@ -2288,6 +2548,10 @@ impl NetworkManager for PastaNetwork {
             // An isolated namespace is its links, which the holder has built
             // (`build_namespace`); there is no pasta to start.
             return Ok(());
+        }
+        if self.tun {
+            self.start_forwarder(holder_pid).await?;
+            return self.start_publish(holder_pid);
         }
 
         info!(
@@ -2363,6 +2627,9 @@ impl NetworkManager for PastaNetwork {
     }
 
     fn start_kill_processes(&mut self) {
+        if let Some(cancel) = &self.forwarder_cancel {
+            cancel.cancel();
+        }
         if let Some(process) = self.pasta_process.as_mut() {
             if let Err(e) = process.start_kill() {
                 warn!(vm_id = %self.vm_id, error = %e, "failed to signal pasta");
@@ -2372,11 +2639,22 @@ impl NetworkManager for PastaNetwork {
 
     async fn cleanup(&mut self) -> Result<()> {
         if let Some(lease) = self.lease.take() {
+            // The forwarder reads the namespace's TUN, so it stops before the namespace is
+            // given back: a forwarder that outlived the lease would read the next guest's
+            // packets.
+            let stopped = self.stop_forwarder().await;
             // Giving the namespace back is closing the lease. The pool resets it once the
             // VMM, which holds the lease too, is gone.
             super::netns_agent::forget(lease.grant.holder_pid);
             info!(vm_id = %self.vm_id, slot = lease.grant.slot, "returned the pooled namespace");
-            return Ok(());
+            drop(lease);
+            return stopped;
+        }
+        if self.tun {
+            super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
+            self.port_listeners = Default::default();
+            self.udp_sockets.clear();
+            return self.stop_forwarder().await;
         }
         info!(vm_id = %self.vm_id, "cleaning up pasta resources");
         let mut errors = Vec::new();
@@ -2438,8 +2716,12 @@ impl NetworkManager for PastaNetwork {
         &self.tap_device
     }
 
+    fn take_port_listeners(&mut self) -> super::tcp_proxy::PortListeners {
+        std::mem::take(&mut self.port_listeners).with_udp(std::mem::take(&mut self.udp_sockets))
+    }
+
     async fn open_restore_udp_gate(&mut self) -> Result<()> {
-        if self.restore_udp_gate_script().is_empty() {
+        if self.gated_udp_ports().is_empty() {
             return Ok(());
         }
         let holder_pid = self
@@ -2509,7 +2791,13 @@ impl NetworkManager for PastaNetwork {
         };
 
         let deadline = tokio::time::Instant::now() + GUEST_ANSWER_DEADLINE;
-        let mut probe = NsenterGuestProbe::new(self.build_nsenter_prefix(holder_pid));
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let mut probe = NamespaceGuestProbe {
+            agent,
+            nsenter_prefix: self.build_nsenter_prefix(holder_pid),
+        };
 
         if let Err(error) = wait_for_guest_to_answer(&mut probe, probe_port, deadline).await {
             // The namespace is about to be torn down, taking every piece of
@@ -3094,70 +3382,61 @@ mod tests {
         );
     }
 
-    /// End to end: the readiness ERROR must carry the probe's exit status.
+    /// End to end: the readiness ERROR must say why the probe got no answer.
     ///
-    /// The pure describer tests above cannot see whether answers_tcp actually
-    /// uses it, and the failure a reader gets is the error string, not the
-    /// TcpAnswer. This drives the real readiness loop with a guest that is
-    /// silent behind a resolved neighbour — the captured shape — and requires
-    /// the exit status to survive into the message. Before this change the
-    /// same path produced "probe: (silence)".
+    /// The tests of `tcp_answer` cannot see whether the readiness loop carries its detail,
+    /// and the failure a reader gets is the error string. This drives the real loop with a
+    /// guest that is silent behind a resolved neighbour, the shape once captured as
+    /// "probe: (silence)".
     #[tokio::test(start_paused = true)]
-    async fn the_readiness_error_carries_the_probe_exit_status() {
+    async fn the_readiness_error_says_why_the_probe_got_no_answer() {
         let mut guest = ScriptedGuest::silent_behind_resolved_neighbor();
         let error = wait_for_guest_to_answer(&mut guest, PROBE_PORT, paused_deadline())
             .await
             .expect_err("a silent guest must fail readiness");
         let text = format!("{error:#}");
-        assert!(text.contains("exit=124"), "{text}");
-        assert!(text.contains("no SYN-ACK or RST"), "{text}");
-        assert!(
-            !text.contains("(silence)"),
-            "the blank detail is gone: {text}"
-        );
+        assert!(text.contains("no SYN-ACK or RST observed"), "{text}");
+        assert!(!text.contains("(silence)"), "the detail is blank: {text}");
     }
 
-    /// A silent probe must name its exit status, because `timeout` kills the
-    /// probing bash mid-connect and stderr comes back EMPTY.
-    ///
-    /// RED before this change: the detail was the raw stderr, so a guest that
-    /// never answered and a prober that printed nothing both produced `""`,
-    /// and the readiness error said `probe: (silence)` either way. That is the
-    /// distinction the whole diagnosis turns on.
+    const WAITED: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn connect_error(errno: i32) -> Option<Result<()>> {
+        Some(Err(std::io::Error::from_raw_os_error(errno).into()))
+    }
+
     #[test]
-    fn a_silent_probe_reports_its_exit_status_not_an_empty_string() {
-        let detail = describe_silent_probe(Some(124), "");
-        assert!(detail.contains("exit=124"), "{detail}");
-        assert!(detail.contains("no SYN-ACK or RST"), "{detail}");
-        assert!(!detail.is_empty());
+    fn a_connection_and_a_refusal_are_answers() {
+        assert!(tcp_answer(Some(Ok(())), WAITED).answered);
+        assert!(tcp_answer(connect_error(libc::ECONNREFUSED), WAITED).answered);
     }
 
-    /// Exit 124 says only what was OBSERVED. A dropped SYN, a guest firewall
-    /// DROP and a lost reply are all consistent with it, so the wording must
-    /// not assert the guest never received the packet (review finding).
+    /// A dropped SYN, a guest firewall DROP and a lost reply are all consistent with running
+    /// out of time, so the wording must not say where the packet was lost.
     #[test]
     fn the_timeout_wording_claims_only_what_was_observed() {
-        let detail = describe_silent_probe(Some(124), "");
+        let answer = tcp_answer(None, WAITED);
+        assert!(!answer.answered);
+        assert_eq!(answer.detail, "no SYN-ACK or RST observed in 500ms");
+    }
+
+    /// A connect that failed for another reason is not the guest's silence, and says so.
+    #[test]
+    fn another_failure_is_no_answer_and_names_itself() {
+        let answer = tcp_answer(connect_error(libc::EHOSTUNREACH), WAITED);
+        assert!(!answer.answered);
         assert!(
-            !detail.contains("never replied") && !detail.contains("never received"),
-            "must not infer where the packet was lost: {detail}"
+            answer.detail.contains("No route to host"),
+            "{}",
+            answer.detail
         );
-    }
-
-    /// A prober that failed for its own reasons is not the guest's silence.
-    #[test]
-    fn a_prober_error_is_distinguishable_from_guest_silence() {
-        let detail = describe_silent_probe(Some(127), "bash: line 1: nsenter: not found");
-        assert!(detail.contains("exit=127"), "{detail}");
-        assert!(detail.contains("probe error"), "{detail}");
-        assert!(detail.contains("nsenter: not found"), "{detail}");
-    }
-
-    /// A probe killed by a signal has no exit code; it still must not be blank.
-    #[test]
-    fn a_signalled_probe_still_reports_something() {
-        let detail = describe_silent_probe(None, "");
-        assert!(detail.contains("signal"), "{detail}");
+        let answer = tcp_answer(Some(Err(anyhow::anyhow!("the agent is gone"))), WAITED);
+        assert!(!answer.answered);
+        assert!(
+            answer.detail.contains("the agent is gone"),
+            "{}",
+            answer.detail
+        );
     }
 
     use crate::test_child::{spawn_sleep, Pinned, TestChild};
@@ -3635,8 +3914,113 @@ mod tests {
                 "aa"
             ))
         );
-        // In one process the two public forms agree while the host does not change.
-        assert_eq!(Some(network.pool_key()), network.pool_key_now());
+        // A network given the host's address as probed now keys as one that uses this
+        // process's first answer, while the host does not change.
+        let probed = PastaNetwork::host_ipv6_now().expect("probing the host's IPv6 address");
+        assert_eq!(
+            network.pool_key(),
+            default_clone().with_host_ipv6(probed).pool_key()
+        );
+    }
+
+    /// A leased namespace's forwarder holds its lease for as long as it runs, and only that
+    /// long. Its handle dropped, as when its network is dropped without a cleanup, the
+    /// forwarder runs on and the pool's end of the lease sees no close, so the pool cannot
+    /// lend the namespace to another clone while the forwarder reads its TUN; once it
+    /// stops, the lease is closed. A socket pair stands in for the TUN.
+    #[tokio::test]
+    async fn a_leased_forwarder_holds_its_lease_while_it_runs() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let closed = |pools_end: &UnixStream| {
+            let mut ready = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(pools_end),
+                events: libc::POLLIN | libc::POLLRDHUP,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, and a timeout of zero: the call returns at once.
+            assert!(unsafe { libc::poll(&mut ready, 1, 0) } >= 0);
+            ready.revents & (libc::POLLHUP | libc::POLLRDHUP) != 0
+        };
+        let (tun, _guest_side) = UnixDatagram::pair().unwrap();
+        let (lease, pools_end) = UnixStream::pair().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let forwarder = spawn_forwarder(tun.into(), cancel.clone(), Some(lease.into()));
+        drop(forwarder);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !closed(&pools_end),
+            "the lease ended while its forwarder ran"
+        );
+        cancel.cancel();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !closed(&pools_end) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the forwarder stopped and kept its lease"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The forwarder of a namespace lent by the pool is given its lease
+    /// (`a_leased_forwarder_holds_its_lease_while_it_runs` shows what that buys).
+    #[test]
+    fn the_forwarder_of_a_leased_namespace_is_given_its_lease() {
+        let source = include_str!("pasta.rs");
+        let body = &source[source.find("    async fn start_forwarder(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let cloned = body
+            .find("Lease::try_clone_connection")
+            .expect("the lease is not duplicated");
+        let spawned = body
+            .find("spawn_forwarder(tun, cancel.clone(), lease)")
+            .expect("the forwarder is not spawned with the lease");
+        assert!(cloned < spawned, "{body}");
+    }
+
+    /// A clone in a pooled TUN namespace stops its forwarder before it gives the namespace
+    /// back: the forwarder reads the namespace's TUN, and one that outlived the lease would
+    /// read the next guest's packets.
+    #[test]
+    fn a_leased_tun_forwarder_stops_before_the_lease_is_returned() {
+        let source = include_str!("pasta.rs");
+        let body = &source[source.find("    async fn cleanup(&mut self)").unwrap()..];
+        let leased = &body[..body.find("        if self.tun {").unwrap()];
+        let stop = leased
+            .find("self.stop_forwarder().await")
+            .expect("the lease branch stops no forwarder");
+        let forget = leased.find("netns_agent::forget(").unwrap();
+        let returned = leased
+            .find("drop(lease);")
+            .expect("the lease is not given back in the branch");
+        assert!(stop < forget && forget < returned, "{leased}");
+    }
+
+    /// A TUN namespace's key holds who the holder maps and not pasta's inputs: no pasta
+    /// runs in it, so a change of the host's address or resolvers leaves its pool usable.
+    #[test]
+    fn a_tun_key_holds_the_id_maps_and_not_pastas_inputs() {
+        let host = |id_maps: &str, ipv6: Option<&str>, resolv_conf: &str| PoolHost {
+            ipv6: ipv6.map(str::to_string),
+            id_maps: id_maps.to_string(),
+            resolv_conf: resolv_conf.to_string(),
+        };
+        let network = default_clone().with_tun_stack();
+        let key = |host: &PoolHost| network.pool_key_of(host);
+        let base = host("uid=0 gid=0 invoker=1000:1000", None, "aa");
+        assert_eq!(
+            key(&base),
+            key(&host(
+                "uid=0 gid=0 invoker=1000:1000",
+                Some("2001:db8::1"),
+                "bb"
+            ))
+        );
+        assert_ne!(
+            key(&base),
+            key(&host("uid=0 gid=0 invoker=1001:1001", None, "aa"))
+        );
+        assert_ne!(key(&base), default_clone().pool_key_of(&base));
     }
 
     /// A clone whose pasta would be started differently does not match: here one that
@@ -3735,23 +4119,20 @@ mod tests {
         async fn answers_tcp(
             &mut self,
             _port: u16,
-            _budget: std::time::Duration,
+            budget: std::time::Duration,
         ) -> Result<TcpAnswer> {
             self.probes += 1;
             if let Some(answered) = self.answers.pop_front() {
                 self.last_answer = answered;
             }
             Ok(TcpAnswer {
-                // The captured failure logged nothing on stderr: the probe simply
-                // timed out waiting for an answer, it did not fail to run. The
-                // real prober turns that empty stderr into an exit-status
-                // description, so the scripted one uses the same function
-                // rather than a hand-written string that could drift from it.
+                // The captured failure ran out of time. The scripted probe describes it
+                // with the real one's function, so the two cannot drift apart.
                 answered: self.last_answer,
                 detail: if self.last_answer {
                     String::new()
                 } else {
-                    describe_silent_probe(Some(124), "")
+                    tcp_answer(None, budget).detail
                 },
             })
         }
@@ -4411,8 +4792,172 @@ mod tests {
                 bridge_prefix: 24,
                 mtu: Some(GUEST_MTU),
                 tap_attached: false,
+                tun: None,
             }
         );
+    }
+
+    /// With the TUN stack the namespace has no pasta TAP: the bridge holds 10.0.2.1 as a /32
+    /// so that the gateways route to the TUN, and the TUN shape names the guest's and the
+    /// gateway's addresses pasta would have given it.
+    #[test]
+    fn the_tun_stack_shape_has_no_pasta_tap_and_routes_out_through_the_tun() {
+        let net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+            .with_tun_stack();
+        let shape = net.shape();
+        assert_eq!(shape.pasta_tap, None);
+        assert_eq!(shape.bridge_prefix, 32);
+        assert_eq!(shape.mtu, Some(GUEST_MTU));
+        assert_eq!(shape.bridge_mac, [0x02, 0xfc, 0x00, 0x00, 0x02, 0x01]);
+        assert_eq!(
+            shape.tun,
+            Some(crate::network::netns_agent::TunShape {
+                name: "tun0".to_string(),
+                guest_v4: "10.0.2.100".parse().unwrap(),
+                guest_v6: "fd00::100".parse().unwrap(),
+                bridge_v6: "fd00::1".parse().unwrap(),
+                bridge_link_local: "fe80::fc:ff:fe00:201".parse().unwrap(),
+                gateway_v6: "fd00::2".parse().unwrap(),
+            })
+        );
+    }
+
+    /// The gateway constants the egress proxy and the TUN forwarder map to host loopback
+    /// are the addresses the guest is given.
+    #[test]
+    fn the_gateway_addresses_agree_with_the_guest_configuration() {
+        assert_eq!(GUEST_GATEWAY_V4.to_string(), GUEST_GATEWAY);
+        assert_eq!(GUEST_GATEWAY_V6.to_string(), GUEST_IPV6_GATEWAY);
+    }
+
+    /// A restored clone with no published port may ask a pool for its namespace under
+    /// either stack; one with a published port, a cold boot and an isolated namespace never
+    /// do.
+    #[test]
+    fn a_restored_clone_without_published_ports_may_pool_on_either_stack() {
+        let net = || {
+            PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+                .with_restore_mode()
+                .with_pooling(true)
+        };
+        assert!(net().poolable());
+        assert!(net().with_tun_stack().poolable());
+        let published = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![PortMapping::parse("8080:80").unwrap()],
+        )
+        .with_restore_mode()
+        .with_pooling(true)
+        .with_tun_stack();
+        assert!(!published.poolable());
+        let cold = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+            .with_pooling(true)
+            .with_tun_stack();
+        assert!(!cold.poolable());
+    }
+
+    /// With the TUN stack fcvm forwards the published ports itself, so setup binds a
+    /// listener per TCP mapping and a socket per UDP mapping on its host address, and a
+    /// restore in this process can take the TCP listeners over.
+    #[tokio::test]
+    async fn the_tun_stack_binds_its_published_ports_at_setup() {
+        let mappings = vec![
+            PortMapping::parse("127.0.0.1:0:80").unwrap(),
+            PortMapping::parse("127.0.0.1:0:53/udp").unwrap(),
+        ];
+        let mut net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), mappings)
+            .with_tun_stack();
+        net.setup().await.unwrap();
+        let tcp = net.port_listeners[0].local_addr().unwrap();
+        assert_eq!(tcp.ip().to_string(), "127.0.0.1");
+        assert_ne!(tcp.port(), 0);
+        assert_eq!(net.udp_sockets.len(), 1);
+        assert_eq!(
+            net.udp_sockets[0].local_addr().unwrap().ip().to_string(),
+            "127.0.0.1"
+        );
+        let taken = net.take_port_listeners();
+        assert_eq!(taken[0].local_addr().unwrap(), tcp);
+        net.cleanup().await.unwrap();
+    }
+
+    /// A TUN-stack VM torn down and restored in one process hands its TCP listeners and UDP
+    /// sockets to the restore, which uses them instead of binding again: the ports stay
+    /// held in between, and a second bind of a held address would fail.
+    #[tokio::test]
+    async fn the_tun_stack_publishes_on_handed_over_sockets() {
+        let mut first = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse("127.0.0.1:0:80").unwrap(),
+                PortMapping::parse("127.0.0.1:0:53/udp").unwrap(),
+            ],
+        )
+        .with_tun_stack();
+        first.setup().await.unwrap();
+        let tcp = first.port_listeners[0].local_addr().unwrap();
+        let udp = first.udp_sockets[0].local_addr().unwrap();
+        let mut handed = first.take_port_listeners();
+        first.cleanup().await.unwrap();
+        assert!(
+            handed.take_udp(udp).is_some(),
+            "the UDP socket was not handed over"
+        );
+        let handed = handed.with_udp(vec![std::net::UdpSocket::bind(udp).unwrap()]);
+        let mut restore = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse(&format!("127.0.0.1:{}:80", tcp.port())).unwrap(),
+                PortMapping::parse(&format!("127.0.0.1:{}:53/udp", udp.port())).unwrap(),
+            ],
+        )
+        .with_tun_stack()
+        .with_port_listeners(handed);
+        restore
+            .setup()
+            .await
+            .expect("setup publishes on the handed-over sockets");
+        assert_eq!(restore.port_listeners[0].local_addr().unwrap(), tcp);
+        assert_eq!(restore.udp_sockets[0].local_addr().unwrap(), udp);
+        restore.cleanup().await.unwrap();
+    }
+
+    /// Under the TUN stack a mapping on `[::]` takes IPv6 clients only, as pasta's does, so
+    /// it and a mapping on an IPv4 address with the same host port bind together, which is
+    /// what `PortMapping::require_bindable` lets through for rootless networking.
+    #[tokio::test]
+    async fn a_tun_stack_ipv6_wildcard_mapping_leaves_the_ipv4_port_free() {
+        let mut wildcard = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse("[::]:0:80").unwrap(),
+                PortMapping::parse("[::]:0:53/udp").unwrap(),
+            ],
+        )
+        .with_tun_stack();
+        wildcard.setup().await.unwrap();
+        let tcp = wildcard.port_listeners[0].local_addr().unwrap().port();
+        let udp = wildcard.udp_sockets[0].local_addr().unwrap().port();
+        let mappings = vec![
+            PortMapping::parse(&format!("127.0.0.1:{tcp}:81")).unwrap(),
+            PortMapping::parse(&format!("127.0.0.1:{udp}:54/udp")).unwrap(),
+        ];
+        PortMapping::require_bindable(
+            &[wildcard.port_mappings.clone(), mappings.clone()].concat(),
+            crate::firecracker::FcNetworkMode::Rootless,
+        )
+        .expect("rootless networking's check lets the pair through");
+        let mut ipv4 = PastaNetwork::new("vm-test456".to_string(), "tap-fc".to_string(), mappings)
+            .with_tun_stack();
+        ipv4.setup()
+            .await
+            .expect("the IPv4 port is free beside the [::] mapping");
+        ipv4.cleanup().await.unwrap();
+        wildcard.cleanup().await.unwrap();
     }
 
     /// An isolated namespace (a raw VM) has the VM's TAP on the bridge with the pinned MAC
@@ -4459,6 +5004,26 @@ mod tests {
         let mut net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![]);
         assert_eq!(net.setup().await.unwrap().guest_mtu, Some(GUEST_MTU));
         assert_eq!(net.shape().mtu, Some(GUEST_MTU));
+    }
+
+    /// The guest routes gateway TCP through the egress proxy with the TUN stack, which has
+    /// no pasta to carry it, and through pasta with pasta.
+    #[tokio::test]
+    async fn only_the_tun_stack_routes_gateway_tcp_through_the_egress_proxy() {
+        let net = || PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![]);
+        assert_eq!(
+            net().setup().await.unwrap().gateway_through_egress_proxy,
+            Some(false)
+        );
+        assert_eq!(
+            net()
+                .with_tun_stack()
+                .setup()
+                .await
+                .unwrap()
+                .gateway_through_egress_proxy,
+            Some(true)
+        );
     }
 
     /// The host address pasta sends IPv6 from is the first global one that is not unique
@@ -4950,22 +5515,326 @@ mod tests {
             assert!(answered.is_empty(), "{}", answered.join("\n\n"));
         }
 
-        /// A loopback address and a port on it that nothing listens on, for one test.
-        fn free_loopback_port() -> (String, u16) {
-            let address = format!("127.88.{}.7", std::process::id() % 250 + 1);
-            let port = std::net::TcpListener::bind((address.as_str(), 0))
-                .expect("binding a loopback port")
-                .local_addr()
-                .unwrap()
-                .port();
-            (address, port)
+        /// A traced child in its own process group, guarded so unwinding or normal exit
+        /// kills and reaps the whole group and `PTRACE_O_EXITKILL` + `PR_SET_PDEATHSIG`
+        /// terminate the tracee if the tracer dies without unwinding.
+        struct TracedProcessGroup {
+            child: std::process::Child,
+            pgid: libc::pid_t,
+        }
+
+        impl TracedProcessGroup {
+            fn pid(&self) -> libc::pid_t {
+                self.pgid
+            }
+        }
+
+        impl Drop for TracedProcessGroup {
+            fn drop(&mut self) {
+                // SAFETY: `-self.pgid` is the process group created in `pre_exec`.
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                    let mut reap_status: libc::c_int = 0;
+                    while libc::waitpid(-self.pgid, &mut reap_status, libc::__WALL) > 0 {}
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn spawn_scratch_namespace_holder() -> crate::test_child::TestChild<std::process::Child> {
+            use std::io::{BufRead, BufReader};
+
+            let mut cmd = Command::new("unshare");
+            cmd.args(["-U", "-n", "sh", "-c", "echo ready; exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            crate::test_child::die_with_the_spawning_thread(&mut cmd);
+            let mut holder = crate::test_child::TestChild::new(
+                cmd.spawn().expect("spawning scratch namespace holder"),
+            );
+            {
+                let stdout = holder.stdout.take().expect("holder stdout");
+                let mut line = String::new();
+                let n = BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("waiting for namespace holder readiness");
+                assert!(
+                    n > 0 && line.trim() == "ready",
+                    "scratch namespace holder did not become ready (got {line:?})"
+                );
+            }
+            holder
+        }
+
+        fn spawn_traced_child(mut cmd: Command) -> TracedProcessGroup {
+            use std::os::unix::process::CommandExt;
+
+            let test_process = std::process::id() as libc::pid_t;
+            // SAFETY: only async-signal-safe calls before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != test_process {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().expect("spawning traced child");
+            let pgid = child.id() as libc::pid_t;
+            let guard = TracedProcessGroup { child, pgid };
+
+            // Wait for the initial execve SIGTRAP stop and arm clone/vfork tracing plus
+            // EXITKILL so the kernel kills the tracee if the tracer dies without unwinding.
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pgid` is our traced child.
+            let waited = unsafe { libc::waitpid(pgid, &mut status, 0) };
+            assert_eq!(waited, pgid, "waiting for traced child exec stop");
+            assert!(
+                libc::WIFSTOPPED(status),
+                "traced child did not stop on exec"
+            );
+            let opts = (libc::PTRACE_O_TRACEVFORK
+                | libc::PTRACE_O_TRACECLONE
+                | libc::PTRACE_O_TRACEFORK
+                | libc::PTRACE_O_EXITKILL) as libc::c_long;
+            // SAFETY: `pgid` is stopped under ptrace.
+            unsafe {
+                assert_eq!(
+                    libc::ptrace(libc::PTRACE_SETOPTIONS, pgid, 0, opts),
+                    0,
+                    "PTRACE_SETOPTIONS failed"
+                );
+                assert_eq!(libc::ptrace(libc::PTRACE_CONT, pgid, 0, 0), 0);
+            }
+            guard
+        }
+
+        /// Count how many `clone`/`vfork`/`fork` calls `pasta_bin` makes after it has
+        /// finished startup (written its PID file plus 300 ms settle) over `observe` when
+        /// invoked with `-t none -u none -T none -U none`. Uses `PTRACE_O_TRACEVFORK |
+        /// PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_EXITKILL` scoped to pasta's
+        /// own process group so it is arch-independent and never interferes with sibling
+        /// tests.
+        fn count_periodic_pasta_clones(pasta_bin: &Path, observe: Duration) -> usize {
+            let dir = tempfile::tempdir().expect("tempdir for pasta pid file");
+            let pid_file = dir.path().join("pasta.pid");
+            let stderr_file = dir.path().join("pasta.stderr");
+            let stderr_writer =
+                std::fs::File::create(&stderr_file).expect("creating pasta stderr log");
+
+            let holder = spawn_scratch_namespace_holder();
+            let holder_pid = holder.id();
+
+            let network = PastaNetwork::new("no-fwd".into(), "tap0".into(), vec![]);
+            let args = network.build_pasta_args(
+                &pid_file,
+                holder_pid,
+                None,
+                nix::unistd::geteuid().is_root(),
+            );
+            let mut cmd = Command::new(pasta_bin);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_writer));
+            let pasta = spawn_traced_child(cmd);
+            let pasta_pid = pasta.pid();
+
+            let startup_deadline = Instant::now() + Duration::from_secs(10);
+            let mut ready_at: Option<Instant> = None;
+            let mut periodic_clones = 0usize;
+            let mut early_exit: Option<libc::c_int> = None;
+            let mut status: libc::c_int = 0;
+            loop {
+                if ready_at.is_none()
+                    && std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    ready_at = Some(Instant::now());
+                }
+                if let Some(t) = ready_at {
+                    if t.elapsed() >= observe + Duration::from_millis(300) {
+                        break;
+                    }
+                } else if Instant::now() >= startup_deadline {
+                    break;
+                }
+
+                // Wait only on pasta's own process group (`-pasta_pid`).
+                // SAFETY: waits non-blockingly on our traced child's process group.
+                let p =
+                    unsafe { libc::waitpid(-pasta_pid, &mut status, libc::__WALL | libc::WNOHANG) };
+                if p > 0 {
+                    if libc::WIFSTOPPED(status) {
+                        let sig = libc::WSTOPSIG(status);
+                        let event = (status >> 16) & 0xff;
+                        if p == pasta_pid
+                            && sig == libc::SIGTRAP
+                            && matches!(
+                                event,
+                                libc::PTRACE_EVENT_VFORK
+                                    | libc::PTRACE_EVENT_CLONE
+                                    | libc::PTRACE_EVENT_FORK
+                            )
+                            && ready_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+                        {
+                            periodic_clones += 1;
+                        }
+                        let deliver =
+                            if sig == libc::SIGTRAP || (p != pasta_pid && sig == libc::SIGSTOP) {
+                                0
+                            } else {
+                                sig
+                            };
+                        // SAFETY: `p` is currently stopped under ptrace.
+                        unsafe {
+                            libc::ptrace(libc::PTRACE_CONT, p, 0, deliver as libc::c_long);
+                        }
+                    } else if p == pasta_pid {
+                        early_exit = Some(status);
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            drop(pasta);
+            drop(holder);
+
+            if let Some(st) = early_exit {
+                let stderr = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!(
+                    "traced pasta exited before the observation window finished (status={st:#x}): {stderr}"
+                );
+            }
+            if ready_at.is_none() {
+                let stderr = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!("traced pasta did not write its PID file within 10 s: {stderr}");
+            }
+            periodic_clones
+        }
+
+        /// Both subprocesses spawned by `count_periodic_pasta_clones` must die automatically
+        /// if the spawning thread disappears without unwinding (e.g. nextest timeout kill),
+        /// and on RAII guard drop.
+        #[test]
+        fn traced_pasta_helpers_die_when_spawning_thread_exits() {
+            // 1. Holder dies when its spawning thread exits without running Drop.
+            let holder_pinned = std::thread::spawn(|| {
+                let holder = spawn_scratch_namespace_holder();
+                let pinned = crate::test_child::Pinned::new(holder.id());
+                std::mem::forget(holder);
+                pinned
+            })
+            .join()
+            .unwrap();
+            let holder_died = holder_pinned.terminated_within(Duration::from_secs(2));
+            if !holder_died {
+                holder_pinned.kill();
+            }
+            let _ = holder_pinned.reap();
+            assert!(
+                holder_died,
+                "scratch namespace holder (pid {}) survived its spawning thread",
+                holder_pinned.pid()
+            );
+
+            // 2. Traced child dies when its tracer thread exits without running Drop.
+            let traced_pinned = std::thread::spawn(|| {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let traced = spawn_traced_child(cmd);
+                let pinned = crate::test_child::Pinned::new(traced.pid() as u32);
+                std::mem::forget(traced);
+                pinned
+            })
+            .join()
+            .unwrap();
+            let traced_died = traced_pinned.terminated_within(Duration::from_secs(2));
+            if !traced_died {
+                traced_pinned.kill();
+            }
+            let _ = traced_pinned.reap();
+            assert!(
+                traced_died,
+                "traced child (pid {}) survived its tracer thread",
+                traced_pinned.pid()
+            );
+
+            // 3. Dropping TracedProcessGroup (e.g. panic unwind) kills and reaps immediately.
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let traced = spawn_traced_child(cmd);
+            let pinned = crate::test_child::Pinned::new(traced.pid() as u32);
+            drop(traced);
+            assert!(
+                !pinned.is_present(),
+                "traced child (pid {}) still present after TracedProcessGroup drop",
+                pinned.pid()
+            );
+        }
+
+        /// With `-t none -u none -T none -U none`, an idle pasta must not spawn periodic
+        /// `NS_CALL` children every second (`fwd_scan_ports_timer` -> `fwd_listen_sync`).
+        /// Without `scripts/passt-skip-empty-fwd-sync.patch`, every pooled pasta called
+        /// `clone(CLONE_VFORK)` + `waitid()` every second (26.1 CPU-ms/start at 700/s on
+        /// 192 cores).
+        #[test]
+        fn pasta_with_no_forwarding_rules_spawns_no_periodic_children() {
+            let (config, _, _) =
+                crate::setup::rootfs::load_config(None).expect("loading the fcvm config");
+            let tree: toml::Value = toml::from_str(include_str!("../../rootfs-config.toml"))
+                .expect("parsing this tree's rootfs-config.toml");
+            let pinned = |key: &str| tree["pasta"][key].as_str().expect("the [pasta] pin");
+            assert_eq!(
+                config.pasta.as_ref().map(|pasta| (
+                    pasta.repo.as_str(),
+                    pasta.commit.as_str(),
+                    pasta.archive_sha256.as_str()
+                )),
+                Some((pinned("repo"), pinned("commit"), pinned("archive_sha256"))),
+                "BLOCKED: active fcvm config does not carry this tree's pasta archive pin"
+            );
+            let pasta_bin = crate::setup::get_pasta_for_config(config.pasta.as_ref())
+                .expect("resolving the pasta binary");
+            let clones = count_periodic_pasta_clones(&pasta_bin, Duration::from_millis(2600));
+            assert_eq!(
+                clones, 0,
+                "idle pasta with -t none -u none -T none -U none spawned {clones} periodic child(ren)"
+            );
+        }
+
+        /// A loopback address and a port on it, TCP and UDP, that only pasta can bind while
+        /// the test holds what comes with them.
+        fn free_loopback_port() -> (crate::test_ports::Held, String, u16) {
+            let (held, address) = crate::test_ports::reserved_port();
+            (held, address.ip().to_string(), address.port())
         }
 
         fn link_state(holder_pid: u32, name: &str) -> serde_json::Value {
             let output = Command::new("nsenter")
                 .args(["--preserve-credentials", "-U", "-n", "-t"])
                 .arg(holder_pid.to_string())
-                .args(["--", "ip", "-j", "-d", "link", "show", "dev", name])
+                .args(["--", "ip", "-j", "-d", "-s", "link", "show", "dev", name])
                 .output()
                 .expect("running ip in the holder's namespaces");
             assert!(
@@ -4997,13 +5866,19 @@ mod tests {
 
         impl Running {
             async fn start(
-                name: &str,
                 loopback: &str,
                 mappings: Vec<crate::network::PortMapping>,
             ) -> (Self, anyhow::Result<()>) {
-                let vm_id = format!("{name}-{}", std::process::id());
-                let runtime_dir = crate::paths::vm_runtime_dir(&vm_id);
-                std::fs::create_dir_all(&runtime_dir).expect("creating the runtime directory");
+                // A VM id of the real shape: its runtime directory is named by 16 digits of
+                // it, which must not be another test process's.
+                let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+                // Made as a start makes it: binding the store's runtime directory first, so
+                // its place gets its own mode and owner, not this process's umask.
+                let dirs = crate::paths::create_vm_runtime_dir(&vm_id)
+                    .await
+                    .expect("creating the VM's directories");
+                let _ = std::fs::remove_dir_all(&dirs.disk);
+                let runtime_dir = dirs.runtime;
                 let (holder, holder_pid) = crate::commands::common::spawn_namespace_holder()
                     .await
                     .expect("spawning the namespace holder");
@@ -5052,17 +5927,133 @@ mod tests {
             }
         }
 
+        /// The bridge sends frames of its own: ARP requests, IGMP and MLD reports. pasta
+        /// took the source of the latest frame for the guest's MAC address, so after one of
+        /// those it sent the guest's traffic to the bridge, until the guest sent something.
+        /// A guest that waits for a reply sends nothing.
+        ///
+        /// The guest here is a namespace on a port of the bridge. It connects to a listener
+        /// of the host and waits. Then the bridge asks for an address nobody has, and only
+        /// after that does the host send its reply.
+        ///
+        /// RED BEFORE THE FIX: "the guest got \"\" of the host's reply".
+        #[tokio::test]
+        async fn a_frame_of_the_bridge_does_not_take_the_guests_replies() {
+            use std::io::{Read, Write};
+            let (_held, loopback, _) = free_loopback_port();
+            let (running, started) = Running::start(&loopback, vec![]).await;
+            started.expect("starting pasta");
+            let bridge: Vec<String> = ["nsenter", "--preserve-credentials", "-U", "-n", "-t"]
+                .map(String::from)
+                .into_iter()
+                .chain([running.holder_pid.to_string(), "--".into()])
+                .collect();
+            let guest = Holder::start(&bridge);
+            let run = |enter: &[String], script: &str| {
+                let out = Command::new(&enter[0])
+                    .args(&enter[1..])
+                    .args(["sh", "-c", script])
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap_or_else(|e| panic!("running {script}: {e}"));
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert!(out.status.success(), "{script}: {} {said}", out.status);
+            };
+            // A new namespace starts with the host's ip_forward. With forwarding on, it routes
+            // what is sent to the bridge on to the guest, late, and hides the loss.
+            //
+            // Without IPv6 the guest sends no report of its own, which would show pasta its
+            // MAC address again.
+            run(
+                &bridge,
+                &format!(
+                    "echo 0 > /proc/sys/net/ipv4/ip_forward \
+                     && ip link add port type veth peer name eth0 \
+                     && ip link set eth0 netns {} \
+                     && ip link set port master br0 addrgenmode none up",
+                    guest.pid
+                ),
+            );
+            run(
+                &guest.enter,
+                &format!(
+                    "ip link set eth0 addrgenmode none up && ip addr add {GUEST_IP}/24 dev eth0"
+                ),
+            );
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listening");
+            listener.set_nonblocking(true).expect("nonblocking accept");
+            let port = listener.local_addr().unwrap().port();
+            let mut command = Command::new(&guest.enter[0]);
+            command
+                .args(&guest.enter[1..])
+                .args(["timeout", "5", "bash", "-c"])
+                .arg(format!(
+                    "exec 3<>/dev/tcp/{GUEST_GATEWAY}/{port}; echo ready >&3; head -n 1 <&3"
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            let mut waiting = spawn(&mut command);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut host = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) => assert!(Instant::now() < deadline, "no connection: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            host.set_nonblocking(false).expect("blocking reads");
+            host.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a read timeout");
+            let mut ready = [0u8; 6];
+            host.read_exact(&mut ready).expect("the guest's request");
+            assert_eq!(&ready, b"ready\n");
+
+            // The connection attempt is there for the ARP request it makes the bridge send.
+            // pasta has read it long before the attempt times out.
+            let sent = |link: &serde_json::Value| link["stats64"]["tx"]["packets"].as_u64();
+            let before = link_state(running.holder_pid, "br0");
+            run(
+                &bridge,
+                "timeout 0.5 bash -c 'exec 3<>/dev/tcp/10.0.2.77/9' 2> /dev/null; true",
+            );
+            let asked = link_state(running.holder_pid, "br0");
+            assert!(sent(&asked) > sent(&before), "the bridge sent no frame");
+
+            host.write_all(b"reply\n").expect("the host's reply");
+            let mut got = String::new();
+            waiting
+                .stdout
+                .take()
+                .expect("guest stdout")
+                .read_to_string(&mut got)
+                .expect("reading the guest's output");
+            let after = link_state(running.holder_pid, "br0");
+            let guest_mac = link_state(guest.pid, "eth0")["address"].clone();
+            running.stop().await;
+            let received = |link: &serde_json::Value| link["stats64"]["rx"]["packets"].clone();
+            assert_eq!(
+                got,
+                "reply\n",
+                "the guest got {got:?} of the host's reply. The guest is {guest_mac}. The \
+                 bridge is {}, and the frames sent to it went from {} to {}",
+                after["address"],
+                received(&asked),
+                received(&after)
+            );
+        }
+
         /// pasta attaches to the TAP the holder made for it, so the device is the same one
         /// before pasta, under it and after it: only its carrier follows pasta.
         #[tokio::test]
         async fn pasta_attaches_to_the_holders_tap_and_leaves_it_behind() {
             use crate::network::Protocol;
-            let (loopback, port) = free_loopback_port();
+            let (_held, loopback, port) = free_loopback_port();
             let mappings = vec![
                 mapping(port, 80, Protocol::Tcp),
                 mapping(port, 53, Protocol::Udp),
             ];
-            let (running, started) = Running::start("pasta-attach", &loopback, mappings).await;
+            let (running, started) = Running::start(&loopback, mappings).await;
             started.expect("starting pasta");
 
             let under = link_state(running.holder_pid, PASTA_DEVICE_NAME);

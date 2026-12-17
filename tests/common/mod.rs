@@ -1,7 +1,6 @@
 // Common test utilities for fcvm integration tests
 #![allow(dead_code)]
 
-use fs2::FileExt;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -26,6 +25,32 @@ pub const ALPINE_IMAGE: &str = "ecr-public.aws.com/docker/library/alpine:latest"
 pub const DIRECT_WGET: [&str; 5] = ["env", "http_proxy=http://127.0.0.1:9/", "wget", "-Y", "off"];
 
 /// [`DIRECT_WGET`] followed by `args`.
+/// A data directory for one test, `<base>/<tag><6 hex>`, short enough that a VM's deepest
+/// socket fits `sockaddr_un` when the runtime directory is in the data directory's own place
+/// (`<dir>/run/boot-<16>`, `fcvm::paths::check_socket_path_budget_under`, which a launch
+/// also runs). Checked here, so a fixture too deep for a lane's base (the container lane's is
+/// the longest) fails with that message rather than as a launch refused partway through the
+/// test.
+pub fn short_data_dir(base: &std::path::Path, tag: &str) -> PathBuf {
+    let dir = base.join(format!(
+        "{tag}{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    let runtime = fcvm::runtime_dir::RuntimeDir {
+        dir: dir
+            .join(fcvm::runtime_dir::STORE_PLACE)
+            .join("boot-0000000000000000"),
+        place: fcvm::runtime_dir::Place::Store,
+        followed: false,
+    };
+    if let Err(error) =
+        fcvm::paths::check_socket_path_budget_under(&runtime, "vm-00000000000000000000000000000000")
+    {
+        panic!("{error:#}");
+    }
+    dir
+}
+
 pub fn direct_wget<'a>(args: &[&'a str]) -> Vec<&'a str> {
     DIRECT_WGET
         .iter()
@@ -35,7 +60,7 @@ pub fn direct_wget<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Standard log directory for test logs
-const TEST_LOG_DIR: &str = "/tmp/fcvm-test-logs";
+pub const TEST_LOG_DIR: &str = "/tmp/fcvm-test-logs";
 
 /// Test logger that writes detailed logs to a file while keeping console output clean.
 ///
@@ -98,6 +123,13 @@ impl TestLogger {
                 TEST_LOG_DIR
             );
         });
+
+        // The gate scans the logs of its own lane's tests, by this list.
+        if let Err(error) =
+            record_for_the_gate("FCVM_CONFINE_LOG_LIST", &log_path.display().to_string())
+        {
+            panic!("{error:#}");
+        }
 
         let logger = Self {
             test_name: test_name.to_string(),
@@ -206,6 +238,22 @@ impl Clone for TestLogger {
 
 /// Polling interval for status checks (100ms)
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Resolve the same active fcvm config directory used by the test wrapper.
+/// L1 runs its nested fcvm process as root, so callers mount this directory at
+/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
+pub fn active_fcvm_config_dir() -> std::path::PathBuf {
+    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
+        std::path::PathBuf::from(config_dir).join("fcvm")
+    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        std::path::PathBuf::from(config_home).join("fcvm")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        std::path::PathBuf::from(home).join(".config/fcvm")
+    } else {
+        std::path::PathBuf::from("/tmp/fcvm-config")
+    }
+}
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
@@ -239,7 +287,7 @@ fn ensure_config_exists() {
 
         // Acquire exclusive lock (blocks until available)
         lock_file
-            .lock_exclusive()
+            .lock()
             .expect("failed to acquire config generation lock");
 
         // Check if config already exists and is valid
@@ -349,6 +397,9 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
     }
 }
 
+/// One budget for a test's waits, under the test runner's own kill.
+pub mod hang_guard;
+
 /// The guard for a helper process that a test starts for itself (a `sleep`, never fcvm):
 /// `test_child::spawn_sleep`, `test_child::spawn_sleep_std`, and
 /// `test_child::die_with_the_spawning_thread` for a child that the test hands to the code
@@ -363,6 +414,11 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
 /// [`set_test_pdeathsig`] is not for these. It arms the fcvm processes that tests spawn.
 #[path = "../../src/test_child.rs"]
 pub mod test_child;
+
+/// The library's `cfg(test)` module `src/test_ports.rs`, shared the same way: an address
+/// that refuses for as long as the test holds it, and a port for a program that binds it.
+#[path = "../../src/test_ports.rs"]
+pub mod test_ports;
 
 /// Check if we're running inside a container.
 ///
@@ -429,18 +485,52 @@ pub async fn ext4_disk_image(
 
 /// The Firecracker process that fcvm process `fcvm_pid` has started, if it has one now.
 pub fn firecracker_child_of(fcvm_pid: u32) -> Option<u32> {
-    std::fs::read_dir(format!("/proc/{fcvm_pid}/task"))
-        .ok()?
-        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
-        .flat_map(|list| {
-            list.split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-                .collect::<Vec<_>>()
+    firecracker_children(fcvm_pid).into_iter().next()
+}
+
+/// Every process's PID and its parent's, from `/proc/<pid>/stat`. A process that exits
+/// during the scan is left out.
+fn parent_pids() -> Vec<(u32, u32)> {
+    std::fs::read_dir("/proc")
+        .expect("reading /proc")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The command name can hold spaces and parentheses; the fields after the
+            // last ')' are the state, then the parent's PID.
+            let (_, rest) = stat.rsplit_once(')')?;
+            Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
         })
-        .find(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|comm| comm.starts_with("firecracker"))
-        })
+        .collect()
+}
+
+/// The processes whose parent is `parent`, found by the parent PID in each process's
+/// `/proc/<pid>/stat`. Tests never read `/proc/<pid>/task/<tid>/children`: a kernel built
+/// without `CONFIG_PROC_CHILDREN` has no such file, and a test that took its absence for
+/// "no children" failed for that alone (#2605). `no_test_reads_the_proc_children_file`
+/// (tests/test_proc_children.rs) holds every test to this.
+pub fn children_of(parent: u32) -> Vec<u32> {
+    parent_pids()
+        .into_iter()
+        .filter(|&(_, ppid)| ppid == parent)
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Every process below `pid` (not `pid` itself), from one scan of `/proc`.
+pub fn descendants_of(pid: u32) -> Vec<u32> {
+    let all = parent_pids();
+    let mut found = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(parent) = queue.pop() {
+        for &(child, ppid) in &all {
+            if ppid == parent {
+                found.push(child);
+                queue.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// The NUMA policy of process `pid`'s largest mapping (`/proc/<pid>/numa_maps`) and the file
@@ -655,7 +745,20 @@ pub async fn spawn_fcvm_with_env_and_log_path(
     args: &[&str],
     env_vars: &[(&str, &str)],
 ) -> anyhow::Result<(tokio::process::Child, u32, PathBuf)> {
-    spawn_fcvm_with_env_and_log_path_inner(args, env_vars, &[]).await
+    spawn_fcvm_with_env_and_log_path_inner(&[], args, env_vars, &[]).await
+}
+
+/// Same as `spawn_fcvm_with_env_and_log_path`, with fcvm started by `wrapper`: a program and
+/// its own arguments, which the fcvm binary and `args` follow.
+///
+/// The returned PID is the wrapper's. It is fcvm's only when the wrapper becomes fcvm by
+/// exec, as `strace -D` does (tests/test_start_dir_reads.rs).
+pub async fn spawn_fcvm_under_with_env_and_log_path(
+    wrapper: &[&str],
+    args: &[&str],
+    env_vars: &[(&str, &str)],
+) -> anyhow::Result<(tokio::process::Child, u32, PathBuf)> {
+    spawn_fcvm_with_env_and_log_path_inner(wrapper, args, env_vars, &[]).await
 }
 
 /// Same as `spawn_fcvm_with_env_and_log_path`, but with the snapshot lifecycle
@@ -671,7 +774,7 @@ pub async fn spawn_fcvm_snapshots_enabled_with_env_and_log_path(
     args: &[&str],
     env_vars: &[(&str, &str)],
 ) -> anyhow::Result<(tokio::process::Child, u32, PathBuf)> {
-    spawn_fcvm_with_env_and_log_path_inner(args, env_vars, &["FCVM_NO_SNAPSHOT"]).await
+    spawn_fcvm_with_env_and_log_path_inner(&[], args, env_vars, &["FCVM_NO_SNAPSHOT"]).await
 }
 
 /// Like [`spawn_fcvm_snapshots_enabled_with_env_and_log_path`], and also removes each of
@@ -683,12 +786,13 @@ pub async fn spawn_fcvm_snapshots_enabled_with_env_removed_and_log_path(
 ) -> anyhow::Result<(tokio::process::Child, u32, PathBuf)> {
     let mut remove = vec!["FCVM_NO_SNAPSHOT"];
     remove.extend_from_slice(env_remove);
-    spawn_fcvm_with_env_and_log_path_inner(args, env_vars, &remove).await
+    spawn_fcvm_with_env_and_log_path_inner(&[], args, env_vars, &remove).await
 }
 
 /// Shared implementation: spawn fcvm with `env_vars` set and `env_remove`
 /// explicitly REMOVED from the child's environment (overriding inheritance).
 async fn spawn_fcvm_with_env_and_log_path_inner(
+    wrapper: &[&str],
     args: &[&str],
     env_vars: &[(&str, &str)],
     env_remove: &[&str],
@@ -709,11 +813,19 @@ async fn spawn_fcvm_with_env_and_log_path_inner(
     let logger = TestLogger::new(name);
     let log_path = logger.path().clone();
 
-    let mut cmd = tokio::process::Command::new(&fcvm_path);
+    let mut cmd = match wrapper.split_first() {
+        Some((program, wrapper_args)) => {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(wrapper_args).arg(&fcvm_path);
+            cmd
+        }
+        None => tokio::process::Command::new(&fcvm_path),
+    };
     cmd.args(&final_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("RUST_LOG", "debug");
+        .env("RUST_LOG", "debug")
+        .env("FCVM_KEEP_FIRECRACKER_LOG", "1");
 
     // Set additional environment variables
     for (key, value) in env_vars {
@@ -735,8 +847,8 @@ async fn spawn_fcvm_with_env_and_log_path_inner(
         .ok_or_else(|| anyhow::anyhow!("failed to get fcvm PID"))?;
 
     logger.info(&format!(
-        "Spawned fcvm PID={} args={:?} env={:?} env_removed={:?}",
-        pid, args, env_vars, env_remove
+        "Spawned fcvm PID={} args={:?} env={:?} env_removed={:?} under={:?}",
+        pid, args, env_vars, env_remove, wrapper
     ));
 
     spawn_log_consumer_to_file(child.stdout.take(), name, Some(logger.clone()), false);
@@ -812,7 +924,8 @@ async fn spawn_fcvm_with_log_path_inner(
     cmd.args(&final_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("RUST_LOG", "debug");
+        .env("RUST_LOG", "debug")
+        .env("FCVM_KEEP_FIRECRACKER_LOG", "1");
     set_test_pdeathsig(&mut cmd);
 
     let mut child = cmd
@@ -1088,6 +1201,293 @@ pub fn find_fcvm_binary() -> anyhow::Result<PathBuf> {
 
 /// Poll VM health status, checking child process for early exit.
 /// Fails immediately if the child process exits.
+/// The firecracker processes whose parent is `parent`. The binary is content-addressed
+/// (`firecracker-default-<sha>.bin`), so its comm is a prefix of that name.
+pub fn firecracker_children(parent: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // comm is in parentheses and may hold spaces; the fields after it are plain.
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let comm = &stat[stat.find('(').map_or(0, |o| o + 1)..close];
+        let ppid = stat[close + 2..].split_whitespace().nth(1);
+        if comm.starts_with("firecracker") && ppid == Some(parent.to_string().as_str()) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// Why the process `vmm` is not a confined VMM, read from /proc and not from anything fcvm
+/// reports: a thread under no seccomp filter, a thread that can gain privileges or holds a
+/// capability, or a command line that was not handed the confined filter. Empty when it is
+/// confined.
+pub fn vmm_confinement_failures(vmm: u32) -> Vec<String> {
+    let mut failures = Vec::new();
+    // More filters than this test process has: fcvm, and so its VMM, inherits those.
+    match fcvm::confine::own_seccomp_filters()
+        .and_then(|own| fcvm::confine::unfiltered_threads(vmm, own))
+    {
+        Ok(unfiltered) if unfiltered.is_empty() => {}
+        Ok(unfiltered) => failures.push(format!(
+            "threads under no seccomp filter: {}",
+            unfiltered.join(", ")
+        )),
+        Err(error) => failures.push(format!("its threads cannot be read: {error:#}")),
+    }
+    for task in std::fs::read_dir(format!("/proc/{vmm}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(status) = std::fs::read_to_string(task.path().join("status")) else {
+            continue;
+        };
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+                .map(str::trim)
+                .unwrap_or("absent")
+        };
+        for (name, want) in [
+            ("NoNewPrivs", "1"),
+            ("CapEff", "0000000000000000"),
+            ("CapPrm", "0000000000000000"),
+        ] {
+            if field(name) != want {
+                failures.push(format!(
+                    "thread {} has {name}: {} (a confined VMM has {want})",
+                    field("Name"),
+                    field(name)
+                ));
+            }
+        }
+    }
+    let args: Vec<String> = std::fs::read(format!("/proc/{vmm}/cmdline"))
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let filter = args
+        .iter()
+        .position(|a| a == "--seccomp-filter")
+        .and_then(|i| args.get(i + 1));
+    // The verified bytes in a descriptor fcvm passed, never a path in the store.
+    if !filter.is_some_and(|path| path.starts_with("/proc/self/fd/")) {
+        failures.push(format!(
+            "its command line has no --seccomp-filter /proc/self/fd/<n>: {args:?}"
+        ));
+    }
+    if args.iter().any(|a| a == "--no-seccomp") {
+        failures.push("its command line has --no-seccomp".to_string());
+    }
+    failures
+}
+
+/// The name nextest gave this test (`--exact <name>`), else the test thread's name.
+fn current_test_name() -> String {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == "--exact")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .or_else(|| std::thread::current().name().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Under the confinement gate (`FCVM_CONFINE=required`, as `make test-confine` runs the
+/// tests), the VMM of the fcvm process `fcvm_pid` is confined
+/// ([`vmm_confinement_failures`]), or the test fails. Every helper that waits for a VM to
+/// become healthy calls this, so a test in the gate cannot pass on an unconfined VMM. Each
+/// VMM that passes is recorded in `FCVM_CONFINE_ASSERT_LOG` (test, VMM pid, `healthy`),
+/// which is how scripts/confine-gate.sh knows the assertion ran in each test it counts.
+pub fn assert_vmm_confined_under_the_gate(fcvm_pid: u32) -> anyhow::Result<()> {
+    if std::env::var("FCVM_CONFINE").as_deref() != Ok("required") {
+        return Ok(());
+    }
+    let vmms = firecracker_children(fcvm_pid);
+    anyhow::ensure!(
+        !vmms.is_empty(),
+        "FCVM_CONFINE=required and fcvm {fcvm_pid} has no firecracker child to check"
+    );
+    for vmm in vmms {
+        let failures = vmm_confinement_failures(vmm);
+        anyhow::ensure!(
+            failures.is_empty(),
+            "FCVM_CONFINE=required and the VMM {vmm} of fcvm {fcvm_pid} is not confined: {}",
+            failures.join("; ")
+        );
+        if let Some(dead) = vmm_api_failure(vmm) {
+            anyhow::bail!("FCVM_CONFINE=required and {dead}");
+        }
+        record_for_the_gate("FCVM_CONFINE_ASSERT_LOG", &format!("{vmm}\thealthy"))?;
+    }
+    Ok(())
+}
+
+/// [`assert_vmm_confined_under_the_gate`] on the blocking pool. The checks read `/proc` and
+/// wait on a socket, and a test's runtime thread must not wait with them: the tests are
+/// current-thread runtimes whose tasks drain the output pipes of every fcvm they started
+/// (a pipe nobody reads stops its writer at the next line it logs).
+pub async fn assert_vmm_confined_off_the_runtime(fcvm_pid: u32) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || assert_vmm_confined_under_the_gate(fcvm_pid))
+        .await
+        .map_err(|e| anyhow::anyhow!("the confinement assertion did not finish: {e}"))?
+}
+
+/// How long a VMM's API has to answer the gate's `GET /`. A healthy one answers in
+/// milliseconds.
+const VMM_API_ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+/// The API socket the VMM `vmm` was started with (`--api-sock`), from its command line.
+pub fn vmm_api_socket(vmm: u32) -> Option<PathBuf> {
+    let cmdline = std::fs::read(format!("/proc/{vmm}/cmdline")).ok()?;
+    let mut args = cmdline.split(|b| *b == 0);
+    args.find(|arg| *arg == b"--api-sock")?;
+    args.next()
+        .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+}
+
+/// Whether the Firecracker API at `socket` answers `GET /` within `limit`. Firecracker
+/// answers it through its API thread and its main thread, so an answer says both run.
+///
+/// A syscall the policy traps while a Firecracker thread is writing a log line stops that
+/// thread for good: its handler logs, and waits for the logger the thread already holds.
+/// Nothing is written and the process does not exit, so neither fcvm's report nor the
+/// gate's scan of the logs sees it. A VMM in that state does not answer here.
+pub fn vmm_api_answers(socket: &std::path::Path, limit: Duration) -> bool {
+    use std::io::Read;
+    let socket = socket.to_owned();
+    let (answer, answered) = std::sync::mpsc::channel();
+    // On a thread of its own: a connect to a listener that accepts nothing can wait too.
+    std::thread::spawn(move || {
+        let outcome = (|| -> std::io::Result<bool> {
+            let mut stream = std::os::unix::net::UnixStream::connect(&socket)?;
+            stream.set_read_timeout(Some(limit))?;
+            stream.set_write_timeout(Some(limit))?;
+            stream.write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+            )?;
+            let mut status = [0u8; 16];
+            let read = stream.read(&mut status)?;
+            Ok(status[..read].starts_with(b"HTTP/1.1 "))
+        })();
+        let _ = answer.send(outcome.unwrap_or(false));
+    });
+    answered.recv_timeout(limit).unwrap_or(false)
+}
+
+/// Whether process `pid` still runs (it exists and is not a zombie).
+fn process_runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+}
+
+/// Why the VMM `vmm` counts as hung, or `None`: its API does not answer while the process
+/// keeps running. A VMM that is gone, or goes within two seconds of not answering (it was
+/// exiting), is not hung; a stop by the policy that ends the process is the log scan's.
+pub fn vmm_api_failure(vmm: u32) -> Option<String> {
+    vmm_api_failure_within(vmm, VMM_API_ANSWER_LIMIT)
+}
+
+fn vmm_api_failure_within(vmm: u32, limit: Duration) -> Option<String> {
+    if !process_runs(vmm) {
+        return None;
+    }
+    let Some(socket) = vmm_api_socket(vmm) else {
+        return process_runs(vmm).then(|| format!("the VMM {vmm} has no --api-sock argument"));
+    };
+    if vmm_api_answers(&socket, limit) {
+        return None;
+    }
+    let gone_by = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < gone_by {
+        if !process_runs(vmm) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(format!(
+        "the API of the VMM {vmm} ({}) did not answer GET / within {limit:?} and the process \
+         still runs: a Firecracker thread stopped inside its logging hangs like this, and \
+         nothing reports it",
+        socket.display()
+    ))
+}
+
+/// Under the gate, before a test stops the fcvm process `fcvm_pid`: its VMM's API still
+/// answers ([`vmm_api_failure`]). The outcome goes to `FCVM_CONFINE_API_LOG` (`ok` or
+/// `dead`, the test, the reason), and scripts/confine-gate.sh fails the lane on any `dead`
+/// line: this runs in a test's cleanup, where a panic would leave the VM behind.
+fn check_vmm_apis_before_the_stop(fcvm_pid: u32) {
+    if std::env::var("FCVM_CONFINE").as_deref() != Ok("required") {
+        return;
+    }
+    let Some(log) = std::env::var_os("FCVM_CONFINE_API_LOG") else {
+        return;
+    };
+    for vmm in firecracker_children(fcvm_pid) {
+        let line = match vmm_api_failure(vmm) {
+            None => format!("ok\t{}\n", current_test_name()),
+            Some(dead) => {
+                eprintln!("confine gate: {dead}");
+                format!("dead\t{}\t{dead}\n", current_test_name())
+            }
+        };
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = written {
+            eprintln!("confine gate: recording the API check of VMM {vmm}: {error}");
+        }
+    }
+}
+
+/// Append `<this test's name> <TAB> record` to the file the environment variable `list`
+/// names, when scripts/confine-gate.sh set one. One write per line, so lines of tests that
+/// run at the same time do not interleave.
+fn record_for_the_gate(list: &str, record: &str) -> anyhow::Result<()> {
+    if let Some(path) = std::env::var_os(list) {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| {
+                file.write_all(format!("{}\t{record}\n", current_test_name()).as_bytes())
+            })
+            .map_err(|e| anyhow::anyhow!("writing the gate's {list} record: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Under the gate, inside a health poll: whether a VMM of `fcvm_pid` was seen confined
+/// just now, in which case that is recorded as `seen`. A test whose VM is meant to fail
+/// before it turns healthy never reaches [`assert_vmm_confined_under_the_gate`]; its VMM
+/// still runs the guest for a while, and this sees it then. The gate counts a `seen`
+/// record only for the tests it is told fail their boot. Before Firecracker builds the VM
+/// its main thread has no filter yet, so an unconfined reading here is not a failure: the
+/// poll looks again, and a VM that turns healthy is asserted strictly.
+fn saw_confined_vmm_under_the_gate(fcvm_pid: u32) -> bool {
+    if std::env::var("FCVM_CONFINE").as_deref() != Ok("required") {
+        return false;
+    }
+    firecracker_children(fcvm_pid)
+        .into_iter()
+        .find(|vmm| vmm_confinement_failures(*vmm).is_empty())
+        .is_some_and(|vmm| {
+            record_for_the_gate("FCVM_CONFINE_ASSERT_LOG", &format!("{vmm}\tseen")).is_ok()
+        })
+}
+
 pub async fn poll_health(
     child: &mut tokio::process::Child,
     timeout_secs: u64,
@@ -1144,6 +1544,7 @@ pub async fn poll_health(
         // Check if VM is healthy using proper enum comparison
         for display in &vms {
             if matches!(display.vm.health_status, fcvm::state::HealthStatus::Healthy) {
+                assert_vmm_confined_off_the_runtime(pid).await?;
                 return Ok(());
             }
         }
@@ -1156,10 +1557,17 @@ pub async fn poll_health(
 pub async fn poll_health_by_pid(pid: u32, timeout_secs: u64) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     let timeout = Duration::from_secs(timeout_secs);
+    let mut seen_confined = false;
 
     loop {
         if start.elapsed() > timeout {
             anyhow::bail!("timeout waiting for VM to become healthy");
+        }
+        if !seen_confined {
+            seen_confined =
+                tokio::task::spawn_blocking(move || saw_confined_vmm_under_the_gate(pid))
+                    .await
+                    .unwrap_or(false);
         }
 
         // Check if process exited (zombie or gone)
@@ -1195,6 +1603,7 @@ pub async fn poll_health_by_pid(pid: u32, timeout_secs: u64) -> anyhow::Result<(
         {
             for d in &vms {
                 if matches!(d.vm.health_status, fcvm::state::HealthStatus::Healthy) {
+                    assert_vmm_confined_off_the_runtime(pid).await?;
                     return Ok(());
                 }
             }
@@ -1262,6 +1671,9 @@ pub async fn poll_health_status_by_pid(
                     last_status = Some(current);
                 }
                 if current == expected {
+                    if expected == fcvm::state::HealthStatus::Healthy {
+                        assert_vmm_confined_off_the_runtime(pid).await?;
+                    }
                     return Ok(());
                 }
             }
@@ -1306,11 +1718,44 @@ pub async fn poll_serve_state_by_pid(pid: u32, timeout_secs: u64) -> anyhow::Res
 /// 120s is well under that ceiling but generous for any legitimately slow command.
 const EXEC_HELPER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The script the exec helpers hand to the guest's `sh -c`: `cmd` joined with spaces, so a
+/// caller writes a shell command line, as one element or as several.
+///
+/// A command that starts with a shell's `-c` must quote the inner script as one word, unless
+/// that script is the command's last word. Otherwise it is refused, whether it arrives as one
+/// element or several: joined, `["sh", "-c", "dd if=/dev/zero of=f"]` and
+/// `["sh -c dd if=/dev/zero of=f"]` both run `sh -c dd if=/dev/zero of=f`, whose inner shell
+/// runs `dd` with no operands (the other words become its `$0` and `$1`), and `dd` copies an
+/// empty stdin and exits 0. A test written that way checked nothing. The rule does not parse
+/// shell: `sh -c true; echo done` is correct and still refused; quote it as
+/// `sh -c 'true'; echo done`. Only a shell that is the command's first word is checked:
+/// `timeout 5 sh -c ...` or `sh -ec ...` are not.
+pub fn exec_script(cmd: &[&str]) -> anyhow::Result<String> {
+    let script = cmd.join(" ");
+    let mut words = script.split_whitespace();
+    let (Some(shell), Some("-c"), Some(inner), Some(_)) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Ok(script);
+    };
+    let is_shell = matches!(
+        shell.rsplit('/').next(),
+        Some("sh" | "bash" | "ash" | "dash")
+    );
+    anyhow::ensure!(
+        !is_shell || inner.starts_with(['\'', '"']),
+        "the exec helpers already run the command through sh -c, and after a leading shell -c \
+         an unquoted inner script must be the command's last word: quote it as one word, or \
+         pass the script as the command, not {cmd:?}"
+    );
+    Ok(script)
+}
+
 /// Run `fcvm exec` with a host-side timeout, returning stdout on success.
 /// `vm == true` execs at VM level (`--vm`); otherwise inside the container.
 async fn exec_with_timeout(pid: u32, cmd: &[&str], vm: bool) -> anyhow::Result<String> {
     let fcvm_path = find_fcvm_binary()?;
-    let script = cmd.join(" ");
+    let script = exec_script(cmd)?;
 
     let mut command = tokio::process::Command::new(&fcvm_path);
     command.arg("exec").arg("--pid").arg(pid.to_string());
@@ -1344,6 +1789,27 @@ async fn exec_with_timeout(pid: u32, cmd: &[&str], vm: bool) -> anyhow::Result<S
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Whether a Cloud Hypervisor test has a VMM to run on. `Ok(false)` means skip: the build
+/// the config pins has not been built on this host (`fcvm setup --cloud-hypervisor`, which
+/// `make test-root` runs first), or the config pins none and PATH has none. Anything else
+/// that keeps fcvm from resolving the binary (a config that does not parse, a build that
+/// does not answer `--version`) is an error: such a host would otherwise pass every Cloud
+/// Hypervisor test without running one.
+pub fn cloud_hypervisor_built() -> anyhow::Result<bool> {
+    match fcvm::commands::common::find_cloud_hypervisor() {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            let text = format!("{error:#}");
+            if text.contains("is not built here") || text.contains("cloud-hypervisor not found") {
+                eprintln!("SKIP: {text}");
+                Ok(false)
+            } else {
+                Err(error.context("resolving the Cloud Hypervisor build for a test"))
+            }
+        }
+    }
 }
 
 /// Execute a command in the guest VM via exec (--vm flag for VM-level, default is container)
@@ -1387,7 +1853,7 @@ pub async fn firecracker_client_by_pid(
         .load_state_by_pid(pid)
         .await
         .with_context(|| format!("loading the state of fcvm process {pid}"))?;
-    let socket = fcvm::paths::vm_runtime_dir(&state.vm_id).join("firecracker.sock");
+    let socket = state.vm_runtime_dir().join("firecracker.sock");
     fcvm::firecracker::FirecrackerClient::new(socket)
 }
 
@@ -1483,6 +1949,9 @@ pub async fn spawn_clone(
 /// before terminating. Without cleanup, network resources accumulate and cause
 /// routing conflicts when the same IPs are reused.
 pub async fn kill_process(pid: u32) {
+    // Off the runtime, like every check here that waits (see
+    // `assert_vmm_confined_off_the_runtime`).
+    let _ = tokio::task::spawn_blocking(move || check_vmm_apis_before_the_stop(pid)).await;
     // First try SIGTERM for graceful shutdown
     let _ = tokio::process::Command::new("kill")
         .arg("-TERM")
@@ -1556,7 +2025,14 @@ pub async fn poll_serve_ready(
             );
         }
 
-        if socket_path.exists() {
+        // The serve binds the socket before it saves its state, and `snapshot run` finds the
+        // serve through the state, so a clone may start only once both exist.
+        if socket_path.exists()
+            && fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(serve_pid)
+                .await
+                .is_ok()
+        {
             return Ok(());
         }
 
@@ -1672,15 +2148,25 @@ pub async fn ensure_nested_container(image_name: &str, containerfile: &str) -> a
         .truncate(false)
         .open(lock_path)
         .context("creating build lock file")?;
-    lock_file.lock_exclusive().context("acquiring build lock")?;
+    lock_file.lock().context("acquiring build lock")?;
 
     // Copy binaries to build context (needed for nested-test base)
     if image_name == "localhost/nested-test" {
         let profile = fcvm::setup::get_kernel_profile("nested")?
             .ok_or_else(|| anyhow::anyhow!("nested kernel profile not found"))?;
 
-        // Get firecracker path from profile (custom or system fallback)
-        let src_firecracker = fcvm::setup::get_firecracker_for_profile(&profile, "nested").await?;
+        // The Firecracker a `--kernel-profile nested` launch runs, resolved as the launch
+        // resolves it: the profile's own pin when it has one, otherwise the default
+        // profile's, which is the `[firecracker]` build.
+        let src_firecracker =
+            match fcvm::setup::get_configured_firecracker_for_profile(&profile, "nested").await? {
+                Some(path) => path,
+                None => {
+                    let default = fcvm::setup::get_kernel_profile("default")?
+                        .ok_or_else(|| anyhow::anyhow!("default kernel profile not found"))?;
+                    fcvm::setup::get_firecracker_for_profile(&default, "default").await?
+                }
+            };
 
         tokio::fs::create_dir_all("artifacts").await.ok();
         std::fs::copy(fcvm_dir.join("fcvm"), "artifacts/fcvm")
@@ -2000,52 +2486,13 @@ pub fn startup_snapshot_key(base_key: &str) -> String {
     )
 }
 
-/// Find an available TCP port starting from a given port.
-///
-/// Scans ports from start_port to start_port+range_size-1 and returns
-/// the first port that can be bound. This avoids conflicts with system
-/// services and wildcard binds.
-pub fn find_available_port(start_port: u16, range_size: u16) -> anyhow::Result<u16> {
-    use std::net::{SocketAddr, TcpListener};
-
-    for i in 0..range_size {
-        let port = start_port + i;
-        // Check 0.0.0.0 to detect wildcard binds that block all interfaces
-        let addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
-
-        // Try to bind - if successful, no wildcard bind exists on this port
-        if TcpListener::bind(addr).is_ok() {
-            return Ok(port);
-        }
-    }
-
-    anyhow::bail!(
-        "No available port found in range {}..{}",
-        start_port,
-        start_port + range_size
-    )
-}
-
-/// Find an available port in the default high port range (10000-60000).
-///
-/// Uses a random starting point to avoid race conditions when multiple
-/// callers try to find ports in quick succession.
-pub fn find_available_high_port() -> anyhow::Result<u16> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // Use time-based pseudo-random offset to reduce collision likelihood
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u16)
-        .unwrap_or(0);
-    let offset = seed % 40000; // Stay within 10000-50000 range
-    find_available_port(10000 + offset, 50000 - offset)
-}
-
 /// A loopback address for one test process to publish on by name.
 ///
-/// 127.0.0.1 is shared with every other test, so a port probed free there can be taken
-/// before fcvm binds it. All of 127/8 is local on Linux, VM loopback IPs are allocated
-/// upward from 127.0.0.2, and the process id keeps concurrent test processes apart.
+/// 127.0.0.1 is shared with every other test, so a port there can be taken before fcvm
+/// binds it. All of 127/8 is local on Linux, VM loopback IPs are allocated upward from
+/// 127.0.0.2, and the process id keeps concurrent test processes apart. The port to
+/// publish there comes from `test_ports::reserved_port_number`, which keeps every
+/// wildcard socket off it.
 pub fn private_loopback_ip() -> String {
     let pid = std::process::id();
     format!(
@@ -2729,24 +3176,34 @@ pub async fn get_host_primary_ip() -> anyhow::Result<String> {
 /// What one `podman run` decided about the snapshot cache, from the line it logs
 /// when it decides: which kind of start, and the snapshot key the line names.
 pub fn cache_choice(log: &std::path::Path) -> Option<(&'static str, String)> {
-    let text = std::fs::read_to_string(log).ok()?;
-    text.lines().find_map(|line| {
-        let which = if line.contains("Startup snapshot hit!") {
-            "startup snapshot"
-        } else if line.contains("Pre-start snapshot hit!") {
-            "pre-start snapshot"
-        } else if line.contains("Snapshot miss, will create snapshot") {
-            "cold boot"
-        } else {
-            return None;
-        };
-        let key = line
-            .split("snapshot_key=")
-            .nth(1)?
-            .split_whitespace()
-            .next()?;
-        Some((which, key.to_string()))
-    })
+    cache_choices(log).into_iter().next()
+}
+
+/// Every snapshot cache decision one `podman run` logged, in order. A pre-start snapshot
+/// hit whose restore failed is followed by the cold boot it fell back to.
+pub fn cache_choices(log: &std::path::Path) -> Vec<(&'static str, String)> {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let which = if line.contains("Startup snapshot hit!") {
+                "startup snapshot"
+            } else if line.contains("Pre-start snapshot hit!") {
+                "pre-start snapshot"
+            } else if line.contains("Snapshot miss, will create snapshot") {
+                "cold boot"
+            } else {
+                return None;
+            };
+            let key = line
+                .split("snapshot_key=")
+                .nth(1)?
+                .split_whitespace()
+                .next()?;
+            Some((which, key.to_string()))
+        })
+        .collect()
 }
 
 /// The startup snapshot one `podman run` or `podman prepare` uses, from the line it logs

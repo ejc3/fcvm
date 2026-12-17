@@ -4,7 +4,7 @@
 #
 # Build:
 #   cp target/release/fcvm target/release/fc-agent artifacts/
-#   cp /mnt/fcvm-btrfs/firecracker/firecracker-nested-*.bin artifacts/firecracker-nested
+#   cp <the Firecracker the nested profile runs: [firecracker]'s build> artifacts/firecracker-nested
 #   sudo podman build -t localhost/nested-test -f Containerfile.nested .
 #
 # The nested test is driven by test_nested_chain tests which:
@@ -15,7 +15,9 @@
 
 FROM ubuntu:24.04
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# image-apt-get refreshes the index and tries again when a fetch fails (#2189).
+COPY scripts/image-apt-get.sh /usr/local/bin/image-apt-get
+RUN image-apt-get install -y --no-install-recommends \
     iproute2 iptables podman python3 kmod procps fuse3 curl nginx \
     fuse-overlayfs sudo iperf3 rsync btrfs-progs iputils-ping skopeo git \
     && rm -rf /var/lib/apt/lists/*
@@ -35,8 +37,7 @@ RUN mkdir -p /etc/containers /var/lib/containers/storage && \
 # Copy pre-built binaries (host glibc 2.39 matches ubuntu:24.04)
 COPY artifacts/fcvm artifacts/fc-agent /usr/local/bin/
 COPY artifacts/firecracker-nested /usr/local/bin/firecracker-nested
-RUN chmod +x /usr/local/bin/fcvm /usr/local/bin/fc-agent /usr/local/bin/firecracker-nested && \
-    ln -s firecracker-nested /usr/local/bin/firecracker
+RUN chmod +x /usr/local/bin/fcvm /usr/local/bin/fc-agent /usr/local/bin/firecracker-nested
 
 # Copy config file for nested fcvm (uses same paths as host via FUSE mount)
 RUN mkdir -p /etc/fcvm

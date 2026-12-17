@@ -45,36 +45,55 @@ key when the connection must `verify` before it is a viewer (`null` when it need
 {"type": "admission", "seat": "<ticket>", "locked": false, "reason": null,
  "direct": {"value": "v1.1761135000.v-17.<mac>", "expires_at": 1761135000000},
  "broadcast": {"value": "https://<playback host>/<channel>.m3u8?token=<jwt>", "expires_at": 1761134760000},
- "seat_free": false, "capacity": 500, "verify": false}
+ "seat_free": false, "movable": false, "capacity": 500, "verify": false}
 ```
 
 `verify` is true while the connection has not passed Turnstile: it then has no `seat` and no
-`direct` token, `locked` is true, `reason` is "One check first, then the direct streams.", and
+`direct` token, `locked` is true, `reason` is "One check first, then the live video.", and
 it watches the broadcast when the fleet runs one (asleep, the page shows the wake reel). Once
 it passes, a new `admission` follows its `verified` and admits it as below.
 
-Second on every connection, then again every 5 minutes with fresh tokens, and to a late
-viewer whenever `seat_free` changes (docs/fleet/ARCHITECTURE.md, "Broadcast mode"). A
+Second on every connection, then again every 5 minutes with fresh tokens, and whenever the
+connection gets a seat, loses it, or what a late page is told changes
+(docs/fleet/ARCHITECTURE.md, "Broadcast mode"). A
 connection admitted while fewer than `capacity` seats are held gets a `seat` ticket and a
 `direct` token, which every frame socket it opens sends as its first message
 (`{"admit": "<value>"}`, renderer `GET /frames`); the renderers and aggregators require it
-with or without a broadcast (without one every connection is seated); one admitted
-with every seat held is late: `locked`, `seat` and `direct` null, `reason` the sentence the
-page shows, and `seat_free` true once a new connection would be seated (the page offers a
-reload; a late connection is never promoted). One client (as counted for the limits below)
-holds at most 2 seats: its further connections are admitted like late ones, with `reason`
-"Your network already has 2 direct streams open, so this page watches the broadcast." and
-`seat_free` always false, since a reload would not seat them while its seats are held. The
-limit is checked before the capacity, and a late connection's `seat_free` is true only when a
-seat is free and its client holds fewer than 2. This
-applies only while `capacity` is set (there is a broadcast to watch). A page sends `{"type": "seat", "ticket":
-"<ticket>", "returning": false}` (`null` without one) as its first message, so one that reconnects keeps its seat
-if the ticket's connection closed less than 60 s before. `returning` is true when the page
-had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
+with or without a broadcast (without one every connection is seated). One admitted
+with every seat held is late: `locked`, `seat` and `direct` null, and `reason` the sentence the
+page shows ("All 500 places for live video are taken."). One client (as counted for the limits
+below) holds at most a tenth of the seats, and never fewer than 2: 50 of 500, so that an office
+or a carrier's address is served and still ten addresses are needed to take them all. Its
+further connections are late too, with `reason` "50 pages on your network are showing live
+video, the most one network may have." When `movable`, the sentence "One of them is another tab
+of yours." follows. The client's limit is checked before the capacity. Both
+apply only while `capacity` is set (there is a broadcast to watch). `seat_free` is true once a
+new connection of this page would be seated (the wall offers a reload), and `movable` while
+another tab of the same browser holds a seat.
+
+A page sends `{"type": "seat", "ticket": "<ticket>", "returning": false, "browser": "<id>",
+"waits": false}` as its first message (`ticket` null without one), so one that reconnects keeps
+its seat if the ticket's connection closed less than 60 s before. `returning` is true when the
+page had a connection open before (a reconnect, also of a late page, which keeps no ticket). A
 first message with a ticket or `returning` true is a reconnect, not an arrival
 (`fleet.power`); the viewer joins once the first message is read. The coordinator waits up to 2 s for
 that first message; any other first message is admitted without a ticket and handled as
-usual. A ticket is never read from the URL, which proxies and access logs keep. `broadcast` is the playback URL (signed for a private channel, bound to the page's
+usual. `browser` is a random id (16 to 64 letters, digits and dashes; anything else counts as
+none) that every tab of one browser reads from its storage; it says which seats are one
+person's, is never logged, and is kept only with the seat. `waits` is true on a page with no
+broadcast to show instead (Phones, Windows, Minecraft): while it is visible it is seated as soon
+as there is room, without a reload.
+
+A seat is given up in three ways. A page that reports `visibility` false gives its seat back as
+a closed one does: it is held for the page for 60 s, then anyone's, and the page is admitted
+again when it reports true. A seat no visible page holds goes at once to a page of the same
+`browser` that would otherwise be late, and the hidden page, which may still be streaming, gets
+`{"type": "pause"}`: it closes its direct streams at once. And `{"type": "take_seat"}` ("Watch here instead" on the
+page) seats this connection: a free seat, or the one its `browser` has held longest in another
+tab, whose page gets an `admission` with `reason` "You moved the live video to another tab." A
+seat of another browser is never moved, whatever its address.
+
+A ticket is never read from the URL, which proxies and access logs keep. `broadcast` is the playback URL (signed for a private channel, bound to the page's
 `Origin`), null without a broadcast or, on a private channel, for a
 connection that sent no `Origin`. A private channel's token starts one playback: it carries
 `aws:single-use-uuid` (a new UUID in every token, so IVS refuses it once it has fetched the
@@ -182,13 +201,15 @@ A message the coordinator could not read; nothing was applied.
 {"type": "intent", "id": "<client uuid>", "name": "nudge", "args": {"target": "coast"}}
 {"type": "ping", "client_unix_ms": 1761134400100.5}
 {"type": "playback"}
+{"type": "take_seat"}
 ```
 
-`playback` asks for a fresh `admission` (a new single-use playback token, see `admission`).
+`take_seat` asks for the live video in this tab (see `admission`). `playback` asks for a fresh `admission` (a new single-use playback token, see `admission`).
 
 `visibility` says whether the page is visible. A connection counts as an active viewer
-until it reports `visible: false` (the page sends that when its tab has been hidden long
-enough to pause its streams) and again once it reports `true`.
+until it reports `visible: false` (the page sends that when its tab is hidden) and again once it
+reports `true`. A hidden page also gives its seat back (see `admission`), and closes its streams
+after 45 s, before the seat can go to someone else.
 
 **Turnstile.** With Turnstile configured (`hello.turnstile` is the site key), a connection
 is not a viewer until it has sent a token that Cloudflare's siteverify accepts (the answer is
@@ -216,7 +237,7 @@ Intents:
 | `restart_now` | `{}` | starts a race now (below); refused while the global cooldown runs (`race.cooldown_until`), and when its EC2 launches (one per EC2 tile) would pass the viewers' EC2 launch budget (below) |
 | `relaunch` | `{"tile": "fcvm:3"}` (a tile id) or `{"tile": "slot-3"}` / `{"tile": "ec2-2"}` (a slot id) | bumps that slot's generation; refused for a dark tile, a draining host, a borrowed GPU, or a second relaunch from the client within 2 s; for an EC2 tile also within 90 s of that tile's last launch (anyone's relaunch, a race, or its launch at a wake) and past the viewers' EC2 launch budget (below) |
 | `nudge` | `{"target": "<viewpoint>"}` | a vote in the open vote (below), among `nudges.targets`; one vote per client, the latest counts; a pick of the hold just decided (`nudges.next`) is accepted and changes nothing; refused only for a target not offered |
-| `word` | `{"text": "hello", "text_style": "skywriting"}` | 1 to 28 characters (the renderer's limit) after collapsing whitespace, no control characters, one per client per 5 s; checked together with every word in the sky first (below). `text_style` is how the renderer draws it (#1178): `lockup` (when absent or null), `skywriting` or `landmark`; anything else is refused before the text check |
+| `word` | `{"text": "hello", "text_style": "skywriting"}` | 1 to 28 characters (the renderer's limit) after collapsing whitespace, under the same character rule as `renders_overlay`, one per client per 5 s; checked together with every word in the sky first (below). `text_style` is how the renderer draws it (#1178): `lockup` (when absent or null), `skywriting` or `landmark`; anything else is refused before the text check |
 | `light` | `{"pos": [x, y, z], "color": [r, g, b]}` | one per client per second; each client keeps its latest 3 (its oldest goes); `color` components are clamped to [0, 1], then scaled so they add up to at most 2; the scene keeps the latest 32 |
 | `claim_gpu` | `{"token": "<32 to 128 letters, digits, - or _>"}` | a GPU of your own for 60 s (below). `token`, made by the page, becomes the claim's token, so the page knows it before any `claim` message and can take the claim back after a reconnect; a claim without a well-formed token is refused unrecorded. Its args are never in `actions` |
 | `release_gpu` | `{"claim": "claim-3"}` (or `{}`) | ends your claim early; a `claim` that is not yours is refused |
@@ -604,8 +625,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   (a new viewer arrived or a page sent `wake`, each of which has the whole limit ahead, or
   a hidden page turned visible again, or a page reconnected, that long before the limit
   runs out) it is `waking`
-  from `woke_at`, the moment the wake began: every host region gets `--awake-hosts` hosts
-  again (default 1) and the EC2 half launches its `--ec2-tiles` tiles. A wake for a page
+  from `woke_at`, the moment the wake began: the host regions together get `--awake-hosts`
+  hosts again (default 1) and the EC2 half launches its `--ec2-tiles` tiles. A wake for a page
   shown again or reconnecting is not an arrival and moves no limit, so with less than the
   minimum left the fleet stays asleep: the wake would launch hosts that the limit
   terminates minutes later. Nor do connected pages wake a fleet whose limit has run out.
@@ -711,10 +732,14 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
 ### `GET /poster.jpg`
 
 The latest converged still of the whole image, for link previews and the page's first
-paint. Once per camera stop, 5.5 s into it, the coordinator subscribes to every aggregator
-(each host's band and the EC2 half), decodes the first frame at or after that scene time
-(every aggregator draws the same frame times, so the regions are one frame),
-places each region in the whole image and encodes one JPEG (through the `ffmpeg` CLI).
+paint. Once per camera stop, 5.5 s into it, the coordinator subscribes to every region's
+aggregator (each host's band and the EC2 half), or, for a region with no aggregator (a fleet
+that streams direct runs none), to each of its placed tiles' renderers at its height in a
+1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
+decodes the first frame at or after that scene time (every stream draws the same frame
+times, so the parts are one frame), places each in the whole image and encodes one JPEG
+(through the `ffmpeg` CLI). A stop that gets no capture says why in the coordinator's log
+(`poster skipped` with its `reason`), once each time the reason changes.
 Served with `Cache-Control: public, max-age=10` and `Access-Control-Allow-Origin: *` (the
 page reads it from its own origin); `404` with `no-store` until the first poster exists. A stop whose capture does not finish before the flight keeps the previous
 poster, and so does a stop while a race runs or any placed tile is starting or
@@ -778,11 +803,18 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   30 minutes), on demand at the on-demand rate of its type. `--spend-rates` (also
   `FLEET_SPEND_RATES`) sets on-demand rates, `<instance type>=<USD per hour>` comma
   separated, over the built-in us-east-1 list prices of `g4dn.metal` (7.824), `g4dn.xlarge`
-  (0.526), `g5g.metal` (2.744), `g5g.xlarge` (0.42) and `c8gd.metal-24xl` (4.70304, pages
-  mode's host). The meter errs high where it cannot
+  (0.526), `g5g.metal` (2.744), `g5g.xlarge` (0.42), `m8gd.metal-24xl` (5.53536, pages mode's
+  host) and `c8gd.metal-24xl` (4.70304). The meter errs high where it cannot
   know: a spot instance without a spot price is charged its on-demand rate, an instance
   type without a rate the highest rate known, and a region it cannot list keeps its last
   listed instances; each marks the `spend` component degraded (`degraded`).
+- A host group (`--host-template`, `--renders-template`) launches only instance types the
+  table above prices (built in and `--spend-rates`, with or without `--daily-spend-usd`). When
+  a template's validated default starts a type without a rate, the group sends no
+  `CreateFleet` and marks its component (`scale`, `scale-renders`) degraded with the template,
+  the type, and how to give it a rate. An instance of such a type that is already running is
+  still metered, at the highest rate known. EC2 tiles (`--ec2 aws`) launch from their
+  templates by `RunInstances` without reading the template's type, and are not checked.
 - Every 30 s the coordinator writes one CloudWatch embedded metric format line to stdout,
   namespace `FCVM/Fleet`, dimension `Fleet` (`--fleet-name`), with or without a ceiling:
   `ActiveViewers` (joined viewers whose page is not hidden), `VerifiedViewers` (joined
@@ -799,7 +831,7 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   the start is on the next day (`Sat 22:00-02:00` ends Sunday 02:00), and `24:00` is an end.
   A window whose start equals its end is refused. It needs a fleet that sleeps
   (`--host-template` or `--sleep-when-idle`); off without it. Inside a window the fleet wakes
-  at once with no viewer, with `--awake-hosts` hosts per region as any wake, and neither
+  at once with no viewer, with `--awake-hosts` hosts as any wake, and neither
   `--idle-scale-down` nor `--sleep-without-new-viewer` sleeps it; outside every window the
   viewer rules alone decide, so at a window's end a fleet with no viewer sleeps. While a
   window holds, `fleet.power.reason` is `warm`. Nothing about a window is stored: a restarted
@@ -993,24 +1025,30 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   least one per region with a template). Both also come comma separated from
   `FLEET_HOST_TEMPLATES` and `FLEET_HOST_SUBNETS`, and `--host-on-demand-max` from
   `FLEET_HOST_ON_DEMAND_MAX`. The coordinator launches the hosts itself, with
-  the credentials of its task or instance role: a region with fewer pending or running
-  hosts than `--awake-hosts` (also `FLEET_AWAKE_HOSTS`, default 1) asks EC2 for the shortfall on spot (`CreateFleet` of type
-  `instant` over every template and subnet of the region, `price-capacity-optimized`), and
-  when the answer refuses spot for capacity (`InsufficientInstanceCapacity`,
+  the credentials of its task or instance role: with fewer pending or running hosts in
+  all regions together than `--awake-hosts` (also `FLEET_AWAKE_HOSTS`, default 1) it asks
+  EC2 for the shortfall on spot in each region in turn, in the order the regions' first
+  templates are given (`CreateFleet` of type `instant` over every template and subnet of
+  the region, `price-capacity-optimized`), each region for what the earlier ones did not
+  launch, and when spot was refused for capacity (`InsufficientInstanceCapacity`,
   `MaxSpotInstanceCountExceeded`, `UnfulfillableCapacity`, `VcpuLimitExceeded`, ...) asks
-  for the rest on demand in the same pass (`spot launch refused; launching on demand now`
-  with the refusal), while the fleet runs fewer than `--host-on-demand-max` on-demand hosts
-  (default 8, at most 8) in all regions together. The on-demand hosts are counted only when
-  every region could be listed; otherwise no region falls back until it can. A region still
-  short asks again 10 s later, spot first. Each host is tagged `Purpose=fcvm-fleet-host`,
+  for the rest on demand in each region in turn in the same pass (`spot launch refused;
+  launching on demand now` with the refusal), while the fleet runs fewer than
+  `--host-on-demand-max` on-demand hosts (default 8, at most 8) in all regions together. A
+  region that refuses or cannot be listed is passed over for the next; a region that cannot
+  be listed counts the hosts its last list named and those launched there since. A request
+  that fails may have launched, so its count is asked of no other region until its token
+  answers (below). The on-demand hosts
+  are counted only when every region could be listed; otherwise no region falls back until
+  it can. A fleet still short asks again 10 s later, spot in the first region first. Each host is tagged `Purpose=fcvm-fleet-host`,
   `Fleet=<--fleet-name>` and `Market=spot|on-demand`, and is found by those tags, so a
   restarted coordinator keeps the hosts it finds. Asleep, every host of the fleet is
-  terminated; awake, a stopped host and a host over the awake capacity (on-demand first)
-  are terminated, and a host that is reclaimed or terminated is replaced. With
+  terminated; awake, a stopped host and a host over the awake capacity (on-demand first,
+  then pending, then a later region's) are terminated, and a host that is reclaimed or terminated is replaced. With
   `--awake-hosts` above 1, a host whose agent reported a spot interruption notice
   (`draining`) is not counted: its replacement is launched at the notice, two minutes before
   EC2 takes the instance (the spot quota must hold the extra host, or the replacement falls
-  back to on demand), and the draining host is terminated once its region runs
+  back to on demand), and the draining host is terminated once the listed regions run
   `--awake-hosts` other hosts; with 1 the replacement is launched when EC2 takes the
   instance. With `--awake-hosts` above 1 the fcvm side also keeps no dark place for a host that drains, is gone or has not
   joined while any GPU renders: it re-tiles across the GPUs that render (coarser at the
@@ -1019,26 +1057,29 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   hosts one request at a time, each into the subnets of zones no live host of the region is
   in (a draining host's zone included), then into zones no serving host is in, then into
   any zone, passing to the next set in the same pass when both markets refuse for capacity.
+  Each set asks spot in every region before on demand in any; a region with no live host
+  offers every zone in the first set.
   The subnets' zones are read once (`DescribeSubnets`); without them the launch is not
   spread. A launch logs its `zone`. The regions are
   listed (`DescribeInstances`) every 2 s while hosts come up or go away and every 15 s while
   they run; an instance a launch named counts as pending while lists leave it out (60 s at
   most), and a launch whose answer is lost is asked again with the same idempotency token and
   the same `CreateFleet` parameters, also after the fleet sleeps (an asleep pass terminates
-  what it launched), for 2 minutes. The region then launches nothing new, and an on-demand
+  what it launched), for 2 minutes. The region then launches nothing new (its count is
+  taken as launched, so no other region launches it again), and an on-demand
   launch keeps its place under the cap, until 2 minutes after the token's last ask, by when a
   list names whatever that ask launched. The
   coordinator logs `wake: host launch accepted` (`market`, `request_ms`, the
-  `CreateFleet` round trip), `wake: host running` (`request_to_running_ms`) and, once a
-  region runs its awake capacity, `wake: host capacity in service` with `path` (`spot`,
-  `on-demand`, or `spot and on-demand`) and `since_wake_ms`; a region still short logs the
-  last refusal (`reason`). A call that fails marks the
-  coordinator degraded (`scale`) and is retried at the next poll. A region left short by
+  `CreateFleet` round trip), `wake: host running` (`request_to_running_ms`) and, once the
+  regions run the awake capacity, `wake: host capacity in service` with `path` (`spot`,
+  `on-demand`, or `spot and on-demand`) and `since_wake_ms`; a fleet still short logs the
+  last refusal of each region (`reason`). A call that fails marks the
+  coordinator degraded (`scale`) and is retried at the next poll. A launch left short by
   the account's quota (the last market refused with `VcpuLimitExceeded` or
   `MaxSpotInstanceCountExceeded`) also marks `scale` degraded and logs `EC2 refused a GPU
   host launch`, the line the coordinator's degraded alarm matches; it still asks again
   10 s later, and stays degraded through the polls in between until an attempt is refused
-  for something else or the region holds its awake hosts.
+  for something else or the regions hold the awake hosts.
 - `--renders-template` and `--renders-subnet` (also `FLEET_RENDERS_TEMPLATES` and
   `FLEET_RENDERS_SUBNETS`, comma separated, the same `<region>:<name>` form) are pages mode's
   host's launch templates and subnets, in one region (templates in two regions stop the
@@ -1129,9 +1170,8 @@ restores what it can and releases what was bound to the old process:
   the coordinator's own (`Origin` naming the request's `Host`) nor one given with
   `--allowed-origin`. A request without `Origin` (not a browser) is served.
 - `/live` refuses a socket with `503` (`Retry-After: 30`, body `too many connections from this
-  network` or `the coordinator is full`) while its client holds 8 open sockets if it is an
-  IPv6 /64 (one subscriber) or 64 if it is an IPv4 address (carrier-grade NAT puts many
-  subscribers behind one), or the coordinator holds 5,000 in all (about its memory's worth at
+  network` or `the coordinator is full`) while its client holds 64 open sockets (an IPv4 address
+  under carrier-grade NAT and an office's IPv6 /64 are both many people), or the coordinator holds 5,000 in all (about its memory's worth at
   about 160 KB a socket, docs/fleet/ARCHITECTURE.md), which is what bounds memory. A page
   holds one. The
   page does not read the status: a browser's WebSocket reports a refused handshake as a failed
@@ -1348,6 +1388,9 @@ The snapshot's `state.potato` is absent until a host has run players, else:
 - A player's `cpu_wait_ms` is how long its latest wake waited for a free CPU (null: it did
   not wait), and `ready_margin_ms` how long before the throw to it began it was ready at its
   latest catch (negative: the thrower waited; null for a round's first catch).
+- `snapshot`: `{"step": "boot", "at": 1762317000000}` while the host makes the snapshot every
+  player starts from (`step` as in `potato_snapshot`; `at` is when the step started), so no
+  player can run yet; null after that.
 - `host`: the potato host, by its agent's name (as a tile's `host`); null while none is
   connected. The viewer-path smoke attributes its potato probe to it for the image release
   gate.
@@ -1629,13 +1672,16 @@ a snapshot of 271,732 bytes (525 a server). So:
   ```
 
   `rows` is 8 bytes for each of the host's servers, in the order of `field.hosts[].servers`:
-  the phase (0 not reported, 1 restoring, 2 forking, 3 running, 4 failed), ticks per second
+  the phase (0 nothing yet, 1 restoring, 2 forking, 3 running, 4 failed), ticks per second
   times ten (255: none), players (255: none), a zero, then two little-endian 16-bit numbers:
   seconds since this launch's first chunk, and the launch's milliseconds to that chunk (65535:
   none; a larger value is 65534). "None" is what the host did not read, and a page draws
-  nothing for it, never a zero. `t` is the host's clock. `cpus`, `busy` (CPUs busy over the last
-  second) and the memory figures (`MemTotal`, and `MemTotal` less `MemAvailable`) are the whole
-  host's, whatever else it runs; each is absent when the host could not read it. A page whose
+  nothing for it, never a zero. A server with phase 0 beside others with a phase waits for its
+  turn: a host restores a few at a time. `t` is the host's clock. `cpus`, `busy` (CPUs busy over
+  the last second) and the memory figures (`MemTotal`, and `MemTotal` less `MemAvailable`) are the
+  whole host's, whatever else it runs. For an agent in a container they are the container's own
+  (its cgroup's CPU time, its limit, and its memory without the page cache), because the rest of
+  that machine is somebody else's. Each is absent when the agent could not read it. A page whose
   rows are not 8 bytes for each server of the host in its snapshot ignores them. The messages
   are no part of the state: they move no version, nothing stores them, and a page that asks
   later gets each host's latest at its next report. A page from before them sends no
@@ -1644,8 +1690,8 @@ a snapshot of 271,732 bytes (525 a server). So:
   Rows are a reading, and an old reading is none. `received_at` is the coordinator's clock when
   the report reached it; rows older than 5 s (`STATUS_EXPIRE_MS`, five missed reports) are
   sent to no page, and a page that holds them shows their servers as not reported, never as
-  they last were. A host whose last server is unassigned sends one report with every row not
-  reported and then none. The coordinator takes a report only from the host's current
+  they last were. A host whose last server is unassigned sends one report with every row's phase
+  0 and then none. The coordinator takes a report only from the host's current
   connection and only when `rows` is base64 of whole rows for no more servers than the host's
   hello said it runs; anything else is dropped. It takes them no closer together than 500 ms
   (an agent sends one a second): of those that come sooner it keeps the latest and takes it
@@ -1692,7 +1738,7 @@ host to the page on the host's frame socket; the coordinator carries the summary
 | `build` | what runs, by name, for the `Setup` lists (absent when empty) |
 | `report`, `report_at` | the host's last report as it sent it (below), and when the coordinator received it; absent before the first |
 | `draining` | true once the host reported a spot interruption notice; absent otherwise |
-| `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's |
+| `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's; absent while the last report says `serving: false` |
 | `overlay` | `{"text"?, "transform"?, "chromium_only", "until", "seq"}`: what viewers put on every page; absent with none |
 | `transforms` | `{"both": [...], "chromium_only": [...]}`: the names a viewer may pick from |
 | `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two changes from one viewer |
@@ -1708,7 +1754,7 @@ sides render different work, and a page compares nothing across them.
 
 | intent | args | effect |
 |--------|------|--------|
-| `renders_overlay` | `{"text": "hello"}` | the text on every page: 1 to 40 characters once its ends are trimmed and each run of whitespace is one space, plain text (the host escapes it into the page). Refused with a control character (a tab or a newline is one), with a character that changes the direction of the text around it (the embeddings, overrides and isolates, U+202A to U+202E and U+2066 to U+2069), and when it shows nothing (only spaces, zero-width characters, fillers and the like). Checked alone by the text check as a `word` is, and its receipt carries the `check` |
+| `renders_overlay` | `{"text": "hello"}` | the text on every page: 1 to 40 characters once its ends are trimmed and each run of whitespace is one space, plain text (the host escapes it into the page). Refused with a control character (a tab or a newline is one), with a character that changes the direction of the text around it (the embeddings, overrides and isolates, U+202A to U+202E and U+2066 to U+2069), when it shows nothing (only whitespace, `Default_Ignorable_Code_Point` characters and the blank fillers), with a private-use or unassigned code point, and with a character that draws nothing where no script or emoji uses it (`fleet/core/src/text.rs` lists where each may stand: a joiner between emoji or after a virama, a zero-width space in Thai or Japanese, a direction mark in a text with a right-to-left letter, one variation selector after a character, the tags of a subdivision flag). Checked alone by the text check as a `word` is, and its receipt carries the `check` |
 | `renders_transform` | `{"name": "mirror"}` | one of `transforms`; any other name is refused |
 | `renders_clear` | `{}` | the text and the transform go; refused with nothing set |
 
@@ -1844,7 +1890,7 @@ A `/health` reply carrying `error` (the renderer failed) fails the relaunch at o
 
 ```json
 {"type": "renders", "at": 1795560000000, "frame_url": "wss://renders-h1-4f2a.tiles.example/frames",
- "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames",
+ "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames", "serving": true,
  "sides": {"fcvm": {"search": {"in_flight": 16, "phase": "holding", "limit": 16,
      "backed_off": {"from": 18, "cause": "render_time", "ratio": 1.3, "at": 1795559990000},
      "curve": [{"in_flight": 1, "renders_per_s": 1.9, "render_ms": 300.0}]},
@@ -1883,6 +1929,18 @@ subzone the coordinator names them as it names a host's aggregator: `renders-<ho
 AAAA the IPv6 address and `renders-<host>-<token>-v4` A the IPv4 address, a label minted once
 for those addresses and never answered before it is minted; `state.renders.frame_url` and
 `frame_url_v4` are then those names.
+
+`serving` says whether the host's frame socket is serving. The agent sets it once it runs a
+frame server; an agent without one sends none, and sends no `ipv6` or `ipv4` in its hello
+either, so nothing is named for it. While a report says `false` (the frame process exited, or
+cannot bind) the coordinator publishes none of the host's frame
+names: they leave `state.renders.frame_url`, `frame_url_v4` and the subzone, as a host's that
+leaves do, and the coordinator mints none. The first report after that without `false` names
+the socket again under a new label. A new hello does not: it says nothing of the socket and
+can come from the same agent dialing again, so a `false` stands until a report says
+otherwise. A report without the field (an agent built before it)
+counts as serving, so a rolling deploy in either order keeps a serving host's names; a
+coordinator built before the field ignores it.
 
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
   now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;
@@ -1998,6 +2056,17 @@ cpuset of that many host CPUs; absent means false). `kind` is one of:
 | `failed` | `stage` (`boot`, `sleep`, `wake`, `kickoff`), `error` | a step failed |
 
 The ball itself is never reported: the players throw it to each other.
+
+```json
+{"type": "potato_snapshot", "step": "save", "for_ms": 0}
+```
+
+Potato mode: the step the host is at with the snapshot every player starts from, and for how
+long it has been. `step` is `boot` (one player's machine is starting), `save` (it is being
+saved), `retry` (that failed, and the next try starts within 10 s) or `ready`. The agent sends
+it with an order that has `snapshot_steps`, and then when a step starts, while the latest order
+has it. It sends none otherwise, because a coordinator built before the message closes the
+connection on it.
 
 Every addition to these messages is an optional field. The coordinator closes an agent's
 connection on a message it cannot parse, so a new `kind` or a new message type from an agent
@@ -2157,7 +2226,7 @@ release, and the report must no longer be replayed.
 
 ```json
 {"type": "potato", "round": {"round": 8, "ring": [0, 1, 2, 3], "hold_ms": 666, "shrink_permille": 100,
- "min_hold_ms": 2, "flight_ms": 100, "colours": 12, "pace_ms": null}}
+ "min_hold_ms": 2, "flight_ms": 100, "colours": 12, "pace_ms": null, "snapshot_steps": true}}
 ```
 
 Potato mode, to the potato host only: the round its players play, or `{"round": null}`. The
@@ -2167,6 +2236,7 @@ and throws the first ball to `ring[0]` once that player accepts; a round it no l
 ends, and every awake player sleeps, so a ball still in the air drops. A new `pace_ms` in the
 same round goes to the awake players, whose next throws hold no longer than it. `flight_ms`
 is the most a thrower retries for: a player retries for its hold when that is shorter.
+`snapshot_steps` asks for `potato_snapshot` messages; absent means false.
 
 ```json
 {"type": "renders", "order": {"run": true, "overlay": {"text": "hello", "transform": "invert", "chromium_only": true, "seq": 3}}}
@@ -2257,6 +2327,8 @@ fcvm fleet agent (--stdio | --dial <wss url> [--access-secret <secret>]) --image
                  [--tls-publish-base <port> [--public-ipv4-from-imds]]
                  [--windows <n> --windows-image <dir> [--windows-bridge-image <image>]
                   [--windows-state-dir <dir>] [--windows-snapshot-dir <dir>] [--windows-idle-cpu <share>]]
+                 [--minecraft <n> [--minecraft-image <image> | --minecraft-snapshot <tag>]
+                  [--minecraft-snapshot-dir <dir>]]
 ```
 
 `--host-from-imds` names the host by its EC2 instance id. `--tls-secret` hands the fleet's
@@ -2289,9 +2361,18 @@ fcvm, with `--publish-limit-per-source 32`, "Connection limits"), and
 launch) as `ipv4`, with `v4_port` 443, the IPv4 front's port (below). Every place's
 TLS port is in its mode's range of `fleet/published-ports.json`: `<port>` plus the range's
 offset plus the place's index in its mode (GPU slots by GPU index, then Windows sandboxes,
-Minecraft servers and the aggregator in ranges of their own). The agent refuses to start with
+the aggregator and Minecraft servers in ranges of their own). The agent refuses to start with
 more places of a mode than its range holds, and an `--aggregate-tls-port` other than the
-declared one.
+declared one. A range is `published` when the security group also admits its ports from
+viewers; Minecraft's is not (1024 ports at offset 1000, after every published range), so a
+Minecraft server's IPv4 listener is reached only through the front. A host runs as many
+servers as its IPv6 neighbour table, store, memory and CPUs hold, and at most the range's 1024
+(docs/fleet/minecraft.md, "What bounds N"); the agent refuses a count the neighbour tables
+have no room for (about 39 servers at the kernel's default of 1024 IPv6 entries). Over IPv6
+each server has its own address in the host's prefix, on 443.
+
+Without a prefix the servers run in rootless mode, each published at a host port of its own
+(docs/fleet/minecraft.md, "Without an IPv6 prefix").
 
 #### The IPv4 front
 
@@ -2327,15 +2408,24 @@ this one route (`src/fleet/agent/sni.rs`). Minecraft's Java Edition game port (2
 IPv6) is not TLS and not part of it.
 
 Rollout: the places' own ports still listen, as the front's backends, and the security group
-admits them as before (with the per-source cap of "Connection limits" on each), so a page
-that holds a URL an agent without the front published (`...-v4.<subzone>:<port>/...`) keeps working until that launch ends. The front takes effect
+admits the published ranges' ports as before (with the per-source cap of "Connection limits"
+on each), so a page that holds a URL an agent without the front published
+(`...-v4.<subzone>:<port>/...`) keeps working until that launch ends. The front takes effect
 on a host started from a host image built with it (the agent binary is in the image). The
 security group's rule for 443 from any IPv4 address already covers the hosts (it is the
-fleet's one group, shared with the EC2 tiles). The per-place range can leave the security
+fleet's one group, shared with the EC2 tiles). A published range can leave the security
 group once no host runs an older image: then no published name carries a port other than 443
 (check the coordinator's state for a `frame_url_v4` with a port), and the places' ports are
-only the front's backends. The viewer-path smoke accepts both 443 and a place's own port
-until then. The host
+only the front's backends. The viewer-path smoke accepts both 443 and a place's own port in a
+published range or a retired one of its mode until then, and only 443 otherwise. Minecraft's
+range left the published ones first (#2119). An agent built before that listens for
+Minecraft's view sockets at offsets 12 to 15 and runs at most 4 servers; those offsets are
+`gpu_host_ipv4.retired`, which the security group keeps admitting while a host can boot such
+an image and no agent allocates. One built after it runs up to 1024, whose listeners only the
+front reaches, and its image says so (`MINECRAFT_SERVERS_MAX` in
+`/etc/fcvm-fleet/minecraft.env`, `fleet/ami/host/build.sh`). The host bootstrap is to give
+`--minecraft` past 4 only to such an image; that check is in the host's Terraform
+(ejc3/aws#1163), not in this repository, and until it lands every host gets at most 4. The host
 AMI's unit (`fcvm-fleet-agent.service`, `ExecStart=/usr/local/bin/fcvm fleet agent
 $FLEET_AGENT_ARGS`) takes, in `/etc/fcvm-fleet/agent.env`:
 
@@ -2671,7 +2761,14 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   layout change sends a new header and a keyframe. A tile stream's own header can change
   mid-stream (a re-tile changes its height at `rect_from_frame`); the aggregator takes the
   new header and decodes the frames that follow at its size. Each generation subscribes
-  with `?h=` of its own tile height.
+  with `?h=` of its own tile height. A renderer reads that height under the rectangle it
+  draws at that moment, which for a new generation's streams is still the old one, and
+  keeps `full_height` when it moves ("Layout generations"). So when a stream's header has a
+  `full_height` other than the region's image (by more than rounding), the aggregator sends
+  `{"h": <height>}` with the height that makes them equal.
+- A tile whose `full_width x full_height` is the region's grid is copied pixel for pixel.
+  Any other is resampled (bilinear) onto the region's grid, so a tile covers its whole
+  place at whatever size it streams.
 - A layout of a newer `generation` (a re-tile) swaps the way the page does: the
   aggregator keeps composing the old layout up to the frame before `from_frame` and
   subscribes to the new layout's tiles, dropping their frames before `from_frame`. Once

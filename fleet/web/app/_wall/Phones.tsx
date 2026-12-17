@@ -5,14 +5,13 @@
 // (state.phones.zoomed_out); which phone is opened is this viewer's own. The page measures the
 // stage, forwards input as actions and draws the view model core/phones.ts computes.
 
+import { PageCaption } from "./Landing.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
-  HIDDEN_PAUSE_MS,
+  PHONES_LINK,
   mirrorLeadMs,
   mirrorBanded,
   serverNow,
-  SITE,
-  streamsSuspended,
   zoomProgressAt,
   phonesView,
   sameViewer,
@@ -37,9 +36,10 @@ import type { MirrorIn, MirrorOut, MirrorStatsMsg } from "./mirror/mirror-msgs.t
 import { canDecodeH264, WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { Timeline } from "./FocusPanel.tsx";
-import { boxOf, sameBox, useMedia } from "./hooks.ts";
+import { boxOf, budgetParam, sameBox, saveData, useMedia, useTabVisibility } from "./hooks.ts";
 import "./phones.css";
 
 const localNow = () => performance.timeOrigin + performance.now();
@@ -216,8 +216,8 @@ function PanelView({
   );
 }
 
-export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null; mediaUrl: string }) {
-  const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl), [coordUrl, directUrl]);
+export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; mediaUrl: string; showStarts?: boolean }) {
+  const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl, { link: PHONES_LINK, waits: true }), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
   const [canDecode, setCanDecode] = useState(true);
@@ -253,34 +253,7 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
     };
   }, [client]);
 
-  // Hidden tabs do not count as viewers, and after HIDDEN_PAUSE_MS they close their frame streams.
-  useEffect(() => {
-    const send = () => client.setVisible(document.visibilityState === "visible");
-    send();
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const check = () => {
-      const ui = client.getState().ui;
-      const sus = streamsSuspended(ui.hiddenSince, localNow(), HIDDEN_PAUSE_MS);
-      if (sus !== ui.suspended) client.ui({ suspended: sus });
-    };
-    const onVisibility = () => {
-      send();
-      if (document.visibilityState === "hidden") {
-        if (client.getState().ui.hiddenSince === null) client.ui({ hiddenSince: localNow() });
-        timer ??= setInterval(check, 10_000);
-      } else {
-        if (timer) clearInterval(timer);
-        timer = null;
-        client.ui({ hiddenSince: null, suspended: false });
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    if (document.visibilityState === "hidden") onVisibility();
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      if (timer) clearInterval(timer);
-    };
-  }, [client]);
+  useTabVisibility(client);
 
   // Screen size and the stage.
   useEffect(() => {
@@ -411,8 +384,10 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
         readouts,
         mirrorPicture,
         mirrorUnavailable: mirrorGl === "unavailable" ? "This browser has no WebGL2, so it can show the video only." : null,
+        // ?budget= fixes it; a browser asking to save data stays at lo
+        budgetBps: budgetParam() ?? (saveData() ? PHONES_LINK.startBps : client.linkBudgetBps),
       }),
-    // readouts change with now and the worker's reports
+    // readouts and the link's budget change with now and the worker's reports
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [state, now, dpr, stage, progress, narrow, reducedMotion, openId, canDecode, takeover, mirrorStats, mirrorNote, mirrorGl],
   );
@@ -609,39 +584,40 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
     <>
       <canvas ref={canvasRef} className={`frames${painted ? " painted" : ""}`} aria-hidden="true" />
       <main className="phones-page" data-testid="phones" data-progress={view.layout?.eased.toFixed(3) ?? ""}>
-        <header className="phones-top">
-          <div className="masthead">
-            <div className="brand">
-              <span className="site">{SITE}</span>
-              <h1>{view.title}</h1>
-            </div>
-            <ModeSwitch current="phones" />
+        <header className="top-bar">
+          <ModeSwitch current="phones" showStarts={showStarts} />
+          <div className="actions">
+            {!panelOpen ? (
+              <button
+                type="button"
+                className="btn quiet"
+                disabled={view.zoom.disabled || zoomPending}
+                aria-pressed={view.zoom.out}
+                onClick={() => client.act("phones_zoom", { out: !view.zoom.out })}
+                data-testid="phones-zoom"
+              >
+                {view.zoom.label}
+              </button>
+            ) : null}
           </div>
-          {!panelOpen ? (
-            <button
-              type="button"
-              className="btn"
-              disabled={view.zoom.disabled || zoomPending}
-              aria-pressed={view.zoom.out}
-              onClick={() => client.act("phones_zoom", { out: !view.zoom.out })}
-              data-testid="phones-zoom"
-            >
-              {view.zoom.label}
-            </button>
-          ) : null}
         </header>
+        {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
+        {view.banner ? (
+          <p className="phones-banner" role="status" data-testid="phones-banner">
+            {view.banner}
+          </p>
+        ) : null}
         <div ref={stageRef} className="phones-stage" data-testid="phones-stage" />
+        <footer className="page-foot">
+          <PageCaption title={view.title} landing={view.landing} />
+        </footer>
       </main>
-      {view.banner ? (
-        <p className="phones-banner" role="status" data-testid="phones-banner">
-          {view.banner}
-        </p>
-      ) : null}
       {view.sleep ? (
         <div className="phones-sleep">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
         </div>
       ) : null}
+      {view.noVideo ? <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} /> : null}
       {view.empty ? (
         <p className="phones-empty" role="status" data-testid="phones-empty">
           {view.empty}

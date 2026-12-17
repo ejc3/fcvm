@@ -312,13 +312,15 @@ impl Rtnl {
         Err(last.expect("at least one attempt was made"))
     }
 
-    /// `ip link add NAME address MAC type bridge`.
-    pub fn add_bridge(&mut self, name: &str, mac: [u8; 6]) -> io::Result<()> {
+    /// `ip link add NAME [address MAC] type bridge`.
+    pub fn add_bridge(&mut self, name: &str, mac: Option<[u8; 6]>) -> io::Result<()> {
         let mut payload = ifinfomsg(0, 0, 0);
         let mut ifname = name.as_bytes().to_vec();
         ifname.push(0);
         attr(&mut payload, IFLA_IFNAME, &ifname);
-        attr(&mut payload, IFLA_ADDRESS, &mac);
+        if let Some(mac) = mac {
+            attr(&mut payload, IFLA_ADDRESS, &mac);
+        }
         let mut info = Vec::new();
         attr(&mut info, IFLA_INFO_KIND, b"bridge");
         attr(&mut payload, IFLA_LINKINFO, &info);
@@ -366,6 +368,365 @@ impl Rtnl {
         attr(&mut payload, IFA_LOCAL, &address.octets());
         attr(&mut payload, IFA_ADDRESS, &address.octets());
         self.change(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+}
+
+pub const RTM_NEWROUTE: u16 = 24;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+/// `rtm_type` of an ordinary route.
+pub const RTN_UNICAST: u8 = 1;
+const NLM_F_REPLACE: u16 = 0x100;
+
+/// One IPv4 route the kernel answered a lookup with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// `rtm_type`: [`RTN_UNICAST`] or another kind.
+    pub kind: u8,
+    /// The prefix length of the matched entry (32 for a resolved lookup).
+    pub prefix_len: u8,
+    /// `rtm_protocol`: who made the route.
+    pub protocol: u8,
+    pub gateway: Option<std::net::Ipv4Addr>,
+    /// The output link, absent for a multipath route.
+    pub oif: Option<u32>,
+}
+
+/// `struct rtmsg` for an IPv4 route: family, destination prefix, source prefix, tos,
+/// table, protocol, scope, type, flags.
+fn rtmsg(dst_len: u8, table: u8, protocol: u8, scope: u8, kind: u8, flags: u32) -> Vec<u8> {
+    let mut out = vec![
+        libc::AF_INET as u8,
+        dst_len,
+        0,
+        0,
+        table,
+        protocol,
+        scope,
+        kind,
+    ];
+    out.extend_from_slice(&flags.to_ne_bytes());
+    out
+}
+
+/// The route in an `RTM_NEWROUTE` message.
+fn parse_route(message: &Message) -> io::Result<Route> {
+    let header = message
+        .payload
+        .get(..12)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short rtmsg"))?;
+    let mut route = Route {
+        kind: header[7],
+        prefix_len: header[1],
+        protocol: header[5],
+        gateway: None,
+        oif: None,
+    };
+    for (kind, value) in message.attrs(12) {
+        match kind {
+            RTA_OIF if value.len() == 4 => {
+                route.oif = Some(u32::from_ne_bytes(value.try_into().unwrap()))
+            }
+            RTA_GATEWAY if value.len() == 4 => {
+                route.gateway = Some(<[u8; 4]>::try_from(value).unwrap().into())
+            }
+            _ => {}
+        }
+    }
+    Ok(route)
+}
+
+const RTA_PREFSRC: u16 = 7;
+const RTA_MULTIPATH: u16 = 9;
+const RTA_TABLE: u16 = 15;
+
+/// The name in an `RTM_NEWLINK` message, None for a message of another kind. A link
+/// message without a name is an error: a caller looking for a link by name would read it
+/// as absent.
+fn link_name_in(message: &Message) -> io::Result<Option<String>> {
+    if message.kind != RTM_NEWLINK {
+        return Ok(None);
+    }
+    let Some((_, name)) = message
+        .attrs(16)
+        .into_iter()
+        .find(|(kind, _)| *kind == IFLA_IFNAME)
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a link in the dump carries no name",
+        ));
+    };
+    let name = name.split(|b| *b == 0).next().unwrap_or_default();
+    Ok(Some(String::from_utf8_lossy(name).into_owned()))
+}
+
+/// The host's IPv4 default route: what `ip -4 route show default` prints as `dev` and
+/// `src`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultRoute {
+    /// The output link's index (the first next hop's for a multipath route), absent when
+    /// the route names none (a route through a nexthop object, without the kernel's
+    /// compatibility attributes).
+    pub oif: Option<u32>,
+    /// The route's preferred source address, when it names one.
+    pub source: Option<std::net::Ipv4Addr>,
+}
+
+/// The default route in an `RTM_NEWROUTE` message of the main table, or None when the
+/// message is another route.
+fn parse_default_route(message: &Message) -> Option<DefaultRoute> {
+    const RT_TABLE_MAIN: u32 = 254;
+    let header = message.payload.get(..12)?;
+    // family, destination prefix length, table, type.
+    if header[0] != libc::AF_INET as u8 || header[1] != 0 || header[7] != RTN_UNICAST {
+        return None;
+    }
+    let mut table = u32::from(header[4]);
+    let mut oif = None;
+    let mut source = None;
+    for (kind, value) in message.attrs(12) {
+        match kind {
+            RTA_TABLE if value.len() == 4 => table = u32::from_ne_bytes(value.try_into().unwrap()),
+            RTA_OIF if value.len() == 4 => {
+                oif = Some(u32::from_ne_bytes(value.try_into().unwrap()))
+            }
+            RTA_PREFSRC if value.len() == 4 => {
+                source = Some(<[u8; 4]>::try_from(value).unwrap().into())
+            }
+            // `struct rtnexthop`: length (2), flags, hops, ifindex (4).
+            RTA_MULTIPATH if oif.is_none() && value.len() >= 8 => {
+                oif = Some(u32::from_ne_bytes(value[4..8].try_into().unwrap()))
+            }
+            _ => {}
+        }
+    }
+    if table != RT_TABLE_MAIN {
+        return None;
+    }
+    Some(DefaultRoute { oif, source })
+}
+
+/// One IPv4 address of a link, as `ip -o -4 addr show` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    /// The index of the link that holds it.
+    pub index: u32,
+    /// The address itself (`IFA_LOCAL`; `IFA_ADDRESS` when there is no local address).
+    pub address: std::net::Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+/// The address in an `RTM_NEWADDR` message, or None when it carries no IPv4 address.
+fn parse_address(message: &Message) -> Option<Address> {
+    let header = message.payload.get(..8)?;
+    if header[0] != libc::AF_INET as u8 {
+        return None;
+    }
+    let index = u32::from_ne_bytes(header[4..8].try_into().unwrap());
+    let ipv4 = |value: &[u8]| {
+        <[u8; 4]>::try_from(value)
+            .ok()
+            .map(std::net::Ipv4Addr::from)
+    };
+    let attrs = message.attrs(8);
+    let find = |wanted| {
+        attrs
+            .iter()
+            .find(|(kind, _)| *kind == wanted)
+            .and_then(|(_, v)| ipv4(v))
+    };
+    let address = find(IFA_LOCAL).or_else(|| find(IFA_ADDRESS))?;
+    Some(Address {
+        index,
+        address,
+        prefix_len: header[1],
+    })
+}
+
+impl Rtnl {
+    /// A request answered with messages and then an acknowledgement (`RTM_GET*` for one
+    /// object): the messages.
+    fn request(&mut self, kind: u16, payload: &[u8]) -> io::Result<Vec<Message>> {
+        let sequence = self.send(kind, NLM_F_ACK, payload)?;
+        self.replies(sequence)
+    }
+
+    /// `ip route get ADDRESS`: the route a packet to the address takes, one lookup in this
+    /// namespace's routing tables whatever their size. An address with no route is the
+    /// error `ENETUNREACH`.
+    pub fn route_get(&mut self, address: std::net::Ipv4Addr) -> io::Result<Route> {
+        let mut payload = rtmsg(32, 0, 0, 0, 0, 0);
+        attr(&mut payload, RTA_DST, &address.octets());
+        let replies = self.request(RTM_GETROUTE, &payload)?;
+        let reply = replies
+            .iter()
+            .find(|m| m.kind == RTM_NEWROUTE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no route in the reply"))?;
+        parse_route(reply)
+    }
+
+    /// `ip -4 route show default`, first line: the first unicast default route of the main
+    /// table, as its output link and its preferred source (`src`), or None when the table
+    /// has none. One dump of the main table, filtered by the kernel to its unicast routes
+    /// (strict checking is on); an IPv4 route dump is never marked interrupted. A multipath
+    /// route gives its first next hop's link.
+    pub fn default_route(&mut self) -> io::Result<Option<DefaultRoute>> {
+        const RT_TABLE_MAIN: u8 = 254;
+        let header = rtmsg(0, RT_TABLE_MAIN, 0, 0, RTN_UNICAST, 0);
+        let messages = self.dump(RTM_GETROUTE, &header)?;
+        for message in messages.iter().filter(|m| m.kind == RTM_NEWROUTE) {
+            if let Some(route) = parse_default_route(message) {
+                return Ok(Some(route));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `ip -o link show`: the name of every link in this namespace, in one dump.
+    pub fn link_names(&mut self) -> io::Result<Vec<String>> {
+        let links = self.dump(RTM_GETLINK, &[0u8; 16])?;
+        let mut names = Vec::with_capacity(links.len());
+        for link in &links {
+            names.extend(link_name_in(link)?);
+        }
+        Ok(names)
+    }
+
+    /// `ip route replace DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table.
+    pub fn replace_route(
+        &mut self,
+        destination: std::net::Ipv4Addr,
+        prefix: u8,
+        gateway: std::net::Ipv4Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        let mut payload = rtmsg(
+            prefix,
+            RT_TABLE_MAIN,
+            RTPROT_BOOT,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        );
+        attr(&mut payload, RTA_DST, &destination.octets());
+        attr(&mut payload, RTA_GATEWAY, &gateway.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &payload)
+    }
+
+    /// `ip -o -4 addr show`: every IPv4 address in this namespace, on links that are up or
+    /// down, in one dump.
+    pub fn ipv4_addresses(&mut self) -> io::Result<Vec<Address>> {
+        let messages = self.dump(RTM_GETADDR, &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0])?;
+        Ok(messages.iter().filter_map(parse_address).collect())
+    }
+
+    /// `ip route add DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table; an
+    /// existing route to the destination is an `EEXIST` error.
+    pub fn add_route(
+        &mut self,
+        destination: std::net::Ipv4Addr,
+        prefix: u8,
+        gateway: std::net::Ipv4Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        let mut payload = rtmsg(
+            prefix,
+            RT_TABLE_MAIN,
+            RTPROT_BOOT,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        );
+        if prefix > 0 {
+            attr(&mut payload, RTA_DST, &destination.octets());
+        }
+        attr(&mut payload, RTA_GATEWAY, &gateway.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip route add DESTINATION/PREFIX dev INDEX` in the main table, IPv4 or IPv6, with no
+    /// gateway: the destination is on the link (an IPv4 route has link scope). A prefix of
+    /// 0 is the default route.
+    pub fn add_device_route(
+        &mut self,
+        destination: std::net::IpAddr,
+        prefix: u8,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        const RT_SCOPE_LINK: u8 = 253;
+        let (family, scope, octets) = match destination {
+            std::net::IpAddr::V4(v4) => (libc::AF_INET, RT_SCOPE_LINK, v4.octets().to_vec()),
+            std::net::IpAddr::V6(v6) => (libc::AF_INET6, RT_SCOPE_UNIVERSE, v6.octets().to_vec()),
+        };
+        let mut payload = rtmsg(prefix, RT_TABLE_MAIN, RTPROT_BOOT, scope, RTN_UNICAST, 0);
+        payload[0] = family as u8;
+        if prefix > 0 {
+            attr(&mut payload, RTA_DST, &octets);
+        }
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip -6 addr add ADDRESS/PREFIX dev INDEX nodad`: usable at once, with no duplicate
+    /// detection run out of the link first.
+    pub fn add_address6(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv6Addr,
+        prefix: u8,
+    ) -> io::Result<()> {
+        const IFA_F_NODAD: u8 = 0x02;
+        let mut payload = vec![libc::AF_INET6 as u8, prefix, IFA_F_NODAD, 0];
+        payload.extend_from_slice(&index.to_ne_bytes());
+        attr(&mut payload, IFA_LOCAL, &address.octets());
+        attr(&mut payload, IFA_ADDRESS, &address.octets());
+        self.change(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip -6 neigh add proxy ADDRESS dev INDEX`: the link answers neighbour solicitations
+    /// for `address` with its own MAC (when `proxy_ndp` is on for it).
+    pub fn add_proxy_neighbour6(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv6Addr,
+    ) -> io::Result<()> {
+        const NUD_PERMANENT: u16 = 0x80;
+        const NTF_PROXY: u8 = 0x08;
+        // struct ndmsg: family, two pad bytes, ifindex, state, flags, type.
+        let mut payload = vec![libc::AF_INET6 as u8, 0, 0, 0];
+        payload.extend_from_slice(&(index as i32).to_ne_bytes());
+        payload.extend_from_slice(&NUD_PERMANENT.to_ne_bytes());
+        payload.push(NTF_PROXY);
+        payload.push(0);
+        attr(&mut payload, NDA_DST, &address.octets());
+        self.change(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip addr del ADDRESS/PREFIX dev INDEX`.
+    pub fn del_address(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv4Addr,
+        prefix: u8,
+    ) -> io::Result<()> {
+        let mut payload = vec![libc::AF_INET as u8, prefix, 0, 0];
+        payload.extend_from_slice(&index.to_ne_bytes());
+        attr(&mut payload, IFA_LOCAL, &address.octets());
+        attr(&mut payload, IFA_ADDRESS, &address.octets());
+        self.change(RTM_DELADDR, 0, &payload)
     }
 }
 
@@ -457,8 +818,23 @@ pub fn link_index(name: &str) -> io::Result<u32> {
     }
 }
 
+/// The name of the link `index` in this namespace, or None when it has none (it was
+/// deleted since its index was read).
+pub fn link_name(index: u32) -> Option<String> {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: the buffer is IF_NAMESIZE long, as if_indextoname requires.
+    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: if_indextoname wrote a NUL-terminated name into the buffer.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
+}
+
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const IFF_TUN: libc::c_short = 0x0001;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
 
@@ -528,17 +904,29 @@ pub fn add_attached_tap(name: &str) -> io::Result<OwnedFd> {
     )
 }
 
-/// Read and discard every frame waiting in the TAP queue `queue`, and say how many there
-/// were. The queue holds frames the namespace sent towards the VMM that the VMM had not
-/// read; with the queue kept open across VMMs the kernel never purges them (it does at the
-/// close of a queue), so they would be the next VMM's first frames.
+/// `ip tuntap add NAME mode tun`, attached: an L3 device that carries bare IP packets (no
+/// packet-information header) and exists for as long as the returned descriptor, or a
+/// copy of it, is open. Non-blocking, so whoever reads it can poll it.
+pub fn add_tun(name: &str) -> io::Result<OwnedFd> {
+    attach_tap(
+        name,
+        IFF_TUN | IFF_NO_PI,
+        libc::O_CLOEXEC | libc::O_NONBLOCK,
+    )
+}
+
+/// Read and discard every frame waiting in the TAP or TUN queue `queue`, and say how many
+/// there were. A TAP's queue holds frames the namespace sent towards the VMM that the VMM
+/// had not read, and a TUN's the packets routed towards the host that no forwarder read;
+/// with the queue kept open across lessees the kernel never purges them (it does at the
+/// close of a queue), so they would be the next lessee's first frames.
 ///
 /// This never waits. Non-blocking mode is a flag of the open file description, which
 /// every VMM that inherited the queue shares with the holder: one that cleared it would
 /// leave a plain read here waiting on an empty queue for ever, with the holder's one
 /// thread in it. So the flag is set again first, and each read follows a poll that says a
 /// frame is there.
-pub fn drain_tap(queue: &OwnedFd) -> io::Result<usize> {
+pub fn drain_queue(queue: &OwnedFd) -> io::Result<usize> {
     let mut on: libc::c_int = 1;
     // SAFETY: FIONBIO reads one int through the pointer, which outlives the call.
     if unsafe { libc::ioctl(queue.as_raw_fd(), libc::FIONBIO as _, &mut on) } != 0 {
@@ -566,7 +954,7 @@ pub fn drain_tap(queue: &OwnedFd) -> io::Result<usize> {
         }
         if ready.revents & libc::POLLIN == 0 {
             return Err(io::Error::other(format!(
-                "the TAP queue polls as {:#x}",
+                "the queue polls as {:#x}",
                 ready.revents
             )));
         }
@@ -625,7 +1013,7 @@ mod tests {
 
         let (done, result) = std::sync::mpsc::channel();
         let drained = queue.try_clone().unwrap();
-        std::thread::spawn(move || done.send(drain_tap(&drained)));
+        std::thread::spawn(move || done.send(drain_queue(&drained)));
         let count = result
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the drain waited on an empty queue")
@@ -636,7 +1024,7 @@ mod tests {
             0,
             "the queue is left non-blocking"
         );
-        assert_eq!(drain_tap(&queue).unwrap(), 0);
+        assert_eq!(drain_queue(&queue).unwrap(), 0);
     }
 
     /// One netlink message: header and payload, padded.
@@ -769,5 +1157,89 @@ mod tests {
         payload.extend_from_slice(&[40, 0, 1, 0, 9, 9]);
         let message = Message { kind: 0, payload };
         assert_eq!(message.attrs(4), vec![(IFLA_LINKINFO, &[1u8, 2, 3, 4][..])]);
+    }
+
+    /// A link's name is read from its message, and a link message without one is an
+    /// error, never a link that is absent.
+    #[test]
+    fn a_link_name_is_read_and_a_nameless_link_is_an_error() {
+        let link = |kind: u16, name: Option<&[u8]>| {
+            let mut payload = vec![0u8; 16];
+            if let Some(name) = name {
+                attr(&mut payload, IFLA_IFNAME, name);
+            }
+            Message { kind, payload }
+        };
+        assert_eq!(
+            link_name_in(&link(RTM_NEWLINK, Some(b"veth0-abc\0"))).unwrap(),
+            Some("veth0-abc".to_string())
+        );
+        assert_eq!(link_name_in(&link(RTM_NEWROUTE, None)).unwrap(), None);
+        assert!(link_name_in(&link(RTM_NEWLINK, None)).is_err());
+    }
+
+    /// The default route is the main table's unicast route of prefix length 0: its link
+    /// and its `src`; any other route is not it, and a multipath route gives its first
+    /// next hop's link.
+    #[test]
+    fn the_default_route_is_read_from_a_route_message() {
+        let route = |dst_len: u8, table: u32, kind: u8, attrs: &[(u16, Vec<u8>)]| {
+            let mut payload = rtmsg(dst_len, table.min(255) as u8, 3, 0, kind, 0);
+            attr(&mut payload, RTA_TABLE, &table.to_ne_bytes());
+            for (k, v) in attrs {
+                attr(&mut payload, *k, v);
+            }
+            Message {
+                kind: RTM_NEWROUTE,
+                payload,
+            }
+        };
+        let oif = [(RTA_OIF, 2u32.to_ne_bytes().to_vec())];
+        let src = (RTA_PREFSRC, vec![10, 20, 30, 40]);
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[oif[0].clone(), src.clone()])),
+            Some(DefaultRoute {
+                oif: Some(2),
+                source: Some(std::net::Ipv4Addr::new(10, 20, 30, 40))
+            })
+        );
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &oif)),
+            Some(DefaultRoute {
+                oif: Some(2),
+                source: None
+            })
+        );
+        assert_eq!(
+            parse_default_route(&route(30, 254, RTN_UNICAST, &oif)),
+            None
+        );
+        assert_eq!(
+            parse_default_route(&route(0, 1000, RTN_UNICAST, &oif)),
+            None
+        );
+        assert_eq!(parse_default_route(&route(0, 254, 7, &oif)), None);
+        // A default route with no link (a nexthop object) is still the default route.
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[])),
+            Some(DefaultRoute {
+                oif: None,
+                source: None
+            })
+        );
+        // Two next hops: length 8, flags, hops, ifindex 5; then ifindex 6.
+        let mut hops = Vec::new();
+        for index in [5u32, 6] {
+            hops.extend_from_slice(&8u16.to_ne_bytes());
+            hops.extend_from_slice(&[0, 0]);
+            hops.extend_from_slice(&index.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[(RTA_MULTIPATH, hops)])),
+            Some(DefaultRoute {
+                oif: Some(5),
+                source: None
+            })
+        );
     }
 }

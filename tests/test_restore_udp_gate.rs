@@ -38,9 +38,9 @@ async fn wait_for_log(path: &std::path::Path, marker: &str) -> Result<()> {
 /// program in its network namespace.
 ///
 /// Rootless: the VM's loopback address from its state, and nsenter into the user and
-/// network namespaces of a child of its fcvm process (the namespace holder). Bridged:
-/// the veth address and the named namespace, from the clone's log, which records both
-/// before the hold.
+/// network namespaces of a child of its fcvm process (the namespace holder). The clone
+/// writes the holder's PID to its state only after the hold. Bridged: the veth address
+/// and the named namespace, from the clone's log, which records both before the hold.
 async fn held_clone_network(
     name: &str,
     clone_pid: u32,
@@ -82,16 +82,10 @@ async fn held_clone_network(
                 .find(|vm| vm["name"] == name)
                 .and_then(|vm| vm["config"]["network"]["loopback_ip"].as_str())
                 .map(str::to_string);
-            let children =
-                std::fs::read_to_string(format!("/proc/{clone_pid}/task/{clone_pid}/children"))
-                    .unwrap_or_default();
-            let holder = children
-                .split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-                .find(|pid| {
-                    std::fs::read_link(format!("/proc/{pid}/ns/net"))
-                        .is_ok_and(|netns| netns != own_netns)
-                });
+            let holder = common::children_of(clone_pid).into_iter().find(|pid| {
+                std::fs::read_link(format!("/proc/{pid}/ns/net"))
+                    .is_ok_and(|netns| netns != own_netns)
+            });
             if let (Some(holder), Some(loopback)) = (holder, loopback) {
                 let prefix = [
                     "nsenter",
@@ -173,7 +167,7 @@ async fn test_restored_bridged_clone_udp_port_is_closed_until_the_restore_ack() 
 async fn closed_until_the_restore_ack(network: &str) -> Result<()> {
     let (baseline_name, clone_name, snapshot_name, _) =
         common::unique_names(&format!("udp-gate-{network}"));
-    let host_port = common::find_available_high_port()?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let publish = format!("{host_port}:5000/udp");
     let go_file = std::path::PathBuf::from(format!("/tmp/fcvm-{clone_name}.go"));
     let _ = std::fs::remove_file(&go_file);

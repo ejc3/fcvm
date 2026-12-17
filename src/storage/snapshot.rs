@@ -109,6 +109,11 @@ impl std::fmt::Display for SnapshotKind {
 /// kernel flushes nothing but the disks (reflinks, so already clean) to take it.
 pub const SNAPSHOT_DISK_SUBDIR: &str = "disk";
 
+/// Host-local directory beside `disk/` holding read-only reflinked replicas of `disk.raw`
+/// (`0.raw`..`7.raw`) so concurrent `FICLONE` clones do not serialize on a single source
+/// inode's `i_rwsem` (`lock_two_nondirectories`). Skipped by `snapshot export`.
+pub const SNAPSHOT_DISK_SHARDS_SUBDIR: &str = "disk-shards";
+
 /// The memory file's name in a snapshot's directory.
 pub const SNAPSHOT_MEMORY_FILE: &str = "memory.bin";
 
@@ -181,6 +186,13 @@ pub struct SnapshotConfig {
     pub memory_path: PathBuf,
     pub vmstate_path: PathBuf,
     pub disk_path: PathBuf,
+    /// Exact total extents across the snapshot's `disk/` files, counted once when the
+    /// snapshot is published or imported. Lets clones decide between small-disk reflink and
+    /// subvolume snapshot without a clone-time FIEMAP walk. `None` when the disk exceeds the
+    /// extent scan limit, for snapshots written before this field existed, or on filesystems
+    /// that do not report extents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_extents: Option<u64>,
     pub created_at: jiff::Timestamp,
     /// Type of snapshot: User (explicit) or System (auto-generated cache)
     pub snapshot_type: SnapshotType,
@@ -360,6 +372,13 @@ pub struct SnapshotMetadata {
     /// field existed; those restore on the binary their kernel profile resolves to.
     #[serde(default)]
     pub firecracker_bin: Option<PathBuf>,
+    /// What the Cloud Hypervisor that wrote this snapshot prints for `--version`
+    /// (`cloud-hypervisor v55.0-117-g4969a51a3d3f`). A restore runs only on a build that
+    /// prints the same, because Cloud Hypervisor's saved state is its own build's. None
+    /// for Firecracker snapshots, and for Cloud Hypervisor snapshots written before this
+    /// field existed, which no restore accepts.
+    #[serde(default)]
+    pub cloud_hypervisor_version: Option<String>,
     /// Balloon target in MiB the source VM booted with (--balloon). A memory
     /// restore gets the device from the VMM state. The cold boots, which are a
     /// disk-only clone and a restored clone's relaunch after a guest reboot,
@@ -375,6 +394,12 @@ pub struct SnapshotMetadata {
     /// device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
+    /// Queues of each drive when the source was booted with more than one (--drive-queues). A
+    /// memory restore gets them back with the devices, and nothing can change them there. A
+    /// cold boot of the disk attaches its drives with as many. None for one queue, which is
+    /// also what a snapshot without the field has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// The order the guest reported free pages at (`page_reporting_order`; a reported block
     /// is at least 4 KiB << order), read from the guest's
     /// `/sys/module/page_reporting/parameters/page_reporting_order` just before the pause
@@ -554,7 +579,7 @@ impl SnapshotManager {
 
         // Create snapshot directory
         let snapshot_dir = self.snapshots_dir.join(&config.name);
-        fs::create_dir_all(&snapshot_dir)
+        crate::paths::ensure_dir_async(&snapshot_dir)
             .await
             .context("creating snapshot directory")?;
 
@@ -596,9 +621,7 @@ impl SnapshotManager {
             anyhow::bail!("snapshot '{}' not found", name);
         }
 
-        let metadata_json = fs::read(&metadata_path)
-            .await
-            .context("reading snapshot metadata")?;
+        let metadata_json = std::fs::read(&metadata_path).context("reading snapshot metadata")?;
 
         let config = parse_snapshot_config(name, &metadata_json)?;
         let generation = SnapshotGeneration::from_config(&config, &metadata_json);
@@ -1151,6 +1174,7 @@ mod tests {
             memory_path: PathBuf::from("/path/to/memory.bin"),
             vmstate_path: PathBuf::from("/path/to/vmstate.bin"),
             disk_path: PathBuf::from("/path/to/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1175,6 +1199,7 @@ mod tests {
                     https_proxy: None,
                     namespace_name: None,
                     guest_mtu: None,
+                    gateway_through_egress_proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1202,8 +1227,10 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1369,6 +1396,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1393,6 +1421,7 @@ mod tests {
                     https_proxy: None,
                     namespace_name: None,
                     guest_mtu: None,
+                    gateway_through_egress_proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1420,8 +1449,10 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1470,6 +1501,7 @@ mod tests {
                 memory_path: PathBuf::from("/memory.bin"),
                 vmstate_path: PathBuf::from("/vmstate.bin"),
                 disk_path: PathBuf::from("/disk.raw"),
+                disk_extents: None,
                 created_at: jiff::Timestamp::now(),
                 snapshot_type: SnapshotType::System,
                 kind: SnapshotKind::Full,
@@ -1494,6 +1526,7 @@ mod tests {
                         https_proxy: None,
                         namespace_name: None,
                         guest_mtu: None,
+                        gateway_through_egress_proxy: None,
                     },
                     volumes: vec![],
                     health_check_url: None,
@@ -1521,8 +1554,10 @@ mod tests {
                     image_disk_identity: None,
                     hypervisor: Default::default(),
                     firecracker_bin: None,
+                    cloud_hypervisor_version: None,
                     balloon_mib: None,
                     balloon_free_page_reporting: false,
+                    drive_queues: None,
                     page_reporting_order: None,
                     parked_gpus: 0,
                     guest: Default::default(),
@@ -1558,6 +1593,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::System,
             kind: SnapshotKind::Full,
@@ -1582,6 +1618,7 @@ mod tests {
                     https_proxy: None,
                     namespace_name: None,
                     guest_mtu: None,
+                    gateway_through_egress_proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1609,8 +1646,10 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1771,6 +1810,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1795,6 +1835,7 @@ mod tests {
                     https_proxy: None,
                     namespace_name: None,
                     guest_mtu: None,
+                    gateway_through_egress_proxy: None,
                 },
                 volumes: vec![],
                 health_check_url: None,
@@ -1822,8 +1863,10 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -2021,8 +2064,10 @@ mod tests {
             image_disk_identity: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
+            cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             page_reporting_order: None,
             parked_gpus: 0,
             guest: Default::default(),

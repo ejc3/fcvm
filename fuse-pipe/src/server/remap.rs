@@ -126,6 +126,17 @@ fn table_paths(
     Ok(paths)
 }
 
+/// The paths a serialized inode table names below the mount's root, as
+/// [`RemapFs::restore_from_table`] would look them up in the directory a restore serves. Paths
+/// a table records as gone are not among them: a restore never looks those up.
+pub fn inode_table_paths(json: &str) -> Vec<Vec<u8>> {
+    RemapFs::<super::PassthroughFs>::parse_table(json)
+        .1
+        .into_values()
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
 impl<T: FilesystemHandler> RemapFs<T> {
     /// Create a new RemapFs wrapping the given handler.
     ///
@@ -2203,14 +2214,15 @@ mod tests {
         // Readdir on root
         remap.inner.set_response(VolumeResponse::DirEntries {
             entries: vec![
-                DirEntry::dot(1),                        // inner root ino
-                DirEntry::dotdot(1),                     // inner root parent
-                DirEntry::new(10, b"file1".to_vec(), 8), // inner_ino=10
-                DirEntry::new(20, b"file2".to_vec(), 8), // inner_ino=20, unknown
+                DirEntry::dot(1),                           // inner root ino
+                DirEntry::dotdot(1),                        // inner root parent
+                DirEntry::new(10, 3, b"file1".to_vec(), 8), // inner_ino=10
+                DirEntry::new(20, 4, b"file2".to_vec(), 8), // inner_ino=20, unknown
             ],
         });
         let readdir = VolumeRequest::Readdir {
             ino: 1, // root (stable = 1 = inner)
+            fh: 0,
             offset: 0,
             uid: 0,
             gid: 0,
@@ -2263,10 +2275,11 @@ mod tests {
 
         // Host renames file. Readdir now shows inner_ino=50 as "new_name"
         remap.inner.set_response(VolumeResponse::DirEntries {
-            entries: vec![DirEntry::new(50, b"new_name".to_vec(), 8)],
+            entries: vec![DirEntry::new(50, 3, b"new_name".to_vec(), 8)],
         });
         let readdir = VolumeRequest::Readdir {
             ino: 1,
+            fh: 0,
             offset: 0,
             uid: 0,
             gid: 0,
@@ -2403,6 +2416,7 @@ mod tests {
         remap.inner.set_response(VolumeResponse::DirEntriesPlus {
             entries: vec![DirEntryPlus {
                 ino: 60,
+                offset: 3,
                 name: b"auto_reg".to_vec(),
                 attr: make_attr(60),
                 generation: 0,
@@ -2818,11 +2832,12 @@ mod tests {
 
         // Host renames file. Readdir now shows inner_ino=50 as "renamed"
         remap.inner.set_response(VolumeResponse::DirEntries {
-            entries: vec![DirEntry::new(50, b"renamed".to_vec(), 8)],
+            entries: vec![DirEntry::new(50, 3, b"renamed".to_vec(), 8)],
         });
         remap.handle_request_with_groups(
             &VolumeRequest::Readdir {
                 ino: 1,
+                fh: 0,
                 offset: 0,
                 uid: 0,
                 gid: 0,

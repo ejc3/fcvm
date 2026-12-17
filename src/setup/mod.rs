@@ -1,13 +1,17 @@
+pub mod container_runtime;
+pub mod guest_files;
 pub mod kernel;
+pub mod libseccomp;
 pub mod nvidia;
 pub mod pasta;
 pub mod rootfs;
 pub mod storage;
+pub mod vmm_artifacts;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg, OFlag};
 use std::path::Path;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// The user who invoked sudo, resolved from SUDO_USER via passwd.
 ///
@@ -54,8 +58,8 @@ fn open_store_entry_nofollow(path: &Path) -> nix::Result<std::os::fd::OwnedFd> {
 
 /// Hand a content-addressed store entry back to the user who invoked sudo.
 ///
-/// The stores under assets_dir (kernels, pasta, firecracker, cloud-hypervisor,
-/// initrd, rootfs, cache; the list lives in src/paths.rs and in
+/// The stores under assets_dir (kernels, pasta, libseccomp, firecracker,
+/// cloud-hypervisor, initrd, rootfs, cache; the list lives in src/paths.rs and in
 /// scripts/normalize-store-ownership.sh) belong to the operator; root only
 /// writes there on the operator's behalf (`sudo fcvm setup`). Anything root
 /// leaves behind blocks the next rootless run from writing: a failed root
@@ -159,7 +163,7 @@ pub(crate) fn store_temp_path(final_path: &Path) -> std::path::PathBuf {
 /// guard does that.
 ///
 /// A SIGKILLed build drops nothing, so the temp is recorded with an owner of its own
-/// before it exists (`crate::reclaim`), and the next launch removes it.
+/// before it exists (`crate::reclaim`), and the next sweep removes it.
 pub(crate) struct StoreTemp {
     path: std::path::PathBuf,
     published: bool,
@@ -253,6 +257,18 @@ impl StoreTemp {
     }
 }
 
+impl StoreTemp {
+    /// Rename the temp onto `dest` without handing the file to the sudo invoker: it keeps
+    /// this process's uid, for a file only this user may own, such as root's record of a
+    /// stored package's digest.
+    pub(crate) fn rename_into(mut self, dest: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, dest)?;
+        self.published = true;
+        self.discard_record();
+        Ok(())
+    }
+}
+
 impl Drop for StoreTemp {
     fn drop(&mut self) {
         if self.published {
@@ -266,7 +282,7 @@ impl Drop for StoreTemp {
         };
         match removed {
             Ok(()) => self.discard_record(),
-            // The record stays, and the next launch tries again.
+            // The record stays, and the next sweep tries again.
             Err(err) => {
                 warn!(path = %self.path.display(), %err, "removing an unpublished store temp")
             }
@@ -313,6 +329,38 @@ pub(crate) fn run_build_as_sudo_invoker(
     cmd
 }
 
+/// A command whose environment a container engine reads: std's and tokio's `Command`.
+pub(crate) trait EngineCommand {
+    fn set_env(&mut self, name: &str, value: &str);
+}
+
+impl EngineCommand for std::process::Command {
+    fn set_env(&mut self, name: &str, value: &str) {
+        self.env(name, value);
+    }
+}
+
+impl EngineCommand for tokio::process::Command {
+    fn set_env(&mut self, name: &str, value: &str) {
+        self.env(name, value);
+    }
+}
+
+/// Give the container that `engine` runs the variable `name` = `value`, by name only: `-e
+/// <name>` goes into `args` and the value into the engine's own environment, which podman
+/// and docker read for a name given without a value. A proxy URL can carry credentials, and
+/// an argument is readable by every local user (`/proc/<pid>/cmdline`) and shown by anything
+/// that prints the command line.
+pub(crate) fn container_env(
+    engine: &mut impl EngineCommand,
+    args: &mut Vec<String>,
+    name: &str,
+    value: &str,
+) {
+    args.extend(["-e".to_string(), name.to_string()]);
+    engine.set_env(name, value);
+}
+
 /// Create the store directory holding `lock_path` and take an exclusive flock
 /// on it.
 ///
@@ -325,7 +373,7 @@ pub(crate) async fn lock_store_dir(lock_path: &Path, what: &str) -> Result<Flock
     let dir = lock_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("store lock {} has no parent", lock_path.display()))?;
-    tokio::fs::create_dir_all(dir)
+    crate::paths::ensure_dir_async(dir)
         .await
         .with_context(|| format!("creating {what} directory"))?;
     give_store_entry_to_invoker(dir);
@@ -353,20 +401,87 @@ pub(crate) async fn lock_store_dir(lock_path: &Path, what: &str) -> Result<Flock
     }
 }
 
+/// Delay before the second attempt of an archive download; it doubles for the third.
+pub(crate) const ARCHIVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Download a pinned source archive to `dest` from the first of `urls` that
+/// serves bytes with `sha256`. `what` names the archive in the error (pasta,
+/// libseccomp). Each URL gets three attempts, `retry_delay` apart (doubling),
+/// so one dropped TLS handshake costs a retry, not the setup (#1008). The
+/// checksum decides what is built, never the host it came from. The download
+/// runs as the sudo invoker, like the build that reads it.
+pub(crate) async fn fetch_verified_archive(
+    what: &str,
+    urls: &[String],
+    sha256: &str,
+    dest: &Path,
+    retry_delay: std::time::Duration,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut failures = Vec::new();
+    for url in urls {
+        let mut delay = retry_delay;
+        for attempt in 1..=3 {
+            let download = run_build_as_sudo_invoker(tokio::process::Command::new("curl").args([
+                "-fsSL",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "600",
+                "-o",
+            ]))
+            .arg(dest)
+            .arg(url)
+            .output()
+            .await
+            .context("running curl (is curl installed?)")?;
+            let outcome = if !download.status.success() {
+                format!(
+                    "curl {}: {}",
+                    download.status,
+                    String::from_utf8_lossy(&download.stderr).trim()
+                )
+            } else {
+                let bytes = tokio::fs::read(dest)
+                    .await
+                    .with_context(|| format!("reading {}", dest.display()))?;
+                let got = hex::encode(Sha256::digest(&bytes));
+                if got == sha256 {
+                    return Ok(());
+                }
+                format!("sha256 {got}, want {sha256}")
+            };
+            debug!(what, url, attempt, outcome, "source archive attempt failed");
+            failures.push(format!("{url} (attempt {attempt}): {outcome}"));
+            let _ = tokio::fs::remove_file(dest).await;
+            if attempt < 3 {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+    }
+    bail!(
+        "no source served the pinned {what} archive (sha256 {sha256}):\n  {}",
+        failures.join("\n  ")
+    )
+}
+
 pub use kernel::{
     ensure_cloud_hypervisor, ensure_kernel, ensure_profile_firecracker,
     get_configured_firecracker_for_profile, get_firecracker_for_profile, get_kernel_path,
     get_kernel_url_hash, get_profile_firecracker_path, install_host_kernel,
-    newest_cached_cloud_hypervisor, rebuild_kernel_from_source,
+    rebuild_kernel_from_source,
 };
+pub use libseccomp::{ensure_libseccomp, libseccomp_dir_for_config, LibseccompConfig};
 pub use nvidia::{
     ensure_nvidia_driver_image, get_nvidia_driver_image_path, profile_module_type,
     profile_nvidia_driver_image, ModuleType,
 };
 pub use pasta::{ensure_pasta, get_pasta_for_config};
 pub use rootfs::{
-    embedded_profile_firecracker_commit, ensure_fc_agent_initrd, ensure_rootfs,
-    firecracker_args_enable_nv2, get_kernel_profile, resolve_rootfs_type, KernelProfile,
+    configured_profile_firecracker_commit, embedded_profile_firecracker_commit,
+    ensure_fc_agent_initrd, ensure_rootfs, firecracker_args_enable_nv2, get_kernel_profile,
+    resolve_rootfs_type, KernelProfile,
 };
 pub use storage::ensure_storage;
 
@@ -543,7 +658,7 @@ mod store_ownership_tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(
-            std::fs::read_dir(&owners).unwrap().count(),
+            crate::reclaim::record_files(&owners).len(),
             0,
             "the temps' records were left"
         );
@@ -589,7 +704,7 @@ mod store_ownership_tests {
         );
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
         assert_eq!(
-            std::fs::read_dir(&owners).unwrap().count(),
+            crate::reclaim::record_files(&owners).len(),
             0,
             "records were left"
         );
@@ -606,5 +721,114 @@ mod store_ownership_tests {
             .unwrap();
         assert!(!staged.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"bytes");
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// One archive, two sources: the first does not answer (or serves other
+    /// bytes) and the second serves the pinned archive. The fetch takes the
+    /// second, and fails only when no source serves the pinned bytes (#1008).
+    #[tokio::test]
+    async fn a_source_archive_falls_through_to_the_next_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.tar.xz");
+        let other = dir.path().join("other.tar.xz");
+        std::fs::write(&good, b"the pinned archive").unwrap();
+        std::fs::write(&other, b"some other archive").unwrap();
+        let sha = hex::encode(Sha256::digest(b"the pinned archive"));
+        let url = |path: &Path| format!("file://{}", path.display());
+        let absent = url(&dir.path().join("absent.tar.xz"));
+        let dest = dir.path().join("dest.tar.xz");
+        let no_wait = std::time::Duration::ZERO;
+
+        for first in [absent.clone(), url(&other)] {
+            fetch_verified_archive("pasta", &[first.clone(), url(&good)], &sha, &dest, no_wait)
+                .await
+                .unwrap_or_else(|e| panic!("{first} then the pinned archive: {e:#}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"the pinned archive");
+        }
+
+        let err = fetch_verified_archive(
+            "pasta",
+            &[absent.clone(), url(&other)],
+            &sha,
+            &dest,
+            no_wait,
+        )
+        .await
+        .expect_err("no source served the pinned archive");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&absent) && text.contains("other.tar.xz") && text.contains("pasta"),
+            "{text}"
+        );
+        assert!(
+            !dest.exists(),
+            "a rejected download was left at {}",
+            dest.display()
+        );
+    }
+}
+
+#[cfg(test)]
+mod container_env_tests {
+    const PROXY: &str = "http://agent:s3cret@tunnel.example:3128";
+
+    /// `container_env` puts the name on the engine's command line and the value, a proxy URL
+    /// with credentials here, in the engine's environment only.
+    #[test]
+    fn container_env_keeps_the_value_off_the_command_line() {
+        let mut engine = std::process::Command::new("podman");
+        let mut args = vec!["run".to_string()];
+        super::container_env(&mut engine, &mut args, "https_proxy", PROXY);
+        assert_eq!(args, ["run", "-e", "https_proxy"]);
+        assert!(
+            engine
+                .get_envs()
+                .any(|(name, value)| name == "https_proxy"
+                    && value == Some(std::ffi::OsStr::new(PROXY))),
+            "the engine's environment has no https_proxy"
+        );
+    }
+
+    /// Every caller in setup that gives a container a variable goes through `container_env`:
+    /// the package download, its test, and the container runtime build driver, which does the
+    /// same in shell. A `-e` with `name=value` puts the value, a proxy URL's credentials
+    /// included, on the engine's command line. The driver's own run is checked in
+    /// `the_build_driver_hands_the_host_proxy_to_the_builder`.
+    #[test]
+    fn setup_gives_containers_their_environment_by_name_only() {
+        for (file, source) in [
+            ("src/setup/rootfs.rs", include_str!("rootfs.rs")),
+            (
+                "src/setup/container_runtime.rs",
+                include_str!("container_runtime.rs"),
+            ),
+        ] {
+            for (n, line) in source.lines().enumerate() {
+                assert!(
+                    !line.contains(concat!("format!(\"{name}", "={value}\")")),
+                    "{file}:{} passes a container variable with its value: {line}",
+                    n + 1
+                );
+            }
+            let loops = source
+                .matches("for (name, value) in &transport.env")
+                .count();
+            let helper = source.matches("container_env(&mut").count();
+            assert_eq!(
+                loops, helper,
+                "{file}: a transport.env loop does not use container_env"
+            );
+        }
+        let driver = include_str!("../../scripts/container-runtime-build.sh");
+        assert!(
+            !driver.contains("-e \"$var="),
+            "the runtime build driver passes a container variable with its value"
+        );
     }
 }

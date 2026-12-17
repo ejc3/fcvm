@@ -26,6 +26,8 @@
 //! from a published port during the restore is dropped too. That port is a listener's,
 //! and its replies are not expected before publication.
 
+use anyhow::{Context, Result};
+
 use super::types::{PortMapping, Protocol};
 
 /// The guest ports, in order and once each, of the UDP mappings.
@@ -58,22 +60,53 @@ pub fn close_batch(tap: &str, ports: &[u16]) -> String {
     batch
 }
 
-/// The shell lines that run [`close_batch`] in one `tc` process. Empty when there is
-/// nothing to gate.
-pub fn close_script(tap: &str, ports: &[u16]) -> String {
+/// The command that runs [`close_batch`], given on its stdin, in the namespace `enter`
+/// runs programs in. `tc` is started directly: a caller of fcvm may not be allowed a
+/// shell, and none is needed to give one program its input.
+fn close_command<'a>(enter: &[&'a str]) -> Vec<&'a str> {
+    [enter, &["tc", "-batch", "-"]].concat()
+}
+
+/// Closes the gate on `tap` for `ports`, in the network namespace that the command
+/// prefix `enter` runs a program in. Starts nothing when there is no port to gate.
+pub async fn close(enter: &[&str], tap: &str, ports: &[u16]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     let batch = close_batch(tap, ports);
     if batch.is_empty() {
-        return String::new();
+        return Ok(());
     }
-    format!("tc -batch - <<'{DELIMITER}'\n{batch}{DELIMITER}\n")
+    let command = close_command(enter);
+    let mut child = tokio::process::Command::new(command[0])
+        .args(&command[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting tc to close the clone's UDP gate")?;
+    let mut stdin = child.stdin.take().context("tc -batch stdin")?;
+    // A tc that ends before it has read its input says why on stderr, so its exit is
+    // reported before a failed write.
+    let written = stdin.write_all(batch.as_bytes()).await;
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .await
+        .context("waiting for tc to close the clone's UDP gate")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "closing the clone's UDP gate on {tap} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    written.context("writing the UDP gate's rules to tc")
 }
 
 /// The `tc` arguments that open the gate: the `clsact` qdisc goes with its filters.
 pub fn open_args(tap: &str) -> [&str; 5] {
     ["qdisc", "del", "dev", tap, "clsact"]
 }
-
-const DELIMITER: &str = "FCVM_TC_BATCH";
 
 #[cfg(test)]
 mod tests {
@@ -98,7 +131,25 @@ mod tests {
             vec![53, 9000]
         );
         assert!(published_udp_guest_ports(&mappings(&["8080:80"])).is_empty());
-        assert!(close_script("tap0", &[]).is_empty());
+        assert!(close_batch("tap0", &[]).is_empty());
+    }
+
+    #[test]
+    fn tc_is_started_without_a_shell() {
+        assert_eq!(
+            close_command(&["ip", "netns", "exec", "ns-x"]),
+            ["ip", "netns", "exec", "ns-x", "tc", "-batch", "-"]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_port_starts_nothing_and_a_failure_is_reported() {
+        let missing = ["/nonexistent/enter"];
+        close(&missing, "tap-x", &[]).await.unwrap();
+        close(&missing, "tap-x", &[53]).await.unwrap_err();
+        // `false` ends without reading its input, as a tc that cannot start its work does.
+        let error = close(&["false"], "tap-x", &[53]).await.unwrap_err();
+        assert!(error.to_string().contains("on tap-x failed"), "{error:#}");
     }
 
     #[test]

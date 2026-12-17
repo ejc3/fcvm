@@ -466,10 +466,33 @@ class Selection(unittest.TestCase):
         with self.assertRaises(RuntimeError) as raised:
             release.paired_build(self.ecr, a, is_ancestor=lambda x, y: (x, y) in {(a, b), (a, a), (b, b)},
                                  changed=lambda x, y: True, clock=lambda: 0.0, sleep=lambda t: None, timeout=60)
+        self.assertIsInstance(raised.exception, release.Refusal)  # CI prints a Refusal's message
         message = str(raised.exception)
         self.assertIn("newer lane build", message)
         self.assertIn("a rerun of this run cannot succeed", message)
         self.assertIn("workflow_dispatch of fleet-coordinator-deploy.yml at main's head", message)
+
+    def test_newer_lane_build_names_a_descendants_build_without_waiting(self):
+        a, b, c = "a" * 40, "b" * 40, "c" * 40
+        edges = {(a, b), (a, c), (b, c)}
+        is_ancestor = lambda x, y: x == y or (x, y) in edges
+        ask = lambda commit, changed: release.newer_lane_build(self.ecr, commit, is_ancestor=is_ancestor,
+                                                              changed=lambda x, y: changed)
+        self.assertIsNone(ask(a, True))  # nothing recorded
+        built = self.ecr.push("rev-" + b)
+        release.record(self.ecr, built)
+        self.assertEqual(ask(a, True), b)  # b is a descendant with other lane inputs
+        self.assertIsNone(ask(a, False))  # the same lane inputs: b's build pairs with a
+        self.assertIsNone(ask(b, True))  # b's own build
+        self.assertIsNone(ask(c, True))  # a build behind c waits for c's own build
+
+    def test_newer_lane_build_ignores_a_build_on_another_line(self):
+        a, b = "a" * 40, "b" * 40
+        built = self.ecr.push("rev-" + b)
+        release.record(self.ecr, built)
+        # b is neither behind nor a descendant of a: no descendant release is known to come.
+        self.assertIsNone(release.newer_lane_build(self.ecr, a, is_ancestor=lambda x, y: x == y,
+                                                   changed=lambda x, y: True))
 
     def test_a_build_of_a_commit_the_checkout_lacks_is_named_honestly(self):
         # keep-built's commit is not in this checkout (main moved after the run started): nothing about its
@@ -967,6 +990,8 @@ class Workflow(unittest.TestCase):
                    "rootfs-config.toml", "fleet/lambda/Makefile", "fleet/lambda/Containerfile",
                    "fleet/renderer/Makefile", "fleet/renderer/Containerfile"]
     BUILD_SCRIPTS = ["scripts/cargo-target-run.sh", "scripts/cargo-target-link.sh"]
+    # Trees outside the package and its path dependencies that their sources include files from.
+    INCLUDED_TREES = ["fc-agent/**", "tests/common/**"]
 
     @staticmethod
     def files(root):
@@ -1035,13 +1060,17 @@ class Workflow(unittest.TestCase):
     def test_a_change_to_anything_in_the_image_builds_it(self):
         inputs = self.inputs()
         # The derivation finds what a hand-written list missed.
-        for known in ("fleet/published-ports.json", "scripts/passt-udp-sock-errs-null-flow.patch",
+        for known in ("fleet/published-ports.json", "fleet/windows/fcvm-agent.ps1",
                       "fleet/core/tests/autopilot_lap.json", "fleet/web/core/layout.ts", "src/paths.rs"):
             self.assertIn(known, inputs)
         for event in ("push", "pull_request"):
             patterns = self.paths(event)
             missing = sorted(p for p in inputs if not any(fnmatch.fnmatchcase(p, g.replace("**", "*")) for g in patterns))
             self.assertEqual(missing, [], f"{event}: inputs of the lane image that start no build")
+            # The trees the sources include from by path are filtered as directories: a list of their
+            # files went stale with each new include (fc-agent/src/vsock.rs, tests/common/hang_guard.rs).
+            for tree in self.INCLUDED_TREES:
+                self.assertIn(tree, patterns, f"{event}: {tree} is filtered as a directory")
 
     def test_every_build_publishes_in_commit_order(self):
         publish = self.text.split("\n  publish:\n", 1)[1]

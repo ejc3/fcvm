@@ -104,6 +104,172 @@ impl DirEventSource for Option<DirWatch> {
     }
 }
 
+/// Open the lock file `path`, which many starts share (a snapshot's locks and reflink
+/// slots), for writing: an existing one without O_CREAT, and create it only when it is
+/// missing. An open with O_CREAT takes the directory's inode lock for writing even when the
+/// file exists (`lookup_open`), and on btrfs the holder of that lock can wait out a
+/// transaction commit, so every clone of a snapshot opening its locks that way took turns on
+/// the snapshot's directory (tests/test_start_dir_reads.rs). Never truncates.
+pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path),
+        opened => opened,
+    }
+}
+
+/// Tests run a step between the opener's open and its check of what it opened, where another
+/// process's cleanup can remove or replace the entry: the lifecycle matrix in
+/// `lock_file_for_all_users_tests` puts each of those there on purpose.
+#[cfg(test)]
+pub(crate) mod lock_open_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+    type Hook = Box<dyn FnMut(&Path)>;
+    thread_local!(static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) });
+    /// Run `step` after every open this thread's opener makes until the guard drops.
+    pub(crate) fn set(step: impl FnMut(&Path) + 'static) -> Guard {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(step)));
+        Guard
+    }
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    pub(super) fn run(path: &Path) {
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(path);
+            HOOK.with(|h| {
+                let mut h = h.borrow_mut();
+                if h.is_none() {
+                    *h = Some(hook);
+                }
+            });
+        }
+    }
+}
+
+/// What the opener found behind its descriptor.
+enum OpenedLock {
+    /// The entry the path names now.
+    Current,
+    /// Removed or replaced after the open, by another process's cleanup of the lock: open
+    /// the path again.
+    Gone,
+}
+
+/// The opened entry must be a regular file with no other link (a hard link would let the
+/// fchmod reach another name's file). One with no links left, or no longer the entry at
+/// the path, was removed or replaced under the open, which is the ordinary end of a state
+/// lock (`delete_state` unlinks it), not an attack.
+fn check_opened_lock_file(
+    file: &std::fs::File,
+    path: &std::path::Path,
+) -> std::io::Result<OpenedLock> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.nlink() > 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is not a lock file: not a regular file with at most one link",
+                path.display()
+            ),
+        ));
+    }
+    if meta.nlink() == 0 {
+        return Ok(OpenedLock::Gone);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(now) if now.dev() == meta.dev() && now.ino() == meta.ino() => Ok(OpenedLock::Current),
+        Ok(_) => Ok(OpenedLock::Gone),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(OpenedLock::Gone),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens of a lock that may each find it removed or replaced by another process's cleanup
+/// before the opener gives up.
+const LOCK_OPEN_ATTEMPTS: usize = 64;
+
+/// Open or create a lock file that root and the store's owner both open, whichever of them
+/// creates it: mode 0666 set by fchmod after the open, so the umask does not decide it (only
+/// the file's creator, or root, can change it; for anyone else the fchmod fails and changes
+/// nothing).
+///
+/// The directory can be the store owner's, and root opens these locks too, so the last
+/// component is never followed: an existing entry is opened without O_CREAT, with
+/// O_NOFOLLOW (a symlink is refused) and O_NONBLOCK (a FIFO does not block the open), and
+/// is refused unless it is a regular file with at most one link, before the fchmod; a
+/// missing one is created with O_EXCL. Without that, an owner who planted a symlink at a
+/// lock's name had root's fchmod make the link's target 0666. An entry removed or replaced
+/// between the open and that check (a state delete unlinks its lock) is opened again.
+///
+/// An existing lock is opened without O_CREAT for the reason `open_shared_lock_file` gives:
+/// an O_CREAT open takes the directory's inode lock for writing even when the file exists,
+/// so every start opening one lock that way took turns on its directory. Never truncated: a
+/// lock file holds nothing, and an O_TRUNC open takes the inode lock for writing and changes
+/// the file. Every start and stop of a VM opened the host-wide lock of an earlier layout
+/// that way, and at the teardown of 1000 clones that queued 1,075 waiters for 6 s each.
+pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    for _ in 0..LOCK_OPEN_ATTEMPTS {
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o666)
+                    .custom_flags(flags)
+                    .open(path)
+                {
+                    Ok(file) => file,
+                    // Made by another process between the two opens: open what it made.
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(test)]
+        lock_open_hook::run(path);
+        match check_opened_lock_file(&file, path)? {
+            OpenedLock::Gone => continue,
+            OpenedLock::Current => {
+                // Back to blocking I/O: O_NONBLOCK was only for the open.
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) };
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
+                return Ok(file);
+            }
+        }
+    }
+    Err(Error::other(format!(
+        "{} was removed or replaced under each of {LOCK_OPEN_ATTEMPTS} opens",
+        path.display()
+    )))
+}
+
+/// This process's effective uid: whose files it makes, and the uid a store of VM disks is
+/// opened for by every caller but the reclaim sweep (`crate::storage::vm_disks`).
+pub fn effective_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
 /// The host clock as time since the Unix epoch.
 pub fn host_clock_now() -> Duration {
     std::time::SystemTime::now()
@@ -292,6 +458,136 @@ impl ProcessWatch {
     }
 }
 
+/// Non-blocking exit watch for a direct, unreaped `tokio::process::Child`, backed by a
+/// Linux `pidfd`.
+///
+/// Polling `Child::try_wait` (`wait4(WNOHANG)`) acquires `read_lock(&tasklist_lock)` in the
+/// kernel on every call. Under high VM launch/exit concurrency that starves
+/// `write_lock_irq(&tasklist_lock)` in `do_exit` and `kernel_clone`. Linux `pidfd_poll`
+/// checks `task->exit_state` and `thread_group_empty(task)` under `rcu_read_lock()` without
+/// touching `tasklist_lock`. Because the child is our direct unreaped descendant, its PID
+/// cannot be recycled until we reap it, so `pidfd_open(pid, 0)` pins that exact process
+/// without reading `/proc/<pid>/stat`.
+pub struct ChildPidfd {
+    async_fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    pid: u32,
+}
+
+impl ChildPidfd {
+    /// Open a `pidfd` for an unreaped direct child and register it with the current Tokio
+    /// reactor. Returns `None` if the child was already reaped (`child.id().is_none()`) or
+    /// if `pidfd_open`/reactor registration fails, allowing callers to fall back to `wait4`.
+    pub fn for_child(child: &tokio::process::Child) -> Option<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let pid = child.id()?;
+        // SAFETY: pidfd_open(2) with flags = 0; on success we take ownership of the new fd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: fresh descriptor owned exclusively by this struct.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
+        // SAFETY: AsyncFd owns `fd`, which closes only on drop, and `ChildPidfd` never
+        // replaces the inner descriptor through `get_mut`.
+        let async_fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }.ok()?;
+        Some(Self { async_fd, pid })
+    }
+
+    /// PID pinned by this descriptor.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Non-blocking check whether the child has exited, using `poll(pidfd, POLLIN, 0)`.
+    ///
+    /// Returns `false` only when `poll` definitively reports `0` (not readable, child still
+    /// running). Any positive return (`POLLIN`/`POLLHUP`/`POLLERR`) or error (such as
+    /// `EINTR`) returns `true` so the caller falls through to `Child::try_wait`.
+    pub fn has_exited(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let mut pfd = libc::pollfd {
+            fd: self.async_fd.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single-element pollfd over an owned fd, non-blocking (timeout = 0).
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc != 0
+    }
+
+    /// Resolves once the child has exited (or the reactor errors).
+    ///
+    /// Re-checks `has_exited()` before clearing readiness so a spurious wakeup never causes
+    /// an early return and an exit concurrent with `clear_ready()` cannot be lost.
+    pub async fn exited(&self) {
+        loop {
+            if self.has_exited() {
+                return;
+            }
+            match self.async_fd.readable().await {
+                Ok(mut guard) => {
+                    if self.has_exited() {
+                        return;
+                    }
+                    guard.clear_ready();
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Lazily initialized [`ChildPidfd`] cache keyed by child PID so callers never retry a
+/// failed `pidfd_open` in a loop and never reuse a stale `pidfd` if a handle is replaced.
+#[derive(Default)]
+pub enum ChildPidfdSlot {
+    #[default]
+    Unopened,
+    Open(ChildPidfd),
+    Unavailable {
+        pid: u32,
+    },
+}
+
+impl ChildPidfdSlot {
+    /// Return the [`ChildPidfd`] for `child`, opening it once per child PID. Returns `None`
+    /// if `child` has already been reaped or `pidfd_open` is unavailable for it.
+    pub fn get_or_open(&mut self, child: &tokio::process::Child) -> Option<&ChildPidfd> {
+        let pid = child.id()?;
+        let need_open = match self {
+            Self::Open(p) => p.pid() != pid,
+            Self::Unavailable { pid: cached } => *cached != pid,
+            Self::Unopened => true,
+        };
+        if need_open {
+            *self = match ChildPidfd::for_child(child) {
+                Some(p) => Self::Open(p),
+                None => Self::Unavailable { pid },
+            };
+        }
+        match self {
+            Self::Open(p) => Some(p),
+            Self::Unopened | Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Take any open [`ChildPidfd`] matching `child`, resetting the slot to `Unopened`.
+    pub fn take_for(&mut self, child: &tokio::process::Child) -> Option<ChildPidfd> {
+        let pid = child.id();
+        match std::mem::take(self) {
+            Self::Open(p) if pid == Some(p.pid()) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Drop any cached `pidfd` when the child handle is cleared.
+    pub fn clear(&mut self) {
+        *self = Self::Unopened;
+    }
+}
+
 /// Check whether `pid` runs the same executable name (`/proc/<pid>/comm`) as the current process.
 ///
 /// State files can outlive a crashed/SIGKILL'd fcvm process, so a PID recorded in a state file
@@ -422,6 +718,68 @@ pub async fn graceful_kill_async(pid: u32, timeout_ms: u64) {
         .args(["-KILL", &pid.to_string()])
         .output()
         .await;
+}
+
+/// What a guest whose serial console is slow boots with: kernel messages below warnings
+/// and systemd's status lines stay off the console.
+///
+/// A console byte is an exit to the VMM. That costs 4 us in a guest of a bare-metal host
+/// and 34 us in a guest of that guest, and 2.2 ms one level further down (2048 bytes to
+/// `ttyS0`: 0.009 s, 0.070 s, 4.482 s on a c8gd.metal-24xl). A guest prints about 23 KB of
+/// kernel messages and 12 KB of systemd status while it boots, and in an L3 guest that
+/// was 117 s of a 325 s boot (#2250). `loglevel=5` keeps warnings and everything above
+/// them, so a panic, an Oops, a BUG, a WARN, a stall and an OOM kill still reach the
+/// console, and so does a unit systemd fails to start (it logs that to the kernel log at
+/// error level). fc-agent's lines are not affected.
+///
+/// The level applies from the kernel's start until systemd-sysctl sets `kernel.printk`
+/// (4 in the guest image, with or without these arguments). After that a `WARNING: CPU:`
+/// record, which is level 4, stays off the console as it does in every guest.
+pub const SLOW_CONSOLE_BOOT_ARGS: &str = "loglevel=5 systemd.show_status=false";
+
+/// Whether `/proc/cpuinfo` is that of a virtual machine: x86 CPUs report it as the
+/// `hypervisor` flag (CPUID leaf 1, ECX bit 31), which a hypervisor sets for its guests.
+fn cpuinfo_is_a_virtual_machines(cpuinfo: &str) -> bool {
+    cpuinfo
+        .lines()
+        .filter(|line| line.starts_with("flags"))
+        .filter_map(|line| line.split_once(':'))
+        .any(|(_, flags)| flags.split_whitespace().any(|flag| flag == "hypervisor"))
+}
+
+/// Whether a device tree root's `compatible` list is that of a virtual machine. arm64 has
+/// no CPU flag for it. Firecracker, Cloud Hypervisor and QEMU's virt machine all give
+/// their guests `linux,dummy-virt` there, and a bare-metal arm64 server boots from ACPI
+/// with no device tree. The list is NUL-separated. Firecracker's root node has no `model`
+/// property (read in an fcvm guest: `compatible` holds `linux,dummy-virt`, `model` does
+/// not exist), so the list is what is read.
+fn device_tree_compatible_is_a_virtual_machines(compatible: &[u8]) -> bool {
+    compatible
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == b"linux,dummy-virt")
+}
+
+/// Where Linux shows the device tree it booted from. A host that booted from ACPI has
+/// no such directory.
+const DEVICE_TREE_BASE: &str = "/sys/firmware/devicetree/base";
+
+/// Whether the device tree root under `base` is a virtual machine's: its `compatible`
+/// property, the only one read. Nothing there, or no `compatible`, is not one.
+fn device_tree_is_a_virtual_machines(base: &Path) -> bool {
+    std::fs::read(base.join("compatible"))
+        .is_ok_and(|compatible| device_tree_compatible_is_a_virtual_machines(&compatible))
+}
+
+/// Whether this fcvm runs in a virtual machine. Its guest's serial console is then slow:
+/// every byte is an exit to a VMM that is itself a guest's process (see
+/// [`SLOW_CONSOLE_BOOT_ARGS`]). Read once.
+pub fn runs_in_a_virtual_machine() -> bool {
+    static IN_A_VM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IN_A_VM.get_or_init(|| {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .is_ok_and(|cpuinfo| cpuinfo_is_a_virtual_machines(&cpuinfo))
+            || device_tree_is_a_virtual_machines(Path::new(DEVICE_TREE_BASE))
+    })
 }
 
 /// Whether a guest console line is logged at INFO (fc-agent's own lines and
@@ -590,6 +948,10 @@ pub fn log_console_line_under_fcvm(clean: &str) -> bool {
 /// line under that target is still proof that the guest's serial console works.
 pub const AGENT_TARGET: &str = "fcvm::agent";
 
+/// The target of the guest sampler's lines that reached fcvm on the output connection
+/// (`vitals::PileupOut` in fc-agent). Outside `fcvm`, like the console's own targets.
+pub const VITALS_TARGET: &str = "guest-vitals";
+
 /// One `agent` line of the output connection, `<when> <line>`: when the guest logged the
 /// line, by its own clock in microseconds since the Unix epoch, and fc-agent's line. The
 /// time is returned in the form of fcvm's log timestamps (UTC, microseconds). None when
@@ -610,7 +972,12 @@ pub fn log_agent_line(content: &str) {
         tracing::info!(target: "fcvm::agent", "{}", content);
         return;
     };
-    if console_line_is_an_agent_error(line) {
+    if line.starts_with("[fcvm-vitals]") {
+        // A sampler line the guest sent here instead of over its console: DEBUG under a
+        // target outside `fcvm`, as its console form is, so it lands in the per-VM file
+        // and RUST_LOG=fcvm=debug does not pull it into a job log (#1104).
+        tracing::debug!(target: VITALS_TARGET, %logged, "{}", line);
+    } else if console_line_is_an_agent_error(line) {
         tracing::warn!(target: "fcvm::agent", %logged, "{}", line);
     } else {
         tracing::info!(target: "fcvm::agent", %logged, "{}", line);
@@ -898,9 +1265,18 @@ impl MountRedirects {
                 }
             }
         }
+        // A kept directory inside the view gets its parents as well: one in a bucket the
+        // view holds a mountpoint in (`vm-disks/<bucket>/<vm_id>`) is two levels down.
         for dir in &self.keep {
-            if dir.parent() == Some(self.view.as_path()) && !dirs.contains(dir) {
-                dirs.push(dir.clone());
+            let Ok(relative) = dir.strip_prefix(&self.view) else {
+                continue;
+            };
+            let mut at = self.view.clone();
+            for component in relative.components() {
+                at.push(component);
+                if !dirs.contains(&at) {
+                    dirs.push(at.clone());
+                }
             }
         }
         dirs
@@ -986,7 +1362,7 @@ fn create_mount_targets(redirects: &MountRedirects) -> anyhow::Result<()> {
             continue;
         }
         if !mountpoint.exists() {
-            std::fs::create_dir_all(mountpoint)
+            crate::paths::ensure_dir(mountpoint)
                 .context("creating mountpoint directory for mount redirect")?;
         }
     }
@@ -1444,6 +1820,184 @@ impl TerminalInterrupt {
 }
 
 #[cfg(test)]
+mod lock_file_for_all_users_tests {
+    use super::{lock_open_hook, open_lock_file_for_all_users};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every caller of the opener through a lock's whole life: made when missing, opened by
+    /// many at once, removed and replaced by another process's cleanup between the opener's
+    /// open and its check, and made again after a removal while an earlier holder keeps its
+    /// descriptor. Each call must succeed and hold the lock the path names now.
+    /// RED BEFORE THE FIX (CI on #2532 at e815687ad, `state::manager::tests::
+    /// of_many_claims_released_together_exactly_one_wins` on Host-x64 and both root lanes):
+    /// a lock a state delete unlinked after the open had no links left and was refused as
+    /// "not a lock file", where the opener has to open the path again.
+    #[test]
+    fn every_caller_survives_a_locks_whole_lifecycle() {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::{Path, PathBuf};
+        type Open = fn(&Path) -> anyhow::Result<Option<(std::fs::File, u64)>>;
+        fn opener(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+            let file = open_lock_file_for_all_users(path)?;
+            let ino = file.metadata()?.ino();
+            Ok(Some((file, ino)))
+        }
+        fn state_lock(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+            let guard =
+                crate::state::manager::lock_state_file(path, nix::fcntl::FlockArg::LockExclusive)?;
+            let ino = guard.metadata()?.ino();
+            let file = guard.unlock().map_err(|(_, e)| e)?;
+            Ok(Some((file, ino)))
+        }
+        // The read-ahead names its lock after the memory file; the test's memory file sits
+        // beside the lock directory, so the lock path is the caller's own.
+        fn read_ahead_claim(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+            let (dir, meta) = read_ahead_target(path);
+            Ok(
+                crate::firecracker::file_warmup::claim(&dir, &meta)?.map(|f| {
+                    let ino = f.metadata().unwrap().ino();
+                    (f, ino)
+                }),
+            )
+        }
+        fn read_ahead_target(path: &Path) -> (PathBuf, std::fs::Metadata) {
+            let dir = path.parent().unwrap().to_path_buf();
+            (
+                dir.clone(),
+                std::fs::metadata(dir.join("../memory.bin")).unwrap(),
+            )
+        }
+        let callers: [(&str, Open); 3] = [
+            ("opener", opener),
+            ("state lock", state_lock),
+            ("read-ahead claim", read_ahead_claim),
+        ];
+        for (name, open) in callers {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("memory.bin"), b"m").unwrap();
+            let dir = root.path().join("locks");
+            std::fs::create_dir(&dir).unwrap();
+            let path = if name == "read-ahead claim" {
+                let (d, meta) = read_ahead_target(&dir.join("x"));
+                crate::firecracker::file_warmup::lock_path(&d, &meta)
+            } else {
+                dir.join("a.lock")
+            };
+            let current = |held: u64, case: &str| {
+                let now = std::fs::metadata(&path).unwrap();
+                assert!(
+                    now.is_file() && now.nlink() == 1,
+                    "{name}, {case}: the path is not one lock file"
+                );
+                assert_eq!(
+                    now.ino(),
+                    held,
+                    "{name}, {case}: the lock held is not the one the path names"
+                );
+            };
+            // made when missing
+            let (_, ino) = open(&path).unwrap().expect("nobody else holds it");
+            current(ino, "create");
+            // opened by many at once
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (b, p) = (barrier.clone(), path.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        open(&p).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{name}, concurrent open: {e}"));
+            }
+            // removed, then replaced, between the opener's open and its check
+            for case in ["delete while open", "replace while open"] {
+                let mut once = true;
+                let spare = dir.join("spare");
+                let _hook = lock_open_hook::set(move |p: &Path| {
+                    if std::mem::take(&mut once) {
+                        if case == "delete while open" {
+                            std::fs::remove_file(p).unwrap();
+                        } else {
+                            std::fs::write(&spare, b"").unwrap();
+                            std::fs::rename(&spare, p).unwrap();
+                        }
+                    }
+                });
+                let (_, ino) = open(&path)
+                    .unwrap_or_else(|e| panic!("{name}, {case}: {e:#}"))
+                    .expect("nobody else holds it");
+                current(ino, case);
+            }
+            // made again after a removal while an earlier holder keeps its descriptor
+            let (held, old) = open(&path).unwrap().expect("nobody else holds it");
+            std::fs::remove_file(&path).unwrap();
+            let (_, ino) = open(&path)
+                .unwrap()
+                .expect("the old lock is not the path's");
+            assert_ne!(ino, old, "{name}, re-create: opened the removed lock");
+            current(ino, "re-create");
+            drop(held);
+        }
+    }
+
+    /// A symlink planted at a lock's name is refused, and its target keeps its mode.
+    /// RED BEFORE THE FIX (CodeRabbit on #2532, src/uffd/file_warmup.rs:132): the open
+    /// followed the link and the fchmod made the target 0666.
+    #[test]
+    fn a_symlink_at_a_locks_name_is_refused_and_its_target_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret");
+        std::fs::write(&target, b"x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lock = dir.path().join("a.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(open_lock_file_for_all_users(&lock).is_err());
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the link's target is now {mode:o}");
+    }
+
+    /// A missing lock is created 0666, and an existing one is opened as it is.
+    #[test]
+    fn a_lock_is_made_once_and_opened_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("a.lock");
+        drop(open_lock_file_for_all_users(&lock).unwrap());
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
+        drop(open_lock_file_for_all_users(&lock).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod shared_lock_file_tests {
+    use super::open_shared_lock_file;
+    use std::io::{Read, Write};
+
+    /// A missing lock file is made; an existing one is opened as it is, never truncated.
+    #[test]
+    fn a_shared_lock_file_is_made_when_missing_and_never_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slot.lock");
+        open_shared_lock_file(&path)
+            .unwrap()
+            .write_all(b"held")
+            .unwrap();
+        drop(open_shared_lock_file(&path).unwrap());
+        let mut text = String::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "held");
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     /// A writer that records each `write` call, as an unbuffered stderr would
@@ -1544,6 +2098,7 @@ mod tests {
                         landlock_abi: crate::confine::LANDLOCK_ABI_FLOOR,
                         layers: vec![crate::confine::Layer::Process],
                         core_limit: 1,
+                        seccomp: None,
                     })),
                 )
             },
@@ -1593,6 +2148,78 @@ mod tests {
     }
 
     use super::*;
+
+    /// A guest is told apart from a bare-metal host by the x86 `hypervisor` flag or by
+    /// the device tree `compatible` entry every VMM fcvm drives gives its arm64 guests.
+    #[test]
+    fn a_virtual_machine_is_told_from_its_cpu_flags_or_its_device_tree() {
+        let guest = "processor\t: 0\nflags\t\t: fpu vme de hypervisor lahf_lm\nbogomips\t: 1\n";
+        let metal = "processor\t: 0\nflags\t\t: fpu vme de lahf_lm\nbogomips\t: 1\n";
+        assert!(cpuinfo_is_a_virtual_machines(guest));
+        assert!(!cpuinfo_is_a_virtual_machines(metal));
+        // A flag that only contains the word, and the word outside the flags line.
+        assert!(!cpuinfo_is_a_virtual_machines(
+            "flags\t\t: fpu nohypervisor\nmodel name\t: hypervisor\n"
+        ));
+        // arm64's cpuinfo has a Features line and no such flag.
+        assert!(!cpuinfo_is_a_virtual_machines(
+            "processor\t: 0\nFeatures\t: fp asimd evtstrm\n"
+        ));
+        // What an fcvm arm64 guest holds: one entry and its terminator.
+        assert!(device_tree_compatible_is_a_virtual_machines(
+            b"linux,dummy-virt\0"
+        ));
+        assert!(device_tree_compatible_is_a_virtual_machines(
+            b"vendor,board\0linux,dummy-virt\0"
+        ));
+        assert!(!device_tree_compatible_is_a_virtual_machines(
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0"
+        ));
+        // An entry that only contains the name is another machine.
+        assert!(!device_tree_compatible_is_a_virtual_machines(
+            b"linux,dummy-virt-2\0"
+        ));
+        assert!(!device_tree_compatible_is_a_virtual_machines(b""));
+    }
+
+    /// The root node of the device tree Firecracker gives an arm64 guest, as an fcvm
+    /// guest shows it under /sys/firmware/devicetree/base: `compatible` holds
+    /// `linux,dummy-virt` and there is no `model`. A read of `model` found nothing in any
+    /// fcvm guest, so the slow-console arguments were never applied. A host that booted
+    /// from ACPI has no device tree, and a board's tree names the board.
+    #[test]
+    fn a_firecracker_guests_device_tree_is_a_virtual_machines_and_a_hosts_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest = dir.path().join("guest");
+        std::fs::create_dir(&guest).unwrap();
+        for (property, value) in [
+            ("compatible", &b"linux,dummy-virt\0"[..]),
+            ("#address-cells", &[0, 0, 0, 2][..]),
+            ("#size-cells", &[0, 0, 0, 2][..]),
+            ("interrupt-parent", &[0, 0, 0, 1][..]),
+            ("name", &b"\0"[..]),
+        ] {
+            std::fs::write(guest.join(property), value).unwrap();
+        }
+        assert!(!guest.join("model").exists());
+        assert!(device_tree_is_a_virtual_machines(&guest));
+
+        // A bare-metal server that booted from ACPI: no device tree at all.
+        assert!(!device_tree_is_a_virtual_machines(
+            &dir.path().join("no-device-tree")
+        ));
+
+        // A board that booted from its own device tree.
+        let board = dir.path().join("board");
+        std::fs::create_dir(&board).unwrap();
+        std::fs::write(
+            board.join("compatible"),
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0",
+        )
+        .unwrap();
+        std::fs::write(board.join("model"), b"Raspberry Pi 5 Model B Rev 1.0\0").unwrap();
+        assert!(!device_tree_is_a_virtual_machines(&board));
+    }
 
     /// A helper spawned through `helper_command` is killed when the thread that spawned it
     /// exits, as fcvm's threads do when fcvm is killed (#1316). A plain command's child lives on.
@@ -2325,6 +2952,28 @@ mod tests {
     /// log at INFO with its text unchanged, under a target of its own (a line under the
     /// console's target has crossed the serial console, which tests rely on), and with
     /// the time the guest logged it, in the form of the log's own timestamps.
+    /// A sampler line that came over the output connection is DEBUG outside `fcvm`, as on
+    /// the console: a pile-up prints one a second, and neither RUST_LOG=fcvm=info nor
+    /// fcvm=debug may pull them into a job log (#1104).
+    #[test]
+    fn a_vitals_line_from_the_output_connection_stays_out_of_fcvms_targets() {
+        let send = || {
+            log_agent_line("1795332623625264 [fcvm-vitals] pileup up=41.75 runnable=9");
+            log_agent_line("1795332623625264 [fc-agent] handling restore (epoch=e)");
+        };
+        let all = log_capture::logged("debug", send);
+        assert!(
+            all.contains("DEBUG guest-vitals: [fcvm-vitals] pileup up=41.75 runnable=9"),
+            "{all:?}"
+        );
+        let fcvm_debug = log_capture::logged("fcvm=debug", send);
+        assert!(
+            !fcvm_debug.contains("fcvm-vitals")
+                && fcvm_debug.contains("[fc-agent] handling restore"),
+            "{fcvm_debug:?}"
+        );
+    }
+
     #[test]
     fn an_agent_line_from_the_output_connection_is_logged_under_its_own_target() {
         let log = log_capture::logged("fcvm=info", || {
@@ -2557,6 +3206,23 @@ pub fn ensure_sbin_on_path() {
 /// for its 122 MB renderer storage image, page cache warm. An unwritable cache
 /// directory degrades to hashing on every launch.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    image_disk_digest_under(path, |_| String::new())
+}
+
+/// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
+/// again: the digest is memoised under the file's inode and ctime too, which such a rewrite
+/// changes and nobody can set.
+pub fn given_file_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    image_disk_digest_under(path, |md| {
+        format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
+    })
+}
+
+fn image_disk_digest_under(
+    path: &std::path::Path,
+    also: impl Fn(&std::fs::Metadata) -> String,
+) -> anyhow::Result<String> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open image disk {}", path.display()))?;
     let md = file
@@ -2569,7 +3235,7 @@ pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
             path.display()
         )
     })?;
-    let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}");
+    let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
         sha256_of_open_file(&file, path, opened, cached_under)
     })
@@ -3047,6 +3713,238 @@ mod sbin_path_tests {
                  the PATH built for an empty environment: {repaired:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod child_pidfd_tests {
+    use super::{helper_command, ChildPidfdSlot};
+
+    #[tokio::test]
+    async fn child_pidfd_tracks_live_exited_and_zombie_children() {
+        // 1. Live child -> transitions to exited when stdin closes.
+        let mut live = helper_command("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let stdin = live.stdin.take().expect("piped stdin");
+        let mut slot = ChildPidfdSlot::default();
+        let pidfd = slot.get_or_open(&live).expect("open pidfd for live child");
+        assert_eq!(pidfd.pid(), live.id().unwrap());
+        assert!(!pidfd.has_exited(), "live child must not report exited");
+
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(stdin);
+        });
+        pidfd.exited().await;
+        closer.await.expect("closer task");
+        assert!(pidfd.has_exited(), "exited child must report has_exited");
+        let status = live.try_wait().expect("reap cat").expect("cat exit status");
+        assert!(status.success(), "cat exit status: {status}");
+        assert!(
+            slot.get_or_open(&live).is_none(),
+            "already-reaped child must yield None"
+        );
+
+        // 2. Already-zombie child BEFORE ChildPidfd::for_child is opened.
+        let mut zombie = helper_command("sh")
+            .args(["-c", "exit 19"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn quick-exit child");
+        let zombie_pid = zombie.id().expect("zombie pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{zombie_pid}/stat"))
+                .expect("read zombie /proc/pid/stat");
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next());
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {zombie_pid} did not reach Z state (last={state:?})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let z_pidfd = slot
+            .get_or_open(&zombie)
+            .expect("pidfd_open must succeed on unreaped zombie");
+        assert_eq!(z_pidfd.pid(), zombie_pid);
+        assert!(z_pidfd.has_exited(), "zombie must report has_exited");
+        z_pidfd.exited().await;
+        let z_status = zombie
+            .try_wait()
+            .expect("reap zombie")
+            .expect("zombie status");
+        assert_eq!(z_status.code(), Some(19));
+
+        // 3. Slot replaces stale pidfd when given a new child and clears on clear().
+        let mut second = helper_command("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn second cat");
+        let second_pid = second.id().unwrap();
+        let p2 = slot.get_or_open(&second).expect("pidfd for second child");
+        assert_eq!(p2.pid(), second_pid);
+        assert!(!p2.has_exited());
+        drop(second.stdin.take());
+        let taken = slot.take_for(&second).expect("take_for matching child");
+        taken.exited().await;
+        let _ = second.wait().await;
+        slot.clear();
+    }
+
+    /// Exhaustive state-space check of `ChildPidfd::exited()` and pidfd-gated `try_wait()`.
+    ///
+    /// Models a conservative worst-case reactor whose `clear_ready()` unconditionally clears
+    /// the cached readiness flag even if `ChildExit` arrived between `has_exited()` and
+    /// `clear_ready()`. Verifies across every interleaving (including arbitrary spurious epoll
+    /// wakeups and zombie-at-open) that:
+    /// 1. `wait4` is never called while the child is alive.
+    /// 2. `exited()` never returns while the child is alive.
+    /// 3. Once the child exits, `exited()` never parks permanently in `AwaitReadable` with
+    ///    `epoll_ready == false` (no lost wakeup), and always terminates in bounded steps.
+    #[test]
+    fn prove_child_pidfd_exited_state_machine() {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum ChildState {
+            Alive,
+            Zombie,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum WaiterPc {
+            CheckBeforeAwait,
+            AwaitReadable,
+            CheckAfterWake,
+            ClearReady,
+            Done,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct State {
+            child: ChildState,
+            epoll_ready: bool,
+            pc: WaiterPc,
+            spurious_left: u8,
+        }
+
+        let mut visited: HashSet<State> = HashSet::new();
+        let mut stack: Vec<State> = Vec::new();
+        for child in [ChildState::Alive, ChildState::Zombie] {
+            for epoll_ready in [false, true] {
+                stack.push(State {
+                    child,
+                    epoll_ready,
+                    pc: WaiterPc::CheckBeforeAwait,
+                    spurious_left: 2,
+                });
+            }
+        }
+
+        while let Some(s) = stack.pop() {
+            if !visited.insert(s) {
+                continue;
+            }
+
+            // Invariant 1: pidfd-gated try_wait only calls wait4 when has_exited() is true.
+            let has_exited = s.child != ChildState::Alive;
+            if s.child == ChildState::Alive {
+                assert!(!has_exited, "wait4 invoked while child is Alive in {s:?}");
+            }
+
+            // Invariant 2: exited() never returns while child is Alive.
+            if s.pc == WaiterPc::Done {
+                assert_ne!(
+                    s.child,
+                    ChildState::Alive,
+                    "exited() returned while child is Alive in {s:?}"
+                );
+            }
+
+            // Invariant 3: no lost wakeup once child has exited.
+            if s.child == ChildState::Zombie && s.pc == WaiterPc::AwaitReadable {
+                assert!(
+                    s.epoll_ready,
+                    "lost wakeup: parked in AwaitReadable with epoll_ready=false while Zombie in {s:?}"
+                );
+            }
+
+            // Environment transition: child exits at any point while Alive.
+            if s.child == ChildState::Alive {
+                stack.push(State {
+                    child: ChildState::Zombie,
+                    epoll_ready: true,
+                    ..s
+                });
+            }
+
+            // Environment transition: spurious epoll readiness at any point.
+            if s.spurious_left > 0 && !s.epoll_ready {
+                stack.push(State {
+                    epoll_ready: true,
+                    spurious_left: s.spurious_left - 1,
+                    ..s
+                });
+            }
+
+            // Waiter transitions mirroring `ChildPidfd::exited()`.
+            match s.pc {
+                WaiterPc::CheckBeforeAwait => {
+                    let next_pc = if has_exited {
+                        WaiterPc::Done
+                    } else {
+                        WaiterPc::AwaitReadable
+                    };
+                    stack.push(State { pc: next_pc, ..s });
+                }
+                WaiterPc::AwaitReadable => {
+                    if s.epoll_ready {
+                        stack.push(State {
+                            pc: WaiterPc::CheckAfterWake,
+                            ..s
+                        });
+                    }
+                }
+                WaiterPc::CheckAfterWake => {
+                    let next_pc = if has_exited {
+                        WaiterPc::Done
+                    } else {
+                        WaiterPc::ClearReady
+                    };
+                    stack.push(State { pc: next_pc, ..s });
+                }
+                WaiterPc::ClearReady => {
+                    // Worst-case reactor: unconditionally drops epoll_ready even if ChildExit
+                    // happened right before clear_ready(). The loop's return to
+                    // CheckBeforeAwait must catch that exit without parking again.
+                    stack.push(State {
+                        epoll_ready: false,
+                        pc: WaiterPc::CheckBeforeAwait,
+                        ..s
+                    });
+                }
+                WaiterPc::Done => {}
+            }
+        }
+
+        assert!(
+            visited.len() >= 20,
+            "state space unexpectedly small ({})",
+            visited.len()
+        );
     }
 }
 

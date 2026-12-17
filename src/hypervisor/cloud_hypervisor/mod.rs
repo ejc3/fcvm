@@ -71,6 +71,7 @@ pub struct CloudHypervisorBackend {
     api_socket: PathBuf,
     log_path: Option<PathBuf>,
     process: Option<Child>,
+    pidfd: crate::utils::ChildPidfdSlot,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     /// Reader task for the child's stderr pipe, awaited (bounded) before rendering
     /// `stderr_tail` on a launch failure so the tail is complete.
@@ -119,6 +120,7 @@ impl CloudHypervisorBackend {
             api_socket,
             log_path,
             process: None,
+            pidfd: crate::utils::ChildPidfdSlot::default(),
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             stderr_reader: None,
             client: None,
@@ -255,7 +257,19 @@ impl CloudHypervisorBackend {
                     self.stderr_tail_message()
                 );
             }
-            sleep(SOCKET_WAIT_RETRY_DELAY).await;
+            let pidfd = self
+                .process
+                .as_ref()
+                .and_then(|child| self.pidfd.get_or_open(child));
+            tokio::select! {
+                _ = sleep(SOCKET_WAIT_RETRY_DELAY) => {}
+                _ = async {
+                    match pidfd {
+                        Some(p) => p.exited().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
         }
         bail!(
             "Cloud Hypervisor API socket not ready after {} seconds",
@@ -348,10 +362,7 @@ impl CloudHypervisorBackend {
                 .pending
                 .net
                 .iter()
-                .map(|n| NetConfig {
-                    tap: n.tap.clone(),
-                    mac: n.mac.clone(),
-                })
+                .map(|n| NetConfig::new(n.tap.clone(), n.mac.clone()))
                 .collect(),
             vsock: self.pending.vsock.as_ref().map(|v| VsockConfig {
                 cid: v.cid,
@@ -378,6 +389,10 @@ impl Hypervisor for CloudHypervisorBackend {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::cloud_hypervisor()
+    }
+
+    fn vmm_log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
     }
 
     async fn spawn(&mut self, spec: &ProcessSpec) -> Result<()> {
@@ -469,7 +484,10 @@ impl Hypervisor for CloudHypervisorBackend {
         .context("spawning Cloud Hypervisor process")?;
         drop(child_events);
 
-        self.process = Some(spawned.child);
+        let child = spawned.child;
+        self.pidfd.clear();
+        let _ = self.pidfd.get_or_open(&child);
+        self.process = Some(child);
         self.stderr_reader = Some(spawned.stderr_reader);
         self.wait_for_api().await?;
         self.client = Some(ChClient::new(self.api_socket.clone()));
@@ -502,16 +520,24 @@ impl Hypervisor for CloudHypervisorBackend {
 
     fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         match self.process.as_mut() {
-            Some(p) => match p.try_wait().context("checking Cloud Hypervisor status")? {
-                Some(status) => {
-                    if let Some(monitor) = &self.reboot_monitor {
-                        monitor.abort();
+            Some(p) => {
+                if let Some(pidfd) = self.pidfd.get_or_open(p) {
+                    if !pidfd.has_exited() {
+                        return Ok(None);
                     }
-                    self.process = None;
-                    Ok(Some(status))
                 }
-                None => Ok(None),
-            },
+                match p.try_wait().context("checking Cloud Hypervisor status")? {
+                    Some(status) => {
+                        if let Some(monitor) = &self.reboot_monitor {
+                            monitor.abort();
+                        }
+                        self.process = None;
+                        self.pidfd.clear();
+                        Ok(Some(status))
+                    }
+                    None => Ok(None),
+                }
+            }
             None => bail!("Cloud Hypervisor process not running"),
         }
     }
@@ -521,29 +547,53 @@ impl Hypervisor for CloudHypervisorBackend {
             .process
             .as_mut()
             .context("Cloud Hypervisor process not running")?;
+        let pidfd = self.pidfd.get_or_open(process);
         let mut monitor_failure = None;
         let status = if let Some(monitor) = self.reboot_monitor.as_mut() {
-            tokio::select! {
-                biased;
-                status = process.wait() => status,
-                result = monitor => {
-                    self.reboot_monitor = None;
-                    if let Err(error) = result.context("CH reboot monitor task failed").and_then(|r| r) {
-                        warn!(%error, "CH reboot monitor failed, terminating VMM");
-                        // The caller treats any wait() return as child termination.
-                        // Never report this failure while the VMM can still be alive.
-                        process.start_kill().context("terminating CH after event monitor failure")?;
-                        monitor_failure = Some(error);
+            if let Some(pidfd) = pidfd {
+                tokio::select! {
+                    biased;
+                    () = pidfd.exited() => {}
+                    result = monitor => {
+                        self.reboot_monitor = None;
+                        if let Err(error) = result.context("CH reboot monitor task failed").and_then(|r| r) {
+                            warn!(%error, "CH reboot monitor failed, terminating VMM");
+                            // The caller treats any wait() return as child termination.
+                            // Never report this failure while the VMM can still be alive.
+                            process.start_kill().context("terminating CH after event monitor failure")?;
+                            monitor_failure = Some(error);
+                        }
+                        pidfd.exited().await;
                     }
-                    process.wait().await
+                }
+                process.wait().await
+            } else {
+                tokio::select! {
+                    biased;
+                    status = process.wait() => status,
+                    result = monitor => {
+                        self.reboot_monitor = None;
+                        if let Err(error) = result.context("CH reboot monitor task failed").and_then(|r| r) {
+                            warn!(%error, "CH reboot monitor failed, terminating VMM");
+                            // The caller treats any wait() return as child termination.
+                            // Never report this failure while the VMM can still be alive.
+                            process.start_kill().context("terminating CH after event monitor failure")?;
+                            monitor_failure = Some(error);
+                        }
+                        process.wait().await
+                    }
                 }
             }
         } else {
+            if let Some(pidfd) = pidfd {
+                pidfd.exited().await;
+            }
             process.wait().await
         }
         .context("waiting for Cloud Hypervisor")?;
         self.stop_reboot_monitor().await;
         self.process = None;
+        self.pidfd.clear();
         if let Some(error) = monitor_failure {
             return Err(error);
         }
@@ -565,7 +615,16 @@ impl Hypervisor for CloudHypervisorBackend {
     async fn reap(&mut self) {
         self.stop_reboot_monitor().await;
         if let Some(mut p) = self.process.take() {
+            let pidfd = self
+                .pidfd
+                .take_for(&p)
+                .or_else(|| crate::utils::ChildPidfd::for_child(&p));
+            if let Some(pidfd) = pidfd {
+                pidfd.exited().await;
+            }
             let _ = p.wait().await;
+        } else {
+            self.pidfd.clear();
         }
         // The VMM is gone, so nothing more reaches the console file: log what the tail had not
         // read yet, a last line without its newline included.
@@ -626,10 +685,10 @@ impl Hypervisor for CloudHypervisorBackend {
     }
 
     async fn add_network_interface(&mut self, iface: &NetIfaceSpec) -> Result<()> {
-        self.pending.net.push(NetConfig {
-            tap: iface.host_dev_name.clone(),
-            mac: iface.guest_mac.clone(),
-        });
+        self.pending.net.push(NetConfig::new(
+            iface.host_dev_name.clone(),
+            iface.guest_mac.clone(),
+        ));
         Ok(())
     }
 
@@ -1418,6 +1477,23 @@ mod tests {
             "vm.create memory config: {}",
             config["memory"]
         );
+    }
+
+    /// Cloud Hypervisor offers a guest no virtio-net offload unless `vm.create` asks (its
+    /// default since v54.0), so an absent field would cost the guest TSO.
+    #[test]
+    fn vm_config_asks_for_the_net_offloads() {
+        let mut be = backend();
+        be.pending.kernel = Some(PathBuf::from("/boot/Image"));
+        be.pending
+            .net
+            .push(NetConfig::new("tap-test".to_string(), None));
+        let config = serde_json::to_value(be.build_vm_config().unwrap()).unwrap();
+        let net = &config["net"][0];
+        assert_eq!(net["tap"], "tap-test", "{net}");
+        for offload in ["offload_csum", "offload_tso", "offload_ufo"] {
+            assert_eq!(net[offload], serde_json::Value::Bool(true), "{net}");
+        }
     }
 
     /// Codex #632 P1 #1: a reboot relaunches with a minimal spec (binary + args only).

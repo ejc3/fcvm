@@ -13,6 +13,7 @@
 
 use super::proto::{self, Grant, Reply, Request, Stats};
 use super::slots::{Claimed, SlotId, State, Table};
+use crate::cli::RootlessStack;
 use crate::network::{netns_agent, NetworkManager, PastaNetwork};
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
@@ -59,6 +60,17 @@ const HOST_PROBE_TRIES: u32 = 20;
 const HOST_PROBE_PAUSE: Duration = Duration::from_millis(250);
 /// The least time between two reports of a claim for another key.
 const KEY_MISS_REPORT: Duration = Duration::from_secs(30);
+/// The least time between two probes of the host made because a clone asked for another
+/// key. A probe is one address dump; a clone that asks for a pool of another stack or MTU
+/// makes one a second at most.
+const REKEY_PROBE: Duration = Duration::from_secs(1);
+/// How long a stopping pool takes to destroy its namespaces, by default
+/// (`fcvm netpool serve --stop-budget-secs`): under systemd's default stop timeout of 90 s.
+pub const STOP_BUDGET_SECS: u64 = 30;
+
+/// The largest stop budget the pool takes, a day: far past any supervisor's patience, and
+/// small enough that the clock can add it to an instant.
+pub const MAX_STOP_BUDGET_SECS: u64 = 86_400;
 
 /// A lease handed to a namespace's task: the claimer's connection and what the table
 /// recorded for it.
@@ -67,10 +79,32 @@ struct Offer {
     claimed: Claimed,
 }
 
+/// What the pool builds for: the host's IPv6 address and the key of a network built with
+/// it, which a clone's claim must name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Host {
+    ipv6: Option<String>,
+    key: String,
+}
+
 struct Pool {
     dir: PathBuf,
-    /// The key of the network every namespace of this pool is built from.
-    key: String,
+    /// What carries the pool's namespaces out: pasta, which the pool runs, or the TUN
+    /// stack's forwarder, which each clone runs for itself.
+    stack: RootlessStack,
+    /// What every namespace built from now on is built for. Replaced when the host changes
+    /// ([`Pool::rekey`]).
+    host: RefCell<Host>,
+    /// How many times the host has changed under this pool. A namespace records the value
+    /// it was built under, and one built under an older value is never lent again.
+    epoch: tokio::sync::watch::Sender<u64>,
+    /// The host as it is now, or `None` when it could not be probed.
+    probe: Box<dyn Fn() -> Option<Host>>,
+    /// When the host was last probed because a clone asked for another key.
+    probed: std::cell::Cell<Option<std::time::Instant>>,
+    /// Whether a namespace's build starts its pasta. Off only in unit tests: pasta is a
+    /// setup asset the unit lanes do not have.
+    start_pasta: bool,
     table: RefCell<Table>,
     /// For each ready namespace, where to send its next lease.
     offers: RefCell<HashMap<SlotId, oneshot::Sender<Offer>>>,
@@ -82,6 +116,9 @@ struct Pool {
     /// When a claim for another key was last reported.
     key_miss_reported: std::cell::Cell<Option<std::time::Instant>>,
     stop: tokio::sync::watch::Sender<bool>,
+    /// The namespaces of a stopping pool, handed over by their tasks to be destroyed in
+    /// batches within the stop budget ([`drain`]).
+    retired: RefCell<Vec<Namespace>>,
 }
 
 impl Pool {
@@ -100,9 +137,66 @@ impl Pool {
     fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
+
+    fn epoch(&self) -> u64 {
+        *self.epoch.borrow()
+    }
+
+    /// A pool with the counters zeroed and every slot building. `probe` says what the host
+    /// is now; the pool starts by building for its first answer.
+    fn new(
+        dir: PathBuf,
+        stack: RootlessStack,
+        slots: usize,
+        host: Host,
+        probe: Box<dyn Fn() -> Option<Host>>,
+        start_pasta: bool,
+    ) -> Self {
+        Self {
+            dir,
+            stack,
+            host: RefCell::new(host),
+            epoch: tokio::sync::watch::channel(0).0,
+            probe,
+            probed: std::cell::Cell::new(None),
+            start_pasta,
+            table: RefCell::new(Table::new(slots)),
+            offers: RefCell::new(HashMap::new()),
+            counters: RefCell::new(Stats::default()),
+            builds: tokio::sync::Semaphore::new(BUILD_CONCURRENCY),
+            resets: tokio::sync::Semaphore::new(RESET_CONCURRENCY),
+            destroying: tokio::sync::Mutex::new(()),
+            key_miss_reported: std::cell::Cell::new(None),
+            stop: tokio::sync::watch::channel(false).0,
+            retired: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The host has changed: build for `host` from now on. Every ready namespace is taken
+    /// out of the table at once, so no claim can get one built for the host as it was; each
+    /// task sees the new epoch, destroys its namespace and builds again. A lent namespace
+    /// is destroyed when its lease ends instead of being reset.
+    fn rekey(&self, host: Host) {
+        let old = self.host.replace(host);
+        let epoch = self.epoch() + 1;
+        let condemned = self.table.borrow_mut().condemn_ready();
+        self.epoch.send_replace(epoch);
+        warn!(
+            built_for = %old.key,
+            host_now = %self.host.borrow().key,
+            ipv6_was = ?old.ipv6,
+            ipv6_now = ?self.host.borrow().ipv6,
+            condemned,
+            epoch,
+            "the host has changed since this pool's namespaces were built (its IPv6 address, \
+             /etc/resolv.conf, /etc/subuid, /etc/subgid or the invoking user): destroying them \
+             and building again for the host as it is now"
+        );
+    }
 }
 
-/// One built namespace: its holder, its pasta, and what a lease is given.
+/// One built namespace: its holder, its pasta process (none with the TUN stack, whose
+/// forwarder the clone runs), and what a lease is given.
 struct Namespace {
     holder: tokio::process::Child,
     holder_pid: u32,
@@ -116,31 +210,64 @@ struct Namespace {
     /// The fingerprint taken when the build finished.
     built_as: String,
     pid_dir: PathBuf,
+    /// The pool's epoch when the build started ([`Pool::rekey`]).
+    epoch: u64,
 }
 
 /// The network every namespace of a pool is built from: a restored clone's, with no
-/// published port. Its [`PastaNetwork::pool_key`] is the pool's key.
-fn slot_network(vm_id: String, pid_dir: PathBuf) -> PastaNetwork {
-    PastaNetwork::new(vm_id, proto::TAP.to_string(), Vec::new())
+/// published port, on `stack`. Its [`PastaNetwork::pool_key`] is the pool's key.
+///
+/// `host_ipv6` is the host's IPv6 address to build with, when the pool probed it; `None`
+/// builds with the address this process first found.
+fn slot_network(
+    vm_id: String,
+    pid_dir: PathBuf,
+    stack: RootlessStack,
+    host_ipv6: Option<Option<String>>,
+) -> PastaNetwork {
+    let mut network = PastaNetwork::new(vm_id, proto::TAP.to_string(), Vec::new())
         .with_pid_dir(pid_dir)
-        .with_attached_tap()
-        .with_control_socket()
+        .with_attached_tap();
+    if let Some(ipv6) = host_ipv6 {
+        network = network.with_host_ipv6(ipv6);
+    }
+    match stack {
+        RootlessStack::Pasta => network.with_control_socket(),
+        RootlessStack::Tun => network.with_tun_stack(),
+    }
 }
 
 impl Namespace {
-    /// Build a namespace the way an unpooled clone's is built, through the same holder,
-    /// the same link builder and the same pasta start.
-    async fn build(pid_dir: PathBuf, vm_id: String) -> Result<Self> {
-        Self::build_with(pid_dir, vm_id, true).await
+    /// [`Self::build_for`] with the address this process first found, for a unit test.
+    #[cfg(test)]
+    async fn build_with(
+        pid_dir: PathBuf,
+        vm_id: String,
+        stack: RootlessStack,
+        start: bool,
+    ) -> Result<Self> {
+        Self::build_for(pid_dir, vm_id, stack, start, None, 0).await
     }
 
-    /// [`Self::build`], with pasta started or not. A unit test builds without it: pasta is
-    /// a setup asset, and the unit lanes run no setup.
-    async fn build_with(pid_dir: PathBuf, vm_id: String, pasta: bool) -> Result<Self> {
-        tokio::fs::create_dir_all(&pid_dir)
+    /// Build a namespace the way an unpooled clone's is built, through the same holder,
+    /// the same link builder and, for pasta, the same start of pasta (unless `start` is
+    /// off: a unit test builds pasta's namespaces without it, since pasta is a setup asset
+    /// and the unit lanes run no setup). A TUN namespace's way out is the forwarder of the
+    /// clone it is lent to, so the pool starts nothing for it. It is built for the host's
+    /// IPv6 address `host_ipv6` (`None`: as this process first found it), under the pool's
+    /// `epoch`.
+    async fn build_for(
+        pid_dir: PathBuf,
+        vm_id: String,
+        stack: RootlessStack,
+        start: bool,
+        host_ipv6: Option<Option<String>>,
+        epoch: u64,
+    ) -> Result<Self> {
+        crate::paths::ensure_dir_async(&pid_dir)
             .await
             .with_context(|| format!("creating {}", pid_dir.display()))?;
-        let mut network = slot_network(vm_id, pid_dir.clone());
+        let mut network = slot_network(vm_id, pid_dir.clone(), stack, host_ipv6);
         network.setup().await.context("configuring the network")?;
         let (mut holder, holder_pid) = crate::commands::common::spawn_namespace_holder()
             .await
@@ -150,11 +277,11 @@ impl Namespace {
                 .build_namespace(holder_pid)
                 .await
                 .context("building the links")?;
-            if pasta {
+            if start && stack == RootlessStack::Pasta {
                 network
                     .post_start(holder_pid)
                     .await
-                    .context("starting pasta")?;
+                    .context("starting the namespace's way out")?;
             }
             let agent = netns_agent::client(holder_pid)
                 .context("the holder's channel is not registered")?;
@@ -182,6 +309,7 @@ impl Namespace {
                 tap,
                 built_as,
                 pid_dir,
+                epoch,
             }),
             Err(error) => {
                 let _ = network.cleanup().await;
@@ -206,7 +334,12 @@ impl Namespace {
     /// Hand the namespace to the claimer on `offer`: a channel to the holder of its own,
     /// and the grant with the namespace descriptors. The connection comes back as the
     /// lease to watch.
-    async fn grant(&self, slot: SlotId, offer: Offer) -> Result<AsyncFd<UnixStream>> {
+    ///
+    /// `pool`'s epoch is checked once more after the holder has adopted the lessee's
+    /// channel, just before the send: a rekey during that wait leaves a namespace built for
+    /// the old host, which is given up with the claimer's connection closed (it builds its
+    /// own namespace).
+    async fn grant(&self, pool: &Pool, slot: SlotId, offer: Offer) -> Result<AsyncFd<UnixStream>> {
         let (holder_end, lessee_end) =
             netns_agent::channel().context("creating the lessee's channel")?;
         self.agent
@@ -214,6 +347,10 @@ impl Namespace {
             .await
             .context("giving the holder the lessee's channel")?;
         drop(holder_end);
+        anyhow::ensure!(
+            pool.epoch() == self.epoch,
+            "the host changed while the lessee's channel was being adopted"
+        );
         let reply = serde_json::to_vec(&Reply::Ok(Grant {
             holder_pid: self.holder_pid,
             tap: proto::TAP.to_string(),
@@ -234,9 +371,10 @@ impl Namespace {
         proto::watch(offer.connection).context("watching the lease")
     }
 
-    /// After a lease: have pasta forget the guest, have the holder remove what a VM's use
-    /// leaves, and check the namespace against its fingerprint. An error means it must not
-    /// be lent again.
+    /// After a lease: have the holder remove what a VM's use leaves, have pasta forget the
+    /// guest (a TUN namespace has no pasta, and its forwarder ended with the lease), and
+    /// check the namespace against its fingerprint. An error means it must not be lent
+    /// again.
     ///
     /// The lease's end is what says the VMM is gone. The TAP is attached by its holder
     /// for the namespace's whole life, so its carrier cannot say whether a VMM still has the
@@ -244,20 +382,22 @@ impl Namespace {
     /// together with the lease, and is close-on-exec in every other process.
     async fn reset(&mut self) -> Result<()> {
         failpoint::hit_async("pool.pre_reset").await;
-        // The namespace first, pasta second. A frame of the last tenant can still be in
-        // the kernel on its way to pasta when the lease ends; one that reaches a pasta
-        // already reset opens a new flow, and the host's answer would be framed to the
-        // next guest. With pasta reset last, such a frame has the whole of the holder's
-        // reset to arrive in and be forgotten with the rest. That is a margin, not a
-        // proof: nothing here waits for the kernel's queues to be empty.
+        // The namespace first, its way out second. A frame of the last tenant can still be
+        // in the kernel on its way to pasta when the lease ends; one that reaches a pasta
+        // already reset opens a new flow, and the host's answer would be framed to the next
+        // guest. With pasta reset last, such a frame has the whole of the holder's reset to
+        // arrive in and be forgotten with the rest. That is a margin, not a proof: nothing
+        // here waits for the kernel's queues to be empty. A TUN namespace has no way out to
+        // reset: its forwarder was the last clone's and ended with the lease, and what the
+        // last guest left in the TUN's queue is emptied when the next lessee is adopted.
         self.agent
             .reset()
             .await
             .context("resetting the namespace")?;
         self.network
-            .reset_pasta()
+            .reset_way_out()
             .await
-            .context("resetting pasta")?;
+            .context("resetting the namespace's way out")?;
         let deadline = tokio::time::Instant::now() + VERIFY_BUDGET;
         let mut pause = Duration::from_millis(2);
         loop {
@@ -313,13 +453,27 @@ fn difference(built: &str, found: &str) -> String {
 }
 
 impl Pool {
-    /// Say, at most once in [`KEY_MISS_REPORT`], that a clone asked for namespaces this pool
-    /// does not have, and whether the pool itself is out of date: its key is from its
-    /// start, and the host's IPv6 address, its resolver file or the sudo invoker may have
-    /// changed since. A pool whose key no clone asks for serves nothing, and without this
-    /// line nothing says so.
-    fn report_key_miss(&self, asked: &str) {
+    /// A clone asked for namespaces this pool does not build. Find out, at most once in
+    /// [`REKEY_PROBE`], whether the host has changed since the pool's namespaces were built
+    /// (its IPv6 address, its resolver file, the sudo invoker), and if it has, build for the
+    /// host as it is now ([`Self::rekey`]). A pool that kept its old namespaces would serve
+    /// no clone again. Otherwise say, at most once in [`KEY_MISS_REPORT`], that the clone
+    /// wants a namespace of another kind: a pool whose key no clone asks for serves nothing,
+    /// and without this line nothing says so.
+    fn key_missed(&self, asked: &str) {
         let now = std::time::Instant::now();
+        if self
+            .probed
+            .get()
+            .is_none_or(|last| now.duration_since(last) >= REKEY_PROBE)
+        {
+            self.probed.set(Some(now));
+            // A probe that failed says nothing about the host.
+            if let Some(host) = (self.probe)().filter(|host| *host != *self.host.borrow()) {
+                self.rekey(host);
+                return;
+            }
+        }
         if self
             .key_miss_reported
             .get()
@@ -328,25 +482,13 @@ impl Pool {
             return;
         }
         self.key_miss_reported.set(Some(now));
-        // A probe that failed says nothing about the host: the plain report is made.
-        let current = slot_network(String::new(), self.dir.clone()).pool_key_now();
-        if let Some(current) = current.filter(|current| *current != self.key) {
-            warn!(
-                built_for = %self.key,
-                host_now = %current,
-                asked,
-                "the host has changed since this pool started (its IPv6 address, \
-                 /etc/resolv.conf, /etc/subuid, /etc/subgid or the invoking user): the \
-                 pool's namespaces match no clone started now. Restart the pool"
-            );
-        } else {
-            warn!(
-                pool = %self.key,
-                asked,
-                "a clone asked for a namespace built otherwise than this pool's (another \
-                 resolver, MTU or user); it builds its own"
-            );
-        }
+        warn!(
+            pool = %self.host.borrow().key,
+            stack = ?self.stack,
+            asked,
+            "a clone asked for a namespace built otherwise than this pool's (another \
+             rootless stack, resolver, MTU or user); it builds its own"
+        );
     }
 }
 
@@ -370,8 +512,15 @@ async fn lease_ended(lease: &AsyncFd<UnixStream>) {
 
 /// Lend the namespace of `slot` until it must be destroyed, and say why.
 async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
+    const STALE: &str = "the host changed since it was built";
     let mut stop = pool.stop.subscribe();
+    let mut epoch = pool.epoch.subscribe();
+    let built_under = namespace.epoch;
     loop {
+        // The table condemned it when the host changed (`Pool::rekey`); it is not lent.
+        if pool.epoch() != built_under {
+            return STALE.to_string();
+        }
         // Ready: the offer's receiver exists before the table says so, with no await
         // between, so a claim that gets this namespace always finds where to send it.
         let (offer, offered) = oneshot::channel();
@@ -390,6 +539,10 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
                 pool.offers.borrow_mut().remove(&slot);
                 return "the pool is stopping".to_string();
             }
+            _ = epoch.wait_for(|now| *now != built_under) => {
+                pool.offers.borrow_mut().remove(&slot);
+                return STALE.to_string();
+            }
         };
         let Ok(offer) = offer else {
             return "its offer was dropped".to_string();
@@ -401,9 +554,15 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
         if pool.stopping() {
             return "the pool is stopping".to_string();
         }
+        // Likewise a claim that reaches it after the host changed: the claimer is refused
+        // and builds its own namespace.
+        if pool.epoch() != built_under {
+            return STALE.to_string();
+        }
         let claimed = offer.claimed;
-        let lease = match namespace.grant(slot, offer).await {
+        let lease = match namespace.grant(pool, slot, offer).await {
             Ok(lease) => lease,
+            Err(_) if pool.epoch() != built_under => return STALE.to_string(),
             // The claimer may have a channel to the holder already: this namespace is not
             // known to be as it was built.
             Err(error) => return format!("its grant failed: {error:#}"),
@@ -425,6 +584,10 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
         if let Err(refused) = pool.table.borrow_mut().released(slot, claimed.lease) {
             return refused.to_string();
         }
+        // Built for the host as it was: destroyed, not reset.
+        if pool.epoch() != built_under {
+            return STALE.to_string();
+        }
         let reset = {
             let _permit = pool.resets.acquire().await;
             namespace.reset().await
@@ -435,6 +598,9 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
         pool.counters
             .borrow_mut()
             .record_reset(ended.elapsed().as_micros() as u64);
+        if pool.epoch() != built_under {
+            return STALE.to_string();
+        }
         if let Err(refused) = pool.table.borrow_mut().reset_done(slot) {
             return refused.to_string();
         }
@@ -449,9 +615,19 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
         }
         let built = {
             let _permit = pool.builds.acquire().await;
-            Namespace::build(
+            // The stop can come while this slot waits for its turn to build: a namespace
+            // built now would only be destroyed.
+            if pool.stopping() {
+                return;
+            }
+            let (epoch, ipv6) = (pool.epoch(), pool.host.borrow().ipv6.clone());
+            Namespace::build_for(
                 pool.dir.join("slots").join(slot.to_string()),
                 format!("netpool-{}-{slot}", std::process::id()),
+                pool.stack,
+                pool.start_pasta,
+                Some(ipv6),
+                epoch,
             )
             .await
         };
@@ -473,12 +649,20 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
         if pool.table.borrow().state(slot) != State::Destroying {
             let _ = pool.table.borrow_mut().condemn(slot);
         }
-        if !pool.stopping() {
-            warn!(slot, reason, "destroying a pooled namespace");
+        if pool.stopping() {
+            // Destroyed with the rest, within the stop budget (`drain`).
+            pool.retired.borrow_mut().push(namespace);
+            return;
         }
+        warn!(slot, reason, "destroying a pooled namespace");
         {
             // One at a time, and not faster than the kernel cleans up after each.
             let _turn = pool.destroying.lock().await;
+            // Queued before the stop: the budgeted drain destroys it, in batches.
+            if pool.stopping() {
+                pool.retired.borrow_mut().push(namespace);
+                return;
+            }
             namespace.destroy().await;
             tokio::time::sleep(DESTROY_SPACING).await;
         }
@@ -535,8 +719,8 @@ async fn answer(pool: Rc<Pool>, connection: UnixStream) {
             },
         );
     };
-    if key != pool.key {
-        pool.report_key_miss(&key);
+    if key != pool.host.borrow().key {
+        pool.key_missed(&key);
         return miss(
             &connection,
             "the pool's namespaces are not built as this clone's would be",
@@ -571,27 +755,27 @@ async fn answer(pool: Rc<Pool>, connection: UnixStream) {
     }
 }
 
-/// Have the host's IPv6 address probed before the pool makes its key or builds a
-/// namespace: both use the address as this process first found it, for as long as the pool
-/// runs. A probe that failed would leave a pool whose key says the host has no address,
-/// which no clone on a host that has one ever matches. So the pool waits for an answer,
-/// five seconds at most, and does not start without one.
-async fn host_ipv6_probed() -> Result<()> {
-    let mut tries = 0;
-    loop {
-        match PastaNetwork::host_ipv6_known() {
-            Ok(()) => return Ok(()),
-            Err(error) if tries < HOST_PROBE_TRIES => {
-                tries += 1;
-                warn!(%error, tries, "probing the host's IPv6 address; trying again");
-                tokio::time::sleep(HOST_PROBE_PAUSE).await;
-            }
-            Err(error) => {
-                return Err(error)
-                    .context("probing the host's IPv6 address, which the pool's key holds")
-            }
+/// Have the host probed before the pool makes its key or builds a namespace. A probe that
+/// failed would leave a pool whose key says the host has no address, which no clone on a
+/// host that has one matches. So the pool asks again, five seconds at most, and does not
+/// start without an answer.
+async fn host_probed(probe: &dyn Fn() -> Option<Host>) -> Result<Host> {
+    for tries in 0..=HOST_PROBE_TRIES {
+        if let Some(host) = probe() {
+            return Ok(host);
+        }
+        if tries < HOST_PROBE_TRIES {
+            warn!(
+                tries = tries + 1,
+                "probing the host's IPv6 address; trying again"
+            );
+            tokio::time::sleep(HOST_PROBE_PAUSE).await;
         }
     }
+    bail!(
+        "probing the host's IPv6 address, which the pool's key holds, failed {} times",
+        HOST_PROBE_TRIES + 1
+    )
 }
 
 fn listen(path: &Path) -> Result<AsyncFd<UnixStream>> {
@@ -667,12 +851,90 @@ async fn accept(listener: &AsyncFd<UnixStream>) -> std::io::Result<UnixStream> {
     }
 }
 
+/// The deepest Unix socket a pool of `slots` namespaces binds under its directory: the
+/// control socket of the last slot's pasta.
+fn deepest_socket(dir: &Path, slots: usize) -> PathBuf {
+    dir.join("slots")
+        .join(slots.saturating_sub(1).to_string())
+        .join("pasta.ctl")
+}
+
+/// Refuse a pool directory too deep for the pool's sockets, before anything starts. A
+/// slot's pasta cannot bind a control socket longer than `sockaddr_un` holds; it reports
+/// that as a startup failure it retries, the slot never becomes ready, and every claim
+/// waits for a pool that never answers.
+fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
+    let deepest = deepest_socket(dir, slots);
+    let length = deepest.as_os_str().len();
+    anyhow::ensure!(
+        length <= crate::paths::SUN_PATH_MAX,
+        "the runtime directory is too deep for the namespace pool's sockets: {length} bytes, \
+         limit {} (sockaddr_un.sun_path)\n  {}\n\
+         Shorten the runtime directory's base (FCVM_RUNTIME_DIR or paths.runtime_dir), or \
+         the data directory when no base is set.",
+        crate::paths::SUN_PATH_MAX,
+        deepest.display()
+    );
+    Ok(())
+}
+
+/// Destroy a stopping pool's namespaces within `budget`: one batch every
+/// [`DESTROY_SPACING`], each batch as large as what is left needs to finish by the budget's
+/// end, and everything left in one batch once it has passed. The spacing keeps each of the
+/// kernel's cleanup batches to the namespaces of one of ours, as the serial destroy of a
+/// serving pool does with one namespace (a batch holds `rtnl_mutex` for every namespace in
+/// it); a serial drain of a large pool takes slots x (destroy + 50 ms), minutes for
+/// thousands, and whatever stops the pool kills it first and leaves every namespace to the
+/// kernel at once.
+async fn drain(mut left: Vec<Namespace>, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
+    while !left.is_empty() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let batch = batch_size(left.len(), remaining);
+        let this: Vec<Namespace> = left.drain(..batch).collect();
+        futures_util::future::join_all(this.into_iter().map(Namespace::destroy)).await;
+        if !left.is_empty() {
+            tokio::time::sleep(DESTROY_SPACING).await;
+        }
+    }
+}
+
+/// How many of `left` namespaces to destroy now, with `remaining` of the stop budget: an
+/// even share of the batches that still fit, each followed by [`DESTROY_SPACING`].
+fn batch_size(left: usize, remaining: Duration) -> usize {
+    let batches = (remaining.as_millis() / DESTROY_SPACING.as_millis()).max(1) as usize;
+    left.div_ceil(batches).clamp(1, left.max(1))
+}
+
+/// Stop the pool: no namespace is lent or built from here on, each slot's task hands its
+/// namespace over and ends (one that was building finishes the build first), and the
+/// namespaces are destroyed within `budget` ([`drain`]).
+async fn stop(pool: &Pool, tasks: Vec<tokio::task::JoinHandle<()>>, budget: Duration) {
+    let budget = budget.min(Duration::from_secs(MAX_STOP_BUDGET_SECS));
+    // The budget runs from here: the hand-off below (a destroy already in progress, a
+    // build already running) comes out of it, and the drain gets what is left.
+    let deadline = tokio::time::Instant::now() + budget;
+    pool.stop.send_replace(true);
+    for task in tasks {
+        let _ = task.await;
+    }
+    let retired = std::mem::take(&mut *pool.retired.borrow_mut());
+    let destroyed = retired.len();
+    drain(
+        retired,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+    pool.counters.borrow_mut().destroys += destroyed as u64;
+}
+
 /// Run a pool of `slots` namespaces for this user and data directory until SIGTERM or
-/// SIGINT, then destroy them one at a time. A second signal ends the process at once, and
-/// the kernel then kills every holder and pasta with it.
-pub async fn serve(slots: usize) -> Result<()> {
+/// SIGINT, then destroy them within `stop_budget` ([`drain`]). A second signal ends the
+/// process at once, and the kernel then kills every holder and pasta with it.
+pub async fn serve(slots: usize, stack: RootlessStack, stop_budget: Duration) -> Result<()> {
     anyhow::ensure!(slots > 0, "a pool needs at least one namespace");
     let dir = proto::dir()?;
+    check_socket_budget(&dir, slots)?;
     let lock_path = proto::lock_path(&dir);
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -693,24 +955,26 @@ pub async fn serve(slots: usize) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("removing a previous pool's slot directories"),
     }
-    host_ipv6_probed().await?;
-    let key = slot_network(String::new(), dir.clone()).pool_key();
+    // What the host is now: its IPv6 address probed afresh, and the key of a namespace
+    // built with it. The first answer is what the pool starts building for.
+    let probe = {
+        let dir = dir.clone();
+        move || match PastaNetwork::host_ipv6_now() {
+            Ok(ipv6) => Some(Host {
+                key: slot_network(String::new(), dir.clone(), stack, Some(ipv6.clone())).pool_key(),
+                ipv6,
+            }),
+            Err(error) => {
+                warn!(%error, "probing the host's IPv6 address failed");
+                None
+            }
+        }
+    };
+    let host = host_probed(&probe).await?;
     let socket_path = proto::socket_path(&dir);
     let listener = listen(&socket_path)?;
-    let (stop, _) = tokio::sync::watch::channel(false);
-    let pool = Rc::new(Pool {
-        dir,
-        key,
-        table: RefCell::new(Table::new(slots)),
-        offers: RefCell::new(HashMap::new()),
-        counters: RefCell::new(Stats::default()),
-        builds: tokio::sync::Semaphore::new(BUILD_CONCURRENCY),
-        resets: tokio::sync::Semaphore::new(RESET_CONCURRENCY),
-        destroying: tokio::sync::Mutex::new(()),
-        key_miss_reported: std::cell::Cell::new(None),
-        stop,
-    });
-    info!(slots, socket = %socket_path.display(), key = %pool.key, "namespace pool starting");
+    let pool = Rc::new(Pool::new(dir, stack, slots, host, Box::new(probe), true));
+    info!(slots, socket = %socket_path.display(), key = %pool.host.borrow().key, "namespace pool starting");
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -737,18 +1001,13 @@ pub async fn serve(slots: usize) -> Result<()> {
                     _ = sigint.recv() => break,
                 }
             }
-            info!("namespace pool stopping: destroying its namespaces one at a time");
-            // Stop listening before the drain, which takes 50 ms a namespace: a clone that
-            // connects from here on is refused at once and builds its own namespace, and
-            // one waiting in the backlog sees the connection close.
+            info!(budget = ?stop_budget, "namespace pool stopping: destroying its namespaces within the stop budget");
+            // Stop listening before the drain: a clone that connects from here on is
+            // refused at once and builds its own namespace, and one waiting in the backlog
+            // sees the connection close.
             let _ = std::fs::remove_file(&socket_path);
             drop(listener);
-            pool.stop.send_replace(true);
-            let drained = async {
-                for task in tasks {
-                    let _ = task.await;
-                }
-            };
+            let drained = stop(&pool, tasks, stop_budget);
             tokio::select! {
                 _ = drained => info!(stats = ?pool.stats(), "namespace pool stopped"),
                 _ = sigterm.recv() => warn!("second signal: leaving the rest to the kernel"),
@@ -763,6 +1022,56 @@ pub async fn serve(slots: usize) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A pool directory whose last slot's control socket is one byte over `sockaddr_un`
+    /// is refused, with the path and the setting to shorten; one at the limit is not.
+    #[test]
+    fn a_pool_directory_too_deep_for_its_sockets_is_refused() {
+        let suffix = "/slots/9/pasta.ctl".len();
+        let at_limit = PathBuf::from(format!(
+            "/{}",
+            "d".repeat(crate::paths::SUN_PATH_MAX - suffix - 1)
+        ));
+        check_socket_budget(&at_limit, 10).expect("a socket of exactly the limit fits");
+        let over = PathBuf::from(format!(
+            "/{}",
+            "d".repeat(crate::paths::SUN_PATH_MAX - suffix)
+        ));
+        let error = check_socket_budget(&over, 10).expect_err("one byte over is refused");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("FCVM_RUNTIME_DIR") && text.contains("pasta.ctl"),
+            "{text}"
+        );
+        assert_eq!(
+            deepest_socket(Path::new("/p"), 10),
+            Path::new("/p/slots/9/pasta.ctl")
+        );
+    }
+
+    /// The check runs before the pool starts anything: before its lock, its socket and
+    /// its slots, so a too-deep directory ends `serve` instead of a pool nobody can reach.
+    #[test]
+    fn serve_checks_the_socket_budget_before_it_starts() {
+        let source = include_str!("server.rs");
+        let serve = source
+            .split_once(
+                "pub async fn serve(slots: usize, stack: RootlessStack, stop_budget: Duration) -> Result<()> {",
+            )
+            .expect("serve")
+            .1;
+        let check = serve
+            .find("check_socket_budget(&dir, slots)?")
+            .expect("serve checks the budget");
+        let lock = serve
+            .find("proto::lock_path(&dir)")
+            .expect("serve takes the lock");
+        let listen = serve.find("listen(&socket_path)").expect("serve listens");
+        assert!(
+            check < lock && check < listen,
+            "the budget is checked first"
+        );
+    }
+
     /// A claim that reaches a namespace's task together with the pool's stop is refused,
     /// not granted and then revoked: the claimer's connection closes with nothing sent on
     /// it. The offer and the stop are both made ready between two polls of `lend`, which
@@ -771,23 +1080,15 @@ mod tests {
     async fn a_claim_that_arrives_with_the_stop_is_refused_not_granted() {
         let scratch = tempfile::tempdir().unwrap();
         // Without pasta, a setup asset the unit lanes do not have: nothing here needs it.
-        let mut namespace =
-            Namespace::build_with(scratch.path().join("slot"), "stop-claim".into(), false)
-                .await
-                .expect("building a namespace as the pool does");
-        let (stop, _) = tokio::sync::watch::channel(false);
-        let pool = Pool {
-            dir: scratch.path().to_path_buf(),
-            key: String::new(),
-            table: RefCell::new(Table::new(1)),
-            offers: RefCell::new(HashMap::new()),
-            counters: RefCell::new(Stats::default()),
-            builds: tokio::sync::Semaphore::new(1),
-            resets: tokio::sync::Semaphore::new(1),
-            destroying: tokio::sync::Mutex::new(()),
-            key_miss_reported: std::cell::Cell::new(None),
-            stop,
-        };
+        let mut namespace = Namespace::build_with(
+            scratch.path().join("slot"),
+            "stop-claim".into(),
+            RootlessStack::Pasta,
+            false,
+        )
+        .await
+        .expect("building a namespace as the pool does");
+        let pool = test_pool(scratch.path(), 1, fixed_host("stop-claim")).0;
         pool.table.borrow_mut().built(0).unwrap();
         let (claimer, pools_end) = netns_agent::channel().unwrap();
         let reason = {
@@ -831,20 +1132,463 @@ mod tests {
         namespace.destroy().await;
     }
 
+    /// What a test pool's host is: no IPv6 address and `key`.
+    fn fixed_host(key: &str) -> Rc<RefCell<Host>> {
+        Rc::new(RefCell::new(Host {
+            ipv6: None,
+            key: key.to_string(),
+        }))
+    }
+
+    /// A pool of `slots` in `dir` whose probe answers what `host` holds, building without
+    /// pasta (a setup asset the unit lanes do not have), and the host to change.
+    fn test_pool(
+        dir: &Path,
+        slots: usize,
+        host: Rc<RefCell<Host>>,
+    ) -> (Rc<Pool>, Rc<RefCell<Host>>) {
+        let probe = {
+            let host = host.clone();
+            Box::new(move || Some(host.borrow().clone())) as Box<dyn Fn() -> Option<Host>>
+        };
+        let first = host.borrow().clone();
+        let pool = Rc::new(Pool::new(
+            dir.to_path_buf(),
+            RootlessStack::Pasta,
+            slots,
+            first,
+            probe,
+            false,
+        ));
+        (pool, host)
+    }
+
+    fn spawn_slots(pool: &Rc<Pool>, slots: usize) -> Vec<tokio::task::JoinHandle<()>> {
+        (0..slots as SlotId)
+            .map(|slot| tokio::task::spawn_local(slot_task(pool.clone(), slot)))
+            .collect()
+    }
+
+    /// Wait until the pool's counters satisfy `reached`. One generous hang guard.
+    async fn wait_until(pool: &Pool, what: &str, reached: impl Fn(&Stats) -> bool) -> Stats {
+        let guard = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let stats = pool.stats();
+            if reached(&stats) {
+                return stats;
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "the pool never had {what}: {stats:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Claim from `pool` with `key` as a clone does, over a connection of its own, and
+    /// return the connection (the lease, when granted) and the reply.
+    async fn claim(pool: &Rc<Pool>, key: &str) -> (UnixStream, Reply) {
+        let (client, pools_end) = netns_agent::channel().unwrap();
+        pools_end.set_nonblocking(true).unwrap();
+        client.set_nonblocking(true).unwrap();
+        tokio::task::spawn_local(answer(pool.clone(), pools_end));
+        let request = serde_json::to_vec(&Request::Claim {
+            key: key.to_string(),
+        })
+        .unwrap();
+        proto::send(&client, &request, &[]).unwrap();
+        let client = proto::watch(client).unwrap();
+        let (message, _fds) = loop {
+            let mut ready = client.readable().await.unwrap();
+            match ready.try_io(|connection| proto::receive(connection.get_ref())) {
+                Ok(received) => break received.unwrap().expect("the pool closed the connection"),
+                Err(_would_block) => continue,
+            }
+        };
+        (
+            client.into_inner(),
+            serde_json::from_slice(&message).unwrap(),
+        )
+    }
+
+    /// A pool whose host changes (its IPv6 address, a resolver file, the invoking user)
+    /// builds for the host as it is now: the first claim for the new key finds the host
+    /// changed, every namespace built for the old host is destroyed (a ready one at once, a
+    /// lent one when its lease ends), and the pool then lends to clones of the new host and
+    /// to none of the old. A pool that kept its old namespaces refuses every clone started
+    /// after the change for as long as it runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pool_whose_host_changes_rebuilds_for_the_new_host() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, host) = test_pool(scratch.path(), 2, fixed_host("host-before"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, 2);
+                wait_until(&pool, "two ready namespaces", |s| s.ready == 2).await;
+                let (lease, reply) = claim(&pool, "host-before").await;
+                assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+
+                *host.borrow_mut() = Host {
+                    ipv6: Some("2001:db8::1".to_string()),
+                    key: "host-after".to_string(),
+                };
+                let (_, first) = claim(&pool, "host-after").await;
+                assert!(
+                    matches!(first, Reply::Miss { .. }),
+                    "nothing was built for the new host yet: {first:?}"
+                );
+                drop(lease);
+                let rebuilt = wait_until(&pool, "both namespaces built again", |s| {
+                    s.builds == 4 && s.ready == 2
+                })
+                .await;
+                assert_eq!(rebuilt.destroys, 2, "{rebuilt:?}");
+                assert_eq!(pool.epoch(), 1);
+
+                let (_lease, granted) = claim(&pool, "host-after").await;
+                assert!(
+                    matches!(granted, Reply::Ok(_)),
+                    "the pool lent nothing after the host changed: {granted:?}"
+                );
+                let (_, old) = claim(&pool, "host-before").await;
+                assert!(matches!(old, Reply::Miss { .. }), "{old:?}");
+                stop(&pool, tasks, Duration::ZERO).await;
+            })
+            .await;
+    }
+
+    /// A stopping pool destroys its namespaces, lent and ready, within its stop budget,
+    /// and every holder is gone after. The clock is paused once the namespaces are built,
+    /// so the time measured is the pool's own waits (`DESTROY_SPACING`), not the host's
+    /// speed: 24 namespaces destroyed one at a time, 50 ms apart, take 1.2 s against a
+    /// budget of 0.3 s.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopping_pool_destroys_its_namespaces_within_its_budget() {
+        const SLOTS: usize = 24;
+        const BUDGET: Duration = Duration::from_millis(300);
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(scratch.path(), SLOTS, fixed_host("stop-budget"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, SLOTS);
+                wait_until(&pool, "every namespace ready", |s| s.ready == SLOTS).await;
+                let mut leases = Vec::new();
+                for _ in 0..4 {
+                    let (lease, reply) = claim(&pool, "stop-budget").await;
+                    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+                    leases.push(lease);
+                }
+                wait_until(&pool, "four leases", |s| s.leased == 4).await;
+                // This test process's children are the namespaces' holders. They are found
+                // by the parent PID in each process's `stat`: a kernel built without
+                // CONFIG_PROC_CHILDREN has no `/proc/<pid>/task/<tid>/children` (#2605).
+                let me = std::process::id();
+                let holders: Vec<u32> = std::fs::read_dir("/proc")
+                    .unwrap()
+                    .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                    .filter(|&pid| crate::uffd::failure::parent_pid(pid) == Some(me))
+                    .collect();
+                assert!(holders.len() >= SLOTS, "holders: {holders:?}");
+
+                tokio::time::pause();
+                let started = tokio::time::Instant::now();
+                stop(&pool, tasks, BUDGET).await;
+                let took = started.elapsed();
+                tokio::time::resume();
+                assert!(
+                    took <= BUDGET + DESTROY_SPACING,
+                    "the stop took {took:?} against a budget of {BUDGET:?}"
+                );
+                assert_eq!(pool.stats().destroys, SLOTS as u64);
+                // A destroy kills its holder and reaps it, so none is left even as a zombie.
+                for holder in holders {
+                    assert!(
+                        !Path::new(&format!("/proc/{holder}")).exists(),
+                        "holder {holder} outlived the stop"
+                    );
+                }
+                drop(leases);
+            })
+            .await;
+    }
+
+    /// Slots whose namespaces a rekey sent to wait for their serial destroy are already
+    /// queued when the stop begins. They hand their namespaces to the budgeted drain instead
+    /// of destroying them one at a time, 50 ms apart: 24 of them destroyed serially take
+    /// 1.2 s against a budget of 0.3 s. The clock is paused, so the time measured is the
+    /// pool's own waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stop_with_destroys_queued_by_a_rekey_stays_within_its_budget() {
+        const SLOTS: usize = 24;
+        const BUDGET: Duration = Duration::from_millis(300);
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(scratch.path(), SLOTS, fixed_host("queued-destroys"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, SLOTS);
+                wait_until(&pool, "every namespace ready", |s| s.ready == SLOTS).await;
+                tokio::time::pause();
+                pool.rekey(Host {
+                    ipv6: None,
+                    key: "queued-destroys-after".to_string(),
+                });
+                // Every task sees the new epoch and queues for the destroy turn: one holds
+                // it, destroying, and the rest wait.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                let started = tokio::time::Instant::now();
+                stop(&pool, tasks, BUDGET).await;
+                let took = started.elapsed();
+                tokio::time::resume();
+                assert!(
+                    took <= BUDGET + 2 * DESTROY_SPACING,
+                    "the stop took {took:?} against a budget of {BUDGET:?}"
+                );
+                assert_eq!(pool.stats().destroys, SLOTS as u64);
+            })
+            .await;
+    }
+
+    /// A claim that is being adopted when the host changes is refused: the grant is not
+    /// sent, the claimer's connection closes (it builds its own namespace) and the
+    /// namespace is given up. The rekey lands while `grant` waits for the holder.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_claim_adopted_while_the_host_changes_is_refused_not_granted() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut namespace = Namespace::build_with(
+            scratch.path().join("slot"),
+            "rekey-grant".into(),
+            RootlessStack::Pasta,
+            false,
+        )
+        .await
+        .expect("building a namespace as the pool does");
+        let pool = test_pool(scratch.path(), 1, fixed_host("rekey-grant")).0;
+        pool.table.borrow_mut().built(0).unwrap();
+        let (claimer, pools_end) = netns_agent::channel().unwrap();
+        claimer.set_nonblocking(true).unwrap();
+        let claimer = proto::watch(claimer).unwrap();
+        let reason = {
+            let lending = lend(&pool, 0, &mut namespace);
+            tokio::pin!(lending);
+            // One poll: `lend` registers its offer and waits.
+            tokio::select! {
+                biased;
+                reason = &mut lending => panic!("lend ended before a claim: {reason}"),
+                _ = std::future::ready(()) => {}
+            }
+            let claimed = pool
+                .table
+                .borrow_mut()
+                .claim()
+                .expect("the ready namespace");
+            let offer = pool
+                .offers
+                .borrow_mut()
+                .remove(&claimed.slot)
+                .expect("the namespace's offer");
+            assert!(offer
+                .send(Offer {
+                    connection: pools_end,
+                    claimed,
+                })
+                .is_ok());
+            // One poll: `lend` takes the offer, passes its checks and waits in `grant`
+            // for the holder to answer, which the holder cannot do before this task yields.
+            tokio::select! {
+                biased;
+                reason = &mut lending => panic!("lend ended before the rekey: {reason}"),
+                _ = std::future::ready(()) => {}
+            }
+            pool.rekey(Host {
+                ipv6: None,
+                key: "rekey-grant-after".to_string(),
+            });
+            tokio::select! {
+                biased;
+                reason = &mut lending => reason,
+                _ = claimer.readable() => panic!("a grant for the old host was sent"),
+            }
+        };
+        assert!(reason.contains("host changed"), "{reason}");
+        assert_eq!(pool.counters.borrow().grants, 0);
+        assert!(
+            matches!(proto::receive(claimer.get_ref()), Ok(None)),
+            "the claimer was sent something before its connection closed"
+        );
+        namespace.destroy().await;
+    }
+
+    /// A stop budget too large for the clock to add is not a panic: the stop is bounded by
+    /// the largest budget the pool takes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stop_budget_beyond_the_clock_does_not_panic() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(scratch.path(), 1, fixed_host("huge-budget"));
+        stop(&pool, Vec::new(), Duration::from_secs(u64::MAX)).await;
+    }
+
+    /// A slot that is waiting for its turn to build when the pool stops builds nothing:
+    /// only the builds already running finish, and are destroyed with the rest. Before,
+    /// every waiting slot built a namespace after the stop only to destroy it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopping_pool_starts_no_build() {
+        const SLOTS: usize = 3 * BUILD_CONCURRENCY;
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(scratch.path(), SLOTS, fixed_host("stop-build"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, SLOTS);
+                // Every task runs once: BUILD_CONCURRENCY of them hold a permit and build,
+                // the rest wait for one.
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(pool.builds.available_permits(), 0);
+                stop(&pool, tasks, Duration::ZERO).await;
+                let stats = pool.stats();
+                assert!(
+                    stats.builds <= BUILD_CONCURRENCY as u64,
+                    "{} namespaces were built, {BUILD_CONCURRENCY} were building when the \
+                     pool stopped",
+                    stats.builds
+                );
+                assert_eq!(stats.destroys, stats.builds);
+            })
+            .await;
+    }
+
+    /// The share of a stop budget each batch takes: everything at once with nothing left
+    /// of it, one at a time when the budget holds a batch per namespace, an even share
+    /// otherwise.
+    #[test]
+    fn a_stop_batch_is_an_even_share_of_what_the_budget_still_holds() {
+        assert_eq!(batch_size(8000, Duration::from_secs(30)), 14);
+        assert_eq!(batch_size(10, Duration::from_secs(30)), 1);
+        assert_eq!(batch_size(10, Duration::ZERO), 10);
+        assert_eq!(batch_size(10, Duration::from_millis(49)), 10);
+        assert_eq!(batch_size(10, Duration::from_millis(100)), 5);
+        assert_eq!(batch_size(1, Duration::ZERO), 1);
+    }
+
     /// The pool has the host's address probed, with the probe's failure an error, before it
     /// makes its key: a key from a failed probe would say the host has no IPv6 address for
     /// the pool's life.
     #[test]
     fn the_pool_probes_the_host_before_it_makes_its_key() {
         let source = include_str!("server.rs");
-        let start = source.find("pub async fn serve(slots: usize)").unwrap();
+        let start = source
+            .find("pub async fn serve(slots: usize, stack: RootlessStack")
+            .unwrap();
         let body = &source[start..];
-        let probed = body.find("host_ipv6_probed().await?;").expect("no probe");
+        // The key is made from a probe of the host that answered, and the pool's first
+        // host is the probe's answer, retried; none is made from what a failed probe said.
+        let probe = body.find("let probe = {").expect("no probe");
+        let fresh = body
+            .find("PastaNetwork::host_ipv6_now()")
+            .expect("no fresh probe");
         let key = body.find(".pool_key()").expect("no key");
-        assert!(probed < key, "the key is made before the host is probed");
-        let probe = &source[source.find("async fn host_ipv6_probed()").unwrap()..];
-        assert!(probe[..probe.find("\nfn listen(").unwrap()]
-            .contains("PastaNetwork::host_ipv6_known()"));
+        let probed = body
+            .find("let host = host_probed(&probe).await?;")
+            .expect("the first host is not a probe that answered");
+        let listens = body.find("listen(&socket_path)").expect("serve listens");
+        assert!(probe < fresh && fresh < key && key < probed && probed < listens);
+        let retried = &source[source.find("async fn host_probed(").unwrap()..];
+        assert!(retried[..retried.find("\nfn listen(").unwrap()].contains("HOST_PROBE_TRIES"));
+    }
+
+    /// A clone asks for the key of the pool built on its own stack: a TUN-stack clone's key
+    /// is a TUN pool's, and never a pasta pool's.
+    #[test]
+    fn a_clone_asks_for_the_pool_of_its_own_stack() {
+        let dir = std::path::PathBuf::from("/nonexistent/pool");
+        let clone = |stack| {
+            let network = PastaNetwork::new("vm-test".into(), "tap-fc".into(), Vec::new())
+                .with_restore_mode()
+                .with_pooling(true);
+            match stack {
+                RootlessStack::Pasta => network,
+                RootlessStack::Tun => network.with_tun_stack(),
+            }
+        };
+        let pool = |stack| slot_network(String::new(), dir.clone(), stack, None).pool_key();
+        assert_eq!(
+            clone(RootlessStack::Tun).pool_key(),
+            pool(RootlessStack::Tun)
+        );
+        assert_eq!(
+            clone(RootlessStack::Pasta).pool_key(),
+            pool(RootlessStack::Pasta)
+        );
+        assert_ne!(pool(RootlessStack::Tun), pool(RootlessStack::Pasta));
+    }
+
+    /// The clone a TUN namespace is lent to gets the TUN through its own channel to the
+    /// holder, and finds in it nothing the namespace routed out before the lease: a
+    /// datagram left in the TUN's queue would otherwise go out from the next clone's
+    /// forwarder, as if its guest had sent it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lessee_gets_the_tun_with_nothing_left_in_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let namespace = Namespace::build_with(
+            scratch.path().join("tun"),
+            "tun-lessee".into(),
+            RootlessStack::Tun,
+            true,
+        )
+        .await
+        .expect("building a TUN namespace as the pool does");
+        // A datagram the namespace routes out through the TUN, which nothing reads.
+        let away: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let socket = namespace.agent.udp_socket(&away).await.unwrap();
+        socket.send_to(b"left", (away, 9)).await.unwrap();
+
+        let (lessee, adopted) = netns_agent::channel().unwrap();
+        namespace.agent.adopt(&adopted).await.unwrap();
+        drop(adopted);
+        let lessee = netns_agent::Client::new(lessee).unwrap();
+        let tun = lessee
+            .tun()
+            .await
+            .expect("the TUN, asked for on the lessee's channel");
+        let mut ready = libc::pollfd {
+            fd: tun.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, and a timeout of zero: the call returns at once.
+        let waiting = unsafe { libc::poll(&mut ready, 1, 0) };
+        assert_eq!(
+            waiting, 0,
+            "the lessee's TUN holds a packet from before the lease"
+        );
+        namespace.destroy().await;
+    }
+
+    /// The pool runs no forwarder for a TUN namespace (the clone it is lent to runs its
+    /// own), and the reset after a lease leaves the namespace as it was built.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pooled_tun_namespace_resets_to_its_build() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut namespace = Namespace::build_with(
+            scratch.path().join("tun"),
+            "tun-reset".into(),
+            RootlessStack::Tun,
+            true,
+        )
+        .await
+        .expect("building a TUN namespace as the pool does");
+        assert!(
+            !namespace.network.is_forwarding(),
+            "the pool started a forwarder"
+        );
+        namespace.reset().await.expect("resetting after a lease");
+        assert!(
+            !namespace.network.is_forwarding(),
+            "the reset started a forwarder"
+        );
+        namespace.destroy().await;
     }
 
     /// A pooled namespace is built by the code an unpooled clone's is, so the two read the
@@ -855,10 +1599,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_pooled_namespace_reads_as_a_clones_own_would() {
         let scratch = tempfile::tempdir().unwrap();
-        let pooled =
-            Namespace::build_with(scratch.path().join("pooled"), "pooled-build".into(), false)
-                .await
-                .expect("building a namespace as the pool does");
+        let pooled = Namespace::build_with(
+            scratch.path().join("pooled"),
+            "pooled-build".into(),
+            RootlessStack::Pasta,
+            false,
+        )
+        .await
+        .expect("building a namespace as the pool does");
 
         let own_dir = scratch.path().join("own");
         std::fs::create_dir_all(&own_dir).unwrap();

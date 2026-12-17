@@ -686,6 +686,7 @@ async fn pipeline(
                 layout.admit_keys.clone(),
                 codec.clone(),
                 opts.fps,
+                g.full_height,
                 ev_tx.clone(),
                 cancel.clone(),
             ));
@@ -1585,7 +1586,10 @@ mod tests {
             .await
             .unwrap()
         });
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
         let layout = black(1, 1_000, 0);
         let post = |auth: Option<&str>| {
             let mut r = http.post(&url).json(&layout);
@@ -1677,7 +1681,7 @@ mod tests {
         let newest = |shared: &Shared| shared.streams.lock().unwrap().by_viewer.get("v-1").copied();
         let mut held = Vec::new(); // every client, none of them ever read
         for i in 0..4u64 {
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+            let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/frames"))
                 .await
                 .unwrap();
             let token = key.direct_token("v-1", now_ms() / 1000 + 600 + i);

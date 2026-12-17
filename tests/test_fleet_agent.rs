@@ -4,6 +4,11 @@
 
 mod fleet_support;
 
+// The library's `cfg(test)` module, by path: an address that refuses while the test holds
+// it, and a port for a program that binds it itself.
+#[path = "../src/test_ports.rs"]
+mod test_ports;
+
 use fcvm::fleet::agent::slot::AgentCfg;
 use fcvm::fleet::agent::{serve, Agent, AggregateCfg, AggregatePublic};
 use fcvm::fleet::lines::{spawn_writer, LineReader};
@@ -28,6 +33,15 @@ struct Fake {
 
 /// A temp dir, a wrapper that runs the fake fcvm with `env`, and `gpus` fake renderers.
 fn fake(gpus: usize, env: &[(&str, &str)]) -> Fake {
+    fake_with(gpus, env, None)
+}
+
+/// [`fake`] with its renderers on listeners the test bound (the first port, and each one).
+fn fake_with(
+    gpus: usize,
+    env: &[(&str, &str)],
+    renderers: Option<(u16, Vec<std::net::TcpListener>)>,
+) -> Fake {
     let dir = tempfile::tempdir().unwrap();
     let mut script = format!(
         "#!/bin/sh\nexport FAKE_FCVM_DIR='{}'\n",
@@ -41,7 +55,7 @@ fn fake(gpus: usize, env: &[(&str, &str)]) -> Fake {
     std::fs::write(&fcvm, script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&fcvm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let (base, listeners) = consecutive_listeners(gpus);
+    let (base, listeners) = renderers.unwrap_or_else(|| consecutive_listeners(gpus));
     let (scenes, budgets) = start_renderers_with_budgets(dir.path(), base, listeners);
     Fake {
         dir,
@@ -117,6 +131,7 @@ impl Coord {
             spot_notice_url,
             spot_poll: Duration::from_millis(50),
             aggregate: None,
+            starts: None,
             store_ready_file: None,
             boot: Default::default(),
             ipv4_front: None,
@@ -1008,15 +1023,17 @@ async fn a_spot_notice_is_reported_as_draining() {
 /// certificate file) and the agent reports the host's public IPv4 address with that port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_agent_runs_and_feeds_its_aggregator() {
-    let f = fake(2, &[]);
-    let free_port = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let (port, tls_port) = (free_port(), free_port());
+    // The aggregator binds its two ports itself, on the publish address. That address is
+    // this process's own, so the renderers move to it too, on ports bound by number.
+    let (_held_renderers, first) = test_ports::reserved_ports_in_a_row(2);
+    let publish_ip = *first.ip();
+    let renderers = (0..2)
+        .map(|i| std::net::TcpListener::bind((publish_ip, first.port() + i)).unwrap())
+        .collect();
+    let f = fake_with(2, &[], Some((first.port(), renderers)));
+    let (_held_port, listen) = test_ports::reserved_port();
+    let (_held_tls_port, tls_listen) = test_ports::reserved_port();
+    let (port, tls_port) = (listen.port(), tls_listen.port());
     let tls_dir = tempfile::tempdir().unwrap();
     let ck = rcgen::generate_simple_self_signed(vec!["agg.fleet.test".to_string()]).unwrap();
     std::fs::write(
@@ -1034,7 +1051,10 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         phones: vec![],
         capacity: 2,
         base_port: f.base,
-        cfg: cfg(&f.fcvm),
+        cfg: AgentCfg {
+            publish_ip: publish_ip.to_string(),
+            ..cfg(&f.fcvm)
+        },
         spot_notice_url: None,
         spot_poll: Duration::from_millis(50),
         store_ready_file: None,
@@ -1043,6 +1063,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         renders: None,
         potato: None,
         windows: None,
+        starts: None,
         aggregate: Some(AggregateCfg {
             port,
             argv: vec![
@@ -1135,13 +1156,12 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         }
     }
     // Browsers: TLS on the IPv4 port, the stream and the health check only.
-    let https = reqwest::Client::builder()
+    let https = fcvm::tls_provider::client_builder()
         .use_rustls_tls()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap())
+        .tls_certs_only([reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap()])
         .resolve(
             "agg.fleet.test",
-            std::net::SocketAddr::from(([127, 0, 0, 1], tls_port)),
+            std::net::SocketAddr::from((publish_ip, tls_port)),
         )
         .no_proxy()
         .build()
@@ -1158,10 +1178,10 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404, "the layout is not served to browsers");
-    let layout_url = format!("http://127.0.0.1:{port}/layout");
+    let layout_url = format!("http://{publish_ip}:{port}/layout");
     let deadline = Instant::now() + Duration::from_secs(10);
     let layout = loop {
-        let l: serde_json::Value = reqwest::get(&layout_url)
+        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
             .await
             .unwrap()
             .json()
@@ -1183,7 +1203,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
     assert_eq!(layout["tiles"][0]["id"], "slot-1");
     assert_eq!(
         layout["tiles"][0]["url"],
-        format!("ws://127.0.0.1:{}/frames", f.base)
+        format!("ws://{publish_ip}:{}/frames", f.base)
     );
 
     // A new region reaches it too.
@@ -1215,7 +1235,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let l: serde_json::Value = reqwest::get(&layout_url)
+        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
             .await
             .unwrap()
             .json()
@@ -1238,7 +1258,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while reqwest::get(&layout_url).await.is_ok() {
+    while fcvm::tls_provider::get(&layout_url).await.is_ok() {
         assert!(
             Instant::now() < deadline,
             "the aggregator outlived its agent"
@@ -1412,6 +1432,7 @@ async fn the_hello_reports_when_the_store_was_ready() {
         spot_notice_url: None,
         spot_poll: Duration::from_millis(50),
         aggregate: None,
+        starts: None,
         store_ready_file: Some(marker),
         boot: Default::default(),
         ipv4_front: None,
@@ -1436,6 +1457,8 @@ async fn the_hello_reports_when_the_store_was_ready() {
 
 type Seen = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
+// tungstenite's handshake callback must return its own large `ErrorResponse` as the error.
+#[allow(clippy::result_large_err)]
 async fn accept_agent(
     listener: &tokio::net::TcpListener,
     seen: &Seen,
@@ -1493,6 +1516,7 @@ async fn a_dialing_agent_reconnects_and_replays_its_state_without_restarting_vms
         spot_notice_url: None,
         spot_poll: Duration::from_millis(50),
         aggregate: None,
+        starts: None,
         store_ready_file: None,
         boot: Default::default(),
         ipv4_front: None,
@@ -2159,7 +2183,7 @@ async fn a_routed_slot_publishes_its_ipv4_path_on_443_through_the_front() {
 /// The first bytes a TLS client sends for `name`.
 fn client_hello(name: &str) -> Vec<u8> {
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        fcvm::tls_provider::provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -2293,6 +2317,7 @@ async fn a_phone_slot_runs_the_phone_vm_and_carries_out_each_action_once() {
         spot_notice_url: None,
         spot_poll: Duration::from_millis(50),
         aggregate: None,
+        starts: None,
         store_ready_file: None,
         boot: Default::default(),
         ipv4_front: None,
@@ -2484,6 +2509,7 @@ fn dial_agent(f: &Fake) -> Agent {
         spot_notice_url: None,
         spot_poll: Duration::from_millis(50),
         aggregate: None,
+        starts: None,
         store_ready_file: None,
         boot: Default::default(),
         ipv4_front: None,

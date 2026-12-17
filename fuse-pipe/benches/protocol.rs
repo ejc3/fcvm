@@ -1,7 +1,8 @@
 //! Protocol serialization benchmarks.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use fuse_pipe::{FileAttr, VolumeRequest, VolumeResponse, WireRequest, WireResponse};
+use std::hint::black_box;
 
 fn bench_serialize_lookup_request(c: &mut Criterion) {
     let req = WireRequest::new(
@@ -17,7 +18,7 @@ fn bench_serialize_lookup_request(c: &mut Criterion) {
     );
 
     c.bench_function("serialize_lookup_request", |b| {
-        b.iter(|| black_box(bincode::serialize(&req).unwrap()))
+        b.iter(|| black_box(fuse_pipe::protocol::to_bytes(&req).unwrap()))
     });
 }
 
@@ -33,10 +34,10 @@ fn bench_deserialize_lookup_request(c: &mut Criterion) {
             pid: 42,
         },
     );
-    let encoded = bincode::serialize(&req).unwrap();
+    let encoded = fuse_pipe::protocol::to_bytes(&req).unwrap();
 
     c.bench_function("deserialize_lookup_request", |b| {
-        b.iter(|| black_box(bincode::deserialize::<WireRequest>(&encoded).unwrap()))
+        b.iter(|| black_box(fuse_pipe::protocol::from_bytes::<WireRequest>(&encoded).unwrap()))
     });
 }
 
@@ -52,7 +53,7 @@ fn bench_serialize_read_response_4kb(c: &mut Criterion) {
     let mut group = c.benchmark_group("serialize_read_response");
     group.throughput(Throughput::Bytes(4096));
     group.bench_function("4kb", |b| {
-        b.iter(|| black_box(bincode::serialize(&resp).unwrap()))
+        b.iter(|| black_box(fuse_pipe::protocol::to_bytes(&resp).unwrap()))
     });
     group.finish();
 }
@@ -69,7 +70,7 @@ fn bench_serialize_read_response_64kb(c: &mut Criterion) {
     let mut group = c.benchmark_group("serialize_read_response");
     group.throughput(Throughput::Bytes(65536));
     group.bench_function("64kb", |b| {
-        b.iter(|| black_box(bincode::serialize(&resp).unwrap()))
+        b.iter(|| black_box(fuse_pipe::protocol::to_bytes(&resp).unwrap()))
     });
     group.finish();
 }
@@ -86,7 +87,7 @@ fn bench_serialize_read_response_128kb(c: &mut Criterion) {
     let mut group = c.benchmark_group("serialize_read_response");
     group.throughput(Throughput::Bytes(131072));
     group.bench_function("128kb", |b| {
-        b.iter(|| black_box(bincode::serialize(&resp).unwrap()))
+        b.iter(|| black_box(fuse_pipe::protocol::to_bytes(&resp).unwrap()))
     });
     group.finish();
 }
@@ -102,7 +103,7 @@ fn bench_serialize_attr_response(c: &mut Criterion) {
     );
 
     c.bench_function("serialize_attr_response", |b| {
-        b.iter(|| black_box(bincode::serialize(&resp).unwrap()))
+        b.iter(|| black_box(fuse_pipe::protocol::to_bytes(&resp).unwrap()))
     });
 }
 
@@ -123,8 +124,8 @@ fn bench_roundtrip_wire_request(c: &mut Criterion) {
 
     c.bench_function("roundtrip_wire_request", |b| {
         b.iter(|| {
-            let encoded = bincode::serialize(&req).unwrap();
-            black_box(bincode::deserialize::<WireRequest>(&encoded).unwrap())
+            let encoded = fuse_pipe::protocol::to_bytes(&req).unwrap();
+            black_box(fuse_pipe::protocol::from_bytes::<WireRequest>(&encoded).unwrap())
         })
     });
 }
@@ -142,8 +143,8 @@ fn bench_roundtrip_wire_response_data(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(4096));
     group.bench_function("4kb", |b| {
         b.iter(|| {
-            let encoded = bincode::serialize(&resp).unwrap();
-            black_box(bincode::deserialize::<WireResponse>(&encoded).unwrap())
+            let encoded = fuse_pipe::protocol::to_bytes(&resp).unwrap();
+            black_box(fuse_pipe::protocol::from_bytes::<WireResponse>(&encoded).unwrap())
         })
     });
     group.finish();

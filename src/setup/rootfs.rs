@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
-use directories::ProjectDirs;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tokio::process::Command;
@@ -43,6 +45,9 @@ pub struct Plan {
     /// `[confine]`: whether this host requires every VMM to be confined (`crate::confine`).
     #[serde(default)]
     pub confine: crate::confine::ConfineConfig,
+    /// `[guest]`: a kernel and root disk made elsewhere, in place of setup's own.
+    #[serde(default)]
+    pub guest: super::guest_files::GuestFiles,
     pub base: BaseConfig,
     pub packages: PackagesConfig,
     pub services: ServicesConfig,
@@ -54,7 +59,7 @@ pub struct Plan {
     /// Used when no kernel profile overrides it.
     #[serde(default)]
     pub firecracker: Option<FirecrackerConfig>,
-    /// Cloud Hypervisor build configuration (repo + branch to build from), #632.
+    /// Cloud Hypervisor build configuration (repo + commit to build from), #632.
     /// Optional VMM backend (`--hypervisor cloud-hypervisor`); built on demand via
     /// `fcvm setup --cloud-hypervisor`, content-addressed like firecracker.
     #[serde(default)]
@@ -64,6 +69,15 @@ pub struct Plan {
     /// src/setup/pasta.rs for the why and the robustness rules.
     #[serde(default)]
     pub pasta: Option<PastaConfig>,
+    /// Pinned libseccomp release, built as a static archive that every
+    /// Firecracker source build links (src/setup/libseccomp.rs).
+    #[serde(default)]
+    pub libseccomp: Option<super::libseccomp::LibseccompConfig>,
+    /// Published builds of the pinned Firecracker and Cloud Hypervisor (`vmm.yml`), each
+    /// with the SHA-256 of its bytes. Setup downloads one whose name it would build and
+    /// builds locally otherwise (src/setup/vmm_artifacts.rs).
+    #[serde(default)]
+    pub vmm_artifacts: super::vmm_artifacts::VmmArtifacts,
     /// Kernel profiles: kernel_profiles.{name}.{arch} = KernelProfile
     /// E.g., kernel_profiles.nested.arm64 = { kernel_version = "6.18", ... }
     #[serde(default)]
@@ -78,7 +92,8 @@ pub struct PastaConfig {
     /// Pinned upstream commit (full SHA). A commit — not a branch — so the
     /// content-addressed binary path is computable offline.
     pub commit: String,
-    /// SHA-256 of the pinned commit's source archive (passt.top's snapshot).
+    /// SHA-256 of the source archive fcvm builds: the pinned commit with fcvm's
+    /// carried patches applied, made by `scripts/publish-passt-archive.sh`.
     pub archive_sha256: String,
     /// Where that archive can be downloaded, tried in order. Any copy that
     /// matches `archive_sha256` is the same source.
@@ -104,19 +119,20 @@ pub struct FirecrackerConfig {
 
 /// Cloud Hypervisor build configuration (#632).
 ///
-/// When set, `fcvm setup --cloud-hypervisor` builds Cloud Hypervisor from the
-/// specified repo/branch (content-addressed, like firecracker) and
-/// `find_cloud_hypervisor()` uses it. CH is an optional backend, so it is built on
-/// demand rather than on every `fcvm setup`. Pinned to a fork branch carrying the
-/// aarch64 SVE register save/restore fix (upstream PR #8268), which landed after the
-/// v52.0 release and is not in any tagged release yet.
+/// When set, `fcvm setup --cloud-hypervisor` builds Cloud Hypervisor from this
+/// commit of this repository and `find_cloud_hypervisor()` runs that build and
+/// no other. It is an optional backend, so it is built on demand rather than on
+/// every `fcvm setup`.
 #[derive(Debug, Deserialize, Clone)]
 pub struct CloudHypervisorConfig {
-    /// GitHub repo (e.g., "ejc3/cloud-hypervisor")
+    /// GitHub repo (e.g., "cloud-hypervisor/cloud-hypervisor")
     pub repo: String,
-    /// Branch to build from (default: "main")
-    #[serde(default = "default_branch")]
-    pub branch: String,
+    /// Exact full commit to build, fetched by its hash. Required, so the build
+    /// is always one known commit and launch resolves it without the network.
+    pub commit: String,
+    /// The `[vmm_artifacts]` table, copied here by config loading.
+    #[serde(skip)]
+    pub artifacts: super::vmm_artifacts::VmmArtifacts,
 }
 
 fn default_branch() -> String {
@@ -140,6 +156,14 @@ pub struct KernelProfile {
     /// record the host kernel release and refuse another (`SnapshotMetadata::host_kernel`).
     #[serde(default)]
     pub guest_kvm: bool,
+
+    /// The guest's memory in MiB when `podman run` is given no `--mem` (None: the 1024 MiB
+    /// of `cli::args::DEFAULT_MEM_MIB`). The nested profile sets room for an inner VM of the
+    /// default size plus what the guest itself runs: an inner VM is anonymous memory in its
+    /// host, so one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of
+    /// its memory (#2490).
+    #[serde(default)]
+    pub default_mem_mib: Option<u32>,
 
     /// Root filesystem type: "ext4" (default) or "btrfs"
     /// When "btrfs", the rootfs is converted from ext4 to btrfs before setup VM boot.
@@ -180,6 +204,14 @@ pub struct KernelProfile {
     #[serde(default)]
     pub kernel_sha: Option<String>,
 
+    /// SHA-256 of the published release asset, recorded when the release is made.
+    /// Setup refuses a downloaded kernel whose bytes have another digest: the
+    /// release name says which build inputs made it, not which bytes were uploaded
+    /// under it, and a release asset can be replaced. A published table without it
+    /// is built locally (with --build-kernels) rather than downloaded unverified.
+    #[serde(default)]
+    pub kernel_artifact_sha256: Option<String>,
+
     /// `false` for a table no job publishes a release of (a GPU or experiment
     /// kernel): setup then builds it with --build-kernels and never asks GitHub
     /// for a release that does not exist. Absent means published.
@@ -217,6 +249,18 @@ pub struct KernelProfile {
     /// of `firecracker_branch`
     #[serde(default)]
     pub firecracker_commit: Option<String>,
+
+    /// The `[libseccomp]` pin this profile's Firecracker is built against. Not a
+    /// profile key: config loading copies the section here, the way the default
+    /// profile gets `[firecracker]`, so setup and launch name one binary from the
+    /// profile alone.
+    #[serde(skip)]
+    pub firecracker_libseccomp: Option<super::libseccomp::LibseccompConfig>,
+
+    /// The `[vmm_artifacts]` table, copied here by config loading as `[libseccomp]` is,
+    /// so setup can download this profile's Firecracker instead of building it.
+    #[serde(skip)]
+    pub vmm_artifacts: super::vmm_artifacts::VmmArtifacts,
 
     /// Extra CLI args for firecracker
     #[serde(default)]
@@ -264,6 +308,11 @@ pub struct HostKernelConfig {
     /// pinned here. List the file in `build_inputs` too, so a change rebuilds the kernel.
     #[serde(default)]
     pub config_fragment: Option<String>,
+
+    /// Kernel parameters `--install-host-kernel` writes to GRUB for this host kernel. The
+    /// profile's own `boot_args` are the guest's, and do not reach the host.
+    #[serde(default)]
+    pub boot_args: Option<String>,
 }
 
 impl KernelProfile {
@@ -309,6 +358,12 @@ pub struct PathsConfig {
     /// Directory for shared content-addressed assets (kernels, rootfs, initrd, image-cache)
     #[serde(default = "default_base_dir")]
     pub assets_dir: String,
+    /// Directory under which each data directory keeps what describes running processes
+    /// only (VM states, the namespace pool), in `<runtime_dir>/<key>`. Unset:
+    /// `/run/fcvm-<uid>` when it exists or the caller is root, else `<data_dir>/run`
+    /// (`crate::runtime_dir`).
+    #[serde(default)]
+    pub runtime_dir: Option<String>,
     /// Size of the btrfs loopback filesystem (e.g., "60G")
     #[serde(default = "default_btrfs_size")]
     pub btrfs_size: String,
@@ -327,6 +382,7 @@ impl Default for PathsConfig {
         Self {
             data_dir: default_base_dir(),
             assets_dir: default_base_dir(),
+            runtime_dir: None,
             btrfs_size: default_btrfs_size(),
         }
     }
@@ -440,6 +496,12 @@ if [ $DPKG_STATUS -ne 0 ]; then
 fi
 
 echo 'FCVM: Packages installed successfully'
+
+# The upstream container runtime: podman, crun, conmon and netavark, with policy.json.
+# Directories that exist keep their own mode and owner.
+echo 'FCVM: Installing the container runtime...'
+tar -xJf /mnt/packages/container-runtime.tar.xz -C / --no-overwrite-dir --no-same-permissions
+podman --version
 "#
     .to_string()
 }
@@ -462,11 +524,13 @@ pub fn generate_download_script(plan: &Plan) -> String {
     let packages = plan.packages.all_packages();
     let packages_str = packages.join(" ");
     let codename = &plan.base.codename;
+    let runtime_archive = super::container_runtime::archive_name(std::env::consts::ARCH);
 
     // This is the script that runs inside the ubuntu container
     // Format: codename is used for the container image, packages for apt-get
     format!(
         r#"# Download packages for Ubuntu {codename}
+# Container runtime: {runtime_archive}, mounted at {CONTAINER_RUNTIME_MOUNT}
 set -euo pipefail
 # Disable APT sandbox - required for proxy auth via BPF interception
 # The _apt user doesn't have credentials, so apt must run as root
@@ -479,8 +543,7 @@ fi
 # Configure apt to retry on transient failures (e.g. 403 from mirrors)
 echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80retries
 # Run a command up to 3 times. Between attempts: wait attempt*10 s (the delay is
-# FCVM_APT_RETRY_DELAY, default 10), run `apt-get update`, and call the function
-# named by APT_RETRY_CLEAN, if any, to undo what the failed attempt left behind.
+# FCVM_APT_RETRY_DELAY, default 10) and run `apt-get update`.
 # A mirror error that outlasts Acquire::Retries fails only after the third attempt.
 apt_retry() {{
     local attempt delay="${{FCVM_APT_RETRY_DELAY:-10}}"
@@ -492,68 +555,49 @@ apt_retry() {{
             echo "apt step failed (attempt $attempt/3): $*; retrying in $((attempt * delay))s..." >&2
             sleep $((attempt * delay))
             apt-get update -qq || true
-            "${{APT_RETRY_CLEAN:-:}}"
         fi
     done
     echo "apt step failed after 3 attempts: $*" >&2
     exit 1
 }}
-# apt-get source leaves a partly unpacked conmon-*/ tree and fetched source files
-# when it fails; the later `cd conmon-*/` needs exactly one tree.
-conmon_source_clean() {{
-    rm -rf -- "$conmon_build_dir"/conmon-*/ "$conmon_build_dir"/conmon_*
+# Mark the start of each phase. fcvm times the phases from these lines and names the one
+# that was running when an attempt is stopped at its limit.
+phase() {{
+    echo "{PHASE_MARKER}$1"
 }}
+phase apt-update
 apt_retry apt-get update -qq
+phase package-download
+# The upstream container runtime's binaries load shared libraries from the packages its
+# archive lists. Reading the archive takes xz, which the container image lacks.
+apt_retry apt-get install --yes --no-install-recommends -qq xz-utils >/dev/null
+runtime_packages=$(tar -xJf {CONTAINER_RUNTIME_MOUNT} -O ./usr/share/fcvm-container-runtime/needed-packages)
+[ -n "$runtime_packages" ] || {{ echo "the container runtime archive lists no packages"; exit 1; }}
 # Resolve against the cloud image's installed set ({IMAGE_DPKG_STATUS}), not the
 # container's: the packages are installed into the cloud image.
 apt_retry apt-get install --download-only --yes --no-install-recommends \
-    -o Dir::State::status={IMAGE_DPKG_STATUS} {packages}
+    -o Dir::State::status={IMAGE_DPKG_STATUS} {packages} $runtime_packages
 cp /var/cache/apt/archives/*.deb /packages/ 2>/dev/null || true
-
-# Rebuild conmon from the same archive's source with fcvm's fix for its
-# `exec -t` console race (issue #841, scripts/conmon-exec-console-race.patch),
-# and ship it in place of the archive's conmon. Built after the copy above, so
-# none of the build dependencies land in /packages.
-stock=(/packages/conmon_*.deb)
-if [ "${{#stock[@]}}" -ne 1 ] || [ ! -f "${{stock[0]}}" ]; then
-    echo "expected exactly one conmon .deb in /packages, found: ${{stock[*]}}"
-    exit 1
-fi
-if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-else
-    sed -i 's/^# *deb-src /deb-src /' /etc/apt/sources.list
-fi
-apt_retry apt-get update -qq
-apt_retry apt-get install --yes --no-install-recommends -qq dpkg-dev patch >/dev/null
-conmon_build_dir=/tmp/conmon-build
-mkdir -p "$conmon_build_dir"
-cd "$conmon_build_dir"
-APT_RETRY_CLEAN=conmon_source_clean apt_retry apt-get source conmon="$(dpkg-deb -f "${{stock[0]}}" Version)"
-apt_retry apt-get build-dep --yes -qq conmon >/dev/null
-cat > console-race.patch <<'FCVM_CONMON_PATCH'
-{conmon_patch}FCVM_CONMON_PATCH
-(cd conmon-*/ && patch -p1 --forward < ../console-race.patch && dpkg-buildpackage -b -uc -us >../build.log 2>&1) \
-    || {{ tail -50 build.log 2>/dev/null; echo "conmon rebuild failed"; exit 1; }}
-built=("$conmon_build_dir"/conmon_*.deb)
-if [ "${{#built[@]}}" -ne 1 ] || [ "$(dpkg-deb -f "${{built[0]}}" Version)" != "$(dpkg-deb -f "${{stock[0]}}" Version)" ]; then
-    echo "conmon rebuild produced ${{built[*]}}, not one package at the archive's version"
-    exit 1
-fi
-rm "${{stock[0]}}"
-cp "${{built[0]}}" /packages/
+cp {CONTAINER_RUNTIME_MOUNT} /packages/{CONTAINER_RUNTIME_FILE}
+phase done
 "#,
         codename = codename,
         packages = packages_str,
-        conmon_patch = CONMON_EXEC_CONSOLE_PATCH,
+        PHASE_MARKER = PHASE_MARKER,
+        CONTAINER_RUNTIME_MOUNT = CONTAINER_RUNTIME_MOUNT,
+        CONTAINER_RUNTIME_FILE = CONTAINER_RUNTIME_FILE,
     )
 }
 
-/// fcvm's fix for conmon's `exec -t` console race (issue #841), applied when the
-/// download step rebuilds the archive's conmon. Embedded, so the download script
-/// carries it and the rootfs hash changes with it.
-const CONMON_EXEC_CONSOLE_PATCH: &str =
-    include_str!("../../scripts/conmon-exec-console-race.patch");
+/// The line the download script prints at the start of each phase, followed by the phase's
+/// name ([`PhaseClock`]).
+const PHASE_MARKER: &str = "FCVM_PHASE ";
+
+/// Where the download container sees the container runtime archive.
+const CONTAINER_RUNTIME_MOUNT: &str = "/container-runtime.tar.xz";
+
+/// The archive's name among the packages the setup VM installs.
+const CONTAINER_RUNTIME_FILE: &str = "container-runtime.tar.xz";
 
 /// Generate the init script that runs in the initrd during Layer 2 setup.
 /// This script mounts filesystems, runs install + setup scripts, then powers off.
@@ -662,9 +706,9 @@ echo "FCVM Layer 2 Setup: Running sanity checks..."
 SANITY_FAILED=0
 
 # Check critical binaries exist
-for bin in podman crun; do
-    if [ ! -x "/newroot/usr/bin/$bin" ]; then
-        echo "FCVM ERROR: $bin not found at /newroot/usr/bin/$bin"
+for bin in /usr/bin/podman /usr/bin/crun /usr/bin/conmon /usr/libexec/podman/netavark; do
+    if [ ! -x "/newroot$bin" ]; then
+        echo "FCVM ERROR: $bin not found at /newroot$bin"
         SANITY_FAILED=1
     fi
 done
@@ -817,16 +861,6 @@ pub fn generate_setup_script(plan: &Plan) -> String {
         s.push('\n');
     }
 
-    // Remove podman state files created during package installation.
-    // apt's post-install scripts initialize /var/lib/containers/storage with an
-    // empty db.sql (driver=""). fc-agent writes storage.conf with the actual
-    // driver at boot, but podman refuses to start if db.sql already exists with
-    // a different driver. Remove state files but not directories (overlay/ may
-    // be busy from postinst).
-    s.push_str("# Remove podman state files created by apt post-install scripts\n");
-    s.push_str("rm -f /var/lib/containers/storage/db.sql /var/lib/containers/storage/storage.lock /var/lib/containers/storage/userns.lock /var/lib/containers/storage/defaultNetworkBackend 2>/dev/null || true\n");
-    s.push_str("rm -rf /var/lib/containers/storage/libpod /var/lib/containers/storage/overlay-containers /var/lib/containers/storage/overlay-images 2>/dev/null || true\n\n");
-
     // Cleanup
     if !plan.cleanup.remove_dirs.is_empty() {
         s.push_str("# Cleanup unnecessary files\n");
@@ -891,9 +925,9 @@ fn fcvm_config_dir_from(
         );
         return Ok(dir.join("fcvm"));
     }
-    let proj_dirs =
-        ProjectDirs::from("", "", "fcvm").context("Could not determine config directory")?;
-    Ok(proj_dirs.config_dir().to_path_buf())
+    Ok(dirs::config_dir()
+        .context("Could not determine config directory")?
+        .join("fcvm"))
 }
 
 /// Generate the default config file into the resolved config directory.
@@ -905,9 +939,14 @@ fn fcvm_config_dir_from(
 /// sets: `make build` regenerates the config, and a build must never turn a host's required
 /// confinement off. A config that does not parse is refused rather than overwritten, since
 /// whether it requires confinement cannot be told.
+#[cfg(test)]
 fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
-    const OFF: &str = "[confine]\nmode = \"off\"\n";
-    let required = match existing {
+    config_with_confinement(confine_required(existing)?)
+}
+
+/// Whether `existing` (None: no file) sets `[confine] mode = "required"`.
+fn confine_required(existing: Option<&str>) -> Result<bool> {
+    Ok(match existing {
         None => false,
         Some(text) => {
             let value: toml::Value = toml::from_str(text).context(
@@ -921,6 +960,18 @@ fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
                         "the existing config's [confine] is not a table, so whether it requires \
                          confinement cannot be told; fix it",
                     )?;
+                    // As when the config is loaded (ConfineConfig refuses unknown keys): a
+                    // misspelled `mode` is not "no mode".
+                    if let Some(unknown) = table
+                        .keys()
+                        .find(|key| !matches!(key.as_str(), "mode" | "allow_seccomp_log"))
+                    {
+                        anyhow::bail!(
+                            "the existing config's [confine] has the key {unknown:?}, which is \
+                             neither \"mode\" nor \"allow_seccomp_log\"; fix it rather than \
+                             have it replaced"
+                        );
+                    }
                     match table.get("mode") {
                         None => false,
                         Some(mode) => match mode.as_str() {
@@ -935,7 +986,12 @@ fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
                 }
             }
         }
-    };
+    })
+}
+
+/// The embedded config with `[confine] mode` set to required or off.
+fn config_with_confinement(required: bool) -> Result<String> {
+    const OFF: &str = "[confine]\nmode = \"off\"\n";
     anyhow::ensure!(
         EMBEDDED_CONFIG.matches(OFF).count() == 1,
         "the embedded config has no single [confine] mode = \"off\" to set"
@@ -947,11 +1003,66 @@ fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
     })
 }
 
-pub fn generate_config(force: bool) -> Result<PathBuf> {
-    let config_dir = fcvm_config_dir()?;
-    let config_dir = config_dir.as_path();
-    let config_path = config_dir.join(CONFIG_FILE);
+/// The config `make build` writes for the binary at `exe`, in a directory beside it: each
+/// checkout's build then reads its own config, where the user-wide file holds the tables of
+/// whichever checkout wrote it last (#2288).
+pub fn build_config_path_beside(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join("build-config").join(CONFIG_FILE))
+}
 
+/// The file `make build` writes for the binary at `exe`, naming the checkout it built from.
+/// The binary holds no such path: with one compiled in, the same source built in two
+/// directories gave two different binaries.
+pub fn build_checkout_path_beside(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join("build-config").join("checkout"))
+}
+
+/// Record at `record` the checkout that holds `cwd`, or remove the record when none does.
+pub(super) fn record_checkout(record: &Path, cwd: &Path) -> Result<()> {
+    let Some(checkout) = super::kernel::checkout_above(cwd) else {
+        return match std::fs::remove_file(record) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", record.display()))
+            }
+            _ => Ok(()),
+        };
+    };
+    let dir = record.parent().context("the record has no directory")?;
+    // Renamed into place: a running fcvm reads the old record or the new one, never half.
+    let mut staged = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("creating a file in {}", dir.display()))?;
+    staged.write_all(checkout.as_os_str().as_bytes())?;
+    // A temporary file is 0600, and `sudo fcvm` and other users read the config beside it.
+    staged
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    staged
+        .persist(record)
+        .with_context(|| format!("writing {}", record.display()))?;
+    Ok(())
+}
+
+pub fn generate_config(force: bool, build_local: bool) -> Result<PathBuf> {
+    let user_path = fcvm_config_dir()?.join(CONFIG_FILE);
+    if build_local {
+        let exe = std::env::current_exe().context("finding this binary")?;
+        let path = build_config_path_beside(&exe).context("this binary has no directory")?;
+        // A build must never turn a host's required confinement off, and the binary now
+        // reads this file instead of the user-wide one.
+        let written = write_config(&path, Some(&user_path), force)?;
+        let record = build_checkout_path_beside(&exe).context("this binary has no directory")?;
+        let cwd = std::env::current_dir().context("finding the current directory")?;
+        record_checkout(&record, &cwd)?;
+        Ok(written)
+    } else {
+        write_config(&user_path, None, force)
+    }
+}
+
+/// Write the embedded config to `config_path`, keeping a `[confine] mode = "required"` that
+/// `config_path` already holds or that `also_keep_from` (the user-wide file, when writing a
+/// build's own) holds.
+fn write_config(config_path: &Path, also_keep_from: Option<&Path>, force: bool) -> Result<PathBuf> {
     if config_path.exists() && !force {
         bail!(
             "Config file already exists at {}\n\n\
@@ -960,35 +1071,43 @@ pub fn generate_config(force: bool) -> Result<PathBuf> {
         );
     }
 
-    let existing = match std::fs::read_to_string(&config_path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", config_path.display()));
-        }
+    let read = |path: &Path| match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let contents = config_keeping_confinement(existing.as_deref())
+    let existing = read(config_path)?;
+    let mut required = confine_required(existing.as_deref())
         .with_context(|| format!("regenerating {}", config_path.display()))?;
-    std::fs::create_dir_all(config_dir)
+    if let Some(other) = also_keep_from {
+        let text = read(other)?;
+        required |= confine_required(text.as_deref())
+            .with_context(|| format!("reading {}", other.display()))?;
+    }
+    let contents = config_with_confinement(required)?;
+    let config_dir = config_path
+        .parent()
+        .context("the config path has no directory")?;
+    crate::paths::ensure_dir(config_dir)
         .with_context(|| format!("creating config directory: {}", config_dir.display()))?;
-    std::fs::write(&config_path, contents)
+    std::fs::write(config_path, contents)
         .with_context(|| format!("writing config file: {}", config_path.display()))?;
 
     info!("Generated config at {}", config_path.display());
-    Ok(config_path)
+    Ok(config_path.to_path_buf())
 }
 
 /// Find the config file using the lookup chain.
 ///
 /// Lookup order:
 /// 1. Explicit path (--config flag)
-/// 2. SUDO_USER's config (when running with sudo, use invoking user's config)
-/// 3. XDG user config (~/.config/fcvm/rootfs-config.toml)
-/// 4. System config (/etc/fcvm/rootfs-config.toml)
-/// 5. Next to binary (development)
-///    5b. Current working directory (for test runners like nextest)
-///    5c. CARGO_MANIFEST_DIR (debug builds only)
-/// 6. ERROR (no embedded fallback)
+/// 2. The config `make build` wrote beside this binary (not when `FCVM_CONFIG_DIR` is set)
+/// 3. SUDO_USER's config (when running with sudo, use invoking user's config)
+/// 4. XDG user config (~/.config/fcvm/rootfs-config.toml)
+/// 5. System config (/etc/fcvm/rootfs-config.toml)
+/// 6. Next to binary (development)
+///    6b. Current working directory (for test runners like nextest)
+/// 7. ERROR (no embedded fallback)
 pub fn find_config_file(explicit_path: Option<&str>) -> Result<PathBuf> {
     find_config_file_with(explicit_path, std::env::var_os("FCVM_CONFIG_DIR"))
 }
@@ -998,6 +1117,19 @@ pub fn find_config_file(explicit_path: Option<&str>) -> Result<PathBuf> {
 fn find_config_file_with(
     explicit_path: Option<&str>,
     config_dir_override: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    find_config_file_for(
+        explicit_path,
+        config_dir_override,
+        std::env::current_exe().ok(),
+    )
+}
+
+/// The chain for the binary at `exe`.
+fn find_config_file_for(
+    explicit_path: Option<&str>,
+    config_dir_override: Option<std::ffi::OsString>,
+    exe: Option<PathBuf>,
 ) -> Result<PathBuf> {
     // 1. Explicit --config
     if let Some(path) = explicit_path {
@@ -1033,6 +1165,17 @@ fn find_config_file_with(
         // Not generated yet: continue past SUDO_USER (ambient, would be the
         // wrong file by definition when an override is set) to the shared
         // system/development fallbacks below.
+    }
+
+    // 2b. The config `make build` wrote beside this binary. It is this checkout's own,
+    // where the user-wide file is whichever checkout wrote it last (#2288), so it outranks
+    // the user and SUDO_USER configs. Skipped when an override is set, as they are.
+    if config_dir_override.is_none() {
+        if let Some(p) = exe.as_deref().and_then(build_config_path_beside) {
+            if p.exists() {
+                return Ok(p);
+            }
+        }
     }
 
     // 3. SUDO_USER's config (when running with sudo). Skipped entirely when an
@@ -1097,16 +1240,6 @@ fn find_config_file_with(
         }
     }
 
-    // 5c. Check CARGO_MANIFEST_DIR for development builds (debug only)
-    // In release builds (cargo install), this path would be stale and misleading
-    #[cfg(debug_assertions)]
-    {
-        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CONFIG_FILE);
-        if manifest_path.exists() {
-            return Ok(manifest_path);
-        }
-    }
-
     // 6. Error with helpful message
     bail!(
         "No rootfs config found.\n\n\
@@ -1124,10 +1257,73 @@ fn find_config_file_with(
     );
 }
 
+/// Cached parsed rootfs config keyed by file identity so repeated `load_config`
+/// calls within one process avoid re-reading, hashing, and TOML-parsing an
+/// unchanged file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfigFileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ConfigFileStamp {
+    fn from_metadata(path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedConfig {
+    stamp: ConfigFileStamp,
+    parsed: (Plan, String, String),
+}
+
+static CONFIG_CACHE: std::sync::Mutex<Vec<CachedConfig>> = std::sync::Mutex::new(Vec::new());
+
 /// Load and parse the config file
 pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)> {
+    load_config_with_cache(explicit_path, &CONFIG_CACHE, || {})
+}
+
+fn load_config_with_cache(
+    explicit_path: Option<&str>,
+    cache: &std::sync::Mutex<Vec<CachedConfig>>,
+    on_parse: impl FnOnce(),
+) -> Result<(Plan, String, String)> {
     let config_path = find_config_file(explicit_path)?;
-    let config_content = std::fs::read_to_string(&config_path)
+    if let Ok(meta) = std::fs::metadata(&config_path) {
+        let stamp = ConfigFileStamp::from_metadata(config_path.clone(), &meta);
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.iter().find(|entry| entry.stamp == stamp) {
+            return Ok(cached.parsed.clone());
+        }
+    }
+    on_parse();
+    let mut file = std::fs::File::open(&config_path)
+        .with_context(|| format!("reading config file: {}", config_path.display()))?;
+    let stamp = file
+        .metadata()
+        .ok()
+        .map(|meta| ConfigFileStamp::from_metadata(config_path.clone(), &meta));
+    let mut config_content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut config_content)
         .with_context(|| format!("reading config file: {}", config_path.display()))?;
 
     // Compute SHA256 of config content (first 12 chars for image naming)
@@ -1140,6 +1336,8 @@ pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)
     // A profile may override the VMM selection. Otherwise the explicit default
     // profile inherits the global Firecracker build just like every cold boot.
     apply_default_firecracker_config(&mut config);
+    apply_libseccomp_config(&mut config);
+    apply_vmm_artifacts(&mut config);
 
     let arch = config_arch();
     if config
@@ -1157,19 +1355,38 @@ pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)
         "loaded rootfs config"
     );
 
-    Ok((config, config_sha, config_sha_short))
+    let parsed = (config, config_sha, config_sha_short);
+    if let Some(stamp) = stamp {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|entry| entry.stamp.path == stamp.path)
+        {
+            *existing = CachedConfig {
+                stamp,
+                parsed: parsed.clone(),
+            };
+        } else {
+            if guard.len() >= 16 {
+                guard.remove(0);
+            }
+            guard.push(CachedConfig {
+                stamp,
+                parsed: parsed.clone(),
+            });
+        }
+    }
+    Ok(parsed)
 }
 
 /// Resolve the Firecracker binary for the rootfs setup VM.
 ///
 /// Order: `FCVM_FIRECRACKER_BIN`, then the Firecracker fcvm built for this
-/// kernel profile, then PATH. The environment variable is a deliberate
-/// override, so it wins. The profile's binary is the one fcvm goes on to run
-/// VMs with, so it beats an unrelated system-wide Firecracker of a different
-/// version. PATH is the last resort, and used to be the only one after the
-/// override: `fcvm setup` on a host that has never installed Firecracker
-/// system-wide failed with "firecracker not found in PATH" immediately after
-/// printing the path of the Firecracker it had just built for the profile.
+/// kernel profile. The environment variable is a deliberate override, so it
+/// wins. The profile's binary is the one fcvm goes on to run VMs with. PATH is
+/// never searched: a system-wide Firecracker is not one of fcvm's builds.
 async fn setup_vm_firecracker_bin(profile_name: &str) -> Result<PathBuf> {
     // Resolving a profile's Firecracker reads the config and fails when the
     // profile names a build this host has not made. An override wins outright,
@@ -1215,25 +1432,20 @@ async fn profile_firecracker_for_setup_vm(profile_name: &str) -> Result<Option<P
 /// Split out from [`setup_vm_firecracker_bin`] so the order is asserted
 /// without a config file or an assets directory.
 ///
-/// This reads the two process-globals the order depends on and hands them to
+/// This reads the process-global the order depends on and hands it to
 /// [`setup_vm_firecracker_bin_resolved`], which is the whole rule as a pure
-/// function. Making PATH an argument is what lets the order test say "nothing
-/// on PATH" without emptying the real one: the library suite shares one
-/// process under plain `cargo test`, and an empty PATH there breaks every
-/// sibling test that spawns a program by bare name.
+/// function.
 fn setup_vm_firecracker_bin_from(profile_firecracker: Option<PathBuf>) -> Result<PathBuf> {
     setup_vm_firecracker_bin_resolved(
         std::env::var_os("FCVM_FIRECRACKER_BIN"),
         profile_firecracker,
-        std::env::var_os("PATH"),
     )
 }
 
-/// `FCVM_FIRECRACKER_BIN`, then the profile's Firecracker, then `search_path`.
+/// `FCVM_FIRECRACKER_BIN`, then the profile's Firecracker.
 fn setup_vm_firecracker_bin_resolved(
     env_override: Option<std::ffi::OsString>,
     profile_firecracker: Option<PathBuf>,
-    search_path: Option<std::ffi::OsString>,
 ) -> Result<PathBuf> {
     if let Some(path) = env_override {
         let p = PathBuf::from(&path);
@@ -1245,13 +1457,7 @@ fn setup_vm_firecracker_bin_resolved(
     if let Some(path) = profile_firecracker {
         return Ok(path);
     }
-    // `which_in` takes a cwd, but consults it only for a binary name that
-    // contains a path separator; "firecracker" never does.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    which::which_in("firecracker", search_path, cwd).context(
-        "firecracker not found in PATH; set FCVM_FIRECRACKER_BIN to the binary \
-         fcvm built under <assets_dir>/firecracker/",
-    )
+    bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
 }
 
 /// Apply the global Firecracker selection to explicit default profiles.
@@ -1277,13 +1483,47 @@ fn apply_default_firecracker_config(plan: &mut Plan) {
     }
 }
 
+/// Give every kernel profile the `[libseccomp]` pin its Firecracker is built
+/// against.
+///
+/// The archive is linked into Firecracker's build script, which compiles the
+/// seccomp policy into the binary, so the pin is part of the binary's name
+/// (`compute_firecracker_sha_for_fields`). Setup and launch both name the binary
+/// from the profile, and a profile that carried no pin would name another one.
+fn apply_libseccomp_config(plan: &mut Plan) {
+    let libseccomp = plan.libseccomp.clone();
+    for profile in plan
+        .kernel_profiles
+        .values_mut()
+        .flat_map(|profiles| profiles.values_mut())
+    {
+        profile.firecracker_libseccomp = libseccomp.clone();
+    }
+}
+
+/// Give every kernel profile, and the Cloud Hypervisor config, the `[vmm_artifacts]`
+/// table, so the setup step that builds a VMM can look for its published build.
+fn apply_vmm_artifacts(plan: &mut Plan) {
+    let artifacts = plan.vmm_artifacts.clone();
+    for profile in plan
+        .kernel_profiles
+        .values_mut()
+        .flat_map(|profiles| profiles.values_mut())
+    {
+        profile.vmm_artifacts = artifacts.clone();
+    }
+    if let Some(ch) = plan.cloud_hypervisor.as_mut() {
+        ch.artifacts = artifacts;
+    }
+}
+
 /// Load the discovered config path used by runtime helpers.
 pub fn load_plan() -> Result<(Plan, String, String)> {
     load_config(None)
 }
 
 /// Get the arch name used in config files ("arm64" or "amd64")
-fn config_arch() -> &'static str {
+pub(crate) fn config_arch() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "amd64",
@@ -1332,12 +1572,29 @@ pub fn embedded_profile_firecracker_commit(name: &str) -> Option<String> {
     embedded_commit_in(EMBEDDED_CONFIG, name, config_arch())
 }
 
+/// The Firecracker commit the active config pins for kernel profile `name` on this
+/// architecture, resolved as `embedded_profile_firecracker_commit` resolves this build's.
+pub fn configured_profile_firecracker_commit(name: &str) -> Result<Option<String>> {
+    let (plan, _, _) = load_plan()?;
+    Ok(profile_commit_in(&plan, name, config_arch()))
+}
+
 fn embedded_commit_in(config: &str, name: &str, arch: &str) -> Option<String> {
     // Parsed as a loaded config is, so a default profile inherits the global Firecracker.
     let mut plan: Plan = toml::from_str(config).ok()?;
     apply_default_firecracker_config(&mut plan);
+    profile_commit_in(&plan, name, arch)
+}
+
+/// A profile's own Firecracker commit, or, for a profile that names no Firecracker
+/// repository of its own, the default profile's: the build it runs.
+fn profile_commit_in(plan: &Plan, name: &str, arch: &str) -> Option<String> {
+    let profile = plan.kernel_profiles.get(name)?.get(arch)?;
+    if profile.firecracker_repo.is_some() {
+        return profile.firecracker_commit.clone();
+    }
     plan.kernel_profiles
-        .get(name)?
+        .get("default")?
         .get(arch)?
         .firecracker_commit
         .clone()
@@ -1447,6 +1704,14 @@ pub fn compute_sha256(data: &[u8]) -> String {
 pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Result<PathBuf> {
     let (plan, _plan_sha_full, _plan_sha_short) = load_plan()?;
 
+    if let Some(given) = &plan.guest.rootfs {
+        anyhow::ensure!(
+            rootfs_type != Some("btrfs"),
+            "[guest] rootfs is an ext4 disk, and this kernel profile boots a btrfs one"
+        );
+        return super::guest_files::in_store(given, paths::rootfs_dir(), "given-", ".raw").await;
+    }
+
     // Generate all scripts and compute hash of the complete init script
     let setup_script = generate_setup_script(&plan);
     let install_script = generate_install_script();
@@ -1469,6 +1734,8 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
     combined.push_str(FC_AGENT_SERVICE);
     combined.push_str("\n# FC_AGENT_SERVICE_STRACE:\n");
     combined.push_str(FC_AGENT_SERVICE_STRACE);
+    // An image made before it was rewritten in few extents (#2546) is built again once.
+    combined.push_str("\n# LAYOUT: rewritten in few extents before publication\n");
     if let Some(fs_type) = rootfs_type {
         combined.push_str("\n# ROOTFS_TYPE: ");
         combined.push_str(fs_type);
@@ -1533,7 +1800,34 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
     )
     .await
     {
-        Ok(()) => temp_rootfs.publish(&rootfs_path, "rootfs").await,
+        Ok(()) => {
+            // Every clone reflinks this image, and a reflink costs one item per extent of
+            // it: the setup VM's writes leave thousands (#2546).
+            let image = temp_rootfs.path().to_path_buf();
+            let rewrite = tokio::task::spawn_blocking(move || {
+                crate::storage::disk::write_contiguously(&image)
+            })
+            .await
+            .context("rewriting the Layer 2 rootfs")
+            .and_then(|done| done.context("syncing the Layer 2 rootfs"));
+            match rewrite {
+                Ok(Some(rewrite)) => {
+                    info!(
+                        extents_before = rewrite.before,
+                        extents_after = rewrite.after,
+                        uncompressed = rewrite.uncompressed,
+                        "rewrote the Layer 2 rootfs in few extents"
+                    );
+                    temp_rootfs.publish(&rootfs_path, "rootfs").await
+                }
+                Ok(None) => {
+                    warn!("the store does not rewrite the Layer 2 rootfs in few extents; clones of it reflink every extent the setup left");
+                    temp_rootfs.publish(&rootfs_path, "rootfs").await
+                }
+                // Not published: the image's data may not be on disk.
+                Err(error) => Err(error),
+            }
+        }
         Err(err) => Err(err),
     };
     if result.is_ok() {
@@ -1563,42 +1857,29 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
 /// injected per-VM at boot time via initrd. This function is used to locate
 /// the binary for that injection.
 ///
-/// Both fcvm and fc-agent are workspace members built together.
-/// Search order:
-/// 1. Same directory as current exe
-/// 2. Parent directory (for tests in target/release/deps/)
-/// 3. FC_AGENT_PATH environment variable
+/// `make build` puts fc-agent beside fcvm in the build's profile directory, and an
+/// install puts them side by side too. Search order:
+/// 1. The fc-agent of this process's build ([`crate::cargo_layout::find_build_binary`]):
+///    beside this executable, or, for a test binary, in the profile directory Cargo
+///    built it in
+/// 2. FC_AGENT_PATH environment variable
 pub fn find_fc_agent_binary() -> Result<PathBuf> {
-    let exe_path = std::env::current_exe().context("getting current executable path")?;
-    let exe_dir = exe_path.parent().context("getting executable directory")?;
+    let exe = std::env::current_exe().context("getting current executable path")?;
+    find_fc_agent_binary_for(&exe, std::env::var_os("FC_AGENT_PATH").map(PathBuf::from))
+}
 
-    // Check same directory
-    let fc_agent = exe_dir.join("fc-agent");
-    if fc_agent.exists() {
-        return Ok(fc_agent);
-    }
-
-    // Check parent directory (test case)
-    if let Some(parent) = exe_dir.parent() {
-        let fc_agent_parent = parent.join("fc-agent");
-        if fc_agent_parent.exists() {
-            return Ok(fc_agent_parent);
+pub(crate) fn find_fc_agent_binary_for(exe: &Path, from_env: Option<PathBuf>) -> Result<PathBuf> {
+    let build = match crate::cargo_layout::find_build_binary(exe, "fc-agent") {
+        Ok(path) => return Ok(path),
+        Err(error) => error,
+    };
+    if let Some(path) = from_env {
+        if path.exists() {
+            return Ok(path);
         }
     }
-
-    // Fallback: environment variable
-    if let Ok(path) = std::env::var("FC_AGENT_PATH") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-
-    bail!(
-        "fc-agent binary not found at {} or via FC_AGENT_PATH env var.\n\
-         Build with: cargo build --release",
-        fc_agent.display()
-    )
+    Err(build
+        .context("fc-agent binary not found, and FC_AGENT_PATH names none. Build with: make build"))
 }
 
 // ============================================================================
@@ -1621,6 +1902,19 @@ StandardOutput=journal+console
 StandardError=journal+console
 # Delegate cgroup control so podman can use pids/memory/cpu controllers
 Delegate=yes
+# The agent's death ends the agent only. The container runs in this unit's cgroup,
+# so the default (control-group) killed it and its conmon with the agent; the agent
+# systemd starts next takes the container over (#2158).
+KillMode=process
+# The agent runs in agent/ and starts podman in container/ beside it. podman takes
+# over the cgroup it starts in (a runtime/ child, controllers enabled), and systemd
+# cannot start a restarted agent in a cgroup that has controllers enabled.
+DelegateSubgroup=agent
+# The egress proxy's listening sockets are kept here while the agent is restarted, so a
+# connection the guest makes meanwhile waits for the next agent instead of being refused
+# (fc-agent/src/fdstore.rs). The agent sends them with sd_notify, from its main process.
+FileDescriptorStoreMax=4
+NotifyAccess=main
 
 [Install]
 WantedBy=multi-user.target
@@ -1640,6 +1934,9 @@ RestartSec=1
 # Do NOT use journal+console — journald crashes after snapshot restore.
 # Delegate cgroup control so podman can use pids/memory/cpu controllers
 Delegate=yes
+# As in FC_AGENT_SERVICE: the container outlives the agent (#2158).
+KillMode=process
+DelegateSubgroup=agent
 StandardOutput=console
 StandardError=console
 
@@ -1891,14 +2188,14 @@ pub async fn ensure_fc_agent_initrd(allow_create: bool) -> Result<PathBuf> {
     let build_dir =
         super::StoreTemp::new(&initrd_dir.join(format!(".initrd-build-{}", initrd_sha_short)))?;
     let temp_dir = build_dir.path();
-    tokio::fs::create_dir_all(temp_dir).await?;
+    crate::paths::ensure_dir_async(temp_dir).await?;
     // A killed root run leaves this directory behind; hand it to the invoker so a
     // rootless operator can remove it.
     super::give_store_entry_to_invoker(temp_dir);
 
     // Create directory structure
     for dir in &["bin", "sbin", "dev", "proc", "sys", "newroot"] {
-        tokio::fs::create_dir_all(temp_dir.join(dir)).await?;
+        crate::paths::ensure_dir_async(temp_dir.join(dir)).await?;
     }
 
     // Find busybox (prefer static version)
@@ -2227,7 +2524,7 @@ async fn create_layer2_rootless(
     }
 
     // Step 5: Download packages on host (host has network!)
-    let packages_dir = download_packages(plan, script_sha_short, &image_dpkg_status).await?;
+    let packages_dir = download_packages(plan, &image_dpkg_status).await?;
 
     // Step 6: Create initrd for Layer 2 setup with embedded packages
     // The initrd runs before systemd and:
@@ -2269,6 +2566,23 @@ async fn create_layer2_rootless(
 ///
 /// Packages are embedded directly in the initrd, so the setup kernel does not
 /// need ISO9660 or SquashFS support and no second disk is required.
+/// Copies what the setup VM installs from /mnt/packages into the initrd's packages directory:
+/// every .deb, and the container runtime archive. Returns how many files it copied.
+async fn copy_setup_packages(packages_dir: &Path, dest_dir: &Path) -> Result<usize> {
+    let mut entries = tokio::fs::read_dir(packages_dir).await?;
+    let mut count = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().map(|e| e == "deb").unwrap_or(false)
+            || entry.file_name() == CONTAINER_RUNTIME_FILE
+        {
+            tokio::fs::copy(&path, dest_dir.join(entry.file_name())).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 async fn create_layer2_setup_initrd(
     install_script: &str,
     setup_script: &str,
@@ -2280,7 +2594,7 @@ async fn create_layer2_setup_initrd(
     let uid = unsafe { libc::getuid() };
     let temp_dir = PathBuf::from(format!("/tmp/fcvm-layer2-initrd-{}", uid));
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&temp_dir).await?;
+    crate::paths::ensure_dir_async(&temp_dir).await?;
 
     // Create the init script that runs before systemd
     let init_script = generate_init_script(install_script, setup_script);
@@ -2306,7 +2620,7 @@ async fn create_layer2_setup_initrd(
     // Copy busybox static binary (prefer busybox-static if available)
     let busybox_src = find_busybox()?;
     let busybox_dst = temp_dir.join("bin").join("busybox");
-    tokio::fs::create_dir_all(temp_dir.join("bin")).await?;
+    crate::paths::ensure_dir_async(temp_dir.join("bin")).await?;
     tokio::fs::copy(&busybox_src, &busybox_dst)
         .await
         .context("copying busybox")?;
@@ -2326,19 +2640,9 @@ async fn create_layer2_setup_initrd(
 
     // Copy packages into initrd
     let initrd_packages_dir = temp_dir.join("packages");
-    tokio::fs::create_dir_all(&initrd_packages_dir).await?;
+    crate::paths::ensure_dir_async(&initrd_packages_dir).await?;
 
-    // Copy all .deb files from packages_dir to initrd
-    let mut entries = tokio::fs::read_dir(packages_dir).await?;
-    let mut package_count = 0;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if path.extension().map(|e| e == "deb").unwrap_or(false) {
-            let dest = initrd_packages_dir.join(entry.file_name());
-            tokio::fs::copy(&path, &dest).await?;
-            package_count += 1;
-        }
-    }
+    let package_count = copy_setup_packages(packages_dir, &initrd_packages_dir).await?;
     info!(count = package_count, "embedded packages in initrd");
 
     // Create the initrd using cpio
@@ -2458,43 +2762,270 @@ fn apt_transport(
     }
 }
 
+/// What decides the package set, as the name of its cache directory: the script that runs in
+/// the container (codename, package list, container runtime archive), the container image, the architecture
+/// and the cloud image's dpkg status. The rootfs type, the init and setup scripts and the fc-agent
+/// services change what is done with the packages, not which are downloaded, so the default and
+/// the btrfs rootfs share one set.
+fn package_set_key(plan: &Plan, image_dpkg_status: &[u8]) -> String {
+    let inputs = format!(
+        "image ubuntu:{}\narch {}\ndpkg-status {}\nscript\n{}",
+        plan.base.codename,
+        std::env::consts::ARCH,
+        compute_sha256(image_dpkg_status),
+        generate_download_script(plan)
+    );
+    compute_sha256(inputs.as_bytes())[..12].to_string()
+}
+
+/// Attempts of the package download container before setup fails.
+const PACKAGE_DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// How long one attempt of the package download container may run before it is stopped and
+/// retried: `FCVM_PACKAGE_DOWNLOAD_ATTEMPT_SECS`, default [`PACKAGE_ATTEMPT_DEFAULT_SECS`].
+/// apt retries its own failed fetches inside the container (`apt_retry`); this limit covers an
+/// attempt that stops making progress without failing.
+fn package_download_attempt_limit() -> std::time::Duration {
+    let secs = std::env::var("FCVM_PACKAGE_DOWNLOAD_ATTEMPT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(PACKAGE_ATTEMPT_DEFAULT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+/// Ten times a measured healthy attempt: 26 s on a c8g.12xlarge (arm64) with a fresh store,
+/// pulling ubuntu:noble included (`make setup-default`, 2026-11-27). A CI attempt that stalled
+/// spent 8.7 min with its disks idle. With the conmon rebuild, healthy CI attempts on an empty
+/// store took 31 to 42 s on arm64 and 33 to 51 s on x86_64 (13 Host, Host-Root and Container
+/// jobs of 3bd362eb7 and 11bcd530e, 2026-12-12), so the limit is 5.1 times the slowest.
+const PACKAGE_ATTEMPT_DEFAULT_SECS: u64 = 260;
+
+/// How one streamed run ended.
+#[derive(Debug)]
+pub(crate) struct StreamedRun {
+    /// The exit status, or `None` when the run reached its limit and was killed.
+    pub status: Option<std::process::ExitStatus>,
+    /// The last lines of its stdout and stderr, oldest first.
+    pub tail: Vec<String>,
+    pub elapsed: std::time::Duration,
+    /// How long each phase the command marked took, and which one was running when it
+    /// ended ([`PhaseClock::report`]), when the command marks its phases.
+    pub phases: Option<String>,
+}
+
+/// Times the phases a command marks with [`PHASE_MARKER`] lines, as the lines arrive.
+#[derive(Debug, Default)]
+pub(crate) struct PhaseClock {
+    finished: Vec<(String, std::time::Duration)>,
+    running: Option<(String, std::time::Instant)>,
+}
+
+impl PhaseClock {
+    /// Note `line`, which arrived at `now`. A marker ends the running phase and starts the
+    /// one it names; the phase `done` ends the last one.
+    pub(crate) fn line(&mut self, line: &str, now: std::time::Instant) {
+        let Some(name) = line.strip_prefix(PHASE_MARKER) else {
+            return;
+        };
+        if let Some((previous, started)) = self.running.take() {
+            self.finished.push((previous, now - started));
+        }
+        let name = name.trim();
+        if name != "done" {
+            self.running = Some((name.to_string(), now));
+        }
+    }
+
+    /// Each finished phase with its duration, then the phase still running at `now` and for
+    /// how long, e.g. `apt-update 2.1s, package-download 44.0s; conmon-build-dep was running
+    /// for 210.4s`. `None` when no phase was marked.
+    pub(crate) fn report(&self, now: std::time::Instant) -> Option<String> {
+        if self.finished.is_empty() && self.running.is_none() {
+            return None;
+        }
+        let mut out = self
+            .finished
+            .iter()
+            .map(|(name, took)| format!("{name} {:.1}s", took.as_secs_f64()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some((name, started)) = &self.running {
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(&format!(
+                "{name} was running for {:.1}s",
+                (now - *started).as_secs_f64()
+            ));
+        }
+        Some(out)
+    }
+}
+
+/// [`run_streamed`] for a command that marks its phases: the run carries the report of
+/// [`PhaseClock`] as of when the command ended or was stopped.
+pub(crate) async fn run_streamed_phases(
+    command: Command,
+    limit: std::time::Duration,
+    mut sink: impl FnMut(&str),
+) -> Result<StreamedRun> {
+    let mut clock = PhaseClock::default();
+    let mut run = run_streamed(command, limit, |line| {
+        clock.line(line, std::time::Instant::now());
+        sink(line);
+    })
+    .await?;
+    run.phases = clock.report(std::time::Instant::now());
+    Ok(run)
+}
+
+/// Lines of output a [`StreamedRun`] keeps for an error message.
+const STREAMED_TAIL_LINES: usize = 40;
+
+/// Run `command` with each line of its stdout and stderr handed to `sink` as it arrives, and
+/// kill it when it runs longer than `limit`.
+pub(crate) async fn run_streamed(
+    mut command: Command,
+    limit: std::time::Duration,
+    mut sink: impl FnMut(&str),
+) -> Result<StreamedRun> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let started = std::time::Instant::now();
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting the command")?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let tx = tx.clone();
+        readers.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = tx.send(line);
+            }
+        }));
+    }
+    if let Some(err) = child.stderr.take() {
+        let tx = tx.clone();
+        readers.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = tx.send(line);
+            }
+        }));
+    }
+    drop(tx);
+    let mut tail = std::collections::VecDeque::with_capacity(STREAMED_TAIL_LINES);
+    let mut keep = |line: String, sink: &mut dyn FnMut(&str)| {
+        sink(&line);
+        if tail.len() == STREAMED_TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    };
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    let mut streaming = true;
+    let status = loop {
+        tokio::select! {
+            line = rx.recv(), if streaming => match line {
+                Some(line) => keep(line, &mut sink),
+                None => streaming = false,
+            },
+            status = child.wait() => break Some(status.context("waiting for the command")?),
+            _ = &mut deadline => break None,
+        }
+    };
+    if status.is_none() {
+        let _ = child.kill().await;
+    }
+    // What the command wrote before it ended. A descendant that kept the pipes open cannot
+    // hold this past a few seconds.
+    let drain = async {
+        while let Some(line) = rx.recv().await {
+            keep(line, &mut sink);
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), drain).await;
+    for reader in readers {
+        reader.abort();
+    }
+    Ok(StreamedRun {
+        status,
+        tail: tail.into_iter().collect(),
+        elapsed: started.elapsed(),
+        phases: None,
+    })
+}
+
+/// Run `one` up to `attempts` times, until a run ends on its own (with any exit status) before
+/// its limit. A run that reached its limit is reported by name, with its last output, and run
+/// again; when every attempt reached it, the error says so. `limit` and `limit_var` (the
+/// variable that sets it) are only for the messages: `one` applies the limit.
+async fn run_attempts<T, F, Fut>(
+    what: &str,
+    attempts: u32,
+    limit: std::time::Duration,
+    limit_var: &str,
+    mut one: F,
+) -> Result<(u32, StreamedRun, T)>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<(StreamedRun, T)>>,
+{
+    for attempt in 1..=attempts {
+        let (run, held) = one(attempt).await?;
+        if run.status.is_some() {
+            return Ok((attempt, run, held));
+        }
+        let last_lines = run.tail.join("\n");
+        let phases = run
+            .phases
+            .as_deref()
+            .map(|p| format!(" Phases: {p}."))
+            .unwrap_or_default();
+        if attempt == attempts {
+            bail!(
+                "{what} ran past its {}s limit ({limit_var}) in all {attempts} attempts and was \
+                 stopped each time.{phases} The last attempt's output ended with:\n{last_lines}",
+                limit.as_secs()
+            );
+        }
+        warn!(
+            attempt,
+            attempts,
+            "{what} attempt {attempt}/{attempts} ran past its {}s limit ({limit_var}) and was \
+             stopped; trying again.{phases} Its output ended with:\n{last_lines}",
+            limit.as_secs()
+        );
+    }
+    bail!("{what}: no attempts were allowed")
+}
+
 /// Download all required .deb packages on the host
 ///
 /// Returns the path to the packages directory (not an ISO).
 /// Packages will be embedded directly in the initrd.
 ///
 /// NOTE: fc-agent is NOT included - it will be injected per-VM at boot time.
-async fn download_packages(
-    plan: &Plan,
-    script_sha_short: &str,
-    image_dpkg_status: &[u8],
-) -> Result<PathBuf> {
+async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<PathBuf> {
     let cache_dir = paths::cache_dir();
-    // The set depends on the cloud image it is resolved against as well as on
-    // the script, so a newer cached image never reuses an older image's set.
-    let status_sha = &compute_sha256(image_dpkg_status)[..12];
-    let packages_dir = cache_dir.join(format!("packages-{script_sha_short}-{status_sha}"));
+    let packages_dir = cache_dir.join(format!(
+        "packages-{}",
+        package_set_key(plan, image_dpkg_status)
+    ));
 
     // If packages directory already exists with .deb files, use it.
     // The directory is populated under a temp name and renamed into place only
     // after the download succeeds, so its existence implies a complete set.
     if packages_dir.exists() {
-        let mut has_debs = false;
-        if let Ok(mut entries) = tokio::fs::read_dir(&packages_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry
-                    .path()
-                    .extension()
-                    .map(|e| e == "deb")
-                    .unwrap_or(false)
-                {
-                    has_debs = true;
-                    break;
-                }
-            }
-        }
-        if has_debs {
+        if count_debs(&packages_dir).await > 0 {
             info!(path = %packages_dir.display(), "using cached packages directory");
+            println!("  ✓ Packages ready (cached): {}", packages_dir.display());
             return Ok(packages_dir);
         }
         // The publish below never produces a directory without packages, and a
@@ -2502,13 +3033,8 @@ async fn download_packages(
         let _ = tokio::fs::remove_dir_all(&packages_dir).await;
     }
 
-    // Download into a temp directory of this builder's own, then atomically
-    // rename it to the final cache path on success. An interrupted or failed
-    // download must never leave a partial package set at the content-addressed
-    // path, and the temp is removed when `download` drops unpublished.
-    let download = super::StoreTemp::new(&packages_dir)?;
-    let download_dir = download.path();
-    tokio::fs::create_dir_all(download_dir).await?;
+    let status_sha = &compute_sha256(image_dpkg_status)[..12];
+    crate::paths::ensure_dir_async(&cache_dir).await?;
     super::give_store_entry_to_invoker(&cache_dir);
     // The status file the container reads, removed when it drops.
     let status_file = super::StoreTemp::new(&cache_dir.join(format!("dpkg-status-{status_sha}")))?;
@@ -2518,12 +3044,11 @@ async fn download_packages(
 
     let codename = &plan.base.codename;
     let container_image = format!("ubuntu:{}", codename);
-
-    info!(codename = %codename, "downloading .deb packages using container");
-
-    // Use the same script that's included in the hash
     let download_script = generate_download_script(plan);
-
+    // The download step reads the packages the runtime's libraries need from its archive, and
+    // hands the archive to the setup VM with the packages.
+    let runtime_archive =
+        super::container_runtime::ensure(&paths::assets_dir(), &plan.vmm_artifacts).await?;
     let transport = apt_transport(
         std::env::var("http_proxy")
             .or_else(|_| std::env::var("HTTP_PROXY"))
@@ -2535,70 +3060,109 @@ async fn download_packages(
             .as_deref(),
         host_ca_bundle(),
     );
-    let mut podman_args = vec![
-        "run".to_string(),
-        "--rm".to_string(),
-        "--cgroups=disabled".to_string(),
-        "--network=host".to_string(),
-    ];
-    for (name, value) in &transport.env {
-        podman_args.extend(["-e".to_string(), format!("{name}={value}")]);
-    }
-    for (host, guest) in &transport.mounts {
-        podman_args.extend(["-v".to_string(), format!("{}:{guest}:ro", host.display())]);
-    }
-    podman_args.extend([
-        "-v".to_string(),
-        format!("{}:{IMAGE_DPKG_STATUS}:ro", status_file.path().display()),
-        "-v".to_string(),
-        format!("{}:/packages", download_dir.display()),
-        container_image.clone(),
-        "bash".to_string(),
-        "-c".to_string(),
-        format!("{}{download_script}", transport.prelude),
-    ]);
+    let limit = package_download_attempt_limit();
 
-    let output = download
-        .command("podman")?
-        .args(&podman_args)
-        .output()
-        .await
-        .context("downloading packages with podman")?;
-
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "Package download failed (podman exited with {:?}). stdout={}, stderr={}",
-            output.status.code(),
-            stdout.trim(),
-            stderr.trim()
-        );
-    }
-
-    // Count downloaded packages
-    let mut count = 0;
-    if let Ok(mut entries) = tokio::fs::read_dir(download_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            if entry
-                .path()
-                .extension()
-                .map(|e| e == "deb")
-                .unwrap_or(false)
-            {
-                count += 1;
+    let (attempt, run, download) = run_attempts(
+        "the package download",
+        PACKAGE_DOWNLOAD_ATTEMPTS,
+        limit,
+        "FCVM_PACKAGE_DOWNLOAD_ATTEMPT_SECS",
+        |attempt| {
+            let transport = &transport;
+            let container_image = &container_image;
+            let download_script = &download_script;
+            let runtime_archive = &runtime_archive;
+            let status_file = status_file.path();
+            let packages_dir = &packages_dir;
+            async move {
+                // Each attempt downloads into a temp directory of its own, renamed to the
+                // final cache path only on success. An interrupted, failed or stopped attempt
+                // never leaves a partial package set at the content-addressed path, and the
+                // temp is removed when it drops unpublished.
+                let download = super::StoreTemp::new(packages_dir)?;
+                crate::paths::ensure_dir_async(download.path()).await?;
+                let container = format!("fcvm-packages-{}", uuid::Uuid::new_v4().simple());
+                let mut command = download.command("podman")?;
+                let mut podman_args = vec![
+                    "run".to_string(),
+                    "--rm".to_string(),
+                    format!("--name={container}"),
+                    "--cgroups=disabled".to_string(),
+                    "--network=host".to_string(),
+                ];
+                for (name, value) in &transport.env {
+                    super::container_env(&mut command, &mut podman_args, name, value);
+                }
+                for (host, guest) in &transport.mounts {
+                    podman_args
+                        .extend(["-v".to_string(), format!("{}:{guest}:ro", host.display())]);
+                }
+                podman_args.extend([
+                    "-v".to_string(),
+                    format!("{}:{IMAGE_DPKG_STATUS}:ro", status_file.display()),
+                    "-v".to_string(),
+                    format!(
+                        "{}:{CONTAINER_RUNTIME_MOUNT}:ro",
+                        runtime_archive.display()
+                    ),
+                    "-v".to_string(),
+                    format!("{}:/packages", download.path().display()),
+                    container_image.clone(),
+                    "bash".to_string(),
+                    "-c".to_string(),
+                    format!("{}{download_script}", transport.prelude),
+                ]);
+                info!(
+                    codename = %codename,
+                    attempt,
+                    attempts = PACKAGE_DOWNLOAD_ATTEMPTS,
+                    limit_secs = limit.as_secs(),
+                    "downloading .deb packages using container"
+                );
+                println!(
+                    "  → Downloading packages for Ubuntu {codename} (attempt {attempt}/{PACKAGE_DOWNLOAD_ATTEMPTS}, limit {}s)...",
+                    limit.as_secs()
+                );
+                command.args(&podman_args);
+                // Printed, not logged: setup's log filter hides info, and a stalled download
+                // has to show where it stopped.
+                let run =
+                    run_streamed_phases(command, limit, |line| println!("    [packages] {line}"))
+                        .await
+                        .context("downloading packages with podman")?;
+                if run.status.is_none() {
+                    // The killed client leaves its container running.
+                    // Through the temp, like every helper spawned while it exists: the
+                    // helper holds the temp's owner lock (#1316).
+                    if let Ok(mut rm) = download.command("podman") {
+                        let _ = rm
+                            .args(["rm", "--force", "--time=0", &container])
+                            .output()
+                            .await;
+                    }
+                }
+                Ok((run, download))
             }
-        }
-    }
-
-    if count == 0 {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        },
+    )
+    .await?;
+    let last_lines = run.tail.join("\n");
+    let phases = run.phases.as_deref().unwrap_or("none marked");
+    let status = run
+        .status
+        .expect("run_attempts returns a run that ended on its own");
+    if !status.success() {
         bail!(
-            "No packages downloaded. stdout={}, stderr={}",
-            stdout.trim(),
-            stderr.trim()
+            "Package download failed (podman exited with {:?}). Phases: {phases}. Its output \
+             ended with:\n{last_lines}",
+            status.code()
         );
+    }
+    info!(attempt, phases, "package download finished");
+    println!("  ✓ Package download phases: {phases}");
+    let count = count_debs(download.path()).await;
+    if count == 0 {
+        bail!("No packages downloaded; the output ended with:\n{last_lines}");
     }
 
     // Atomically publish the completed download as the cache directory. When
@@ -2609,9 +3173,32 @@ async fn download_packages(
     download
         .publish(&packages_dir, "downloaded packages")
         .await?;
-
-    info!(path = %packages_dir.display(), count = count, "packages downloaded");
+    info!(
+        path = %packages_dir.display(),
+        count,
+        attempt,
+        elapsed_secs = run.elapsed.as_secs(),
+        "packages downloaded"
+    );
+    println!(
+        "  ✓ Packages ready: {} ({count} packages, attempt {attempt}, {}s)",
+        packages_dir.display(),
+        run.elapsed.as_secs()
+    );
     Ok(packages_dir)
+}
+
+/// The number of .deb files directly in `dir`, 0 when it cannot be read.
+async fn count_debs(dir: &Path) -> usize {
+    let mut count = 0;
+    if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path().extension().is_some_and(|e| e == "deb") {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// The cloud image's `/var/lib/dpkg/status`, read from its ext4 root partition
@@ -2642,7 +3229,7 @@ fn check_image_dpkg_status(success: bool, stdout: Vec<u8>, stderr: &[u8]) -> Res
 /// Download cloud image (cached by URL hash)
 async fn download_cloud_image(plan: &Plan) -> Result<PathBuf> {
     let cache_dir = paths::cache_dir();
-    tokio::fs::create_dir_all(&cache_dir)
+    crate::paths::ensure_dir_async(&cache_dir)
         .await
         .context("creating cache directory")?;
     super::give_store_entry_to_invoker(&cache_dir);
@@ -2742,7 +3329,7 @@ async fn boot_vm_for_setup(
     let uid = unsafe { libc::getuid() };
     let temp_dir = PathBuf::from(format!("/tmp/fcvm-layer2-setup-{}", uid));
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&temp_dir).await?;
+    crate::paths::ensure_dir_async(&temp_dir).await?;
 
     let api_socket = temp_dir.join("firecracker.sock");
     let log_path = temp_dir.join("firecracker.log");
@@ -2826,14 +3413,13 @@ async fn boot_vm_for_setup(
     client
         .add_drive(
             "rootfs",
-            crate::firecracker::api::Drive {
-                drive_id: "rootfs".to_string(),
-                path_on_host: disk_path.display().to_string(),
-                is_root_device: true,
-                is_read_only: false,
-                partuuid: None,
-                rate_limiter: None,
-            },
+            crate::firecracker::api::Drive::new(
+                "rootfs".to_string(),
+                disk_path.display().to_string(),
+                true,
+                false,
+                crate::commands::common::firecracker_drive_queue(&firecracker_bin),
+            ),
         )
         .await?;
 
@@ -2975,6 +3561,8 @@ fn layer2_setup_confinement_request() -> crate::confine::Request<'static> {
             "fcvm setup's Layer 2 VM runs unconfined; run fcvm setup with confinement off \
              first (it is a one-time step), then start VMs confined",
         ),
+        kernel_profile: None,
+        passthrough_devices: 0,
     }
 }
 
@@ -3006,6 +3594,8 @@ mod tests {
             "[confine]\nmode = \"on\"\n",
             "[confine]\nmode = 1\n",
             "confine = \"required\"\n",
+            // A misspelled key read as no mode, and the regenerated config said "off".
+            "[confine]\nmdoe = \"required\"\n",
         ] {
             assert!(
                 super::config_keeping_confinement(Some(bad)).is_err(),
@@ -3014,6 +3604,11 @@ mod tests {
         }
         assert_eq!(
             super::config_keeping_confinement(Some("[confine]\n")).unwrap(),
+            EMBEDDED_CONFIG
+        );
+        assert_eq!(
+            super::config_keeping_confinement(Some("[confine]\nallow_seccomp_log = true\n"))
+                .unwrap(),
             EMBEDDED_CONFIG
         );
     }
@@ -3062,6 +3657,23 @@ mod tests {
     /// architecture, as a loaded config resolves it: a default profile inherits the global
     /// `[firecracker]` commit (review of #1871).
     #[test]
+    fn a_profile_with_its_own_firecracker_repository_never_reports_the_default_commit() {
+        let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        apply_default_firecracker_config(&mut plan);
+        let nested = plan
+            .kernel_profiles
+            .get_mut("nested")
+            .and_then(|by_arch| by_arch.get_mut("arm64"))
+            .unwrap();
+        nested.firecracker_repo = Some("example/firecracker".into());
+        nested.firecracker_commit = None;
+        // A repository and a branch without a commit run that branch's head, not the
+        // default build.
+        assert_eq!(profile_commit_in(&plan, "nested", "arm64"), None);
+        assert!(profile_commit_in(&plan, "default", "arm64").is_some());
+    }
+
+    #[test]
     fn the_embedded_config_names_each_profiles_firecracker_commit() {
         let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
         apply_default_firecracker_config(&mut plan);
@@ -3070,9 +3682,16 @@ mod tests {
                 let Some(profile) = by_arch.get(arch) else {
                     continue;
                 };
+                let default = plan.kernel_profiles["default"][arch]
+                    .firecracker_commit
+                    .clone();
+                let expected = match profile.firecracker_repo {
+                    Some(_) => profile.firecracker_commit.clone(),
+                    None => default,
+                };
                 assert_eq!(
                     embedded_commit_in(EMBEDDED_CONFIG, name, arch),
-                    profile.firecracker_commit,
+                    expected,
                     "{name}.{arch}"
                 );
             }
@@ -3083,6 +3702,12 @@ mod tests {
             Some(global)
         );
         assert!(embedded_commit_in(EMBEDDED_CONFIG, "phone", "amd64").is_some());
+        // nested pins no Firecracker of its own and runs the default build.
+        assert_eq!(
+            embedded_commit_in(EMBEDDED_CONFIG, "nested", "arm64"),
+            embedded_commit_in(EMBEDDED_CONFIG, "default", "arm64")
+        );
+        assert!(embedded_commit_in(EMBEDDED_CONFIG, "nested", "arm64").is_some());
         assert_eq!(
             embedded_commit_in(EMBEDDED_CONFIG, "no-such-profile", "amd64"),
             None
@@ -3099,6 +3724,44 @@ mod tests {
         )
         .expect_err("a [pasta] section with only repo and commit");
         assert!(error.to_string().contains("archive_sha256"), "{error}");
+    }
+
+    /// Setup builds a profile's Firecracker and launch resolves it, each from a
+    /// profile config loading handed out. Every profile carries the `[libseccomp]`
+    /// pin after a load, so the two name the same binary, and a profile key of that
+    /// name in the file is not read.
+    #[test]
+    fn every_profile_carries_the_libseccomp_pin_after_a_load() {
+        let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let pin = plan.libseccomp.clone().expect("[libseccomp] is configured");
+        assert!(
+            plan.kernel_profiles
+                .values()
+                .flat_map(|profiles| profiles.values())
+                .all(|profile| profile.firecracker_libseccomp.is_none()),
+            "a profile read a libseccomp pin of its own from the file"
+        );
+        apply_libseccomp_config(&mut plan);
+        let mut profiles = 0;
+        for (name, arches) in &plan.kernel_profiles {
+            for (arch, profile) in arches {
+                assert_eq!(
+                    profile.firecracker_libseccomp.as_ref(),
+                    Some(&pin),
+                    "{name}.{arch}"
+                );
+                profiles += 1;
+            }
+        }
+        assert!(profiles > 0);
+
+        plan.libseccomp = None;
+        apply_libseccomp_config(&mut plan);
+        assert!(plan
+            .kernel_profiles
+            .values()
+            .flat_map(|profiles| profiles.values())
+            .all(|profile| profile.firecracker_libseccomp.is_none()));
     }
 
     /// A proxy that only tunnels (CONNECT) answers a plain-HTTP request with 405, so a
@@ -3201,6 +3864,281 @@ mod tests {
         panic!("download script has no function {name}");
     }
 
+    /// Layer 2 is rewritten in few extents before it is published, and the image's name
+    /// changes with that, so a store holding an image the setup VM left in thousands of
+    /// extents builds it again. RED BEFORE THE FIX (#2546): the image was published as the
+    /// setup VM left it, 1676 extents for #2524's, and every clone's reflink copied them.
+    #[test]
+    fn layer2_is_rewritten_in_few_extents_before_it_is_published() {
+        let source = include_str!("rootfs.rs");
+        let source = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let at = source
+            .find("pub async fn ensure_rootfs(")
+            .expect("ensure_rootfs is gone");
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let rewrite = body
+            .find("write_contiguously(&image)")
+            .expect("ensure_rootfs publishes Layer 2 without rewriting it in few extents");
+        let publish = body
+            .find("temp_rootfs.publish(&rootfs_path")
+            .expect("ensure_rootfs no longer publishes Layer 2");
+        assert!(
+            rewrite < publish,
+            "Layer 2 is published before it is rewritten"
+        );
+        assert!(
+            body.contains(
+                "// Not published: the image's data may not be on disk.\n                Err(error) => Err(error),"
+            ),
+            "a failed sync of Layer 2 still publishes it"
+        );
+        let hashed = body
+            .find("# LAYOUT: ")
+            .expect("the layout is not in the image's name");
+        assert!(hashed < body.find("compute_sha256(combined").unwrap());
+    }
+
+    /// The default and the btrfs rootfs differ only in what is done with the packages, so
+    /// they download one set: the cache directory is named for what decides the download, not
+    /// for the rootfs script hash, which carries the rootfs type. On a fresh CI store the btrfs
+    /// rootfs downloaded the whole set a second time.
+    #[test]
+    fn default_and_btrfs_rootfs_share_one_package_set() {
+        let source = include_str!("rootfs.rs");
+        let source = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let at = source
+            .find("async fn download_packages(")
+            .expect("download_packages is gone");
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            !body.contains("script_sha"),
+            "download_packages is keyed by the rootfs script hash, which carries the rootfs \
+             type, so the default and the btrfs rootfs download the same packages twice"
+        );
+        assert!(body.contains("package_set_key(plan, image_dpkg_status)"));
+
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let status = b"Package: base-files\nStatus: install ok installed\n";
+        let key = package_set_key(&plan, status);
+        assert_eq!(key.len(), 12);
+        assert_eq!(key, package_set_key(&plan, status));
+        assert_ne!(key, package_set_key(&plan, b"Package: other\n"));
+        let mut other = plan.clone();
+        other.base.codename.push('x');
+        assert_ne!(key, package_set_key(&other, status));
+        let mut other = plan.clone();
+        other.packages.system.push("example-package".into());
+        assert_ne!(key, package_set_key(&other, status));
+    }
+
+    /// The streamed-run tests' hang guard: below the 120 s at which nextest's default profile
+    /// kills a test (60 s slow period, terminate after 2), so the guard's message is what a hang
+    /// reports.
+    const STREAM_TEST_GUARD_SECS: u64 = 90;
+
+    /// Each line the command writes reaches the sink while the command still runs, and the
+    /// run returns its exit status and its last lines. The child writes its last line only
+    /// after the sink has received its first one, so output held until the command ends never
+    /// arrives.
+    /// The setup VM's install script extracts /mnt/packages/container-runtime.tar.xz, so the
+    /// archive travels into the initrd with the .debs.
+    #[tokio::test]
+    async fn the_setup_initrd_carries_the_debs_and_the_container_runtime() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in ["a_1.0_arm64.deb", CONTAINER_RUNTIME_FILE, "partial.tmp"] {
+            std::fs::write(src.path().join(name), name).unwrap();
+        }
+        assert_eq!(
+            copy_setup_packages(src.path(), dst.path()).await.unwrap(),
+            2
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dst.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a_1.0_arm64.deb", CONTAINER_RUNTIME_FILE]);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_run_hands_over_each_line_as_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"echo first; echo second >&2; while [ ! -e "$GO" ]; do sleep 0.05; done; echo last; exit 3"#,
+            ])
+            .env("GO", &go);
+        let mut seen = Vec::new();
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TEST_GUARD_SECS),
+            run_streamed(command, std::time::Duration::from_secs(600), |line| {
+                if line == "first" {
+                    std::fs::write(&go, b"").unwrap();
+                }
+                seen.push(line.to_string());
+            }),
+        )
+        .await
+        .expect(
+            "hang guard: 90 s without the child's last line, which it writes only after the \
+             sink has received its first line",
+        )
+        .unwrap();
+        assert_eq!(run.status.and_then(|s| s.code()), Some(3));
+        assert!(seen.contains(&"second".to_string()), "{seen:?}");
+        // stdout and stderr are separate pipes, read by separate tasks: no order is fixed.
+        for line in ["first", "last"] {
+            assert!(seen.contains(&line.to_string()), "{line} missing: {seen:?}");
+        }
+        assert_eq!(run.tail, seen);
+    }
+
+    /// A run past its limit is killed and reported as such, with what it wrote.
+    #[tokio::test]
+    async fn a_streamed_run_past_its_limit_is_killed() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo started; exec sleep 600"]);
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TEST_GUARD_SECS),
+            run_streamed(command, std::time::Duration::from_secs(1), |_| {}),
+        )
+        .await
+        .expect("hang guard: a run past its 1 s limit was not stopped in 90 s")
+        .unwrap();
+        assert!(run.status.is_none(), "{run:?}");
+        assert_eq!(run.tail, vec!["started".to_string()]);
+    }
+
+    /// An attempt that ran past its limit is run again, and the error after the last one names
+    /// the step, the limit and the variable that sets it, with the last output.
+    #[tokio::test]
+    async fn an_attempt_past_its_limit_is_retried_and_named() {
+        fn ran(status: Option<i32>, line: &str) -> StreamedRun {
+            use std::os::unix::process::ExitStatusExt;
+            StreamedRun {
+                status: status.map(|c| std::process::ExitStatus::from_raw(c << 8)),
+                tail: vec![line.to_string()],
+                elapsed: std::time::Duration::ZERO,
+                phases: None,
+            }
+        }
+        let limit = std::time::Duration::from_secs(7);
+        let mut calls = Vec::new();
+        let (attempt, run, held) = run_attempts("the step", 3, limit, "EXAMPLE_SECS", |a| {
+            calls.push(a);
+            async move {
+                Ok((
+                    if a == 1 {
+                        ran(None, "stuck")
+                    } else {
+                        ran(Some(0), "done")
+                    },
+                    a,
+                ))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((attempt, held, calls), (2, 2, vec![1, 2]));
+        assert_eq!(run.tail, vec!["done".to_string()]);
+
+        let err = run_attempts("the step", 3, limit, "EXAMPLE_SECS", |_| async {
+            Ok((ran(None, "still stuck"), ()))
+        })
+        .await
+        .expect_err("three attempts past the limit succeeded");
+        let err = format!("{err:#}");
+        for part in [
+            "the step",
+            "7s limit",
+            "EXAMPLE_SECS",
+            "all 3 attempts",
+            "still stuck",
+        ] {
+            assert!(err.contains(part), "{part:?} missing from: {err}");
+        }
+    }
+
+    /// An attempt stopped at its limit names the phase that was running and how long the
+    /// earlier phases took, even when the phase wrote more than the error's tail of output
+    /// after its marker (a CI download was stopped three times after the conmon source fetch
+    /// with no word of which step had stalled).
+    #[tokio::test]
+    async fn a_stalled_phase_is_named_in_the_error() {
+        let script = format!(
+            "echo {m}apt-update; echo {m}conmon-build-dep; \
+             i=0; while [ $i -lt {n} ]; do echo progress $i; i=$((i+1)); done; exec sleep 600",
+            m = PHASE_MARKER,
+            n = STREAMED_TAIL_LINES + 10,
+        );
+        let limit = std::time::Duration::from_secs(1);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TEST_GUARD_SECS),
+            run_attempts("the package download", 1, limit, "EXAMPLE_SECS", |_| {
+                let mut command = Command::new("sh");
+                command.args(["-c", &script]);
+                async move { Ok((run_streamed_phases(command, limit, |_| {}).await?, ())) }
+            }),
+        )
+        .await
+        .expect("hang guard: a run past its 1 s limit was not stopped in 90 s")
+        .expect_err("a run past its limit succeeded");
+        let err = format!("{err:#}");
+        assert!(
+            !err.contains("FCVM_PHASE"),
+            "the markers left the tail: {err}"
+        );
+        for part in ["apt-update 0.", "conmon-build-dep was running for "] {
+            assert!(err.contains(part), "{part:?} missing from: {err}");
+        }
+    }
+
+    /// The clock times each marked phase from its marker to the next, `done` ends the last,
+    /// and a phase with no later marker is reported as running.
+    #[test]
+    fn the_phase_clock_times_each_marked_phase() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut clock = PhaseClock::default();
+        assert_eq!(clock.report(at(0)), None);
+        clock.line("Get:1 http://archive.ubuntu.com noble InRelease", at(0));
+        assert_eq!(clock.report(at(0)), None);
+        clock.line(&format!("{PHASE_MARKER}apt-update"), at(0));
+        clock.line(&format!("{PHASE_MARKER}package-download"), at(2));
+        clock.line(&format!("{PHASE_MARKER}conmon-build-dep"), at(46));
+        assert_eq!(
+            clock.report(at(256)).as_deref(),
+            Some(
+                "apt-update 2.0s, package-download 44.0s; conmon-build-dep was running for 210.0s"
+            )
+        );
+        clock.line(&format!("{PHASE_MARKER}done"), at(60));
+        assert_eq!(
+            clock.report(at(256)).as_deref(),
+            Some("apt-update 2.0s, package-download 44.0s, conmon-build-dep 14.0s")
+        );
+    }
+
+    /// The download script marks every phase in order.
+    #[test]
+    fn the_download_script_marks_its_phases() {
+        let script = embedded_download_script();
+        let mut at = 0;
+        for name in ["apt-update", "package-download", "done"] {
+            let call = format!("\nphase {name}\n");
+            let found = script[at..]
+                .find(&call)
+                .unwrap_or_else(|| panic!("no {call:?} after byte {at} of:\n{script}"));
+            at += found + call.len();
+        }
+    }
+
     fn embedded_download_script() -> String {
         let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
         generate_download_script(&plan)
@@ -3240,16 +4178,8 @@ mod tests {
             bare.join("\n")
         );
         assert_eq!(
-            calls, 6,
-            "expected update, install, update, install dpkg-dev, source, build-dep:\n{script}"
-        );
-        let source = script
-            .lines()
-            .find(|l| l.contains("apt_retry apt-get source"))
-            .expect("apt-get source goes through apt_retry");
-        assert!(
-            source.starts_with("APT_RETRY_CLEAN=conmon_source_clean "),
-            "a retried apt-get source must clear the partial tree first: {source}"
+            calls, 3,
+            "expected update, install xz-utils, install the packages:\n{script}"
         );
     }
 
@@ -3270,11 +4200,23 @@ mod tests {
             system: vec![],
             debug: vec![],
         };
-        let script = generate_download_script(&plan);
-        let (download_step, _) = script
-            .split_once("\n# Rebuild conmon")
-            .expect("the download script builds conmon after the download step");
+        let download_step = generate_download_script(&plan);
         let packages = tempfile::tempdir().unwrap();
+        // A container runtime archive that needs no packages beyond gnupg's.
+        let runtime = tempfile::tempdir().unwrap();
+        let listed = runtime.path().join("root/usr/share/fcvm-container-runtime");
+        std::fs::create_dir_all(&listed).unwrap();
+        std::fs::write(listed.join("needed-packages"), "gnupg\n").unwrap();
+        let archive = runtime.path().join("runtime.tar.xz");
+        let tar = std::process::Command::new("tar")
+            .arg("-cJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(runtime.path().join("root"))
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(tar.success());
         let transport = apt_transport(
             std::env::var("http_proxy")
                 .or_else(|_| std::env::var("HTTP_PROXY"))
@@ -3286,18 +4228,21 @@ mod tests {
                 .as_deref(),
             host_ca_bundle(),
         );
+        let mut podman = std::process::Command::new("podman");
         let mut args = vec![
             "run".to_string(),
             "--rm".to_string(),
             "--network=host".to_string(),
         ];
         for (name, value) in &transport.env {
-            args.extend(["-e".to_string(), format!("{name}={value}")]);
+            crate::setup::container_env(&mut podman, &mut args, name, value);
         }
         for (host, guest) in &transport.mounts {
             args.extend(["-v".to_string(), format!("{}:{guest}:ro", host.display())]);
         }
         args.extend([
+            "-v".to_string(),
+            format!("{}:{CONTAINER_RUNTIME_MOUNT}:ro", archive.display()),
             "-v".to_string(),
             format!("{}:/packages", packages.path().display()),
             format!("ubuntu:{}", plan.base.codename),
@@ -3310,10 +4255,7 @@ mod tests {
                 transport.prelude
             ),
         ]);
-        let out = std::process::Command::new("podman")
-            .args(&args)
-            .output()
-            .expect("running podman");
+        let out = podman.args(&args).output().expect("running podman");
         assert!(
             out.status.success(),
             "download step failed: stdout={} stderr={}",
@@ -3334,8 +4276,7 @@ mod tests {
         );
     }
 
-    /// Runs `body` under bash with `apt_retry` and `conmon_source_clean` from the
-    /// generated script and a stub `apt-get` that logs its arguments to `calls`.
+    /// Runs `body` under bash with `apt_retry` from the generated script and a stub `apt-get` that logs its arguments to `calls`.
     /// Returns (exit status, calls log, stderr).
     fn run_apt_retry(
         dir: &std::path::Path,
@@ -3350,10 +4291,8 @@ mod tests {
         std::fs::write(&stub, format!("#!/bin/bash\n{stub_apt_get}")).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let program = format!(
-            "set -euo pipefail\n{}{}conmon_build_dir={}\n{body}\n",
+            "set -euo pipefail\n{}\n{body}\n",
             download_script_function(&script, "apt_retry"),
-            download_script_function(&script, "conmon_source_clean"),
-            dir.join("build").display(),
         );
         let out = std::process::Command::new("bash")
             .arg("-c")
@@ -3417,44 +4356,6 @@ n=$(grep -c '^install' "$STUB_DIR/calls")
     }
 
     #[test]
-    fn apt_retry_clears_a_partial_conmon_tree_before_retrying_the_source_fetch() {
-        let dir = tempfile::tempdir().unwrap();
-        let build = dir.path().join("build");
-        std::fs::create_dir_all(&build).unwrap();
-        // First `source` leaves a half-unpacked tree and a fetched tarball, then fails.
-        let stub = r#"echo "$*" >> "$STUB_DIR/calls"
-if [ "$1" = update ]; then exit 0; fi
-if [ ! -e "$STUB_DIR/second" ]; then
-    touch "$STUB_DIR/second"
-    mkdir conmon-2.1.0-partial
-    touch conmon_2.1.0.orig.tar.xz
-    exit 1
-fi
-mkdir conmon-2.1.0
-"#;
-        let (ok, calls, err) = run_apt_retry(
-            dir.path(),
-            stub,
-            "cd \"$conmon_build_dir\"\n\
-             APT_RETRY_CLEAN=conmon_source_clean apt_retry apt-get source conmon=2.1.0\n\
-             ls -d conmon-*/ > \"$STUB_DIR/trees\"\n\
-             ls conmon_* > \"$STUB_DIR/files\" 2>/dev/null || true",
-        );
-        assert!(ok, "second attempt must succeed: {err}");
-        assert_eq!(calls.matches("source conmon=2.1.0").count(), 2, "{calls}");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("trees")).unwrap(),
-            "conmon-2.1.0/\n",
-            "the glob `cd conmon-*/` must see exactly one tree"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("files")).unwrap(),
-            "",
-            "files from the failed attempt must be gone"
-        );
-    }
-
-    #[test]
     fn global_firecracker_config_without_a_commit_is_refused() {
         let error = toml::from_str::<FirecrackerConfig>(
             r#"
@@ -3492,6 +4393,29 @@ branch = "agent/nv2"
                     "find /etc/systemd/system -name '{timer}' -type l -delete"
                 )),
                 "the setup script does not remove {timer}'s enablement"
+            );
+        }
+    }
+
+    /// The guest image runs no job on the wall clock. cron and a calendar timer run the jobs a
+    /// restore skipped over soon after the restore, at a moment that depends on when the
+    /// snapshot was taken, so no clone of it can have them recorded ahead.
+    ///
+    /// RED BEFORE THE FIX: cron.service and logrotate.timer were left enabled.
+    #[test]
+    fn the_guest_image_runs_no_wall_clock_jobs() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let script = generate_setup_script(&plan);
+        for unit in ["cron.service", "logrotate.timer"] {
+            assert!(
+                plan.services.disable.iter().any(|s| s == unit),
+                "{unit} is not in [services] disable"
+            );
+            assert!(
+                script.contains(&format!(
+                    "find /etc/systemd/system -name '{unit}' -type l -delete"
+                )),
+                "the setup script does not remove {unit}'s enablement"
             );
         }
     }
@@ -3563,14 +4487,51 @@ branch = "agent/nv2"
     /// x86_64 profile builds. KVM holds a spinlock kick that is pending for a runnable vCPU
     /// in a flag no ioctl reads, so a snapshot does not hold it, and a clone restored
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
-    const RESTORE_KICK_COMMITS: [&str; 3] = [
-        // [firecracker]: the default, btrfs and mountinfo profiles.
-        "2a33289b55b7f611959891dd5295438a416f386e",
-        // gpu.amd64 and phone.amd64.
-        "6ab54b9fe17f81cbfe6e127807c37870313ee3a5",
-        // nested.amd64.
-        "af888e7aec38fe4727fd75878aaed017a3113028",
+    const RESTORE_KICK_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs, mountinfo and nested profiles.
+        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
+        "1e71936faf981e61f78c0718ff7565143475b775",
     ];
+
+    /// The fork commits whose arm64 snapshot load writes the complement of the saved bits to
+    /// the vGIC's clear-registers (`VgicRegEngine::clears_on_write`, ejc3/firecracker), one
+    /// for each branch an arm64 profile builds. A load that writes the saved bits themselves
+    /// leaves every interrupt enabled that the new VM starts with and the guest had
+    /// disabled: all sixteen SGIs of each vCPU (#2172).
+    const RESTORE_CLEARS_GIC_STATE_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
+        // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
+        // of the v1.17.0-based branches' commit.
+        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        // gpu.arm64: the [firecracker] chain with the gpu commits on top.
+        "1e71936faf981e61f78c0718ff7565143475b775",
+    ];
+
+    /// A pin that moves to a commit without that fix brings #2172 back, and only a test that
+    /// reads KVM's own state as root would say so.
+    #[test]
+    fn every_arm64_firecracker_pin_restores_the_gic_enables_as_saved() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let global = &plan.firecracker.as_ref().unwrap().commit;
+        let mut checked = 0;
+        for (name, arches) in &plan.kernel_profiles {
+            let Some(profile) = arches.get("arm64") else {
+                continue;
+            };
+            // A profile that names no fork of its own runs the [firecracker] build.
+            let commit = profile.firecracker_commit.as_ref().unwrap_or(global);
+            checked += 1;
+            assert!(
+                RESTORE_CLEARS_GIC_STATE_COMMITS.contains(&commit.as_str()),
+                "{name}.arm64 pins Firecracker {commit}, which is not known to restore the \
+                 vGIC's enable bits as saved. Add it to RESTORE_CLEARS_GIC_STATE_COMMITS once \
+                 `git merge-base --is-ancestor <a listed commit of its branch> {commit}` \
+                 succeeds in the fork, or the fix has been cherry-picked onto it"
+            );
+        }
+        assert!(checked > 3, "only {checked} arm64 profiles were checked");
+    }
 
     /// A pin that moves to a commit without the restore kick brings #2131 back with no test
     /// of fcvm's failing: the window is a few guest instructions wide.
@@ -3683,46 +4644,24 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
     }
 
     /// The whole resolution order, asserted without touching the process
-    /// environment: the override and the search path are both arguments.
+    /// environment: the override is an argument.
     ///
     /// The profile arm is the one a fresh host depends on. `fcvm setup` builds
     /// a Firecracker under the assets directory and then boots the rootfs setup
-    /// VM, so consulting PATH alone failed with "firecracker not found in PATH"
-    /// on a box with no system-wide Firecracker, immediately after printing the
-    /// path of the binary it had just built.
-    ///
-    /// RED BEFORE THE FIX: this test set `PATH=""` process-wide, so the bare
-    /// `sh` spawn below died with
-    /// `spawning sh by name must keep working while this test runs:
-    /// Os { code: 2, kind: NotFound, message: "No such file or directory" }`.
-    /// That spawn is what every sibling test doing the same thing hits when it
-    /// lands in the window, which is the defect: nextest gives each test its
-    /// own process, plain `cargo test` gives the library suite one.
+    /// VM with it.
     #[test]
-    fn setup_vm_firecracker_bin_prefers_env_then_profile_then_path() {
+    fn setup_vm_firecracker_bin_prefers_env_then_profile() {
         let real = std::env::current_exe().expect("test binary path");
         // Stands in for <assets_dir>/firecracker/firecracker-default-<sha>.bin,
         // the binary `fcvm setup` builds just before booting the setup VM.
         let assets = tempfile::tempdir().expect("temp assets dir");
         let built = assets.path().join("firecracker-default-0123456789ab.bin");
         std::fs::write(&built, b"#!/bin/sh\nexit 0\n").expect("write stub");
-
-        // A search path holding one empty directory removes whatever
-        // system-wide Firecracker this box may have, so the assertions below
-        // observe the profile arm. It is an argument, not the process PATH, so
-        // no sibling test can see it.
-        let empty_dir = tempfile::tempdir().expect("temp search dir");
-        let nothing_on_path = || Some(std::ffi::OsString::from(empty_dir.path()));
         let override_of = |p: &std::path::Path| Some(std::ffi::OsString::from(p));
 
         // Set and existing: returned as-is, ahead of the profile's binary.
         assert_eq!(
-            setup_vm_firecracker_bin_resolved(
-                override_of(&real),
-                Some(built.clone()),
-                nothing_on_path()
-            )
-            .unwrap(),
+            setup_vm_firecracker_bin_resolved(override_of(&real), Some(built.clone())).unwrap(),
             real
         );
 
@@ -3731,7 +4670,6 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
         let err = setup_vm_firecracker_bin_resolved(
             override_of(std::path::Path::new("/nonexistent/firecracker")),
             Some(built.clone()),
-            nothing_on_path(),
         )
         .unwrap_err()
         .to_string();
@@ -3740,39 +4678,54 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             "error should name the variable, got: {err}"
         );
 
-        // Unset, a Firecracker built for the profile, nothing on PATH: the
-        // built binary is used rather than the setup failing.
+        // Unset, a Firecracker built for the profile: the built binary is used.
         assert_eq!(
-            setup_vm_firecracker_bin_resolved(None, Some(built.clone()), nothing_on_path())
+            setup_vm_firecracker_bin_resolved(None, Some(built.clone()))
                 .expect("the Firecracker fcvm built must satisfy the setup VM"),
             built
         );
 
-        // Unset, nothing built, nothing on PATH: still an error, and it names
-        // the override so the reader has somewhere to go.
-        let err = setup_vm_firecracker_bin_resolved(None, None, nothing_on_path())
+        // Unset, nothing configured: an error that says what to configure.
+        let err = setup_vm_firecracker_bin_resolved(None, None)
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("FCVM_FIRECRACKER_BIN"),
-            "error should name the override, got: {err}"
+            err.contains("[firecracker]") && err.contains("FCVM_FIRECRACKER_BIN"),
+            "error should name the config section and the override, got: {err}"
         );
+    }
 
-        // The process the suite shares is untouched: PATH still resolves a
-        // bare program name, which is what ~20 sibling tests rely on.
-        let sh = std::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .status()
-            .expect("spawning sh by name must keep working while this test runs");
-        assert!(sh.success(), "sh -c 'exit 0' should succeed");
+    /// No Firecracker resolver searches PATH. A system-wide Firecracker is not
+    /// one of fcvm's builds (none of the fork's patches, another snapshot
+    /// format), so the three places that pick the binary use the configured
+    /// build or `FCVM_FIRECRACKER_BIN` and otherwise fail.
+    #[test]
+    fn no_firecracker_resolver_searches_path() {
+        for (file, source) in [
+            ("src/setup/rootfs.rs", include_str!("rootfs.rs")),
+            ("src/setup/kernel.rs", include_str!("kernel.rs")),
+            (
+                "src/commands/common.rs",
+                include_str!("../commands/common.rs"),
+            ),
+        ] {
+            for needle in [
+                ["which::which(", "\"firecracker\")"].concat(),
+                ["which::which_in(", "\"firecracker\""].concat(),
+            ] {
+                assert!(
+                    !source.contains(&needle),
+                    "{file} searches PATH for Firecracker ({needle})"
+                );
+            }
+        }
     }
 
     /// Tells a re-executed copy of this test binary to run the child arm of
     /// `setup_vm_firecracker_bin_from_reads_the_environment_override`.
     const FIRECRACKER_WRAPPER_CHILD: &str = "FCVM_TEST_FIRECRACKER_WRAPPER_CHILD";
 
-    /// The wrapper reads the two process globals and the resolver applies
-    /// them.
+    /// The wrapper reads the process global and the resolver applies it.
     ///
     /// `FCVM_FIRECRACKER_BIN` is set on a CHILD with `Command::env`, and this
     /// test re-executes its own binary to be that child. Setting it here
@@ -3866,6 +4819,69 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
         println!("child arm ran: {case}");
     }
 
+    /// A binary reads the config `make build` wrote beside it before the user-wide file,
+    /// which holds whichever checkout wrote it last (#2288); a config-dir override still
+    /// outranks it, and a binary with none beside it falls through as before.
+    #[test]
+    fn a_binary_reads_the_config_built_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("release").join("fcvm");
+        let beside = build_config_path_beside(&exe).unwrap();
+        std::fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(
+            find_config_file_for(None, None, Some(exe.clone())).unwrap(),
+            beside
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = elsewhere.path().join("fcvm");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(CONFIG_FILE), "").unwrap();
+        assert_eq!(
+            find_config_file_for(None, Some(elsewhere.path().into()), Some(exe.clone())).unwrap(),
+            other.join(CONFIG_FILE),
+            "FCVM_CONFIG_DIR outranks the config beside the binary"
+        );
+        let found = find_config_file_for(None, None, Some(dir.path().join("x").join("fcvm")));
+        assert!(
+            found.as_ref().map_or(true, |path| path != &beside),
+            "a binary elsewhere read this one's config"
+        );
+    }
+
+    /// A build's own config is the embedded one, keeps a required confinement from either
+    /// the build's previous file or the user-wide one, and never writes the user-wide file.
+    #[test]
+    fn the_build_config_keeps_required_confinement_and_leaves_the_user_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (built, user) = (
+            dir.path().join("build/rootfs-config.toml"),
+            dir.path().join("user.toml"),
+        );
+        write_config(&built, Some(&user), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&built).unwrap(), EMBEDDED_CONFIG);
+        assert!(!user.exists(), "the user-wide file was written");
+        let required = EMBEDDED_CONFIG.replace(
+            "[confine]\nmode = \"off\"\n",
+            "[confine]\nmode = \"required\"\n",
+        );
+        std::fs::write(&user, &required).unwrap();
+        write_config(&built, Some(&user), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&built).unwrap(), required);
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), required);
+        std::fs::remove_file(&user).unwrap();
+        write_config(&built, Some(&user), true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&built).unwrap(),
+            required,
+            "the build's own required confinement was turned off"
+        );
+        assert!(
+            write_config(&built, Some(&user), false).is_err(),
+            "no --force"
+        );
+    }
+
     /// A --config path that does not exist must fail, not quietly fall back to
     /// the discovered config, which is the bug this whole path removes.
     #[test]
@@ -3879,6 +4895,53 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             format!("{err:#}").contains("absolute"),
             "error should name the absolute-path requirement: {err:#}"
         );
+    }
+
+    /// With no override, the config directory is the XDG one documented above:
+    /// `$XDG_CONFIG_HOME/fcvm` when that is absolute, else `$HOME/.config/fcvm`.
+    /// The resolver runs in a child copy of this test binary with a fixed
+    /// environment, because this process's own may lack HOME or hold an empty
+    /// one, which the resolver replaces with the passwd home.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_config_dir_is_the_xdg_config_dir() {
+        const PROBE: &str = "FCVM_TEST_CONFIG_DIR_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            println!(
+                "CONFIG_DIR={}",
+                fcvm_config_dir_from(None).unwrap().display()
+            );
+            return;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::default_config_dir_is_the_xdg_config_dir");
+        let resolve = |xdg: Option<&str>| -> String {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .env(PROBE, "1")
+                .env("HOME", "/fcvm-test-home");
+            if let Some(xdg) = xdg {
+                cmd.env("XDG_CONFIG_HOME", xdg);
+            }
+            let out = cmd.output().expect("run the probe");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "probe failed: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            stdout
+                .lines()
+                // libtest prints the line after its own "test <name> ... ".
+                .find_map(|l| l.split_once("CONFIG_DIR=").map(|(_, dir)| dir))
+                .unwrap_or_else(|| panic!("probe printed no CONFIG_DIR: {stdout}"))
+                .to_string()
+        };
+        assert_eq!(resolve(None), "/fcvm-test-home/.config/fcvm");
+        assert_eq!(resolve(Some("/fcvm-test-xdg")), "/fcvm-test-xdg/fcvm");
+        // A relative XDG_CONFIG_HOME is invalid by the XDG spec and ignored.
+        assert_eq!(resolve(Some("relative")), "/fcvm-test-home/.config/fcvm");
     }
 
     /// The wrapper reads the variable the chain is documented to honour.
@@ -3949,5 +5012,68 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             amd64.firecracker_branch.as_deref(),
             Some(global.branch.as_str())
         );
+    }
+
+    /// Repeated `load_config` calls for an unchanged file reuse the parsed `Plan`
+    /// instead of re-reading, hashing, and TOML-parsing on every call, and
+    /// immediately reload when the file is modified or atomically replaced.
+    ///
+    /// Uses a test-local cache and counter so concurrent library tests running in
+    /// the same process cannot perturb the assertions, and also checks that two
+    /// distinct config paths coexist in the cache without evicting each other.
+    #[test]
+    fn load_config_caches_unchanged_file_and_invalidates_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rootfs-config.toml");
+        let other_path = dir.path().join("other-config.toml");
+        std::fs::write(&path, EMBEDDED_CONFIG).unwrap();
+        std::fs::write(&other_path, EMBEDDED_CONFIG).unwrap();
+        let path_str = path.to_str().unwrap();
+        let other_str = other_path.to_str().unwrap();
+
+        let cache = std::sync::Mutex::new(Vec::new());
+        let parses = std::sync::atomic::AtomicUsize::new(0);
+        let bump = || {
+            parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+
+        let (plan1, sha1, short1) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "first load must parse"
+        );
+
+        // Interleaving another config path must not evict the first path's entry.
+        let _ = load_config_with_cache(Some(other_str), &cache, bump).unwrap();
+        assert_eq!(parses.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        let (plan2, sha2, short2) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "second load of unchanged config must hit cache even after loading another path"
+        );
+        assert_eq!(sha1, sha2);
+        assert_eq!(short1, short2);
+        assert_eq!(plan1.paths.data_dir, plan2.paths.data_dir);
+
+        // Atomic replacement with updated content must invalidate the cache.
+        let tmp = dir.path().join("rootfs-config.toml.new");
+        let updated = format!("{EMBEDDED_CONFIG}\n# updated-marker\n");
+        std::fs::write(&tmp, &updated).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let (_plan3, sha3, _short3) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "atomic replacement must invalidate cache and re-parse"
+        );
+        assert_ne!(sha1, sha3);
+
+        // Smoke-check the public `load_config` entry point on the updated file.
+        let (_pub_plan, pub_sha, _) = load_config(Some(path_str)).unwrap();
+        assert_eq!(pub_sha, sha3);
     }
 }

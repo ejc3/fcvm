@@ -939,6 +939,67 @@ async fn accept_unless_drained(
     }
 }
 
+/// Whether writes to `fd` can block on a downstream reader (pipe, socket, tty, etc.).
+///
+/// Regular files and `/dev/null` do not block on a peer consumer, so `run_output_listener`
+/// writes to them inline without spawning a helper thread. Pipes, sockets, terminals, and
+/// unknown descriptors offload blocking writes to a lazily-spawned writer thread so a
+/// stalled consumer cannot freeze a single-threaded Tokio runtime.
+fn stream_may_block(fd: libc::c_int) -> bool {
+    // SAFETY: fstat writes into a valid MaybeUninit stat buffer for `fd`.
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    // SAFETY: fstat returned 0, so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    let file_type = st.st_mode & libc::S_IFMT;
+    if file_type == libc::S_IFREG {
+        return false;
+    }
+    if file_type == libc::S_IFCHR {
+        let mut null_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: stat reads a static NUL-terminated path into a valid stat buffer.
+        if unsafe { libc::stat(c"/dev/null".as_ptr(), null_st.as_mut_ptr()) } == 0 {
+            // SAFETY: stat returned 0, so `null_st` is initialized.
+            let null_st = unsafe { null_st.assume_init() };
+            if st.st_dev == null_st.st_dev && st.st_rdev == null_st.st_rdev {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Bounded writer thread for blocking-mode stdout/stderr forwarding.
+///
+/// Capacity 64 preserves backpressure into the guest once the downstream pipe fills,
+/// while keeping blocking `write(2)` calls off the async runtime thread.
+struct BlockingOutputWriter {
+    tx: tokio::sync::mpsc::Sender<(bool, String)>,
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl BlockingOutputWriter {
+    fn spawn() -> std::io::Result<Self> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, String)>(64);
+        let (done_tx, done) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("output-writer".into())
+            .spawn(move || {
+                while let Some((is_stdout, content)) = rx.blocking_recv() {
+                    if is_stdout {
+                        let _ = crate::utils::write_whole_line(&mut std::io::stdout(), &content);
+                    } else {
+                        let _ = crate::utils::write_whole_line(&mut std::io::stderr(), &content);
+                    }
+                }
+                let _ = done_tx.send(());
+            })?;
+        Ok(Self { tx, done })
+    }
+}
+
 /// The stream name of fc-agent's own lines on the output connection (`AGENT_STREAM` in
 /// fc-agent/src/output.rs).
 const AGENT_STREAM: &str = "agent";
@@ -998,6 +1059,10 @@ pub(crate) async fn run_output_listener(
     } else {
         None
     };
+    let offload_blocking_writes = emit_output
+        && !non_blocking_output
+        && (stream_may_block(libc::STDOUT_FILENO) || stream_may_block(libc::STDERR_FILENO));
+    let mut blocking_writer: Option<BlockingOutputWriter> = None;
 
     info!(socket = %socket_path, "Output listener started");
 
@@ -1104,10 +1169,39 @@ pub(crate) async fn run_output_listener(
                                         // Non-blocking mode: try_send drops if channel full.
                                         // Writer thread handles the blocking stdout write.
                                         let _ = tx.try_send((is_stdout, content.to_string()));
+                                    } else if offload_blocking_writes {
+                                        if blocking_writer.is_none() {
+                                            match BlockingOutputWriter::spawn() {
+                                                Ok(writer) => blocking_writer = Some(writer),
+                                                Err(e) => {
+                                                    warn!(vm_id = %vm_id, error = %e, "Failed to spawn output writer thread; writing inline");
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref writer) = blocking_writer {
+                                            let _ =
+                                                writer.tx.send((is_stdout, content.to_string())).await;
+                                        } else if is_stdout {
+                                            let _ = crate::utils::write_whole_line(
+                                                &mut std::io::stdout(),
+                                                content,
+                                            );
+                                        } else {
+                                            let _ = crate::utils::write_whole_line(
+                                                &mut std::io::stderr(),
+                                                content,
+                                            );
+                                        }
                                     } else if is_stdout {
-                                        let _ = crate::utils::write_whole_line(&mut std::io::stdout(), content);
+                                        let _ = crate::utils::write_whole_line(
+                                            &mut std::io::stdout(),
+                                            content,
+                                        );
                                     } else {
-                                        let _ = crate::utils::write_whole_line(&mut std::io::stderr(), content);
+                                        let _ = crate::utils::write_whole_line(
+                                            &mut std::io::stderr(),
+                                            content,
+                                        );
                                     }
                                 }
                                 lines_forwarded += 1;
@@ -1167,6 +1261,11 @@ pub(crate) async fn run_output_listener(
                 }
             }
         }
+    }
+
+    if let Some(writer) = blocking_writer {
+        drop(writer.tx);
+        let _ = writer.done.await;
     }
 
     // Clean up
@@ -2999,6 +3098,188 @@ mod tests {
         assert!(
             !socket_path.exists(),
             "a refused plan must not leave a bound socket behind"
+        );
+    }
+
+    /// A full stdout/stderr pipe in blocking mode must not freeze sibling async tasks
+    /// (health monitor, signal handlers) on `snapshot run`'s `current_thread` runtime,
+    /// while still preserving lossless backpressure once the consumer resumes reading.
+    #[test]
+    fn output_listener_blocked_on_full_pipe_does_not_stall_current_thread_runtime() {
+        const CHILD_ENV: &str = "FCVM_TEST_BLOCKED_STDOUT_PIPE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use clap::Parser;
+            use std::io::Read;
+            use std::os::fd::FromRawFd;
+            use tokio::io::AsyncWriteExt;
+
+            // Watchdog thread: if the single-threaded runtime freezes on a blocking
+            // write(2) to fd 1, exit(99) quickly instead of hanging the test runner.
+            let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sibling_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watchdog_flag = Arc::clone(&done_flag);
+            let watchdog_sibling = Arc::clone(&sibling_done);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                if !watchdog_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    eprintln!(
+                        "WATCHDOG: current_thread runtime stalled on full stdout pipe (sibling_done={})",
+                        watchdog_sibling.load(std::sync::atomic::Ordering::Acquire)
+                    );
+                    std::process::exit(99);
+                }
+            });
+
+            // Create a pipe and fill it completely so the next write(2) blocks.
+            let mut fds = [0 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+            let chunk = [b'x'; 4096];
+            let mut prefill_bytes = 0usize;
+            loop {
+                let n = unsafe { libc::write(write_fd, chunk.as_ptr().cast(), chunk.len()) };
+                if n > 0 {
+                    prefill_bytes += n as usize;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+                    break;
+                }
+            }
+            // Save original stdout so the Rust test harness summary reaches the parent
+            // after we restore fd 1, then redirect fd 1 onto the full pipe.
+            let saved_stdout = unsafe { libc::dup(libc::STDOUT_FILENO) };
+            assert!(saved_stdout >= 0);
+            assert_eq!(unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags) }, 0);
+            assert_eq!(unsafe { libc::dup2(write_fd, libc::STDOUT_FILENO) }, 1);
+            unsafe { libc::close(write_fd) };
+
+            let cli = crate::cli::Cli::try_parse_from([
+                "fcvm", "snapshot", "run", "--pid", "1", "--name", "c",
+            ])
+            .expect("parse snapshot run");
+            let rt = crate::cli::build_runtime(&cli.cmd).expect("build current_thread runtime");
+            assert_eq!(
+                rt.handle().runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread
+            );
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock = dir.path().join("output.sock");
+            let sock_str = sock.to_string_lossy().to_string();
+
+            let sibling_done_task = Arc::clone(&sibling_done);
+            rt.block_on(async move {
+                let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+                let reconnect = Arc::new(tokio::sync::Notify::new());
+                let drain = tokio_util::sync::CancellationToken::new();
+                let listener_sock = sock_str.clone();
+                let listener_drain = drain.clone();
+                let listener = tokio::spawn(async move {
+                    run_output_listener(
+                        &listener_sock,
+                        "vm-blocked-pipe",
+                        None,
+                        reconnect,
+                        false,
+                        true,
+                        Some(connected_tx),
+                        Some(listener_drain),
+                    )
+                    .await
+                });
+
+                for _ in 0..200 {
+                    if sock.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+
+                let mut guest = tokio::net::UnixStream::connect(&sock)
+                    .await
+                    .expect("connect mock guest");
+                connected_rx.await.expect("listener accepted");
+
+                // Send 80 lines (> bounded channel capacity) from a spawned task so the
+                // listener hits the full stdout pipe and applies backpressure.
+                let line_count = 80usize;
+                let payload = "p".repeat(512);
+                let sender_payload = payload.clone();
+                let sender = tokio::spawn(async move {
+                    for i in 0..line_count {
+                        let msg = format!("stdout:line-{i:03}-{sender_payload}\n");
+                        guest.write_all(msg.as_bytes()).await.expect("write line");
+                    }
+                    guest.shutdown().await.expect("shutdown guest");
+                });
+
+                // Sibling task (health monitor / signal handler) must make progress on the
+                // same current_thread runtime while the stdout pipe remains completely full.
+                for _ in 0..10 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                sibling_done_task.store(true, std::sync::atomic::Ordering::Release);
+
+                // Now start draining the pipe and verify every line arrives intact in order.
+                let reader_thread = std::thread::spawn(move || {
+                    let mut reader = unsafe { std::fs::File::from_raw_fd(read_fd) };
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf).expect("read pipe");
+                    buf
+                });
+
+                sender.await.expect("sender task");
+                drain.cancel();
+                listener.await.expect("listener join").expect("listener ok");
+
+                // Restore original stdout so the pipe reader observes EOF and the test
+                // harness summary is printed to the parent.
+                assert_eq!(unsafe { libc::dup2(saved_stdout, libc::STDOUT_FILENO) }, 1);
+                unsafe { libc::close(saved_stdout) };
+
+                let received = reader_thread.join().expect("reader thread");
+                assert!(received.len() >= prefill_bytes);
+                let output = String::from_utf8(received[prefill_bytes..].to_vec())
+                    .expect("valid utf8 output");
+                let lines: Vec<&str> = output.lines().collect();
+                assert_eq!(
+                    lines.len(),
+                    line_count,
+                    "expected all {line_count} lines intact without drops"
+                );
+                for (i, line) in lines.iter().enumerate() {
+                    assert_eq!(*line, format!("line-{i:03}-{payload}"));
+                }
+            });
+
+            done_flag.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "commands::podman::listeners::tests::output_listener_blocked_on_full_pipe_does_not_stall_current_thread_runtime",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env_remove("FCVM_RUNTIME_WORKERS")
+            .output()
+            .expect("spawn blocked-pipe child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "blocked-pipe child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
         );
     }
 }

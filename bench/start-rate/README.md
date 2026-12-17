@@ -27,6 +27,11 @@ make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
   (`--snapshot`).
 - `NETWORK=bridged` or `routed` runs fcvm under sudo; routed may need `IPV6_PREFIX=`.
 - `CPU=` and `MEM=` size the baseline VM (default 1 vCPU, 256 MiB); `IMAGE=` defaults to nginx:alpine.
+- The baseline starts as `fcvm podman run` starts any VM, through the podman snapshot cache: on a
+  host without the cache entry the first prep boots and creates it, and later preps restore from it.
+  The snapshot is then a child of the cache's startup snapshot, and starts with that snapshot's write
+  set, when it has one, as a provisional set (`storage::write_set`), so the first burst of clones
+  measures what a user's first burst gets.
 - `LAUNCHERS=` is the number of harness threads spawning clones (default 4); `popen_ms` in the summary
   shows whether spawning itself limits the rate.
 
@@ -38,17 +43,8 @@ caps the store at the loop device's request queue (128 requests). Each clone's `
 inode of its own, so no clone finds another's reads of its disk in the page cache.
 
 To compare stores, read the device's requests in flight (`/sys/block/<dev>/inflight`) and its read
-await (`iostat -x 1`) during a run. Both stores on one host, Ubuntu's 7.0.0-1018-aws,
-m8gd.metal-24xl (96 cores, 377 GiB), 2026-11-24, main at 9d7b6f94f; one cell each, 1000 UFFD
-clones at C=512 held 10 s, from a fresh snapshot:
-
-| store | clones/s | spawn to healthy p50 / p99 ms | store reads per clone | most requests in flight | read await, ms |
-|---|---|---|---|---|---|
-| btrfs on NVMe RAID0 (3 members of 127) | 81.6 | 5790 / 6803 | 43.6 MiB | 29 | 0.21 |
-| btrfs on a loop file in tmpfs (queue 128) | 79.2 | 5486 / 7884 | 40.6 MiB | 96 | 0.34 |
-
-The loop device's queue held up to 96 of its 128 requests, against at most 29 across the NVMe
-members, and its reads waited 60% longer; at this load the start rate is the same on both.
+await (`iostat -x 1`) during a run. No comparison of the two stores on fcvm's host kernel is
+recorded.
 
 `host.json` records the store's device, its backing file and that file's filesystem, and the
 `nr_requests` of the device, or of each member when it has members (an md RAID0).
@@ -149,6 +145,16 @@ with `logged=`, the guest's clock when fc-agent's console writer thread took the
 and the steps use that time. Lines the thread took in one read share a time, so a step between two
 of them can read 0. A held line that went to the serial console carries how long it was held
 (`held_ms=`) and is placed the same way.
+
+It also counts which of fc-agent's restore-watcher wakes dispatched each restore, and gives
+resume -> epoch per wake: `reset` (the vsock transport reset Firecracker raises on every restore),
+`nudge` (the host's restore nudge), or `poll` (the watcher's backstop poll). The label says which
+wake the watcher took first, not why a restore was late. Which one wins depends on the snapshot,
+whether the watcher was waiting on its short poll or its long backstop when the snapshot was taken,
+so nearly every cell is all `reset` or all `poll`. Over 109 cells the resume -> epoch p50 was 4.6 ms
+for `reset` cells and 3.3 ms for `poll` cells, with overlapping p90 ranges. A long row in either is
+a delay in the guest after resume: the guest not being scheduled, or the watcher's own fetches,
+retries included.
 
 ```bash
 python3 bench/start-rate/restore_timeline.py /mnt/fcvm-btrfs/sr/run-c128

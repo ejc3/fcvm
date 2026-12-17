@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use glob::glob;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -43,6 +45,13 @@ pub async fn ensure_kernel(
             profile_name
         )
     })?;
+
+    if profile_name == "default" {
+        if let Some(given) = &super::rootfs::load_plan()?.0.guest.kernel {
+            return super::guest_files::in_store(given, paths::kernel_dir(), "given-", ".bin")
+                .await;
+        }
+    }
 
     if profile.inherits_kernel() {
         // Runtime-only profile — uses default kernel
@@ -236,7 +245,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     info!(url = %url, path_in_archive = %archive_path, "downloading kernel");
 
     let cache_dir = paths::cache_dir();
-    tokio::fs::create_dir_all(&cache_dir).await?;
+    crate::paths::ensure_dir_async(&cache_dir).await?;
     super::give_store_entry_to_invoker(&cache_dir);
 
     let tarball_path = cache_dir.join(format!("kernel-{}.tar.zst", url_hash));
@@ -273,7 +282,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     println!("  → Extracting kernel...");
     let extract_dir = super::StoreTemp::new(&cache_dir.join(format!("kernel-{}", url_hash)))?;
     let extract_temp = extract_dir.path();
-    tokio::fs::create_dir_all(extract_temp).await?;
+    crate::paths::ensure_dir_async(extract_temp).await?;
     // A killed root run leaves this directory behind; hand it to the invoker so
     // a rootless operator can remove it.
     super::give_store_entry_to_invoker(extract_temp);
@@ -409,6 +418,25 @@ async fn ensure_custom_kernel(
         return Ok(kernel_path);
     }
 
+    // A release is downloaded only when the table records the digest of its bytes:
+    // the name says which inputs built it, not what was uploaded under that name.
+    let Some(artifact_sha256) = profile.kernel_artifact_sha256.as_deref() else {
+        let message = format!(
+            "kernel profile '{profile_name}' records no kernel_artifact_sha256 for its release, \
+             so the release is not downloaded"
+        );
+        if allow_build {
+            println!("  → {message}; building locally (may take 10-20 minutes)...");
+            let built = build_kernel_locally(profile, profile_name, &kernel_path).await;
+            flock.unlock().map_err(|(_, err)| err)?;
+            built?;
+            println!("  ✓ Kernel built (profile: {})", profile_name);
+            return Ok(kernel_path);
+        }
+        flock.unlock().map_err(|(_, err)| err)?;
+        bail!("{message}. Record it in rootfs-config.toml, or build: fcvm setup --kernel-profile {profile_name} --build-kernels");
+    };
+
     // Try to download from GitHub releases
     let tag = custom_kernel_release_tag(profile_name, &profile.kernel_version, &sha);
     let download_url = format!(
@@ -419,7 +447,8 @@ async fn ensure_custom_kernel(
     println!("⚙️  Downloading kernel (profile: {})...", profile_name);
     info!(url = %download_url, tag = %tag, "downloading kernel from GitHub releases");
 
-    let download_result = download_kernel_binary(&download_url, &kernel_path).await;
+    let download_result =
+        download_kernel_binary(&download_url, artifact_sha256, &kernel_path).await;
 
     match download_result {
         Ok(_) => {
@@ -458,44 +487,44 @@ async fn ensure_custom_kernel(
 // Custom Kernel Helpers
 // ============================================================================
 
-/// Find the repo root by looking for Cargo.toml going up the directory tree.
+/// Whether `dir` is the root of an fcvm checkout.
+fn is_checkout(dir: &Path) -> bool {
+    dir.join("Cargo.toml").exists() && dir.join("rootfs-config.toml").exists()
+}
+
+/// The fcvm checkout that holds `dir`, if any.
+pub(crate) fn checkout_above(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|dir| is_checkout(dir))
+        .map(Path::to_path_buf)
+}
+
+/// The fcvm checkout to build from: the one that holds the current directory, or this
+/// binary's own.
 pub(crate) fn find_repo_root() -> Option<PathBuf> {
-    // Try CWD first
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("Cargo.toml").exists() && dir.join("rootfs-config.toml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
+    let cwd = std::env::current_dir().ok()?;
+    find_repo_root_from(&cwd, std::env::current_exe().ok().as_deref())
+}
 
-    // Try the repo path baked in at build time. This keeps locally-built
-    // binaries working when invoked from another directory while target/ is a
-    // symlink outside the repo (then /proc/self/exe resolves outside the repo
-    // and the executable-path fallback below cannot find Cargo.toml).
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.join("Cargo.toml").exists() && manifest_dir.join("rootfs-config.toml").exists()
-    {
-        return Some(manifest_dir);
+fn find_repo_root_from(cwd: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = checkout_above(cwd) {
+        return Some(root);
     }
-
-    // Try relative to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            // Check a few levels up from target/release/fcvm
-            for ancestor in exe_dir.ancestors().take(5) {
-                if ancestor.join("Cargo.toml").exists()
-                    && ancestor.join("rootfs-config.toml").exists()
-                {
-                    return Some(ancestor.to_path_buf());
-                }
-            }
-        }
+    // The checkout `make build` recorded beside the binary. `target/` can be a symlink out
+    // of the checkout, and then no directory above the executable is the checkout.
+    let exe = exe?;
+    let recorded = super::rootfs::build_checkout_path_beside(exe)
+        .and_then(|record| std::fs::read(record).ok())
+        .map(|path| PathBuf::from(OsString::from_vec(path)));
+    if let Some(root) = recorded.filter(|root| is_checkout(root)) {
+        return Some(root);
     }
-
-    None
+    // A few levels up from target/release/fcvm.
+    exe.parent()?
+        .ancestors()
+        .take(5)
+        .find(|dir| is_checkout(dir))
+        .map(Path::to_path_buf)
 }
 
 /// Compute SHA for custom kernel based on build inputs from profile config.
@@ -667,8 +696,29 @@ pub fn custom_kernel_filename(profile_name: &str, kernel_version: &str, sha: &st
     )
 }
 
-async fn download_kernel_binary(url: &str, dest: &Path) -> Result<()> {
+/// Download a release kernel to `dest`, refusing bytes whose SHA-256 is not
+/// `sha256`.
+async fn download_kernel_binary(url: &str, sha256: &str, dest: &Path) -> Result<()> {
     let temp = super::StoreTemp::new(dest)?;
+    download_kernel_into(temp, url, sha256, dest, std::time::Duration::from_secs(5)).await
+}
+
+/// [`download_kernel_binary`] into a store temp the caller made (the tests record its owner
+/// elsewhere), with the wait between attempts given.
+async fn download_kernel_into(
+    temp: super::StoreTemp,
+    url: &str,
+    sha256: &str,
+    dest: &Path,
+    retry_delay: std::time::Duration,
+) -> Result<()> {
+    anyhow::ensure!(
+        sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "kernel_artifact_sha256 '{sha256}' is not 64 lowercase hex digits"
+    );
     let temp_path = temp.path();
     let max_retries = 3;
 
@@ -693,12 +743,21 @@ async fn download_kernel_binary(url: &str, dest: &Path) -> Result<()> {
                 attempt,
                 max_retries,
                 error = %stderr.trim(),
-                "kernel download failed, retrying in 5s"
+                "kernel download failed, retrying"
             );
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(retry_delay).await;
         } else {
             bail!("curl failed after {} attempts: {}", max_retries, stderr);
         }
+    }
+
+    let got = crate::commands::snapshot_export::sha256_hex(temp_path)?;
+    if got != sha256 {
+        bail!(
+            "the release asset {url} has SHA-256 {got}, but rootfs-config.toml records \
+             {sha256} for it (kernel_artifact_sha256): refusing it, since a release asset \
+             can be replaced under the same name"
+        );
     }
 
     // Verify it's a valid kernel binary
@@ -1540,7 +1599,8 @@ fn compute_host_kernel_sha(config: &HostKernelConfig, repo_root: &Path) -> Resul
     // NOTE: We intentionally do NOT include the running kernel's config in the SHA.
     // The host kernel uses the running kernel's config as a base, but the SHA should
     // only reflect what WE control (version + patches). This makes builds reproducible
-    // across reboots and different base kernels.
+    // across reboots and different base kernels. The stored package's name carries a digest
+    // of that base config instead (`host_kernel_store_path`).
 
     // Read patches from build_inputs (with *.vm.patch filter)
     for pattern in &config.build_inputs {
@@ -1611,6 +1671,500 @@ where
     result
 }
 
+/// Directory in the configured assets store that holds built host kernel packages.
+/// `fcvm setup --install-host-kernel` points its build and data paths at a temporary
+/// directory, so this reads the store from the config, as the other installs do
+/// ([`paths::configured_assets_dir`]).
+fn host_kernel_store_dir(plan: &crate::setup::rootfs::Plan) -> PathBuf {
+    paths::configured_assets_dir(plan)
+        .join("kernels")
+        .join("host")
+}
+
+/// The base config a host kernel build starts from: the one the build script copies,
+/// `/boot/config-<running release>`, else the running kernel's `/proc/config.gz`.
+async fn read_host_kernel_base_config() -> Result<Vec<u8>> {
+    let release = nix::sys::utsname::uname()
+        .context("reading the running kernel release")?
+        .release()
+        .to_string_lossy()
+        .into_owned();
+    let boot_config = PathBuf::from(format!("/boot/config-{release}"));
+    if let Ok(bytes) = std::fs::read(&boot_config) {
+        return Ok(bytes);
+    }
+    let output = Command::new("zcat")
+        .arg("/proc/config.gz")
+        .output()
+        .await
+        .context("reading /proc/config.gz")?;
+    if !output.status.success() || output.stdout.is_empty() {
+        bail!(
+            "cannot find the running kernel's config ({} or /proc/config.gz)",
+            boot_config.display()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// Where a built host kernel package lives in the store. The name carries the package name
+/// (version and build-input SHA), a digest of the base config the build started from, so a
+/// package built from one base is never installed on a host whose base differs, and a digest
+/// of the build script (`recipe`, from [`host_kernel_recipe`]), so a change to how the
+/// package is built is a new name.
+fn host_kernel_store_path(
+    store_dir: &Path,
+    package: &str,
+    base_config: &[u8],
+    recipe: &str,
+) -> PathBuf {
+    store_dir.join(format!(
+        "{package}_base-{}_recipe-{}.deb",
+        compute_sha256_short(base_config),
+        compute_sha256_short(recipe.as_bytes())
+    ))
+}
+
+/// The build script as the store's key sees it: with the checkout's path taken out of the
+/// line that names the patches directory, so two checkouts of one tree name the same
+/// package. Only that value is replaced: the same text elsewhere in the script (a short
+/// checkout path is a prefix of other paths) is part of the recipe. The patches and the
+/// config fragment are in it by content (the build-input SHA and the fragment's lines).
+fn host_kernel_recipe(script: &str, repo_root: &Path) -> String {
+    let root = repo_root.display().to_string();
+    let root = root.trim_end_matches('/');
+    let mut recipe = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        match line.strip_prefix("PATCHES_DIR=\"") {
+            Some(value) => {
+                recipe.push_str("PATCHES_DIR=\"");
+                match value
+                    .strip_prefix(root)
+                    .filter(|rest| rest.starts_with('/') || rest.starts_with('"'))
+                {
+                    Some(rest) => {
+                        recipe.push_str("<repo>");
+                        recipe.push_str(rest);
+                    }
+                    None => recipe.push_str(value),
+                }
+            }
+            None => recipe.push_str(line),
+        }
+    }
+    recipe
+}
+
+/// Root's record of the packages this host published to the store: the SHA-256 of each,
+/// by its stored name. The store belongs to the invoking user and can be mapped read-write
+/// into guests, so an install trusts a stored package only when it matches this record.
+/// A host that did not publish the package has no record of it and builds.
+const HOST_KERNEL_DIGEST_DIR: &str = "/var/lib/fcvm/host-kernel-packages";
+
+/// Make `dir` if it is missing (mode 0700) and check it ([`check_private_dir`]). Its missing
+/// parents are made 0755 whatever the umask: `/var/lib/fcvm` also holds state other users
+/// read (`/var/lib/fcvm/gpu`), and a parent made 0700 here would lock them out of it.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut missing = Vec::new();
+    let mut parent = dir.parent();
+    while let Some(p) = parent {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p);
+        parent = p.parent();
+    }
+    for p in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o755).create(p) {
+            // Only a directory this call made gets its mode set.
+            Ok(()) => std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("setting the mode of {}", p.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", p.display())),
+        }
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    check_private_dir(dir)
+}
+
+/// Check that `dir` is a directory of this user's that nobody else can write or read in.
+fn check_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let euid = nix::unistd::geteuid().as_raw();
+    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o077 != 0 {
+        bail!(
+            "{} must be a directory of uid {euid} with mode 0700 (it is uid {}, mode {:o})",
+            dir.display(),
+            meta.uid(),
+            meta.mode() & 0o7777
+        );
+    }
+    Ok(())
+}
+
+fn digest_record_path(digests: &Path, stored: &Path) -> PathBuf {
+    let name = stored
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    digests.join(format!("{name}.sha256"))
+}
+
+/// What root recorded when it stored a package: the SHA-256 of its bytes and their number.
+#[derive(Debug, PartialEq)]
+struct RecordedPackage {
+    sha256: String,
+    len: u64,
+}
+
+/// The record for `stored`, or None when this host has no record of it. A missing record
+/// directory is no record, and reading makes nothing.
+fn read_recorded_digest(digests: &Path, stored: &Path) -> Result<Option<RecordedPackage>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(digests) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => check_private_dir(digests)?,
+    }
+    let path = digest_record_path(digests, stored);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if !meta.is_file() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o022 != 0
+    {
+        bail!("{} is not a file of this user's", path.display());
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut fields = text.split_ascii_whitespace();
+    let (Some(digest), Some(len), None) = (fields.next(), fields.next(), fields.next()) else {
+        bail!("{} does not hold a SHA-256 and a length", path.display());
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{} does not hold a SHA-256", path.display());
+    }
+    let len = len
+        .parse::<u64>()
+        .with_context(|| format!("{} does not hold a length", path.display()))?;
+    Ok(Some(RecordedPackage {
+        sha256: digest.to_ascii_lowercase(),
+        len,
+    }))
+}
+
+/// Record `package` for `stored`: a [`super::StoreTemp`] whose record is in `owners`, synced
+/// and renamed into place, so a record write killed part way leaves a temp that a reclaim
+/// pass of `owners` removes.
+fn record_digest(
+    digests: &Path,
+    owners: &Path,
+    stored: &Path,
+    package: &RecordedPackage,
+) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_private_dir(digests)?;
+    let path = digest_record_path(digests, stored);
+    let temp = super::StoreTemp::new_in(owners, &path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp.path())
+        .and_then(|mut f| {
+            std::io::Write::write_all(
+                &mut f,
+                format!("{} {}\n", package.sha256, package.len).as_bytes(),
+            )?;
+            f.sync_all()
+        })
+        .and_then(|_| temp.rename_into(&path))
+        .and_then(|_| std::fs::File::open(digests).and_then(|d| d.sync_all()))
+        .with_context(|| format!("recording {}", path.display()))
+}
+
+/// Copy `src` into `to`, reading at most `limit` bytes, and return what was read: its
+/// SHA-256 and length. `to` is synced.
+fn copy_hashing(
+    mut src: impl std::io::Read,
+    to: &mut std::fs::File,
+    limit: u64,
+) -> Result<RecordedPackage> {
+    use std::io::{Read, Write};
+    let mut src = (&mut src).take(limit);
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = src.read(&mut buf).context("reading")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        len += n as u64;
+        to.write_all(&buf[..n]).context("writing the copy")?;
+    }
+    to.sync_all().context("syncing the copy")?;
+    Ok(RecordedPackage {
+        sha256: hex::encode(hasher.finalize()),
+        len,
+    })
+}
+
+/// Publish `deb` as `final_path` and record its digest in `digests`.
+///
+/// The package is staged in a [`super::StoreTemp`] beside `final_path` whose record is in the
+/// owner directory of `data_dir` (the configured one, which outlives this install's own
+/// temporary data directory and a reboot), so a publish killed part way leaves a temp that
+/// the next reclaim pass of that data directory removes. Two installs that race each publish
+/// a complete package and the last rename wins; the builds are not byte-identical, but each
+/// is a valid build of the same inputs, and a record that names the other's bytes makes the
+/// next install build.
+///
+/// Nothing is created unless `<assets>/kernels`, the parent of the store directory, already
+/// exists: it does on a host whose assets directory is set up, and does not while that
+/// directory is unmounted, where a publish would write into the mount point. The same holds
+/// for a data directory that is itself such a mount point: one that exists, is empty and sits
+/// on its parent's device is refused before anything is made (a data directory below an
+/// unmounted mount point is not detected).
+async fn publish_host_kernel_package(
+    deb: &Path,
+    final_path: &Path,
+    data_dir: &Path,
+    digests: &Path,
+) -> Result<()> {
+    let dir = final_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
+    let kernels = dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", dir.display()))?;
+    if !kernels.is_dir() {
+        bail!(
+            "{} does not exist, so the assets directory is not set up or not mounted; \
+             mount it or run `fcvm setup`, then install again to store the package",
+            kernels.display()
+        );
+    }
+    // The temp's record goes in the data directory. An existing data directory with nothing
+    // in it that sits on its parent's device is a mount point whose volume is not mounted: a
+    // record made there would sit under the mount and be hidden by it. An empty directory
+    // that is a mount point of its own (a fresh volume) is fine.
+    if data_dir_is_unmounted(data_dir) {
+        bail!(
+            "{} is empty and on its parent's device, so the data directory is not set up or \
+             not mounted; mount it or run `fcvm setup`, then install again to store the package",
+            data_dir.display()
+        );
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    let owners = crate::reclaim::owner_dir_in(data_dir)?;
+    // A publish or a record write killed part way left a temp recorded here; this install
+    // runs with a data directory of its own, so nothing else is sure to sweep this one.
+    crate::reclaim::reclaim_abandoned_in(&owners).await;
+    let temp = super::StoreTemp::new_in(&owners, final_path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp.path())
+        .with_context(|| format!("creating {}", temp.path().display()))?;
+    let src = std::fs::File::open(deb).with_context(|| format!("opening {}", deb.display()))?;
+    let digest = copy_hashing(src, &mut file, u64::MAX)
+        .with_context(|| format!("copying {} to {}", deb.display(), temp.path().display()))?;
+    drop(file);
+    temp.publish(final_path, "host kernel package").await?;
+    // The rename is a directory entry: syncing the file does not persist it.
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))?;
+    record_digest(digests, &owners, final_path, &digest)
+}
+
+async fn dpkg_install(deb: &Path) -> Result<()> {
+    let output = Command::new("dpkg")
+        .arg("-i")
+        .arg(deb)
+        .output()
+        .await
+        .context("running dpkg -i")?;
+    if !output.status.success() {
+        bail!(
+            "dpkg -i failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Where an install got its package.
+#[derive(Debug, PartialEq, Eq)]
+enum HostKernelSource {
+    Store,
+    Built,
+}
+
+/// The stored package was not used and nothing of it was unpacked, so a build can still
+/// install: this host has no record of it, it differs from the record, or it is not a
+/// readable archive. Any other failure of the stored install leaves dpkg's state as it is
+/// and is returned, since a build would install into the same state.
+#[derive(Debug)]
+struct UnusableStoredPackage(String);
+
+impl std::fmt::Display for UnusableStoredPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stored host kernel package not used: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnusableStoredPackage {}
+
+fn unusable(reason: impl Into<String>) -> anyhow::Error {
+    UnusableStoredPackage(reason.into()).into()
+}
+
+/// A copy of a stored package that matched this host's record and reads as an archive, in a
+/// sealed memfd: whoever can write the store cannot change it between the check and dpkg.
+struct CheckedPackage {
+    file: std::fs::File,
+}
+
+impl CheckedPackage {
+    /// A path a child process can open: this process's descriptor of the memfd.
+    fn path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            nix::unistd::getpid(),
+            self.file.as_raw_fd()
+        ))
+    }
+}
+
+/// Copy `stored` into a sealed memfd, compare its SHA-256 with the record in `digests`, and
+/// check the archive's control and payload (`dpkg-deb --info`, `dpkg-deb --fsys-tarfile`).
+/// Each refusal is [`UnusableStoredPackage`].
+async fn check_stored_package(stored: &Path, digests: &Path) -> Result<CheckedPackage> {
+    use std::os::fd::FromRawFd;
+    let recorded = match read_recorded_digest(digests, stored) {
+        Ok(Some(digest)) => digest,
+        Ok(None) => return Err(unusable("this host has no record of storing it")),
+        Err(e) => return Err(unusable(format!("{e:#}"))),
+    };
+    // SAFETY: the name is a valid C string; the descriptor is owned by the File below.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"fcvm-host-kernel".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("memfd_create");
+    }
+    // SAFETY: memfd_create returned a new descriptor that nothing else owns.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // The store's writer can put anything at this name: open no symlink as its last
+    // component, wait on no FIFO, and read no more than the recorded length. A directory
+    // above it that the writer replaced is followed; the length and digest checks still hold.
+    let src = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(stored)
+            .map_err(|e| unusable(format!("opening it: {e}")))?
+    };
+    let meta = src
+        .metadata()
+        .map_err(|e| unusable(format!("reading it: {e}")))?;
+    if !meta.is_file() || meta.len() != recorded.len {
+        return Err(unusable(format!(
+            "it is not a file of the {} bytes this host recorded when it stored it",
+            recorded.len
+        )));
+    }
+    let digest = copy_hashing(src, &mut file, recorded.len.saturating_add(1))
+        .map_err(|e| unusable(format!("{e:#}")))?;
+    if digest != recorded {
+        return Err(unusable(format!(
+            "its SHA-256 is {} ({} bytes), and this host recorded {} ({} bytes) when it stored it",
+            digest.sha256, digest.len, recorded.sha256, recorded.len
+        )));
+    }
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: fcntl on a descriptor this function owns.
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("sealing the package copy");
+    }
+    let checked = CheckedPackage { file };
+    for (arg, what) in [("--info", "control"), ("--fsys-tarfile", "payload")] {
+        let output = Command::new("dpkg-deb")
+            .arg(arg)
+            .arg(checked.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+            .with_context(|| format!("running dpkg-deb {arg}"))?;
+        if !output.status.success() {
+            return Err(unusable(format!(
+                "its {what} is unreadable: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    Ok(checked)
+}
+
+/// Install the stored package from its checked copy ([`check_stored_package`]).
+async fn install_stored_deb(stored: &Path, digests: &Path) -> Result<()> {
+    let checked = check_stored_package(stored, digests).await?;
+    dpkg_install(&checked.path()).await
+}
+
+/// Install from the stored package when there is one, else `build`. A stored package that is
+/// not used ([`UnusableStoredPackage`]) is reported and the build runs, which publishes a new
+/// one over it.
+async fn install_stored_or_build<I, IFut, B, BFut>(
+    stored: &Path,
+    install_deb: I,
+    build: B,
+) -> Result<HostKernelSource>
+where
+    I: FnOnce(PathBuf) -> IFut,
+    IFut: std::future::Future<Output = Result<()>>,
+    B: FnOnce() -> BFut,
+    BFut: std::future::Future<Output = Result<()>>,
+{
+    if stored.is_file() {
+        println!(
+            "  → Installing from the store, no build: {}",
+            stored.display()
+        );
+        match install_deb(stored.to_path_buf()).await {
+            Ok(()) => return Ok(HostKernelSource::Store),
+            Err(e) if e.downcast_ref::<UnusableStoredPackage>().is_some() => warn!(
+                package = %stored.display(),
+                error = %e,
+                "building instead"
+            ),
+            Err(e) => return Err(e),
+        }
+    }
+    build().await?;
+    Ok(HostKernelSource::Built)
+}
+
 /// Environment variable naming the host kernel build directory.
 /// `scripts/check-host-kernel-build.sh` (run by `make install-host-kernel`)
 /// picks it: a directory on the scratch disk when `/tmp` is on the root disk.
@@ -1634,13 +2188,63 @@ fn host_kernel_build_dir() -> PathBuf {
     host_kernel_build_dir_from(std::env::var_os(HOST_KERNEL_BUILD_DIR_ENV))
 }
 
+/// An existing, empty `data_dir` on the same device as its parent: a mount point with
+/// nothing mounted on it.
+fn data_dir_is_unmounted(data_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let empty = std::fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_none());
+    let dev = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
+    let parent = data_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    is_unmounted_mount_point(empty, dev(data_dir), dev(parent))
+}
+
+/// The decision of [`data_dir_is_unmounted`]: empty, and on the device of its parent.
+fn is_unmounted_mount_point(empty: bool, own_dev: Option<u64>, parent_dev: Option<u64>) -> bool {
+    empty && matches!((own_dev, parent_dev), (Some(own), Some(up)) if own == up)
+}
+
+/// Remove the temps of host kernel publishes that were killed part way. A publish records
+/// its temp in the configured data directory's owner records, and a publish that dies runs
+/// no teardown. It runs after its package was installed, so the next install usually
+/// returns at "already installed" without publishing: every install sweeps here first.
+/// Nothing is swept when that data directory has no `reclaim/` (it may be an unmounted
+/// mount point); a `reclaim/` that only holds other users' records gets this user's own
+/// empty directory. A failure is logged, never fatal: the install does not depend on it.
+async fn sweep_killed_publishes() {
+    let plan = match crate::setup::rootfs::load_config(None) {
+        Ok((plan, _, _)) => plan,
+        Err(e) => {
+            warn!(error = %e, "not sweeping killed publishes: reading the setup config failed");
+            return;
+        }
+    };
+    sweep_killed_publishes_in(&paths::configured_data_dir(&plan)).await;
+}
+
+async fn sweep_killed_publishes_in(data_dir: &Path) {
+    if !data_dir.join("reclaim").is_dir() {
+        return;
+    }
+    match crate::reclaim::owner_dir_in(data_dir) {
+        Ok(owners) => {
+            crate::reclaim::reclaim_abandoned_in(&owners).await;
+        }
+        Err(e) => {
+            warn!(error = %e, data_dir = %data_dir.display(), "not sweeping killed publishes");
+        }
+    }
+}
+
 /// Build and install host kernel with fcvm patches.
 ///
 /// Uses the running kernel's config as base (includes EC2/AWS modules),
 /// applies fcvm patches, and builds deb packages for installation.
 ///
-/// `boot_args` are the kernel boot parameters from the profile config
-/// (e.g., "kvm-arm.mode=nested numa=off"). These are added to GRUB_CMDLINE_LINUX_DEFAULT.
+/// `boot_args` are the host kernel's parameters (`host_kernel.boot_args` in the profile,
+/// e.g. "kvm-arm.mode=nested arm64.nv2"). These are added to GRUB_CMDLINE_LINUX_DEFAULT.
 pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str>) -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
         bail!("Installing host kernel requires root privileges. Run with sudo.");
@@ -1664,9 +2268,12 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
 
     // Reclaim the trees of installs killed part way, on every path, the installed one too.
     let build_base = host_kernel_build_dir();
-    std::fs::create_dir_all(&build_base)
+    crate::paths::ensure_dir(&build_base)
         .with_context(|| format!("creating {}", build_base.display()))?;
     reclaim_abandoned_build_trees(&build_base);
+    // A publish killed part way runs after its package was installed, so the next install
+    // usually returns below without publishing: sweep the temps it recorded first.
+    sweep_killed_publishes().await;
 
     // Compute SHA from build inputs
     let sha = compute_host_kernel_sha(host_config, &repo_root)?;
@@ -1699,77 +2306,86 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
         }
     }
 
-    // Generate and run build script
-    println!("Building host kernel with fcvm patches...");
-    println!("  SHA: {}", sha);
-    println!("  This takes 15-30 minutes...");
-    println!();
-
+    let base_config = read_host_kernel_base_config().await?;
+    let (plan, _, _) = crate::setup::rootfs::load_config(None)?;
     let script_content = generate_host_kernel_build_script(host_config, &sha, &repo_root)?;
+    let stored = host_kernel_store_path(
+        &host_kernel_store_dir(&plan),
+        &expected_pkg,
+        &base_config,
+        &host_kernel_recipe(&script_content, &repo_root),
+    );
+    let data_dir = paths::configured_data_dir(&plan);
+    let digests = Path::new(HOST_KERNEL_DIGEST_DIR);
+    let kernel_name = format!("{}{}", kernel_version, localversion);
 
-    // Write to temp file
-    let script_path = std::env::temp_dir().join(format!("fcvm-host-kernel-build-{}.sh", sha));
-    std::fs::write(&script_path, &script_content).context("writing build script")?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-        .context("setting script permissions")?;
+    let source = install_stored_or_build(
+        &stored,
+        |deb| async move { install_stored_deb(&deb, digests).await },
+        || async {
+            println!("Building host kernel with fcvm patches...");
+            println!("  SHA: {}", sha);
+            println!("  This takes 15-30 minutes...");
+            println!();
 
-    info!(script = %script_path.display(), "generated host kernel build script");
+            let script_path =
+                std::env::temp_dir().join(format!("fcvm-host-kernel-build-{}.sh", sha));
+            std::fs::write(&script_path, &script_content).context("writing build script")?;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .context("setting script permissions")?;
+            info!(script = %script_path.display(), "generated host kernel build script");
 
-    // Stays root by design: this interactive EC2 flow pairs the build with
-    // dpkg -i and update-grub, which require root anyway.
-    let tree = BuildTree::for_build_in(&build_base, None, "host", &sha)?;
-    let expected_pkg_ref = &expected_pkg;
-    let result =
-        run_host_kernel_install(Command::new(&script_path), &tree, |build_dir| async move {
-            let expected_pkg = expected_pkg_ref;
-            // Find the linux-image deb for THIS build (exclude dbg packages).
-            let pattern = format!("{}/{}_*.deb", build_dir.display(), expected_pkg);
-            let debs: Vec<_> = glob::glob(&pattern)
-                .context("globbing for deb files")?
-                .filter_map(|r| r.ok())
-                .filter(|p| !p.to_string_lossy().contains("-dbg"))
-                .collect();
+            // Stays root by design: this interactive EC2 flow pairs the build with
+            // dpkg -i and update-grub, which require root anyway.
+            let tree = BuildTree::for_build_in(&build_base, None, "host", &sha)?;
+            let expected_pkg_ref = &expected_pkg;
+            let stored_ref = &stored;
+            let data_dir_ref = &data_dir;
+            let result = run_host_kernel_install(
+                Command::new(&script_path),
+                &tree,
+                |build_dir| async move {
+                    let expected_pkg = expected_pkg_ref;
+                    // Find the linux-image deb for THIS build (exclude dbg packages).
+                    let pattern = format!("{}/{}_*.deb", build_dir.display(), expected_pkg);
+                    let debs: Vec<_> = glob::glob(&pattern)
+                        .context("globbing for deb files")?
+                        .filter_map(|r| r.ok())
+                        .filter(|p| !p.to_string_lossy().contains("-dbg"))
+                        .collect();
+                    let Some(deb_path) = debs.first() else {
+                        bail!(
+                            "No {} deb found in {} after build",
+                            expected_pkg,
+                            build_dir.display()
+                        );
+                    };
+                    println!("  → Installing {}", deb_path.display());
+                    dpkg_install(deb_path).await?;
 
-            if debs.is_empty() {
-                bail!(
-                    "No {} deb found in {} after build",
-                    expected_pkg,
-                    build_dir.display()
-                );
-            }
+                    // The store is a cache: a failed publish costs the next host a build.
+                    match publish_host_kernel_package(deb_path, stored_ref, data_dir_ref, digests)
+                        .await
+                    {
+                        Ok(()) => println!("  → Stored {}", stored_ref.display()),
+                        Err(e) => {
+                            warn!(error = %format!("{e:#}"), "could not store the host kernel package")
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            let _ = std::fs::remove_file(&script_path);
+            result
+        },
+    )
+    .await?;
 
-            let deb_path = &debs[0];
-            println!("  → Installing {}", deb_path.display());
-
-            // Install deb package
-            let output = Command::new("dpkg")
-                .args(["-i"])
-                .arg(deb_path)
-                .output()
-                .await
-                .context("running dpkg -i")?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                bail!("dpkg -i failed: {}", stderr);
-            }
-
-            // Extract kernel name from deb filename for GRUB config
-            // e.g., linux-image-6.18.3-fcvm-abc123_6.18.3-1_arm64.deb -> 6.18.3-fcvm-abc123
-            let deb_name = deb_path.file_name().unwrap().to_string_lossy();
-            let kernel_name = deb_name
-                .strip_prefix("linux-image-")
-                .and_then(|s| s.split('_').next())
-                .unwrap_or("unknown");
-
-            // Update GRUB with boot args
-            update_grub_config(kernel_name, boot_args).await
-        })
-        .await;
-
-    // Clean up script
-    let _ = std::fs::remove_file(&script_path);
-    result?;
+    update_grub_config(&kernel_name, boot_args).await?;
+    if source == HostKernelSource::Store {
+        println!("  (installed from the store, not built)");
+    }
 
     println!("  ✓ Host kernel installed: {}", expected_pkg);
     println!();
@@ -1781,31 +2397,6 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
 // ============================================================================
 // Profile Firecracker Setup
 // ============================================================================
-
-/// Fetch the short commit identity used by the unpinned Cloud Hypervisor path.
-async fn fetch_remote_commit_hash(repo: &str, branch: &str) -> Result<String> {
-    let url = format!("https://github.com/{}", repo);
-    let output = tokio::process::Command::new("git")
-        .args(["ls-remote", &url, branch])
-        .output()
-        .await
-        .context("running git ls-remote")?;
-
-    if !output.status.success() {
-        bail!(
-            "git ls-remote failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let commit = stdout
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no commit hash in ls-remote output"))?;
-
-    Ok(commit[..12].to_string()) // First 12 chars of commit hash
-}
 
 /// Parse the commit selected for a Firecracker ref.
 ///
@@ -1874,22 +2465,61 @@ fn validate_full_git_commit(commit: &str, source: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a Firecracker build takes from the machine and the config besides its
+/// source. Every field is part of the binary's name.
+#[derive(Clone, Copy)]
+struct FirecrackerBuildEnvironment<'a> {
+    arch: &'a str,
+    libc_tag: &'a str,
+    /// Content hash of the pinned libseccomp archive the build links
+    /// (`super::libseccomp::content_hash`), or empty when the config has no
+    /// `[libseccomp]` section and the build links the host's library. The
+    /// build script compiles the binary's seccomp policy with it.
+    libseccomp: &'a str,
+}
+
+impl<'a> FirecrackerBuildEnvironment<'a> {
+    /// A build on this machine's architecture.
+    fn host(libc_tag: &'a str, libseccomp: &'a str) -> Self {
+        Self {
+            arch: std::env::consts::ARCH,
+            libc_tag,
+            libseccomp,
+        }
+    }
+}
+
+/// The libseccomp identity of `profile`'s Firecracker builds
+/// ([`FirecrackerBuildEnvironment::libseccomp`]). Config loading gives every
+/// profile the `[libseccomp]` pin, so setup and launch compute one value.
+fn profile_libseccomp_identity(profile: &KernelProfile) -> String {
+    profile
+        .firecracker_libseccomp
+        .as_ref()
+        .map(super::libseccomp::content_hash)
+        .unwrap_or_default()
+}
+
 /// Compute SHA for a profile Firecracker binary.
 ///
-/// Repo, ref, full commit, architecture, and libc all affect the executable;
-/// every one is part of the cache identity.
+/// Repo, ref, full commit, architecture, libc, and the libseccomp the build
+/// links all affect the executable; every one is part of the cache identity.
 fn compute_firecracker_sha_for_fields(
     repo: &str,
     branch: &str,
     commit_hash: &str,
-    arch: &str,
-    libc_tag: &str,
+    build: FirecrackerBuildEnvironment<'_>,
 ) -> String {
+    let FirecrackerBuildEnvironment {
+        arch,
+        libc_tag,
+        libseccomp,
+    } = build;
     let mut hasher = Sha256::new();
-    hasher.update(b"fcvm-firecracker-cache-v2\0");
+    hasher.update(b"fcvm-firecracker-cache-v3\0");
     // Length-prefix every field so shifting a byte across a field boundary
     // cannot alias another valid source/build identity.
-    for field in [repo, branch, commit_hash, arch, libc_tag] {
+    for field in [repo, branch, commit_hash, arch, libc_tag, libseccomp] {
         hasher.update((field.len() as u64).to_le_bytes());
         hasher.update(field.as_bytes());
     }
@@ -1903,10 +2533,9 @@ fn profile_firecracker_path_for_build(
     repo: &str,
     branch: &str,
     commit_hash: &str,
-    arch: &str,
-    libc_tag: &str,
+    build: FirecrackerBuildEnvironment<'_>,
 ) -> PathBuf {
-    let sha = compute_firecracker_sha_for_fields(repo, branch, commit_hash, arch, libc_tag);
+    let sha = compute_firecracker_sha_for_fields(repo, branch, commit_hash, build);
     dir.join(format!("firecracker-{profile_name}-{sha}.bin"))
 }
 
@@ -1975,8 +2604,8 @@ const FIRECRACKER_RESOLVE_TTL_ENV: &str = "FCVM_FIRECRACKER_RESOLVE_TTL_SECS";
 /// A previously completed remote resolution of a profile's firecracker binary.
 ///
 /// Persisted under `assets_dir/firecracker/` with a profile plus full
-/// repo/ref/architecture/libc identity so VM launches can reuse it instead of
-/// paying a `git ls-remote` round trip to GitHub. Independent build
+/// repo/ref/architecture/libc/libseccomp identity so VM launches can reuse it
+/// instead of paying a `git ls-remote` round trip to GitHub. Independent build
 /// environments never overwrite one another's record.
 ///
 /// Concurrency: written with a unique temp file + atomic rename, never a lock —
@@ -2001,10 +2630,14 @@ fn firecracker_cache_dir() -> PathBuf {
     paths::assets_dir().join("firecracker")
 }
 
-fn firecracker_resolution_identity(repo: &str, branch: &str, arch: &str, libc_tag: &str) -> String {
+fn firecracker_resolution_identity(
+    repo: &str,
+    branch: &str,
+    build: FirecrackerBuildEnvironment<'_>,
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"fcvm-firecracker-resolution-v1\0");
-    for field in [repo, branch, arch, libc_tag] {
+    hasher.update(b"fcvm-firecracker-resolution-v2\0");
+    for field in [repo, branch, build.arch, build.libc_tag, build.libseccomp] {
         hasher.update((field.len() as u64).to_le_bytes());
         hasher.update(field.as_bytes());
     }
@@ -2023,8 +2656,7 @@ fn firecracker_resolution_path(
         profile_name,
         repo,
         branch,
-        std::env::consts::ARCH,
-        &libc_version_tag(),
+        FirecrackerBuildEnvironment::host(&libc_version_tag(), ""),
     )
 }
 
@@ -2033,10 +2665,9 @@ fn firecracker_resolution_path_for_build(
     profile_name: &str,
     repo: &str,
     branch: &str,
-    arch: &str,
-    libc_tag: &str,
+    build: FirecrackerBuildEnvironment<'_>,
 ) -> PathBuf {
-    let identity = firecracker_resolution_identity(repo, branch, arch, libc_tag);
+    let identity = firecracker_resolution_identity(repo, branch, build);
     dir.join(format!("{profile_name}-{identity}.resolved.json"))
 }
 
@@ -2069,11 +2700,9 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Return the cached resolution for `profile_name` if it is usable right now:
-/// same repo/branch, within the TTL, and pointing at a binary that still exists.
-///
-/// Any parse/IO problem is a miss (the caller re-resolves), never an error —
-/// a corrupt cache must not be able to block a VM launch.
+/// [`fresh_cached_firecracker_resolution_in_for_build`] for a build on this host
+/// with no libseccomp pin.
+#[cfg(test)]
 fn fresh_cached_firecracker_resolution_in(
     dir: &Path,
     profile_name: &str,
@@ -2087,25 +2716,28 @@ fn fresh_cached_firecracker_resolution_in(
         repo,
         branch,
         ttl_secs,
-        std::env::consts::ARCH,
-        &libc_version_tag(),
+        FirecrackerBuildEnvironment::host(&libc_version_tag(), ""),
     )
 }
 
+/// Return the cached resolution for `profile_name` if it is usable right now:
+/// same repo/branch and build environment, within the TTL, and pointing at a
+/// binary that still exists.
+///
+/// Any parse/IO problem is a miss (the caller re-resolves), never an error:
+/// a corrupt cache must not be able to block a VM launch.
 fn fresh_cached_firecracker_resolution_in_for_build(
     dir: &Path,
     profile_name: &str,
     repo: &str,
     branch: &str,
     ttl_secs: u64,
-    arch: &str,
-    libc_tag: &str,
+    build: FirecrackerBuildEnvironment<'_>,
 ) -> Option<PathBuf> {
     if ttl_secs == 0 {
         return None;
     }
-    let path =
-        firecracker_resolution_path_for_build(dir, profile_name, repo, branch, arch, libc_tag);
+    let path = firecracker_resolution_path_for_build(dir, profile_name, repo, branch, build);
     let raw = std::fs::read_to_string(&path).ok()?;
     let entry: FirecrackerResolution = match serde_json::from_str(&raw) {
         Ok(e) => e,
@@ -2131,8 +2763,7 @@ fn fresh_cached_firecracker_resolution_in_for_build(
         repo,
         branch,
         &entry.commit_hash,
-        arch,
-        libc_tag,
+        build,
     );
     if entry.resolved_path != expected_path {
         warn!(
@@ -2163,12 +2794,9 @@ fn fresh_cached_firecracker_resolution_in_for_build(
     Some(entry.resolved_path)
 }
 
-/// Persist a completed remote resolution so later launches can skip the network.
-///
-/// Written atomically (unique temp + rename) because several fcvm processes may
-/// resolve the same profile concurrently; readers then always see a whole file.
-/// Only called with a `resolved_path` that exists, so the cache never advertises
-/// a binary that was never built.
+/// [`record_firecracker_resolution_in_for_build`] for a build on this host with
+/// no libseccomp pin.
+#[cfg(test)]
 fn record_firecracker_resolution_in(
     dir: &Path,
     profile_name: &str,
@@ -2184,19 +2812,16 @@ fn record_firecracker_resolution_in(
         branch,
         commit_hash,
         resolved_path,
-        FirecrackerBuildEnvironment {
-            arch: std::env::consts::ARCH,
-            libc_tag: &libc_version_tag(),
-        },
+        FirecrackerBuildEnvironment::host(&libc_version_tag(), ""),
     );
 }
 
-#[derive(Clone, Copy)]
-struct FirecrackerBuildEnvironment<'a> {
-    arch: &'a str,
-    libc_tag: &'a str,
-}
-
+/// Persist a completed remote resolution so later launches can skip the network.
+///
+/// Written atomically (unique temp + rename) because several fcvm processes may
+/// resolve the same profile concurrently; readers then always see a whole file.
+/// Only called with a `resolved_path` that exists, so the cache never advertises
+/// a binary that was never built.
 fn record_firecracker_resolution_in_for_build(
     dir: &Path,
     profile_name: &str,
@@ -2213,14 +2838,7 @@ fn record_firecracker_resolution_in_for_build(
         resolved_path: resolved_path.to_path_buf(),
         resolved_at_secs: unix_now_secs(),
     };
-    let final_path = firecracker_resolution_path_for_build(
-        dir,
-        profile_name,
-        repo,
-        branch,
-        build.arch,
-        build.libc_tag,
-    );
+    let final_path = firecracker_resolution_path_for_build(dir, profile_name, repo, branch, build);
     if let Err(e) = write_json_atomic(&final_path, &entry) {
         // Non-fatal: the next launch just pays the ls-remote again.
         warn!(
@@ -2238,21 +2856,23 @@ fn record_firecracker_resolution_in_for_build(
     );
 }
 
-/// [`record_firecracker_resolution_in`] against the real assets dir.
+/// [`record_firecracker_resolution_in_for_build`] against the real assets dir.
 fn record_firecracker_resolution(
     profile_name: &str,
     repo: &str,
     branch: &str,
     commit_hash: &str,
     resolved_path: &Path,
+    build: FirecrackerBuildEnvironment<'_>,
 ) {
-    record_firecracker_resolution_in(
+    record_firecracker_resolution_in_for_build(
         &firecracker_cache_dir(),
         profile_name,
         repo,
         branch,
         commit_hash,
         resolved_path,
+        build,
     );
 }
 
@@ -2265,7 +2885,7 @@ fn write_json_atomic<T: serde::Serialize>(final_path: &Path, value: &T) -> Resul
     let dir = final_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         final_path
@@ -2433,6 +3053,9 @@ async fn get_profile_firecracker_path_in(
         None => return Ok(None),
     };
     let branch = profile.firecracker_branch.as_deref().unwrap_or("main");
+    let libc_tag = libc_version_tag();
+    let libseccomp = profile_libseccomp_identity(profile);
+    let build = FirecrackerBuildEnvironment::host(&libc_tag, &libseccomp);
 
     // An immutable pin makes the launch path fully offline and forbids falling
     // back to a different cached build. `fcvm setup` fetched this exact commit
@@ -2445,20 +3068,20 @@ async fn get_profile_firecracker_path_in(
             repo,
             branch,
             commit_hash,
-            std::env::consts::ARCH,
-            &libc_version_tag(),
+            build,
         );
         return Ok(Some(resolved));
     }
 
     // Fast path: reuse the last remote resolution and skip the network entirely.
     let ttl_secs = firecracker_resolve_ttl_secs();
-    if let Some(cached) = fresh_cached_firecracker_resolution_in(
+    if let Some(cached) = fresh_cached_firecracker_resolution_in_for_build(
         firecracker_dir,
         profile_name,
         repo,
         branch,
         ttl_secs,
+        build,
     ) {
         return Ok(Some(cached));
     }
@@ -2472,20 +3095,20 @@ async fn get_profile_firecracker_path_in(
                 repo,
                 branch,
                 &commit_hash,
-                std::env::consts::ARCH,
-                &libc_version_tag(),
+                build,
             );
             // Only cache resolutions that name a binary that actually exists, so
             // a not-yet-built profile keeps re-resolving (and keeps failing loudly
             // in get_firecracker_for_profile) instead of caching a dead path.
             if resolved.exists() {
-                record_firecracker_resolution_in(
+                record_firecracker_resolution_in_for_build(
                     firecracker_dir,
                     profile_name,
                     repo,
                     branch,
                     &commit_hash,
                     &resolved,
+                    build,
                 );
             }
             Ok(Some(resolved))
@@ -2495,8 +3118,7 @@ async fn get_profile_firecracker_path_in(
             profile_name,
             repo,
             branch,
-            std::env::consts::ARCH,
-            &libc_version_tag(),
+            build,
         )? {
             Some(cached) => {
                 warn!(
@@ -2522,8 +3144,7 @@ fn offline_cached_firecracker_resolution_in(
     profile_name: &str,
     repo: &str,
     branch: &str,
-    arch: &str,
-    libc_tag: &str,
+    build: FirecrackerBuildEnvironment<'_>,
 ) -> Result<Option<PathBuf>> {
     Ok(fresh_cached_firecracker_resolution_in_for_build(
         firecracker_dir,
@@ -2531,15 +3152,14 @@ fn offline_cached_firecracker_resolution_in(
         repo,
         branch,
         u64::MAX,
-        arch,
-        libc_tag,
+        build,
     ))
 }
 
 /// Get the firecracker binary path for a kernel profile.
 ///
-/// Returns the custom firecracker from the profile if configured (firecracker_repo),
-/// otherwise falls back to the system firecracker via which.
+/// Returns the Firecracker the profile configures (firecracker_repo), and an
+/// error when it configures none: PATH is never searched.
 ///
 /// This is the canonical way to get the firecracker path for a profile.
 pub async fn get_firecracker_for_profile(
@@ -2558,8 +3178,7 @@ pub async fn get_firecracker_for_profile(
         return Ok(custom_fc);
     }
 
-    // Fall back to system firecracker
-    which::which("firecracker").context("firecracker not found in PATH")
+    bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
 }
 
 /// Resolve a profile's explicitly configured Firecracker, if it has one.
@@ -2648,19 +3267,22 @@ enum FirecrackerSetupStep {
 /// resolving the branch. Without a pin, `remote_commit` (the `git ls-remote`
 /// of the branch, passed in so tests can count the calls) picks the commit,
 /// and when the remote cannot be reached the branch's recorded binary is kept.
+/// `libseccomp` is the build's libseccomp identity
+/// ([`FirecrackerBuildEnvironment::libseccomp`]).
 async fn plan_firecracker_setup<Fut>(
     firecracker_dir: &Path,
     profile_name: &str,
     repo: &str,
     branch: &str,
     pinned_commit: Option<&str>,
+    libseccomp: &str,
     remote_commit: impl FnOnce() -> Fut,
 ) -> Result<FirecrackerSetupStep>
 where
     Fut: std::future::Future<Output = Result<String>>,
 {
-    let arch = std::env::consts::ARCH;
     let libc_tag = libc_version_tag();
+    let build = FirecrackerBuildEnvironment::host(&libc_tag, libseccomp);
     let (commit, source) = match pinned_commit {
         // A pin names its binary on its own, so a built one is kept and a
         // missing one is built without asking where the branch points.
@@ -2676,8 +3298,7 @@ where
                     profile_name,
                     repo,
                     branch,
-                    arch,
-                    &libc_tag,
+                    build,
                 )
             })? {
                 RemoteResolutionOutcome::Resolved(commit) => (commit, FirecrackerSource::BranchTip),
@@ -2693,8 +3314,7 @@ where
         repo,
         branch,
         &commit,
-        arch,
-        &libc_tag,
+        build,
     );
     let record_resolution = source == FirecrackerSource::BranchTip;
     Ok(if path.exists() {
@@ -2798,10 +3418,241 @@ async fn checkout_firecracker_source(
     verify_firecracker_checkout_commit(commit, String::from_utf8_lossy(&checkout.stdout).trim())
 }
 
+/// Where Firecracker's seccompiler tells rustc to look for libseccomp, ahead of every other
+/// directory (`cargo::rustc-link-search` in its build script).
+const SECCOMPILER_LINK_SEARCH: &str = "/usr/local/lib";
+
+/// A libseccomp in `dir`, which a link that searches `dir` first would take.
+fn libseccomp_in(dir: &Path) -> Option<PathBuf> {
+    ["libseccomp.so", "libseccomp.a"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.exists())
+}
+
+/// Why the search path fcvm adds to `build.rustflags` would not reach the libseccomp link of
+/// the Firecracker checked out in `build_dir`, from its cargo configuration, if it would not:
+/// - it sets rustc flags for a target (`[target.*] rustflags`), and cargo then takes those
+///   in place of `build.rustflags`;
+/// - it names a build target. With a target, cargo keeps `build.rustflags` from build
+///   scripts, and the libseccomp link is in one.
+///
+/// `build.rustflags` of its own is no conflict: cargo joins that array with the one fcvm
+/// passes (the v1.17.0-based pins set `-Ccodegen-units=1` there).
+fn checkout_config_conflict(build_dir: &Path) -> Result<Option<&'static str>> {
+    for name in [".cargo/config.toml", ".cargo/config"] {
+        let path = build_dir.join(name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let config: toml::Value =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let target_flags = config
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|targets| targets.values().any(|t| t.get("rustflags").is_some()));
+        if target_flags {
+            return Ok(Some(
+                "sets rustc flags for a target, which cargo takes in place of build.rustflags",
+            ));
+        }
+        if config
+            .get("build")
+            .and_then(|build| build.get("target"))
+            .is_some()
+        {
+            return Ok(Some(
+                "names a build target, and with one cargo keeps build.rustflags from build \
+                 scripts",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// What cargo reads rustc flags from in the environment, each in place of `build.rustflags`,
+/// and the variable that names a build target.
+const CARGO_ENV_OVERRIDES: [&str; 4] = [
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_TARGET",
+];
+
+/// The name a dynamically linked program records for libseccomp (`DT_NEEDED`), whatever its
+/// version suffix.
+const SHARED_LIBSECCOMP: &[u8] = b"libseccomp.so";
+
+/// Checks, after a Firecracker build with a libseccomp pin, that the build script cargo
+/// reports for the `firecracker` package linked libseccomp statically, which is how the
+/// pinned archive is linked: its store entry holds no shared library.
+///
+/// The build script is the program that compiles the seccomp policy into the binary. If
+/// the search path fcvm passes ever stops reaching its link (cargo given a target, a
+/// change in how cargo passes flags to build scripts), the link takes the host's shared
+/// library, and succeeds wherever that library is new enough. The binary would then be
+/// named for a libseccomp it was not built against. A build script that names a shared
+/// libseccomp, or no build script to look at, fails the build.
+///
+/// Where the script is comes from cargo's own messages, not from its build directory's
+/// layout, which Cargo 1.100 changed (`crate::cargo_layout`).
+fn verify_build_script_links_libseccomp_statically(
+    built: &crate::cargo_layout::Artifacts,
+) -> Result<()> {
+    let scripts = built.build_scripts("firecracker");
+    if scripts.is_empty() {
+        bail!(
+            "cargo reported no build script for the firecracker package, so which \
+             libseccomp the build linked cannot be checked"
+        );
+    }
+    for script in scripts {
+        let bytes =
+            std::fs::read(script).with_context(|| format!("reading {}", script.display()))?;
+        if bytes
+            .windows(SHARED_LIBSECCOMP.len())
+            .any(|window| window == SHARED_LIBSECCOMP)
+        {
+            bail!(
+                "{} is linked against a shared libseccomp, so the Firecracker build did not \
+                 link the pinned archive: the library search path fcvm passes did not reach \
+                 the build script's link",
+                script.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The cargo command that builds Firecracker in the checkout `build_dir`.
+///
+/// Firecracker's seccompiler links libseccomp (`-lseccomp`) into the build
+/// script that compiles the binary's seccomp policy. With a `[libseccomp]` pin
+/// the link takes fcvm's static archive: its directory is given to rustc as a
+/// library search path, `-L native=<dir>`, which the linker searches before any
+/// directory of its own. It is passed as `--config build.rustflags=[...]`,
+/// which cargo joins with the `build.rustflags` of the checkout's own
+/// configuration, so the checkout's flags stay.
+///
+/// `LIBRARY_PATH` does not do this. gcc searches an entry `DIR` of it as
+/// `DIR/<multiarch>/<version>/`, `DIR/<multiarch>/` and `DIR/../lib/` ahead of
+/// the system directories, and `DIR/` itself only after them
+/// (`LIBRARY_PATH=/x cc -print-search-dirs`), so on a host with libseccomp-dev
+/// installed the system's `libseccomp.so` was linked and the build ended in
+/// `undefined reference to seccomp_export_bpf_mem`.
+///
+/// With a pin the build's rustc flags come from configuration alone:
+/// `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and `CARGO_BUILD_RUSTFLAGS` of this
+/// process are not passed on, because cargo takes any of them in place of
+/// `build.rustflags`, and neither is `CARGO_BUILD_TARGET`. Three cases are
+/// refused before cargo runs, each of which would link another library than the
+/// one the binary is named for:
+/// - the pin's archive is not in `libseccomp_store` (the error names `fcvm setup`);
+/// - `seccompiler_search` holds a libseccomp, which the link would take first;
+/// - the checkout's cargo configuration keeps `build.rustflags` from the link
+///   (`checkout_config_conflict`).
+///
+/// After the build, `verify_build_script_links_libseccomp_statically` checks what
+/// the build script linked.
+fn firecracker_build_command(
+    cargo: &Path,
+    build_dir: &Path,
+    libseccomp: Option<&super::libseccomp::LibseccompConfig>,
+    libseccomp_store: &Path,
+    seccompiler_search: &Path,
+) -> Result<Command> {
+    fork_build_command(
+        cargo,
+        build_dir,
+        &["-p", "firecracker"],
+        libseccomp,
+        libseccomp_store,
+        seccompiler_search,
+    )
+}
+
+/// The `seccompiler-bin` build of the same checkout, for the confined filters
+/// ([`ensure_confined_seccomp`]). It links libseccomp as the Firecracker build does, so it
+/// takes the same search path and the same refusals ([`firecracker_build_command`]): built
+/// against a host libseccomp older than 2.6 its link ends in
+/// `undefined reference to seccomp_export_bpf_mem`.
+fn seccompiler_build_command(
+    cargo: &Path,
+    build_dir: &Path,
+    libseccomp: Option<&super::libseccomp::LibseccompConfig>,
+    libseccomp_store: &Path,
+    seccompiler_search: &Path,
+) -> Result<Command> {
+    fork_build_command(
+        cargo,
+        build_dir,
+        &["-p", "seccompiler", "--bin", "seccompiler-bin"],
+        libseccomp,
+        libseccomp_store,
+        seccompiler_search,
+    )
+}
+
+/// `cargo build --release <what>` in a checkout of the Firecracker fork, linking the pinned
+/// libseccomp when there is one ([`firecracker_build_command`] says how and what is refused).
+fn fork_build_command(
+    cargo: &Path,
+    build_dir: &Path,
+    what: &[&str],
+    libseccomp: Option<&super::libseccomp::LibseccompConfig>,
+    libseccomp_store: &Path,
+    seccompiler_search: &Path,
+) -> Result<Command> {
+    let mut command = Command::new(cargo);
+    command
+        .args(["build", "--release"])
+        .args(what)
+        .current_dir(build_dir);
+    if let Some(config) = libseccomp {
+        let dir = super::libseccomp::libseccomp_dir_in(libseccomp_store, config)
+            .context("the firecracker build links the pinned libseccomp")?;
+        let dir = dir
+            .to_str()
+            .with_context(|| format!("the libseccomp store path {} is not UTF-8", dir.display()))?;
+        if let Some(other) = libseccomp_in(seccompiler_search) {
+            bail!(
+                "{} would be linked into the Firecracker build in place of the pinned \
+                 libseccomp {}: Firecracker's build searches {} first. Remove it, or drop \
+                 the [libseccomp] section to build against the host's library",
+                other.display(),
+                config.version,
+                seccompiler_search.display()
+            );
+        }
+        if let Some(conflict) = checkout_config_conflict(build_dir)? {
+            bail!(
+                "the Firecracker checkout's cargo configuration {conflict}, so the build \
+                 would not link the pinned libseccomp: change how firecracker_build_command \
+                 passes its search path"
+            );
+        }
+        // A JSON array of strings is also a TOML array of basic strings: the escapes
+        // serde_json writes (\", \\, \n and the like, \uXXXX) are TOML's too.
+        let flags = serde_json::to_string(&["-L".to_string(), format!("native={dir}")])
+            .context("encoding the libseccomp search path")?;
+        command
+            .arg("--config")
+            .arg(format!("build.rustflags={flags}"));
+        for name in CARGO_ENV_OVERRIDES {
+            command.env_remove(name);
+        }
+    }
+    Ok(command)
+}
+
 /// Ensure the firecracker binary for a kernel profile exists.
 ///
 /// Uses content-addressed naming: firecracker-{profile}-{sha}.bin, where SHA
-/// covers repo + ref + full commit + architecture + libc.
+/// covers repo + ref + full commit + architecture + libc + the pinned
+/// libseccomp. A build links that libseccomp, which is built first when the
+/// store does not hold it (`super::libseccomp`).
 ///
 /// With a configured commit pin, a built binary for it is kept without
 /// contacting the remote. Otherwise setup fetches the pinned commit by its hash,
@@ -2814,9 +3665,307 @@ async fn checkout_firecracker_source(
 /// That is what makes an updated fork take effect for VM launches immediately
 /// rather than after the cache TTL. `fcvm setup` is the sanctioned way to pick
 /// up a new firecracker build.
+/// [`ensure_confined_seccomp`], with a failure logged instead of returned: the filters
+/// serve only `--confine`, whose start refuses to run without them, so a setup that cannot
+/// build them (no network for the source) still sets up everything else.
+async fn ensure_confined_seccomp_or_warn(
+    firecracker: &Path,
+    repo: &str,
+    branch: &str,
+    commit: &str,
+    source: FirecrackerSource,
+    libseccomp: Option<&super::libseccomp::LibseccompConfig>,
+) {
+    if let Err(error) =
+        ensure_confined_seccomp(firecracker, repo, branch, commit, source, libseccomp).await
+    {
+        warn!(
+            firecracker = %firecracker.display(),
+            error = %format!("{error:#}"),
+            "the confined seccomp filters were not built; --confine will refuse to start"
+        );
+    }
+}
+
+/// Compile the confined seccomp policy ([`crate::confine::seccomp_policy`]) in every mode
+/// for the Firecracker at `firecracker`, with a `seccompiler-bin` built once from the same
+/// commit. Both are content-addressed beside the binary.
+///
+/// Only for a build of the commit the policy was derived from
+/// ([`crate::confine::policy_is_for`]). A Firecracker of another commit (the GPU, phone and
+/// nested profiles) gets no filter, and a confined launch refuses a binary without one, so
+/// such a build cannot run under a policy its syscalls were never checked against.
+async fn ensure_confined_seccomp(
+    firecracker: &Path,
+    repo: &str,
+    branch: &str,
+    commit: &str,
+    source: FirecrackerSource,
+    libseccomp: Option<&super::libseccomp::LibseccompConfig>,
+) -> Result<()> {
+    use crate::confine::{filter_path, seccompiler_path, SeccompMode, SECCOMP_ARCH};
+    if !crate::confine::policy_is_for(commit) {
+        debug!(
+            firecracker = %firecracker.display(),
+            commit,
+            "no confined seccomp filter for a Firecracker of another commit than the policy's"
+        );
+        return Ok(());
+    }
+    // A filter is rebuilt when it is absent and also when it is not the bytes whose digest
+    // was recorded for it: a file that merely exists is not taken as the filter.
+    let missing: Vec<(SeccompMode, PathBuf)> = SeccompMode::ALL
+        .iter()
+        .filter(|mode| crate::confine::verified_filter_bytes(firecracker, **mode).is_err())
+        .map(|mode| (*mode, filter_path(firecracker, *mode)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let compiler = seccompiler_path(firecracker);
+    let mut lock_path = compiler.clone().into_os_string();
+    lock_path.push(".lock");
+    let flock = super::lock_store_dir(Path::new(&lock_path), "seccompiler build").await?;
+    let result = async {
+        if !compiler.exists() {
+            let cargo = cargo_program()?;
+            // The compiler links libseccomp as Firecracker does. A Firecracker that was
+            // already built leaves this the first build to need the pinned one.
+            super::libseccomp::ensure_libseccomp(libseccomp)
+                .await
+                .context("setting up libseccomp for the seccompiler-bin build")?;
+            let build_dir = firecracker_build_dir(&compiler, uuid::Uuid::new_v4());
+            let url = format!("https://github.com/{repo}");
+            install_seccompiler(
+                &compiler,
+                &build_dir,
+                |dir| async move {
+                    checkout_firecracker_source(&url, branch, commit, source, &dir).await
+                },
+                |dir| async move {
+                    let mut build = seccompiler_build_command(
+                        &cargo,
+                        &dir,
+                        libseccomp,
+                        &super::libseccomp::store_dir(),
+                        Path::new(SECCOMPILER_LINK_SEARCH),
+                    )?;
+                    super::run_build_as_sudo_invoker(&mut build);
+                    let built = crate::cargo_layout::build(&mut build).await?;
+                    Ok(built
+                        .executable("seccompiler", "seccompiler-bin")?
+                        .to_path_buf())
+                },
+            )
+            .await?;
+        }
+        // A confined launch refuses a filter in a directory its group or every user can
+        // write (confine::verified_filter_bytes): the directory of this Firecracker loses
+        // those bits here. A sticky directory is left as it is, and accepted.
+        if let Some(store) = firecracker.parent() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = tokio::fs::metadata(store)
+                .await
+                .with_context(|| format!("reading the mode of {}", store.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                tokio::fs::set_permissions(store, std::fs::Permissions::from_mode(mode & !0o022))
+                    .await
+                    .with_context(|| {
+                        format!("making {} writable by its owner only", store.display())
+                    })?;
+                info!(
+                    path = %store.display(),
+                    was = %format!("{:o}", mode & 0o7777),
+                    "the Firecracker directory is now writable by its owner only"
+                );
+            }
+        }
+        let store_mode = || {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::Permissions::from_mode(crate::confine::STORE_FILE_MODE)
+        };
+        for (mode, path) in &missing {
+            let nonce = uuid::Uuid::new_v4();
+            let policy = firecracker_install_temp_path(path, nonce).with_extension("json");
+            let temp = firecracker_install_temp_path(path, nonce);
+            let digest_path = crate::confine::filter_digest_path(path);
+            let digest_temp = firecracker_install_temp_path(&digest_path, nonce);
+            tokio::fs::write(&policy, crate::confine::seccomp_policy(*mode))
+                .await
+                .context("writing the confined seccomp policy")?;
+            // Under `sudo fcvm setup` the compiler, a binary in a store its invoker can
+            // write, runs as that invoker and not as root: it is given the policy and an
+            // empty output file it owns, and fcvm reads the result back.
+            let staged = async {
+                tokio::fs::write(&temp, b"")
+                    .await
+                    .context("creating the confined seccomp filter's staging file")?;
+                super::give_store_entry_to_invoker(&temp);
+                let mut compile = Command::new(&compiler);
+                compile
+                    .arg("--input-file")
+                    .arg(&policy)
+                    .args(["--target-arch", SECCOMP_ARCH])
+                    .arg("--output-file")
+                    .arg(&temp);
+                super::run_build_as_sudo_invoker(&mut compile);
+                let status = compile.status().await.context("running seccompiler-bin")?;
+                let compiled = tokio::fs::read(&temp)
+                    .await
+                    .context("reading the compiled seccomp filter")?;
+                anyhow::ensure!(
+                    status.success() && !compiled.is_empty(),
+                    "seccompiler-bin rejected the confined policy"
+                );
+                // The filter, then the record of its digest, each writable by its owner
+                // only, whatever the umask. A crash between the two leaves a filter whose
+                // record does not match: the launch refuses it and the next setup rebuilds
+                // it.
+                tokio::fs::set_permissions(&temp, store_mode())
+                    .await
+                    .context("setting the confined seccomp filter's mode")?;
+                super::publish_store_entry(&temp, path, "confined seccomp filter").await?;
+                tokio::fs::write(
+                    &digest_temp,
+                    format!("{}\n", crate::confine::filter_bytes_digest(&compiled)),
+                )
+                .await
+                .context("writing the confined seccomp filter's digest")?;
+                tokio::fs::set_permissions(&digest_temp, store_mode())
+                    .await
+                    .context("setting the mode of the confined seccomp filter's digest")?;
+                super::publish_store_entry(
+                    &digest_temp,
+                    &digest_path,
+                    "confined seccomp filter digest",
+                )
+                .await
+            }
+            .await;
+            // Nothing staged outlives a failure.
+            let _ = tokio::fs::remove_file(&policy).await;
+            if staged.is_err() {
+                let _ = tokio::fs::remove_file(&temp).await;
+                let _ = tokio::fs::remove_file(&digest_temp).await;
+            }
+            staged?;
+            info!(path = %path.display(), "confined seccomp filter installed");
+        }
+        Ok(())
+    }
+    .await;
+    flock.unlock().map_err(|(_, err)| err)?;
+    result
+}
+
+/// How long a recorded `seccompiler-bin` build failure keeps setup from building again.
+const SECCOMPILER_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Where a failed build of the `seccompiler-bin` at `compiler` is recorded.
+fn seccompiler_failure_path(compiler: &Path) -> PathBuf {
+    let mut path = compiler.as_os_str().to_owned();
+    path.push(".build-failed");
+    path.into()
+}
+
+/// Build `seccompiler-bin` in `build_dir` and install it at `compiler`: `checkout` fetches
+/// the Firecracker source into the directory and `compile` builds there and returns the
+/// binary.
+///
+/// The directory is removed however this ends: a failed build used to leave its checkout
+/// in /tmp, one per `fcvm setup`. A failed compile is recorded beside the compiler's path
+/// and not tried again for [`SECCOMPILER_RETRY_AFTER`], or until the record is removed:
+/// setup runs this for every Firecracker of the policy's commit whose filters are missing,
+/// on hosts that never confine a VMM too, and a build that fails for the host's own
+/// reasons (no libseccomp headers) fails the same way each time. A failed checkout is not
+/// recorded: it leaves nothing and the network can be back at the next setup.
+async fn install_seccompiler<Checkout, CheckoutFuture, Compile, CompileFuture>(
+    compiler: &Path,
+    build_dir: &Path,
+    checkout: Checkout,
+    compile: Compile,
+) -> Result<()>
+where
+    Checkout: FnOnce(PathBuf) -> CheckoutFuture,
+    CheckoutFuture: std::future::Future<Output = Result<()>>,
+    Compile: FnOnce(PathBuf) -> CompileFuture,
+    CompileFuture: std::future::Future<Output = Result<PathBuf>>,
+{
+    let failure = seccompiler_failure_path(compiler);
+    if let Ok(recorded) = tokio::fs::read_to_string(&failure).await {
+        // A record whose age cannot be read counts as fresh.
+        let age = tokio::fs::metadata(&failure)
+            .await
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .unwrap_or_default();
+        if age < SECCOMPILER_RETRY_AFTER {
+            bail!(
+                "the seccompiler-bin build for this Firecracker failed {} minutes ago and is \
+                 not tried again for {} hours ({}). A confined start is refused until it is \
+                 built: fix the cause, remove {} and run fcvm setup",
+                age.as_secs() / 60,
+                SECCOMPILER_RETRY_AFTER.as_secs() / 3600,
+                recorded.trim(),
+                failure.display()
+            );
+        }
+        let _ = tokio::fs::remove_file(&failure).await;
+    }
+    let temp = firecracker_install_temp_path(compiler, uuid::Uuid::new_v4());
+    let mut compile_failed = false;
+    let installed = async {
+        checkout(build_dir.to_owned())
+            .await
+            .context("fetching the Firecracker source for seccompiler-bin")?;
+        let built = match compile(build_dir.to_owned()).await {
+            Ok(built) => built,
+            Err(error) => {
+                compile_failed = true;
+                return Err(error.context("the seccompiler-bin build failed"));
+            }
+        };
+        tokio::fs::copy(&built, &temp)
+            .await
+            .context("installing seccompiler-bin")?;
+        super::publish_store_entry(&temp, compiler, "seccompiler-bin").await
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(build_dir).await;
+    if let Err(error) = &installed {
+        let _ = tokio::fs::remove_file(&temp).await;
+        if compile_failed {
+            match tokio::fs::write(&failure, format!("{error:#}\n")).await {
+                Ok(()) => super::give_store_entry_to_invoker(&failure),
+                Err(write) => warn!(
+                    path = %failure.display(),
+                    error = %write,
+                    "could not record the failed seccompiler-bin build; the next fcvm setup \
+                     tries it again"
+                ),
+            }
+        }
+    }
+    installed
+}
+
 pub async fn ensure_profile_firecracker(
     profile: &KernelProfile,
     profile_name: &str,
+) -> Result<Option<PathBuf>> {
+    ensure_profile_firecracker_from(profile, profile_name, true).await
+}
+
+/// [`ensure_profile_firecracker`], taking a published build recorded in `[vmm_artifacts]`
+/// when `published` is true, and always building from source when it is false (the build
+/// `vmm.yml` publishes must not be a download of an earlier publish).
+pub async fn ensure_profile_firecracker_from(
+    profile: &KernelProfile,
+    profile_name: &str,
+    published: bool,
 ) -> Result<Option<PathBuf>> {
     // Check if profile needs custom firecracker
     let repo = match profile.firecracker_repo.as_deref() {
@@ -2837,12 +3986,16 @@ pub async fn ensure_profile_firecracker(
     // already on disk (all 764 unit tests had passed; `git ls-remote` then
     // could not reach GitHub).
     let firecracker_dir = paths::assets_dir().join("firecracker");
+    let libc_tag = libc_version_tag();
+    let libseccomp_identity = profile_libseccomp_identity(profile);
+    let build = FirecrackerBuildEnvironment::host(&libc_tag, &libseccomp_identity);
     let step = plan_firecracker_setup(
         &firecracker_dir,
         profile_name,
         repo,
         branch,
         profile.firecracker_commit.as_deref(),
+        &libseccomp_identity,
         || fetch_remote_firecracker_commit(repo, branch),
     )
     .await?;
@@ -2859,8 +4012,22 @@ pub async fn ensure_profile_firecracker(
                 "firecracker binary exists"
             );
             if record_resolution {
-                record_firecracker_resolution(profile_name, repo, branch, &commit, &path);
+                record_firecracker_resolution(profile_name, repo, branch, &commit, &path, build);
             }
+            let source = if profile.firecracker_commit.is_some() {
+                FirecrackerSource::Pin
+            } else {
+                FirecrackerSource::BranchTip
+            };
+            ensure_confined_seccomp_or_warn(
+                &path,
+                repo,
+                branch,
+                &commit,
+                source,
+                profile.firecracker_libseccomp.as_ref(),
+            )
+            .await;
             return Ok(Some(path));
         }
         FirecrackerSetupStep::ReuseCached { path, error } => {
@@ -2870,6 +4037,8 @@ pub async fn ensure_profile_firecracker(
                 path = %path.display(),
                 "could not query remote firecracker commit; keeping the cached binary"
             );
+            // No filter work here: the commit this cached binary was built from is the
+            // thing that could not be read, and the filter is only for the policy's commit.
             return Ok(Some(path));
         }
         FirecrackerSetupStep::Build {
@@ -2880,9 +4049,75 @@ pub async fn ensure_profile_firecracker(
         } => (commit, path, source, record_resolution),
     };
 
+    // A published build of exactly this binary (same name, so same pin, architecture,
+    // libc and libseccomp), checked against its recorded digest, instead of the build.
+    let libseccomp = profile.firecracker_libseccomp.as_ref();
+    let bin_name = bin_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if published && profile.vmm_artifacts.find(&bin_name).is_some() {
+        let mut lock_path = bin_path.clone().into_os_string();
+        lock_path.push(".lock");
+        let flock = super::lock_store_dir(Path::new(&lock_path), "firecracker install").await?;
+        let installed = if bin_path.exists() {
+            Ok(true)
+        } else {
+            super::vmm_artifacts::install(
+                &profile.vmm_artifacts,
+                &bin_path,
+                super::ARCHIVE_RETRY_DELAY,
+                |_| Ok(()),
+            )
+            .await
+        };
+        flock.unlock().map_err(|(_, err)| err)?;
+        match installed {
+            Ok(true) => {
+                println!(
+                    "  ✓ Firecracker ready (published build, SHA-256 checked): {}",
+                    bin_path.display()
+                );
+                if record_resolution {
+                    record_firecracker_resolution(
+                        profile_name,
+                        repo,
+                        branch,
+                        &commit_hash,
+                        &bin_path,
+                        build,
+                    );
+                }
+                ensure_confined_seccomp_or_warn(
+                    &bin_path,
+                    repo,
+                    branch,
+                    &commit_hash,
+                    source,
+                    libseccomp,
+                )
+                .await;
+                return Ok(Some(bin_path));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn!(name = %bin_name, error = %format!("{error:#}"), "the published firecracker build was not installed; building it");
+                println!("  → The published build of {bin_name} was not installed ({error:#}); building it");
+            }
+        }
+    }
+
     // Resolve the build toolchain before creating anything: a missing cargo
     // must not cost a network clone or leave a fresh dir/lock behind.
     let cargo = cargo_program()?;
+
+    // The libseccomp the build links, built here when `fcvm setup` has not
+    // already made it its own step. Before the lock and the clone: a host
+    // without what the archive's build needs fails in seconds.
+    super::libseccomp::ensure_libseccomp(libseccomp)
+        .await
+        .context("setting up libseccomp for the firecracker build")?;
 
     // Create directory and acquire lock
     let mut lock_path = bin_path.clone().into_os_string();
@@ -2894,8 +4129,19 @@ pub async fn ensure_profile_firecracker(
         debug!(path = %bin_path.display(), "firecracker exists (built by another process)");
         flock.unlock().map_err(|(_, err)| err)?;
         if record_resolution {
-            record_firecracker_resolution(profile_name, repo, branch, &commit_hash, &bin_path);
+            record_firecracker_resolution(
+                profile_name,
+                repo,
+                branch,
+                &commit_hash,
+                &bin_path,
+                build,
+            );
         }
+        // The other process may not have reached the filters, or may be an fcvm from
+        // before they existed.
+        ensure_confined_seccomp_or_warn(&bin_path, repo, branch, &commit_hash, source, libseccomp)
+            .await;
         return Ok(Some(bin_path));
     }
 
@@ -2927,32 +4173,42 @@ pub async fn ensure_profile_firecracker(
     }
 
     // Build firecracker
-    let mut build_cmd = Command::new(&cargo);
-    build_cmd
-        .args(["build", "--release", "-p", "firecracker"])
-        .current_dir(&build_dir);
-    super::run_build_as_sudo_invoker(&mut build_cmd);
-    let status = build_cmd.status().await.context("building firecracker")?;
-
-    if !status.success() {
-        flock.unlock().map_err(|(_, err)| err)?;
-        bail!("Firecracker build failed");
-    }
-
-    // Find the built binary
-    let mut binary = build_dir.join("target/release/firecracker");
-    if !binary.exists() {
-        // Try alternative path (Firecracker's custom build system)
-        let alt_binary = build_dir.join("build/cargo_target/release/firecracker");
-        if alt_binary.exists() {
-            binary = alt_binary;
-        } else {
+    let mut build_cmd = match firecracker_build_command(
+        &cargo,
+        &build_dir,
+        libseccomp,
+        &super::libseccomp::store_dir(),
+        Path::new(SECCOMPILER_LINK_SEARCH),
+    ) {
+        Ok(cmd) => cmd,
+        Err(error) => {
             flock.unlock().map_err(|(_, err)| err)?;
-            bail!(
-                "Firecracker binary not found at {} or {}",
-                binary.display(),
-                alt_binary.display()
-            );
+            return Err(error);
+        }
+    };
+    super::run_build_as_sudo_invoker(&mut build_cmd);
+    let built = match crate::cargo_layout::build(&mut build_cmd)
+        .await
+        .context("building firecracker")
+    {
+        Ok(built) => built,
+        Err(error) => {
+            flock.unlock().map_err(|(_, err)| err)?;
+            return Err(error);
+        }
+    };
+    let binary = match built.executable("firecracker", "firecracker") {
+        Ok(binary) => binary.to_path_buf(),
+        Err(error) => {
+            flock.unlock().map_err(|(_, err)| err)?;
+            return Err(error);
+        }
+    };
+
+    if libseccomp.is_some() {
+        if let Err(error) = verify_build_script_links_libseccomp_statically(&built) {
+            flock.unlock().map_err(|(_, err)| err)?;
+            return Err(error);
         }
     }
 
@@ -2986,8 +4242,10 @@ pub async fn ensure_profile_firecracker(
     println!("  ✓ Firecracker ready: {}", bin_path.display());
 
     if record_resolution {
-        record_firecracker_resolution(profile_name, repo, branch, &commit_hash, &bin_path);
+        record_firecracker_resolution(profile_name, repo, branch, &commit_hash, &bin_path, build);
     }
+    ensure_confined_seccomp_or_warn(&bin_path, repo, branch, &commit_hash, source, libseccomp)
+        .await;
 
     Ok(Some(bin_path))
 }
@@ -2997,89 +4255,201 @@ pub async fn ensure_profile_firecracker(
 // ============================================================================
 //
 // Cloud Hypervisor is an OPTIONAL VMM backend (`--hypervisor cloud-hypervisor`).
-// Unlike firecracker — which is per-kernel-profile — CH is a single global binary
-// built from the `[cloud_hypervisor]` config (repo + branch). It is content-addressed
-// exactly like firecracker (SHA over repo+branch+commit+libc), built on demand via
-// `fcvm setup --cloud-hypervisor`, and resolved at launch by `find_cloud_hypervisor()`.
+// Unlike firecracker, which is per kernel profile, it is one global binary built
+// from the `[cloud_hypervisor]` config (repo + commit) by
+// `fcvm setup --cloud-hypervisor`. The binary's name is a hash of the repo, the
+// commit, the architecture, the libc and the Rust toolchain, so `find_cloud_hypervisor()`
+// computes the name of the configured build and runs that file or nothing.
 
-/// Compute the content-addressed SHA for the cloud-hypervisor binary.
+/// Content-addressed name of the Cloud Hypervisor build of `commit` from `repo`.
+///
 /// Includes the target architecture and libc version: the built binary is an
 /// arch-specific, dynamically-linked ELF, so an assets_dir copied or shared between
-/// an x86_64 and an aarch64 builder must NOT resolve the same content-addressed name
-/// (otherwise the second arch sees a false cache hit and runs an `Exec format error`
-/// binary). Arch + libc segregate the cache entries.
-fn compute_cloud_hypervisor_sha(repo: &str, branch: &str, commit_hash: &str) -> String {
+/// an x86_64 and an aarch64 builder must not resolve the same name (the second
+/// arch would see a cache hit and run an `Exec format error` binary).
+///
+/// Includes the Rust toolchain the build uses (fcvm's own pin, [`pinned_rust_toolchain`]):
+/// the Cloud Hypervisor tree pins none, so moving fcvm's toolchain changes the bytes of the
+/// same commit. Without it, vmm.yml rebuilt a published name with another compiler, found
+/// the release holding other bytes, and stopped before publishing anything after it.
+fn cloud_hypervisor_file_name(
+    repo: &str,
+    commit: &str,
+    arch: &str,
+    libc_tag: &str,
+    toolchain: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(repo.as_bytes());
-    hasher.update(branch.as_bytes());
-    hasher.update(commit_hash.as_bytes());
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(libc_version_tag().as_bytes());
+    hasher.update(commit.as_bytes());
+    hasher.update(arch.as_bytes());
+    hasher.update(libc_tag.as_bytes());
+    hasher.update(b"\0toolchain\0");
+    hasher.update(toolchain.as_bytes());
     let result = hasher.finalize();
-    hex::encode(&result[..6]) // 12 hex chars
+    format!("cloud-hypervisor-{}.bin", hex::encode(&result[..6]))
 }
 
-/// Find the most recently modified cached cloud-hypervisor binary.
-///
-/// Used both as an offline fallback during setup and as the primary resolution
-/// path at VM-launch time (so launching never needs network / git ls-remote).
-pub fn newest_cached_cloud_hypervisor() -> Option<PathBuf> {
-    let ch_dir = paths::assets_dir().join("cloud-hypervisor");
-    let pattern = format!("{}/cloud-hypervisor-*.bin", ch_dir.display());
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    let entries = match glob(&pattern) {
-        Ok(e) => e,
-        Err(_) => return None,
-    };
-    for path in entries.filter_map(|e| e.ok()) {
-        let mtime = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-            newest = Some((mtime, path));
-        }
+/// Where the build of the configured Cloud Hypervisor commit lives in the store
+/// directory `store`, whether or not it has been built.
+pub(crate) fn cloud_hypervisor_path_in(
+    store: &Path,
+    config: &super::rootfs::CloudHypervisorConfig,
+) -> Result<PathBuf> {
+    validate_full_git_commit(&config.commit, "configured cloud-hypervisor commit")?;
+    Ok(store.join(cloud_hypervisor_file_name(
+        &config.repo,
+        &config.commit,
+        std::env::consts::ARCH,
+        &libc_version_tag(),
+        &pinned_rust_toolchain()?,
+    )))
+}
+
+/// The store directory `fcvm setup --cloud-hypervisor` installs into.
+pub(crate) fn cloud_hypervisor_store_dir() -> PathBuf {
+    paths::assets_dir().join("cloud-hypervisor")
+}
+
+/// The store directory of the config `plan`: where a setup run with that config installs,
+/// whatever paths this process started with ([`paths::configured_assets_dir`]).
+pub(crate) fn cloud_hypervisor_store_of(plan: &crate::setup::rootfs::Plan) -> PathBuf {
+    paths::configured_assets_dir(plan).join("cloud-hypervisor")
+}
+
+/// The Rust toolchain this fcvm is built with: the `channel` of its `rust-toolchain.toml`.
+fn pinned_rust_toolchain() -> Result<String> {
+    let file: toml::Value = toml::from_str(include_str!("../../rust-toolchain.toml"))
+        .context("parsing fcvm's rust-toolchain.toml")?;
+    file.get("toolchain")
+        .and_then(|toolchain| toolchain.get("channel"))
+        .and_then(|channel| channel.as_str())
+        .map(str::to_string)
+        .context("fcvm's rust-toolchain.toml names no toolchain channel")
+}
+
+/// Check that what a Cloud Hypervisor build prints for `--version` names `commit`: the
+/// `git describe` form `v55.0-117-g4969a51a3d3f`, with the twelve digits the build is given
+/// (`core.abbrev`). A commit that is itself a release tag prints the bare tag and is refused
+/// here: nothing pins one today, and its version string would say nothing about the commit.
+fn cloud_hypervisor_version_names(version: &str, commit: &str) -> Result<()> {
+    let wanted = format!("-g{}", &commit[..12]);
+    if !version.trim().ends_with(&wanted) {
+        bail!(
+            "the cloud-hypervisor built from commit {commit} prints {:?} for --version, which \
+             does not end in {wanted}: its build did not get the commit from git describe, so \
+             the binary is not installed",
+            version.trim()
+        );
     }
-    newest.map(|(_, path)| path)
+    Ok(())
 }
 
-/// Ensure the cloud-hypervisor binary exists, building it from the configured
-/// repo/branch if missing.
+/// Put the source of `commit` in `build_dir`, which must not exist yet, and
+/// check that the checkout's HEAD is `commit`.
 ///
-/// Uses content-addressed naming: cloud-hypervisor-{sha}.bin where SHA is computed
-/// from repo + branch + commit_hash + libc. Automatically detects and rebuilds when
-/// new commits are pushed to the branch. Mirrors `ensure_profile_firecracker`.
-pub async fn ensure_cloud_hypervisor(repo: &str, branch: &str) -> Result<PathBuf> {
-    // Fetch latest commit hash to detect updates. This drives the fast-path existence
-    // check; the binary's final name is re-derived from the actually-built HEAD below
-    // (the branch could move between this ls-remote and the clone).
-    let commit_hash = fetch_remote_commit_hash(repo, branch).await?;
-    let mut sha = compute_cloud_hypervisor_sha(repo, branch, &commit_hash);
+/// The clone carries the history and tags without file contents
+/// (`--filter=blob:none`), because Cloud Hypervisor's build names its version
+/// with `git describe` (`v55.0-117-g4969a51a3d3f`), which needs both. A commit no
+/// branch or tag of the clone reaches is fetched by its hash, which GitHub
+/// serves while any of its refs reaches it.
+async fn checkout_cloud_hypervisor_source(url: &str, commit: &str, build_dir: &Path) -> Result<()> {
+    let dir = build_dir
+        .to_str()
+        .context("the cloud-hypervisor build directory is not UTF-8")?;
+    git_as_invoker(
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            url,
+            dir,
+        ],
+        &format!("clone {url}"),
+    )
+    .await?;
+    let have = Command::new("git")
+        .args(["-C", dir, "cat-file", "-e", &format!("{commit}^{{commit}}")])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .context("looking for the cloud-hypervisor commit in the clone")?;
+    if !have.success() {
+        git_as_invoker(
+            &[
+                "-C",
+                dir,
+                "fetch",
+                "-q",
+                "--filter=blob:none",
+                "origin",
+                commit,
+            ],
+            &format!("fetch cloud-hypervisor commit {commit} from {url}"),
+        )
+        .await?;
+    }
+    git_as_invoker(
+        &["-C", dir, "checkout", "-q", "--detach", commit],
+        &format!("check out cloud-hypervisor commit {commit}"),
+    )
+    .await?;
 
-    // Content-addressed path in assets dir (alongside kernels and firecracker)
-    let ch_dir = paths::assets_dir().join("cloud-hypervisor");
-    let filename = format!("cloud-hypervisor-{}.bin", sha);
-    let mut bin_path = ch_dir.join(&filename);
+    let checkout = Command::new("git")
+        .args(["-C", dir, "rev-parse", "HEAD"])
+        .output()
+        .await
+        .context("reading cloned cloud-hypervisor HEAD")?;
+    if !checkout.status.success() {
+        bail!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&checkout.stderr)
+        );
+    }
+    let head = String::from_utf8_lossy(&checkout.stdout);
+    let head = head.trim();
+    if head != commit {
+        bail!("cloned cloud-hypervisor commit {head} does not match configured commit {commit}");
+    }
+    Ok(())
+}
+
+/// Ensure the Cloud Hypervisor build of the configured commit exists, building
+/// it if missing.
+///
+/// A binary already built for the commit is kept without contacting the remote.
+/// Otherwise setup clones the repository, checks out the commit by its hash and
+/// refuses a checkout whose HEAD is anything else, so the installed file is
+/// always the build of the commit its name was computed from.
+///
+/// With `published`, a build recorded in `[vmm_artifacts]` is installed instead of built;
+/// without it the binary is always built from source (`fcvm setup --vmm-artifacts`).
+pub async fn ensure_cloud_hypervisor(
+    config: &super::rootfs::CloudHypervisorConfig,
+    published: bool,
+) -> Result<PathBuf> {
+    let ch_dir = cloud_hypervisor_store_dir();
+    let bin_path = cloud_hypervisor_path_in(&ch_dir, config)?;
+    let (repo, commit) = (config.repo.as_str(), config.commit.as_str());
 
     // Already exists — use it
     if bin_path.exists() {
         info!(
             path = %bin_path.display(),
-            sha = %sha,
+            commit = %commit,
             "cloud-hypervisor binary exists"
         );
         return Ok(bin_path);
     }
 
-    // Resolve the build toolchain before creating anything: a missing cargo
-    // must not cost a network clone or leave a fresh dir/lock behind.
-    let cargo = cargo_program()?;
-
     // Acquire per-filename lock so concurrent setups don't collide
-    let flock = super::lock_store_dir(
-        &ch_dir.join(format!("{}.lock", filename)),
-        "cloud-hypervisor build",
-    )
-    .await?;
+    let mut lock_name = bin_path
+        .file_name()
+        .context("the cloud-hypervisor binary path has no file name")?
+        .to_os_string();
+    lock_name.push(".lock");
+    let flock = super::lock_store_dir(&ch_dir.join(lock_name), "cloud-hypervisor build").await?;
 
     // Double-check after lock (another process may have built it)
     if bin_path.exists() {
@@ -3088,87 +4458,91 @@ pub async fn ensure_cloud_hypervisor(repo: &str, branch: &str) -> Result<PathBuf
         return Ok(bin_path);
     }
 
-    println!(
-        "  → Building cloud-hypervisor from {} (branch: {}, sha: {})...",
-        repo, branch, sha
-    );
-    println!("    This may take 5-10 minutes...");
-
-    // Build in a UNIQUE temp directory. The flock above is per assets_dir/<filename>,
-    // so two setups with DIFFERENT assets_dirs (e.g. a custom --config) take different
-    // locks for the same commit; a build dir keyed only on the sha would let one delete
-    // the other's checkout mid-build. A per-invocation uuid removes that overlap (uuid,
-    // not pid — separate PID namespaces reuse numbers; see the cross-VM cache race lesson).
-    let build_dir = PathBuf::from(format!(
-        "/tmp/cloud-hypervisor-build-{}-{}",
-        sha,
-        uuid::Uuid::new_v4()
-    ));
-    if build_dir.exists() {
-        tokio::fs::remove_dir_all(&build_dir)
-            .await
-            .context("removing old cloud-hypervisor build directory")?;
-    }
-
-    // Clone the selected branch as the sudo invoker so the checkout is not root-owned.
-    let clone_url = format!("https://github.com/{}", repo);
-    let mut clone_cmd = Command::new("git");
-    clone_cmd.args([
-        "clone",
-        "-b",
-        branch,
-        &clone_url,
-        build_dir.to_str().unwrap(),
-    ]);
-    super::run_build_as_sudo_invoker(&mut clone_cmd);
-    let status = clone_cmd
-        .status()
-        .await
-        .context("cloning cloud-hypervisor repo")?;
-
-    if !status.success() {
-        let _ = tokio::fs::remove_dir_all(&build_dir).await;
-        flock.unlock().map_err(|(_, err)| err)?;
-        bail!("Failed to clone cloud-hypervisor repo from {}", clone_url);
-    }
-
-    // The cache identity (sha/bin_path) was computed from the ls-remote commit, but the
-    // clone tracked the MUTABLE branch — if it moved in between, the binary would be built
-    // from a different commit than its content-addressed name claims. Re-derive the name
-    // from the actually-checked-out HEAD so the name always matches the bytes installed.
-    let head_out = Command::new("git")
-        .args(["-C", build_dir.to_str().unwrap(), "rev-parse", "HEAD"])
-        .output()
-        .await
-        .context("reading cloned cloud-hypervisor HEAD")?;
-    if head_out.status.success() {
-        let head = String::from_utf8_lossy(&head_out.stdout);
-        let head = head.trim();
-        if let Some(built) = head.get(..12) {
-            if built != commit_hash {
-                let actual_sha = compute_cloud_hypervisor_sha(repo, branch, built);
-                warn!(
-                    resolved = %commit_hash,
-                    built = %built,
-                    sha = %actual_sha,
-                    "cloud-hypervisor branch moved during build; naming binary after the built commit"
+    // A published build of exactly this binary, checked against its recorded digest and,
+    // as a local build is, against the commit its version names.
+    if published {
+        let installed = super::vmm_artifacts::install(
+            &config.artifacts,
+            &bin_path,
+            super::ARCHIVE_RETRY_DELAY,
+            |path| {
+                crate::version_cache::version_output(path)
+                    .context("running the published cloud-hypervisor --version")
+                    .and_then(|version| cloud_hypervisor_version_names(&version, commit))
+            },
+        )
+        .await;
+        match installed {
+            Ok(true) => {
+                flock.unlock().map_err(|(_, err)| err)?;
+                println!(
+                    "  ✓ Cloud Hypervisor ready (published build, SHA-256 checked): {}",
+                    bin_path.display()
                 );
-                sha = actual_sha;
-                bin_path = ch_dir.join(format!("cloud-hypervisor-{}.bin", sha));
-                // Another process may have already built this exact commit.
-                if bin_path.exists() {
-                    let _ = tokio::fs::remove_dir_all(&build_dir).await;
-                    flock.unlock().map_err(|(_, err)| err)?;
-                    return Ok(bin_path);
-                }
+                return Ok(bin_path);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn!(path = %bin_path.display(), error = %format!("{error:#}"), "the published cloud-hypervisor build was not installed; building it");
+                println!("  → The published Cloud Hypervisor build was not installed ({error:#}); building it");
             }
         }
     }
 
-    // Build cloud-hypervisor
+    // Resolve the build toolchain before the clone, and after the published install: a host
+    // without cargo installs a published build, and a missing cargo must not cost a network
+    // clone. The build uses the toolchain this fcvm is built with: the Cloud Hypervisor tree
+    // names none, so it would otherwise build with whichever default the host's rustup has
+    // (and fail where it has none).
+    let toolchain = cargo_program().and_then(|cargo| Ok((cargo, pinned_rust_toolchain()?)));
+    let (cargo, toolchain) = match toolchain {
+        Ok(found) => found,
+        Err(error) => {
+            flock.unlock().map_err(|(_, err)| err)?;
+            return Err(error);
+        }
+    };
+
+    println!("  → Building cloud-hypervisor from {repo} (commit: {commit})...");
+    println!("    This may take 5-10 minutes...");
+
+    // Build in a UNIQUE temp directory. The flock above is per assets_dir/<filename>,
+    // so two setups with DIFFERENT assets_dirs (e.g. a custom --config) take different
+    // locks for the same commit; a build dir keyed only on the commit would let one
+    // delete the other's checkout mid-build. A per-invocation uuid removes that overlap
+    // (uuid, not pid — separate PID namespaces reuse numbers; see the cross-VM cache
+    // race lesson).
+    let build_dir = PathBuf::from(format!(
+        "/tmp/cloud-hypervisor-build-{}-{}",
+        &commit[..12],
+        uuid::Uuid::new_v4()
+    ));
+
+    let clone_url = format!("https://github.com/{repo}");
+    if let Err(error) = checkout_cloud_hypervisor_source(&clone_url, commit, &build_dir).await {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        flock.unlock().map_err(|(_, err)| err)?;
+        return Err(error);
+    }
+
+    // Build cloud-hypervisor. `--locked` builds the dependency versions the commit's
+    // Cargo.lock names or fails.
+    // The build names its version with `git describe`, whose abbreviated hash grows with
+    // the repository. A snapshot restores only on a build that prints the version it
+    // recorded, so the length is fixed: two builds of one commit print the same.
     let mut build_cmd = Command::new(&cargo);
     build_cmd
-        .args(["build", "--release", "--bin", "cloud-hypervisor"])
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            "cloud-hypervisor",
+        ])
+        .env("RUSTUP_TOOLCHAIN", &toolchain)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.abbrev")
+        .env("GIT_CONFIG_VALUE_0", "12")
         .current_dir(&build_dir);
     super::run_build_as_sudo_invoker(&mut build_cmd);
     let status = build_cmd
@@ -3185,6 +4559,18 @@ pub async fn ensure_cloud_hypervisor(repo: &str, branch: &str) -> Result<PathBuf
     if !binary.exists() {
         flock.unlock().map_err(|(_, err)| err)?;
         bail!("cloud-hypervisor binary not found at {}", binary.display());
+    }
+    // A snapshot restores only on a build that prints the version it recorded, so a build
+    // whose version does not name its commit is not installed: Cloud Hypervisor's build
+    // falls back to the bare crate version when `git describe` fails, and every pin past
+    // one release would then print the same string.
+    // The probe every launch uses for this binary (`find_cloud_hypervisor`).
+    let named = crate::version_cache::version_output(&binary)
+        .context("running the built cloud-hypervisor --version")
+        .and_then(|version| cloud_hypervisor_version_names(&version, commit));
+    if let Err(error) = named {
+        flock.unlock().map_err(|(_, err)| err)?;
+        return Err(error);
     }
 
     // Copy to a temp name in the same directory, then atomically rename onto the
@@ -3207,7 +4593,7 @@ pub async fn ensure_cloud_hypervisor(repo: &str, branch: &str) -> Result<PathBuf
 
     info!(
         path = %bin_path.display(),
-        sha = %sha,
+        commit = %commit,
         "cloud-hypervisor binary installed"
     );
     println!("  ✓ Cloud Hypervisor ready: {}", bin_path.display());
@@ -3309,6 +4695,261 @@ async fn update_grub_config_at(
 mod tests {
     use super::*;
 
+    /// A binary run from outside its checkout finds the checkout `make build` recorded beside
+    /// it, also when `target/` is a symlink out of the checkout. The current directory's
+    /// checkout comes first, and a record of a checkout that is gone names nothing.
+    #[test]
+    fn a_binary_finds_the_checkout_recorded_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "").unwrap();
+            std::fs::write(root.join("rootfs-config.toml"), "").unwrap();
+            root
+        };
+        let (built, current) = (checkout("built"), checkout("current"));
+        let elsewhere = dir.path().join("elsewhere");
+        let exe = dir.path().join("targets/release/fcvm");
+        let record = crate::setup::rootfs::build_checkout_path_beside(&exe).unwrap();
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(find_repo_root_from(&elsewhere, Some(&exe)), None);
+
+        crate::setup::rootfs::record_checkout(&record, &built.join("src")).unwrap();
+        assert_eq!(
+            find_repo_root_from(&elsewhere, Some(&exe)),
+            Some(built.clone())
+        );
+        assert_eq!(
+            find_repo_root_from(&current.join("src"), Some(&exe)),
+            Some(current)
+        );
+
+        std::fs::remove_file(built.join("Cargo.toml")).unwrap();
+        assert_eq!(find_repo_root_from(&elsewhere, Some(&exe)), None);
+
+        crate::setup::rootfs::record_checkout(&record, &elsewhere).unwrap();
+        assert!(
+            !record.exists(),
+            "a build outside a checkout kept an old record"
+        );
+    }
+
+    /// A Firecracker of another commit than the confined policy's gets no filter: nothing
+    /// is built or written beside it, so a confined launch finds no filter and refuses it.
+    /// Setup used to compile the default build's policy beside every profile's Firecracker,
+    /// so `snapshot run --confine --firecracker-bin` could run the nested or a GPU build
+    /// under a policy its syscalls were never checked against. On x86_64 the nested
+    /// build's vCPU threads make an ioctl the policy does not list, which stops the VMM.
+    /// `fcvm setup` records each compiled filter's digest and rebuilds a filter that is
+    /// not the recorded bytes: a file that only exists under the filter's name is not
+    /// skipped. A compile that fails leaves nothing staged behind.
+    #[tokio::test]
+    async fn setup_rebuilds_a_filter_that_is_not_the_recorded_bytes() {
+        use crate::confine::{
+            filter_digest_path, filter_path, seccompiler_path, verified_filter_bytes, SeccompMode,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        // The directory starts writable by its group, as a umask of 002 makes one, and
+        // every file is created under that umask (nextest runs each test in a process of
+        // its own, so the umask is this test's alone).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        // SAFETY: umask takes a mode and cannot fail.
+        unsafe { libc::umask(0o002) };
+        let firecracker = dir.path().join("firecracker-default-0123456789ab.bin");
+        std::fs::write(&firecracker, b"").unwrap();
+        // A stand-in compiler: its output is its input, so each mode's filter differs.
+        let compiler = seccompiler_path(&firecracker);
+        let write_compiler = |body: &str| {
+            std::fs::write(&compiler, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_compiler(
+            "while [ $# -gt 0 ]; do case \"$1\" in --input-file) in=\"$2\";; \
+             --output-file) out=\"$2\";; esac; shift; done; cat \"$in\" > \"$out\"",
+        );
+        let setup = || {
+            ensure_confined_seccomp(
+                &firecracker,
+                "example/firecracker",
+                "example-branch",
+                crate::confine::CONFINED_FIRECRACKER_COMMIT,
+                FirecrackerSource::Pin,
+                None,
+            )
+        };
+        let entries = || {
+            let mut names: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        setup().await.unwrap();
+        let installed = entries();
+        for mode in SeccompMode::ALL {
+            assert_eq!(
+                verified_filter_bytes(&firecracker, mode).unwrap(),
+                crate::confine::seccomp_policy(mode).into_bytes()
+            );
+            // Written by its owner only, the record too, in a directory of the same kind:
+            // what a confined launch accepts.
+            let filter = filter_path(&firecracker, mode);
+            for path in [filter_digest_path(&filter), filter] {
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(mode, 0o644, "{}: mode {mode:o}", path.display());
+            }
+        }
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o7777,
+            0o755,
+            "the directory of the Firecracker is still writable by its group"
+        );
+
+        // Other bytes under the enforce filter's name; the log filter loses its record.
+        let enforce = filter_path(&firecracker, SeccompMode::Enforce);
+        std::fs::write(&enforce, b"three empty programs").unwrap();
+        std::fs::remove_file(filter_digest_path(&filter_path(
+            &firecracker,
+            SeccompMode::Log,
+        )))
+        .unwrap();
+        setup().await.unwrap();
+        for mode in SeccompMode::ALL {
+            assert_eq!(
+                verified_filter_bytes(&firecracker, mode).unwrap(),
+                crate::confine::seccomp_policy(mode).into_bytes(),
+                "{mode:?} was not rebuilt"
+            );
+        }
+        assert_eq!(entries(), installed);
+
+        // A compiler that fails: an error, and no staging file left.
+        std::fs::write(&enforce, b"three empty programs").unwrap();
+        write_compiler("exit 1");
+        let error = setup().await.unwrap_err().to_string();
+        assert!(error.contains("seccompiler-bin rejected"), "{error}");
+        assert_eq!(entries(), installed);
+    }
+
+    /// A build of `seccompiler-bin` that fails is recorded and not run again by the next
+    /// setup, and its checkout is removed however the build ends. It left a checkout in
+    /// /tmp and was rebuilt at every `fcvm setup`. A record a day old no longer stops the
+    /// build, and a checkout that fails is not recorded.
+    #[tokio::test]
+    async fn a_failed_seccompiler_build_is_recorded_and_leaves_no_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let compiler = dir
+            .path()
+            .join("firecracker-default-0123456789ab.bin.seccompiler-bin");
+        let build_dir = dir.path().join("build");
+        let failure = seccompiler_failure_path(&compiler);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        // A checkout that leaves files, then a compile that fails or succeeds.
+        let install = |checkout_ok: bool, compile_ok: bool| {
+            let (compiler, build_dir, runs) = (&compiler, &build_dir, &runs);
+            async move {
+                install_seccompiler(
+                    compiler,
+                    build_dir,
+                    |dir| async move {
+                        runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::fs::create_dir_all(dir.join("src")).unwrap();
+                        std::fs::write(dir.join("src/lib.rs"), "source").unwrap();
+                        anyhow::ensure!(checkout_ok, "the network is unreachable");
+                        Ok(())
+                    },
+                    |dir| async move {
+                        anyhow::ensure!(compile_ok, "cannot find -lseccomp");
+                        let built = dir.join("seccompiler-bin");
+                        std::fs::write(&built, "compiler").unwrap();
+                        Ok(built)
+                    },
+                )
+                .await
+            }
+        };
+        let ran = || runs.load(std::sync::atomic::Ordering::SeqCst);
+
+        let error = format!("{:#}", install(true, false).await.unwrap_err());
+        assert!(error.contains("cannot find -lseccomp"), "{error}");
+        assert!(!build_dir.exists(), "a failed build left its checkout");
+        assert!(
+            std::fs::read_to_string(&failure)
+                .unwrap()
+                .contains("cannot find -lseccomp"),
+            "the failure is not recorded"
+        );
+        assert_eq!(ran(), 1);
+
+        // The next setup does not build again, and says what to remove.
+        let error = format!("{:#}", install(true, true).await.unwrap_err());
+        assert!(
+            error.contains("failed 0 minutes ago and is not tried again for 24 hours")
+                && error.contains("(the seccompiler-bin build failed: cannot find -lseccomp)")
+                && error.contains(&format!("remove {}", failure.display())),
+            "{error}"
+        );
+        assert_eq!(ran(), 1, "a recorded failure was built again");
+        assert!(!compiler.exists());
+
+        // A record older than a day does not stop the build, and a checkout that fails
+        // leaves nothing and no record.
+        std::fs::File::options()
+            .write(true)
+            .open(&failure)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now()
+                    - SECCOMPILER_RETRY_AFTER
+                    - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let error = format!("{:#}", install(false, true).await.unwrap_err());
+        assert!(error.contains("the network is unreachable"), "{error}");
+        assert!(!build_dir.exists() && !failure.exists());
+
+        // And a build that works installs the compiler and removes its checkout.
+        install(true, true).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&compiler).unwrap(), "compiler");
+        assert!(!build_dir.exists() && !failure.exists());
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_firecracker_of_another_commit_gets_no_confined_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let firecracker = dir.path().join("firecracker-nested-0123456789ab.bin");
+        std::fs::write(&firecracker, b"").unwrap();
+        ensure_confined_seccomp(
+            &firecracker,
+            "example/firecracker",
+            "example-branch",
+            "0000000000000000000000000000000000000000",
+            FirecrackerSource::Pin,
+            None,
+        )
+        .await
+        .unwrap();
+        let entries: Vec<std::ffi::OsString> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            [firecracker.file_name().unwrap().to_owned()],
+            "something was written beside a Firecracker of another commit"
+        );
+    }
+
     fn amd64_host_kernel() -> HostKernelConfig {
         let plan: crate::setup::rootfs::Plan =
             toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
@@ -3316,6 +4957,111 @@ mod tests {
             .host_kernel
             .clone()
             .expect("amd64 host_kernel")
+    }
+
+    /// The Cloud Hypervisor build is one commit, its lock file's dependencies and one
+    /// toolchain: the embedded config names a full commit of the upstream repository (a
+    /// branch would build whatever it pointed at that day), the build passes `--locked`,
+    /// and the toolchain is the one fcvm's own `rust-toolchain.toml` pins.
+    #[test]
+    fn the_cloud_hypervisor_build_is_one_commit_one_lock_file_and_one_toolchain() {
+        let plan: crate::setup::rootfs::Plan =
+            toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
+        let pin = plan
+            .cloud_hypervisor
+            .expect("the embedded config has a [cloud_hypervisor] section");
+        assert_eq!(pin.repo, "ejc3/cloud-hypervisor");
+        validate_full_git_commit(&pin.commit, "the embedded cloud-hypervisor commit").unwrap();
+        // A branch in place of the commit does not parse.
+        assert!(
+            toml::from_str::<crate::setup::rootfs::CloudHypervisorConfig>(
+                "repo = \"cloud-hypervisor/cloud-hypervisor\"\nbranch = \"main\"\n"
+            )
+            .is_err()
+        );
+
+        let toolchain = pinned_rust_toolchain().unwrap();
+        assert!(
+            toolchain.chars().next().is_some_and(|c| c.is_ascii_digit()),
+            "the toolchain {toolchain:?} is a channel name, not a version"
+        );
+        let source = include_str!("kernel.rs");
+        let body = &source[source
+            .find("pub async fn ensure_cloud_hypervisor(")
+            .expect("ensure_cloud_hypervisor is gone")..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            body.contains("\"--locked\""),
+            "the build does not pass --locked"
+        );
+        // A host without cargo installs a published build: the toolchain is resolved after
+        // the install, and before the clone it is needed for.
+        let install = body
+            .find("vmm_artifacts::install(")
+            .expect("no published install");
+        for needed in ["cargo_program()", "pinned_rust_toolchain()"] {
+            let at = body.find(needed).expect(needed);
+            assert!(
+                install < at && at < body.find("checkout_cloud_hypervisor_source(").unwrap(),
+                "{needed} is resolved before the published install, so a host without it \
+                 cannot install the published Cloud Hypervisor"
+            );
+        }
+        assert!(
+            body.contains(".env(\"RUSTUP_TOOLCHAIN\", &toolchain)"),
+            "the build does not name its toolchain"
+        );
+        assert!(
+            body.contains(".env(\"GIT_CONFIG_KEY_0\", \"core.abbrev\")"),
+            "the build's version string depends on the size of the clone"
+        );
+        // The version a snapshot records has to name the commit, or the binary is not
+        // installed: checked between the build and the publish.
+        let check = body
+            .find("cloud_hypervisor_version_names(")
+            .expect("setup does not check the built binary's version");
+        assert!(check < body.find("temp.publish(").unwrap());
+        let commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83";
+        cloud_hypervisor_version_names("cloud-hypervisor v55.0-751-g41e5ae726f0a\n", commit)
+            .unwrap();
+        for wrong in [
+            "cloud-hypervisor v55.0.0",
+            "cloud-hypervisor v55.0-751-g41e5ae726",
+            "cloud-hypervisor v55.0-751-g41e5ae726f0a-dirty",
+            "",
+        ] {
+            assert!(
+                cloud_hypervisor_version_names(wrong, commit).is_err(),
+                "{wrong:?}"
+            );
+        }
+        assert!(
+            body.contains("checkout_cloud_hypervisor_source(&clone_url, commit, &build_dir)"),
+            "the build does not check out the configured commit"
+        );
+    }
+
+    /// The name of a Cloud Hypervisor build covers everything that changes its bytes: the
+    /// repository, the commit, the architecture, the libc and the Rust toolchain.
+    #[test]
+    fn a_cloud_hypervisor_build_is_named_for_its_repo_commit_arch_libc_and_toolchain() {
+        let name = cloud_hypervisor_file_name;
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let base = name("o/r", &a, "aarch64", "libc-2.39", "1.100.1");
+        assert_eq!(base, name("o/r", &a, "aarch64", "libc-2.39", "1.100.1"));
+        assert!(
+            base.starts_with("cloud-hypervisor-") && base.ends_with(".bin"),
+            "{base}"
+        );
+        for other in [
+            name("o/fork", &a, "aarch64", "libc-2.39", "1.100.1"),
+            name("o/r", &b, "aarch64", "libc-2.39", "1.100.1"),
+            name("o/r", &a, "x86_64", "libc-2.39", "1.100.1"),
+            name("o/r", &a, "aarch64", "libc-2.41", "1.100.1"),
+            name("o/r", &a, "aarch64", "libc-2.39", "1.96.0"),
+        ] {
+            assert_ne!(base, other);
+        }
     }
 
     /// Run a host config fragment block the way the build script does, in a directory whose
@@ -3419,7 +5165,10 @@ mod tests {
     /// those in the base config a fragment naming only CFG80211_WEXT, WIRELESS_EXT and WEXT_CORE
     /// leaves WEXT_CORE=y (#2037). The check after `olddefconfig` has to stop the build on a
     /// `=n` line that is still y or m, and pass when the option is absent or "is not set". Both
-    /// host fragments are also run through it with WIRELESS_EXT and WEXT_CORE selected back on.
+    /// host fragments are also run through it with each symbol of their five `=n` lines
+    /// (CFG80211_WEXT, IPW2100, IPW2200, WIRELESS_EXT, WEXT_CORE) set back on, one at a time,
+    /// so a fragment that loses any of those lines fails here (#2034): without
+    /// `CFG80211_WEXT=n` and `WEXT_CORE=n` the build keeps WEXT_CORE=y and passes its check.
     #[test]
     fn a_fragment_line_at_n_stops_the_build_when_olddefconfig_leaves_the_option_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -3455,17 +5204,25 @@ mod tests {
                        # CONFIG_IPW2100 is not set\\n# CONFIG_IPW2200 is not set";
             let out = run_fragment_block(&block, off);
             assert!(out.status.success(), "{arch}: {out:?}");
-            let selected = format!("{off}\\nCONFIG_WIRELESS_EXT=y\\nCONFIG_WEXT_CORE=y");
-            let out = run_fragment_block(&block, &selected);
-            assert!(
-                !out.status.success(),
-                "{arch}: WEXT_CORE=y passed the check"
-            );
-            assert!(
-                String::from_utf8_lossy(&out.stdout)
-                    .contains("ERROR: CONFIG_WIRELESS_EXT is set, the fragment says n"),
-                "{arch}: {out:?}"
-            );
+            for symbol in [
+                "CFG80211_WEXT",
+                "IPW2100",
+                "IPW2200",
+                "WIRELESS_EXT",
+                "WEXT_CORE",
+            ] {
+                let out = run_fragment_block(&block, &format!("{off}\\nCONFIG_{symbol}=y"));
+                assert!(
+                    !out.status.success(),
+                    "{arch}: CONFIG_{symbol}=y passed the check"
+                );
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains(&format!(
+                        "ERROR: CONFIG_{symbol} is set, the fragment says n"
+                    )),
+                    "{arch}: {out:?}"
+                );
+            }
         }
     }
 
@@ -3731,6 +5488,886 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             "the next install did not reclaim the tree of one killed part way"
         );
         assert!(next.path().starts_with(base.path()));
+    }
+
+    /// `--install-host-kernel` initialises its paths to a temporary directory, so the package
+    /// store must come from the config's assets directory and not from `paths::kernel_dir()`,
+    /// or a later install on this host, with another temporary directory, never finds the
+    /// package. A host that did not store the package finds it and refuses it: it has no
+    /// record of its digest (`check_stored_package`).
+    #[test]
+    fn the_host_kernel_store_is_in_the_configured_assets_directory() {
+        let mut plan = repo_plan();
+        plan.paths.assets_dir = "/example-assets".to_string();
+        assert_eq!(
+            host_kernel_store_dir(&plan),
+            PathBuf::from("/example-assets/kernels/host")
+        );
+    }
+
+    /// A rename is a directory entry, which syncing the renamed file does not persist: the
+    /// publish syncs the directory after the rename and before it records the digest and
+    /// reports success. No runtime test can lose a directory entry on demand, so the order is
+    /// pinned in the source.
+    #[test]
+    fn publishing_a_host_kernel_package_syncs_the_directory_after_the_rename() {
+        let src = include_str!("kernel.rs");
+        let start = src.find("async fn publish_host_kernel_package(").unwrap();
+        let body = &src[start..start + src[start..].find("\nasync fn dpkg_install").unwrap()];
+        let rename = body.find("temp.publish(final_path").unwrap();
+        let dir_sync = rename + body[rename..].find(".sync_all()").unwrap();
+        let record = body
+            .find("record_digest(digests, &owners, final_path")
+            .unwrap();
+        assert!(
+            rename < dir_sync && dir_sync < record,
+            "the directory must be synced after the rename and before the digest is recorded"
+        );
+    }
+
+    /// Fails the test at once, naming what to install, on a host without `dpkg-deb`: the
+    /// tests of stored packages build them with it, and [`check_stored_package`] reads them
+    /// with it. A CentOS Stream 10 host has none (#2605).
+    fn require_dpkg_deb() {
+        let found = std::process::Command::new("dpkg-deb")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert!(
+            found.as_ref().is_ok_and(|status| status.success()),
+            "this test runs dpkg-deb, which this host does not have ({found:?}): install \
+             the dpkg package (apt-get install dpkg on Debian and Ubuntu, dnf install dpkg \
+             on Fedora, or from EPEL on CentOS Stream and RHEL)"
+        );
+    }
+
+    /// A small package built by `dpkg-deb --build`, its one file of `payload` random bytes
+    /// (so its compressed payload is as long as the payload). It needs no root.
+    fn build_test_deb(dir: &Path, name: &str, payload: usize) -> PathBuf {
+        require_dpkg_deb();
+        let root = dir.join(format!("{name}-root"));
+        std::fs::create_dir_all(root.join("DEBIAN")).unwrap();
+        std::fs::create_dir_all(root.join("usr/share/fcvm-test")).unwrap();
+        std::fs::write(
+            root.join("DEBIAN/control"),
+            format!(
+                "Package: {name}\nVersion: 1\nArchitecture: all\n\
+                 Maintainer: fcvm test <test@example.invalid>\nDescription: test package\n"
+            ),
+        )
+        .unwrap();
+        let mut bytes = vec![0u8; payload];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            // xorshift: incompressible, deterministic.
+            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        std::fs::write(root.join("usr/share/fcvm-test/blob"), &bytes).unwrap();
+        let deb = dir.join(format!("{name}.deb"));
+        let status = std::process::Command::new("dpkg-deb")
+            .arg("--root-owner-group")
+            .arg("--build")
+            .arg(&root)
+            .arg(&deb)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("dpkg-deb is needed to build a test package");
+        assert!(status.success(), "dpkg-deb --build failed");
+        deb
+    }
+
+    /// A store laid out as a set-up assets directory has it: `<assets>/kernels` exists.
+    struct TestStore {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        stored: PathBuf,
+        data: PathBuf,
+        digests: PathBuf,
+    }
+
+    fn test_store() -> TestStore {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("assets/kernels")).unwrap();
+        TestStore {
+            stored: root.join("assets/kernels/host/linux-image-x_base-a_recipe-b.deb"),
+            data: root.join("data"),
+            digests: root.join("digests"),
+            root,
+            _dir: dir,
+        }
+    }
+
+    fn assert_unusable(result: Result<CheckedPackage>, want: &str) {
+        let err = match result {
+            Ok(_) => panic!("the stored package was accepted, expected it refused for {want}"),
+            Err(e) => e,
+        };
+        assert!(
+            err.downcast_ref::<UnusableStoredPackage>().is_some() && err.to_string().contains(want),
+            "{err:#}"
+        );
+    }
+
+    /// #2400, 1: the store is the invoking user's and can be mapped into guests, so a stored
+    /// package is installed as root only when it matches the digest root recorded when this
+    /// host stored it. A package swapped in afterwards, and one this host never stored, are
+    /// refused, and the install builds instead.
+    #[tokio::test]
+    async fn a_stored_package_that_differs_from_this_hosts_record_is_not_installed() {
+        let t = test_store();
+        let ours = build_test_deb(&t.root, "fcvm-test-ours", 4096);
+        let theirs = build_test_deb(&t.root, "fcvm-test-theirs", 4096);
+        publish_host_kernel_package(&ours, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap();
+        let checked = check_stored_package(&t.stored, &t.digests).await.unwrap();
+        assert_eq!(
+            std::fs::read(checked.path()).unwrap(),
+            std::fs::read(&ours).unwrap()
+        );
+        // The copy is sealed: nothing can change it between the check and dpkg.
+        assert!(std::fs::OpenOptions::new()
+            .append(true)
+            .open(checked.path())
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+            .is_err());
+        drop(checked);
+
+        // Its bytes changed in place, its length kept: only the digest tells.
+        let mut bytes = std::fs::read(&t.stored).unwrap();
+        let at = bytes.len() - 100;
+        bytes[at] ^= 0xff;
+        std::fs::write(&t.stored, &bytes).unwrap();
+        assert_unusable(check_stored_package(&t.stored, &t.digests).await, "SHA-256");
+
+        // Another valid package in its place, written in place as its owner could.
+        std::fs::write(&t.stored, std::fs::read(&theirs).unwrap()).unwrap();
+        assert_unusable(
+            check_stored_package(&t.stored, &t.digests).await,
+            "this host recorded",
+        );
+
+        // A host with no record of the package, such as one sharing the store.
+        assert_unusable(
+            check_stored_package(&t.stored, &t.root.join("other-host")).await,
+            "no record",
+        );
+    }
+
+    /// The store's writer can put a symlink, a FIFO or a file of any size at the stored name.
+    /// The check follows no symlink at that name, does not wait on a FIFO, and reads no file
+    /// whose length differs from the recorded one, so it is not sent into a read that never
+    /// ends or a file the name links to.
+    #[tokio::test]
+    async fn a_stored_package_is_read_only_as_the_file_of_its_recorded_length() {
+        let t = test_store();
+        let deb = build_test_deb(&t.root, "fcvm-test-link", 4096);
+        publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap();
+
+        // The same bytes behind a symlink: the digest would match.
+        let elsewhere = t.root.join("elsewhere.deb");
+        std::fs::copy(&t.stored, &elsewhere).unwrap();
+        std::fs::remove_file(&t.stored).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &t.stored).unwrap();
+        assert_unusable(
+            check_stored_package(&t.stored, &t.digests).await,
+            "opening it",
+        );
+
+        // A file longer than the record is refused before it is read.
+        std::fs::remove_file(&t.stored).unwrap();
+        std::fs::copy(&elsewhere, &t.stored).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&t.stored)
+            .unwrap();
+        file.set_len(1 << 40).unwrap();
+        drop(file);
+        assert_unusable(
+            check_stored_package(&t.stored, &t.digests).await,
+            "not a file of the",
+        );
+
+        // A FIFO with no writer: a blocking open would wait for ever.
+        std::fs::remove_file(&t.stored).unwrap();
+        nix::unistd::mkfifo(&t.stored, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stored, digests) = (t.stored.clone(), t.digests.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = rt.block_on(check_stored_package(&stored, &digests));
+            let _ = tx.send(result.map(|_| ()).map_err(|e| {
+                (
+                    e.downcast_ref::<UnusableStoredPackage>().is_some(),
+                    e.to_string(),
+                )
+            }));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(Err((true, msg))) if msg.contains("not a file of the") => {}
+            Ok(other) => panic!("a FIFO at the stored name gave {other:?}"),
+            Err(_) => panic!("the check of a FIFO at the stored name did not return in 120 s"),
+        }
+    }
+
+    /// The record directory's parents are made 0755, so making `/var/lib/fcvm/host-kernel-
+    /// packages` on a host without `/var/lib/fcvm` leaves `/var/lib/fcvm/gpu` reachable by
+    /// the users whose GPU runs read it. Looking a record up makes nothing.
+    #[test]
+    fn the_digest_directory_leaves_its_parents_open_and_a_lookup_makes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let looked_up = dir.path().join("lookup/fcvm/host-kernel-packages");
+        assert_eq!(
+            read_recorded_digest(&looked_up, Path::new("x.deb")).unwrap(),
+            None
+        );
+        assert!(
+            !dir.path().join("lookup").exists(),
+            "looking a record up made its directory"
+        );
+
+        let digests = dir.path().join("var/lib/fcvm/host-kernel-packages");
+        ensure_private_dir(&digests).unwrap();
+        for parent in ["var", "var/lib", "var/lib/fcvm"] {
+            let mode = std::fs::metadata(dir.path().join(parent)).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o755, "{parent} was made with mode {mode:o}");
+        }
+        let mode = std::fs::metadata(&digests).unwrap().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "the record directory was made with mode {mode:o}"
+        );
+    }
+
+    /// Root's record of a digest is staged in a [`super::super::StoreTemp`] recorded in the
+    /// data directory's owner directory, as the package is, so a record write killed between
+    /// creating its temp and the rename leaves nothing that no reclaim pass removes. The write
+    /// takes microseconds and has no point a test can stop it at, so this is pinned in the
+    /// source.
+    #[test]
+    fn the_digest_record_is_staged_in_a_recorded_temp() {
+        let src = include_str!("kernel.rs");
+        let start = src.find("\nfn record_digest(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert!(
+            body.contains("StoreTemp::new_in(owners") && body.contains("rename_into("),
+            "record_digest must stage its file in a StoreTemp recorded in the owner directory"
+        );
+    }
+
+    /// #2400, 3: `dpkg-deb --info` reads only the control member, so a package whose
+    /// payload is damaged passed it and failed inside `dpkg -i`, which left the bad file in
+    /// the store and the install failed. The payload is read before installing, and a damaged
+    /// one is refused like an unreadable archive, so the install builds instead.
+    #[tokio::test]
+    async fn a_stored_package_with_a_damaged_payload_is_reported_as_unreadable() {
+        let t = test_store();
+        let deb = build_test_deb(&t.root, "fcvm-test-damaged", 200_000);
+        // The payload is the archive's last member: damage it, not the control member.
+        let mut bytes = std::fs::read(&deb).unwrap();
+        let at = bytes.len() - 5000;
+        bytes[at..at + 8].copy_from_slice(&[0; 8]);
+        std::fs::write(&deb, &bytes).unwrap();
+        let info = std::process::Command::new("dpkg-deb")
+            .arg("--info")
+            .arg(&deb)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(info.success(), "the damage reached the control member");
+        // Recorded as this host stored it: the damage is in what was built, not a swap.
+        publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap();
+        assert_unusable(check_stored_package(&t.stored, &t.digests).await, "payload");
+    }
+
+    /// A stored file that is not an archive is [`UnusableStoredPackage`], which is what lets
+    /// the install fall back to a build. It needs no root: the check fails before `dpkg -i`.
+    #[tokio::test]
+    async fn a_stored_file_that_is_not_an_archive_is_reported_as_unreadable() {
+        require_dpkg_deb();
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"not a deb").unwrap();
+        publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap();
+        assert_unusable(check_stored_package(&t.stored, &t.digests).await, "control");
+    }
+
+    /// A host kernel build starts from the running kernel's config, which the build-input SHA
+    /// does not cover (#2235). The stored package's name has to, or a package built on one
+    /// base image would be installed on a host whose config differs.
+    #[test]
+    fn the_stored_host_kernel_package_is_keyed_by_the_base_config() {
+        let dir = Path::new("/store/kernels/host");
+        let pkg = "linux-image-7.3.6-fcvm-0123456789ab";
+        let a = host_kernel_store_path(dir, pkg, b"CONFIG_A=y\n", "recipe");
+        assert_eq!(
+            a,
+            host_kernel_store_path(dir, pkg, b"CONFIG_A=y\n", "recipe")
+        );
+        assert_ne!(
+            a,
+            host_kernel_store_path(dir, pkg, b"CONFIG_B=y\n", "recipe")
+        );
+        assert_ne!(
+            a,
+            host_kernel_store_path(
+                dir,
+                "linux-image-7.3.6-fcvm-ba9876543210",
+                b"CONFIG_A=y\n",
+                "recipe"
+            )
+        );
+        assert!(a.starts_with(dir));
+    }
+
+    /// #2400, 2: the build script is generated by fcvm, and the build-input SHA in the
+    /// package name does not cover it, so a change to how the package is built (a config
+    /// step, a packaging option) left the old package in the store under the same name.
+    /// The name carries a digest of the script, taken without the checkout's path so two
+    /// checkouts of one tree share the package.
+    /// #2409, 2: a checkout path that also appears elsewhere in the script (here as the
+    /// prefix of another path) is part of the recipe; only the patches directory's value
+    /// loses it.
+    #[test]
+    fn the_recipe_replaces_the_checkout_path_only_in_the_patches_directory_line() {
+        let script = "PATCHES_DIR=\"/a/kernel/patches\"\nmkdir /a-work /a/b\n";
+        assert_eq!(
+            host_kernel_recipe(script, Path::new("/a")),
+            "PATCHES_DIR=\"<repo>/kernel/patches\"\nmkdir /a-work /a/b\n"
+        );
+    }
+
+    /// A patches directory outside the checkout whose path starts with the checkout's text is
+    /// not under the checkout and keeps its path.
+    #[test]
+    fn the_recipe_keeps_a_patches_directory_that_only_shares_the_checkouts_prefix() {
+        let script = "PATCHES_DIR=\"/a-other/p\"\n";
+        assert_eq!(host_kernel_recipe(script, Path::new("/a")), script);
+    }
+
+    #[test]
+    fn the_stored_host_kernel_package_is_keyed_by_the_build_recipe() {
+        let host = amd64_host_kernel();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let other = tempfile::tempdir().unwrap();
+        if let Some(fragment) = &host.config_fragment {
+            let to = other.path().join(fragment);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(repo.join(fragment), to).unwrap();
+        }
+        let script = generate_host_kernel_build_script(&host, "0123456789ab", repo).unwrap();
+        let elsewhere =
+            generate_host_kernel_build_script(&host, "0123456789ab", other.path()).unwrap();
+        assert_ne!(script, elsewhere, "the script names its checkout");
+
+        let dir = Path::new("/store/kernels/host");
+        let pkg = "linux-image-7.3.6-fcvm-0123456789ab";
+        let key = |script: &str, root: &Path| {
+            host_kernel_store_path(dir, pkg, b"CONFIG_A=y\n", &host_kernel_recipe(script, root))
+        };
+        assert_eq!(
+            key(&script, repo),
+            key(&elsewhere, other.path()),
+            "two checkouts of one tree must name the same package"
+        );
+        let changed = script.replace("olddefconfig", "olddefconfig V=1");
+        assert_ne!(changed, script);
+        assert_ne!(
+            key(&script, repo),
+            key(&changed, repo),
+            "a change to the build script kept the stored package's name"
+        );
+    }
+
+    /// A stored package is installed and nothing is built; with none stored, the build runs;
+    /// an unreadable stored archive falls back to the build, and a dpkg failure does not.
+    #[tokio::test]
+    async fn a_stored_host_kernel_package_is_installed_instead_of_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = dir.path().join("pkg.deb");
+        let built = std::sync::atomic::AtomicBool::new(false);
+        let installed = std::sync::Mutex::new(Vec::new());
+
+        let source = install_stored_or_build(
+            &stored,
+            |p| async {
+                installed.lock().unwrap().push(p);
+                Ok(())
+            },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            source,
+            HostKernelSource::Built,
+            "nothing stored, so it builds"
+        );
+        assert!(built.swap(false, std::sync::atomic::Ordering::SeqCst));
+        assert!(installed.lock().unwrap().is_empty());
+
+        std::fs::write(&stored, b"deb").unwrap();
+        let source = install_stored_or_build(
+            &stored,
+            |p| async {
+                installed.lock().unwrap().push(p);
+                Ok(())
+            },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source, HostKernelSource::Store);
+        assert!(
+            !built.load(std::sync::atomic::Ordering::SeqCst),
+            "a stored package was present and the kernel was built anyway"
+        );
+        assert_eq!(*installed.lock().unwrap(), vec![stored.clone()]);
+
+        // dpkg failed on a package it unpacked: a build would meet the same state.
+        let err = install_stored_or_build(
+            &stored,
+            |_| async { bail!("dpkg -i failed") },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("dpkg -i failed"), "{err}");
+        assert!(
+            !built.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed dpkg install of the stored package started a build"
+        );
+
+        // An archive that cannot be read unpacked nothing, so the build installs instead.
+        let source = install_stored_or_build(
+            &stored,
+            |_| async { Err(UnusableStoredPackage("not an archive".into()).into()) },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source, HostKernelSource::Built);
+        assert!(built.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Publishing stages a temporary name of its own and renames it into place: racing
+    /// publishers of the same package leave one complete file, no temporary file and no
+    /// reclaim record, and a failed copy leaves neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn publishing_a_host_kernel_package_renames_a_private_temporary_file_into_place() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        let payload = vec![7u8; 1 << 20];
+        std::fs::write(&deb, &payload).unwrap();
+        let store = t.stored.parent().unwrap().to_path_buf();
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (deb, stored, data, digests) = (
+                deb.clone(),
+                t.stored.clone(),
+                t.data.clone(),
+                t.digests.clone(),
+            );
+            set.spawn(
+                async move { publish_host_kernel_package(&deb, &stored, &data, &digests).await },
+            );
+        }
+        while let Some(result) = set.join_next().await {
+            result.unwrap().unwrap();
+        }
+        assert_eq!(std::fs::read(&t.stored).unwrap(), payload);
+        let names: Vec<_> = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![t.stored.file_name().unwrap().to_string_lossy().into_owned()]
+        );
+        let owners = crate::reclaim::owner_dir_in(&t.data).unwrap();
+        assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
+
+        // A rename gives the name a new inode. A writer that wrote the final name in place
+        // would change the bytes of everything else linked to the old file, such as a
+        // reader that has it open.
+        let witness = t.root.join("witness");
+        std::fs::write(&witness, b"old").unwrap();
+        std::fs::remove_file(&t.stored).unwrap();
+        std::fs::hard_link(&witness, &t.stored).unwrap();
+        publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&t.stored).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(&witness).unwrap(),
+            b"old",
+            "the package was written in place, not renamed over the old file"
+        );
+
+        let other = store.join("other.deb");
+        assert!(publish_host_kernel_package(
+            &t.root.join("missing.deb"),
+            &other,
+            &t.data,
+            &t.digests
+        )
+        .await
+        .is_err());
+        assert!(!other.exists());
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+        assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
+    }
+
+    /// One publisher stopped while it makes the data directory, and a second publisher that
+    /// runs its whole publish meanwhile: the second never sees a data directory that is made
+    /// but empty, which it would refuse as a mount point with nothing mounted. Both store the
+    /// package. The stop is the `paths.dir_holding.pre_rename` failpoint, parked, so the
+    /// interleaving is the same every run.
+    #[test]
+    fn publishing_a_host_kernel_package_never_sees_a_data_directory_another_publish_is_making() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"deb").unwrap();
+        let park = t.root.join("park");
+        std::fs::create_dir(&park).unwrap();
+        failpoint::arm_from_str(&format!(
+            "paths.dir_holding.pre_rename:park:{}",
+            park.display()
+        ));
+
+        let publish = |deb: PathBuf, stored: PathBuf, data: PathBuf, digests: PathBuf| {
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let published = runtime
+                    .block_on(publish_host_kernel_package(&deb, &stored, &data, &digests))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = done.send(published);
+            });
+            result
+        };
+        // The park directory this process announces its stops in, and a stop's files in it.
+        let actor = || {
+            std::fs::read_dir(&park)
+                .unwrap()
+                .next()
+                .map(|entry| entry.unwrap().path())
+        };
+        let stop = |seq: u32, kind: &str| actor().map(|dir| dir.join(format!("{seq:06}.{kind}")));
+        let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+
+        let first = publish(
+            deb.clone(),
+            t.stored.clone(),
+            t.data.clone(),
+            t.digests.clone(),
+        );
+        while !stop(0, "reached").is_some_and(|path| path.exists()) {
+            assert!(
+                first.try_recv().is_err(),
+                "the first publish ended without stopping while it made the data directory"
+            );
+            assert!(
+                std::time::Instant::now() < guard,
+                "the first publish never stopped while it made the data directory"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // The second publish runs to its end. If it makes the data directory itself, it stops
+        // at the same point and is let through at once.
+        let second = publish(
+            deb.clone(),
+            t.stored.clone(),
+            t.data.clone(),
+            t.digests.clone(),
+        );
+        let second = loop {
+            match second.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(published) => break published,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("the second publish's thread ended without a result: {e}"),
+            }
+            if let Some(reached) = stop(1, "reached").filter(|path| path.exists()) {
+                let go = reached.with_extension("go");
+                if !go.exists() {
+                    std::fs::write(go, b"").unwrap();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "the second publish did not finish"
+            );
+        };
+        std::fs::write(stop(0, "go").unwrap(), b"").unwrap();
+        let first = first
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the first publish did not finish once let go");
+
+        assert_eq!(second, Ok(()), "the second publish failed");
+        assert_eq!(first, Ok(()), "the first publish failed");
+        assert_eq!(std::fs::read(&t.stored).unwrap(), b"deb");
+        let owners = crate::reclaim::owner_dir_in(&t.data).unwrap();
+        assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
+        // Nothing staged is left beside the data directory.
+        let mut beside: Vec<_> = std::fs::read_dir(&t.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, ["assets", "built.deb", "data", "digests", "park"]);
+    }
+
+    /// #2400, 5: the store is in the configured assets directory, which can be a mount point
+    /// that is not mounted yet. Publishing then made `<assets>/kernels/host` in the empty
+    /// mount point, on the disk under it. Nothing is created unless `<assets>/kernels`
+    /// exists, and the error says what to do.
+    #[tokio::test]
+    async fn publishing_into_an_assets_directory_that_is_not_there_creates_nothing() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"deb").unwrap();
+        let assets = t.root.join("unmounted");
+        std::fs::create_dir(&assets).unwrap();
+        let stored = assets.join("kernels/host/linux-image-x.deb");
+        let err = publish_host_kernel_package(&deb, &stored, &t.data, &t.digests)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not mounted"), "{err:#}");
+        assert_eq!(
+            std::fs::read_dir(&assets).unwrap().count(),
+            0,
+            "publishing created directories in an assets directory that is not set up"
+        );
+    }
+
+    #[test]
+    fn an_empty_directory_is_an_unmounted_mount_point_only_on_its_parents_device() {
+        assert!(is_unmounted_mount_point(true, Some(7), Some(7)));
+        assert!(
+            !is_unmounted_mount_point(true, Some(8), Some(7)),
+            "a fresh volume is mounted"
+        );
+        assert!(!is_unmounted_mount_point(false, Some(7), Some(7)));
+        assert!(!is_unmounted_mount_point(true, None, Some(7)));
+    }
+
+    #[test]
+    fn the_recipe_replaces_a_checkout_path_written_with_a_trailing_slash() {
+        let script = "PATCHES_DIR=\"/a/kernel/p\"\n";
+        assert_eq!(
+            host_kernel_recipe(script, Path::new("/a/")),
+            "PATCHES_DIR=\"<repo>/kernel/p\"\n"
+        );
+    }
+
+    /// #2409, 3: a data directory that exists and is empty is an unmounted mount point. The
+    /// publish refuses and makes no `reclaim/` in it.
+    #[tokio::test]
+    async fn a_publish_makes_no_records_in_an_unmounted_data_directory() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"deb").unwrap();
+        std::fs::create_dir(&t.data).unwrap();
+        let err = publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is empty and on its parent"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&t.data).unwrap().count(),
+            0,
+            "the publish wrote records into an unmounted data directory"
+        );
+        assert!(
+            !t.stored.parent().unwrap().exists(),
+            "the refused publish made the store directory"
+        );
+    }
+
+    const PUBLISH_CHILD_DIR: &str = "FCVM_HOST_KERNEL_PUBLISH_CHILD_DIR";
+
+    /// #2400, 4: a publish killed part way runs no teardown. Its temporary file is recorded
+    /// before it exists (a `StoreTemp` with its record in the data directory's owner
+    /// directory), so the next publish, which sweeps that directory, removes it once the
+    /// publisher is dead. The child publishes from a FIFO the test keeps open, so it is
+    /// killed in the middle of the copy.
+    async fn kill_a_publish_part_way(
+        test_name: &str,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let child_layout = |root: &Path| {
+            (
+                root.join("built.deb"),
+                root.join("assets/kernels/host/linux-image-x.deb"),
+                root.join("data"),
+                root.join("digests"),
+            )
+        };
+        if let Some(root) = std::env::var_os(PUBLISH_CHILD_DIR) {
+            let (fifo, stored, data, digests) = child_layout(Path::new(&root));
+            let writer = fifo.clone();
+            std::thread::spawn(move || {
+                let mut w = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&writer)
+                    .unwrap();
+                std::io::Write::write_all(&mut w, &[7u8; 65536]).unwrap();
+                // Hold the FIFO open: the copy waits for more until the test kills us.
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            });
+            let _ = publish_host_kernel_package(&fifo, &stored, &data, &digests).await;
+            panic!("the publish finished: the FIFO was closed");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, stored, data, _) = child_layout(dir.path());
+        std::fs::create_dir_all(dir.path().join("assets/kernels")).unwrap();
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                &format!("setup::kernel::tests::{test_name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PUBLISH_CHILD_DIR, dir.path())
+            .stdout(std::process::Stdio::null());
+        // The child dies with this test, so a failed assertion cannot leave it running.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let store = stored.parent().unwrap().to_path_buf();
+        let temp_with_data = || {
+            std::fs::read_dir(&store).ok()?.flatten().find_map(|e| {
+                let len = e.metadata().ok()?.len();
+                (len == 65536).then(|| e.path())
+            })
+        };
+        // Wait for the state itself: the child has copied what the FIFO holds into its temp.
+        let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let temp = loop {
+            if let Some(temp) = temp_with_data() {
+                break temp;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the publishing child exited ({status}) before its temp held the data");
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "no temp holding the FIFO's 64 KiB appeared in {} within 120 s",
+                store.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(temp.exists(), "the killed publish removed its own temp");
+
+        (dir, temp, stored, data)
+    }
+
+    /// The publish sweeps the owner records of its own data directory first.
+    #[tokio::test]
+    async fn a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes() {
+        let (dir, _temp, stored, data) = kill_a_publish_part_way(
+            "a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes",
+        )
+        .await;
+        let store = stored.parent().unwrap().to_path_buf();
+        let deb = build_test_deb(dir.path(), "fcvm-test-next", 4096);
+        publish_host_kernel_package(&deb, &stored, &data, &dir.path().join("digests"))
+            .await
+            .unwrap();
+        let left: Vec<_> = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| Path::new(name) != stored.file_name().map(Path::new).unwrap())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "a killed publish left {left:?} that the next publish did not remove"
+        );
+    }
+
+    /// #2400, 4: every install sweeps the configured data directory's records, so a publish
+    /// killed after its package was installed is cleaned by an install that returns at
+    /// "already installed" without publishing.
+    #[tokio::test]
+    async fn the_install_sweep_removes_the_temp_of_a_killed_publish() {
+        let (_dir, temp, _stored, data) =
+            kill_a_publish_part_way("the_install_sweep_removes_the_temp_of_a_killed_publish").await;
+        sweep_killed_publishes_in(&data).await;
+        assert!(
+            !temp.exists(),
+            "the sweep an install runs left the killed publish's temp {}",
+            temp.display()
+        );
+    }
+
+    /// The sweep makes nothing in a data directory with no records (an unmounted mount point).
+    #[tokio::test]
+    async fn the_install_sweep_makes_nothing_without_records() {
+        let dir = tempfile::tempdir().unwrap();
+        sweep_killed_publishes_in(dir.path()).await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// The sweep runs before `install_host_kernel` can return at "already installed".
+    #[test]
+    fn the_install_sweeps_before_it_can_return_installed() {
+        let source = include_str!("kernel.rs");
+        let f = source.find("pub async fn install_host_kernel").unwrap();
+        let body = &source[f..];
+        let sweep = body
+            .find("sweep_killed_publishes().await")
+            .expect("no sweep");
+        let installed = body.find("Host kernel already installed").unwrap();
+        assert!(
+            sweep < installed,
+            "the sweep runs after the installed return"
+        );
     }
 
     /// `install-host-kernel` on a box where the package is already installed (a host
@@ -4198,7 +6835,16 @@ cp vmlinux arch/arm64/boot/Image
     ) -> String {
         let repo = profile.firecracker_repo.as_deref().unwrap_or("");
         let branch = profile.firecracker_branch.as_deref().unwrap_or("main");
-        compute_firecracker_sha_for_fields(repo, branch, commit_hash, arch, libc_tag)
+        compute_firecracker_sha_for_fields(repo, branch, commit_hash, build_env(arch, libc_tag))
+    }
+
+    /// A build environment with no libseccomp pin.
+    fn build_env<'a>(arch: &'a str, libc_tag: &'a str) -> FirecrackerBuildEnvironment<'a> {
+        FirecrackerBuildEnvironment {
+            arch,
+            libc_tag,
+            libseccomp: "",
+        }
     }
 
     #[test]
@@ -4252,6 +6898,413 @@ cp vmlinux arch/arm64/boot/Image
         );
     }
 
+    /// A libseccomp pin for tests; nothing downloads it.
+    fn libseccomp_pin(version: &str) -> crate::setup::libseccomp::LibseccompConfig {
+        crate::setup::libseccomp::LibseccompConfig {
+            version: version.to_string(),
+            archive_sha256: "ab".repeat(32),
+            archives: vec!["https://example.invalid/libseccomp.tar.gz".to_string()],
+        }
+    }
+
+    /// The build script links libseccomp and compiles the binary's seccomp
+    /// policy with it. A binary built against one libseccomp must not be found
+    /// under the name of a build against another, or against the host's own.
+    #[test]
+    fn firecracker_cache_key_includes_the_libseccomp_identity() {
+        let name = |libc_tag: &str, libseccomp: &str| {
+            compute_firecracker_sha_for_fields(
+                REPO,
+                BRANCH,
+                PINNED_COMMIT,
+                FirecrackerBuildEnvironment {
+                    arch: "aarch64",
+                    libc_tag,
+                    libseccomp,
+                },
+            )
+        };
+        assert_eq!(
+            name("libc-2.39", "0123456789ab"),
+            name("libc-2.39", "0123456789ab"),
+            "one build named two binaries"
+        );
+        assert_ne!(
+            name("libc-2.39", ""),
+            name("libc-2.39", "0123456789ab"),
+            "a build against the host's libseccomp and one against the pin share a name"
+        );
+        assert_ne!(
+            name("libc-2.39", "0123456789ab"),
+            name("libc-2.39", "ba9876543210"),
+            "builds against two libseccomp archives share a name"
+        );
+        assert_ne!(
+            name("libc-2.3", "90123456789ab"),
+            name("libc-2.39", "0123456789ab"),
+            "a byte moved between the libc and libseccomp fields names the same binary"
+        );
+    }
+
+    /// bench/chromium/reqbench.py computes the same name from the same fields
+    /// (`firecracker_build_name`), to tie the binary a golden ran on to a commit.
+    /// Its test `test_the_name_fcvm_gives_these_fields` holds this literal too.
+    #[test]
+    fn the_firecracker_binary_name_is_the_one_the_bench_harness_computes() {
+        let eights = "8".repeat(40);
+        let name = |libseccomp: &str| {
+            profile_firecracker_path_for_build(
+                Path::new("/store"),
+                "default",
+                "ejc3/firecracker",
+                "agent/uffd-minor",
+                &eights,
+                FirecrackerBuildEnvironment {
+                    arch: "aarch64",
+                    libc_tag: "libc-2.39",
+                    libseccomp,
+                },
+            )
+        };
+        assert_eq!(
+            name("22445fa649f2"),
+            Path::new("/store/firecracker-default-bfa6c545b763.bin")
+        );
+        assert_eq!(
+            name(""),
+            Path::new("/store/firecracker-default-dc3c73e0fee4.bin")
+        );
+    }
+
+    /// Setup names the binary it builds from the profile's libseccomp pin, and
+    /// a launch resolves the pinned commit to that name without the network. A
+    /// profile without the pin names another binary: the one built against the
+    /// host's library.
+    #[tokio::test]
+    async fn setup_and_launch_name_one_binary_for_a_libseccomp_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pin = libseccomp_pin("2.6.1");
+        let profile = KernelProfile {
+            firecracker_repo: Some(REPO.to_string()),
+            firecracker_branch: Some(BRANCH.to_string()),
+            firecracker_commit: Some(PINNED_COMMIT.to_string()),
+            firecracker_libseccomp: Some(pin.clone()),
+            ..Default::default()
+        };
+        let identity = profile_libseccomp_identity(&profile);
+        assert_eq!(identity, crate::setup::libseccomp::content_hash(&pin));
+
+        let calls = std::cell::Cell::new(0);
+        let step = plan_firecracker_setup(
+            dir,
+            "default",
+            REPO,
+            BRANCH,
+            Some(PINNED_COMMIT),
+            &identity,
+            moved_branch_remote(&calls),
+        )
+        .await
+        .unwrap();
+        let FirecrackerSetupStep::Build { path: built, .. } = step else {
+            panic!("nothing is built yet, got {step:?}");
+        };
+        let launched = |profile: KernelProfile| async move {
+            get_profile_firecracker_path_in(&profile, "default", dir)
+                .await
+                .unwrap()
+                .expect("the profile configures a Firecracker")
+        };
+        assert_eq!(launched(profile.clone()).await, built);
+        assert_eq!(calls.get(), 0);
+
+        let moved_pin = KernelProfile {
+            firecracker_libseccomp: Some(libseccomp_pin("2.6.2")),
+            ..profile.clone()
+        };
+        let unpinned = KernelProfile {
+            firecracker_libseccomp: None,
+            ..profile
+        };
+        assert_eq!(profile_libseccomp_identity(&unpinned), "");
+        assert_ne!(launched(moved_pin).await, built);
+        assert_ne!(launched(unpinned).await, built);
+    }
+
+    /// A Firecracker build with a libseccomp pin gives rustc the archive's
+    /// directory as a library search path through `--config build.rustflags`,
+    /// takes cargo's flag and target variables out of the build's environment,
+    /// and is refused before cargo runs when it would link another library: the
+    /// archive is missing (the error names the setup step), a libseccomp sits
+    /// where Firecracker's build looks first, or the checkout's configuration
+    /// keeps `build.rustflags` from the link.
+    #[test]
+    fn the_firecracker_build_links_the_pinned_libseccomp_or_names_fcvm_setup() {
+        let store = tempfile::tempdir().unwrap();
+        let search = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let (search, tree) = (search.path(), tree.path());
+        let pin = libseccomp_pin("2.6.1");
+        let cargo = Path::new("/usr/bin/cargo");
+        let build = |pin: Option<&crate::setup::libseccomp::LibseccompConfig>| {
+            firecracker_build_command(cargo, tree, pin, store.path(), search)
+        };
+        let args = |command: &Command| {
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let removed = |command: &Command| {
+            let mut names: Vec<_> = command
+                .as_std()
+                .get_envs()
+                .map(|(name, value)| {
+                    assert_eq!(value, None, "{name:?} is set");
+                    name.to_str().unwrap().to_string()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+
+        let error = build(Some(&pin)).expect_err("the archive is not built");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("fcvm setup") && text.contains("libseccomp"),
+            "{text}"
+        );
+
+        let archive_dir = store
+            .path()
+            .join(crate::setup::libseccomp::content_hash(&pin));
+        std::fs::create_dir(&archive_dir).unwrap();
+        std::fs::write(archive_dir.join("libseccomp.a"), b"!<arch>\n").unwrap();
+
+        let command = build(Some(&pin)).unwrap();
+        let args_with_pin = args(&command);
+        assert_eq!(
+            args_with_pin[..5],
+            ["build", "--release", "-p", "firecracker", "--config"]
+        );
+        // The value is TOML that cargo reads as build.rustflags and joins with
+        // the checkout's own.
+        assert_eq!(args_with_pin.len(), 6);
+        let config: toml::Value = toml::from_str(&args_with_pin[5]).unwrap();
+        assert_eq!(
+            config["build"]["rustflags"],
+            toml::Value::Array(vec![
+                toml::Value::String("-L".into()),
+                toml::Value::String(format!("native={}", archive_dir.display())),
+            ])
+        );
+        assert_eq!(
+            removed(&command),
+            [
+                "CARGO_BUILD_RUSTFLAGS",
+                "CARGO_BUILD_TARGET",
+                "CARGO_ENCODED_RUSTFLAGS",
+                "RUSTFLAGS"
+            ]
+        );
+        assert_eq!(command.as_std().get_current_dir(), Some(tree));
+
+        // The seccompiler-bin build of the same checkout links libseccomp too, and gets the
+        // same search path and environment. The confined filter build is what runs it.
+        let compiler =
+            seccompiler_build_command(cargo, tree, Some(&pin), store.path(), search).unwrap();
+        let compiler_args = args(&compiler);
+        assert_eq!(
+            compiler_args[..7],
+            [
+                "build",
+                "--release",
+                "-p",
+                "seccompiler",
+                "--bin",
+                "seccompiler-bin",
+                "--config"
+            ]
+        );
+        assert_eq!(compiler_args[7..], args_with_pin[5..]);
+        assert_eq!(removed(&compiler), removed(&command));
+        let source = include_str!("kernel.rs");
+        let filters = &source[source
+            .find(concat!("async fn ensure_confined", "_seccomp("))
+            .unwrap()..];
+        let filters = &filters[..filters.find("\n}\n").unwrap()];
+        assert!(
+            filters.contains("seccompiler_build_command(")
+                && filters.contains("ensure_libseccomp(libseccomp)"),
+            "the confined filter build does not build its compiler against the pinned \
+             libseccomp"
+        );
+
+        // No pin: the build links the host's library, with the command and the
+        // environment as they were.
+        let command = build(None).unwrap();
+        assert_eq!(args(&command), ["build", "--release", "-p", "firecracker"]);
+        assert!(removed(&command).is_empty());
+
+        // A libseccomp where Firecracker's build looks first would be linked in
+        // place of the pinned one.
+        for shadow in ["libseccomp.so", "libseccomp.a"] {
+            let shadow = search.join(shadow);
+            std::fs::write(&shadow, b"").unwrap();
+            let error = build(Some(&pin)).expect_err("another libseccomp would be linked");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(shadow.to_str().unwrap()) && text.contains("2.6.1"),
+                "{text}"
+            );
+            // Without a pin that library is the one the build is meant to link.
+            build(None).unwrap();
+            std::fs::remove_file(&shadow).unwrap();
+        }
+
+        // build.rustflags of the checkout's own is joined with the search path:
+        // the v1.17.0-based pins set it.
+        std::fs::create_dir(tree.join(".cargo")).unwrap();
+        let config = tree.join(".cargo/config.toml");
+        std::fs::write(
+            &config,
+            "[build]\ntarget-dir = \"build/cargo_target\"\nrustflags = [\"-Ccodegen-units=1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(args(&build(Some(&pin)).unwrap()), args_with_pin);
+        // Flags for a target take the place of build.rustflags, and with a build
+        // target cargo keeps build.rustflags from build scripts.
+        for (conflict, says) in [
+            (
+                "[target.'cfg(target_env = \"musl\")']\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\n",
+                "for a target",
+            ),
+            (
+                "[build]\ntarget = \"aarch64-unknown-linux-musl\"\n",
+                "names a build target",
+            ),
+        ] {
+            std::fs::write(&config, conflict).unwrap();
+            let error = build(Some(&pin)).expect_err("the search path would not reach the link");
+            assert!(format!("{error:#}").contains(says), "{error:#}");
+            build(None).unwrap();
+        }
+    }
+
+    /// After a build with a libseccomp pin, a build script that names a shared
+    /// libseccomp fails the build, and so does cargo reporting no build script to check:
+    /// the pinned archive is linked statically, so either means the search path did not
+    /// reach the link. The scripts are the ones cargo's messages name, in either of its
+    /// build directory layouts.
+    #[test]
+    fn a_build_script_linked_against_a_shared_libseccomp_fails_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = |package: &str, kind: &str, path: &Path| {
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "package_id": format!("path+file:///fc/src/{package}#1.13.0"),
+                "target": {"kind": [kind], "name": "build-script-build"},
+                "filenames": [path],
+                "executable": null,
+            })
+            .to_string()
+        };
+        let other = dir.path().join("aws-lc-sys-build-script-build");
+        std::fs::write(&other, b"\x7fELF libseccomp.so.2").unwrap();
+        let verify = |messages: &[String]| {
+            let built =
+                crate::cargo_layout::Artifacts::parse(messages.join("\n").as_bytes()).unwrap();
+            verify_build_script_links_libseccomp_statically(&built)
+        };
+
+        let error = verify(&[artifact("aws-lc-sys", "custom-build", &other)])
+            .expect_err("no firecracker build script");
+        assert!(
+            format!("{error:#}").contains("cannot be checked"),
+            "{error:#}"
+        );
+
+        for script in [
+            "release/build/firecracker-0123456789abcdef/build-script-build",
+            "release/build/firecracker/0123456789abcdef/out/build_script_build",
+        ] {
+            let script = dir.path().join(script);
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            let messages = [
+                artifact("aws-lc-sys", "custom-build", &other),
+                artifact("firecracker", "custom-build", &script),
+            ];
+            std::fs::write(
+                &script,
+                b"\x7fELF libc.so.6 seccomp_export_bpf_mem libgcc_s.so.1",
+            )
+            .unwrap();
+            verify(&messages).expect("a statically linked libseccomp");
+
+            std::fs::write(&script, b"\x7fELF libc.so.6 libseccomp.so.2 libgcc_s.so.1").unwrap();
+            let error = verify(&messages).expect_err("a shared libseccomp");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(script.to_str().unwrap()) && text.contains("shared libseccomp"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Both builds of a Firecracker checkout find what they built through the cargo
+    /// running this test, whatever its build directory layout: the firecracker binary and
+    /// its build script, and seccompiler-bin. A Cargo that moves its outputs again fails
+    /// here.
+    #[tokio::test]
+    async fn firecracker_builds_find_their_outputs_with_the_running_cargo() {
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        let write = |path: &str, text: &str| {
+            let path = tree.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"src/firecracker\", \"src/seccompiler\"]\nresolver = \"2\"\n",
+        );
+        write(
+            "src/firecracker/Cargo.toml",
+            "[package]\nname = \"firecracker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("src/firecracker/build.rs", "fn main() {}\n");
+        write("src/firecracker/src/main.rs", "fn main() {}\n");
+        write(
+            "src/seccompiler/Cargo.toml",
+            "[package]\nname = \"seccompiler\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"seccompiler-bin\"\npath = \"src/main.rs\"\n",
+        );
+        write("src/seccompiler/src/main.rs", "fn main() {}\n");
+
+        let cargo = cargo_program().unwrap();
+        let search = tree.join("no-libseccomp-here");
+        let store = tree.join("store");
+        let run = |mut command: Command| async move {
+            command
+                .arg("--offline")
+                .env("CARGO_TARGET_DIR", tree.join("build/cargo_target"));
+            crate::cargo_layout::build(&mut command).await.unwrap()
+        };
+
+        let built =
+            run(firecracker_build_command(&cargo, tree, None, &store, &search).unwrap()).await;
+        let binary = built.executable("firecracker", "firecracker").unwrap();
+        assert!(binary.is_file(), "{}", binary.display());
+        verify_build_script_links_libseccomp_statically(&built).unwrap();
+
+        let built =
+            run(seccompiler_build_command(&cargo, tree, None, &store, &search).unwrap()).await;
+        let compiler = built.executable("seccompiler", "seccompiler-bin").unwrap();
+        assert!(compiler.is_file(), "{}", compiler.display());
+    }
+
     /// A remote lookup that counts its calls and answers that the branch has
     /// moved past the pin, the way a force-push leaves it.
     fn moved_branch_remote(
@@ -4278,6 +7331,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             Some(PINNED_COMMIT),
+            "",
             moved_branch_remote(&calls),
         )
         .await
@@ -4316,6 +7370,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             Some(PINNED_COMMIT),
+            "",
             moved_branch_remote(&calls),
         )
         .await
@@ -4355,6 +7410,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             Some("ABCDEF"),
+            "",
             moved_branch_remote(&calls),
         )
         .await
@@ -4380,6 +7436,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             None,
+            "",
             moved_branch_remote(&calls),
         )
         .await
@@ -4400,7 +7457,7 @@ cp vmlinux arch/arm64/boot/Image
             other => panic!("the branch's built commit must be kept, got {other:?}"),
         }
 
-        let step = plan_firecracker_setup(dir, "default", REPO, BRANCH, None, || {
+        let step = plan_firecracker_setup(dir, "default", REPO, BRANCH, None, "", || {
             std::future::ready(Ok(PINNED_COMMIT.to_string()))
         })
         .await
@@ -4428,7 +7485,7 @@ cp vmlinux arch/arm64/boot/Image
             other => panic!("a branch commit that is not built must be built, got {other:?}"),
         }
 
-        let step = plan_firecracker_setup(dir, "default", REPO, BRANCH, None, || {
+        let step = plan_firecracker_setup(dir, "default", REPO, BRANCH, None, "", || {
             std::future::ready(Err(anyhow::anyhow!(
                 "git ls-remote failed: could not resolve host"
             )))
@@ -4624,8 +7681,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             commit,
-            std::env::consts::ARCH,
-            &libc_version_tag(),
+            FirecrackerBuildEnvironment::host(&libc_version_tag(), ""),
         )
     }
 
@@ -4678,8 +7734,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             PINNED_COMMIT,
-            "aarch64",
-            "glibc-2.39",
+            build_env("aarch64", "glibc-2.39"),
         );
         std::fs::write(&arm_path, b"arm firecracker").unwrap();
         record_firecracker_resolution_in(dir, "default", REPO, BRANCH, PINNED_COMMIT, &arm_path);
@@ -4691,8 +7746,7 @@ cp vmlinux arch/arm64/boot/Image
                 REPO,
                 BRANCH,
                 TTL,
-                "x86_64",
-                "glibc-2.39",
+                build_env("x86_64", "glibc-2.39"),
             )
             .is_none(),
             "a manifest path for another architecture must not bypass the cache key"
@@ -4704,8 +7758,7 @@ cp vmlinux arch/arm64/boot/Image
                 REPO,
                 BRANCH,
                 TTL,
-                "aarch64",
-                "musl-1.2.5",
+                build_env("aarch64", "musl-1.2.5"),
             )
             .is_none(),
             "a manifest path for another libc must not bypass the cache key"
@@ -4722,8 +7775,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             PINNED_COMMIT,
-            "aarch64",
-            "glibc-2.39",
+            build_env("aarch64", "glibc-2.39"),
         );
         let x86_path = profile_firecracker_path_for_build(
             dir,
@@ -4731,8 +7783,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             PINNED_COMMIT,
-            "x86_64",
-            "glibc-2.39",
+            build_env("x86_64", "glibc-2.39"),
         );
         std::fs::write(&arm_path, b"arm firecracker").unwrap();
         std::fs::write(&x86_path, b"x86 firecracker").unwrap();
@@ -4744,10 +7795,7 @@ cp vmlinux arch/arm64/boot/Image
             BRANCH,
             PINNED_COMMIT,
             &arm_path,
-            FirecrackerBuildEnvironment {
-                arch: "aarch64",
-                libc_tag: "glibc-2.39",
-            },
+            build_env("aarch64", "glibc-2.39"),
         );
         record_firecracker_resolution_in_for_build(
             dir,
@@ -4756,10 +7804,7 @@ cp vmlinux arch/arm64/boot/Image
             BRANCH,
             PINNED_COMMIT,
             &x86_path,
-            FirecrackerBuildEnvironment {
-                arch: "x86_64",
-                libc_tag: "glibc-2.39",
-            },
+            build_env("x86_64", "glibc-2.39"),
         );
 
         assert_eq!(
@@ -4769,8 +7814,7 @@ cp vmlinux arch/arm64/boot/Image
                 REPO,
                 BRANCH,
                 TTL,
-                "aarch64",
-                "glibc-2.39",
+                build_env("aarch64", "glibc-2.39"),
             ),
             Some(arm_path),
             "publishing x86 must not evict the ARM resolution manifest"
@@ -4782,8 +7826,7 @@ cp vmlinux arch/arm64/boot/Image
                 REPO,
                 BRANCH,
                 TTL,
-                "x86_64",
-                "glibc-2.39",
+                build_env("x86_64", "glibc-2.39"),
             ),
             Some(x86_path),
             "both exact binaries must remain available to offline launches"
@@ -4803,8 +7846,7 @@ cp vmlinux arch/arm64/boot/Image
                 "default",
                 REPO,
                 BRANCH,
-                "aarch64",
-                "glibc-2.39",
+                build_env("aarch64", "glibc-2.39"),
             )
             .unwrap()
             .is_none(),
@@ -4884,8 +7926,7 @@ cp vmlinux arch/arm64/boot/Image
                 "default",
                 REPO,
                 BRANCH,
-                std::env::consts::ARCH,
-                &libc_version_tag(),
+                FirecrackerBuildEnvironment::host(&libc_version_tag(), ""),
             )
             .unwrap(),
             Some(binary)
@@ -4908,8 +7949,7 @@ cp vmlinux arch/arm64/boot/Image
             REPO,
             BRANCH,
             PINNED_COMMIT,
-            std::env::consts::ARCH,
-            &libc_version_tag(),
+            FirecrackerBuildEnvironment::host(&libc_version_tag(), ""),
         );
         std::fs::write(&binary, b"pinned firecracker").unwrap();
         record_firecracker_resolution_in(dir, "default", REPO, BRANCH, PINNED_COMMIT, &binary);
@@ -5188,5 +8228,298 @@ cp vmlinux arch/arm64/boot/Image
         std::fs::create_dir_all(&bare_home).unwrap();
         let found = resolve_cargo(None, Some(empty.into_os_string()), &[bare_home]);
         assert_eq!(found, None);
+    }
+
+    /// A release kernel is installed only as the bytes its table records: an asset
+    /// replaced under the same release name is refused and nothing is published.
+    #[tokio::test]
+    async fn a_release_kernel_whose_bytes_are_not_the_recorded_ones_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        let owners = crate::reclaim::owner_dir_in(records.path()).unwrap();
+        let mut kernel = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        kernel.resize(64, 0);
+        let recorded = hex::encode(Sha256::digest(&kernel));
+        let asset = dir
+            .path()
+            .join("vmlinux-default-1.0-x86_64-0123456789ab.bin");
+        let url = format!("file://{}", asset.display());
+        let dest = dir.path().join("store-vmlinux.bin");
+        let no_wait = std::time::Duration::ZERO;
+
+        let mut replaced = kernel.clone();
+        replaced[63] = 1;
+        std::fs::write(&asset, &replaced).unwrap();
+        let err = download_kernel_into(
+            crate::setup::StoreTemp::new_in(&owners, &dest).unwrap(),
+            &url,
+            &recorded,
+            &dest,
+            no_wait,
+        )
+        .await
+        .expect_err("an asset whose bytes are not the recorded ones was accepted");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&recorded) && text.contains("kernel_artifact_sha256"),
+            "{text}"
+        );
+        assert!(
+            !dest.exists(),
+            "a refused kernel was published at {}",
+            dest.display()
+        );
+
+        std::fs::write(&asset, &kernel).unwrap();
+        download_kernel_into(
+            crate::setup::StoreTemp::new_in(&owners, &dest).unwrap(),
+            &url,
+            &recorded,
+            &dest,
+            no_wait,
+        )
+        .await
+        .expect("the recorded bytes are the release");
+        assert_eq!(std::fs::read(&dest).unwrap(), kernel);
+    }
+
+    /// The builds of the publishing matrix (every architecture and libc `vmm.yml` publishes,
+    /// [`PUBLISHED_ARCHES`] × [`PUBLISHED_LIBCS`]) of each VMM pin of `plan` that has any build
+    /// recorded, which are missing from the records or recorded with other fields. A pin with no
+    /// build recorded yet is skipped: its pull request lands before `vmm.yml` publishes it.
+    ///
+    /// [`PUBLISHED_ARCHES`]: crate::setup::vmm_artifacts::PUBLISHED_ARCHES
+    /// [`PUBLISHED_LIBCS`]: crate::setup::vmm_artifacts::PUBLISHED_LIBCS
+    fn matrix_builds_missing_from_records(plan: &crate::setup::rootfs::Plan) -> Vec<String> {
+        use crate::setup::vmm_artifacts::{PUBLISHED_ARCHES, PUBLISHED_LIBCS};
+        let records = &plan.vmm_artifacts;
+        let mut problems = Vec::new();
+        let mut check = |kind: &str, commit: &str, arch: &str, libc: &str, name: String| {
+            if !records.files.iter().any(|f| f.commit == commit) {
+                return;
+            }
+            match records.find(&name) {
+                None => problems.push(format!(
+                    "{kind} at {commit}: {name} ({arch}, {libc}) is in vmm.yml's matrix but \
+                     not recorded"
+                )),
+                Some(f) if f.commit != commit || f.arch != arch || f.libc != libc => {
+                    problems.push(format!("{kind}: {name} is recorded as {f:?}"))
+                }
+                Some(_) => {}
+            }
+        };
+        for arch in PUBLISHED_ARCHES {
+            let key = match *arch {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                other => panic!("no config architecture for {other}"),
+            };
+            for (_, libc) in PUBLISHED_LIBCS {
+                for (name, by_arch) in &plan.kernel_profiles {
+                    let Some(profile) = by_arch.get(key) else {
+                        continue;
+                    };
+                    let (Some(_), Some(commit)) = (
+                        profile.firecracker_repo.as_deref(),
+                        profile.firecracker_commit.as_deref(),
+                    ) else {
+                        continue;
+                    };
+                    if !profile.is_published() {
+                        continue;
+                    }
+                    check(
+                        &format!("Firecracker for profile {name}"),
+                        commit,
+                        arch,
+                        libc,
+                        firecracker_name_for(name, profile, libc, arch),
+                    );
+                }
+                if let Some(ch) = plan.cloud_hypervisor.as_ref() {
+                    let name = cloud_hypervisor_file_name(
+                        &ch.repo,
+                        &ch.commit,
+                        arch,
+                        libc,
+                        &pinned_rust_toolchain().unwrap(),
+                    );
+                    check("Cloud Hypervisor", &ch.commit, arch, libc, name);
+                }
+            }
+        }
+        problems
+    }
+
+    /// The published kernel profiles of this architecture that build a pinned Firecracker.
+    fn vmm_profiles(plan: &crate::setup::rootfs::Plan) -> Vec<(&String, &KernelProfile)> {
+        plan.kernel_profiles
+            .iter()
+            .filter_map(|(name, by_arch)| {
+                by_arch
+                    .get(crate::setup::rootfs::config_arch())
+                    .map(|p| (name, p))
+            })
+            .filter(|(_, p)| {
+                p.is_published() && p.firecracker_repo.is_some() && p.firecracker_commit.is_some()
+            })
+            .collect()
+    }
+
+    /// The store name a host on `arch` with `libc` gives `profile`'s Firecracker. The libseccomp
+    /// the build links is named for that architecture and libc too, not this host's.
+    fn firecracker_name_for(name: &str, profile: &KernelProfile, libc: &str, arch: &str) -> String {
+        let libseccomp = profile
+            .firecracker_libseccomp
+            .as_ref()
+            .map(|config| crate::setup::libseccomp::content_hash_for(config, arch, libc))
+            .unwrap_or_default();
+        let build = FirecrackerBuildEnvironment {
+            arch,
+            libc_tag: libc,
+            libseccomp: &libseccomp,
+        };
+        profile_firecracker_path_for_build(
+            Path::new(""),
+            name,
+            profile.firecracker_repo.as_deref().unwrap(),
+            profile.firecracker_branch.as_deref().unwrap_or("main"),
+            profile.firecracker_commit.as_deref().unwrap(),
+            build,
+        )
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    fn repo_plan() -> crate::setup::rootfs::Plan {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/rootfs-config.toml");
+        crate::setup::rootfs::load_config(Some(path)).unwrap().0
+    }
+
+    /// Every build of vmm.yml's matrix is recorded for each pin that has builds recorded, so the
+    /// self-hosted lanes, which run on the matrix's libcs, install instead of build. It does not
+    /// depend on this host's libc: a host outside the matrix builds locally (the next test).
+    #[test]
+    fn every_build_of_the_publishing_matrix_is_recorded_wherever_its_pins_are() {
+        let problems = matrix_builds_missing_from_records(&repo_plan());
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// A host whose libc vmm.yml does not publish for finds no recorded build named as it names
+    /// its own, so the install reports none and setup builds the VMM locally; nothing is
+    /// downloaded and nothing fails.
+    #[tokio::test]
+    async fn a_host_libc_outside_the_publishing_matrix_builds_locally() {
+        let plan = repo_plan();
+        let dir = tempfile::tempdir().unwrap();
+        let arch = std::env::consts::ARCH;
+        let mut names: Vec<String> = vmm_profiles(&plan)
+            .into_iter()
+            .map(|(name, profile)| firecracker_name_for(name, profile, "libc-9.99", arch))
+            .collect();
+        if let Some(ch) = plan.cloud_hypervisor.as_ref() {
+            names.push(cloud_hypervisor_file_name(
+                &ch.repo,
+                &ch.commit,
+                arch,
+                "libc-9.99",
+                &pinned_rust_toolchain().unwrap(),
+            ));
+        }
+        assert!(!names.is_empty());
+        for name in names {
+            let dest = dir.path().join(&name);
+            let installed = crate::setup::vmm_artifacts::install(
+                &plan.vmm_artifacts,
+                &dest,
+                std::time::Duration::ZERO,
+                |_| bail!("no build should reach the check"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: an unrecorded build is an error: {e:#}"));
+            assert!(!installed, "{name} was installed");
+            assert!(!dest.exists());
+        }
+    }
+
+    /// The check above on records written for it: the full matrix is clean, and one build of
+    /// it missing is a finding, whichever libc this host has.
+    #[test]
+    fn a_matrix_build_missing_from_the_records_is_a_finding() {
+        use crate::setup::vmm_artifacts::{VmmArtifact, PUBLISHED_ARCHES, PUBLISHED_LIBCS};
+        let mut plan = repo_plan();
+        let mut files = Vec::new();
+        for arch in PUBLISHED_ARCHES {
+            let key = if *arch == "x86_64" { "amd64" } else { "arm64" };
+            for (_, libc) in PUBLISHED_LIBCS {
+                for (name, by_arch) in &plan.kernel_profiles {
+                    let Some(profile) = by_arch.get(key) else {
+                        continue;
+                    };
+                    if !profile.is_published() || profile.firecracker_commit.is_none() {
+                        continue;
+                    }
+                    files.push(VmmArtifact {
+                        name: firecracker_name_for(name, profile, libc, arch),
+                        commit: profile.firecracker_commit.clone().unwrap(),
+                        arch: arch.to_string(),
+                        libc: libc.to_string(),
+                        sha256: "a".repeat(64),
+                    });
+                }
+            }
+        }
+        assert!(!files.is_empty());
+        plan.vmm_artifacts.files = files;
+        assert_eq!(
+            matrix_builds_missing_from_records(&plan),
+            Vec::<String>::new()
+        );
+        let gone = plan.vmm_artifacts.files.remove(0);
+        let found = matrix_builds_missing_from_records(&plan);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains(&gone.name), "{found:?}");
+    }
+
+    /// PUBLISHED_LIBCS names what decides each libc tag; vmm.yml's legs are those: a host leg
+    /// on the Ubuntu 24.04 runners and a container leg in the bookworm test image, per
+    /// architecture.
+    #[test]
+    fn the_publishing_matrix_is_the_one_vmm_yml_builds() {
+        use crate::setup::vmm_artifacts::{PUBLISHED_ARCHES, PUBLISHED_LIBCS};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workflow: serde_norway::Value = serde_norway::from_str(
+            &std::fs::read_to_string(root.join(".github/workflows/vmm.yml")).unwrap(),
+        )
+        .unwrap();
+        for arch in PUBLISHED_ARCHES {
+            let job = &workflow["jobs"][format!("build-{arch}").as_str()];
+            let runner = job["runs-on"]
+                .as_str()
+                .unwrap_or_else(|| panic!("build-{arch} has no runner"));
+            assert!(
+                runner.starts_with(PUBLISHED_LIBCS[0].0),
+                "build-{arch} runs on {runner}"
+            );
+            let legs: Vec<&str> = job["strategy"]["matrix"]["libc"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(legs, ["host", "container"], "build-{arch}");
+        }
+        let containerfile = std::fs::read_to_string(root.join("Containerfile")).unwrap();
+        let from = containerfile
+            .lines()
+            .find(|l| l.starts_with("FROM "))
+            .unwrap();
+        assert!(
+            from.contains(PUBLISHED_LIBCS[1].0),
+            "the test image is {from}"
+        );
     }
 }

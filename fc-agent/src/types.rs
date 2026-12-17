@@ -1,7 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Plan {
     pub image: String,
     #[serde(default)]
@@ -78,6 +78,10 @@ pub struct Plan {
     /// the TAP/bridge/pasta data path for outbound connections.
     #[serde(default)]
     pub egress_proxy: bool,
+    /// Whether guest TCP to the gateway (10.0.2.2, fd00::2) goes through the egress proxy
+    /// (`proxy::route_gateway`): true with fcvm's TUN stack, which has no pasta to carry it.
+    #[serde(default)]
+    pub gateway_through_egress_proxy: bool,
     /// The host's NTP servers, already resolved to addresses by fcvm. Configured
     /// into the guest's chronyd at boot; empty means the host had none to give.
     #[serde(default)]
@@ -96,12 +100,12 @@ pub struct Plan {
 }
 
 /// The block device holding the NVIDIA driver image.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GpuDriver {
     pub device: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct VolumeMount {
     pub guest_path: String,
     pub vsock_port: u32,
@@ -109,7 +113,7 @@ pub struct VolumeMount {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExtraDiskMount {
     pub device: String,
     pub mount_path: String,
@@ -118,13 +122,13 @@ pub struct ExtraDiskMount {
 }
 
 /// A read-only virtio-pmem device (`/dev/pmemN`) holding an ext4 image.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PmemMount {
     pub device: String,
     pub mount_path: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NfsMount {
     pub host_ip: String,
     pub host_path: String,
@@ -179,6 +183,11 @@ pub struct LatestMetadata {
     /// (`Plan::guest_mtu`); none keeps what the snapshot's guest had.
     #[serde(rename = "guest-mtu", default)]
     pub guest_mtu: Option<u32>,
+    /// Whether guest TCP to the gateway goes through the egress proxy, as the restoring
+    /// namespace's stack needs it (`Plan::gateway_through_egress_proxy`); none keeps what
+    /// the snapshot's guest had.
+    #[serde(rename = "gateway-through-egress-proxy", default)]
+    pub gateway_through_egress_proxy: Option<bool>,
     /// The restoring fcvm takes fc-agent's own lines on the output connection (the `agent`
     /// stream) and logs them. Absent, as from an fcvm older than the stream, means the
     /// host would print them as the container's stderr, so this restore's lines all go
@@ -207,6 +216,12 @@ pub struct RestoreIdentity {
     /// proxy of the run that made the snapshot (`system::apply_proxy_settings`).
     #[serde(default)]
     pub proxy: RestoreProxy,
+    /// Whether eth0 has an IPv6 default route via the boot's gateway: true when the
+    /// restoring host reaches beyond the gateway, false when the gateway is all it
+    /// reaches (the boot's `local`). None, outside rootless and routed networking,
+    /// keeps the route the snapshot's guest had (`network::apply_ipv6_default_route`).
+    #[serde(rename = "ipv6-default-route", default)]
+    pub ipv6_default_route: Option<bool>,
 }
 
 /// The proxy settings a guest is given, at boot (the plan's fields) or at a restore.
@@ -221,7 +236,7 @@ pub struct RestoreProxy {
 }
 
 /// The guest's resolvers, as `fcvm_dns=` and `fcvm_dns_search=` carry them at boot.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct RestoreDns {
     #[serde(default)]
     pub servers: Vec<String>,
@@ -248,6 +263,26 @@ mod tests {
         assert_eq!(metadata.guest_mtu, Some(65520));
         let metadata: LatestMetadata = serde_json::from_str(r#"{"host-time-ns": "1"}"#).unwrap();
         assert_eq!(metadata.guest_mtu, None);
+    }
+
+    /// The gateway route in both documents fcvm writes: the boot plan's
+    /// `gateway_through_egress_proxy` and the restore document's
+    /// `gateway-through-egress-proxy` (absent outside rootless networking).
+    #[test]
+    fn the_boot_plan_and_the_restore_document_name_the_gateway_route() {
+        let plan: Plan =
+            serde_json::from_str(r#"{"image": "i", "gateway_through_egress_proxy": true}"#)
+                .unwrap();
+        assert!(plan.gateway_through_egress_proxy);
+        let plan: Plan = serde_json::from_str(r#"{"image": "i"}"#).unwrap();
+        assert!(!plan.gateway_through_egress_proxy);
+
+        let metadata: LatestMetadata =
+            serde_json::from_str(r#"{"host-time-ns": "1", "gateway-through-egress-proxy": false}"#)
+                .unwrap();
+        assert_eq!(metadata.gateway_through_egress_proxy, Some(false));
+        let metadata: LatestMetadata = serde_json::from_str(r#"{"host-time-ns": "1"}"#).unwrap();
+        assert_eq!(metadata.gateway_through_egress_proxy, None);
     }
 
     /// `agent-log` as fcvm's `RestoreIdentity::write_into` writes it, and absent, which is
@@ -286,6 +321,17 @@ mod tests {
         let bare: LatestMetadata =
             serde_json::from_str(r#"{"host-time-ns": "1", "host-ipv6": null}"#).unwrap();
         assert!(bare.identity.host_ipv6.is_none() && bare.identity.dns.is_none());
+        assert_eq!(
+            bare.identity.ipv6_default_route, None,
+            "no IPv6 mode named keeps the snapshot's route"
+        );
+        for (written, read) in [("true", Some(true)), ("false", Some(false))] {
+            let document = format!(
+                r#"{{"host-time-ns": "1", "host-ipv6": null, "ipv6-default-route": {written}}}"#
+            );
+            let metadata: LatestMetadata = serde_json::from_str(&document).unwrap();
+            assert_eq!(metadata.identity.ipv6_default_route, read);
+        }
         assert_eq!(
             bare.identity.proxy,
             RestoreProxy::default(),

@@ -2047,7 +2047,7 @@ fn no_workflow_run_consumer_names_a_workflow_that_runs_on_a_schedule() {
 fn assert_runs_the_release_check(file: &str, name: &str, job: &YamlValue) {
     assert_eq!(
         job["runs-on"].as_str(),
-        Some("ubuntu-latest"),
+        Some("ubuntu-24.04"),
         "{file}: `{name}` needs no self-hosted runner"
     );
     let minutes = job["timeout-minutes"]
@@ -2482,13 +2482,13 @@ fn the_release_check_exits_2_whenever_it_cannot_check() {
 }
 
 /// Upstream commit 0d0eff39ceb3 ("virtio_ring: fix infinite loop in
-/// virtnet_poll_cleantx when device is broken") is not in the pinned 6.18 stable
-/// release. Without it about one guest shutdown in 200 never finishes:
+/// virtnet_poll_cleantx when device is broken") is in 7.3 (v7.3-rc1) and not in 6.18
+/// stable. Without it about one guest shutdown in 200 never finishes:
 /// device_shutdown() breaks the virtio-net TX queue while completions are still
 /// unreclaimed, virtnet_poll_cleantx() then spins in softirq holding the TX queue
-/// lock, and the guest never reaches its power-off call. Every 6.18 kernel fcvm ships
-/// as a guest has to carry the backport. 7.3 carries the commit (v7.3-rc1), so a
-/// table pinning 7.3 or later must not: the backport no longer applies.
+/// lock, and the guest never reaches its power-off call. Every shipped guest table
+/// pins 7.3 or later, so the fix comes from upstream: a table that pinned an older
+/// release would need the backport, which fcvm no longer keeps, and this fails for it.
 #[test]
 fn every_shipped_guest_kernel_applies_the_virtio_ring_shutdown_fix() {
     let config = rootfs_config();
@@ -2530,8 +2530,8 @@ fn every_shipped_guest_kernel_applies_the_virtio_ring_shutdown_fix() {
 /// Before 6.18.59 a page fault nested in an NMI could take the reason flags of an async page fault
 /// that was delivered just before the NMI, and the guest then panicked with "Host injected async #PF in
 /// interrupt disabled region". perf sampling with user call chains triggers it in a restored guest,
-/// where reading memory the host has not yet paged in takes async page faults. fcvm carried a fix as
-/// kernel/patches-default-x86/0002-x86-kvm-leave-the-async-pf-reason-for-the-fault-it-belongs-to.patch
+/// where reading memory the host has not yet paged in takes async page faults. fcvm carried a fix,
+/// 0002-x86-kvm-leave-the-async-pf-reason-for-the-fault-it-belongs-to.patch in the x86 default set,
 /// until upstream took it as 81d99abe2bd8 ("x86/kvm: Don't consume async #PF flags on a kernel #PF in
 /// NMI context"), which 6.18.59 carries. So every x86_64 guest kernel has to pin 6.18.59 or later, and
 /// none may carry the old patch, which no longer applies. `test_async_pf_inside_nmi_does_not_panic_a_restored_guest`
@@ -2928,6 +2928,31 @@ fn every_kernel_table_is_published_by_a_leg_or_says_it_is_not() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Setup downloads a published kernel only as the bytes its table records
+/// (`kernel_artifact_sha256`), so every published table must record them: without
+/// the digest every fresh host builds the kernel locally.
+#[test]
+fn every_published_kernel_table_records_its_artifact_digest() {
+    let config = rootfs_config();
+    let legs = published_kernel_legs(&kernels_workflow());
+    assert!(!legs.is_empty(), "kernels.yml publishes no kernel table");
+    for (profile_name, arch) in legs {
+        let profile = kernel_profile_table(&config, &profile_name, &arch);
+        let digest = profile
+            .kernel_artifact_sha256
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "[kernel_profiles.{profile_name}.{arch}] needs kernel_artifact_sha256 = the SHA-256 \
+             of its released vmlinux (sha256sum of the asset), got {digest:?}"
+        );
+    }
 }
 
 /// #957: a binary with no source checkout beside it names a release only from

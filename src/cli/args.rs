@@ -16,10 +16,18 @@ pub struct Cli {
     pub cmd: Commands,
 }
 
+/// A path that may be empty, which the parser clap picks for a path refuses.
+fn path_or_empty() -> impl clap::builder::TypedValueParser<Value = std::path::PathBuf> {
+    use clap::builder::TypedValueParser;
+    clap::builder::OsStringValueParser::new().map(std::path::PathBuf::from)
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// List running VMs
     Ls(LsArgs),
+    /// Print the directories this binary keeps its state and data in
+    Paths(PathsArgs),
     /// Podman-compatible container operations
     Podman(Box<PodmanArgs>),
     /// Snapshot operations (create, serve, run, export)
@@ -68,10 +76,29 @@ pub enum NetpoolCommands {
 
 #[derive(Args, Debug)]
 pub struct NetpoolServeArgs {
-    /// Namespaces the pool keeps. Each is a holder process, a pasta process and a network
-    /// namespace with a bridge and two TAPs, whether lent or not
+    /// Namespaces the pool keeps. Each is a holder process and a network namespace with a
+    /// bridge and the VMM's TAP, whether lent or not, and its way out: a pasta process and
+    /// its TAP, or with --rootless-stack tun a TUN device, whose forwarder the clone a
+    /// namespace is lent to runs.
     #[arg(long)]
     pub slots: usize,
+
+    /// What carries the pool's namespaces out (`RootlessStack`). A clone takes a pooled
+    /// namespace only when it runs on the same stack: under `fcvm snapshot run
+    /// --rootless-stack tun`, a pool started with tun.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
+
+    /// Seconds a stopping pool takes to destroy its namespaces. It destroys them in
+    /// batches, 50 ms apart, each batch as large as finishing within this needs, and
+    /// whatever is left when it has passed at once. A pool killed before it finishes leaves
+    /// every namespace it still has to the kernel in one batch.
+    #[arg(
+        long,
+        default_value_t = crate::netpool::server::STOP_BUDGET_SECS,
+        value_parser = clap::value_parser!(u64).range(..=crate::netpool::server::MAX_STOP_BUDGET_SECS)
+    )]
+    pub stop_budget_secs: u64,
 }
 
 // ============================================================================
@@ -205,6 +232,66 @@ pub enum FleetCommand {
     /// Wait for a pages-mode module to go, then remove everything it made
     #[command(hide = true)]
     RendersReap(FleetRendersReapArgs),
+    /// Run the `?mode=starts` Solari split-flap demo server (serves /starts/v1 and /starts/audit)
+    StartsDemo(Box<FleetStartsDemoArgs>),
+}
+
+#[derive(Args, Debug)]
+pub struct FleetStartsDemoArgs {
+    /// Address to serve `/starts/v1` (WebSocket), `/starts/audit` (NDJSON) and `/healthz` on
+    #[arg(long, default_value = "0.0.0.0:8090")]
+    pub listen: String,
+
+    /// Target verified starts per second in Ping mode
+    #[arg(long, default_value_t = 1000)]
+    pub rate: u32,
+
+    /// Base snapshot tag containing `starts-guest` listening on vsock port 5000.
+    /// Omit with `--image` (builds `starts-base` on first start) or `--sim-unix-sock` (tests).
+    #[arg(long)]
+    pub snapshot: Option<String>,
+
+    /// OCI image containing `starts-guest` (`make starts-image`); when `--snapshot` is omitted,
+    /// starts-demo boots one VM on startup to create the `starts-base` snapshot in the store
+    #[arg(long)]
+    pub image: Option<String>,
+
+    /// Pause microVM launches while zero WebSocket viewers are connected to `/starts/v1`
+    #[arg(long, default_value_t = false)]
+    pub idle_pause: bool,
+
+    /// Fleet wildcard TLS certificate JSON (`tls.json`: `{"cert","key"}`), reloaded every 2 s
+    #[arg(long)]
+    pub tls_file: Option<std::path::PathBuf>,
+
+    /// Public TLS listen address(es) serving `/starts/v1`, `/starts/audit`, and `/healthz`
+    #[arg(long = "tls-listen")]
+    pub tls_listen: Vec<String>,
+
+    /// Comma-separated FCVM_DATA_DIR btrfs stores to shard clones across
+    #[arg(long, value_delimiter = ',')]
+    pub stores: Vec<std::path::PathBuf>,
+
+    /// Dedicated FCVM_DATA_DIR store for Mode 2 stateful snapshot-restore lineages
+    #[arg(long)]
+    pub remember_store: Option<std::path::PathBuf>,
+
+    /// Optional tmpfs directory passed to `fcvm snapshot create --memory-dir` in Remember mode
+    /// so stateful lineage snapshots write memory in RAM with zero btrfs transaction commits
+    #[arg(long)]
+    pub remember_memory_dir: Option<std::path::PathBuf>,
+
+    /// Max concurrent in-flight clones per store (admission control)
+    #[arg(long, default_value_t = 128)]
+    pub max_inflight_per_store: usize,
+
+    /// Per-VM lease deadline in ms enforced by the host worker
+    #[arg(long, default_value_t = 5000)]
+    pub lease_ms: u64,
+
+    /// Optional Unix socket of a host `starts-guest` process for non-KVM end-to-end tests
+    #[arg(long, hide = true)]
+    pub sim_unix_sock: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -503,8 +590,10 @@ pub struct FleetCoordArgs {
 
     /// A GPU host launch template (`<region>:<name>`, repeatable; several in a region are
     /// one request's pools). With any, the coordinator launches the GPU hosts itself: spot
-    /// first, on demand at once when spot is refused for capacity, and terminates them after
-    /// --idle-scale-down seconds with no active viewer.
+    /// first in each region in turn, on demand in each region in turn at once when spot is
+    /// refused for capacity, and terminates them after --idle-scale-down seconds with no
+    /// active viewer. The regions are preferences, in the order their first template is
+    /// given.
     #[arg(
         long = "host-template",
         env = "FLEET_HOST_TEMPLATES",
@@ -547,10 +636,10 @@ pub struct FleetCoordArgs {
     #[arg(long)]
     pub sleep_when_idle: bool,
 
-    /// GPU hosts per host region while the fleet is awake. Above 1, a host that gets a spot
-    /// interruption notice is replaced at the notice, and the fcvm side re-tiles across the
-    /// GPUs that render when a host drains or is not yet back, instead of keeping dark places
-    /// for it
+    /// GPU hosts while the fleet is awake, in all host regions together. Above 1, a host
+    /// that gets a spot interruption notice is replaced at the notice, and the fcvm side
+    /// re-tiles across the GPUs that render when a host drains or is not yet back, instead of
+    /// keeping dark places for it
     #[arg(long, env = "FLEET_AWAKE_HOSTS", default_value_t = 1)]
     pub awake_hosts: u32,
 
@@ -595,7 +684,8 @@ pub struct FleetCoordArgs {
 
     /// On-demand rates the spend meter uses, `<instance type>=<USD per hour>`, comma
     /// separated, over its built-in rates for the fleet's instance types (us-east-1 list
-    /// prices). Spot instances are priced at their current spot price.
+    /// prices). Spot instances are priced at their current spot price. A host group launches
+    /// only types this table prices.
     #[arg(long, env = "FLEET_SPEND_RATES", value_delimiter = ',')]
     pub spend_rates: Vec<String>,
 
@@ -896,8 +986,9 @@ pub struct FleetAgentArgs {
     pub sysfs_root: std::path::PathBuf,
 
     /// Potato mode: run up to N CPU-only player VMs (fleet/potato; docs/fleet/ARCHITECTURE.md,
-    /// "Potato mode"). Needs the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds):
-    /// every player has its own address in it.
+    /// "Potato mode"). With the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds)
+    /// every player has its own address in it. Without one the players run rootless, each with
+    /// its ball port on the host's loopback, at the ports after the other places' (--base-port).
     #[arg(long, default_value_t = 0)]
     pub potato_players: u32,
 
@@ -923,7 +1014,11 @@ pub struct FleetAgentArgs {
     /// tmpfs, so a sleep commits no btrfs transaction and a wake reads the memory from RAM.
     /// It takes each sleeping player's memory size there, and is lost on a reboot, as the
     /// players are. Empty: keep the memory in the snapshot directory on the store.
-    #[arg(long, default_value = "/dev/shm/fcvm-potato")]
+    #[arg(
+        long,
+        default_value = "/dev/shm/fcvm-potato",
+        value_parser = path_or_empty()
+    )]
     pub potato_sleep_memory_dir: std::path::PathBuf,
 
     /// The most sleeping players' memory may take in --potato-sleep-memory-dir, in MiB,
@@ -1005,12 +1100,13 @@ pub struct FleetAgentArgs {
     pub windows_podman: std::path::PathBuf,
 
     /// Minecraft mode: run N Pumpkin servers on this host, each a clone of one gold snapshot of
-    /// a server with its world loaded and its bots joined (docs/fleet/minecraft.md); needs the
-    /// host's IPv6 prefix
+    /// a server with its world loaded and its bots joined (docs/fleet/minecraft.md). With an IPv6
+    /// prefix each server runs in fcvm's routed mode at its own address; without one it runs in
+    /// rootless mode, published on --publish-ip at the port after the GPUs' and the sandboxes'
     #[arg(long, default_value_t = 0)]
     pub minecraft: u32,
 
-    /// The tile image (make minecraft-image), in root's podman store
+    /// The tile image (make minecraft-image), in the podman store of the user the agent runs as
     #[arg(long, default_value = "localhost/fcvm-minecraft:fleet")]
     pub minecraft_image: String,
 
@@ -1026,9 +1122,23 @@ pub struct FleetAgentArgs {
     #[arg(long, default_value_t = 3)]
     pub minecraft_bots: u32,
 
-    /// fcvm's snapshot directory, where the gold snapshot and the forks are made
-    #[arg(long, default_value = "/mnt/fcvm-btrfs/snapshots")]
-    pub minecraft_snapshot_dir: std::path::PathBuf,
+    /// The snapshot directory of the fcvm the agent runs, where the gold snapshot and the forks
+    /// are made [default: `snapshots` in the data directory, which FCVM_DATA_DIR sets]
+    #[arg(long)]
+    pub minecraft_snapshot_dir: Option<std::path::PathBuf>,
+
+    /// Restore every server from this gold snapshot, made before by an agent (its `<tag>` folder
+    /// and `<tag>.minecraft.json` in --minecraft-snapshot-dir), and make none: the host then
+    /// needs neither podman nor the tile image
+    #[arg(
+        long,
+        value_name = "TAG",
+        requires = "minecraft",
+        conflicts_with_all = [
+            "minecraft_image", "minecraft_mem", "minecraft_cpus", "minecraft_bots",
+        ]
+    )]
+    pub minecraft_snapshot: Option<String>,
 
     /// Pages mode: run pages mode's host module (`fcvm fleet renders-bench`'s) while the
     /// coordinator orders it to (docs/fleet/ARCHITECTURE.md, "Pages mode"). The agent must run
@@ -1042,6 +1152,28 @@ pub struct FleetAgentArgs {
     /// the agent the coordinator's orders say when to render and what overlay to serve.
     #[arg(long = "renders-arg", allow_hyphen_values = true, requires = "renders")]
     pub renders_args: Vec<String>,
+
+    /// Starts mode: OCI image containing `starts-guest` (`make starts-image`). When set, the
+    /// agent supervises `fcvm fleet starts-demo` behind the host's IPv4 SNI front and IPv6
+    /// address, pausing VM launches whenever zero viewers are connected.
+    #[arg(long)]
+    pub starts_image: Option<String>,
+
+    /// Starts mode: target verified starts/s on this shared host when a viewer is connected
+    #[arg(long, default_value_t = 200)]
+    pub starts_rate: u32,
+
+    /// Starts mode: host-local HTTP health port (`starts-demo --listen`)
+    #[arg(long, default_value_t = 20310)]
+    pub starts_port: u16,
+
+    /// Starts mode: tmpfs directory for Remember mode snapshot memory (`--remember-memory-dir`)
+    #[arg(
+        long,
+        default_value = "/dev/shm/fcvm-starts",
+        value_parser = path_or_empty()
+    )]
+    pub starts_memory_dir: std::path::PathBuf,
 }
 
 /// `fcvm fleet phone-web-proxy`: the phones' web proxy on its own (a warm phone's bake and
@@ -1177,6 +1309,10 @@ pub struct FleetRendersBenchArgs {
 pub struct FleetRendersReapArgs {
     #[arg(long)]
     pub watch_fd: i32,
+    /// The run directory's lock, flocked by the module and inherited by this process.
+    /// Without it the reaper takes the lock itself and refuses to sweep while it is held.
+    #[arg(long)]
+    pub lock_fd: Option<i32>,
     #[arg(long = "cgroup")]
     pub cgroup: Vec<std::path::PathBuf>,
     #[arg(long)]
@@ -1257,6 +1393,11 @@ pub struct SetupArgs {
     #[arg(long)]
     pub generate_config: bool,
 
+    /// With --generate-config, write the config beside this binary (`build-config/`), which
+    /// this binary reads before the user-wide one, instead of ~/.config/fcvm
+    #[arg(long, requires = "generate_config")]
+    pub build_config: bool,
+
     /// Overwrite existing config when using --generate-config
     #[arg(long, requires = "generate_config")]
     pub force: bool,
@@ -1297,6 +1438,32 @@ pub struct SetupArgs {
     /// built on demand rather than on every setup.
     #[arg(long)]
     pub cloud_hypervisor: bool,
+
+    /// Build every pinned Firecracker (for the profiles whose kernels are published) and the
+    /// pinned Cloud Hypervisor from source, never from a published build, and write each binary
+    /// and a manifest.json of their names, commits, architecture, libc and SHA-256 to this
+    /// directory, then exit. vmm.yml publishes what this writes.
+    #[arg(long, value_name = "DIR")]
+    pub vmm_artifacts: Option<String>,
+
+    /// Make the default profile's runtime assets (the released kernel, pasta, the pinned
+    /// Firecracker with its confinement filters, the fc-agent initrd) and write them, with
+    /// this fcvm, its fc-agent, the config and a MANIFEST of SHA-256 sums, to this directory
+    /// as a self-contained bundle for an image that runs VMs without running setup, then
+    /// exit. No rootfs is made. The config is copied as it was read, so a consumer points its
+    /// assets_dir at DIR/assets; pasta's and Firecracker's names carry the build's libc tag,
+    /// which MANIFEST records and the consumer's libc must match. runner-bundle.yml publishes
+    /// what this writes.
+    #[arg(long, value_name = "DIR", conflicts_with = "vmm_artifacts")]
+    pub runner_bundle: Option<String>,
+
+    /// Only make the tmpfs directory the data directory's owner keeps VM states in
+    /// (/run/fcvm-<uid>) and install the tmpfiles.d rule that makes it at every boot
+    /// (/etc/tmpfiles.d/fcvm-<uid>.conf; remove that file to undo). Needs root. A full
+    /// setup run as root does this too. Without it a user's VM states are kept in the
+    /// data directory, where starts are slower.
+    #[arg(long)]
+    pub runtime_dir: bool,
 }
 
 // ============================================================================
@@ -1407,6 +1574,10 @@ pub struct PrepareArgs {
     pub run: RunArgs,
 }
 
+/// The memory of a `podman run` guest given no `--mem` whose kernel profile names no
+/// `default_mem_mib`, in MiB.
+pub const DEFAULT_MEM_MIB: u32 = 1024;
+
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// VM name (required)
@@ -1417,9 +1588,10 @@ pub struct RunArgs {
     #[arg(long, default_value = "2", value_parser = parse_cpu)]
     pub cpu: u8,
 
-    /// Memory in MiB, or "unlimited" to use all host memory (default: 1024)
-    #[arg(long, default_value = "1024", value_parser = parse_mem)]
-    pub mem: u32,
+    /// Memory in MiB, or "unlimited" to use all host memory (default: 1024, or the kernel
+    /// profile's `default_mem_mib`: 2048 for `--kernel-profile nested`)
+    #[arg(long, value_parser = parse_mem)]
+    pub mem: Option<u32>,
 
     /// Enable 2MB hugepage-backed VM memory for improved TLB performance.
     /// Requires pre-allocated hugepage pool on the host.
@@ -1548,13 +1720,13 @@ pub struct RunArgs {
     #[arg(long, action = clap::ArgAction::Append, value_delimiter=',')]
     pub publish: Vec<String>,
 
-    /// Routed networking: refuse a client of a published port, by closing it without a byte,
-    /// while its source holds N connections on this VM's published ports. A source is an
-    /// IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12, 192.168/16,
-    /// 100.64/10, fc00::/7) and link-local sources are not counted: they are this host's
-    /// own relays. The guest sees every relayed client come from the relay, so it cannot
-    /// count them itself. Not part of any snapshot key. The other network modes, which do
-    /// not relay published ports through fcvm, ignore it.
+    /// Routed networking and the rootless TUN stack (`--rootless-stack tun`), which relay
+    /// published TCP ports through fcvm: refuse a client of a published port, by closing it
+    /// without a byte, while its source holds N connections on this VM's published ports. A
+    /// source is an IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) and link-local sources are not counted: they are this
+    /// host's own relays. The guest sees every relayed client come from the relay, so it
+    /// cannot count them itself. Not part of any snapshot key. The other modes ignore it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub publish_limit_per_source: Option<u32>,
 
@@ -1580,9 +1752,26 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
+    /// Queues of each drive (default: 1). Firecracker serves a queue on a thread of its own,
+    /// one request at a time, so with one queue every read of a drive waits for the read
+    /// before it. More queues let that many vCPUs read at once, which helps a guest that reads
+    /// data its host has not cached. No more than --cpu, and Firecracker only.
+    /// Each drive costs one host thread per queue.
+    /// Part of the snapshot key: the guest finds its queues at boot, so a restored VM keeps
+    /// the number it was booted with.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
+    pub drive_queues: u16,
+
     /// Network mode: bridged (requires sudo) or rootless (no sudo)
     #[arg(long, value_enum, default_value_t = NetworkMode::Rootless)]
     pub network: NetworkMode,
+
+    /// What carries a rootless VM's traffic out of its namespace: pasta (default), or tun,
+    /// fcvm's own forwarder with no pasta (see `RootlessStack`). Only --network rootless
+    /// reads it. Not part of the snapshot key: the guest's addresses, routes and MTU are
+    /// the same under both, so a snapshot made under one restores under the other.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 
     /// VMM backend: firecracker (default) or cloud-hypervisor (#632).
     #[arg(long, value_enum, default_value_t = Hypervisor::Firecracker)]
@@ -1707,7 +1896,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub kernel_profile: Option<String>,
 
-    /// Directory for vsock socket (default: auto-generated in vm-disks)
+    /// Directory for vsock socket (default: the VM's runtime directory, `<runtime>/vm/<v>`)
     /// Use this to create a predictable socket path for external listeners.
     /// Example: --vsock-dir /tmp/myvm creates /tmp/myvm/vsock.sock
     #[arg(long)]
@@ -1737,7 +1926,8 @@ pub struct RunArgs {
     #[arg(long, value_enum)]
     pub image_mode: Option<ImageMode>,
 
-    /// Container image (e.g., nginx:alpine or localhost/myimage)
+    /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
+    /// one saved to a file, which needs no podman on the host
     pub image: String,
 
     /// Command and arguments to run in container (alternative to --cmd)
@@ -1772,21 +1962,37 @@ pub struct RunArgs {
 
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
     /// enters before it starts anything (see `FCVM_CGROUP_PARENT`). Guest memory is then
-    /// never swapped; under pressure the kernel evicts file cache instead. Needs root on a
-    /// cgroup2 host where the memory controller can be enabled for the VM's cgroup; fcvm
-    /// refuses to start without it. Not part of any snapshot key.
+    /// never swapped; under pressure the kernel evicts file cache instead. Needs root, or an
+    /// unprivileged start in a cgroup delegated to its user, on a cgroup2 host where the
+    /// memory controller can be enabled for the VM's cgroup; fcvm refuses to start without
+    /// it. Not part of any snapshot key.
     #[arg(long)]
     pub no_swap: bool,
 
-    /// Confine this VM's VMM. This layer: no capabilities, none regained by its exec,
-    /// no_new_privs, no core dumps. It does not yet restrict syscalls (the VMM can still,
-    /// for one, make a new user namespace and hold capabilities there), files or sockets;
-    /// later layers do. Rootless mode and the Firecracker backend only, on a
-    /// kernel with Landlock ABI 9 or later; a start that cannot be confined is refused,
-    /// never run unconfined. The host's `[confine] mode = "required"` (or
-    /// FCVM_CONFINE=required) confines every start. Not part of any snapshot key.
+    /// Confine this VM's VMM: no capabilities, none regained by its exec, no_new_privs,
+    /// no core dumps, and a syscall allowlist per thread. A syscall outside the allowlist
+    /// kills the VMM, and the guest with it; FCVM_CONFINE_SECCOMP=log records such
+    /// syscalls instead, to check a workload before enforcing (README, "Confining the
+    /// VMM"). It does not yet restrict files or sockets; later layers do. Rootless mode,
+    /// the Firecracker backend and the default Firecracker build only, on a kernel with
+    /// Landlock ABI 9 or later; a start that cannot be confined is refused, never run
+    /// unconfined. The host's `[confine] mode = "required"` (or FCVM_CONFINE=required)
+    /// confines every start. Not part of any snapshot key.
     #[arg(long)]
     pub confine: bool,
+}
+
+impl RunArgs {
+    /// `--drive-queues` when it asks for more than the one queue every VM has.
+    pub fn several_drive_queues(&self) -> Option<u16> {
+        (self.drive_queues > 1).then_some(self.drive_queues)
+    }
+
+    /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
+    /// profile's default before anything reads it (`podman::resolve_mem`).
+    pub fn mem_mib(&self) -> u32 {
+        self.mem.unwrap_or(DEFAULT_MEM_MIB)
+    }
 }
 
 // ============================================================================
@@ -1821,6 +2027,48 @@ pub enum SnapshotCommands {
     /// installs becomes this host's cached disk for that image. Import only archives whose
     /// exporter you would let create snapshots on this host.
     Import(SnapshotImportArgs),
+    /// Internal: undoes what a memory snapshot create changed on its source VM if the create
+    /// stops before reopening the source (`commands::snapshot_guard`)
+    #[command(hide = true)]
+    SourceGuard(SnapshotSourceGuardArgs),
+}
+
+/// The descriptors and VM a snapshot create hands its source guard
+/// (`commands::snapshot_guard`). Only the create spawns it.
+#[derive(Args, Debug)]
+pub struct SnapshotSourceGuardArgs {
+    /// The guard's end of the create's socket pair, inherited
+    #[arg(long)]
+    pub channel_fd: i32,
+    /// A pidfd of the create process, inherited
+    #[arg(long)]
+    pub pidfd: i32,
+    /// The create's per-VM snapshot lock (the same open file description), inherited
+    #[arg(long)]
+    pub lock_fd: i32,
+    /// The source VM's id
+    #[arg(long)]
+    pub vm_id: String,
+    /// The snapshot being created, for logs
+    #[arg(long)]
+    pub snapshot: String,
+    /// The source VM's VMM
+    #[arg(long, value_enum)]
+    pub hypervisor: Hypervisor,
+    /// The VMM's API socket
+    #[arg(long)]
+    pub api_socket: std::path::PathBuf,
+    /// The guest's exec vsock socket; absent for a guest that runs no fc-agent
+    #[arg(long)]
+    pub vsock_socket: Option<std::path::PathBuf>,
+    /// How long the VMM resume may take: a create killed during the save leaves the save
+    /// running in the VMM, and the resume waits behind it
+    #[arg(long)]
+    pub resume_timeout_secs: u64,
+    /// The create's token: it names a disk-only create's freeze cancel mark, which the
+    /// guard's thaw writes, and a warm GPU create's park, which the guard's unpark cancels
+    #[arg(long)]
+    pub create_token: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1839,9 +2087,16 @@ pub struct SnapshotExportArgs {
 pub struct SnapshotImportArgs {
     /// Read the archive from FILE. Without this the archive is read from stdin, which must
     /// not be a terminal. The snapshot is installed under the tag it was exported from, which
-    /// must not exist here.
+    /// must not exist here. The snapshot's large files are read at the same time, which a
+    /// pipe does not allow.
     #[arg(long, value_name = "FILE")]
     pub input: Option<std::path::PathBuf>,
+
+    /// Read the archive from a server on the Unix socket SOCKET, which answers an HTTP/1.1
+    /// range request with the archive's bytes from an offset on. The snapshot's large files
+    /// are read at the same time, each on a connection of its own.
+    #[arg(long, value_name = "SOCKET", conflicts_with = "input")]
+    pub input_socket: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1870,13 +2125,25 @@ pub struct SnapshotCreateArgs {
     /// the guest touches, until a clone records one. A snapshot of a restored clone is the
     /// parent's memory with the clone's writes merged in at the same offsets, so the parent's
     /// set names the same guest pages. The set only says which pages to copy; the bytes come
-    /// from the new memory file. A set already holding four complete recordings is frozen,
-    /// so a new snapshot whose workload differs from its parent's keeps the parent's set until
-    /// its sidecar is deleted; one holding fewer takes recordings on top.
+    /// from the new memory file. Each first-touch tier freezes after four covering recordings,
+    /// so a new snapshot whose workload differs from its parent's keeps the parent's frozen
+    /// tiers until its sidecar is deleted; unfrozen tiers take recordings on top.
     /// Firecracker memory snapshots only; a failure to inherit is logged and leaves the
     /// snapshot without a set.
     #[arg(long, conflicts_with = "disk_only")]
     pub inherit_working_set: bool,
+
+    /// Do not restore the new snapshot once to record its page sets.
+    ///
+    /// Without this, a create whose parent has no write set restores the snapshot it has just
+    /// published, waits for that clone to be healthy and stops it. That gives the snapshot a
+    /// provisional write set, which only File-backend clones read, and adds the pages the
+    /// clone faulted in to the restore working set. For a guest with tens of GiB in memory it
+    /// takes minutes. Give this when the snapshot is exported (an archive carries no write
+    /// set) or when its restores go through a memory server. The first clone that can record
+    /// a set then records it.
+    #[arg(long, conflicts_with = "disk_only")]
+    pub no_probe: bool,
 
     /// Snapshot a VM that has GPUs attached, with its CUDA processes' GPU memory in the
     /// snapshot (a "warm GPU snapshot").
@@ -1985,8 +2252,9 @@ pub struct SnapshotServeArgs {
     #[arg(long, value_name = "BYTES", env = "FCVM_UFFD_FAULT_AROUND")]
     pub uffd_fault_around: Option<u64>,
 
-    /// Threads a copy-mode clone's working-set replay copies on (1 through 64; default 8, or
-    /// the host's core count if lower).
+    /// Threads this server's copy-mode clones replay their working set on: one pool, started
+    /// when the first clone replays and shared by every clone (1 through 64; default the
+    /// host's core count, up to 64).
     ///
     /// A large guest's recorded set is millions of runs a few pages long, so replay is bound
     /// by `UFFDIO_COPY` calls: one thread took 15 s to replay 9.0 GiB of a 128 GiB guest in
@@ -2025,11 +2293,22 @@ pub struct SnapshotServeArgs {
     #[arg(long, value_name = "MiB", env = "FCVM_UFFD_PREFETCH_MAX_MIB")]
     pub uffd_prefetch_max_mib: Option<u64>,
 
+    /// Record and replay the working set of this workload only, in a sidecar of its own
+    /// (`memory.bin.working-set@NAME`). Without a key every serve of the snapshot shares one
+    /// set, and a workload whose clones live minutes adds pages that every short-lived clone
+    /// of another serve then replays: on a 256 MiB guest, long-held clones grew the shared set
+    /// from 8,883 to 17,249 pages, and 1 s clones replaying it at 500 starts/s went into direct
+    /// reclaim. Give each workload's serve its own key. A new key starts empty, so its first
+    /// clones fault on demand and record. NAME is 1 to 63 characters of lowercase letters,
+    /// digits and '-', starting with a letter or a digit. Default: the shared, unkeyed set.
+    #[arg(long, value_name = "NAME", env = "FCVM_UFFD_WORKING_SET_KEY")]
+    pub working_set_key: Option<String>,
+
     /// Disable swap for the memory server: memory.swap.max=0 on its own cgroup, which
     /// fcvm enters before it maps the snapshot (see `FCVM_CGROUP_PARENT`). In minor mode
-    /// this keeps the shared memfd every clone maps out of swap. Needs root on a cgroup2
-    /// host where the memory controller can be enabled for the server's cgroup; fcvm
-    /// refuses to start without it.
+    /// this keeps the shared memfd every clone maps out of swap. Needs root, or an unprivileged
+    /// start in a cgroup delegated to its user, on a cgroup2 host where the memory
+    /// controller can be enabled for the server's cgroup; fcvm refuses to start without it.
     #[arg(long)]
     pub no_swap: bool,
 }
@@ -2059,6 +2338,12 @@ pub struct SnapshotRunArgs {
     #[arg(long)]
     pub name: Option<String>,
 
+    /// What carries a rootless clone's traffic out of its namespace (`RootlessStack`):
+    /// pasta (default) or tun. A snapshot restores under either, whichever it was made
+    /// under. Ignored for a snapshot that is not rootless.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
+
     /// Execute command in container after clone is healthy (like fcvm exec -c)
     #[arg(long)]
     pub exec: Option<String>,
@@ -2072,19 +2357,22 @@ pub struct SnapshotRunArgs {
 
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
     /// enters before it starts anything (see `FCVM_CGROUP_PARENT`). Guest memory is then
-    /// never swapped; under pressure the kernel evicts file cache instead. Needs root on a
-    /// cgroup2 host where the memory controller can be enabled for the VM's cgroup; fcvm
-    /// refuses to start without it. Not part of any snapshot key.
+    /// never swapped; under pressure the kernel evicts file cache instead. Needs root, or an
+    /// unprivileged start in a cgroup delegated to its user, on a cgroup2 host where the
+    /// memory controller can be enabled for the VM's cgroup; fcvm refuses to start without
+    /// it. Not part of any snapshot key.
     #[arg(long)]
     pub no_swap: bool,
 
-    /// Confine this VM's VMM. This layer: no capabilities, none regained by its exec,
-    /// no_new_privs, no core dumps. It does not yet restrict syscalls (the VMM can still,
-    /// for one, make a new user namespace and hold capabilities there), files or sockets;
-    /// later layers do. Rootless mode and the Firecracker backend only, on a
-    /// kernel with Landlock ABI 9 or later; a start that cannot be confined is refused,
-    /// never run unconfined. The host's `[confine] mode = "required"` (or
-    /// FCVM_CONFINE=required) confines every start. Not part of any snapshot key.
+    /// Confine this VM's VMM: no capabilities, none regained by its exec, no_new_privs,
+    /// no core dumps, and a syscall allowlist per thread. A syscall outside the allowlist
+    /// kills the VMM, and the guest with it; FCVM_CONFINE_SECCOMP=log records such
+    /// syscalls instead, to check a workload before enforcing (README, "Confining the
+    /// VMM"). It does not yet restrict files or sockets; later layers do. Rootless mode,
+    /// the Firecracker backend and the default Firecracker build only, on a kernel with
+    /// Landlock ABI 9 or later; a start that cannot be confined is refused, never run
+    /// unconfined. The host's `[confine] mode = "required"` (or FCVM_CONFINE=required)
+    /// confines every start. Not part of any snapshot key.
     #[arg(long)]
     pub confine: bool,
 
@@ -2105,13 +2393,13 @@ pub struct SnapshotRunArgs {
     #[arg(long, action = clap::ArgAction::Append, value_delimiter = ',')]
     pub publish: Vec<String>,
 
-    /// Routed networking: refuse a client of a published port, by closing it without a byte,
-    /// while its source holds N connections on the clone's published ports. A source is an
-    /// IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12, 192.168/16,
-    /// 100.64/10, fc00::/7) and link-local sources are not counted: they are this host's
-    /// own relays. The guest sees every relayed client come from the relay, so it cannot
-    /// count them itself. Not part of any snapshot key. The other network modes, which do
-    /// not relay published ports through fcvm, ignore it.
+    /// Routed networking and the rootless TUN stack (`--rootless-stack tun`), which relay
+    /// published TCP ports through fcvm: refuse a client of a published port, by closing it
+    /// without a byte, while its source holds N connections on the clone's published ports. A
+    /// source is an IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) and link-local sources are not counted: they are this
+    /// host's own relays. The guest sees every relayed client come from the relay, so it
+    /// cannot count them itself. Not part of any snapshot key. The other modes ignore it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub publish_limit_per_source: Option<u32>,
 
@@ -2241,6 +2529,17 @@ pub struct SnapshotRunArgs {
     /// this run did not, and a hook the caller never named must not run in its clone.
     #[arg(skip = true)]
     pub inherit_recorded_hook: bool,
+
+    /// Run as `snapshot create`'s probe: restore through a copy-mode memory server that
+    /// records the snapshot's working set and tracks the clone's writes with userfaultfd
+    /// write-protection, claim the write-set recording, publish the pages written as the
+    /// generation's provisional write set, and stop once that is published and the clone is
+    /// healthy.
+    /// Refused when this restore would not record one. A serve's clone (`--pid`) never
+    /// records one; `requires = "snapshot"` would not refuse it, because clap waives a
+    /// requirement that conflicts with an argument given.
+    #[arg(long, hide = true, conflicts_with = "pid")]
+    pub write_set_probe: bool,
 
     /// The guest's transparent huge page mode for this clone, instead of the one the
     /// snapshot recorded (see `podman run --guest-thp`). Without either, the guest
@@ -2423,6 +2722,19 @@ pub enum NetworkMode {
     Routed,
 }
 
+/// What carries a rootless VM's traffic out of its user and network namespace.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, ValueEnum)]
+pub enum RootlessStack {
+    /// pasta, from the passt project, ends the guest's connections and opens its own on
+    /// the host.
+    #[default]
+    Pasta,
+    /// No pasta. Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta;
+    /// every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
+    /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
+    Tun,
+}
+
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, ValueEnum)]
 pub enum Hypervisor {
@@ -2487,9 +2799,26 @@ pub struct LsArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Print the directory this data directory's VM states and namespace pool are in
+    /// since this boot, and nothing else. Fails when it has none: no VM was started in
+    /// this boot. For scripts and benchmarks, which must not build that path themselves
+    #[arg(long, conflicts_with_all = ["json", "pid"])]
+    pub runtime_dir: bool,
+
     /// Filter by fcvm process PID
     #[arg(long)]
     pub pid: Option<u32>,
+}
+
+// ============================================================================
+// Paths Command
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct PathsArgs {
+    /// Print one JSON object instead of one `name<TAB>path` line per directory
+    #[arg(long)]
+    pub json: bool,
 }
 
 // ============================================================================
@@ -2686,6 +3015,24 @@ mod tests {
         }
     }
 
+    /// A stop budget the pool's clock cannot add to an instant is refused at parse time.
+    #[test]
+    fn a_netpool_stop_budget_beyond_the_maximum_is_refused_at_parse_time() {
+        let parse = |budget: &str| {
+            Cli::try_parse_from([
+                "fcvm",
+                "netpool",
+                "serve",
+                "--slots",
+                "1",
+                "--stop-budget-secs",
+                budget,
+            ])
+        };
+        assert!(parse("30").is_ok());
+        assert!(parse(&u64::MAX.to_string()).is_err());
+    }
+
     #[test]
     fn prepare_accepts_the_run_configuration_shape() {
         let args = parse_prepare(&[
@@ -2808,6 +3155,37 @@ mod tests {
         assert_eq!(run.forward_localhost, vec![1421u16, 9099]);
     }
 
+    /// An empty --potato-sleep-memory-dir keeps the sleeping players' memory with their snapshots.
+    ///
+    /// RED BEFORE THE FIX: "a value is required for '--potato-sleep-memory-dir'".
+    #[test]
+    fn the_players_sleep_memory_directory_may_be_empty() {
+        let argv = [
+            "fcvm",
+            "fleet",
+            "agent",
+            "--stdio",
+            "--host",
+            "h",
+            "--image",
+            "i",
+            "--base-port",
+            "21000",
+            "--potato-players",
+            "4",
+            "--potato-sleep-memory-dir",
+            "",
+        ];
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}"));
+        let Commands::Fleet(fleet) = cli.cmd else {
+            panic!("expected `fleet` command");
+        };
+        let FleetCommand::Agent(agent) = fleet.cmd else {
+            panic!("expected `fleet agent` command");
+        };
+        assert!(agent.potato_sleep_memory_dir.as_os_str().is_empty());
+    }
+
     /// Parse a `fcvm balloon` command line.
     fn parse_balloon(extra: &[&str]) -> Result<BalloonArgs, clap::Error> {
         let mut argv = vec!["fcvm", "balloon"];
@@ -2925,6 +3303,23 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
         }
+    }
+
+    /// `snapshot create`'s write-set probe (`snapshot run --write-set-probe`, hidden) restores a
+    /// named snapshot, never a serve's clone.
+    #[test]
+    fn the_write_set_probe_restores_a_named_snapshot() {
+        assert!(parse_snapshot_run(&["--write-set-probe"]).write_set_probe);
+        assert!(!parse_snapshot_run(&[]).write_set_probe);
+        assert!(Cli::try_parse_from([
+            "fcvm",
+            "snapshot",
+            "run",
+            "--pid",
+            "1",
+            "--write-set-probe"
+        ])
+        .is_err());
     }
 
     /// #1079: `snapshot run` takes the prefix a routed clone's address is derived from.

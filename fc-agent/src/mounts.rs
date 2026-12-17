@@ -62,11 +62,38 @@ pub fn mount_fuse_volumes(
     volumes: &[VolumeMount],
     record: &mut MountRecord,
 ) -> Result<Vec<String>> {
-    mount_in_levels(volumes, start_fuse_mount, |volume| {
-        wait_for_fuse_mount(volume)?;
-        record.record("FUSE volume", &volume.guest_path)
-    })
+    let threads = std::cell::RefCell::new(std::collections::HashMap::new());
+    mount_in_levels(
+        volumes,
+        |volume| {
+            let ended = start_fuse_mount(volume)?;
+            threads
+                .borrow_mut()
+                .insert(volume.guest_path.clone(), ended);
+            Ok(())
+        },
+        |volume| {
+            let ended = threads
+                .borrow_mut()
+                .remove(&volume.guest_path)
+                .expect("a volume is waited for after it was started");
+            let path = std::path::Path::new(&volume.guest_path);
+            // Both: the mount is FUSE (not the empty directory a failed mount leaves) and
+            // it answers.
+            wait_for_fuse_mount(volume, &ended, FUSE_MOUNT_PATIENCE, || {
+                is_fuse_mounted(&volume.guest_path) && std::fs::read_dir(path).is_ok()
+            })?;
+            record.record("FUSE volume", &volume.guest_path)
+        },
+    )
 }
+
+/// How long a started mount may take to be usable.
+const FUSE_MOUNT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A started mount's thread, as its waiter sees it. A mount that is up says nothing; the
+/// thread sends once, when it ends, why it ended.
+type MountEnded = std::sync::mpsc::Receiver<String>;
 
 /// Start the mounts of `volumes` one group of `mount_levels` at a time, and
 /// wait for every mount of a group before the next group starts: the next
@@ -90,8 +117,9 @@ fn mount_in_levels(
     Ok(mounted_paths)
 }
 
-/// Create the volume's mount point and start its mount on a thread of its own.
-fn start_fuse_mount(vol: &VolumeMount) -> Result<()> {
+/// Create the volume's mount point and start its mount on a thread of its own. The
+/// thread's end is the returned receiver's one message.
+fn start_fuse_mount(vol: &VolumeMount) -> Result<MountEnded> {
     eprintln!(
         "[fc-agent] mounting FUSE volume at {} via vsock port {}",
         vol.guest_path, vol.vsock_port
@@ -116,36 +144,69 @@ fn start_fuse_mount(vol: &VolumeMount) -> Result<()> {
     let port = vol.vsock_port;
     let read_only = vol.read_only;
 
+    let (ended_tx, ended) = std::sync::mpsc::channel();
     thread::spawn(move || {
         eprintln!("[fc-agent] fuse: starting reconnectable mount at {}", path);
-        if let Err(e) = crate::fuse::mount_vsock_reconnectable(port, &path, read_only) {
-            eprintln!("[fc-agent] FUSE mount error at {}: {}", path, e);
-        }
+        let why = match crate::fuse::mount_vsock_reconnectable(port, &path, read_only) {
+            Ok(()) => "it was unmounted".to_string(),
+            Err(e) => {
+                // An `ERROR:` line: the host logs it as a warning, so a job log has the
+                // cause and not only the waiter's report of it.
+                eprintln!("[fc-agent] ERROR: FUSE mount at {} failed: {:#}", path, e);
+                format!("{e:#}")
+            }
+        };
         eprintln!("[fc-agent] fuse: mount at {} exited", path);
+        // The waiter may be gone: a mount that was up ends long after its wait.
+        let _ = ended_tx.send(why);
     });
-    Ok(())
+    Ok(ended)
 }
 
-/// Wait for the volume's FUSE mount to become accessible (up to 30s).
-fn wait_for_fuse_mount(vol: &VolumeMount) -> Result<()> {
-    let path = std::path::Path::new(&vol.guest_path);
-    for attempt in 1..=60 {
-        // Check both read_dir (mount is functional) AND mountinfo (mount is FUSE,
-        // not just an empty directory after a failed mount attempt)
-        if is_fuse_mounted(&vol.guest_path) && std::fs::read_dir(path).is_ok() {
+/// Wait for a started mount to be usable (`usable`), for at most `patience`. The mount's
+/// thread ending first is the mount's failure, reported at once with what the thread
+/// said: nothing is mounting any more, so there is nothing to wait for.
+fn wait_for_fuse_mount(
+    vol: &VolumeMount,
+    ended: &MountEnded,
+    patience: std::time::Duration,
+    mut usable: impl FnMut() -> bool,
+) -> Result<()> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let started = std::time::Instant::now();
+    loop {
+        if usable() {
             eprintln!(
                 "[fc-agent] mount {} ready ({}ms)",
                 vol.guest_path,
-                (attempt - 1) * 500
+                started.elapsed().as_millis()
             );
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // The wait between two looks at the mount is a wait for the thread's end.
+        match ended.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(why) => anyhow::bail!(
+                "mount {} (vsock port {}) failed after {}ms: {}",
+                vol.guest_path,
+                vol.vsock_port,
+                started.elapsed().as_millis(),
+                why
+            ),
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!(
+                "mount {} (vsock port {}): its mount thread ended without saying why",
+                vol.guest_path,
+                vol.vsock_port
+            ),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        anyhow::ensure!(
+            started.elapsed() < patience,
+            "mount {} (vsock port {}) not usable after {:?}; its mount thread is still running",
+            vol.guest_path,
+            vol.vsock_port,
+            patience
+        );
     }
-    Err(anyhow::anyhow!(
-        "mount {} not accessible after 30s",
-        vol.guest_path
-    ))
 }
 
 /// Wait about 5 s (10 checks, 500 ms apart) for a device node to appear.
@@ -415,6 +476,33 @@ fn mountinfo_entry(mountinfo: &str, id: u64) -> Option<String> {
         let source = unescape_mount_field(filesystem.next()?);
         Some(format!("{fstype} {source} at {mount_point}"))
     })
+}
+
+/// The mount point of each block-device filesystem in a /proc/self/mountinfo listing, one
+/// per device (the first mount of it listed). A block-device filesystem is one whose
+/// source is a /dev node: the root disk, the extra disks and the pmem mounts. FUSE, NFS,
+/// overlay, tmpfs and the other filesystems without a /dev source are left out.
+pub fn block_filesystem_mount_points(mountinfo: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    let mut points = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fields = mount.split_whitespace();
+        let (Some(device), Some(point)) = (fields.nth(2), fields.nth(1)) else {
+            continue;
+        };
+        let Some(source) = filesystem.split_whitespace().nth(1) else {
+            continue;
+        };
+        if !source.starts_with("/dev/") || devices.contains(&device) {
+            continue;
+        }
+        devices.push(device);
+        points.push(unescape_mount_field(point));
+    }
+    points
 }
 
 /// The filesystem type and mount point of mount `id` in `mountinfo`.
@@ -953,6 +1041,30 @@ pub fn unmount_disks(paths: &[String]) {
 mod tests {
     use super::*;
 
+    /// The root disk, an extra disk and a pmem mount are listed once each, by their first
+    /// mount; a bind mount of the root disk, FUSE, NFS, overlay and tmpfs are not.
+    #[test]
+    fn block_filesystems_are_listed_once_per_device() {
+        let mountinfo = "\
+22 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw
+23 22 0:21 / /proc rw,nosuid - proc proc rw
+24 22 0:5 / /dev rw,nosuid - devtmpfs udev rw
+25 22 0:24 / /run rw,nosuid - tmpfs tmpfs rw
+40 22 254:16 / /mnt/data\\040disk rw,relatime - ext4 /dev/vdb rw
+41 22 259:1 / /run/cache rw,relatime - ext4 /dev/pmem1 rw,dax=always
+42 22 254:0 /var/lib/x /srv/x rw,relatime - ext4 /dev/vda rw
+43 22 0:40 / /mnt/vol rw,relatime - fuse fuse-pipe rw,user_id=0
+44 22 0:41 / /mnt/nfs rw,relatime - nfs4 10.0.2.2:/srv rw
+45 22 0:42 / /var/lib/containers/storage/overlay/abc/merged rw - overlay overlay rw
+";
+        assert_eq!(
+            block_filesystem_mount_points(mountinfo),
+            ["/", "/mnt/data disk", "/run/cache"]
+        );
+        assert!(block_filesystem_mount_points("").is_empty());
+        assert!(block_filesystem_mount_points("garbage without a separator\n").is_empty());
+    }
+
     /// #1009: the container's copy of a share is found by its mount point and NFS type,
     /// and nothing else at that path or of that type matches.
     #[test]
@@ -1388,6 +1500,90 @@ mod tests {
                 "the groups {guest_paths:?} are mounted in"
             );
         }
+    }
+
+    fn volume_at(guest_path: &str) -> VolumeMount {
+        volumes(&[guest_path]).remove(0)
+    }
+
+    /// The workspace's shared hang guard for a test's waits, kept under the test runner's
+    /// own kill (tests/common/hang_guard.rs, included by source).
+    #[allow(dead_code)]
+    mod hang_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/common/hang_guard.rs"
+        ));
+    }
+
+    /// `wait_for_fuse_mount` on a thread of its own, and how often it looked at the mount.
+    fn wait_within_the_hang_guard(
+        ended: MountEnded,
+        patience: std::time::Duration,
+        usable_at_look: usize,
+    ) -> (Result<()>, usize) {
+        let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = looks.clone();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let guard = hang_guard::HangGuard::start();
+        std::thread::spawn(move || {
+            let result = wait_for_fuse_mount(&volume_at("/mnt/volume"), &ended, patience, || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == usable_at_look
+            });
+            let _ = done_tx.send(result);
+        });
+        let result = guard.recv(&done, "wait_for_fuse_mount to return or give up");
+        (result, looks.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// A mount whose thread has ended is not waited for. In L3 a volume's first vsock
+    /// connect timed out after 2 s, the mount thread printed that and exited, and the
+    /// waiter polled for 30 s and reported "not accessible after 30s" (#2281). The wait
+    /// must end on the thread's message and carry its cause.
+    ///
+    /// RED BEFORE THE WAIT FOLLOWED THE THREAD: it waited out the patience (2 s here) and
+    /// its error said only that the mount was not usable.
+    #[test]
+    fn a_mount_whose_thread_ended_fails_at_once_with_what_the_thread_said() {
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        ended_tx
+            .send("connecting: Operation timed out (os error 110)".to_string())
+            .unwrap();
+        let (result, looks) =
+            wait_within_the_hang_guard(ended, std::time::Duration::from_secs(2), usize::MAX);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("/mnt/volume") && error.contains("Operation timed out (os error 110)"),
+            "the wait's error does not carry the mount thread's cause: {error}"
+        );
+        assert!(!error.contains("not usable after"), "{error}");
+        assert_eq!(
+            looks, 1,
+            "the mount was looked at again after its thread ended"
+        );
+    }
+
+    /// A mount is ready when it is usable, and its thread says nothing while it is up.
+    #[test]
+    fn a_mount_is_ready_when_it_is_usable() {
+        let (_ended_tx, ended) = std::sync::mpsc::channel::<String>();
+        let (result, looks) =
+            wait_within_the_hang_guard(ended, std::time::Duration::from_secs(30), 3);
+        result.unwrap();
+        assert_eq!(looks, 3);
+    }
+
+    /// A mount that is neither usable nor ended within the patience fails, and the error
+    /// says its thread is still running. The patience is a parameter, so this passes none.
+    #[test]
+    fn a_mount_still_starting_at_the_end_of_the_patience_says_so() {
+        let (_ended_tx, ended) = std::sync::mpsc::channel::<String>();
+        let (result, _) = wait_within_the_hang_guard(ended, std::time::Duration::ZERO, usize::MAX);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("not usable after") && error.contains("still running"),
+            "{error}"
+        );
     }
 
     /// What `mount_in_levels` did with `guest_paths`: every start and every

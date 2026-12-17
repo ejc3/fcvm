@@ -9,7 +9,8 @@
 //!   slots, each forwarded on its own port (`SlotReport::v4_port`), or a tile's own.
 //!
 //! Pages mode's host's frame socket is named the same way under `renders-<host>-<token>`
-//! (`fleet_core::state::renders_id`), with the addresses its hello gave.
+//! (`fleet_core::state::renders_id`), with the addresses its hello gave, while its last
+//! report does not say it is not serving.
 //!
 //! A host's aggregator is named the same way under `agg-<host>-<token>`
 //! (`fleet_core::state::aggregate_id`): AAAA its own IPv6 address (port 443) and the `-v4` A
@@ -68,8 +69,22 @@ pub fn facts(state: &State) -> Vec<Fact> {
             published: h.aggregate_published.clone(),
         })
     });
-    // Pages mode's host's frame socket, for the addresses its hello gave.
+    let starts = f.hosts.values().filter_map(|h| {
+        Some(Fact {
+            id: fleet_core::state::starts_id(&h.name)?,
+            generation: 0,
+            ipv6: h.starts_ipv6.clone(),
+            ipv4: h.starts_ipv4.clone(),
+            v4_port: h.starts_v4_port,
+            published: h.starts_published.clone(),
+        })
+    });
+    // Pages mode's host's frame socket, for the addresses its hello gave, while it serves.
+    // One that is not serving is no fact: it is named again once it serves.
     let renders = f.renders.hosts.iter().filter_map(|(name, h)| {
+        if !h.serving() {
+            return None;
+        }
         Some(Fact {
             id: fleet_core::state::renders_id(name)?,
             generation: 0,
@@ -90,6 +105,7 @@ pub fn facts(state: &State) -> Vec<Fact> {
     };
     units
         .chain(aggregators)
+        .chain(starts)
         .chain(renders)
         .chain(std::iter::once(ec2_aggregator))
         .collect()
@@ -118,6 +134,8 @@ fn frame_path(label: &str) -> &'static str {
     let id = label.rsplit_once('-').map_or(label, |(id, _)| id);
     if fleet_core::state::minecraft_number(id).is_some() {
         "/view"
+    } else if id.starts_with("starts-") {
+        "/starts/v1"
     } else {
         "/frames"
     }
@@ -173,7 +191,7 @@ pub fn needs_names(zone: &str, f: &Fact) -> bool {
 
 /// A label for one launch of `id`, never made before (8 random base32 characters).
 pub fn mint(id: &str) -> String {
-    use rand::Rng;
+    use rand::RngExt;
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut r = rand::rng();
     let token: String = (0..8)
@@ -206,7 +224,7 @@ impl Cloudflare {
             zone,
             zone_id,
             base: base.trim_end_matches('/').into(),
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })
@@ -365,6 +383,17 @@ mod tests {
             let p = names("fcvm.dev", &mint(id), 1, Some("2001:db8::7"), None, None);
             assert!(p.frame_url.unwrap().ends_with("/frames"), "{id}");
         }
+        // A host's starts service serves /starts/v1 on both IPv6 and IPv4.
+        let sp = names(
+            "fcvm.dev",
+            &mint("starts-h1"),
+            0,
+            Some("2001:db8::2000"),
+            Some("192.0.2.10"),
+            Some(443),
+        );
+        assert!(sp.frame_url.unwrap().ends_with(".fcvm.dev/starts/v1"));
+        assert!(sp.frame_url_v4.unwrap().ends_with("-v4.fcvm.dev/starts/v1"));
     }
 
     #[test]

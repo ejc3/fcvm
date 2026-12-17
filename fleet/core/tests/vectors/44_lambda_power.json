@@ -557,18 +557,16 @@
         "id": "r20",
         "name": "restart_now",
         "outcome": "refused",
-        "summary": "viewers have used this fleet's EC2 launches for now (40 in 10 minutes); try again in 560 s",
+        "summary": "restart_now refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "tile": "lam-1"
-        },
+        "args": {},
         "at": 3721000,
         "id": "rl",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "no GPU behind lam-1",
+        "summary": "relaunch refused",
         "viewer": "v2"
       }
     ],

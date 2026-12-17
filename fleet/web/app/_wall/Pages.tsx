@@ -8,7 +8,7 @@
 // shares.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
-import { pagesText, pagesView, SITE, type CurveSideView, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
+import { pagesText, pagesView, type CurveSideView, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
 import { PagesClient } from "./pages-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
@@ -407,7 +407,7 @@ function Reference({ v }: { v: PagesView }) {
   );
 }
 
-export function Pages({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null }) {
+export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   // No wall streams: the coordinator for the state, the host's own socket for the frames.
   const client = useMemo(() => new WallClient(coordUrl, () => [], directUrl), [coordUrl, directUrl]);
   const frames = useMemo(() => new PagesClient(), []);
@@ -466,22 +466,17 @@ export function Pages({ coordUrl, directUrl }: { coordUrl: string; directUrl: st
   const rows = view.halves[0]?.tiles.length ?? 0;
   return (
     <main className="pages-page" data-testid="pages">
-      <header className="pages-top">
-        <div className="masthead">
-          <div className="brand">
-            <span className="site" data-shared="">
-              {SITE}
-            </span>
-            <h1 data-pt="">{view.title}</h1>
-          </div>
-          <div className="pages-switch" data-shared="">
-            <ModeSwitch current="pages" />
-          </div>
+      <header className="top-bar pages-top">
+        <ModeSwitch current="pages" showStarts={showStarts} />
+        <div className="actions">
+          <button type="button" className="btn quiet pg-what" aria-expanded={whatIs} aria-controls="pg-what-is" onClick={() => setWhatIs((x) => !x)} data-testid="pg-what" data-pt="">
+            {view.whatIs.label}
+          </button>
         </div>
-        <button type="button" className="btn pg-what" aria-expanded={whatIs} aria-controls="pg-what-is" onClick={() => setWhatIs((x) => !x)} data-testid="pg-what" data-pt="">
-          {view.whatIs.label}
-        </button>
       </header>
+      <h1 className="pages-title" data-pt="">
+        {view.title}
+      </h1>
       {whatIs ? (
         <section className="pg-what-is" id="pg-what-is" data-testid="pg-what-is" aria-label={view.whatIs.label}>
           {view.whatIs.lines.map((l) => (

@@ -3,7 +3,7 @@
 // phone, taking it over and its fixed actions. The wall at `/` keeps its own suite.
 
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { COORD, admin, mockState } from "./helpers.ts";
+import { COORD, admin, mockState, expectLanding } from "./helpers.ts";
 
 const PHONES = 4;
 
@@ -55,6 +55,33 @@ test("shows the four phones seamless: one picture, every phone drawn at the comm
   );
   for (let i = 1; i <= PHONES; i++) expect(shot.shown[`d:phone:${i}`], `phone ${i}`).toMatch(/^(fade@)?sync@/);
   expect(shot.pixels.some((px) => px[0] + px[1] + px[2] > 60)).toBe(true);
+});
+
+test("the phones stream at lo first, then all at std once the link has carried lo, and none loses its picture on the way", async ({ page }) => {
+  await openPhones(page);
+  const asked = async () => (await view(page)).plan.direct.map((d) => new URL(d.url!).searchParams.get("q") ?? "std");
+  expect(await asked()).toEqual(Array(PHONES).fill("lo"));
+  await page.evaluate(() => window.__phones!.client.traceStart());
+  const seen = new Set<string>();
+  await expect
+    .poll(
+      async () => {
+        const q = await asked();
+        seen.add(q.join());
+        return q;
+      },
+      { timeout: 60_000 },
+    )
+    .toEqual(Array(PHONES).fill("std"));
+  // Never one phone at another quality than its neighbour.
+  expect([...seen]).toEqual([Array(PHONES).fill("lo").join(), Array(PHONES).fill("std").join()]);
+  // The new sockets deliver: the picture moves on, at one t for every phone.
+  const t = await page.evaluate(() => window.__phones!.client.getState().frames!.T!);
+  await expect.poll(async () => page.evaluate(() => window.__phones!.client.getState().frames!.T!), { timeout: 15_000 }).toBeGreaterThan(t + 1);
+  await expect.poll(async () => page.evaluate(() => window.__phones!.client.bench?.tilesSynced ?? 0), { timeout: 15_000 }).toBe(PHONES);
+  const trace = await page.evaluate(() => window.__phones!.client.traceStop());
+  expect(trace.length).toBeGreaterThan(20);
+  expect(trace.filter((x) => x.missing > 0)).toEqual([]);
 });
 
 test("asleep: the wall's sleep card with its Wake button, and a click wakes the fleet", async ({ page }) => {
@@ -325,6 +352,38 @@ async function takeOver(page: Page, n: number): Promise<void> {
   await expect(page.getByTestId("phone-borrow")).toHaveAttribute("data-kind", "yours");
 }
 const tapTarget = async (page: Page, name: "video" | "mirror") => (await view(page)).taps?.targets.find((t) => t.name === name) ?? null;
+/** The tap target once its box has stopped changing: the same box on three reads 100 ms apart.
+ *  The phone is fitted again whenever the panel beside it, the sheet under it or the window changes
+ *  size, and the page maps a click through the box it draws at click time, so a box read before an
+ *  earlier step is not where to aim (#2177). */
+async function settledTarget(page: Page, name: "video" | "mirror") {
+  type Target = NonNullable<Awaited<ReturnType<typeof tapTarget>>>;
+  let last: Target | null = null;
+  let equal = 0;
+  await expect
+    .poll(async () => {
+      const now = await tapTarget(page, name);
+      equal = now !== null && last !== null && JSON.stringify(now.box) === JSON.stringify(last.box) ? equal + 1 : 0;
+      last = now;
+      return equal;
+    }, { intervals: [100] })
+    .toBeGreaterThanOrEqual(2);
+  return last!;
+}
+/** Click near the fraction (fx, fy) of the tap target as it is drawn now, on a whole pixel: a mouse
+ *  event carries whole CSS pixels, and one pixel of the phone-sized layout's screen (about 150 px
+ *  wide) is 0.0066 of its width. Returns the target and the fractions of the pixel clicked, which
+ *  is what the phone must be sent (#2177: aiming at 0.75 and expecting 0.75 failed on a layout
+ *  whose box put that point 0.9 px from a whole pixel). */
+async function clickTarget(page: Page, name: "video" | "mirror", fx: number, fy: number) {
+  const t = await settledTarget(page, name);
+  const px = Math.round(t.box.x + fx * t.box.w);
+  const py = Math.round(t.box.y + fy * t.box.h);
+  await page.mouse.click(px, py);
+  // a fit during the click would make the fractions below those of another box
+  expect((await tapTarget(page, name))?.box, "the phone was fitted again during the click").toEqual(t.box);
+  return { ...t, fx: (px - t.box.x) / t.box.w, fy: (py - t.box.y) / t.box.h };
+}
 
 // Two layouts: the panel beside the phone, and a phone-sized screen, where the panel is a sheet
 // under it and the phone's screen is small.
@@ -348,16 +407,15 @@ for (const screen of SCREENS)
   const session = (await mockPhones()).tiles[2]!.borrowed!.session;
   await expect(page.getByTestId("phone-tap-video")).toBeVisible();
   expect(await page.getByTestId("phone-tap-video").evaluate((el) => getComputedStyle(el).cursor)).toBe("pointer");
-  const t = (await tapTarget(page, "video"))!;
-  const card = (await view(page)).cards.find((c) => c.id === "phone:3")!;
+  const t = await clickTarget(page, "video", 0.25, 0.6);
   // the target is the drawn screen, inside the bezel
+  const card = (await view(page)).cards.find((c) => c.id === "phone:3")!;
   expect(t.box).toEqual(card.box);
-  await page.mouse.click(t.box.x + 0.25 * t.box.w, t.box.y + 0.6 * t.box.h);
   await expect.poll(async () => (await taps()).length).toBe(1);
   const [first] = await taps();
   expect([first!.phone, first!.session]).toEqual(["phone-3", session]);
-  expect(first!.x).toBeCloseTo(0.25, 2);
-  expect(first!.y).toBeCloseTo(0.6 * t.yScale, 2);
+  expect(first!.x).toBeCloseTo(t.fx, 3);
+  expect(first!.y).toBeCloseTo(t.fy * t.yScale, 3);
   // the bezel: inside the body, outside the screen
   const b = card.bezel!;
   await page.mouse.click(b.x + card.pad.left / 2, b.y + b.h / 2);
@@ -366,23 +424,34 @@ for (const screen of SCREENS)
   expect(await taps()).toHaveLength(1);
   await expect(page.getByTestId("phone-notice")).toHaveCount(0);
   // where Robot Park draws its Info tab: the right half of the bar along the screen's bottom
-  await page.mouse.click(t.box.x + 0.75 * t.box.w, t.box.y + 0.95 * t.box.h);
+  const bar = await clickTarget(page, "video", 0.75, 0.95);
   await expect.poll(async () => (await taps()).length).toBe(2);
   const info = (await taps())[1]!;
-  expect(info.x).toBeCloseTo(0.75, 2);
-  expect(info.y).toBeCloseTo(0.95 * t.yScale, 2);
+  expect(info.x).toBeCloseTo(bar.fx, 3);
+  expect(info.y).toBeCloseTo(bar.fy * bar.yScale, 3);
   // the page drops a click sooner than 210 ms after the last tap it sent
+  await page.waitForTimeout(300);
+  // a smaller window fits the phone again: a click lands on the fraction of the screen as drawn now
+  const size = page.viewportSize()!;
+  await page.setViewportSize({ width: size.width - 40, height: size.height - 120 });
+  await expect.poll(async () => (await tapTarget(page, "video"))?.box).not.toEqual(bar.box);
+  const refit = await clickTarget(page, "video", 0.25, 0.9);
+  expect(refit.box).not.toEqual(bar.box);
+  await expect.poll(async () => (await taps()).length).toBe(3);
+  const after = (await taps())[2]!;
+  expect(after.x).toBeCloseTo(refit.fx, 3);
+  expect(after.y).toBeCloseTo(refit.fy * refit.yScale, 3);
+  await page.setViewportSize(size);
   await page.waitForTimeout(300);
   // the GPU mirror beside the video takes taps the same way
   await page.getByTestId("phone-view-both").click();
   await expect(page.getByTestId("phone-tap-mirror")).toBeVisible();
-  const m = (await tapTarget(page, "mirror"))!;
+  const m = await clickTarget(page, "mirror", 0.75, 0.1);
   expect(m.box).toEqual((await view(page)).mirror!.box);
-  await page.mouse.click(m.box.x + 0.75 * m.box.w, m.box.y + 0.1 * m.box.h);
-  await expect.poll(async () => (await taps()).length).toBe(3);
-  const second = (await taps())[2]!;
-  expect(second.x).toBeCloseTo(0.75, 2);
-  expect(second.y).toBeCloseTo(0.1 * m.yScale, 2);
+  await expect.poll(async () => (await taps()).length).toBe(4);
+  const second = (await taps())[3]!;
+  expect(second.x).toBeCloseTo(m.fx, 3);
+  expect(second.y).toBeCloseTo(m.fy * m.yScale, 3);
   await expect(page.getByTestId("phone-notice")).toHaveCount(0);
   await page.getByTestId("phone-give-back").click();
   await expect(page.getByTestId("phone-tap-video")).toHaveCount(0);
@@ -589,4 +658,60 @@ test("pictures: seamless, zoomed out, and a phone taken over", async ({ page }) 
   await page.waitForTimeout(800);
   await shot("phones-taken-over");
   await page.getByTestId("phone-give-back").click();
+});
+
+test("phones: the line under the title and the What is this? control", async ({ page }) => {
+  await openPhones(page);
+  await expectLanding(page, { stage: "phones-stage", phone: false });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expectLanding(page, { stage: "phones-stage", phone: true });
+});
+
+test("phones: Escape closes the About panel and releases nothing under it", async ({ page }, info) => {
+  // On a phone the line and its control step aside while something is held (the held view takes the room), so there is no panel to close then.
+  test.skip(info.project.name === "phone", "the control is hidden while something is held on a phone");
+  const sent: string[] = [];
+  page.on("websocket", (ws) => ws.on("framesent", (e) => sent.push(String(e.payload))));
+  await openPhones(page);
+  await page.getByTestId("phone-hit-phone:2").click();
+  await expect(page.getByTestId("phone-panel")).toBeVisible();
+  await page.getByTestId("landing-button").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  const before = sent.length;
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  await expect(page.getByTestId("phone-panel"), "the layer under it stays").toBeVisible();
+  await page.waitForTimeout(500);
+  expect(sent.slice(before).filter((t) => /release_|"close"/.test(t)), "no release or close intent was sent").toEqual([]);
+});
+
+test("phones: at 360 by 640 with the line at four lines, the page's main control is on screen", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await openPhones(page);
+  const b = (await page.getByTestId("phones-zoom").boundingBox())!;
+  expect(b.y + b.height).toBeLessThanOrEqual(640);
+  expect(b.x + b.width).toBeLessThanOrEqual(360);
+});
+
+
+test("a page with no live video says why over the dark phones, clear of the mode tabs", async ({ browser }) => {
+  // 2026-12-16 on staging: a page whose network already held two direct streams showed the
+  // phones' stage black (there is no broadcast of the phones), and on a phone the banner covered the mode tabs.
+  await admin("/mock/broadcast", { url: "https://example.invalid/broadcast.m3u8", late: true });
+  try {
+    for (const [width, height] of [[1024, 640], [390, 664]] as const) {
+      const page = await (await browser.newContext({ viewport: { width, height } })).newPage();
+      await page.goto("/?mode=phones&debug=1");
+      await expect(page.getByTestId("no-video")).toHaveText("All 500 places for live video are taken. It starts here by itself as soon as there is room.");
+      const bar = (await page.locator(".top-bar").boundingBox())!;
+      const card = (await page.getByTestId("no-video").boundingBox())!;
+      expect(card.y, `${width}x${height}: the card starts under the top bar`).toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
+      expect(card.x).toBeGreaterThanOrEqual(0);
+      expect(card.x + card.width).toBeLessThanOrEqual(width);
+      await page.context().close();
+    }
+  } finally {
+    await admin("/mock/broadcast", { url: null });
+  }
 });

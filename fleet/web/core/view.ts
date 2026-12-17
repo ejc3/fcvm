@@ -35,10 +35,10 @@ import { sceneUnixMs } from "./scene.ts";
 import { reelView, type ReelMeta, type ReelView } from "./reel.ts";
 import { ownAutopilot, type ClientState, type FrameStats, type GpuSample, type Notice, type StreamMode, type TileFrameStats } from "./store.ts";
 import { sceneAgeMs } from "./lag.ts";
+import { landingView, type LandingView } from "./landing.ts";
 
 export const SITE = "fcvm.dev";
 export const TITLE = "Every GPU, live";
-export const SENTENCE = "Each square is its own virtual machine with its own NVIDIA GPU. Restart them all and watch which side comes back.";
 /** The tag on each half of the image: who it is, and how its VMs start. */
 export const SIDE_TAGS: Record<Half, { tag: string; text: string }> = {
   fcvm: { tag: "FCVM", text: "restored from a snapshot" },
@@ -490,8 +490,6 @@ export const REPOSITORY_URL = "https://github.com/ejc3/fcvm";
 
 export interface IsolationView {
   title: string;
-  /** The link that opens it, under the scoreboard. */
-  open: string;
   sentences: string[];
   link: { label: string; href: string };
 }
@@ -514,7 +512,6 @@ export function isolationView(st: FleetState | null): IsolationView {
   if (scrubShipped(st)) sentences.push("GPU memory is cleared before a GPU moves to the next virtual machine.");
   return {
     title: "How it's isolated",
-    open: "How it's isolated",
     sentences,
     link: { label: "The fcvm repository", href: REPOSITORY_URL },
   };
@@ -749,7 +746,9 @@ function playView(s: ClientState, st: FleetState, srvNow: number, pend: IntentMs
     ? `${fmt.count(plan.direct.length, "stream", "streams")} straight from the VMs, about ${fmt.mbps(plan.estimatedBps)}`
     : `${fmt.count(plan.aggregated.length, "stream", "streams")}, one per host, each joining its VMs' frames`;
   if (direct && hasAgg && sug.mode === "aggregated") streamsNote += `. ${sug.reason}`;
-  if (s.ui.mode !== s.ui.shownMode) streamsNote = `switching. ${streamsNote}`;
+  // Switching while the worker draws another mode than the plan's. The saved choice is not the
+  // plan: "aggregated" on a fleet with no aggregates, or under the broadcast, plans direct.
+  if (plan.mode !== s.ui.shownMode) streamsNote = `switching. ${streamsNote}`;
 
   return {
     title: "Direct the scene",
@@ -1223,6 +1222,10 @@ export interface DrawPlan {
   darkFill: string;
   /** What the direct streams cost at the renderer's bit rate, bits per second. */
   estimatedBps: number;
+  /** What they would cost with every stream at its best, where the page fits them to the link in steps (the phones). */
+  bestBps?: number;
+  /** Draw frames on an even schedule, a little later than they arrive (core/pace.ts). */
+  paced?: boolean;
   /** The poster drawn where no stream has shown a frame yet. */
   poster: string | null;
   /** Hold the picture still. */
@@ -1401,8 +1404,8 @@ export interface StageLabels {
  */
 export const SIDE_TAG_FULL_W = 320;
 
-/** The desktop's top row of controls is this tall; labels drawn on the image start below it. */
-export const HUD_BAND = 72;
+/** The desktop's top row (56 px) and the gap under it; labels drawn on the image start below. */
+export const HUD_BAND = 64;
 
 export const EMPTY_SIDE: Record<Half, string> = {
   fcvm: "fcvm: no GPUs live right now",
@@ -1452,7 +1455,7 @@ export interface Banner {
 export interface WallView {
   title: string;
   site: string;
-  sentence: string;
+  landing: LandingView;
   ready: boolean;
   version: number;
   online: boolean;
@@ -1489,8 +1492,8 @@ export interface WallView {
   rotateHint: string;
   /** The live image is whole and the fleet awake. */
   live: boolean;
-  /** How this viewer's picture arrives (broadcast, direct or combined streams), shown beside the Wall / Phones switch; null before the first state. */
-  streamMode: StreamModeView | null;
+  /** How this viewer's picture arrives (broadcast, direct or combined streams), for the Direct the scene panel; null before the first state. */
+  streamMode: string | null;
   /** "2560×1440 · 15 × NVIDIA T4 · 30 fps · path traced", or "". */
   spec: string;
   /** The last race in one line, or "". */
@@ -1513,33 +1516,16 @@ export interface WallView {
   wallRate: string;
 }
 
-export interface StreamModeView {
-  label: string;
-  /** What it means and where it changes, for the title and the accessible name. */
-  detail: string;
-}
-
 /**
- * The label beside the Wall / Phones switch: a saved broadcast choice is otherwise invisible until a tile is opened.
- * Outside the broadcast it names the mode the worker draws (`shownMode`), which keeps the old streams until
- * every new one is ready, and says when a switch to `planned` is pending. Before the first draw it names `planned`.
+ * How this viewer's picture arrives, over the switches that change it: a saved broadcast choice
+ * is otherwise invisible until a tile is opened. Outside the broadcast it names the mode the
+ * worker draws (`shownMode`), which keeps the old streams until every new one is ready (the
+ * switch's note says a change is pending). Before the first draw it names `planned`.
  */
-export function streamModeView(s: ClientState, broadcast: boolean, planned: DrawPlan["mode"]): StreamModeView {
-  if (broadcast) {
-    return s.admission?.locked
-      ? { label: "Broadcast", detail: "Direct streams are full, so this is the broadcast, a few seconds behind the fleet" }
-      : { label: "Broadcast", detail: "The broadcast, a few seconds behind the fleet. Direct the scene switches it off" };
-  }
-  const name = (m: DrawPlan["mode"]) => (m === "aggregated" ? "combined streams" : "direct streams");
-  const drawn: DrawPlan["mode"] = s.frames === null ? planned : s.ui.shownMode === "aggregated" ? "aggregated" : "direct";
-  const what =
-    drawn === "aggregated"
-      ? "One stream per host, each joining its VMs' frames. Direct the scene switches streams"
-      : "Every VM's own stream. Direct the scene switches streams";
-  return {
-    label: drawn === "aggregated" ? "Combined streams" : "Direct streams",
-    detail: drawn === planned ? what : `Switching to ${name(planned)} once each one is ready. ${what}`,
-  };
+export function streamModeLabel(s: ClientState, broadcast: boolean, planned: DrawPlan["mode"]): string {
+  if (broadcast) return "Broadcast";
+  const drawn = s.frames === null ? planned : s.ui.shownMode;
+  return drawn === "aggregated" ? "Combined streams" : "Direct streams";
 }
 
 /**
@@ -1750,7 +1736,7 @@ export function wallView(input: WallInput): WallView {
   const common = {
     title: TITLE,
     site: SITE,
-    sentence: SENTENCE,
+    landing: landingView("wall", { lambda: s.accepted?.tiles.some((t) => t.half === "lambda") === true }),
     version: s.version,
     online,
     banners,
@@ -1964,7 +1950,7 @@ export function wallView(input: WallInput): WallView {
     ownRefusal: s.own.refused === null ? null : { text: `No GPU is free right now: ${s.own.refused}. Try again in a minute.`, dismiss: "OK" },
     viewers: fmt.count(st.viewers.active, "person watching", "people watching"),
     live: st.fleet.power.state === "awake" && pictureWhole,
-    streamMode: streamModeView(s, broadcast, plan.mode),
+    streamMode: streamModeLabel(s, broadcast, plan.mode),
     spec: specLine(st, s, planLayout?.image ?? null, input.dpr),
     lastRace: lastRaceLine(st),
     outOfRotation: outOfRotationLine(st),

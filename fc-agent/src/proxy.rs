@@ -286,7 +286,7 @@ pub(crate) fn open_streams_report(now_ms: u64) -> String {
 /// No external reconnect signal is needed: after snapshot restore, the kernel sets
 /// EPOLLERR on all vsock fds. `VsockStream::wait_for_error()` detects this via
 /// `Interest::ERROR`, which fires the select! arm and ends the session naturally.
-pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
+pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>, gateway: GatewayAtStart) {
     // Bind on both IPv4 and IPv6 loopback so we catch redirected traffic from both stacks.
     // ip6tables REDIRECT sends IPv6 traffic to [::1]:PROXY_LISTEN_PORT.
     //
@@ -296,7 +296,20 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
     // Use TcpSocket to set a large listen backlog (8192 instead of default 128).
     // With 8000+ concurrent connections, the default backlog causes accept queue
     // overflow and connection drops under load.
-    let listener_v4 = match bind_with_backlog("127.0.0.1", PROXY_LISTEN_PORT, false).await {
+    //
+    // The listeners outlive the agent: an agent before this one may have left them in
+    // systemd's descriptor store, and one this agent binds goes there (`crate::fdstore`),
+    // so a connection made while no agent runs waits for the next one instead of meeting
+    // a REDIRECT to a port nothing listens on (#2305).
+    let listener_v4 = match kept_listener(
+        &SystemdStore,
+        crate::fdstore::EGRESS_PROXY_V4,
+        "127.0.0.1",
+        PROXY_LISTEN_PORT,
+        false,
+    )
+    .await
+    {
         Ok(l) => {
             eprintln!(
                 "[fc-agent] egress proxy listening on 127.0.0.1:{} (backlog=8192)",
@@ -313,6 +326,10 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
         }
     };
 
+    if let Err(error) = start_gateway_family(Family::V4, gateway) {
+        eprintln!("[fc-agent] WARNING: {error:#}, egress proxy disabled");
+        return;
+    }
     if !setup_iptables_redirect_v4() {
         eprintln!(
             "[fc-agent] WARNING: failed to set up iptables REDIRECT rules, egress proxy disabled"
@@ -320,14 +337,22 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
         return;
     }
 
-    let listener_v6 = match bind_with_backlog("::1", PROXY_LISTEN_PORT, true).await {
+    let listener_v6 = match kept_listener(
+        &SystemdStore,
+        crate::fdstore::EGRESS_PROXY_V6,
+        "::1",
+        PROXY_LISTEN_PORT,
+        true,
+    )
+    .await
+    {
         Ok(l) => {
             eprintln!(
                 "[fc-agent] egress proxy listening on [::1]:{} (backlog=8192)",
                 PROXY_LISTEN_PORT
             );
             // Only redirect IPv6 once its listener exists; failure leaves IPv6 unproxied.
-            setup_ip6tables_redirect();
+            setup_ip6tables_redirect(gateway);
             Some(l)
         }
         Err(e) => {
@@ -630,7 +655,16 @@ async fn relay_connection(
     state.send_frame(stream_id, FRAME_OPEN, &open_payload).await;
 
     // Wait for OPEN_OK or OPEN_FAIL
-    let response = tokio::time::timeout(std::time::Duration::from_secs(30), stream_rx.recv()).await;
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), stream_rx.recv());
+    let response = tokio::select! {
+        response = answer => response,
+        () = closed_by_application(&client, SocketAddr::new(dest_addr, dest_port)) => {
+            state.streams.remove(&stream_id);
+            drop(client);
+            state.send_frame(stream_id, FRAME_RST, &[]).await;
+            return Ok(());
+        }
+    };
 
     match response {
         Ok(Some((FRAME_OPEN_OK, _))) => activity.open_ok.store(true, Ordering::Relaxed),
@@ -640,6 +674,9 @@ async fn relay_connection(
         }
         _ => {
             state.streams.remove(&stream_id);
+            // The send can wait for room in the writer's queue. The application does not.
+            drop(client);
+            state.send_frame(stream_id, FRAME_RST, &[]).await;
             anyhow::bail!(
                 "timeout waiting for OPEN_OK for {}:{}",
                 dest_addr,
@@ -706,9 +743,197 @@ async fn relay_connection(
     Ok(())
 }
 
+/// How often a stream whose dial is in progress looks for its application.
+const APPLICATION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Returns once the application has closed the connection accepted as `client`, which it
+/// made to `destination`.
+///
+/// The application's end of stream alone does not say that. One that sends a request, ends
+/// its sending side and waits for the reply looks the same from here, so the kernel is
+/// asked whether a process still holds the socket.
+async fn closed_by_application(client: &tokio::net::TcpStream, destination: SocketAddr) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Ok(application) = client.peer_addr() else {
+        return;
+    };
+    let start = tokio::time::Instant::now() + APPLICATION_CHECK_INTERVAL;
+    let mut checks = tokio::time::interval_at(start, APPLICATION_CHECK_INTERVAL);
+    loop {
+        checks.tick().await;
+        let gone = match crate::snapshot_network::tcp_state(client.as_raw_fd()) {
+            Ok(crate::snapshot_network::TCP_CLOSE) => Ok(true),
+            Ok(crate::snapshot_network::TCP_CLOSE_WAIT) => {
+                crate::snapshot_network::tcp_socket_has_no_owner(application, destination)
+            }
+            Ok(_) => Ok(false),
+            Err(e) => Err(e.into()),
+        };
+        match gone {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    eprintln!("[fc-agent] WARNING: egress proxy cannot tell whether an application closed its connection, so its dial goes on: {e:#}");
+                }
+            }
+        }
+    }
+}
+
 /// Listen backlog for the proxy listener. With 8000+ concurrent connections,
 /// the default backlog of 128 causes accept queue overflow under load.
 const LISTEN_BACKLOG: u32 = 8192;
+
+/// Where the egress listeners are kept between agents: systemd's descriptor store, or a
+/// test's stand-in.
+trait ListenerStore {
+    fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd>;
+    /// Remove `name`, store `replacement` under it in its place when there is one, and
+    /// wait until the store has read both.
+    async fn forget(&self, name: &str, replacement: Option<&TcpListener>) -> anyhow::Result<()>;
+    fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()>;
+}
+
+/// systemd's descriptor store (`crate::fdstore`).
+struct SystemdStore;
+
+impl ListenerStore for SystemdStore {
+    fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd> {
+        crate::fdstore::take(name)
+    }
+    async fn forget(&self, name: &str, replacement: Option<&TcpListener>) -> anyhow::Result<()> {
+        // It waits for systemd: off the runtime's workers, with a copy of the replacement
+        // the blocking thread owns.
+        let name = name.to_string();
+        let replacement = replacement
+            .map(|listener| {
+                use std::os::fd::AsFd;
+                listener.as_fd().try_clone_to_owned()
+            })
+            .transpose()?;
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd;
+            crate::fdstore::forget(&name, replacement.as_ref().map(|fd| fd.as_raw_fd()))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("the removal's thread: {e}"))?
+    }
+    fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()> {
+        crate::fdstore::keep(name, listener)
+    }
+}
+
+/// The listener on `addr`:`port` the store kept under `name` for this agent, or a new one,
+/// which goes into the store. The first descriptor passed under `name` that is a socket
+/// listening on that address is the listener. When anything passed under `name` is not
+/// used, the name is removed from the store: systemd still holds its own copy of each, which
+/// would keep the port from the bind, take a slot of the store, and be passed to the next
+/// agent again beside the listener. An adopted listener is stored again in the same request,
+/// so the store never lacks it; with none adopted, the removal is read before the bind.
+async fn kept_listener(
+    store: &impl ListenerStore,
+    name: &str,
+    addr: &str,
+    port: u16,
+    ipv6: bool,
+) -> Result<TcpListener, std::io::Error> {
+    let passed = store.take(name);
+    let passed_count = passed.len();
+    let mut adopted = None;
+    for fd in passed {
+        // A descriptor not adopted is closed below, and a socket stays bound until its
+        // last copy closes: systemd holds one until the removal, and so does any child the
+        // agent spawns meanwhile, from its fork to its exec. Marked reusable first, it no
+        // longer keeps the bind below off the port while a copy of it is open. A listening
+        // socket keeps the port whatever this says, and it is the one adopted.
+        allow_rebind(&fd);
+        if adopted.is_none() {
+            match adopt_listener(fd, addr, port) {
+                Ok(listener) => adopted = Some(listener),
+                Err(e) => eprintln!(
+                    "[fc-agent] WARNING: a stored {name} is not the egress listener ({e})"
+                ),
+            }
+        }
+        // A descriptor not adopted is closed here, before the removal below.
+    }
+    let unused = passed_count - usize::from(adopted.is_some());
+    if unused > 0 {
+        eprintln!("[fc-agent] removing {name} from systemd's store: {unused} not used");
+        if let Err(e) = store.forget(name, adopted.as_ref()).await {
+            eprintln!("[fc-agent] WARNING: removing {name} from systemd's store failed: {e:#}");
+            // The removal may have been sent without the listener after it: store the
+            // listener on its own. systemd ignores a descriptor it already holds.
+            if let Some(listener) = &adopted {
+                if let Err(e) = store.keep(name, listener) {
+                    eprintln!(
+                        "[fc-agent] WARNING: {name} may not be kept for the next agent: {e:#}"
+                    );
+                }
+            }
+        }
+    }
+    if let Some(listener) = adopted {
+        eprintln!("[fc-agent] egress proxy took {name} over from the agent before it");
+        return Ok(listener);
+    }
+    let listener = bind_with_backlog(addr, port, ipv6).await?;
+    if let Err(e) = store.keep(name, &listener) {
+        eprintln!(
+            "[fc-agent] WARNING: {name} is not kept for the next agent: {e:#}; connections \
+             made while no agent runs are refused"
+        );
+    }
+    Ok(listener)
+}
+
+/// Set SO_REUSEADDR on `fd`, so a bind of its address by a socket that sets it too
+/// succeeds while `fd` is open and not listening. Not a socket, or refused: left as it is.
+fn allow_rebind(fd: &std::os::fd::OwnedFd) {
+    let on: libc::c_int = 1;
+    // SAFETY: `fd` is open; `on` outlives the call and its size is passed.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// `fd` as the listener on `addr`:`port`, if it is one.
+fn adopt_listener(fd: std::os::fd::OwnedFd, addr: &str, port: u16) -> std::io::Result<TcpListener> {
+    let listener = std::net::TcpListener::from(fd);
+    let local = listener.local_addr()?;
+    let expected: IpAddr = addr
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
+    let mut accepting: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `listener` is open; `accepting` and `len` outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut accepting as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if local.ip() != expected || local.port() != port || accepting != 1 {
+        return Err(std::io::Error::other(format!(
+            "it is bound to {local}, listening={accepting}"
+        )));
+    }
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
 
 /// Bind a TCP listener with a large backlog.
 /// Uses TcpSocket to control the listen() backlog parameter, which
@@ -759,6 +984,245 @@ const LOCAL_DESTINATION_RETURN: &[&str] = &[
     "RETURN",
 ];
 
+/// The nat chain that decides whether guest TCP to the gateway is redirected. Under pasta
+/// it accepts the whole guest subnet, so the connection leaves through the TAP and pasta
+/// carries it to the host's loopback, as before the egress proxy existed: a connection
+/// pasta carries survives `snapshot create` (whose vsock reset ends every proxied
+/// stream), and a closed host port refuses it. fcvm's TUN stack has no pasta, and the
+/// chain is empty, so the gateway reaches the REDIRECT and the host side of the proxy dials
+/// the host's loopback. ACCEPT in a nat chain ends the packet's NAT lookup, so an accepted
+/// connection is not redirected.
+const GATEWAY_CHAIN: &str = "FCVM-GATEWAY";
+
+const GATEWAY_JUMP: &[&str] = &[
+    "-t",
+    "nat",
+    "-A",
+    "OUTPUT",
+    "-p",
+    "tcp",
+    "-j",
+    GATEWAY_CHAIN,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+/// The `iptables-restore --noflush` input that makes [`GATEWAY_CHAIN`] route the gateway:
+/// one transaction declares the chain (made if missing), empties it, and for pasta accepts
+/// the guest subnet, so no connection is ever routed by a half-written chain.
+fn gateway_restore_input(family: Family, through_proxy: bool) -> String {
+    let subnet = match family {
+        Family::V4 => "10.0.2.0/24",
+        Family::V6 => "fd00::/64",
+    };
+    let mut input = format!("*nat\n:{GATEWAY_CHAIN} - [0:0]\n-F {GATEWAY_CHAIN}\n");
+    if !through_proxy {
+        input.push_str(&format!(
+            "-A {GATEWAY_CHAIN} -p tcp -d {subnet} -j ACCEPT\n"
+        ));
+    }
+    input.push_str("COMMIT\n");
+    input
+}
+
+/// The route this agent last wrote into [`GATEWAY_CHAIN`], per family (`[IPv4, IPv6]`):
+/// `Some(through_proxy)` after a write that succeeded, `None` while unknown (nothing written
+/// yet, a write that failed, or a takeover that kept the chain the kernel holds). The agent is
+/// a process the snapshot captures, so a restored clone's agent holds what its source wrote,
+/// and a restore that wants the same route writes nothing.
+///
+/// A write costs a restore about 45 ms per family at 4 vCPUs: `-F` deletes the chain's rule,
+/// and `iptables-restore` then waits one RCU grace period when it closes its nfnetlink socket
+/// (see `NetfilterOpener` in `snapshot_network.rs`). Measured as +87 ms between the neighbour
+/// pin and the host identity in every pasta clone after #2469.
+static GATEWAY_WRITTEN: std::sync::Mutex<[Option<bool>; 2]> = std::sync::Mutex::new([None, None]);
+
+fn family_index(family: Family) -> usize {
+    match family {
+        Family::V4 => 0,
+        Family::V6 => 1,
+    }
+}
+
+/// Write [`GATEWAY_CHAIN`] for one family and record the outcome in `written`.
+fn write_gateway_family(
+    written: &mut [Option<bool>; 2],
+    family: Family,
+    through_proxy: bool,
+    route: impl Fn(Family, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let outcome = route(family, through_proxy);
+    written[family_index(family)] = outcome.is_ok().then_some(through_proxy);
+    outcome
+}
+
+fn route_gateway_family(family: Family, through_proxy: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    let binary = match family {
+        Family::V4 => "iptables-restore",
+        Family::V6 => "ip6tables-restore",
+    };
+    let mut child = std::process::Command::new(binary)
+        .arg("--noflush")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {binary}"))?;
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(gateway_restore_input(family, through_proxy).as_bytes())
+        .with_context(|| format!("writing to {binary}"))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("waiting for {binary}"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{binary} could not route the gateway: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// How the egress proxy's start treats [`GATEWAY_CHAIN`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayAtStart {
+    /// A boot: fill the chain as the boot plan says.
+    Route { through_proxy: bool },
+    /// An agent taking over in the same boot (#2158): keep the chain the kernel holds. A
+    /// restore may have rewritten it since the boot plan was written, for a namespace of
+    /// the other rootless stack, and the plan the takeover reads is the boot's. Only a
+    /// chain that is missing is filled, from the plan.
+    Keep { plan_through_proxy: bool },
+}
+
+/// What the start writes into [`GATEWAY_CHAIN`]: `None` keeps the chain as it is.
+fn gateway_at_start(gateway: GatewayAtStart, chain_exists: bool) -> Option<bool> {
+    match gateway {
+        GatewayAtStart::Route { through_proxy } => Some(through_proxy),
+        GatewayAtStart::Keep { .. } if chain_exists => None,
+        GatewayAtStart::Keep { plan_through_proxy } => Some(plan_through_proxy),
+    }
+}
+
+fn start_gateway_family(family: Family, gateway: GatewayAtStart) -> anyhow::Result<()> {
+    let binary = match family {
+        Family::V4 => "iptables",
+        Family::V6 => "ip6tables",
+    };
+    let exists = std::process::Command::new(binary)
+        .args(["-w", "-t", "nat", "-S", GATEWAY_CHAIN])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    match gateway_at_start(gateway, exists) {
+        Some(through_proxy) => write_gateway_family(
+            &mut GATEWAY_WRITTEN.lock().unwrap(),
+            family,
+            through_proxy,
+            route_gateway_family,
+        ),
+        None => {
+            eprintln!("[fc-agent] {binary}: keeping the gateway route the kernel holds");
+            Ok(())
+        }
+    }
+}
+
+/// Route guest TCP to the gateway through the egress proxy or through pasta, in both
+/// families ([`GATEWAY_CHAIN`]). Run on every restore before egress opens, with the
+/// restoring namespace's stack's answer, so a snapshot made under one rootless stack
+/// restores under the other (the boot fills the chain in [`start_gateway_family`]).
+///
+/// IPv6 is best-effort only where the IPv6 REDIRECT is absent: a guest with no ip6tables
+/// proxies no IPv6, so it has no IPv6 gateway route to set. Where the boot installed the
+/// IPv6 jump to the chain, a failed IPv6 rewrite fails the call, since the chain would
+/// keep routing IPv6 gateway TCP as the other stack needs.
+///
+/// A family whose chain this agent last wrote with the same route ([`GATEWAY_WRITTEN`]) is
+/// left alone: nothing is spawned for it. Returns whether anything was written.
+pub fn route_gateway(through_proxy: bool) -> anyhow::Result<bool> {
+    route_gateway_with(
+        through_proxy,
+        &mut GATEWAY_WRITTEN.lock().unwrap(),
+        v6_jumps_to_gateway,
+        route_gateway_family,
+    )
+}
+
+/// Whether IPv6 guest TCP may pass through [`GATEWAY_CHAIN`]: the boot may have installed
+/// the IPv6 jump ([`GATEWAY_JUMP`]).
+fn v6_jumps_to_gateway() -> bool {
+    let check: Vec<&str> = GATEWAY_JUMP
+        .iter()
+        .map(|arg| if *arg == "-A" { "-C" } else { arg })
+        .collect();
+    jump_may_be_installed(
+        std::process::Command::new("ip6tables")
+            .arg("-w")
+            .args(&check)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+}
+
+/// What an `ip6tables -C` of the jump says about it. With the nf_tables backend (1.8.11) it
+/// exits 1 when the chain has no such rule, 2 when the target chain does not exist and 3
+/// when the nat table does not exist, and in each case no jump is installed; nor is one
+/// where there is no ip6tables. Any other answer, such as 4 for a lock it could not take or
+/// death by a signal, leaves the jump possibly installed.
+fn jump_may_be_installed(probe: std::io::Result<std::process::ExitStatus>) -> bool {
+    match probe {
+        Ok(status) => !matches!(status.code(), Some(1..=3)),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn route_gateway_with(
+    through_proxy: bool,
+    written: &mut [Option<bool>; 2],
+    v6_in_use: impl FnOnce() -> bool,
+    route: impl Fn(Family, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let via = if through_proxy {
+        "the egress proxy"
+    } else {
+        "pasta"
+    };
+    let v4_current = written[family_index(Family::V4)] == Some(through_proxy);
+    let v6_current = written[family_index(Family::V6)] == Some(through_proxy);
+    if v4_current && v6_current {
+        eprintln!(
+            "[fc-agent] guest TCP to the gateway already goes through {via}; nothing written"
+        );
+        return Ok(false);
+    }
+    if !v4_current {
+        write_gateway_family(written, Family::V4, through_proxy, &route)?;
+    }
+    if !v6_current {
+        let v6_in_use = v6_in_use();
+        if let Err(error) = write_gateway_family(written, Family::V6, through_proxy, &route) {
+            anyhow::ensure!(
+                !v6_in_use,
+                "{error:#}, and IPv6 guest TCP passes through {GATEWAY_CHAIN}"
+            );
+            eprintln!("[fc-agent] WARNING: {error:#}");
+        }
+    }
+    eprintln!("[fc-agent] guest TCP to the gateway goes through {via}");
+    Ok(true)
+}
+
 /// Set up iptables (IPv4) NAT OUTPUT REDIRECT rules.
 fn setup_iptables_redirect_v4() -> bool {
     let port_str = PROXY_LISTEN_PORT.to_string();
@@ -778,7 +1242,8 @@ fn setup_iptables_redirect_v4() -> bool {
             "-j",
             "RETURN",
         ],
-        // Don't redirect local subnet (pasta gateway, DNS, health checks)
+        // Don't redirect the namespace's own address on the bridge, which is in the
+        // namespace and nowhere on the host.
         &[
             "-t",
             "nat",
@@ -787,10 +1252,12 @@ fn setup_iptables_redirect_v4() -> bool {
             "-p",
             "tcp",
             "-d",
-            "10.0.2.0/24",
+            "10.0.2.1/32",
             "-j",
             "RETURN",
         ],
+        // The gateway (10.0.2.2) is redirected or not as `route_gateway` filled this chain.
+        GATEWAY_JUMP,
         // Don't redirect link-local traffic (169.254.0.0/16) — includes MMDS at 169.254.169.254
         &[
             "-t",
@@ -821,7 +1288,7 @@ fn setup_iptables_redirect_v4() -> bool {
     ];
 
     for rule in v4_rules {
-        let output = std::process::Command::new("iptables").args(*rule).output();
+        let output = append_rule("iptables", rule);
         match output {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -845,8 +1312,12 @@ fn setup_iptables_redirect_v4() -> bool {
 /// Set up ip6tables NAT OUTPUT REDIRECT rules — best-effort (ip6tables may not be available).
 /// Only called once the IPv6 proxy listener is bound, so a failure here leaves IPv6
 /// egress unproxied rather than redirected to a dead port.
-fn setup_ip6tables_redirect() -> bool {
+fn setup_ip6tables_redirect(gateway: GatewayAtStart) -> bool {
     let port_str = PROXY_LISTEN_PORT.to_string();
+    if let Err(error) = start_gateway_family(Family::V6, gateway) {
+        eprintln!("[fc-agent] WARNING: {error:#} (IPv6 proxy disabled)");
+        return false;
+    }
 
     let v6_rules: &[&[&str]] = &[
         // Don't redirect localhost traffic (proxy listens on [::1])
@@ -866,7 +1337,7 @@ fn setup_ip6tables_redirect() -> bool {
             "-j",
             "RETURN",
         ],
-        // Don't redirect pasta ULA subnet (fd00::/64)
+        // Don't redirect the namespace's own address on the bridge.
         &[
             "-t",
             "nat",
@@ -875,10 +1346,12 @@ fn setup_ip6tables_redirect() -> bool {
             "-p",
             "tcp",
             "-d",
-            "fd00::/64",
+            "fd00::1/128",
             "-j",
             "RETURN",
         ],
+        // The gateway (fd00::2), as `route_gateway` filled this chain.
+        GATEWAY_JUMP,
         LOCAL_DESTINATION_RETURN,
         // Redirect all other outbound IPv6 TCP to proxy
         &[
@@ -896,7 +1369,7 @@ fn setup_ip6tables_redirect() -> bool {
     ];
 
     for rule in v6_rules {
-        let output = std::process::Command::new("ip6tables").args(*rule).output();
+        let output = append_rule("ip6tables", rule);
         match output {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -919,6 +1392,21 @@ fn setup_ip6tables_redirect() -> bool {
     eprintln!("[fc-agent] ip6tables REDIRECT rules configured for egress proxy");
 
     true
+}
+
+/// Append `rule` (an `-A` rule) with `binary` unless the chain already holds it. An agent
+/// restarted in the same boot (#2158) starts the proxy again, and the rules the agent before
+/// it appended are still in the kernel.
+fn append_rule(binary: &str, rule: &[&str]) -> std::io::Result<std::process::Output> {
+    let check: Vec<&str> = rule
+        .iter()
+        .map(|arg| if *arg == "-A" { "-C" } else { *arg })
+        .collect();
+    let checked = std::process::Command::new(binary).args(&check).output()?;
+    if checked.status.success() {
+        return Ok(checked);
+    }
+    std::process::Command::new(binary).args(rule).output()
 }
 
 /// Get the original IPv4 destination address from a REDIRECT'd socket via SO_ORIGINAL_DST.
@@ -973,6 +1461,371 @@ fn get_original_dst_v6(fd: std::os::fd::RawFd) -> anyhow::Result<(Ipv6Addr, u16)
 
 #[cfg(test)]
 mod tests {
+
+    /// A boot fills the gateway chain from its plan. A takeover keeps the chain the kernel
+    /// holds, which a restore under the other stack rewrote, and fills it from the plan
+    /// only when it is missing.
+    #[test]
+    fn a_takeover_keeps_the_gateway_route_the_kernel_holds() {
+        for through_proxy in [true, false] {
+            for exists in [true, false] {
+                assert_eq!(
+                    gateway_at_start(GatewayAtStart::Route { through_proxy }, exists),
+                    Some(through_proxy)
+                );
+            }
+            let keep = GatewayAtStart::Keep {
+                plan_through_proxy: through_proxy,
+            };
+            assert_eq!(gateway_at_start(keep, true), None);
+            assert_eq!(gateway_at_start(keep, false), Some(through_proxy));
+        }
+    }
+
+    /// Under pasta the gateway chain accepts the guest subnet, so gateway TCP is not
+    /// redirected; under the TUN stack it is empty. Either way one transaction declares
+    /// and empties the chain first, so a restore that switches stacks replaces the rule.
+    #[test]
+    fn the_gateway_chain_accepts_the_guest_subnet_only_under_pasta() {
+        assert_eq!(
+            gateway_restore_input(Family::V4, false),
+            "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
+             -A FCVM-GATEWAY -p tcp -d 10.0.2.0/24 -j ACCEPT\nCOMMIT\n"
+        );
+        assert_eq!(
+            gateway_restore_input(Family::V6, false),
+            "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
+             -A FCVM-GATEWAY -p tcp -d fd00::/64 -j ACCEPT\nCOMMIT\n"
+        );
+        for family in [Family::V4, Family::V6] {
+            assert_eq!(
+                gateway_restore_input(family, true),
+                "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\nCOMMIT\n"
+            );
+        }
+    }
+    /// A failed IPv6 rewrite fails the route when IPv6 guest TCP passes through the chain,
+    /// and is only a warning when the guest has no IPv6 jump to it.
+    #[test]
+    fn an_ipv6_rewrite_failure_fails_the_route_only_where_ipv6_uses_the_chain() {
+        let v6_fails = |family: Family, _: bool| match family {
+            Family::V4 => Ok(()),
+            Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
+        };
+        let error = route_gateway_with(true, &mut [None, None], || true, v6_fails).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("ip6tables-restore failed"),
+            "{error:#}"
+        );
+        route_gateway_with(true, &mut [None, None], || false, v6_fails).unwrap();
+        route_gateway_with(true, &mut [None, None], || true, |_, _| Ok(())).unwrap();
+    }
+
+    /// Every write and every IPv6 probe [`route_gateway_with`] makes, in order.
+    fn counting_route(
+        calls: &std::cell::RefCell<Vec<String>>,
+    ) -> impl Fn(Family, bool) -> anyhow::Result<()> + '_ {
+        move |family, through_proxy| {
+            calls
+                .borrow_mut()
+                .push(format!("write {family:?} through_proxy={through_proxy}"));
+            Ok(())
+        }
+    }
+
+    /// A restore that wants the route this agent last wrote in both families spawns nothing:
+    /// no write and no IPv6 probe. Each write is a process that waits an RCU grace period at
+    /// exit, about 45 ms per family at 4 vCPUs.
+    #[test]
+    fn a_restore_that_wants_the_route_last_written_spawns_nothing() {
+        for through_proxy in [false, true] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let mut written = [Some(through_proxy), Some(through_proxy)];
+            let wrote = route_gateway_with(
+                through_proxy,
+                &mut written,
+                || {
+                    calls.borrow_mut().push("probe V6".into());
+                    true
+                },
+                counting_route(&calls),
+            )
+            .unwrap();
+            assert!(!wrote);
+            assert_eq!(calls.into_inner(), Vec::<String>::new());
+            assert_eq!(written, [Some(through_proxy), Some(through_proxy)]);
+        }
+    }
+
+    /// A restore under the other rootless stack (a pasta-made snapshot restored under the TUN
+    /// stack, or the reverse) writes both families, and a family whose route is unknown or
+    /// differs is written even when the other one is current.
+    #[test]
+    fn a_restore_that_changes_the_route_writes_it() {
+        for (before, through_proxy, expected) in [
+            (
+                [Some(false), Some(false)],
+                true,
+                vec![
+                    "write V4 through_proxy=true",
+                    "probe V6",
+                    "write V6 through_proxy=true",
+                ],
+            ),
+            (
+                [Some(true), Some(true)],
+                false,
+                vec![
+                    "write V4 through_proxy=false",
+                    "probe V6",
+                    "write V6 through_proxy=false",
+                ],
+            ),
+            (
+                [None, None],
+                false,
+                vec![
+                    "write V4 through_proxy=false",
+                    "probe V6",
+                    "write V6 through_proxy=false",
+                ],
+            ),
+            (
+                [Some(false), None],
+                false,
+                vec!["probe V6", "write V6 through_proxy=false"],
+            ),
+            (
+                [None, Some(true)],
+                true,
+                vec!["write V4 through_proxy=true"],
+            ),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let mut written = before;
+            let wrote = route_gateway_with(
+                through_proxy,
+                &mut written,
+                || {
+                    calls.borrow_mut().push("probe V6".into());
+                    true
+                },
+                counting_route(&calls),
+            )
+            .unwrap();
+            assert!(wrote, "{before:?} -> {through_proxy}");
+            assert_eq!(
+                calls.into_inner(),
+                expected,
+                "{before:?} -> {through_proxy}"
+            );
+            assert_eq!(written, [Some(through_proxy), Some(through_proxy)]);
+        }
+    }
+
+    /// A write that fails leaves its family unknown, so the next restore writes it again
+    /// rather than trusting a chain it could not write.
+    #[test]
+    fn a_failed_write_is_written_again_by_the_next_restore() {
+        let mut written = [Some(false), Some(false)];
+        let v6_fails = |family: Family, _: bool| match family {
+            Family::V4 => Ok(()),
+            Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
+        };
+        route_gateway_with(true, &mut written, || false, v6_fails).unwrap();
+        assert_eq!(written, [Some(true), None]);
+        let calls = std::cell::RefCell::new(Vec::new());
+        assert!(route_gateway_with(true, &mut written, || false, counting_route(&calls)).unwrap());
+        assert_eq!(calls.into_inner(), vec!["write V6 through_proxy=true"]);
+        assert_eq!(written, [Some(true), Some(true)]);
+    }
+
+    /// Only an answer that the jump is absent skips the IPv6 check: a probe that failed for
+    /// another reason keeps it.
+    #[test]
+    fn only_a_confirmed_absent_ipv6_jump_skips_the_check() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+        assert!(jump_may_be_installed(exit(0)), "the jump is present");
+        for absent in [1, 2, 3] {
+            assert!(!jump_may_be_installed(exit(absent)), "exit {absent}");
+        }
+        assert!(jump_may_be_installed(exit(4)), "exit 4, a resource problem");
+        assert!(
+            jump_may_be_installed(Ok(std::process::ExitStatus::from_raw(libc::SIGKILL))),
+            "killed by a signal"
+        );
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!jump_may_be_installed(Err(missing)), "no ip6tables");
+        let other = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(jump_may_be_installed(Err(other)), "a spawn that failed");
+    }
+
+    /// A stand-in for systemd's store. It passes `passed` to the agent and holds its own copy
+    /// of each, as systemd does, which only its `forget` closes.
+    struct RecordingStore {
+        passed: std::sync::Mutex<Vec<std::os::fd::OwnedFd>>,
+        systemd_copies: std::sync::Mutex<Vec<std::os::fd::OwnedFd>>,
+        calls: std::sync::Mutex<Vec<String>>,
+        /// The removal reaches systemd and the request then fails before the replacement.
+        removal_then_failure: bool,
+    }
+
+    impl RecordingStore {
+        fn passing(passed: Vec<std::os::fd::OwnedFd>) -> Self {
+            let copies = passed.iter().map(|fd| fd.try_clone().unwrap()).collect();
+            Self {
+                passed: std::sync::Mutex::new(passed),
+                systemd_copies: std::sync::Mutex::new(copies),
+                calls: std::sync::Mutex::new(Vec::new()),
+                removal_then_failure: false,
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl super::ListenerStore for RecordingStore {
+        fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd> {
+            self.calls.lock().unwrap().push(format!("take {name}"));
+            std::mem::take(&mut *self.passed.lock().unwrap())
+        }
+        async fn forget(
+            &self,
+            name: &str,
+            replacement: Option<&tokio::net::TcpListener>,
+        ) -> anyhow::Result<()> {
+            let mut copies = self.systemd_copies.lock().unwrap();
+            copies.clear();
+            if self.removal_then_failure {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("forget {name}, failed"));
+                anyhow::bail!("the replacement was not sent");
+            }
+            match replacement {
+                Some(listener) => {
+                    use std::os::fd::AsFd;
+                    copies.push(listener.as_fd().try_clone_to_owned().unwrap());
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("forget {name}, storing the listener"));
+                }
+                None => self.calls.lock().unwrap().push(format!("forget {name}")),
+            }
+            Ok(())
+        }
+        fn keep(&self, name: &str, _: &tokio::net::TcpListener) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(format!("keep {name}"));
+            Ok(())
+        }
+    }
+
+    /// A TCP socket bound to a port of 127.0.0.1 and not listening, without SO_REUSEADDR:
+    /// it holds the port against any other bind, and is not a listener the agent can adopt.
+    fn bound_not_listening() -> (std::os::fd::OwnedFd, u16) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: plain socket calls on a descriptor this function owns.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+            let fd = std::os::fd::OwnedFd::from_raw_fd(fd);
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+            let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let sa = (&addr as *const libc::sockaddr_in).cast();
+            assert_eq!(libc::bind(fd.as_raw_fd(), sa, len), 0);
+            let mut len = len;
+            let sa = (&mut addr as *mut libc::sockaddr_in).cast();
+            assert_eq!(libc::getsockname(fd.as_raw_fd(), sa, &mut len), 0);
+            (fd, u16::from_be(addr.sin_port))
+        }
+    }
+
+    /// A kept descriptor that is not the listener holds the proxy's port while systemd holds
+    /// its copy. The agent removes the name from the store, binds the port, and keeps the
+    /// new listener.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_kept_descriptor_that_is_not_the_listener_is_removed_before_the_bind() {
+        let (stale, port) = bound_not_listening();
+        let store = RecordingStore::passing(vec![stale]);
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .expect("the bind met systemd's copy of the stale descriptor");
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert_eq!(
+            store.calls(),
+            [
+                "take egress-proxy-v4",
+                "forget egress-proxy-v4",
+                "keep egress-proxy-v4"
+            ]
+        );
+    }
+
+    /// The bind succeeds while another copy of the stale descriptor is open, as it is in a
+    /// child the agent spawned from its fork until its exec.
+    /// RED WITHOUT allow_rebind: the bind failed with AddrInUse.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_descriptor_copied_into_a_spawning_child_does_not_hold_the_port() {
+        let (stale, port) = bound_not_listening();
+        let child_copy = stale.try_clone().unwrap();
+        let store = RecordingStore::passing(vec![stale]);
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .expect("a copy of the stale descriptor kept the port from the bind");
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        drop(child_copy);
+    }
+
+    /// With a stale descriptor passed beside the listener under the same name, in either
+    /// order, the agent adopts the listener itself, so a connection queued while no agent ran
+    /// is accepted, and the name is stored again with the listener alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_listener_passed_beside_a_stale_descriptor_is_adopted() {
+        for listener_first in [true, false] {
+            let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = good.local_addr().unwrap().port();
+            let queued = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let stale: std::os::fd::OwnedFd =
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap().into();
+            let passed = if listener_first {
+                vec![good.into(), stale]
+            } else {
+                vec![stale, good.into()]
+            };
+            let store = RecordingStore::passing(passed);
+            let listener =
+                super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+                    .await
+                    .unwrap();
+            // A listener bound anew never receives the queued connection, which reached
+            // the socket that was passed.
+            let (accepted, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), listener.accept())
+                    .await
+                    .expect("the queued connection was not on the adopted listener")
+                    .unwrap();
+            assert_eq!(
+                accepted.peer_addr().unwrap(),
+                queued.local_addr().unwrap(),
+                "listener_first={listener_first}"
+            );
+            assert_eq!(
+                store.calls(),
+                [
+                    "take egress-proxy-v4",
+                    "forget egress-proxy-v4, storing the listener"
+                ],
+                "listener_first={listener_first}"
+            );
+        }
+    }
+
     /// Both families return a connection to a guest-local address before the catch-all
     /// REDIRECT, so the guest's own listeners stay reachable at every address it holds.
     #[test]
@@ -1079,6 +1932,88 @@ mod tests {
             median < LIMIT,
             "median {median:?} for a reply in two frames"
         );
+    }
+
+    /// An application that has sent `hello` to a destination the host is still dialing,
+    /// the relay of its connection, and the frames the relay sends the host.
+    async fn a_dial_in_progress() -> (
+        tokio::net::TcpStream,
+        Arc<ProxyState>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        mpsc::Receiver<Vec<u8>>,
+    ) {
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let state = Arc::new(ProxyState {
+            streams: DashMap::new(),
+            writer_tx,
+            next_stream_id: AtomicU32::new(1),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut app = tokio::net::TcpStream::connect(addr).await.unwrap();
+        app.write_all(b"hello").await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let relay = tokio::spawn(relay_connection(
+            accepted,
+            addr.ip(),
+            addr.port(),
+            state.clone(),
+        ));
+        assert_eq!(writer_rx.recv().await.unwrap()[4], FRAME_OPEN);
+        (app, state, relay, writer_rx)
+    }
+
+    /// An application that closes its socket before the host has connected is reported to
+    /// the host, so the host stops dialing for it.
+    #[tokio::test]
+    async fn an_application_that_closes_during_the_dial_resets_the_stream() {
+        let (app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        drop(app);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), writer_rx.recv())
+            .await
+            .expect("no frame 5 s after the application closed its socket")
+            .unwrap();
+        assert_eq!(frame[4], FRAME_RST);
+        relay.await.unwrap().unwrap();
+        assert!(state.streams.is_empty());
+    }
+
+    /// An application whose dial ran out of time has its connection closed at once, also
+    /// while the frames for the host wait for room.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_out_of_time_closes_the_application_while_the_writer_is_full() {
+        let (mut app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        while state.writer_tx.try_send(Vec::new()).is_ok() {}
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), app.read(&mut byte))
+            .await
+            .expect("the application's connection is still open 30 s after its dial ran out");
+        assert!(!matches!(read, Ok(1..)), "{read:?}");
+        while writer_rx.recv().await.unwrap().get(4) != Some(&FRAME_RST) {}
+        relay.await.unwrap().unwrap_err();
+    }
+
+    /// An application that only ends its sending side still waits for the reply: its dial
+    /// goes on, and what it sent reaches the host.
+    #[tokio::test]
+    async fn an_application_that_half_closes_during_the_dial_keeps_its_stream() {
+        let (mut app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        app.shutdown().await.unwrap();
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), writer_rx.recv()).await;
+        assert!(early.is_err(), "a half-closed application lost its stream");
+        let send = |frame_type: u8| {
+            let stream = state.streams.get(&1).unwrap();
+            stream.send((frame_type, Vec::new())).unwrap();
+        };
+        send(FRAME_OPEN_OK);
+        let data = writer_rx.recv().await.unwrap();
+        assert_eq!(
+            (data[4], &data[FRAME_HEADER_SIZE..]),
+            (FRAME_DATA, &b"hello"[..])
+        );
+        assert_eq!(writer_rx.recv().await.unwrap()[4], FRAME_CLOSE);
+        send(FRAME_CLOSE);
+        relay.await.unwrap().unwrap();
     }
 
     /// DATA frames and a CLOSE queued together reach the application as every byte and
@@ -1218,6 +2153,48 @@ mod tests {
             receivers.push(rx);
         }
         (state, receivers)
+    }
+
+    /// A request that removed the name and failed before storing the adopted listener is
+    /// followed by a keep of the listener alone, so the store does not end up empty.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_adopted_listener_is_kept_when_its_replacement_request_fails() {
+        let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = good.local_addr().unwrap().port();
+        let stale: std::os::fd::OwnedFd =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap().into();
+        let mut store = RecordingStore::passing(vec![good.into(), stale]);
+        store.removal_then_failure = true;
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .unwrap();
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert_eq!(
+            store.calls(),
+            [
+                "take egress-proxy-v4",
+                "forget egress-proxy-v4, failed",
+                "keep egress-proxy-v4"
+            ]
+        );
+    }
+
+    /// systemd's removal waits up to `fdstore`'s bound for systemd to read it, so it runs on
+    /// a blocking thread and never holds a runtime worker (a guest of one vCPU has one).
+    #[test]
+    fn the_store_removal_waits_off_the_runtime() {
+        let source = include_str!("proxy.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let store = &code[code
+            .find("impl ListenerStore for SystemdStore {")
+            .expect("no ListenerStore for SystemdStore")..];
+        let forget = &store[store.find("async fn forget(").expect("no forget")..];
+        let forget = &forget[..forget.find("\n    }\n").unwrap()];
+        assert!(
+            forget.contains("tokio::task::spawn_blocking(move || {")
+                && forget.contains("crate::fdstore::forget(&name,"),
+            "SystemdStore::forget waits for systemd on the runtime:\n{forget}"
+        );
     }
 
     /// A restore waits for the reconnect, so nothing between the end of a session and the

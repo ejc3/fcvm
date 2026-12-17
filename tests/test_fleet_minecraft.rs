@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fcvm::fleet::agent::minecraft::{Minecraft, MinecraftCfg, Place};
+use fcvm::fleet::agent::minecraft::{GoldRecord, Minecraft, MinecraftCfg, Place};
 use fcvm::fleet::agent::slot::AgentCfg;
 use fleet_core::protocol::{AgentMsg, AssignMinecraft, AssignSlot, ForkFrom, SlotReport};
 use std::net::SocketAddr;
@@ -66,6 +66,34 @@ async fn scene(
 }
 
 async fn serve_tile(dir: &Path, name: &str) -> (SocketAddr, Scenes) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    (addr, serve_tile_on(l, dir, name))
+}
+
+/// `n` free loopback ports in a row, held by their listeners.
+async fn ports_in_a_row(n: usize) -> (u16, Vec<tokio::net::TcpListener>) {
+    for _ in 0..200 {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = first.local_addr().unwrap().port();
+        let mut held = vec![first];
+        while held.len() < n {
+            let Some(port) = base.checked_add(held.len() as u16) else {
+                break;
+            };
+            match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(l) => held.push(l),
+                Err(_) => break,
+            }
+        }
+        if held.len() == n {
+            return (base, held);
+        }
+    }
+    panic!("no {n} free ports in a row");
+}
+
+fn serve_tile_on(l: tokio::net::TcpListener, dir: &Path, name: &str) -> Scenes {
     let scenes: Scenes = Arc::default();
     let t = Tile {
         dir: dir.to_path_buf(),
@@ -76,10 +104,8 @@ async fn serve_tile(dir: &Path, name: &str) -> (SocketAddr, Scenes) {
         .route("/health", get(health))
         .route("/scene", post(scene))
         .with_state(t);
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    (addr, scenes)
+    scenes
 }
 
 /// When a gated tile's port started accepting.
@@ -198,6 +224,9 @@ fn mc_cfg(snaps: &Path) -> MinecraftCfg {
         poll: Duration::from_millis(20),
         up_attempt: fcvm::fleet::agent::minecraft::UP_PROBE_TIMEOUT,
         steady: 2,
+        restores: 3,
+        rootless: true,
+        snapshot: None,
     }
 }
 
@@ -222,6 +251,51 @@ impl Fake {
             .lines()
             .map(|l| l.split(' ').map(String::from).collect())
             .collect()
+    }
+
+    /// The tags of the snapshots made of `source` for `target`'s copies, oldest first.
+    fn fork_tags(&self, source: &str, target: &str) -> Vec<String> {
+        let prefix = format!("mc-fork-{target}-");
+        self.events()
+            .into_iter()
+            .filter(|e| e[0] == "snapshot_create" && e[1] == source && e[3].starts_with(&prefix))
+            .map(|e| e[3].clone())
+            .collect()
+    }
+
+    /// Whether each fork snapshot held its VM's changed memory (`diff`) or all of it (`full`).
+    fn fork_snapshots(&self) -> Vec<(String, String)> {
+        self.events()
+            .into_iter()
+            .filter(|e| e[3].starts_with("mc-fork-"))
+            .filter_map(|e| {
+                let how = e[0].strip_prefix("snapshot_")?;
+                ["diff", "full"]
+                    .contains(&how)
+                    .then(|| (e[1].clone(), how.to_string()))
+            })
+            .collect()
+    }
+
+    /// The fork snapshots on disk once they are `want`, which a removal gets to on its own task.
+    async fn left_on_disk(&self, want: &[&String]) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut left: Vec<String> = std::fs::read_dir(&self.snaps)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with("mc-fork-") && !n.ends_with("lock"))
+                .collect();
+            left.sort();
+            if left.iter().collect::<Vec<_>>() == want {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "fork snapshots on disk: {left:?}, want {want:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The next report of `id` in `phase` at `generation`.
@@ -318,13 +392,16 @@ async fn fake_gated(
         Arc::new(agent_cfg(&fcvm)),
         String::new(),
         places,
-        Place {
+        Some(Place {
             ipv6: None,
             http: gold_addr,
             tls_port: None,
-        },
+        }),
         out,
-        reqwest::Client::builder().no_proxy().build().unwrap(),
+        fcvm::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
         scene_rx,
     )
     .await;
@@ -518,10 +595,10 @@ async fn a_fork_copies_its_running_source_into_the_target_without_stopping_the_s
     f.report("mc-2", "forking", 2).await;
     let r = f.report("mc-2", "running", 2).await;
     let ev = f.events();
-    let tag = "mc-fork-mc-2-2";
+    let tag = &f.fork_tags("mc-1", "mc-2")[0];
     let snap = ev
         .iter()
-        .position(|e| e[0] == "snapshot_create" && e[3] == tag)
+        .position(|e| e[0] == "snapshot_create" && e[3] == *tag)
         .unwrap_or_else(|| panic!("{ev:?}"));
     assert_eq!(ev[snap][1], "mc-1", "the fork snapshots its source");
     assert_eq!(
@@ -537,7 +614,7 @@ async fn a_fork_copies_its_running_source_into_the_target_without_stopping_the_s
         .unwrap();
     let run = ev
         .iter()
-        .position(|e| e[0] == "snapshot_run" && e[1] == "mc-2" && e[3] == tag)
+        .position(|e| e[0] == "snapshot_run" && e[1] == "mc-2" && e[3] == *tag)
         .unwrap();
     assert!(snap < old_exit && old_exit < run, "{ev:?}");
     assert!(
@@ -552,11 +629,131 @@ async fn a_fork_copies_its_running_source_into_the_target_without_stopping_the_s
         "6"
     );
     assert!(r.timings.contains_key("snapshot_ms"), "{:?}", r.timings);
-    assert!(
-        !f.snaps.join(tag).exists(),
-        "the fork's snapshot is removed once the copy runs"
+    f.mc.stop().await;
+}
+
+/// `fcvm snapshot create` writes the memory a VM changed since its last snapshot when that
+/// snapshot exists, and all of its memory when it does not (3.5 to 4.7 s against 0.5 s for a
+/// 1 GiB server). A fork's snapshot is the last one of its source and of its copy, so it stays
+/// while either could be forked again, and goes once neither can.
+///
+/// RED BEFORE THE FIX: the snapshot was removed as soon as the copy ran, and the second fork of
+/// the source and the fork of the copy were both `full`.
+#[tokio::test]
+async fn a_forks_snapshot_stays_while_its_source_or_its_copy_can_be_forked() {
+    let mut f = fake().await;
+    let all = |g1, g2, fork2, g3, fork3| {
+        [
+            assign("mc-1", 0, g1, None, None),
+            assign("mc-2", 1, g2, fork2, None),
+            assign("mc-3", 2, g3, fork3, None),
+        ]
+    };
+    f.mc.assign(&all(1, 1, None, 1, None));
+    for id in IDS {
+        f.report(id, "running", 1).await;
+    }
+    // mc-1 is copied to mc-2, then again to mc-3, and then the first copy is copied.
+    let of_1 = Some(("mc-1", 0));
+    f.mc.assign(&all(1, 2, of_1, 1, None));
+    f.report("mc-2", "running", 2).await;
+    let first = f.fork_tags("mc-1", "mc-2").remove(0);
+    f.left_on_disk(&[&first]).await;
+    f.mc.assign(&all(1, 2, of_1, 2, of_1));
+    f.report("mc-3", "running", 2).await;
+    let second = f.fork_tags("mc-1", "mc-3").remove(0);
+    // mc-2 still has the first as its last snapshot; mc-1 and mc-3 have the second.
+    f.left_on_disk(&[&first, &second]).await;
+    f.mc.assign(&all(1, 2, of_1, 3, Some(("mc-2", 1))));
+    f.report("mc-3", "running", 3).await;
+    let third = f.fork_tags("mc-2", "mc-3").remove(0);
+    assert_eq!(
+        f.fork_snapshots(),
+        [("mc-1", "diff"), ("mc-1", "diff"), ("mc-2", "diff")]
+            .map(|(a, b)| (a.to_string(), b.to_string())),
+        "a fork wrote its source's whole memory: {:?}",
+        f.events()
+    );
+    // The first was mc-2's until mc-2 was snapshotted again; mc-1 keeps the second.
+    f.left_on_disk(&[&second, &third]).await;
+    // Reset to the gold snapshot, no server needs a fork's snapshot any more.
+    f.mc.assign(&all(2, 3, None, 4, None));
+    for (id, generation) in [("mc-1", 2), ("mc-2", 3), ("mc-3", 4)] {
+        f.report(id, "running", generation).await;
+    }
+    f.left_on_disk(&[]).await;
+    f.mc.stop().await;
+}
+
+/// Two servers copy the same source at once, and the create that made the first snapshot returns
+/// last. The source's next snapshot is still written against the second one, which is the last
+/// that was made of it.
+///
+/// RED BEFORE THE FIX: the first create's return replaced the source's base, a reset of the
+/// second copy removed the second snapshot, and the next fork of the source was `full`.
+#[tokio::test]
+async fn two_forks_of_one_source_at_once_leave_it_its_last_snapshot() {
+    let mut f = fake_with(&[("FAKE_LINGER_SECS", "1")], |_| {}).await;
+    let all = |g2, fork2, g3, fork3| {
+        [
+            assign("mc-1", 0, 1, None, None),
+            assign("mc-2", 1, g2, fork2, None),
+            assign("mc-3", 2, g3, fork3, None),
+        ]
+    };
+    let of_1 = Some(("mc-1", 0));
+    f.mc.assign(&all(1, None, 1, None));
+    for id in IDS {
+        f.report(id, "running", 1).await;
+    }
+    f.mc.assign(&all(2, of_1, 2, of_1));
+    f.report("mc-2", "running", 2).await;
+    f.report("mc-3", "running", 2).await;
+    f.mc.assign(&all(3, None, 3, None));
+    f.report("mc-2", "running", 3).await;
+    f.report("mc-3", "running", 3).await;
+    let of_source = [f.fork_tags("mc-1", "mc-2"), f.fork_tags("mc-1", "mc-3")].concat();
+    let last = f
+        .events()
+        .into_iter()
+        .rfind(|e| e[0] == "snapshot_create" && of_source.contains(&e[3]))
+        .unwrap()[3]
+        .clone();
+    f.left_on_disk(&[&last]).await;
+    f.mc.assign(&all(4, of_1, 3, None));
+    f.report("mc-2", "running", 4).await;
+    assert_eq!(
+        f.fork_snapshots(),
+        vec![("mc-1".to_string(), "diff".to_string()); 3],
+        "{:?}",
+        f.events()
     );
     f.mc.stop().await;
+}
+
+/// An agent that has stopped its servers leaves none of their forks' snapshots.
+#[tokio::test]
+async fn a_stopped_agent_leaves_no_fork_snapshot() {
+    let mut f = fake().await;
+    f.mc.assign(&[
+        assign("mc-1", 0, 1, None, None),
+        assign("mc-2", 1, 1, None, None),
+    ]);
+    f.report("mc-1", "running", 1).await;
+    f.report("mc-2", "running", 1).await;
+    f.mc.assign(&[
+        assign("mc-1", 0, 1, None, None),
+        assign("mc-2", 1, 2, Some(("mc-1", 0)), None),
+    ]);
+    f.report("mc-2", "running", 2).await;
+    let snapshots = f.snaps.clone();
+    f.mc.stop().await;
+    let left: Vec<_> = std::fs::read_dir(snapshots)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().starts_with("mc-fork-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[tokio::test]
@@ -588,6 +785,48 @@ async fn a_fork_whose_source_does_not_run_here_restores_the_gold_snapshot() {
     f.mc.stop().await;
 }
 
+/// With one restore at a time, a server starts its restore only once the one before it is up, on
+/// the first start and on a reset of all; and a server waiting for its turn keeps its old VM.
+#[tokio::test]
+async fn servers_take_turns_to_restore_and_a_waiting_one_keeps_running() {
+    let mut f = fake_with(&[("FAKE_UP_SECS", "0.3")], |c| c.restores = 1).await;
+    for generation in [1, 2] {
+        let all: Vec<AssignSlot> = (0..)
+            .zip(IDS)
+            .map(|(i, id)| assign(id, i, generation, None, None))
+            .collect();
+        f.mc.assign(&all);
+        for id in IDS {
+            f.report(id, "running", generation).await;
+        }
+    }
+    let ev = f.events();
+    let restores: Vec<u128> = ev
+        .iter()
+        .filter(|e| e[0] == "snapshot_run")
+        .map(|e| e.last().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(restores.len(), 6, "{ev:?}");
+    for w in restores.windows(2) {
+        assert!(
+            w[1] - w[0] >= 300_000_000,
+            "a restore started before the one ahead of it was up: {ev:?}"
+        );
+    }
+    // The reset of all: each server's old VM stops when its own restore starts, not before.
+    let reset: Vec<(&str, &str)> = ev
+        .iter()
+        .skip_while(|e| !(e[0] == "exit" && IDS.contains(&e[1].as_str())))
+        .map(|e| (e[0].as_str(), e[1].as_str()))
+        .collect();
+    assert_eq!(reset.len(), 6, "{ev:?}");
+    for pair in reset.chunks(2) {
+        assert_eq!((pair[0].0, pair[1].0), ("exit", "snapshot_run"), "{ev:?}");
+        assert_eq!(pair[0].1, pair[1].1, "{ev:?}");
+    }
+    f.mc.stop().await;
+}
+
 #[tokio::test]
 async fn a_gold_snapshot_made_before_is_reused() {
     let mut f = fake().await;
@@ -595,9 +834,16 @@ async fn a_gold_snapshot_made_before_is_reused() {
     std::fs::create_dir_all(f.snaps.join(&tag)).unwrap();
     std::fs::write(f.snaps.join(&tag).join("config.json"), "{}").unwrap();
     std::fs::write(f.snaps.join(&tag).join("sessions"), "1").unwrap();
+    let record = GoldRecord {
+        sessions: 1,
+        server: None,
+        rootless: true,
+        tls_dir: None,
+        publish_tls: false,
+    };
     std::fs::write(
         f.snaps.join(format!("{tag}.minecraft.json")),
-        r#"{"sessions":1}"#,
+        serde_json::to_vec(&record).unwrap(),
     )
     .unwrap();
     f.mc.assign(&[assign("mc-1", 0, 1, None, None)]);
@@ -751,10 +997,14 @@ async fn a_failed_copy_falls_back_to_the_gold_snapshot() {
             .any(|e| e[0] == "snapshot_run" && e[1] == "mc-2" && e[3] == gold),
         "{ev:?}"
     );
-    assert!(
-        !f.snaps.join("mc-fork-mc-2-2").exists(),
-        "the failed copy's snapshot is left"
-    );
+    // Its source's next snapshot is written against it, so it goes with the source's reset.
+    let tag = f.fork_tags("mc-1", "mc-2").remove(0);
+    f.left_on_disk(&[&tag]).await;
+    f.mc.assign(&[
+        assign("mc-1", 0, 2, None, None),
+        assign("mc-2", 1, 2, Some(("mc-1", 0)), None),
+    ]);
+    f.left_on_disk(&[]).await;
     f.mc.stop().await;
 }
 
@@ -778,7 +1028,7 @@ async fn a_fork_asked_for_during_its_sources_restore_waits_and_then_copies() {
     f.report("mc-2", "forking", 1).await;
     let r = f.report("mc-2", "running", 1).await;
     let ev = f.events();
-    let tag = "mc-fork-mc-2-1";
+    let tag = f.fork_tags("mc-1", "mc-2").remove(0);
     let at = |what: &dyn Fn(&Vec<String>) -> bool| {
         ev.iter().position(what).unwrap_or_else(|| panic!("{ev:?}"))
     };
@@ -838,10 +1088,10 @@ async fn a_failed_gold_restore_is_not_reported_as_the_copys_failure() {
 }
 
 /// A copy whose restore stalls holds its snapshot's generation lock until it is stopped: the
-/// launch stops it at its ready deadline before it removes that snapshot, so the deadline still
+/// launch stops it at its ready deadline and never waits for that lock, so the deadline still
 /// ends the launch, and the server is relaunched from the gold snapshot.
 #[tokio::test]
-async fn a_stalled_copy_is_stopped_before_its_snapshot_is_removed() {
+async fn a_stalled_copy_is_stopped_at_its_deadline() {
     let mut f = fake_with(&[("FAKE_STALL_FORK", "1")], |c| {
         c.ready_deadline = Duration::from_secs(2)
     })
@@ -879,7 +1129,11 @@ async fn a_stalled_copy_is_stopped_before_its_snapshot_is_removed() {
             .any(|e| e[0] == "exit" && e[2] == ev[stalled][2]),
         "the stalled copy was not stopped: {ev:?}"
     );
-    assert!(!f.snaps.join("mc-fork-mc-2-2").exists());
+    f.mc.assign(&[
+        assign("mc-1", 0, 2, None, None),
+        assign("mc-2", 1, 2, Some(("mc-1", 0)), None),
+    ]);
+    f.left_on_disk(&[]).await;
     f.mc.stop().await;
 }
 
@@ -944,4 +1198,361 @@ async fn fork_snapshots_left_by_an_earlier_agent_are_removed_at_start() {
         "only fork snapshots are swept"
     );
     f.mc.stop().await;
+}
+
+/// The test's own fcvm dies with the test (SIGKILL on the parent's death, the parent rechecked
+/// after the fork), as tests/common/mod.rs::set_test_pdeathsig does for the VM tests.
+fn arm_test_pdeathsig(cmd: &mut tokio::process::Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: two async-signal-safe calls in the forked child; nothing allocated.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Every fcvm this file starts by hand dies with the test process (PR_SET_PDEATHSIG), as the
+/// repository's per-hop teardown rule asks: nextest's SIGKILL skips kill_on_drop.
+#[test]
+fn every_fcvm_this_file_spawns_dies_with_the_test() {
+    let src = include_str!("test_fleet_minecraft.rs");
+    let needle = concat!("Command::new(env!(\"CARGO_BIN_", "EXE_fcvm\"))");
+    let mut found = 0;
+    for (i, _) in src.match_indices(needle) {
+        found += 1;
+        let after: String = src[i..].lines().take(18).collect::<Vec<_>>().join("\n");
+        assert!(
+            after.contains("arm_test_pdeathsig"),
+            "a spawn without a parent-death signal:\n{after}"
+        );
+    }
+    assert!(found > 0, "the check found no spawn to look at");
+}
+
+/// `fcvm fleet agent` on a host with no IPv6 prefix, speaking on its stdin and stdout.
+fn rootless_agent(fcvm: &Path, podman: &Path, snaps: &Path, base: u16) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+    cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+        .args(["--base-port", &base.to_string()])
+        .args(["--sysfs-root", "/nonexistent-sysfs"])
+        .arg("--fcvm")
+        .arg(fcvm)
+        .arg("--windows-podman")
+        .arg(podman)
+        // The fcvm the agent runs would keep its snapshots in the same place.
+        .env("FCVM_DATA_DIR", snaps.parent().unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    arm_test_pdeathsig(&mut cmd);
+    cmd
+}
+
+/// An agent given a gold snapshot (`--minecraft-snapshot`) restores its servers from it, boots no
+/// gold VM and runs no podman, and its hello names the server from the snapshot's record.
+#[tokio::test]
+async fn an_agent_given_a_gold_snapshot_makes_none_and_needs_no_podman() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let snaps = path.join("snapshots");
+    std::fs::create_dir_all(snaps.join("given")).unwrap();
+    std::fs::write(snaps.join("given/config.json"), "{}").unwrap();
+    std::fs::write(snaps.join("given/sessions"), "1").unwrap();
+    std::fs::write(
+        snaps.join("given.minecraft.json"),
+        r#"{"sessions": 1, "server": "Pumpkin given", "rootless": true, "tls_dir": null, "publish_tls": false}"#,
+    )
+    .unwrap();
+    let fcvm = wrapper(path, &snaps, &[]);
+    let (base, listeners) = ports_in_a_row(1).await;
+    for l in listeners {
+        serve_tile_on(l, path, "mc-1");
+    }
+    let mut child = rootless_agent(&fcvm, Path::new("/nonexistent/podman"), &snaps, base)
+        .args(["--minecraft=1", "--minecraft-snapshot=given"])
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let msg = serde_json::to_string(&fleet_core::protocol::CoordMsg::Assign {
+        slots: vec![assign("mc-1", 0, 1, None, None)],
+        region: None,
+    })
+    .unwrap();
+    let _ = stdin.write_all(format!("{msg}\n").as_bytes()).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut server = None;
+    loop {
+        let line = tokio::time::timeout_at(end, lines.next_line())
+            .await
+            .expect("the server running within 30 s")
+            .unwrap()
+            .expect("the agent stopped before its server ran");
+        match serde_json::from_str(&line) {
+            Ok(AgentMsg::Hello {
+                minecraft_server, ..
+            }) => server = minecraft_server,
+            Ok(AgentMsg::Slot(r)) if r.phase == "running" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(server.as_deref(), Some("Pumpkin given"));
+    let args = std::fs::read_to_string(path.join("args-mc-1")).unwrap();
+    assert!(args.contains("--snapshot\ngiven\n"), "{args}");
+    assert!(!path.join("args-mc-gold").exists(), "a gold VM was started");
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the agent stops with its connection")
+        .unwrap();
+}
+
+/// An agent given its image as a file, as `fcvm fleet agent` starts it: the copy it takes is in
+/// the image cache of the configured `assets_dir`, where the fcvm it runs looks for it, and the
+/// gold VM boots that copy.
+///
+/// RED BEFORE THE FIX: the agent copied the image to /mnt/fcvm-btrfs whatever the config said,
+/// and in a container, where nobody can write there, it stopped with "Permission denied".
+#[tokio::test]
+async fn an_agent_keeps_a_given_image_in_the_configured_assets_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (snaps, assets) = (path.join("snapshots"), path.join("assets"));
+    std::fs::create_dir_all(&snaps).unwrap();
+    std::fs::create_dir_all(path.join("config/fcvm")).unwrap();
+    let config = include_str!("../rootfs-config.toml");
+    let line = "assets_dir = \"/mnt/fcvm-btrfs\"\n";
+    assert_eq!(config.matches(line).count(), 1);
+    std::fs::write(
+        path.join("config/fcvm/rootfs-config.toml"),
+        config.replace(line, &format!("assets_dir = \"{}\"\n", assets.display())),
+    )
+    .unwrap();
+    let image = path.join("image.tar");
+    let mut archive = tar::Builder::new(std::fs::File::create(&image).unwrap());
+    for (name, bytes) in [
+        (
+            "config.json",
+            r#"{"config":{"Labels":{"fcvm.minecraft.server":"Given"}}}"#,
+        ),
+        (
+            "manifest.json",
+            r#"[{"Config":"config.json","RepoTags":["localhost/mc:1"]}]"#,
+        ),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, name, bytes.as_bytes())
+            .unwrap();
+    }
+    archive.finish().unwrap();
+    let fcvm = wrapper(path, &snaps, &[]);
+    let (base, listeners) = ports_in_a_row(2).await;
+    drop(listeners);
+    let mut child = rootless_agent(&fcvm, Path::new("/nonexistent/podman"), &snaps, base)
+        .env("FCVM_CONFIG_DIR", path.join("config"))
+        .arg("--minecraft=1")
+        .arg(format!(
+            "--minecraft-image=docker-archive:{}",
+            image.display()
+        ))
+        .spawn()
+        .unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let args = loop {
+        if let Ok(args) = std::fs::read_to_string(path.join("args-mc-gold")) {
+            if args.contains("docker-archive:") {
+                break args;
+            }
+        }
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none(), "the agent stopped: {ended:?}");
+        assert!(tokio::time::Instant::now() < end, "no gold VM in 30 s");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let cache = format!("docker-archive:{}/image-cache/", assets.display());
+    assert!(args.contains(&cache), "{args}");
+}
+
+/// A gold snapshot whose network or TLS this agent's servers cannot take is refused at start.
+#[test]
+fn a_given_gold_snapshot_must_match_the_agents_network() {
+    use fcvm::fleet::agent::minecraft::given_gold;
+    let dir = tempfile::tempdir().unwrap();
+    let tls = Some(Path::new("/run/a-tls"));
+    let error = |tag: &str, rootless, tls_dir, publish_tls| {
+        let e = given_gold(dir.path(), tag, rootless, tls_dir, publish_tls).unwrap_err();
+        format!("{e:#}")
+    };
+    let record = |tls_dir: &str, publish_tls: bool| {
+        std::fs::write(
+            dir.path().join("g.minecraft.json"),
+            format!(
+                r#"{{"sessions": 1, "rootless": true, "tls_dir": {tls_dir}, "publish_tls": {publish_tls}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    assert!(error("g", true, None, false).contains("missing or unreadable"));
+    std::fs::create_dir_all(dir.path().join("g")).unwrap();
+    std::fs::write(dir.path().join("g/config.json"), "{}").unwrap();
+    record("null", false);
+    assert!(given_gold(dir.path(), "g", true, None, false).is_ok());
+    assert!(error("g", false, None, false).contains("is of a rootless server"));
+    // A tile started without a certificate has no TLS listener, published or not.
+    assert!(error("g", true, tls, false).contains("with no TLS certificate"));
+    record(r#""/run/a-tls""#, false);
+    assert!(given_gold(dir.path(), "g", true, tls, false).is_ok());
+    assert!(error("g", true, None, false).contains("this agent has no TLS certificate"));
+    // Every restore maps the gold's directory, which another agent's refreshes never reach.
+    let other = Some(Path::new("/run/b-tls"));
+    assert!(error("g", true, other, false).contains("in /run/a-tls, and this agent"));
+    assert!(error("g", true, tls, true).contains("publishes no TLS port"));
+    record(r#""/run/a-tls""#, true);
+    assert!(given_gold(dir.path(), "g", true, tls, true).is_ok());
+    assert!(error("g", true, tls, false).contains("publishes a TLS port"));
+}
+
+/// An agent on a host with no IPv6 prefix, as `fcvm fleet agent` starts it: every server runs in
+/// rootless mode, its tile published at the host's own port, and the page's URL names that port.
+///
+/// RED BEFORE THE FIX: the agent exited with "--minecraft needs the host's IPv6 prefix".
+#[tokio::test]
+async fn an_agent_without_an_ipv6_prefix_runs_its_servers_rootless() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let snaps = path.join("snapshots");
+    std::fs::create_dir_all(&snaps).unwrap();
+    let fcvm = wrapper(path, &snaps, &[]);
+    let podman = path.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nprintf 'img-1\\tPumpkin test\\n'\n").unwrap();
+    std::fs::set_permissions(&podman, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Three ports in a row: two servers' and the gold's. The tiles hold them from here on.
+    let names = ["mc-1", "mc-2", "mc-gold"];
+    let (base, listeners) = ports_in_a_row(names.len()).await;
+    for (l, name) in listeners.into_iter().zip(names) {
+        serve_tile_on(l, path, name);
+    }
+    let mut child = rootless_agent(&fcvm, &podman, &snaps, base)
+        .arg("--minecraft=2")
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let list = [
+        assign("mc-1", 0, 1, None, None),
+        assign("mc-2", 1, 1, None, None),
+    ];
+    let msg = serde_json::to_string(&fleet_core::protocol::CoordMsg::Assign {
+        slots: list.to_vec(),
+        region: None,
+    })
+    .unwrap();
+    // The agent may have refused its arguments and gone: what it says on stdout decides.
+    let _ = stdin.write_all(format!("{msg}\n").as_bytes()).await;
+    let mut urls = std::collections::BTreeMap::new();
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    while urls.len() < 2 {
+        let line = tokio::time::timeout_at(end, lines.next_line())
+            .await
+            .expect("both servers running within 30 s")
+            .unwrap()
+            .expect("the agent stopped before its servers ran");
+        if let Ok(AgentMsg::Slot(r)) = serde_json::from_str(&line) {
+            if r.phase == "running" {
+                assert_eq!(r.ipv6, None);
+                urls.insert(r.id, r.frame_url.unwrap());
+            }
+        }
+    }
+    assert_eq!(urls["mc-1"], format!("ws://127.0.0.1:{base}/view"));
+    assert_eq!(urls["mc-2"], format!("ws://127.0.0.1:{}/view", base + 1));
+    let args = |name: &str| std::fs::read_to_string(path.join(format!("args-{name}"))).unwrap();
+    assert!(args("mc-gold").contains(&format!(
+        "--network\nrootless\n--publish\n127.0.0.1:{}:8080\n",
+        base + 2
+    )));
+    assert!(args("mc-2").contains(&format!("--publish\n127.0.0.1:{}:8080\n", base + 1)));
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the agent stops with its connection")
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+/// The servers' HTTP ports run up from `--base-port`, so with enough of them they reach the TLS
+/// ports that run up from `--tls-publish-base`, and the later of the two VMs could never publish
+/// its port. The agent refuses such a pair before it starts anything, whichever place it is:
+/// eight GPUs and 100 servers on the documented bases, or the gold alone. An agent given a gold
+/// snapshot starts no gold VM, so that place is nobody's.
+///
+/// RED BEFORE THE FIX: both agents started and said hello.
+#[tokio::test]
+async fn an_agent_refuses_a_server_port_another_listener_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let podman = path.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nprintf 'img-1\\tPumpkin test\\n'\n").unwrap();
+    std::fs::set_permissions(&podman, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let gpus: Vec<String> = (0..8).map(|i| format!("0000:0{i}:00.0=GPU")).collect();
+    // 8 GPUs take 20100 to 20107 and N servers the ports from 20108; the gold follows them.
+    std::fs::create_dir_all(path.join("given")).unwrap();
+    std::fs::write(path.join("given/config.json"), "{}").unwrap();
+    std::fs::write(
+        path.join("given.minecraft.json"),
+        r#"{"sessions": 1, "server": null, "rootless": true, "tls_dir": null, "publish_tls": false}"#,
+    )
+    .unwrap();
+    let given: &[&str] = &["--minecraft-snapshot", "given"];
+    for (servers, more, clash) in [
+        ("100", &[][..], Some("GPU 0 (TLS) and Minecraft server 92")),
+        ("92", &[], Some("GPU 0 (TLS) and the Minecraft gold VM")),
+        ("92", given, None),
+        ("91", &[], None),
+    ] {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+        cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+            .args(["--base-port", "20100", "--tls-publish-base", "20200"])
+            .args(["--gpus", &gpus.join(","), "--minecraft", servers])
+            .args(more)
+            .args(["--fcvm", "/bin/false", "--sysfs-root"])
+            .arg(path.join("sysfs"))
+            .arg("--windows-podman")
+            .arg(&podman)
+            .arg("--minecraft-snapshot-dir")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        arm_test_pdeathsig(&mut cmd);
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .expect("the agent ends with its connection")
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        let hello = String::from_utf8_lossy(&out.stdout).contains("\"hello\"");
+        match clash {
+            Some(pair) => {
+                assert!(!out.status.success() && !hello, "{servers} servers: {said}");
+                assert!(
+                    said.contains(&format!("{pair} would both listen on host port 20200")),
+                    "{servers} servers: {said}"
+                );
+            }
+            None => assert!(out.status.success() && hello, "{servers} servers: {said}"),
+        }
+    }
 }

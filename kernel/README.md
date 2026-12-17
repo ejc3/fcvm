@@ -33,12 +33,14 @@ options cannot safely create a restorable network snapshot.
 
 ## Patches
 
-The default profiles apply `kernel/patches-default`, which holds upstream fixes
-the pinned release lacks. Today that is Linux commit 0d0eff39ceb3, without which
-about one guest shutdown in 200 spins forever in `virtnet_poll_cleantx()`
-(#990). The nested and btrfs patch directories link the same files, so every
-shipped guest kernel carries them. Drop a patch once the pinned release contains
-it: the build then fails when the patch no longer applies.
+The default profiles apply `kernel/patches-default-7.3`, whose one patch is a
+link into `kernel/patches-default`. That directory is for upstream fixes the
+pinned release lacks and holds no upstream backport today: the 6.18 guests carried Linux commit
+0d0eff39ceb3 from it, without which about one guest shutdown in 200 spins
+forever in `virtnet_poll_cleantx()` (#990), and 7.3 has that commit. The nested
+and btrfs patch directories link the shared files, so every shipped guest
+kernel carries them. Drop a patch once the pinned release contains it: the
+build then fails when the patch no longer applies.
 
 `kernel/patches-default` also holds one change Linux does not have:
 `0002-fuse-trust-server-attributes-without-writers.patch`. With the FUSE writeback
@@ -62,20 +64,19 @@ same random state. A renewal that fails or runs past 10 s leaves the clients on 
 identity; the restore's `guest_phases` then carry `"nfs_renew_failed":true` beside
 `nfs_renew_ms`, and the host logs a warning. Linux has no such interface.
 
-x86 patches live in `kernel/patches-default-x86`, which the x86 default profile
-applies in place of `kernel/patches-default` and which links the shared patches.
-`kernel/patches-btrfs-x86` and `kernel/patches-x86` link them for the btrfs and
-nested x86 kernels. The directory held an x86-only fix for an async page fault
-taken inside an NMI ("Host injected async #PF in interrupt disabled region")
-until upstream took it as 81d99abe2bd8, which 6.18.59 carries; it holds no
-x86-only patch today.
+The x86 default profile applies `kernel/patches-default-7.3`, the set the arm64
+default profile applies, and `kernel/patches-x86` links the shared patches for
+the nested x86 kernel. The x86 default set once held an x86-only fix for an
+async page fault taken inside an NMI ("Host injected async #PF in interrupt
+disabled region"), until upstream took it as 81d99abe2bd8, which 6.18.59 and
+every later release carry.
 
 The host kernels (`make install-host-kernel`) apply the `patches_dir` of their
-own `host_kernel` table, minus the `.vm.patch` files, both on 7.3.3:
+own `host_kernel` table, minus the `.vm.patch` files, both on 7.3.8:
 `kernel/patches-x86-host` on x86_64, which links the 7.3 fuse patches and holds the KVM
 patch below, and
 `kernel/patches-arm64-host` on arm64, which links the patches it shares with the
-7.3.3 nested guest from `kernel/patches-arm64` and holds the host-only KVM patches
+7.3.8 nested guest from `kernel/patches-arm64` and holds the host-only KVM patches
 below. Each host also sets the Kconfig lines of its `config_fragment` on top of the
 running kernel's config, and its build stops if one does not hold after `olddefconfig`:
 `kernel/host-x86.conf` on x86_64 (ENA built in, wireless extensions off) and
@@ -103,15 +104,16 @@ from it and runs the check on its running kernel, and only an image that passes 
 operation for 6.6 s and 5.9 s while namespaces died, and nine tests lost their namespace
 holder at its 5 s readiness deadline.
 
-Every job on our runners that starts VMs runs `scripts/check-runner-kernel.py` before it
-builds anything. The script computes the host kernel release the checkout's `host_kernel`
+Every job on our runners runs `scripts/check-runner-kernel.py` before it builds anything,
+except six that are listed with their reasons in `tests/test_ci_workflow_coverage.rs`. The script computes the host kernel release the checkout's `host_kernel`
 table gives for the runner's architecture (`<kernel_version>-fcvm-<hash>`, the hash
 `fcvm setup` computes from the table's `kernel_version` and `build_inputs`) and compares it
 with `uname -r`, so a patch added to a host set changes what the script expects with no edit
 to it. An x86-only patch changes the x86_64 release alone. The job fails on a kernel fcvm did
 not build, and on an fcvm build that is neither the checkout's nor one main's inputs gave in
 the last 24 hours. A check that cannot evaluate (no readable config, no git, main's history
-not fetchable, any error the script does not expect) exits 2.
+not fetchable, any error the script does not expect) exits 2. The script needs Python 3.11;
+reading main's history also needs 3.11.4 and git 2.29, and exits 2 without them.
 
 The 24 hours cover the image that follows a host kernel change: the change starts Build
 Kernels (it is under `kernel/` or in `rootfs-config.toml`), which starts Build Runner AMI,
@@ -142,7 +144,9 @@ What follows from that for a change to a host kernel input:
 
 `weekly.yml`'s benchmark job passes `--current-only`, which accepts the checkout's build and
 no other. The kernel build jobs do not run the check: they build what the next image needs,
-on whatever image the runners have. `every_self_hosted_job_checks_the_runner_kernel` reads
+so they have to run on whatever image the runners have. They are not free of VMs
+(`fcvm setup` boots the Layer 2 setup VM in them when the runner has no rootfs yet); the
+exemption is for that ordering alone. `every_self_hosted_job_checks_the_runner_kernel` reads
 every job of every workflow that is not on one of GitHub's own runners, and fails for one
 that neither runs the step first nor is listed there with a reason.
 
@@ -170,10 +174,10 @@ page-ready wake-up that restoring `MSR_KVM_ASYNC_PF_EN` queued, through the same
 before the guest runs an instruction (#2132).
 
 The guest kernels that run KVM themselves carry the same change, for the VMs that run and
-are restored inside them: `kernel/patches-x86/0008-...` for `nested.amd64` (6.18.60),
-`kernel/patches-mountinfo/0004-...` for the `mountinfo` pair (6.16.1; the control's
-`kernel/patches-mountinfo-base` links to it), and for `phone.amd64` (7.3.3, the host's
-release) a link to the host's patch in `kernel/patches-phone-7.3`, beside links to the gpu
+are restored inside them: `kernel/patches-mountinfo/0004-...` for the `mountinfo` pair
+(6.16.1; the control's `kernel/patches-mountinfo-base` links to it), and for `nested.amd64`
+and `phone.amd64` (7.3.8, the host's series) a link to the host's patch, in
+`kernel/patches-x86` and in `kernel/patches-phone-7.3`, the latter beside links to the gpu
 profile's two patches. The function is the same in the three releases but for one
 `WRITE_ONCE`. `every_x86_kernel_that_builds_kvm_carries_the_pv_kick_patch` takes the kernels
 from rootfs-config.toml (every x86_64 host kernel, and every x86_64 guest kernel whose config
@@ -205,6 +209,28 @@ switch. `a_guest_hypervisors_quiet_exit_does_not_mask_its_hcr_el2_copies` runs t
 `__compute_hcr()` and `fixup_nv_guest_exit()` in a harness and fails without the patch on the
 masking; `the_world_switch_inlines_the_nv_accessors_it_calls_on_every_exit` fails without it on
 the `static inline` declarations.
+
+`kernel/patches-arm64-host/nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`
+gives a vCPU in its nested guest's context a shadow stage-2 when it holds the VM's canonical
+one (#2179). A new vCPU starts with the canonical MMU and the load keeps whatever MMU the vCPU
+holds, so a vCPU that Firecracker restores inside L2 (an L1 snapshotted while L2 runs) ran L2
+on L1's own stage-2: L2 faulted into its EL1 vector on the first instruction and never answered
+again. `a_vcpu_restored_in_its_nested_guests_context_loads_a_shadow_stage_2` runs the release's
+`kvm_vcpu_load_hw_mmu()` in a harness and fails without the patch;
+`test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` is the runtime side.
+
+`kernel/patches-arm64-host/mm-shard-lruvec-lock-and-lists.patch` (linked from
+`kernel/patches-x86-host`) shards each `lruvec`'s spinlock, classic LRU lists, MGLRU generation
+lists and page counts, and memcg zone LRU sizes across 16 cacheline-aligned `struct lru_shard`
+entries indexed by `hash_long(folio_pfn(folio) >> MAX_PAGE_ORDER, 4)` (1 shard on `!CONFIG_SMP`).
+On a single-node 192-core host running short-lived VM clones in one memory cgroup, the single
+`lruvec->lru_lock` serializes `folio_add_lru()` (`UFFDIO_COPY`) and `folios_put_refs()`
+(`exit_mmap`), consuming 58.7% of all busy CPU at 850 starts/s and capping sustained throughput
+around 725 starts/s. Hot paths acquire one shard lock; rare lruvec-wide transitions
+(`inc_max_seq`, `try_to_inc_min_seq`, `lru_gen_change_state`, `memcg_reparent_objcgs`) acquire all
+16 shards in ascending index order. `tests/test_lru_shard_model.rs` verifies deadlock freedom,
+lock order, list integrity, and accounting conservation via exhaustive DFS and 16-shard
+deterministic concurrency fuzzing.
 
 The gpu profile applies `kernel/patches-gpu-7.3` on both arches: the
 fuse attribute patch, linked, plus one Kconfig patch that gives

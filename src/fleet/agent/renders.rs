@@ -582,6 +582,7 @@ mod tests {
                 at: 2_000,
                 ms: 300.0,
                 level: 1,
+                epoch: 0,
                 error: None,
             });
         }
@@ -721,6 +722,7 @@ mod tests {
             spot_notice_url: None,
             spot_poll: Duration::from_secs(5),
             aggregate: None,
+            starts: None,
             store_ready_file: None,
             boot: Default::default(),
             potato: None,

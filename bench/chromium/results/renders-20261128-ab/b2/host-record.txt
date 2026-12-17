@@ -1,0 +1,7 @@
+kernel: 7.3.6-fcvm-7cd36237ae64
+cmdline: kvm-arm.mode=nested numa=off arm64.nv2
+source: 93e3fa0932405d94e743a2860e2a1c8675238afd
+kitesurf: f964846eb3cf3437abe93a64cd858c0f71938200
+host: m8gd.metal-24xl  boot: a688a52b752496a0
+arguments: MAX_FCVM=40 MAX_ENGINES=48 LEVELS=15,38 SECONDS_RUN=360 TAG=renders-golden-old
+ended: 2026-11-29T02:20:36Z

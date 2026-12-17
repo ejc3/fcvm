@@ -1,6 +1,8 @@
 //! Minecraft mode (`--minecraft N`): N Pumpkin servers on a host, each an fcvm VM of the
-//! `fleet/minecraft` image in routed mode at its own address, restored from one gold snapshot of
-//! a server with its world loaded and its bots joined (docs/fleet/minecraft.md).
+//! `fleet/minecraft` image, restored from one gold snapshot of a server with its world loaded and
+//! its bots joined (docs/fleet/minecraft.md). On a host with an IPv6 prefix each server runs in
+//! routed mode at its own address; without one it runs in rootless mode, and its tile's port is
+//! published on the host.
 //!
 //! The gold flow runs once per gold key when the agent starts, unless that snapshot is already
 //! there: boot `mc-gold`, wait until its tile's `/health` is ready and the tick rate has read 20
@@ -10,8 +12,9 @@
 //! received a chunk.
 //!
 //! A fork (`AssignMinecraft::fork`) copies another server of this host while it runs: `fcvm
-//! snapshot create` of the source's VM (which keeps running), the target's own VM stopped, the
-//! copy restored at the target's address, and the copy's snapshot removed once it runs.
+//! snapshot create` of the source's VM (which keeps running), the target's own VM stopped, and
+//! the copy restored at the target's address. The snapshot is then the base of the next one of
+//! either server, so it stays until neither needs it ([`ForkSnapshot`]).
 //!
 //! One task per server ([`supervise`]) alone starts, watches and stops its VM. Every VM child is
 //! armed with `PR_SET_PDEATHSIG` ([`Vm::spawn_args`]), so a dead agent leaves no VM behind.
@@ -27,7 +30,7 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
 /// The gold VM's name.
@@ -71,6 +74,21 @@ pub struct MinecraftCfg {
     pub up_attempt: Duration,
     /// Polls in a row the gold server must be ready at 20 ticks a second.
     pub steady: u32,
+    /// The most restores (and forks) this host runs at once ([`restores_at_once`]).
+    pub restores: usize,
+    /// Whether the servers run in rootless mode: the host has no IPv6 prefix.
+    pub rootless: bool,
+    /// The tag of a gold snapshot made before (`--minecraft-snapshot`). The agent then makes
+    /// none, and the image and the VM shape above are the snapshot's own.
+    pub snapshot: Option<String>,
+}
+
+/// How many of a host's servers restore at once: one for every eight of its CPUs, and at least
+/// four. The servers of a host all restore together once its gold snapshot is made, on a reset
+/// of all, and 30 minutes after they last did (`fleet_core::minecraft::AUTO_RESET_MS`), beside
+/// GPU slots that are drawing by then. A server waiting for its turn keeps its old VM.
+pub fn restores_at_once(cpus: usize) -> usize {
+    (cpus / 8).max(4)
 }
 
 impl MinecraftCfg {
@@ -98,24 +116,36 @@ impl MinecraftCfg {
             h.update(part.as_bytes());
             h.update([0]);
         }
+        // A rootless gold publishes the tile's port, which its restores move. A routed gold does
+        // not, and its key stays what it was before there was a rootless mode.
+        if self.rootless {
+            h.update(b"rootless");
+            h.update([0]);
+        }
         hex::encode(&h.finalize()[..6])
     }
 
     pub fn gold_tag(&self) -> String {
-        format!("mc-gold-{}", self.gold_key())
+        match &self.snapshot {
+            Some(tag) => tag.clone(),
+            None => format!("mc-gold-{}", self.gold_key()),
+        }
     }
 }
 
 /// Where a server lives on the host, by its index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Place {
-    /// Its routed address (`None` only in tests).
+    /// Its routed address, or `None` when its VM runs in rootless mode.
     pub ipv6: Option<Ipv6Addr>,
-    /// Where the agent reaches its tile's plain HTTP.
+    /// Where the agent reaches its tile's plain HTTP: the routed address, or in rootless mode the
+    /// host port the tile is published on.
     pub http: SocketAddr,
-    /// The host port its view socket's TLS (443 in the VM) is published on at the publish
-    /// address (`--tls-publish-base` plus its index): the IPv4 path, for viewers with no IPv6,
-    /// that every GPU slot and Windows sandbox has too.
+    /// The host port its view socket's TLS (443 in the VM) listens on at the publish address
+    /// (`--tls-publish-base` plus its offset in Minecraft's range of
+    /// `fleet/published-ports.json` plus its index): the backend of its IPv4 path, for viewers
+    /// with no IPv6. Viewers reach it only through the host's front on 443 (`sni.rs`); the
+    /// range is not published, so a host runs as many servers as the range holds.
     pub tls_port: Option<u16>,
 }
 
@@ -128,9 +158,38 @@ impl Place {
         }
     }
 
+    /// A server in rootless mode, its tile's plain HTTP published on the host at `http`'s port.
+    pub fn rootless(http: SocketAddr, tls_port: Option<u16>) -> Place {
+        Place {
+            ipv6: None,
+            http,
+            tls_port,
+        }
+    }
+
+    /// The view socket of server `id` as a browser opens it. A routed server is reached at its
+    /// own address, on 443 by name. A rootless one is reached on the port the host publishes.
+    fn frame_url(&self, id: &str, zone: Option<&str>, frame_host: &str) -> String {
+        match zone {
+            Some(zone) => match self.tls_port.filter(|_| self.ipv6.is_none()) {
+                Some(p) => format!("wss://{id}.{zone}:{p}/view"),
+                None => format!("wss://{id}.{zone}/view"),
+            },
+            None if self.ipv6.is_none() => {
+                format!(
+                    "ws://{}:{}/view",
+                    super::bracket(frame_host),
+                    self.http.port()
+                )
+            }
+            None => format!("ws://{}/view", self.http),
+        }
+    }
+
     /// What a server reports of its IPv4 path: the host's one public address and this server's
-    /// published TLS port, which the coordinator names `<label>-v4` and the page falls back to
-    /// when the viewer has no IPv6 (fleet/web/core/net.ts). Neither without both.
+    /// TLS listener port, which the front records as the route for the server's id and reports
+    /// as 443. The coordinator names it `<label>-v4` and the page falls back to it when the
+    /// viewer has no IPv6 (fleet/web/core/net.ts). Neither without both.
     pub fn v4_path(&self, public_ipv4: Option<&str>) -> (Option<String>, Option<u16>) {
         match (public_ipv4, self.tls_port) {
             (Some(ip), Some(port)) => (Some(ip.to_string()), Some(port)),
@@ -143,17 +202,28 @@ fn s(a: &[&str]) -> Vec<String> {
     a.iter().map(|x| x.to_string()).collect()
 }
 
-fn network_args(prefix: &str, place: &Place) -> Vec<String> {
+/// The arguments that put a server's VM at its place: its routed address, or its tile's port
+/// published at `publish_ip`.
+fn network_args(prefix: &str, place: &Place, publish_ip: &str) -> Vec<String> {
     match place.ipv6 {
         Some(a) => s(&["--ipv6-prefix", prefix, "--ipv6-address", &a.to_string()]),
-        None => Vec::new(),
+        None => s(&[
+            "--publish",
+            &super::vm::publish_mapping(publish_ip, place.http.port(), VIEW_PORT),
+        ]),
     }
 }
 
 /// `fcvm podman run` of the gold server.
 pub fn gold_argv(cfg: &MinecraftCfg, prefix: &str, place: &Place) -> Vec<String> {
-    let mut a = s(&["podman", "run", "--name", GOLD_VM, "--network", "routed"]);
-    a.extend(network_args(prefix, place));
+    let mode = if place.ipv6.is_some() {
+        "routed"
+    } else {
+        "rootless"
+    };
+    let mut a = s(&["podman", "run", "--name", GOLD_VM, "--network", mode]);
+    // The gold takes no viewers, so what it publishes is on loopback.
+    a.extend(network_args(prefix, place, "127.0.0.1"));
     a.extend(s(&[
         "--mem",
         &cfg.mem_mib.to_string(),
@@ -191,7 +261,7 @@ pub fn restore_argv(
     publish_ip: &str,
 ) -> Vec<String> {
     let mut a = s(&["snapshot", "run", "--snapshot", tag, "--name", name]);
-    a.extend(network_args(prefix, place));
+    a.extend(network_args(prefix, place, publish_ip));
     // A port a restore can bind: given here, not in the gold snapshot, so every server shares it.
     if let Some(p) = place.tls_port {
         a.extend(super::vm::tls_publish_args(publish_ip, p));
@@ -200,39 +270,52 @@ pub fn restore_argv(
     a
 }
 
-/// A fork's snapshot, removed when it is dropped: after the copy runs, after it fails, and when
-/// the relaunch is given up (the server unassigned) after the snapshot was made.
+/// A fork's snapshot, removed when its last holder drops it.
+///
+/// The fork's source and its copy both hold it ([`Up::base`]). `fcvm snapshot create` writes
+/// only the memory a VM changed since its last snapshot (the one it was restored from, or the
+/// last one made of it) when that snapshot still exists, and the VM's whole memory when it does
+/// not. A server lets go of it when it is snapshotted again, restored from another snapshot, or
+/// stopped.
 struct ForkSnapshot {
     dir: PathBuf,
     tag: String,
-}
-
-impl ForkSnapshot {
-    /// Remove it now, once the copy has run (or failed to).
-    async fn remove(mut self) {
-        let tag = std::mem::take(&mut self.tag);
-        remove_snapshot(&self.dir, &tag).await;
-    }
+    removals: Removals,
 }
 
 impl Drop for ForkSnapshot {
-    /// The relaunch was given up before `remove`: the removal waits for the snapshot's
-    /// generation lock (another fork's create can hold it while it reads this snapshot as its
-    /// parent), so it runs on a task of its own.
     fn drop(&mut self) {
-        if self.tag.is_empty() {
-            return;
-        }
-        let (dir, tag) = (self.dir.clone(), std::mem::take(&mut self.tag));
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move { remove_snapshot(&dir, &tag).await });
-        }
+        let (dir, tag) = (std::mem::take(&mut self.dir), std::mem::take(&mut self.tag));
+        self.removals.start(dir, tag);
     }
 }
 
-/// The fork snapshots an earlier agent left (one that died between a fork's snapshot and its
-/// removal), and their lock files: removed when the agent starts, before any server runs, so no
-/// fork of this agent can hold or wait on one of those locks.
+/// The removals of fork snapshots under way. Each waits for its snapshot's generation lock
+/// (another fork's create can hold it while it reads the snapshot as its base), so each is a
+/// task of its own.
+#[derive(Clone, Default)]
+struct Removals(Arc<Mutex<tokio::task::JoinSet<()>>>);
+
+impl Removals {
+    fn start(&self, dir: PathBuf, tag: String) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut tasks = self.0.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn_on(async move { remove_snapshot(&dir, &tag).await }, &rt);
+    }
+
+    /// Wait for every removal that has started.
+    async fn finish(&self) {
+        let mut tasks = std::mem::take(&mut *self.0.lock().unwrap());
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+/// Remove every fork snapshot, and the lock files. Called while no server of this agent runs, so
+/// no fork of it can hold or wait on one of those locks: when the agent starts, for what an
+/// agent that died left, and when it has stopped its servers.
 pub async fn sweep_fork_snapshots(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -252,8 +335,8 @@ pub async fn sweep_fork_snapshots(dir: &Path) {
     for tag in tags {
         remove_snapshot(dir, &tag).await;
         let lock = dir.join(format!("{tag}.lock"));
-        // Unlinked while held, and only here: a create left by the earlier agent (never killed)
-        // finishes before the removal above gets the lock, and no fork of this agent has begun.
+        // Unlinked while held, and only here: a create that outlived its agent (never killed)
+        // finishes before the removal above gets the lock, and no server runs that could fork.
         if let Ok(_held) =
             crate::commands::common::acquire_snapshot_dir_lock(&dir.join(&tag), true).await
         {
@@ -382,8 +465,44 @@ pub enum GoldState {
     Failed(String),
 }
 
-/// The running servers' fcvm pids and addresses, by index: what a fork snapshots.
-type Running = Arc<Mutex<HashMap<u32, (u32, Place)>>>;
+/// The running servers, by index: what a fork snapshots.
+type Running = Arc<Mutex<Servers>>;
+
+#[derive(Default)]
+struct Servers {
+    up: HashMap<u32, Up>,
+    /// How many fork snapshots this agent has named. The count is part of each one's tag: a
+    /// tag used again would name another VM's memory than the one its holders were given.
+    forks: u64,
+    removals: Removals,
+}
+
+struct Up {
+    /// The server's fcvm process.
+    pid: u32,
+    place: Place,
+    /// The fork snapshot the server's next one is written against. None for a server whose
+    /// last snapshot is the gold one, which stays.
+    base: Option<Arc<ForkSnapshot>>,
+    /// Held from before a snapshot of this server is made until `base` names it. Two servers
+    /// can ask for a copy of this one at once, and `base` has to be the snapshot fcvm made
+    /// last, not the one whose create returned last.
+    snapshots: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Servers {
+    fn fork_tag(&mut self, target: &str, generation: u64) -> String {
+        self.forks += 1;
+        format!("mc-fork-{target}-{generation}-{}", self.forks)
+    }
+
+    /// `snapshot` was made of server `index` while process `pid` ran it.
+    fn snapshotted(&mut self, index: u32, pid: u32, snapshot: &Arc<ForkSnapshot>) {
+        if let Some(up) = self.up.get_mut(&index).filter(|up| up.pid == pid) {
+            up.base = Some(snapshot.clone());
+        }
+    }
+}
 
 /// What each server (by its place on the host) last reported, for the host's status rows.
 type Board = Arc<Mutex<BTreeMap<u32, Seen>>>;
@@ -404,8 +523,8 @@ const STATUS_EVERY: Duration = Duration::from_millis(fleet_core::minecraft::STAT
 const STATUS_PARALLEL: usize = 64;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(400);
 
-/// The host's CPU times from `/proc/stat`'s first line: (busy, total), in ticks.
-fn cpu_times(stat: &str) -> Option<(u64, u64)> {
+/// The time the host's CPUs were busy, from `/proc/stat`'s first line, in ticks.
+fn cpu_busy_ticks(stat: &str) -> Option<u64> {
     let mut f = stat.lines().next()?.split_ascii_whitespace();
     if f.next()? != "cpu" {
         return None;
@@ -414,9 +533,8 @@ fn cpu_times(stat: &str) -> Option<(u64, u64)> {
     if v.len() < 5 {
         return None;
     }
-    let total: u64 = v.iter().sum();
     // idle and iowait are the time nothing ran
-    Some((total - v[3] - v[4], total))
+    Some(v.iter().sum::<u64>() - v[3] - v[4])
 }
 
 /// `MemTotal` and what is in use (`MemTotal` less `MemAvailable`) from `/proc/meminfo`, in MiB.
@@ -432,6 +550,88 @@ fn mem_mib(meminfo: &str) -> Option<(u64, u64)> {
     };
     let (total, available) = (kb("MemTotal:")?, kb("MemAvailable:")?);
     Some((total / 1024, total.saturating_sub(available) / 1024))
+}
+
+/// The memory a cgroup uses, from its `memory.current` and `memory.stat`, in MiB: without the
+/// page cache, which the kernel gives back when it needs to (`MemAvailable` counts a host's so).
+fn cgroup_mem_mib(current: &str, stat: &str) -> Option<u64> {
+    let of = |key: &str| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok())
+    };
+    let cache = of("active_file ")? + of("inactive_file ")?;
+    Some(current.trim().parse::<u64>().ok()?.saturating_sub(cache) >> 20)
+}
+
+/// The CPU time a cgroup has used, from its `cpu.stat`, in microseconds.
+fn cgroup_cpu_usec(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok())
+}
+
+/// A container's own cgroup, as its cgroup namespace shows it.
+const CGROUP: &str = "/sys/fs/cgroup";
+
+fn cgroup_file(name: &str) -> Option<String> {
+    std::fs::read_to_string(Path::new(CGROUP).join(name)).ok()
+}
+
+/// What this agent's servers run on: its container when it runs in one, because the rest of that
+/// machine is somebody else's, and otherwise the whole host.
+struct Machine {
+    container: bool,
+    cpus: Option<u32>,
+    /// The last CPU reading: the time every CPU was busy, in microseconds, and when it was read.
+    cpu: Option<(u64, Instant)>,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        // The root cgroup of a host has no `memory.current`; every other cgroup has one.
+        let container = Path::new(CGROUP).join("memory.current").exists();
+        let mut m = Machine {
+            container,
+            // what a cgroup's `cpu.max` allows, where one does
+            cpus: std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .ok(),
+            cpu: None,
+        };
+        m.busy();
+        m
+    }
+
+    fn cpu_usec(&self) -> Option<u64> {
+        if self.container {
+            return cgroup_cpu_usec(&cgroup_file("cpu.stat")?);
+        }
+        let ticks = cpu_busy_ticks(&std::fs::read_to_string("/proc/stat").ok()?)?;
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        Some(ticks * 1_000_000 / hz.max(1))
+    }
+
+    /// CPUs busy since the last call, to a tenth.
+    fn busy(&mut self) -> Option<f64> {
+        let next = self.cpu_usec().map(|used| (used, Instant::now()));
+        let last = std::mem::replace(&mut self.cpu, next);
+        let ((u0, t0), (u1, t1)) = (last?, next?);
+        let passed = (t1 - t0).as_micros() as f64;
+        (passed > 0.0).then(|| (u1.saturating_sub(u0) as f64 / passed * 10.0).round() / 10.0)
+    }
+
+    /// Memory there is and memory in use, in MiB.
+    fn mem_mib(&self) -> Option<(u64, u64)> {
+        let (total, used) = mem_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+        if !self.container {
+            return Some((total, used));
+        }
+        let used = cgroup_mem_mib(
+            &cgroup_file("memory.current")?,
+            &cgroup_file("memory.stat")?,
+        )?;
+        let limit = cgroup_file("memory.max").and_then(|m| m.trim().parse::<u64>().ok());
+        Some((limit.map_or(total, |l| total.min(l >> 20)), used))
+    }
 }
 
 /// One second's status rows: a row per place, from what each server last reported and what
@@ -472,18 +672,9 @@ async fn status_loop(
     use futures_util::StreamExt;
     let mut tick = tokio::time::interval(STATUS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let read_cpu = || {
-        std::fs::read_to_string("/proc/stat")
-            .ok()
-            .as_deref()
-            .and_then(cpu_times)
-    };
-    let mut cpu = read_cpu();
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .ok();
+    let mut machine = Machine::new();
     // Whether the last report named a server: when the board then empties, one more report
-    // says so (every row "not reported"), and after that the host is silent.
+    // says so (every row empty), and after that the host is silent.
     let mut reporting = false;
     loop {
         tokio::select! {
@@ -512,24 +703,12 @@ async fn status_loop(
             .collect()
             .await;
         let now = unix_ms();
-        let next = read_cpu();
-        let busy = match (cpu, next, cpus) {
-            (Some((b0, t0)), Some((b1, t1)), Some(n)) if t1 > t0 => Some(
-                ((b1.saturating_sub(b0)) as f64 / (t1 - t0) as f64 * n as f64 * 10.0).round()
-                    / 10.0,
-            ),
-            _ => None,
-        };
-        cpu = next;
-        let mem = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(mem_mib);
+        let mem = machine.mem_mib();
         let status = fleet_core::minecraft::MinecraftStatus {
             t: now,
             rows: fleet_core::minecraft::base64(&status_rows(places.len(), &seen, &healths, now)),
-            cpus,
-            busy,
+            cpus: machine.cpus,
+            busy: machine.busy(),
             mem_total_mib: mem.map(|m| m.0),
             mem_used_mib: mem.map(|m| m.1),
         };
@@ -563,12 +742,14 @@ pub struct Minecraft {
     agent: Arc<AgentCfg>,
     prefix: String,
     places: Vec<Place>,
-    gold_place: Place,
+    gold_place: Option<Place>,
     out: mpsc::UnboundedSender<AgentMsg>,
     http: reqwest::Client,
     gold: watch::Receiver<GoldState>,
     scene: watch::Receiver<Option<SharedScene>>,
     running: Running,
+    /// A turn to restore: [`MinecraftCfg::restores`] of them for the host.
+    restores: Arc<Semaphore>,
     board: Board,
     servers: BTreeMap<String, Handle>,
     retired: Vec<(u32, JoinHandle<()>)>,
@@ -592,12 +773,14 @@ impl Minecraft {
         agent: Arc<AgentCfg>,
         prefix: String,
         places: Vec<Place>,
-        gold_place: Place,
+        // Where the gold VM runs; none when the agent was given a gold snapshot.
+        gold_place: Option<Place>,
         out: mpsc::UnboundedSender<AgentMsg>,
         http: reqwest::Client,
         scene: watch::Receiver<Option<SharedScene>>,
     ) -> Minecraft {
         sweep_fork_snapshots(&cfg.snapshot_dir).await;
+        let restores = Arc::new(Semaphore::new(cfg.restores));
         let (gold_tx, gold) = watch::channel(GoldState::Building);
         let (stop, stop_rx) = watch::channel(false);
         let flow = {
@@ -605,8 +788,8 @@ impl Minecraft {
                 (cfg.clone(), agent.clone(), prefix.clone(), http.clone());
             tokio::spawn(async move {
                 loop {
-                    let r =
-                        gold_flow(&cfg, &agent, &prefix, &gold_place, &http, stop_rx.clone()).await;
+                    let place = gold_place.as_ref();
+                    let r = gold_flow(&cfg, &agent, &prefix, place, &http, stop_rx.clone()).await;
                     match r {
                         Ok((tag, sessions)) => {
                             tracing::info!(target: "fcvm::fleet::minecraft", %tag, sessions, "the gold snapshot is ready");
@@ -649,6 +832,7 @@ impl Minecraft {
             gold,
             scene,
             running: Arc::default(),
+            restores,
             board,
             servers: BTreeMap::new(),
             retired: Vec::new(),
@@ -714,6 +898,7 @@ impl Minecraft {
                 http: self.http.clone(),
                 scene: self.scene.clone(),
                 running: self.running.clone(),
+                restores: self.restores.clone(),
                 board: self.board.clone(),
             };
             let (before, kept) = std::mem::take(&mut self.retired)
@@ -753,6 +938,15 @@ impl Minecraft {
             flow.abort();
             let _ = flow.await;
         }
+        // The removals first: one that ran after the sweep would make its lock file again.
+        // Bounded: a snapshot create past its deadline still holds its lock, and the next
+        // agent's start removes what it leaves.
+        let removals = self.running.lock().unwrap().removals.clone();
+        let _ = tokio::time::timeout(self.agent.stop_grace, async {
+            removals.finish().await;
+            sweep_fork_snapshots(&self.cfg.snapshot_dir).await;
+        })
+        .await;
     }
 }
 
@@ -830,9 +1024,80 @@ fn snapshot_made(dir: &Path, tag: &str) -> bool {
     dir.join(tag).join("config.json").is_file()
 }
 
-/// The sessions count a gold snapshot was taken at, kept beside it by the agent.
-fn sessions_file(dir: &Path, tag: &str) -> PathBuf {
+/// What the agent keeps beside a gold snapshot, in `<tag>.minecraft.json`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GoldRecord {
+    /// The sessions count the snapshot was taken at.
+    pub sessions: u64,
+    /// The server's name, from the image's label.
+    pub server: Option<String>,
+    pub rootless: bool,
+    /// The host directory the gold's tile reads its certificate from ([`MinecraftCfg::tls_dir`]).
+    /// A tile started without one listens on no TLS port, and every restore maps this one.
+    pub tls_dir: Option<PathBuf>,
+    /// Whether the gold published guest port 443 ([`MinecraftCfg::publish_tls`]).
+    pub publish_tls: bool,
+}
+
+fn record_file(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{tag}.minecraft.json"))
+}
+
+/// The record of gold snapshot `tag`, or `None` when the snapshot or its record is missing.
+fn gold_record(dir: &Path, tag: &str) -> Option<GoldRecord> {
+    if !snapshot_made(dir, tag) {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(record_file(dir, tag)).ok()?).ok()
+}
+
+/// The record of the gold snapshot `--minecraft-snapshot` names, checked against how this agent
+/// runs its servers: a restore keeps its snapshot's network mode, and moves a published port but
+/// cannot add one.
+pub fn given_gold(
+    dir: &Path,
+    tag: &str,
+    rootless: bool,
+    tls_dir: Option<&Path>,
+    publish_tls: bool,
+) -> Result<GoldRecord> {
+    let record = gold_record(dir, tag).with_context(|| {
+        format!(
+            "--minecraft-snapshot {tag}: {} or {} is missing or unreadable",
+            dir.join(tag).join("config.json").display(),
+            record_file(dir, tag).display()
+        )
+    })?;
+    let mode = |rootless: bool| if rootless { "rootless" } else { "routed" };
+    if record.rootless != rootless {
+        bail!(
+            "--minecraft-snapshot {tag} is of a {} server, and this agent runs {} ones \
+             (rootless without an IPv6 prefix, routed with one)",
+            mode(record.rootless),
+            mode(rootless)
+        );
+    }
+    if record.tls_dir.as_deref() != tls_dir {
+        let cert = |dir: Option<&Path>| match dir {
+            Some(dir) => format!("its TLS certificate in {}", dir.display()),
+            None => "no TLS certificate".to_string(),
+        };
+        bail!(
+            "--minecraft-snapshot {tag} is of a server with {}, and this agent has {}",
+            cert(record.tls_dir.as_deref()),
+            cert(tls_dir)
+        );
+    }
+    // A restore given no TLS port keeps the gold's: every server would take the same one.
+    if record.publish_tls != publish_tls {
+        bail!(
+            "--minecraft-snapshot {tag} publishes {} TLS port, and this agent has {} \
+             --tls-publish-base for its servers",
+            if record.publish_tls { "a" } else { "no" },
+            if publish_tls { "a" } else { "no" }
+        );
+    }
+    Ok(record)
 }
 
 /// Remove a fork's snapshot as `fcvm snapshots delete` does: under its generation lock, which a
@@ -854,21 +1119,18 @@ async fn gold_flow(
     cfg: &MinecraftCfg,
     agent: &AgentCfg,
     prefix: &str,
-    place: &Place,
+    place: Option<&Place>,
     http: &reqwest::Client,
     stop: watch::Receiver<bool>,
 ) -> Result<(String, u64)> {
     let tag = cfg.gold_tag();
-    if snapshot_made(&cfg.snapshot_dir, &tag) {
-        if let Some(n) = std::fs::read(sessions_file(&cfg.snapshot_dir, &tag))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("sessions").and_then(|s| s.as_u64()))
-        {
-            tracing::info!(target: "fcvm::fleet::minecraft", %tag, "reusing the gold snapshot");
-            return Ok((tag, n));
-        }
+    if let Some(record) = gold_record(&cfg.snapshot_dir, &tag) {
+        tracing::info!(target: "fcvm::fleet::minecraft", %tag, "reusing the gold snapshot");
+        return Ok((tag, record.sessions));
     }
+    let Some(place) = place else {
+        bail!("gold snapshot {tag} is gone, and --minecraft-snapshot makes none");
+    };
     let t0 = Instant::now();
     tracing::info!(target: "fcvm::fleet::minecraft", %tag, image = %cfg.image, "making the gold snapshot");
     let mut vm = Vm::spawn_args(&agent.fcvm, &gold_argv(cfg, prefix, place), GOLD_VM)?;
@@ -884,9 +1146,16 @@ async fn gold_flow(
             cfg.snapshot_dir.join(&tag).display()
         );
     }
+    let record = GoldRecord {
+        sessions,
+        server: cfg.server.clone(),
+        rootless: cfg.rootless,
+        tls_dir: cfg.tls_dir.clone(),
+        publish_tls: cfg.publish_tls,
+    };
     std::fs::write(
-        sessions_file(&cfg.snapshot_dir, &tag),
-        serde_json::json!({"sessions": sessions}).to_string(),
+        record_file(&cfg.snapshot_dir, &tag),
+        serde_json::to_vec(&record)?,
     )?;
     tracing::info!(target: "fcvm::fleet::minecraft", %tag, secs = t0.elapsed().as_secs(), "gold snapshot made");
     Ok((tag, sessions))
@@ -941,6 +1210,8 @@ struct Server {
     http: reqwest::Client,
     scene: watch::Receiver<Option<SharedScene>>,
     running: Running,
+    /// A turn to restore: [`MinecraftCfg::restores`] of them for the host.
+    restores: Arc<Semaphore>,
     board: Board,
 }
 
@@ -954,10 +1225,11 @@ struct Live {
 
 impl Server {
     fn frame_url(&self) -> String {
-        match &self.agent.frame_zone {
-            Some(zone) => format!("wss://{}.{zone}/view", self.id),
-            None => format!("ws://{}/view", self.place.http),
-        }
+        self.place.frame_url(
+            &self.id,
+            self.agent.frame_zone.as_deref(),
+            &self.agent.frame_host,
+        )
     }
 
     fn report(
@@ -1038,7 +1310,7 @@ impl Server {
     }
 
     async fn stop(&self, live: &mut Live) {
-        self.running.lock().unwrap().remove(&self.index);
+        self.running.lock().unwrap().up.remove(&self.index);
         live.vm.stop(self.agent.stop_grace).await;
     }
 
@@ -1102,9 +1374,9 @@ impl Server {
                 self.running
                     .lock()
                     .unwrap()
+                    .up
                     .get(&f.index)
-                    .copied()
-                    .map(|(pid, place)| (f.clone(), pid, place))
+                    .map(|up| (f.clone(), up.pid, up.place, up.snapshots.clone()))
             });
         *copying = source.is_some();
         // What the reports of a gold restore that stands in for a copy carry.
@@ -1118,14 +1390,14 @@ impl Server {
             )),
             _ => None,
         };
-        // Dropped on every way out of this function: the copy's snapshot is removed.
-        let mut fork_snapshot = None;
+        // What the copy was restored from: its base once it runs, dropped when it does not.
+        let mut base = None;
         let tag = match source {
-            Some((f, pid, place)) => {
+            Some((f, pid, place, snapshots)) => {
                 self.report("forking", generation, BTreeMap::new(), None, None, None);
+                let _one_at_a_time = snapshots.lock().await;
                 let before = health(&self.http, &place).await.map(|h| h.sessions);
-                let tag = format!("mc-fork-{}-{generation}", self.id);
-                remove_snapshot(&self.cfg.snapshot_dir, &tag).await;
+                let tag = self.running.lock().unwrap().fork_tag(&self.id, generation);
                 let ts = Instant::now();
                 snapshot(
                     &self.agent.fcvm,
@@ -1136,10 +1408,15 @@ impl Server {
                 )
                 .await
                 .map_err(|e| format!("snapshotting {} for the fork: {e:#}", f.slot))?;
-                fork_snapshot = Some(ForkSnapshot {
+                let mut servers = self.running.lock().unwrap();
+                let made = Arc::new(ForkSnapshot {
                     dir: self.cfg.snapshot_dir.clone(),
                     tag: tag.clone(),
+                    removals: servers.removals.clone(),
                 });
+                servers.snapshotted(f.index, pid, &made);
+                drop(servers);
+                base = Some(made);
                 timings.insert("snapshot_ms".to_string(), ts.elapsed().as_millis() as u64);
                 tracing::info!(target: "fcvm::fleet::minecraft", server = %self.id, from = %f.slot, snapshot_ms = timings["snapshot_ms"], "forking");
                 before.ok_or_else(|| format!("{} did not answer before its fork", f.slot))?;
@@ -1200,17 +1477,9 @@ impl Server {
             }
         };
         let first_chunk_at = unix_ms();
-        // A copy that is not up may still be restoring, which holds its snapshot's generation
-        // lock: it is stopped before the removal waits on that lock.
         if let Err(e) = up {
             vm.stop(self.agent.stop_grace).await;
-            if let Some(f) = fork_snapshot.take() {
-                f.remove().await;
-            }
             return Err(e);
-        }
-        if let Some(f) = fork_snapshot.take() {
-            f.remove().await;
         }
         let attempt_ms = tr.elapsed().as_millis() as u64;
         timings
@@ -1228,10 +1497,15 @@ impl Server {
         if held.is_none() {
             held = self.sync_scene(None, want_scene).await;
         }
-        self.running
-            .lock()
-            .unwrap()
-            .insert(self.index, (vm.pid, self.place));
+        self.running.lock().unwrap().up.insert(
+            self.index,
+            Up {
+                pid: vm.pid,
+                place: self.place,
+                base,
+                snapshots: Arc::default(),
+            },
+        );
         tracing::info!(target: "fcvm::fleet::minecraft", server = %self.id, generation, forked = timings.contains_key("snapshot_ms"), ?timings, "server up");
         self.report(
             "running",
@@ -1314,6 +1588,10 @@ async fn supervise(
                     _ = removed(&mut desired) => break,
                 }
             }
+            let _turn = tokio::select! {
+                turn = ctx.restores.acquire() => turn.expect("the restores' semaphore is never closed"),
+                _ = removed(&mut desired) => break,
+            };
             let want = desired.borrow_and_update().clone();
             let no_copy = fork_failed
                 .as_ref()
@@ -1504,14 +1782,43 @@ pub fn check_neighbour_room(
     Ok(warnings)
 }
 
-/// The image's id and the servers' name from its labels (`podman image inspect`).
-pub async fn inspect_image(podman: &Path, image: &str) -> Result<(String, Option<String>)> {
+/// The label that names the servers of an image.
+const SERVER_LABEL: &str = "fcvm.minecraft.server";
+
+/// The image the servers run.
+#[derive(Debug)]
+pub struct Image {
+    /// What to give `fcvm podman run`. An image given as a file is its copy in the image cache,
+    /// so what runs is what `id` names, also when the file is replaced later.
+    pub run: String,
+    pub id: String,
+    /// The servers' name, from the image's labels.
+    pub server: Option<String>,
+}
+
+/// Look the image up in podman, or, when it is given as a file, take it into the image cache;
+/// the copy's digest is then its id.
+pub async fn inspect_image(podman: &Path, image: &str, image_cache_dir: &Path) -> Result<Image> {
+    if let Some(given) = crate::image_archive::path_of(image) {
+        let cache = image_cache_dir.to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            let archive = crate::commands::podman::cached_image_archive(&given, &cache)?;
+            let mut labels = crate::image_archive::read(&archive)?.labels;
+            Ok(Image {
+                run: crate::image_archive::name_of(&archive)?,
+                id: crate::utils::image_disk_digest(&archive)?,
+                server: labels.remove(SERVER_LABEL),
+            })
+        })
+        .await
+        .context("reading the image's archive")?;
+    }
     let out = child(podman)
         .args([
             "image",
             "inspect",
             "--format",
-            "{{.Id}}\t{{index .Labels \"fcvm.minecraft.server\"}}",
+            &format!("{{{{.Id}}}}\t{{{{index .Labels \"{SERVER_LABEL}\"}}}}"),
             image,
         ])
         .output()
@@ -1526,10 +1833,11 @@ pub async fn inspect_image(podman: &Path, image: &str) -> Result<(String, Option
     let text = String::from_utf8_lossy(&out.stdout);
     let (id, label) = text.trim().split_once('\t').unwrap_or((text.trim(), ""));
     let label = label.trim();
-    Ok((
-        id.to_string(),
-        (!label.is_empty() && label != "<no value>").then(|| label.to_string()),
-    ))
+    Ok(Image {
+        run: image.to_string(),
+        id: id.to_string(),
+        server: (!label.is_empty() && label != "<no value>").then(|| label.to_string()),
+    })
 }
 
 /// The keys a server checks its view sockets' direct tokens with. A fleet tile admits only a
@@ -1547,6 +1855,36 @@ pub fn tile_admit_keys(scene: &SharedScene) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Minecraft mode on a host without podman: the image's id and the servers' name come from
+    /// the file. The id is part of the gold key, so another image at the same path is another,
+    /// and what the gold runs is still the image with that id.
+    #[tokio::test]
+    async fn an_image_given_as_a_file_is_inspected_without_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.tar");
+        let cache = dir.path().join("cache");
+        let image = format!("docker-archive:{}", path.display());
+        let mut images: Vec<Image> = vec![];
+        for server in ["Pumpkin 1", "Pumpkin 2"] {
+            crate::image_archive::tests::write(
+                &path,
+                r#"[{"Config":"config.json","RepoTags":["localhost/mc:gold"]}]"#,
+                &format!(r#"{{"config":{{"Labels":{{"fcvm.minecraft.server":"{server}"}}}}}}"#),
+            );
+            let no_podman = Path::new("/nonexistent/podman");
+            let given = inspect_image(no_podman, &image, &cache).await.unwrap();
+            assert_eq!(given.server.as_deref(), Some(server));
+            images.push(given);
+        }
+        assert_ne!(images[0].id, images[1].id);
+        for image in &images {
+            let runs = crate::image_archive::path_of(&image.run).unwrap();
+            assert_eq!(crate::utils::image_disk_digest(&runs).unwrap(), image.id);
+        }
+        // Both were read from copies nothing rewrites.
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+    }
+
     /// A coordinator without a broadcast checks no direct stream (`admit_keys` empty), and a
     /// fleet Minecraft tile with no keys refuses every view socket. Found by the host-image
     /// viewer-path acceptance (fleet/tools/viewer-acceptance.sh): every view socket closed with
@@ -1667,6 +2005,9 @@ mod tests {
             poll: Duration::from_millis(20),
             up_attempt: UP_PROBE_TIMEOUT,
             steady: 5,
+            restores: 4,
+            rootless: false,
+            snapshot: None,
         }
     }
 
@@ -1776,6 +2117,63 @@ mod tests {
     }
 
     #[test]
+    fn a_rootless_servers_url_names_the_port_the_host_publishes() {
+        let routed = Place::routed("2001:db8::2".parse().unwrap(), Some(21503));
+        let rootless = Place::rootless("127.0.0.1:21001".parse().unwrap(), Some(21503));
+        let url = |p: &Place, zone, host: &str| p.frame_url("mc-1", zone, host);
+        assert_eq!(url(&routed, Some("z.test"), "h"), "wss://mc-1.z.test/view");
+        assert_eq!(url(&routed, None, "h"), "ws://[2001:db8::2]:8080/view");
+        assert_eq!(
+            url(&rootless, Some("z.test"), "h"),
+            "wss://mc-1.z.test:21503/view"
+        );
+        assert_eq!(url(&rootless, None, "h"), "ws://h:21001/view");
+        assert_eq!(url(&rootless, None, "::1"), "ws://[::1]:21001/view");
+    }
+
+    #[test]
+    fn a_rootless_server_publishes_the_tile_port_its_gold_published() {
+        let mut c = cfg();
+        c.rootless = true;
+        c.tls_dir = None;
+        let gold = Place::rootless("127.0.0.1:21004".parse().unwrap(), None);
+        let g = gold_argv(&c, "", &gold);
+        assert!(
+            g.join(" ").starts_with(
+                "podman run --name mc-gold --network rootless --publish 127.0.0.1:21004:8080 --mem"
+            ),
+            "{g:?}"
+        );
+        let p = Place::rootless("127.0.0.1:21001".parse().unwrap(), None);
+        assert_eq!(
+            restore_argv("mc-gold-x", "mc-1", "", &p, "0.0.0.0"),
+            s(&[
+                "snapshot",
+                "run",
+                "--snapshot",
+                "mc-gold-x",
+                "--name",
+                "mc-1",
+                "--publish",
+                "0.0.0.0:21001:8080",
+                "--on-restore",
+                RESTORE_HOOK
+            ])
+        );
+        // Given on IPv6, the address is bracketed, which is the form fcvm accepts.
+        let six = restore_argv("mc-gold-x", "mc-1", "", &p, "::");
+        assert!(six.contains(&"[::]:21001:8080".to_string()), "{six:?}");
+        crate::network::types::PortMapping::parse("[::]:21001:8080").unwrap();
+        // A restore moves a port its snapshot published, so a rootless server never restores a
+        // routed gold, and a routed gold keeps the key it had before there was a rootless mode.
+        assert_ne!(c.gold_key(), {
+            let mut routed = c.clone();
+            routed.rootless = false;
+            routed.gold_key()
+        });
+    }
+
+    #[test]
     fn a_server_publishes_its_view_socket_for_ipv4_viewers() {
         // A viewer with no IPv6 (an IPv4-only home network) cannot resolve or reach the tile's
         // own address; the host's public IPv4 at the server's TLS port is its way in.
@@ -1849,16 +2247,59 @@ mod tests {
         assert_eq!(body[last + clear.len()..].trim(), "");
     }
 
+    /// A removal that began before the agent's stop ends before the sweep: one that ran after it
+    /// would find no snapshot, and leave the lock file it made to look.
+    ///
+    /// RED BEFORE THE FIX: the stop did not wait for removals; here the snapshot was still there.
+    #[tokio::test]
+    async fn the_stop_waits_for_removals_and_then_sweeps() {
+        let d = tempfile::tempdir().unwrap();
+        let snap = d.path().join("mc-fork-mc-2-3-1");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("config.json"), "{}").unwrap();
+        let removals = Removals::default();
+        drop(ForkSnapshot {
+            dir: d.path().to_path_buf(),
+            tag: "mc-fork-mc-2-3-1".into(),
+            removals: removals.clone(),
+        });
+        // this runtime has one thread, and nothing has yielded to the removal yet
+        assert!(snap.exists());
+        removals.finish().await;
+        assert!(!snap.exists());
+        let src = include_str!("minecraft.rs");
+        let stop = &src[src.find("pub async fn stop(mut self)").unwrap()..];
+        let stop = &stop[..stop.find("\n    }\n").unwrap()];
+        let last_server = stop.find("in self.retired").unwrap();
+        let finish = stop.find("removals.finish()").unwrap();
+        assert!(last_server < finish && finish < stop.find("sweep_fork_snapshots(").unwrap());
+    }
+
     #[test]
     fn the_host_readings_come_from_proc() {
         let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
-        assert_eq!(cpu_times(stat), Some((150, 1000)));
-        assert_eq!(cpu_times("intr 1 2 3"), None);
-        assert_eq!(cpu_times(""), None);
+        assert_eq!(cpu_busy_ticks(stat), Some(150));
+        assert_eq!(cpu_busy_ticks("intr 1 2 3"), None);
+        assert_eq!(cpu_busy_ticks(""), None);
         let meminfo =
             "MemTotal:       395264000 kB\nMemFree:        1000 kB\nMemAvailable:   374784000 kB\n";
         assert_eq!(mem_mib(meminfo), Some((386000, 20000)));
         assert_eq!(mem_mib("MemTotal: 1 kB\n"), None);
+    }
+
+    /// In a container the figures are its cgroup's: `/proc` shows the whole machine, which other
+    /// containers share, and memory per server read from that was 2.5 GiB for a 95 MiB server.
+    #[test]
+    fn a_containers_readings_come_from_its_cgroup() {
+        let stat = "anon 1887436800\nfile 3650722201\ninactive_file 3435973836\nactive_file 214748365\nslab 5\n";
+        assert_eq!(cgroup_mem_mib("5760000000\n", stat), Some(2011));
+        assert_eq!(cgroup_mem_mib("5760000000\n", "anon 1\n"), None);
+        assert_eq!(cgroup_mem_mib("max\n", stat), None);
+        assert_eq!(
+            cgroup_cpu_usec("usage_usec 184792099\nuser_usec 164453117\n"),
+            Some(184792099)
+        );
+        assert_eq!(cgroup_cpu_usec("user_usec 1\n"), None);
     }
 
     #[test]

@@ -40,6 +40,11 @@ class CommandFailed(RuntimeError):
         self.code = code
 
 
+class Failure(RuntimeError):
+    """A failure of this script itself: its message is fixed text and a commit or status token, so the failure line
+    repeats it. Other exceptions print their type only (their messages can carry subprocess output)."""
+
+
 class Held(RuntimeError):
     """The prod releaser held the release: viewers, or no viewer data. Nothing changed."""
 
@@ -84,9 +89,14 @@ def invoke(function, payload, *, attempts=11):
                 time.sleep(60)
                 continue
             if meta.get("FunctionError"):
-                raise RuntimeError("release function failed")
+                # The payload is the function's own error: only its type, when it is a plain token.
+                try:
+                    kind = json.loads(output.read_text()).get("errorType")
+                except (OSError, ValueError, AttributeError):
+                    kind = None
+                raise Failure("release function failed" + (f": {kind}" if isinstance(kind, str) and TOKEN.fullmatch(kind) else ""))
             return json.loads(output.read_text())
-    raise RuntimeError("release function gave no result")
+    raise Failure("release function gave no result")
 
 
 @functools.cache
@@ -125,13 +135,19 @@ def staging_lane():
     return lane, lane.Ecr(lane.REPOSITORIES["stage"], registry=own.registry)
 
 
-def select_lane(stack, running, commit):
-    """Select for the stack the lane build that pairs with `commit` (fleet/lambda/release.py paired_build: built
-    from it, or from a commit on its line with the same lane inputs; it waits, bounded, for this commit's lane
-    build), keeping `running`, the digest its coordinator runs, as the rollback target. Returns the selected
-    digest and the stack's tags before the selection, which restore_lane puts back if the release fails."""
+def pair_lane(commit):
+    """The lane build that pairs with `commit` (fleet/lambda/release.py paired_build: built from it, or from a
+    commit on its line with the same lane inputs; it waits, bounded, for this commit's lane build). Asked once, by
+    the order step, whose answer the release step uses: keep-built moving on afterwards changes neither."""
     lane, ecr = lane_repository("stage")
-    new = lane.paired_build(ecr, commit)
+    return lane.paired_build(ecr, commit)
+
+
+def select_lane(stack, running, new):
+    """Select `new`, the lane build the order step paired with this release, for the stack, keeping `running`,
+    the digest its coordinator runs, as the rollback target. Returns the selected digest and the stack's tags
+    before the selection, which restore_lane puts back if the release fails."""
+    lane, ecr = lane_repository("stage")
     before = lane.snapshot(ecr, stack)
     lane.select(ecr, stack, new, running)
     return new, before
@@ -165,7 +181,7 @@ def lane_state(function):
         # No commit for the running image (it carries no commit tag): the release cannot be ordered.
         if attribution(result):
             print(json.dumps({"lane": attribution(result)}), flush=True)
-        raise RuntimeError("the release function did not report what the coordinator runs")
+        raise Failure("the release function did not report what the coordinator runs")
     return running, commits
 
 
@@ -182,13 +198,43 @@ def commit_is_ancestor(older, newer):
                               capture_output=True).returncode == 0
     if not on_main(newer):
         if subprocess.run(["git", "fetch", "--quiet", "origin", "main"], capture_output=True).returncode:
-            raise RuntimeError(f"could not fetch main to order this release after {newer}, which staging runs")
+            raise Failure(f"could not fetch main to order this release after {newer}, which staging runs")
         if not on_main(newer):
-            raise RuntimeError(f"staging runs {newer}, which main does not contain: the release cannot be ordered")
+            raise Failure(f"staging runs {newer}, which main does not contain: the release cannot be ordered")
     result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], capture_output=True, text=True)
     if result.returncode not in (0, 1):
-        raise RuntimeError(f"git merge-base failed ({result.returncode})")
+        raise Failure(f"git merge-base failed ({result.returncode})")
     return result.returncode == 0
+
+
+def lane_run_will_release(commit):
+    """Whether the lane workflow run that built `commit` has succeeded (a run still going can fail after recording): only then does its completion start
+    the staging release at main's head that replaces a skipped one. A run that failed after recording (the record's
+    read-back can) starts none. Any answer this cannot read is no: the release step then refuses, and the run stays red."""
+    import urllib.request
+    url = (f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/"
+           f"fleet-lambda-image.yml/runs?head_sha={commit}&per_page=20")
+    try:
+        request = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                                                       "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            runs = json.load(response)["workflow_runs"]
+        # The deploy workflow's own workflow_run predicates (fleet-coordinator-deploy.yml): a run on another
+        # branch or from a fork starts no deploy.
+        return any(r["status"] == "completed" and r["conclusion"] == "success"
+                   and r["head_branch"] == "main" and r["event"] in ("push", "workflow_dispatch")
+                   and r["head_repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"] for r in runs)
+    except Exception:
+        return False
+
+
+def stranded_behind(commit):
+    """The commit of a lane build keep-built holds that is a strict descendant of `commit` with other lane inputs
+    (fleet/lambda/release.py newer_lane_build) and whose lane run will start a release, or None. Such a commit can
+    never pair with a lane build, and the descendant's release takes staging past it."""
+    lane, ecr = lane_repository("stage")
+    newer = lane.newer_lane_build(ecr, commit)
+    return newer if newer is not None and lane_run_will_release(newer) else None
 
 
 def release_with_lane(function, payload, digest, name, stack, selected, before):
@@ -228,9 +274,10 @@ def release(function, payload, digest, name):
                                                    or result["lambda_digest"] != payload["lambda_digest"]):
             if attribution(result):
                 print(json.dumps({"release": attribution(result)}), flush=True)
-            raise RuntimeError(f"{name} release did not complete")
+            seen = f" (status {status})" if isinstance(status, str) and TOKEN.fullmatch(status) else ""
+            raise Failure(f"{name} release did not complete{seen}")
         return status
-    raise RuntimeError(f"{name} release did not complete")
+    raise Failure(f"{name} release did not complete")
 
 
 def main():
@@ -273,10 +320,13 @@ def main():
         if any(c != commit and commit_is_ancestor(commit, c) for c in commits):
             # The order step skips such a release before this step runs; finding it here means staging moved
             # in between. Fail rather than conclude success for a release this run did not make.
-            raise RuntimeError(f"staging runs a descendant of {commit}: this release was not made")
+            raise Failure(f"staging runs a descendant of {commit}: this release was not made")
         # The function refuses a lane digest that keep-stage-current does not hold, so the selection
         # comes first; the running digest stays protected as keep-stage-previous.
-        selected, before = select_lane("stage", running, commit)
+        paired = os.environ.get("PAIRED_LANE_DIGEST", "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", paired):
+            raise Failure("the order step did not pair a lane build with this release")
+        selected, before = select_lane("stage", running, paired)
         status = release_with_lane(function, payload, digest, "staging", "stage", selected, before)
     print(json.dumps({"status": status, "commit": commit, "digest": digest,
                       **({"lambda_digest": payload["lambda_digest"]} if lane else {})}))
@@ -284,22 +334,39 @@ def main():
 
 def order():
     """The deploy workflow's order step, before any release call: whether this run's release is skipped
-    because staging runs a descendant of its commit (invariant 1). Writes skip=true|false to $GITHUB_OUTPUT;
+    because staging runs a descendant of its commit (invariant 1), or no lane build can pair with it because a
+    descendant's is recorded. Writes skip=true|false, and with the lane on the paired lane_digest, to $GITHUB_OUTPUT;
     the release step runs only on skip=false, so a skipped run's release step concludes "skipped", which
     prod's release discovery (prod_release.released) ignores. Lane off: skip=false, nothing asked."""
     commit = os.environ["GITHUB_SHA"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("a full commit is required")
-    skip = False
+    skip, detail, paired = False, {}, None
     if lane_setting():
         if os.environ["COORDINATOR_RELEASE"] != FUNCTIONS["stage"]:
             raise ValueError("unexpected release function")
         _, commits = lane_state(os.environ["COORDINATOR_RELEASE"])
         skip = any(c != commit and commit_is_ancestor(commit, c) for c in commits)
-    print(json.dumps({"order": "skip" if skip else "release", "commit": commit,
-                      **({"reason": "staging-runs-a-descendant"} if skip else {})}))
+        if skip:
+            detail = {"reason": "staging-runs-a-descendant"}
+        else:
+            # The lane build is paired here, before the release step, which uses this digest and pairs nothing:
+            # keep-built moving to a descendant's build after this point cannot fail the release. When no build
+            # can pair because keep-built holds a descendant's whose lane run will release, this release is skipped
+            # here, not by a release step that exits 0, which prod's release discovery would take for a release.
+            # Any other refusal fails the step, as before.
+            try:
+                paired = pair_lane(commit)
+            except lane_release().Refusal:
+                newer = stranded_behind(commit)
+                if newer is None:
+                    raise
+                skip, detail = True, {"reason": "behind-a-newer-lane-build", "newer_lane_build": newer}
+    print(json.dumps({"order": "skip" if skip else "release", "commit": commit, **(detail if skip else {})}))
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"skip={'true' if skip else 'false'}\n")
+        if paired:
+            out.write(f"lane_digest={paired}\n")
 
 
 def main_prod(commit, digest, force, lambda_digest=None):
@@ -364,8 +431,10 @@ def run(argv=None):
         # Never repeat subprocess output, request headers or a credential-bearing environment.
         # The lane repository's commands (fleet/lambda/release.py) raise their own CommandFailed, with the same code.
         failed = isinstance(error, (CommandFailed, lane_release().CommandFailed))
+        own = isinstance(error, (Failure, lane_release().Refusal))
         print(json.dumps({"status": "failed", "errorType": type(error).__name__,
-                          **({"code": error.code} if failed and error.code else {})}))
+                          **({"code": error.code} if failed and error.code else {}),
+                          **({"error": str(error)} if own else {})}))
         raise SystemExit(1)
 
 

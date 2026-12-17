@@ -72,17 +72,7 @@ class DnsLog(unittest.TestCase):
         self._dns = (sock, thread)
 
         def stop():
-            # close() does not wake a recvfrom already blocked in the kernel
-            # (see test_closing_the_socket_ends_the_responder_thread); one
-            # datagram after the close releases it, and the thread is then
-            # joined so no test leaves a blocked responder behind.
-            sock.close()
-            wake = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                wake.sendto(dns_query("wake.test", QTYPE_A), ("127.0.0.1", port))
-            finally:
-                wake.close()
-            thread.join(timeout=5)
+            corpus_serve.stop_dns(sock, thread)
             if log is not None:
                 log.close()
             self.assertFalse(thread.is_alive(), "serve_dns outlived its test")
@@ -241,32 +231,65 @@ class DnsLog(unittest.TestCase):
         # from it says nothing about the responder (issue #1212). The closed
         # descriptor and the dead thread above are the closure evidence.
 
-    def test_closing_the_socket_ends_the_responder_thread(self):
-        """A closed socket must end serve_dns, not spin it on EBADF forever.
+    class ThreadRecordingSocket(socket.socket):
+        """A UDP socket that records which threads called close()."""
 
-        The responder's broad exception handler turned a closed socket into a
-        busy loop at 100% of one core for the rest of the process. Every test
-        above closes its socket in cleanup, so without this the suite itself
-        would leave spinning threads behind.
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.closers = []
 
-        close() from this thread does not wake a recvfrom already blocked in
-        the kernel; the in-flight call keeps the socket alive until a datagram
-        arrives. One datagram after the close is what releases it, and what
-        the loop does next is the thing under test.
-        """
-        sock = corpus_serve.bind_dns("127.0.0.1", 0)
-        port = sock.getsockname()[1]
+        def close(self):
+            self.closers.append(threading.current_thread())
+            super().close()
+
+    def _recording_responder(self):
+        corpus_serve_sock = corpus_serve.bind_dns("127.0.0.1", 0)
+        sock = self.ThreadRecordingSocket(fileno=corpus_serve_sock.detach())
         thread = threading.Thread(target=corpus_serve.serve_dns,
                                   args=(sock, "10.0.2.2", None), daemon=True)
         thread.start()
+        return sock, thread
+
+    def test_stop_dns_ends_the_responder_without_a_wake_datagram(self):
+        """stop_dns ends serve_dns on its own, and the responder closes its socket.
+
+        A socket closed from another thread frees its descriptor number while
+        the responder may be about to enter recvfrom on it; a socket opened
+        meanwhile can be given that number, and the responder then reads (or
+        blocks on) the wrong socket. So only the responder thread may close
+        the socket, and stopping it takes no datagram.
+        """
+        sock, thread = self._recording_responder()
+        port = sock.getsockname()[1]
         reply, _ = self._ask(port, "blog.cloudflare.com", QTYPE_A)
         self.assertEqual(socket.inet_ntoa(reply[-4:]), "10.0.2.2")
-        sock.close()
-        wake = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.addCleanup(wake.close)
-        wake.sendto(dns_query("wake.test", QTYPE_A), ("127.0.0.1", port))
-        thread.join(timeout=5)
-        self.assertFalse(thread.is_alive(), "serve_dns kept running on a closed socket")
+        stopper = threading.Thread(target=corpus_serve.stop_dns, args=(sock, thread),
+                                   daemon=True)
+        stopper.start()
+        stopper.join(timeout=120)
+        self.assertFalse(stopper.is_alive(),
+                         "stop_dns did not return within 120 s of asking the responder to stop")
+        self.assertFalse(thread.is_alive(), "serve_dns kept running after stop_dns")
+        self.assertEqual(sock.fileno(), -1, "the responder left its socket open")
+        self.assertEqual(sock.closers, [thread],
+                         "the socket was closed by a thread other than the responder")
+
+    def test_a_shut_down_socket_ends_the_responder_thread(self):
+        """An empty read after shutdown ends serve_dns instead of spinning it.
+
+        shutdown() makes every later recvfrom return an empty read with no
+        peer address at once. A loop that treated that as an ordinary error
+        ran at 100% of one core until the socket was closed from outside.
+        """
+        sock, thread = self._recording_responder()
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # ENOTCONN on an unconnected UDP socket; the shutdown still took effect
+        thread.join(timeout=120)
+        self.assertFalse(thread.is_alive(),
+                         "serve_dns kept running after its socket was shut down")
+        self.assertEqual(sock.fileno(), -1, "the responder left its socket open")
 
 
 class ReplayFixture:
@@ -441,8 +464,9 @@ class AccessLog(ReplayFixture, unittest.TestCase):
             status, body, me = self._get(server.server_port, "/a.txt")
             self.assertEqual((status, body), (200, self.BODY))
             (row,) = self._rows(server, log_path)
-            self.assertEqual(sorted(row), ["bytes", "duration_ms", "host", "method",
-                                           "path", "peer", "status", "ts"])
+            self.assertEqual(sorted(row), ["bytes", "duration_ms", "host", "matched",
+                                           "method", "path", "peer", "status", "ts"])
+            self.assertEqual(row["matched"], "exact")
             self.assertEqual(row["method"], "GET")
             self.assertEqual(row["host"], "example.test")
             self.assertEqual(row["path"], "/a.txt")
@@ -451,6 +475,23 @@ class AccessLog(ReplayFixture, unittest.TestCase):
             self.assertEqual(row["peer"], me)
             self.assertIsInstance(row["ts"], float)
             self.assertGreaterEqual(row["duration_ms"], 0.0)
+
+    def test_an_uncaptured_query_is_logged_as_a_path_fallback_and_counted(self):
+        """/a.txt is captured with no query; /a.txt?v=9 is answered with the
+        same body through the fallback and the line says so."""
+        with tempfile.TemporaryDirectory() as d:
+            log_path = os.path.join(d, "corpus-access.log")
+            server = self._server(d, log_path)
+            before = corpus_serve.Handler.fallback_answers
+            self.assertEqual(self._get(server.server_port, "/a.txt")[:2], (200, self.BODY))
+            self.assertEqual(self._get(server.server_port, "/a.txt?v=9")[:2], (200, self.BODY))
+            self.assertEqual(self._get(server.server_port, "/absent.js")[0], 404)
+            rows = {r["path"]: r for r in self._rows(server, log_path)}
+            exact, fallback, miss = rows["/a.txt"], rows["/a.txt?v=9"], rows["/absent.js"]
+            self.assertEqual(exact["matched"], "exact")
+            self.assertEqual(fallback["matched"], "path")
+            self.assertEqual(miss["matched"], "none")
+            self.assertEqual(corpus_serve.Handler.fallback_answers - before, 1)
 
     def test_a_miss_is_logged_as_a_404_with_zero_bytes(self):
         with tempfile.TemporaryDirectory() as d:

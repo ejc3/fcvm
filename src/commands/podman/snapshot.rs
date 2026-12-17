@@ -261,7 +261,7 @@ pub async fn create_podman_snapshot(
     // Snapshots stored in snapshot_dir with snapshot_key as name
     let snapshot_dir = paths::snapshot_dir().join(snapshot_key);
 
-    tokio::fs::create_dir_all(paths::snapshot_dir())
+    crate::paths::ensure_dir_async(paths::snapshot_dir())
         .await
         .context("creating snapshot directory")?;
     let state_manager = crate::state::StateManager::new(paths::state_dir());
@@ -296,7 +296,7 @@ pub async fn create_podman_snapshot(
         let vm_lock = crate::commands::common::unless_cancelled(
             cancel,
             "the per-VM snapshot lock",
-            crate::commands::common::acquire_vm_snapshot_lock(disk_path),
+            crate::commands::common::acquire_vm_snapshot_lock(&vm_state.vm_runtime_dir()),
         )
         .await?;
         let fresh_state = state_manager
@@ -383,7 +383,7 @@ pub async fn create_podman_snapshot(
         snapshot_volumes,
         extra_disks,
         crate::commands::common::api_socket_peer_pid(
-            &paths::vm_runtime_dir(&vm_state.vm_id).join("firecracker.sock"),
+            &vm_state.vm_runtime_dir().join("firecracker.sock"),
         )
         .await,
     )?;
@@ -416,6 +416,10 @@ pub async fn create_podman_snapshot(
     let parent_dir = parent_snapshot_key
         .as_deref()
         .map(|key| paths::snapshot_dir().join(key));
+    // Read before the new generation is published, which replaces a parent of the same key.
+    let parent_write_set = parent_dir
+        .as_deref()
+        .and_then(|parent| crate::commands::snapshot::read_parent_write_set(parent, snapshot_key));
     let published_memory = match client {
         Some(client) => Some(
             crate::commands::common::create_snapshot_core(
@@ -427,13 +431,15 @@ pub async fn create_podman_snapshot(
                 Some(&extra_files),
                 source_disposition,
                 None,
+                &_vm_lock,
+                None,
             )
             .await?,
         ),
         None => {
             // Cloud Hypervisor: always a full snapshot, and the source resumes.
             let ch_client = crate::hypervisor::cloud_hypervisor::api::ChClient::new(
-                paths::vm_runtime_dir(&vm_state.vm_id).join("firecracker.sock"),
+                vm_state.vm_runtime_dir().join("firecracker.sock"),
             );
             crate::commands::common::create_snapshot_ch(
                 &ch_client,
@@ -445,11 +451,22 @@ pub async fn create_podman_snapshot(
                 Some(&extra_files),
                 // As before: a Cloud Hypervisor source resumes even for a prepare.
                 crate::commands::common::SnapshotSourceDisposition::Resume,
+                &_vm_lock,
             )
             .await?;
             None
         }
     };
+
+    // Before the locks go back, so the new generation's first restore finds the set.
+    if published_memory.is_some() {
+        crate::commands::snapshot::give_parent_write_set(
+            parent_write_set.as_ref(),
+            &snapshot_dir,
+            &snapshot_dir.join("memory.bin"),
+            snapshot_key,
+        );
+    }
 
     // The VM is saved and the snapshot published. Give the locks back before the memory
     // file is measured, so no clone, create or balloon change waits on the walk.
@@ -546,7 +563,7 @@ pub(super) fn build_firecracker_config(
         },
         machine_config: MachineConfig {
             vcpu_count: args.cpu,
-            mem_size_mib: args.mem,
+            mem_size_mib: args.mem_mib(),
             huge_pages: if args.hugepages {
                 Some("2M".to_string())
             } else {
@@ -594,6 +611,7 @@ pub(super) fn build_firecracker_config(
                 target_mib,
                 free_page_reporting: args.free_page_reporting,
             }),
+        drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args,
         image_disk_identity,
@@ -656,7 +674,7 @@ mod tests {
             "create_podman_snapshot does not keep the per-VM snapshot lock past its retry loop",
         );
         let taken = body
-            .find("acquire_vm_snapshot_lock(disk_path)")
+            .find("acquire_vm_snapshot_lock(&vm_state.vm_runtime_dir())")
             .expect("create_podman_snapshot does not take the per-VM snapshot lock");
         let saved = body
             .find("create_snapshot_core(")
@@ -689,7 +707,7 @@ mod tests {
             .expect("no create_podman_snapshot");
         let body = &code[start..];
         let locked = body
-            .find("acquire_vm_snapshot_lock(disk_path)")
+            .find("acquire_vm_snapshot_lock(&vm_state.vm_runtime_dir())")
             .expect("create_podman_snapshot does not take the per-VM snapshot lock");
         let compared = body.find(".balloon_target_mib()").expect(
             "create_podman_snapshot does not read the VM's balloon target before a startup \

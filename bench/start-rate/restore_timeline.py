@@ -47,7 +47,8 @@ import sys
 
 MARKS = [
     ("resume", "VM resume completed"),
-    ("epoch", "[fc-agent] detected restore-epoch"),
+    # A guest's first restore logs "detected"; a guest restored before logs "changed".
+    ("epoch", ("[fc-agent] detected restore-epoch", "[fc-agent] restore-epoch changed")),
     ("handling", "[fc-agent] handling restore"),
     ("tcp_begin", "restore phase=tcp-cleanup"),
     ("tcp_done", "restore phase=tcp-cleanup"),
@@ -116,6 +117,35 @@ def logged_before_receipt_ms(line):
     return 0.0
 
 
+# The restore watcher's wakes (fc-agent/src/mmds.rs watch_restore_epoch). A reset or nudge
+# wake logs its kind, then "restore document read after the transport reset (restore_epoch=
+# Some(E))" for the fetch it starts; a poll wake logs neither.
+WAKE_KIND = (("reset", "[fc-agent] vsock transport reset observed; reading the restore document"),
+             ("nudge", "[fc-agent] restore nudge received from the host; reading the restore document"))
+READ_AFTER_WAKE = re.compile(r"\[fc-agent\] restore document read after the transport reset "
+                             r"\(restore_epoch=Some\(\"([^\"]+)\"\)\)")
+EPOCH = re.compile(r"\[fc-agent\] (?:detected restore-epoch: |restore-epoch changed: \S+ -> )(\S+)")
+
+
+def dispatch_wake(lines):
+    """Which watcher wake dispatched the clone's restore: "reset" or "nudge" when the fetch
+    that read its epoch followed that wake, "poll" when the epoch line has no such fetch
+    before it, None when the log has no epoch line. Lines are taken in the order fcvm
+    wrote them, which is the order the guest logged them in."""
+    kind, read_epoch = None, None
+    for line in lines:
+        for name, needle in WAKE_KIND:
+            if needle in line:
+                kind, read_epoch = name, None
+        m = READ_AFTER_WAKE.search(line)
+        if m:
+            read_epoch = m.group(1)
+        m = EPOCH.search(line)
+        if m:
+            return kind if kind and read_epoch == m.group(1) else "poll"
+    return None
+
+
 def parse_clone(path):
     t, wall, phases, fc_pid = {}, {}, None, None
     with open(path, errors="replace") as f:
@@ -130,7 +160,7 @@ def parse_clone(path):
             if m:
                 fc_pid = int(m.group(1))
         for key, needle in MARKS:
-            if key in t or needle not in line:
+            if key in t or not any(n in line for n in ((needle,) if isinstance(needle, str) else needle)):
                 continue
             if key == "tcp_begin" and " begin" not in line:
                 continue
@@ -148,7 +178,7 @@ def parse_clone(path):
                     phases = json.loads(m.group(1))
                 except ValueError:
                     pass
-    return {"t": t, "wall": wall, "phases": phases, "fc_pid": fc_pid}
+    return {"t": t, "wall": wall, "phases": phases, "fc_pid": fc_pid, "wake": dispatch_wake(lines)}
 
 
 def load_vcpustat(path):
@@ -237,7 +267,7 @@ def join_clone(c, by_pid, anchors, maps, shared_pids=()):
     inside = lambda name: within(maps.get(name, {}).get(pid, {}), start_ns, end_ns)
     faults, fault_ms = inside("s2"), inside("s2ns") / 1e6
     userfault = inside("ufns") / 1e6
-    row = {"pid": pid, "window_ms": window, "first_fault_after_resume_ms": (t0 - w["resume"]) * 1000,
+    row = {"pid": pid, "wake": c.get("wake"), "window_ms": window, "first_fault_after_resume_ms": (t0 - w["resume"]) * 1000,
            "userfault_ms": userfault, "userfaults": inside("ufn"), "stage2_faults": faults,
            "stage2_fault_ms": fault_ms, "device_aborts": inside("mmio")}
     if faults >= 1:
@@ -315,8 +345,14 @@ def main():
     table("steps, between the clone's log lines (fc-agent's at the time the guest logged them)",
           [(f"{x} -> {y}", [c["t"][y] - c["t"][x] for c in clones if x in c["t"] and y in c["t"]])
            for x, y in STEPS], of=cell)
-    late = sum(1 for c in clones if "reset_wake" in c["t"] and c["t"]["reset_wake"] > c["t"].get("phases_done", 1e18))
-    print(f"\n  transport reset read by the watcher after the restore finished: {late} of {len(clones)}")
+    wakes = {}
+    for c in clones:
+        wakes.setdefault(c["wake"] or "no epoch line", []).append(c)
+    print("\n  restores dispatched by: " + ", ".join(
+        f"{w} {len(cs)}" for w, cs in sorted(wakes.items(), key=lambda kv: -len(kv[1]))) + f" (of {len(clones)})")
+    table("resume -> epoch, by the wake that dispatched the restore",
+          [(f"{w}", [c["t"]["epoch"] - c["t"]["resume"] for c in cs if "epoch" in c["t"]])
+           for w, cs in sorted(wakes.items())], of=cell)
 
     keys = sorted({k for c in clones if c["phases"] for k, v in c["phases"].items()
                    if isinstance(v, (int, float)) and not isinstance(v, bool)})

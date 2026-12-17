@@ -1237,6 +1237,7 @@ mod tests {
                         len,
                         &image.with_file_name("config.json"),
                         &image.with_file_name("snapshot.lock"),
+                        &crate::uffd::WorkingSetKey::UNKEYED,
                     )
                     .unwrap();
                     let mut observed = store.recorder();
@@ -1255,13 +1256,21 @@ mod tests {
             let generation_config = dir.path().join("config.json");
             std::fs::write(&generation_config, b"generation-1").unwrap();
             std::fs::write(&image, &snapshot).unwrap();
-            write_corrupt(&WorkingSetStore::path_for(&image), len as u64);
+            write_corrupt(
+                &WorkingSetStore::path_for(&image, &crate::uffd::WorkingSetKey::UNKEYED),
+                len as u64,
+            );
 
             // 1. Nothing is replayed: the record is refused, so there is no plan at all.
             let generation_lock = dir.path().join("snapshot.lock");
-            let store =
-                WorkingSetStore::open(&image, len as u64, &generation_config, &generation_lock)
-                    .unwrap();
+            let store = WorkingSetStore::open(
+                &image,
+                len as u64,
+                &generation_config,
+                &generation_lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap();
             let recorded = store.to_prefetch();
             assert!(
                 recorded.is_empty(),
@@ -1328,10 +1337,15 @@ mod tests {
                 outcome.persisted && !outcome.superseded,
                 "[{label}] recording over a corrupt record must repair it"
             );
-            let repaired =
-                WorkingSetStore::open(&image, len as u64, &generation_config, &generation_lock)
-                    .unwrap()
-                    .to_prefetch();
+            let repaired = WorkingSetStore::open(
+                &image,
+                len as u64,
+                &generation_config,
+                &generation_lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap()
+            .to_prefetch();
             assert_eq!(repaired.len(), 2, "[{label}] the repaired record must load");
 
             // SAFETY: unmapping our own mapping.
