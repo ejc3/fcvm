@@ -48,6 +48,11 @@ to --out; the exit status is 1 when any fails.
                    through the front before the flood still sent renders and able to fetch
                    images, and the module's rate as in frames-bound. Both frames-bound rows
                    record the agent's cgroup's memory.peak
+  frames-serving   with --frames: the frame process killed while rendering. A report saying
+                   `serving: false` (and naming no frame_url) arrives within SERVING_DOWN_S, and
+                   one saying `serving: true` within SERVING_UP_S after it, from a new frame
+                   process. The coordinator publishes none of the host's frame names while the
+                   reports say false (#2193)
   stop             `run: false` while rendering: nothing is left (the census, with the
                    module's cgroups), the agent is up and keeps reporting after a further order (no field of a report
                    names the order it answers), and
@@ -190,7 +195,7 @@ class Ws:
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                            "Sec-WebSocket-Version: 13\r\n\r\n").encode())
-        self.buf = b""
+        self.buf, self.fragments = b"", b""
         while b"\r\n\r\n" not in self.buf:
             chunk = self.sock.recv(65536)
             if not chunk:
@@ -213,37 +218,45 @@ class Ws:
             self.sock.close()
             raise Refused(status, self.buf[:length].decode(errors="replace"))
 
-    def _read(self, n):
+    def _need(self, n):
+        """Read until the buffer holds `n` bytes. Takes nothing from it."""
         while len(self.buf) < n:
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise ConnectionError("the frame socket closed")
             self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
+
+    def _frame(self):
+        """The next frame as (fin, opcode, payload), taken from the buffer only once the whole
+        of it has arrived: a timeout part way through a frame leaves the buffer as it was."""
+        self._need(2)
+        b0, n, at = self.buf[0], self.buf[1] & 0x7F, 2
+        if n == 126:
+            self._need(4)
+            (n,), at = struct.unpack(">H", self.buf[2:4]), 4
+        elif n == 127:
+            self._need(10)
+            (n,), at = struct.unpack(">Q", self.buf[2:10]), 10
+        self._need(at + n)
+        payload, self.buf = self.buf[at:at + n], self.buf[at + n:]
+        return bool(b0 & 0x80), b0 & 0x0F, payload
 
     def recv(self, timeout):
-        """The next text message as JSON, or None when none arrives within `timeout`."""
+        """The next text message as JSON, or None when none arrives within `timeout`. A message
+        cut by the timeout is kept: its whole frames, and the buffer holding the rest."""
         self.sock.settimeout(timeout)
         try:
-            data = b""
             while True:
-                b0, b1 = self._read(2)
-                n = b1 & 0x7F
-                if n == 126:
-                    (n,) = struct.unpack(">H", self._read(2))
-                elif n == 127:
-                    (n,) = struct.unpack(">Q", self._read(8))
-                payload = self._read(n)
-                op = b0 & 0x0F
+                fin, op, payload = self._frame()
                 if op == 8:
                     raise ConnectionError("the frame socket sent a close")
                 if op == 9:
                     self._send(0xA, payload)
                     continue
                 if op in (1, 0):
-                    data += payload
-                    if b0 & 0x80:
+                    self.fragments += payload
+                    if fin:
+                        data, self.fragments = self.fragments, b""
                         return json.loads(data)
         except socket.timeout:
             return None
@@ -407,6 +420,65 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
                 "rate": [round(before, 1), round(after, 1)], "held": held}
     finally:
         ws.close()
+
+
+# A report reaches the agent every second or so: the frame process's death is in one within
+# this. Its supervisor starts it again a second after a death, and its start binds and loads a
+# certificate: it serves again within the second bound.
+SERVING_DOWN_S = 10.0
+SERVING_UP_S = 30.0
+
+
+def serving_problems(killed, down, up):
+    """The frames-serving case's verdict. `killed` the frame process ids killed; `down` and `up`
+    (report, seconds after the kill, the frame process ids then) for the first report saying
+    `serving: false` and the first after it saying `serving: true`, or None when none came."""
+    problems = []
+    if not killed:
+        problems.append("no frame process to kill in the frames cgroup")
+    if down is None:
+        problems.append(f"no report said serving: false within {SERVING_DOWN_S} s of the kill")
+    else:
+        report, s, _ = down
+        if s > SERVING_DOWN_S:
+            problems.append(f"serving: false came {s:.1f} s after the kill, past {SERVING_DOWN_S} s")
+        if report.get("frame_url"):
+            problems.append(f"a report saying serving: false names {report['frame_url']}")
+    if up is None:
+        problems.append(f"no report said serving: true within {SERVING_UP_S} s after serving: false")
+    else:
+        _, s, pids = up
+        if s > SERVING_UP_S:
+            problems.append(f"serving: true came {s:.1f} s after serving: false, past {SERVING_UP_S} s")
+        if not pids or set(pids) & set(killed):
+            problems.append(f"serving again with frame processes {pids}, the killed ones {killed}")
+    return problems
+
+
+def frames_serving_case(agent, frames_cgroup):
+    """The frames-serving case: kill the frame process and read the agent's reports."""
+    killed = read_procs(frames_cgroup)
+    agent.drain()
+    for pid in killed:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+    t0 = time.monotonic()
+    down = up = None
+    try:
+        r = agent.next(lambda m: is_report(m) and m.get("serving") is False, SERVING_DOWN_S,
+                       "a report saying serving: false")
+        down = (r, time.monotonic() - t0, read_procs(frames_cgroup))
+        t1 = time.monotonic()
+        r = agent.next(lambda m: is_report(m) and m.get("serving") is True, SERVING_UP_S,
+                       "a report saying serving: true")
+        up = (r, time.monotonic() - t1, read_procs(frames_cgroup))
+    except TimeoutError:
+        pass
+    problems = serving_problems(killed, down, up)
+    return {"ok": not problems, "problems": problems,
+            "down_s": round(down[1], 1) if down else None, "up_s": round(up[1], 1) if up else None}
 
 
 def raise_descriptors():
@@ -1174,6 +1246,8 @@ class Check:
                 rows.append(self.run_case("frames", lambda: frames_case(
                     self.opts.frames, self.opts.pages, self.sides, self.opts.viewport, self.opts.timeout_s,
                     self.opts.frames_window_s)))
+                rows.append(self.run_case("frames-serving", lambda: frames_serving_case(
+                    agent, f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames")))
                 if self.opts.frames_bound:
                     frames_cgroup = f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames"
                     rows.append(self.run_case("frames-bound", lambda: frames_bound_case(

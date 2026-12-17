@@ -31,7 +31,8 @@ const parse = (o: unknown): FrameMsg => parseFrameMsg(JSON.stringify(o))!;
 
 describe("the frame socket's messages (contract v1)", () => {
   it("reads hello, render and stats", () => {
-    expect(parse(HELLO)).toEqual({ type: "hello", v: 1, pages: HELLO.pages, sides: ["fcvm", "kitesurf"], shot: HELLO.shot });
+    expect(parse(HELLO)).toEqual({ type: "hello", v: 1, pages: HELLO.pages, sides: ["fcvm", "kitesurf"], shot: HELLO.shot, at: null });
+    expect(parse({ ...HELLO, at: 9_000 })).toMatchObject({ type: "hello", at: 9_000 });
     expect(parse(render())).toEqual({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 10_000, ms: 288.8, ok: true, sha256: SHA, bytes: 17377, level: 15, skipped: 0, error: null });
     const failed = parse(render({ ok: false, sha256: undefined, bytes: undefined, error: "timeout" }));
     expect(failed).toMatchObject({ ok: false, sha256: null, bytes: null, error: "timeout" });

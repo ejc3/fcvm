@@ -154,6 +154,22 @@ describe("the frame socket's attempts, row by row (production constants)", () =>
     expect(t).toBeLessThanOrEqual(2 * Math.max(frameOpenDeadlineMs(0), LINK_SILENT_MS + 10));
   });
 
+  it("a first-time viewer of a stalled host: the report and renders it kept are not news, so the socket is never shown open (#2160)", () => {
+    // the hello sent at host time 60,000; the host's last report and render were made at 1,000
+    const hello = msg({ ...HELLO, at: 60_000 });
+    let st = { frames: framesInit(), link: linkOpened(linkStart(linkInit(), URLS, 0), 0) };
+    for (const m of [hello, stats(1000), render(9, 1000)]) {
+      expect(frameIsFresh(st.frames, m, ROSTER)).toBe(false);
+      st = pagesStep(st, m, 10, ROSTER);
+    }
+    expect(linkReach(st.link)).not.toBe("open");
+    // a report made after the hello's window began is news
+    expect(frameIsFresh(st.frames, stats(56_000), ROSTER)).toBe(true);
+    expect(linkReach(pagesStep(st, stats(56_000), 20, ROSTER).link)).toBe("open");
+    // a host that sends no time in its hello: as before, the first report is news
+    expect(frameIsFresh(framesReduce(framesInit(), msg(HELLO), 0, ROSTER), stats(1000), ROSTER)).toBe(true);
+  });
+
   it("a stalled host's report, received again on a new connection, does not count as live (statsAt kept)", () => {
     const f = seen();
     const again = framesReduce(f, stats(1000), 50_000, ROSTER);

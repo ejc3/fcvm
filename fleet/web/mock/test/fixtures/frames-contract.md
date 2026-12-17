@@ -24,9 +24,10 @@ fields it does not know.
 
 Host to viewer:
 
-- `hello`, once, first: `{"type":"hello","v":1,"pages":[{"id","url"}],"sides":["fcvm","kitesurf"],
+- `hello`, once, first: `{"type":"hello","v":1,"at":1795623530000,"pages":[{"id","url"}],"sides":["fcvm","kitesurf"],
   "shot":"/shot/{side}/{page}/{sha256}.jpg"}`. `pages` is the roster in the wall's order, the same
-  as `state.renders.pages`. `shot` is the path template of an image.
+  as `state.renders.pages`. `shot` is the path template of an image. `at` (added for #2160) is
+  when the hello was sent (Unix ms, the host's clock).
 - `render`, one per completed render that this connection is sent:
   `{"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,
   "ok":true,"sha256":"75d7…","bytes":17377,"level":15,"skipped":0}`.

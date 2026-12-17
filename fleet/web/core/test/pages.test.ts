@@ -37,7 +37,7 @@ const PAGES = [
 
 function side(over: Partial<RendersSide> = {}, search: Partial<RendersSide["search"]> = {}): RendersSide {
   return {
-    search: { in_flight: 16, phase: "adding", backed_off: null, limit: null, curve: [], ...search },
+    search: { in_flight: 16, phase: "adding", backed_off: null, hold_until: null, limit: null, curve: [], ...search },
     renders_per_s: 23,
     render_ms: 360,
     cpus_busy: 32.5,
@@ -324,6 +324,18 @@ describe("the centre", () => {
     expect(at(SEARCH_HOLD_MS - 1000).states[1]).toBe("holding at 38; tries 39 in 1 min");
     expect(at(SEARCH_HOLD_MS + 1000).states[1]).toBe("holding at 38");
     expect(at(1).backoffs[1]).toBe("backed off from 39: its CPUs were full");
+  });
+
+  it("the hold line counts down to the report's hold_until: a hold after a probe that held is not timed from the last back-off (#2160)", () => {
+    const at = (left: number) => {
+      const r = report();
+      // backed off 20 minutes ago; the probe after it held, and the hold it began ends in `left`
+      const backed_off = { from: 39, cause: "cpu_pressure", ratio: null, pressure: 0.2, at: T0 + HOST_AHEAD - 20 * 60_000 };
+      r.sides["kitesurf"] = side({}, { phase: "holding", in_flight: 38, limit: 38, backed_off, hold_until: T0 + HOST_AHEAD + left });
+      return pagesView(input({ frames: framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: r }) })).centre;
+    };
+    expect(at(150_000).states[1]).toBe("holding at 38; tries 39 in 3 min");
+    expect(at(-1000).states[1]).toBe("holding at 38");
   });
 
   it("compares nothing while a Chromium-only transform is set, and Kitesurf's half says so", () => {
