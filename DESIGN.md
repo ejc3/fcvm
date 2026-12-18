@@ -2050,7 +2050,9 @@ its image, so the clone opens it through a symbolic link in its own directory, a
 beside the link. An image disk that is still arriving is refused, because the table beside the link
 would hide which of its pieces are missing. `snapshot create` refuses a clone with such a link, because
 Firecracker would write the link's path into the snapshot, and any other recorded clone until every
-piece of its disks was used, as it refuses one whose disks are arriving.
+piece of its disks was used, as it refuses one whose disks are arriving. An empty file beside each
+recorded disk (`<disk>.recorded`, `arrival::recording_mark_of`) makes that refusal name the recording
+and not an archive.
 
 **Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
 `snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
