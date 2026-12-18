@@ -866,6 +866,7 @@ class PipelineTests(unittest.TestCase):
                     (release / name).write_text("#!/bin/sh\n")
                     (release / name).chmod(0o755)
                 (release / "build-config/rootfs-config.toml").write_text("# this build's config\n")
+                (release / "build-config/checkout").write_text(str(root / "src"))
                 source = (HERE / build).read_text()
                 steps = [line for line in source.splitlines()
                          if "target/release" in line and "/usr/local/bin" in line and not line.lstrip().startswith("#")]
@@ -885,6 +886,18 @@ class PipelineTests(unittest.TestCase):
                 installed = dest / "build-config/rootfs-config.toml"
                 self.assertTrue(installed.is_file(), "no config beside the installed fcvm")
                 self.assertEqual(installed.read_text(), "# this build's config\n")
+                # #2702: without the checkout record an installed fcvm cannot hash an unpublished
+                # profile's build_inputs from outside the checkout (warm.sh's gpu VM).
+                checkout = dest / "build-config/checkout"
+                self.assertTrue(checkout.is_file(), "no checkout record beside the installed fcvm")
+                self.assertEqual(checkout.read_text(), str(root / "src"))
+                (release / "build-config/checkout").unlink()
+                result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, "a build without its checkout record must fail")
+        rootfs = (HERE.parent.parent / "src/setup/rootfs.rs").read_text()
+        self.assertIn('exe.parent()?.join("build-config").join("checkout")', rootfs,
+                      "install-fcvm.sh copies the file build_checkout_path_beside names")
 
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
