@@ -122,6 +122,9 @@ pub struct Spec {
     pub join: Option<Join>,
     pub log: PathBuf,
     pub pages: Vec<RendersPage>,
+    /// The IPv4 front's token, given to the process in its environment
+    /// ([`super::wire::FRONT_TOKEN_ENV`]) when it listens behind the front.
+    pub front_token: Option<super::wire::FrontToken>,
 }
 
 impl Spec {
@@ -132,6 +135,9 @@ impl Spec {
         use std::os::unix::process::CommandExt;
         let mut cmd = std::process::Command::new(&self.exe);
         cmd.args(["fleet", "renders-frames"]).args(&self.args);
+        if let Some(token) = self.front_token {
+            cmd.env(super::wire::FRONT_TOKEN_ENV, token.to_hex());
+        }
         // SAFETY: one async-signal-safe syscall in the forked child.
         unsafe {
             cmd.pre_exec(|| {
@@ -552,7 +558,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ngrep -m1 '^policy' /proc/$$/sched >> {seen}\nhead -n 1 >> {seen}\nexit 3\n",
+                "#!/bin/sh\ngrep -m1 '^policy' /proc/$$/sched >> {seen}\necho \"token $FCVM_FRAMES_FRONT_TOKEN\" >> {seen}\nhead -n 1 >> {seen}\nexit 3\n",
                 seen = seen.display()
             ),
         )
@@ -565,6 +571,7 @@ mod tests {
             join: None,
             log: dir.path().join("frames.log"),
             pages: pages(1),
+            front_token: Some(crate::fleet::renders::wire::TEST_TOKEN),
         };
         let restarts = Arc::new(AtomicU64::new(0));
         let serving = Arc::new(AtomicBool::new(false));
@@ -582,8 +589,16 @@ mod tests {
         task.abort();
         let _ = task.await;
         let text = std::fs::read_to_string(&seen).unwrap();
+        let (tokens, text_rest): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|l| l.starts_with("token"));
+        // the front's token is in the process's environment, never in its arguments
+        let want = format!("token {}", crate::fleet::renders::wire::TEST_TOKEN.to_hex());
+        assert!(
+            !tokens.is_empty() && tokens.iter().all(|l| *l == want),
+            "{text}"
+        );
         let (policies, rosters): (Vec<&str>, Vec<&str>) =
-            text.lines().partition(|l| l.starts_with("policy"));
+            text_rest.into_iter().partition(|l| l.starts_with("policy"));
         assert!(rosters.len() >= 2, "{text}");
         assert!(rosters.iter().all(|l| l.contains("\"roster\"")), "{text}");
         // SCHED_IDLE is policy 5
@@ -614,6 +629,7 @@ mod tests {
             join: None,
             log: log.clone(),
             pages: pages(1),
+            front_token: None,
         };
         let serving = Arc::new(AtomicBool::new(false));
         let task = {
@@ -651,6 +667,7 @@ mod tests {
             join: None,
             log: dir.path().join("frames.log"),
             pages: pages(1),
+            front_token: None,
         };
         let serving = Arc::new(AtomicBool::new(false));
         let task = {

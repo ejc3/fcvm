@@ -2628,13 +2628,22 @@ async fn start(
         ("drivers", drivers_group),
     ];
     let frames = match (&frames_group, &store) {
-        (Some(group), Some(store)) => Some(feed::Spec {
-            exe: exe.to_path_buf(),
-            args: frames_args(args, store.dir()),
-            join: Some(group.join(None).map_err(anyhow::Error::msg)?),
-            log: logs.join("frames.log"),
-            pages: pages.clone(),
-        }),
+        (Some(group), Some(store)) => {
+            // Only the agent runs the IPv4 front that relays to a proxied listener, and only it
+            // holds the token every header there must carry.
+            anyhow::ensure!(
+                args.frames_proxied_listen.is_empty() || args.frames_front_token.is_some(),
+                "--frames-proxied-listen is the IPv4 front's listener, which only the agent runs (fcvm fleet agent --renders)"
+            );
+            Some(feed::Spec {
+                exe: exe.to_path_buf(),
+                args: frames_args(args, store.dir()),
+                join: Some(group.join(None).map_err(anyhow::Error::msg)?),
+                log: logs.join("frames.log"),
+                pages: pages.clone(),
+                front_token: args.frames_front_token,
+            })
+        }
         _ => None,
     };
     if let Some(group) = frames_group {

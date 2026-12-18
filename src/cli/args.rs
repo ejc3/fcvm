@@ -1322,6 +1322,9 @@ pub struct FleetRendersBenchArgs {
     /// (repeatable)
     #[arg(long = "frames-proxied-listen", requires = "frames_tls_file")]
     pub frames_proxied_listen: Vec<String>,
+    /// The IPv4 front's token for the proxied listeners: the agent's, never an option
+    #[arg(skip)]
+    pub frames_front_token: Option<crate::fleet::renders::wire::FrontToken>,
     #[arg(long)]
     pub frames_tls_file: Option<std::path::PathBuf>,
     /// Wait at this stage until the module is ended: the host checks' option

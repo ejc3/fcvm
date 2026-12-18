@@ -1873,9 +1873,12 @@ HTTP/1.1 connections to one host): 7 connections. A source is an IPv4 address or
 The same limits apply on both paths, to the viewer's own address. Over IPv6 a viewer connects
 straight to the socket. Over IPv4 it connects through the host's IPv4 front, which connects from
 the host's own address and begins each connection with a PROXY protocol v2 header naming the
-viewer. The socket serves the front on a listener of its own (the agent's `--publish-ip` and the
-`renders` port, `--frames-proxied-listen`): there it closes a connection from any other address,
-one without a header and one whose header names no viewer, counts each connection against the
+viewer and carrying the front's token (a TLV of type 0xE0, 32 random bytes the agent makes at its
+start and gives the frame process in its environment). The socket serves the front on a listener
+of its own (the agent's `--publish-ip` and the `renders` port, `--frames-proxied-listen`): there it
+closes a connection from any other address, one without a header, one whose header does not carry
+the token (any process on the host can connect from its address) and one whose header names no
+viewer, counts each connection against the
 total at accept, and applies the per-source limits and the rate to the address the header names
 once it is read. Its other listeners close a connection that begins with a header. The header and
 the TLS handshake share the handshake's 10 s. The front also relays at most 64 connections from
