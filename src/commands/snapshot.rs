@@ -1877,6 +1877,7 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         )?;
         validate_snapshot_name(parent).context("invalid parent snapshot name in VM state")?;
         let dir = paths::snapshot_dir().join(parent);
+        refuse_a_clone_of_a_separate_serve(vm_state.config.serve_pid, parent)?;
         // Whether the VM's memory file can be completed from the parent's is the VMM's answer,
         // which changes nothing: asked here, a VM whose memory maps a file is left running.
         if matches!(
@@ -2619,6 +2620,22 @@ fn sole_reader(pid: u32, parent: &Path) -> Result<crate::storage::consume::SoleR
         &parent.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
     )
     .with_context(|| format!("--consume-parent: {} is kept", parent.display()))
+}
+
+/// `--consume-parent` of a clone of a separate `snapshot serve` (`serve_pid`): the serve reads
+/// the parent's memory file and holds its generation lock shared for as long as it runs, so
+/// [`ensure_sole_reader`] would wait for that lock without a bound (#2723). Refused before it,
+/// and before the VM is stopped.
+fn refuse_a_clone_of_a_separate_serve(serve_pid: Option<u32>, parent: &str) -> Result<()> {
+    match serve_pid {
+        None => Ok(()),
+        Some(serve) => anyhow::bail!(
+            "--consume-parent: the VM is a clone of the separate `snapshot serve` (PID {serve}), \
+             which reads the memory file of '{parent}' for as long as it runs; nothing was given \
+             back and the VM was not stopped. {}",
+            super::common::CONSUMABLE_RESTORE
+        ),
+    }
 }
 
 /// Whether [`sole_reader`] would have its proof now. The answer waits for whoever holds the
@@ -10192,6 +10209,35 @@ mod tests {
         assert!(asked.is_err(), "asked beside another create: {asked:?}");
         drop(other);
         ensure_sole_reader(pid, &parent).await.unwrap();
+    }
+
+    /// A clone of a separate `snapshot serve` is refused with the serve's PID, and before the
+    /// create waits for the parent's generation lock, which the serve holds for its whole life
+    /// (#2723).
+    #[test]
+    fn a_clone_of_a_separate_serve_is_refused_before_the_parents_lock_is_asked_for() {
+        refuse_a_clone_of_a_separate_serve(None, "parent").unwrap();
+        let error = format!(
+            "{:#}",
+            refuse_a_clone_of_a_separate_serve(Some(4242), "parent").unwrap_err()
+        );
+        assert!(
+            error.contains("`snapshot serve` (PID 4242)") && error.contains("'parent'"),
+            "{error}"
+        );
+        assert!(error.contains("FCVM_UFFD_MODE=copy"), "{error}");
+        let code = include_str!("snapshot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let body = &code[code.find("async fn cmd_snapshot_create_and_stop(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("cmd_snapshot_create_and_stop has no `{needle}`"))
+        };
+        let refused = at("refuse_a_clone_of_a_separate_serve(vm_state.config.serve_pid");
+        assert!(refused < at("ensure_sole_reader(") && refused < at("StopOnDrop {"));
     }
 
     /// `--stop --consume-parent` asks whether the parent can be consumed before it arms the
