@@ -32,6 +32,15 @@ pub fn table_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The mark beside a disk whose reads are recorded ([`super::disk_reads`]). Its table says
+/// that every piece is missing although the disk has them all, until the guest uses each one,
+/// so what [`ensure_whole`] refuses is a recording, not an arrival.
+pub fn recording_mark_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".recorded");
+    PathBuf::from(name)
+}
+
 /// Whether `path` is where the table of a file belongs.
 pub fn is_table(path: &Path) -> bool {
     path.extension()
@@ -78,6 +87,14 @@ pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
         return Ok(());
     }
     std::fs::metadata(path).with_context(|| format!("looking for the disk {}", path.display()))?;
+    if std::fs::symlink_metadata(recording_mark_of(path)).is_ok() {
+        anyhow::bail!(
+            "the reads of the disk {} are being recorded (--record-disk-reads), so it counts as \
+             incomplete until the guest has used every piece of it; {act} once the guest has \
+             used every piece of its disks, or use a clone started without --record-disk-reads",
+            path.display()
+        )
+    }
     anyhow::bail!(
         "the disk {} is still arriving from the archive its snapshot came in; {act} once it is \
          whole",
