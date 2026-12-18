@@ -1963,7 +1963,8 @@ pub(crate) mod tests {
 
         let dir = fake.dir();
         let mut create = tokio::spawn(async move {
-            crate::commands::common::acquire_snapshot_create_generation_locks(&dir, None).await
+            crate::commands::common::acquire_snapshot_create_generation_locks(&dir, None, false)
+                .await
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(500), &mut create)
@@ -2201,6 +2202,7 @@ pub(crate) mod tests {
             let _create = crate::commands::common::acquire_snapshot_create_generation_locks(
                 &fake.host.snapshots_dir.join(TAG),
                 None,
+                false,
             )
             .await
             .unwrap();

@@ -6994,13 +6994,14 @@ pub struct SnapshotCreateGenerationLocks {
 fn snapshot_create_lock_requests(
     target_dir: &Path,
     parent_dir: Option<&Path>,
+    consume_parent: bool,
 ) -> Vec<(PathBuf, bool)> {
     let mut requests = vec![(target_dir.to_path_buf(), true)];
     if let Some(parent_dir) = parent_dir {
         // Re-creating the VM's current parent uses the target's exclusive lock for both
         // roles. Trying to flock the same inode through a second fd can self-deadlock.
         if parent_dir != target_dir {
-            requests.push((parent_dir.to_path_buf(), false));
+            requests.push((parent_dir.to_path_buf(), consume_parent));
         }
     }
     // Two creates may have inverse target/parent relationships. A single canonical order
@@ -7010,13 +7011,17 @@ fn snapshot_create_lock_requests(
 }
 
 /// Pin a snapshot create's target generation exclusively and its distinct parent generation
-/// shared. Locks are always acquired in canonical path order to prevent AB/BA deadlocks.
+/// shared, or exclusively when the create gives its memory file back (`consume_parent`). Locks are
+/// always acquired in canonical path order to prevent AB/BA deadlocks.
 pub async fn acquire_snapshot_create_generation_locks(
     target_dir: &Path,
     parent_dir: Option<&Path>,
+    consume_parent: bool,
 ) -> Result<SnapshotCreateGenerationLocks> {
     let mut files = Vec::new();
-    for (snapshot_dir, exclusive) in snapshot_create_lock_requests(target_dir, parent_dir) {
+    for (snapshot_dir, exclusive) in
+        snapshot_create_lock_requests(target_dir, parent_dir, consume_parent)
+    {
         files.push(acquire_snapshot_dir_lock(&snapshot_dir, exclusive).await?);
     }
     // After the generation locks, in the order a memory file rewrite takes them.
@@ -8860,6 +8865,9 @@ pub enum ParentMemory<'a> {
     DiffBase(&'a Path),
     /// Write a whole new file (`--full`), and read the pages the VM does not have from it.
     Source(&'a Path),
+    /// `Source`, and give it back to the store behind the save (`storage::consume`). The caller
+    /// holds the parent's generation lock exclusively and a `SoleReader` of its memory file.
+    Consumed(&'a Path),
 }
 
 /// The parent's memory file, when the snapshot is a whole new file that Firecracker completes
@@ -8896,7 +8904,7 @@ async fn whole_file_from_parent(
     let (dir, asked) = match parent {
         ParentMemory::Unused => return None,
         ParentMemory::DiffBase(dir) => (dir, false),
-        ParentMemory::Source(dir) => (dir, true),
+        ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
     };
     let memory = dir.join("memory.bin");
     let fits = std::fs::symlink_metadata(&memory)
@@ -9130,6 +9138,12 @@ pub async fn create_snapshot_core(
         why_a_difference,
     )
     .await;
+    let consumes_parent = matches!(parent_memory, ParentMemory::Consumed(_));
+    anyhow::ensure!(
+        whole_file_base.is_some() || !consumes_parent,
+        "--consume-parent: the VM's memory file cannot be completed from its parent's (the log \
+         says why); nothing was given back"
+    );
     if let Some(base) = &whole_file_base {
         info!(
             snapshot = %snapshot_config.name,
@@ -9185,7 +9199,17 @@ pub async fn create_snapshot_core(
     // Check available disk space before attempting snapshot.
     // Failing ENOSPC mid-snapshot corrupts the VM (Firecracker can't resume properly).
     {
-        let required_bytes = snapshot_space_required(snapshot_config.metadata.memory_mib, has_base);
+        let required_bytes = match &whole_file_base {
+            Some(parent) if consumes_parent => {
+                let parent = parent.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::storage::consume::space_required(&parent, memory_bytes)
+                })
+                .await
+                .context("reading the extents of the parent's memory file")?
+            }
+            _ => snapshot_space_required(snapshot_config.metadata.memory_mib, has_base),
+        };
         if let Some(available_bytes) = snapshot_space_available(space_dir, required_bytes).await {
             if available_bytes < required_bytes {
                 return Err(SnapshotSpaceShortfall {
@@ -9480,8 +9504,36 @@ pub async fn create_snapshot_core(
                     base_mem_file_path: base.map(|base| base.display().to_string()),
                 })
             };
-            let saved = match save(whole_file_base.as_ref()).await {
-                Err(error) if whole_file_base.is_some() && refused_the_parents_memory(&error) => {
+            let consume = match &whole_file_base {
+                Some(base) if consumes_parent => Some(
+                    crate::storage::consume::ConsumeParent::start(base.clone(), &temp_memory_path),
+                ),
+                _ => None,
+            };
+            let saved = match consume.transpose() {
+                Err(error) => Err(error),
+                Ok(Some(consume)) => {
+                    let saved = save(whole_file_base.as_ref()).await;
+                    let succeeded = saved.is_ok();
+                    if let Err(error) =
+                        tokio::task::spawn_blocking(move || consume.finish(succeeded))
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .and_then(|done| done)
+                    {
+                        warn!(snapshot = %snapshot_config.name, error = %format!("{error:#}"),
+                            "could not give all of the parent's memory file back");
+                    }
+                    saved
+                }
+                Ok(None) => save(whole_file_base.as_ref()).await,
+            };
+            let saved = match saved {
+                Err(error)
+                    if whole_file_base.is_some()
+                        && !consumes_parent
+                        && refused_the_parents_memory(&error) =>
+                {
                     warn!(snapshot = %snapshot_config.name, error = %format!("{error:#}"),
                         "saving the VM's memory without its parent's file");
                     save(None).await
@@ -12139,11 +12191,11 @@ mod tests {
         let parent = Path::new("/snapshots/a-parent");
         let target = Path::new("/snapshots/z-target");
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(parent)),
+            snapshot_create_lock_requests(target, Some(parent), false),
             vec![(parent.to_path_buf(), false), (target.to_path_buf(), true)]
         );
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(target)),
+            snapshot_create_lock_requests(target, Some(target), true),
             vec![(target.to_path_buf(), true)]
         );
     }
@@ -12153,7 +12205,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let parent = tmp.path().join("a-parent");
         let target = tmp.path().join("z-target");
-        let locks = acquire_snapshot_create_generation_locks(&target, Some(&parent))
+        let locks = acquire_snapshot_create_generation_locks(&target, Some(&parent), false)
             .await
             .unwrap();
 
@@ -12183,7 +12235,7 @@ mod tests {
         // attempting a second flock on the same inode.
         let self_parent = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            acquire_snapshot_create_generation_locks(&target, Some(&target)),
+            acquire_snapshot_create_generation_locks(&target, Some(&target), false),
         )
         .await
         .expect("target==parent lock acquisition self-deadlocked")

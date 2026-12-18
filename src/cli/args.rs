@@ -2294,6 +2294,24 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with_all = ["disk_only", "gpu_warm"])]
     pub stop: bool,
 
+    /// Give the memory file of the VM's parent snapshot back to the store while the new one is
+    /// written, so that the store never holds both. For a store without room for two memory
+    /// files of a large VM.
+    ///
+    /// The price: a save that fails half way costs the parent too. It cannot be restored any more
+    /// from the moment the first part of it is given back, also when the create then fails or is
+    /// killed, and every command that would restore it says so. Use it for a parent you can get
+    /// again, and delete the parent afterwards. The save asks for less free space: the memory less
+    /// what the parent gives back, and 8 GiB.
+    ///
+    /// Only with `--full` and `--stop`: the new snapshot then holds every page itself, and the VM
+    /// never asks its memory server for another one. The create refuses, and gives nothing back,
+    /// when another clone or a memory server reads the parent's memory file, when a separate
+    /// `snapshot serve` serves the VM, and where the memory file cannot be completed from the
+    /// parent's. It waits for an export of the parent.
+    #[arg(long, requires_all = ["full", "stop"], conflicts_with_all = ["disk_only", "gpu_warm", "memory_dir"])]
+    pub consume_parent: bool,
+
     /// How long to wait, in seconds, for the restore of a VM that was restored from a
     /// snapshot to be acknowledged, before refusing to snapshot it. The default refuses at
     /// once.

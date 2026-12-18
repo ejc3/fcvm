@@ -1718,6 +1718,13 @@ the parent's data in memory, and room for a whole file. A confined VM, one with 
 memory maps a file, and one whose Firecracker does not name `save-base` are saved without the parent's file:
 `whole_file_from_parent`, `src/commands/common.rs`.
 
+The store then holds two whole memory files until the parent is deleted. `--consume-parent` (with `--full --stop`)
+gives the parent's back while the new one is written: Firecracker puts each 4 MiB piece together before it writes any
+of it, so data in a chunk of the new file says that the save no longer reads that chunk of the parent's, and fcvm
+punches it. A save that fails half way costs the parent, so its memory file is renamed to `memory.consumed` before the
+first byte goes, and a restore of it is refused. It needs a parent that nothing but the VM reads:
+`src/storage/consume.rs`.
+
 The two ways to write a diff:
 
 - **In place.** Before the pause, fcvm clones the parent's `memory.bin` into the new snapshot with FICLONE

@@ -1649,11 +1649,35 @@ async fn load_snapshot_create_target(
 pub(crate) fn open_snapshot_working_set(
     snapshot_dir: &Path,
 ) -> Result<(crate::uffd::WorkingSetStore, u64)> {
+    open_working_set_with(snapshot_dir, crate::uffd::WorkingSetStore::open)
+}
+
+/// [`open_snapshot_working_set`] of a snapshot whose generation lock the caller holds
+/// exclusively.
+fn open_held_snapshot_working_set(
+    snapshot_dir: &Path,
+) -> Result<(crate::uffd::WorkingSetStore, u64)> {
+    open_working_set_with(
+        snapshot_dir,
+        crate::uffd::WorkingSetStore::open_held_generation,
+    )
+}
+
+fn open_working_set_with(
+    snapshot_dir: &Path,
+    open: impl FnOnce(
+        &Path,
+        u64,
+        &Path,
+        &Path,
+        &crate::uffd::WorkingSetKey,
+    ) -> Result<crate::uffd::WorkingSetStore>,
+) -> Result<(crate::uffd::WorkingSetStore, u64)> {
     let memory = snapshot_dir.join("memory.bin");
     let mem_len = std::fs::metadata(&memory)
         .with_context(|| format!("reading the size of {}", memory.display()))?
         .len();
-    let store = crate::uffd::WorkingSetStore::open(
+    let store = open(
         &memory,
         mem_len,
         &snapshot_dir.join("config.json"),
@@ -1844,6 +1868,18 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         Duration::from_secs(args.await_restore),
     )
     .await?;
+    // The same for a parent that cannot be consumed: the VM is left running. The create asks
+    // again once it holds the parent's generation lock.
+    let mut consumed_parent = None;
+    if args.consume_parent {
+        let parent = vm_state.config.snapshot_name.as_deref().context(
+            "--consume-parent: the VM has no parent snapshot (a create that fails forgets it)",
+        )?;
+        validate_snapshot_name(parent).context("invalid parent snapshot name in VM state")?;
+        let dir = paths::snapshot_dir().join(parent);
+        ensure_sole_reader(pid, &dir).await?;
+        consumed_parent = Some((parent.to_string(), dir));
+    }
     // From here the VM may be paused, so it is stopped on every way out, a panic included
     // (a print to a closed stdout panics while the source is still paused).
     let guard = StopOnDrop {
@@ -1853,6 +1889,17 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
     let mut args = args;
     args.expect_vm_id = Some(vm_state.vm_id.clone());
     let created = cmd_snapshot_create(args).await;
+    let created = match &consumed_parent {
+        Some((name, dir)) if crate::storage::consume::ensure_not_consumed(name, dir).is_err() => {
+            created.with_context(|| {
+                format!(
+                    "--consume-parent: the snapshot was not made, and its parent '{name}' cannot be \
+                     restored either, because part of its memory was given back"
+                )
+            })
+        }
+        _ => created,
+    };
     let mut guard = guard;
     guard.armed = false;
     drop(guard);
@@ -2065,6 +2112,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         let generation_locks = super::common::acquire_snapshot_create_generation_locks(
             &snapshot_dir,
             expected_parent_dir.as_deref(),
+            args.consume_parent,
         )
         .await?;
         failpoint::hit_async("snapshot.create.locked").await;
@@ -2122,6 +2170,26 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             }),
             vsock_socket_path,
         );
+    };
+
+    // --consume-parent: nothing but this VM reads the parent's memory file, and with its
+    // generation lock held exclusively nothing else can begin to. What the new snapshot
+    // inherits is read now, because it is bound to the file as it is.
+    let (_sole_reader, consumed_set) = if args.consume_parent {
+        let parent = parent_dir
+            .as_deref()
+            .filter(|parent| *parent != snapshot_dir.as_path())
+            .context("--consume-parent: the VM has no parent snapshot of another name")?;
+        let pid = vm_state
+            .pid
+            .context("the VM's state names no fcvm process")?;
+        let sole = sole_reader(pid, parent)?;
+        let set = args
+            .inherit_working_set
+            .then(|| open_held_snapshot_working_set(parent));
+        (Some(sole), set)
+    } else {
+        (None, None)
     };
 
     // The parent generation's write set, read now, while this create pins that generation:
@@ -2383,7 +2451,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 );
                 None
             }
-            Some(parent) => match open_snapshot_working_set(parent) {
+            Some(parent) => match consumed_set.unwrap_or_else(|| open_snapshot_working_set(parent))
+            {
                 Ok(store) => Some(store),
                 Err(error) => {
                     warn!(
@@ -2525,6 +2594,23 @@ fn fc_agent_vsock(vsock_socket_path: &Option<PathBuf>) -> Result<&Path> {
         .context("a raw VM runs no fc-agent")
 }
 
+/// `--consume-parent`: proof that only the VM of the fcvm process `pid` reads the memory file of
+/// the snapshot in `parent`. The caller holds its generation lock exclusively.
+fn sole_reader(pid: u32, parent: &Path) -> Result<crate::storage::consume::SoleReader> {
+    crate::storage::consume::SoleReader::of(
+        pid,
+        &parent.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
+    )
+    .with_context(|| format!("--consume-parent: {} is kept", parent.display()))
+}
+
+/// Whether [`sole_reader`] would have its proof now. The answer waits for whoever holds the
+/// parent's generation lock, because two creates may ask for one parent at the same time.
+async fn ensure_sole_reader(pid: u32, parent: &Path) -> Result<()> {
+    let _generation = super::common::acquire_snapshot_dir_lock(parent, true).await?;
+    sole_reader(pid, parent).map(drop)
+}
+
 /// What a create does with the memory file of the VM's parent snapshot: a memory file in
 /// `--memory-dir` has no parent file to share, and `--full` asks for a file of its own.
 fn parent_memory<'a>(
@@ -2533,6 +2619,7 @@ fn parent_memory<'a>(
 ) -> super::common::ParentMemory<'a> {
     use super::common::ParentMemory;
     match parent {
+        Some(parent) if args.consume_parent => ParentMemory::Consumed(parent),
         Some(parent) if args.memory_dir.is_none() && args.full => ParentMemory::Source(parent),
         Some(parent) if args.memory_dir.is_none() => ParentMemory::DiffBase(parent),
         _ => ParentMemory::Unused,
@@ -10068,6 +10155,28 @@ mod tests {
         );
     }
 
+    /// Two creates that ask to consume one parent ask one after the other: the first one's
+    /// question takes the lock its VM reads the parent under away for a moment.
+    #[tokio::test]
+    async fn a_create_asks_for_a_parent_only_while_no_other_does() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("memory.bin"), b"memory").unwrap();
+        let reader = std::fs::File::open(parent.join("memory.bin")).unwrap();
+        reader.try_lock_shared().unwrap();
+        let pid = std::process::id();
+        let other = crate::commands::common::acquire_snapshot_dir_lock(&parent, true)
+            .await
+            .unwrap();
+        let asked =
+            tokio::time::timeout(Duration::from_millis(500), ensure_sole_reader(pid, &parent))
+                .await;
+        assert!(asked.is_err(), "asked beside another create: {asked:?}");
+        drop(other);
+        ensure_sole_reader(pid, &parent).await.unwrap();
+    }
+
     /// A warm GPU snapshot that was published while the source did not get its GPUs
     /// back is still recorded as the VM's diff parent before the failure is returned:
     /// the VMM reset its dirty pages against it, so a later diff over the older parent
@@ -10947,6 +11056,7 @@ mod tests {
             inherit_working_set: false,
             no_probe: false,
             full: false,
+            consume_parent: false,
             gpu_warm: false,
             stop: false,
             expect_vm_id: None,
