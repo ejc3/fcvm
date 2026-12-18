@@ -2430,9 +2430,10 @@ impl StateManager {
 
     /// Load VM state by name
     ///
-    /// A state whose owner is not live does not count when one proven live has the name: a
-    /// claim removes the dead holder its name entry names, but a dead state written before
-    /// the name index existed has no entry and stays until the next sweep.
+    /// A state whose owner is proven dead is no VM: an fcvm killed without teardown leaves
+    /// its state until the next claim of the name or the next sweep, and a caller that took
+    /// it would talk to a socket nobody listens on. A state without a recorded start time
+    /// proves nothing, so it counts, but not beside one proven live.
     pub async fn load_state_by_name(&self, name: &str) -> Result<VmState> {
         let vms = self.list_vms().await?;
         let mut matches: Vec<_> = vms
@@ -2442,10 +2443,16 @@ impl StateManager {
         // Live here means proven live: a recorded start time that matches, which every
         // claimed state has. A PID alone may be anyone's.
         let proven_live = |vm: &VmState| vm.pid_start_time.is_some() && owner_is_live(vm);
+        let found = matches.len();
+        matches.retain(|vm| vm.pid_start_time.is_none() || owner_is_live(vm));
         if matches.len() > 1 && matches.iter().filter(|vm| proven_live(vm)).count() == 1 {
             matches.retain(proven_live);
         }
         match matches.len() {
+            0 if found > 0 => anyhow::bail!(
+                "VM not found: {} (the fcvm process that had the name is gone)",
+                name
+            ),
             0 => anyhow::bail!("VM not found: {}", name),
             1 => Ok(matches.into_iter().next().unwrap()),
             n => {
