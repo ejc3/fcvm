@@ -584,6 +584,8 @@ async fn dump_port_silence_forensics(pid: u32, ip: &str, port: u16) {
         "host-curl-timing",
         &[
             "curl",
+            "--noproxy",
+            "*",
             "-sS",
             "-o",
             "/dev/null",
@@ -761,6 +763,8 @@ async fn dump_port_silence_forensics(pid: u32, ip: &str, port: u16) {
                     "nsenter",
                     ns.as_str(),
                     "curl",
+                    "--noproxy",
+                    "*",
                     "-sS",
                     "-o",
                     "/dev/null",
@@ -850,6 +854,8 @@ async fn dump_port_silence_forensics(pid: u32, ip: &str, port: u16) {
                     "nsenter",
                     ns.as_str(),
                     "curl",
+                    "--noproxy",
+                    "*",
                     "-sS",
                     "-o",
                     "/dev/null",
@@ -946,16 +952,10 @@ async fn kill_companion_and_check_attribution(
     log_path: &std::path::Path,
 ) -> Result<()> {
     let mut targets = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{pid}/task"))?.flatten() {
-        let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        for c in children
-            .split_whitespace()
-            .filter_map(|c| c.parse::<u32>().ok())
-        {
-            let comm = std::fs::read_to_string(format!("/proc/{c}/comm")).unwrap_or_default();
-            if comm.trim().starts_with(companion.comm()) {
-                targets.push(c);
-            }
+    for c in common::children_of(pid) {
+        let comm = std::fs::read_to_string(format!("/proc/{c}/comm")).unwrap_or_default();
+        if comm.trim().starts_with(companion.comm()) {
+            targets.push(c);
         }
     }
     ensure!(

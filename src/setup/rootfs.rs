@@ -2,6 +2,9 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tokio::process::Command;
@@ -42,6 +45,9 @@ pub struct Plan {
     /// `[confine]`: whether this host requires every VMM to be confined (`crate::confine`).
     #[serde(default)]
     pub confine: crate::confine::ConfineConfig,
+    /// `[guest]`: a kernel and root disk made elsewhere, in place of setup's own.
+    #[serde(default)]
+    pub guest: super::guest_files::GuestFiles,
     pub base: BaseConfig,
     pub packages: PackagesConfig,
     pub services: ServicesConfig,
@@ -664,6 +670,20 @@ mount --bind /proc /newroot/proc
 mount --bind /sys /newroot/sys
 mount --bind /dev /newroot/dev
 
+# btrfs-convert keeps the ext4 filesystem it converted as a file in the subvolume
+# ext2_saved, so that the conversion can be undone. Nothing reads it. It goes before the
+# packages are installed, so that they can use the space it held. Blocks that nothing uses
+# again keep their old bytes in the image file, because setup does not trim the disk.
+if [ -d /newroot/ext2_saved ]; then
+    echo "FCVM Layer 2 Setup: Deleting the ext4 filesystem that btrfs-convert saved..."
+    if ! chroot /newroot btrfs subvolume delete --commit-after /ext2_saved || \
+        ! chroot /newroot btrfs subvolume sync /; then
+        echo "FCVM_SETUP_FAILED: ext2_saved was not deleted"
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+        echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f
+    fi
+fi
+
 # Install packages using chroot
 echo "FCVM Layer 2 Setup: Installing packages..."
 chroot /newroot /bin/bash /tmp/install-packages.sh
@@ -1004,6 +1024,38 @@ pub fn build_config_path_beside(exe: &Path) -> Option<PathBuf> {
     Some(exe.parent()?.join("build-config").join(CONFIG_FILE))
 }
 
+/// The file `make build` writes for the binary at `exe`, naming the checkout it built from.
+/// The binary holds no such path: with one compiled in, the same source built in two
+/// directories gave two different binaries.
+pub fn build_checkout_path_beside(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join("build-config").join("checkout"))
+}
+
+/// Record at `record` the checkout that holds `cwd`, or remove the record when none does.
+pub(super) fn record_checkout(record: &Path, cwd: &Path) -> Result<()> {
+    let Some(checkout) = super::kernel::checkout_above(cwd) else {
+        return match std::fs::remove_file(record) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", record.display()))
+            }
+            _ => Ok(()),
+        };
+    };
+    let dir = record.parent().context("the record has no directory")?;
+    // Renamed into place: a running fcvm reads the old record or the new one, never half.
+    let mut staged = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("creating a file in {}", dir.display()))?;
+    staged.write_all(checkout.as_os_str().as_bytes())?;
+    // A temporary file is 0600, and `sudo fcvm` and other users read the config beside it.
+    staged
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    staged
+        .persist(record)
+        .with_context(|| format!("writing {}", record.display()))?;
+    Ok(())
+}
+
 pub fn generate_config(force: bool, build_local: bool) -> Result<PathBuf> {
     let user_path = fcvm_config_dir()?.join(CONFIG_FILE);
     if build_local {
@@ -1011,7 +1063,11 @@ pub fn generate_config(force: bool, build_local: bool) -> Result<PathBuf> {
         let path = build_config_path_beside(&exe).context("this binary has no directory")?;
         // A build must never turn a host's required confinement off, and the binary now
         // reads this file instead of the user-wide one.
-        write_config(&path, Some(&user_path), force)
+        let written = write_config(&path, Some(&user_path), force)?;
+        let record = build_checkout_path_beside(&exe).context("this binary has no directory")?;
+        let cwd = std::env::current_dir().context("finding the current directory")?;
+        record_checkout(&record, &cwd)?;
+        Ok(written)
     } else {
         write_config(&user_path, None, force)
     }
@@ -1065,7 +1121,6 @@ fn write_config(config_path: &Path, also_keep_from: Option<&Path>, force: bool) 
 /// 5. System config (/etc/fcvm/rootfs-config.toml)
 /// 6. Next to binary (development)
 ///    6b. Current working directory (for test runners like nextest)
-///    6c. CARGO_MANIFEST_DIR (debug builds only)
 /// 7. ERROR (no embedded fallback)
 pub fn find_config_file(explicit_path: Option<&str>) -> Result<PathBuf> {
     find_config_file_with(explicit_path, std::env::var_os("FCVM_CONFIG_DIR"))
@@ -1199,16 +1254,6 @@ fn find_config_file_for(
         }
     }
 
-    // 5c. Check CARGO_MANIFEST_DIR for development builds (debug only)
-    // In release builds (cargo install), this path would be stale and misleading
-    #[cfg(debug_assertions)]
-    {
-        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CONFIG_FILE);
-        if manifest_path.exists() {
-            return Ok(manifest_path);
-        }
-    }
-
     // 6. Error with helpful message
     bail!(
         "No rootfs config found.\n\n\
@@ -1226,10 +1271,73 @@ fn find_config_file_for(
     );
 }
 
+/// Cached parsed rootfs config keyed by file identity so repeated `load_config`
+/// calls within one process avoid re-reading, hashing, and TOML-parsing an
+/// unchanged file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfigFileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ConfigFileStamp {
+    fn from_metadata(path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedConfig {
+    stamp: ConfigFileStamp,
+    parsed: (Plan, String, String),
+}
+
+static CONFIG_CACHE: std::sync::Mutex<Vec<CachedConfig>> = std::sync::Mutex::new(Vec::new());
+
 /// Load and parse the config file
 pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)> {
+    load_config_with_cache(explicit_path, &CONFIG_CACHE, || {})
+}
+
+fn load_config_with_cache(
+    explicit_path: Option<&str>,
+    cache: &std::sync::Mutex<Vec<CachedConfig>>,
+    on_parse: impl FnOnce(),
+) -> Result<(Plan, String, String)> {
     let config_path = find_config_file(explicit_path)?;
-    let config_content = std::fs::read_to_string(&config_path)
+    if let Ok(meta) = std::fs::metadata(&config_path) {
+        let stamp = ConfigFileStamp::from_metadata(config_path.clone(), &meta);
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.iter().find(|entry| entry.stamp == stamp) {
+            return Ok(cached.parsed.clone());
+        }
+    }
+    on_parse();
+    let mut file = std::fs::File::open(&config_path)
+        .with_context(|| format!("reading config file: {}", config_path.display()))?;
+    let stamp = file
+        .metadata()
+        .ok()
+        .map(|meta| ConfigFileStamp::from_metadata(config_path.clone(), &meta));
+    let mut config_content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut config_content)
         .with_context(|| format!("reading config file: {}", config_path.display()))?;
 
     // Compute SHA256 of config content (first 12 chars for image naming)
@@ -1261,7 +1369,30 @@ pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)
         "loaded rootfs config"
     );
 
-    Ok((config, config_sha, config_sha_short))
+    let parsed = (config, config_sha, config_sha_short);
+    if let Some(stamp) = stamp {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|entry| entry.stamp.path == stamp.path)
+        {
+            *existing = CachedConfig {
+                stamp,
+                parsed: parsed.clone(),
+            };
+        } else {
+            if guard.len() >= 16 {
+                guard.remove(0);
+            }
+            guard.push(CachedConfig {
+                stamp,
+                parsed: parsed.clone(),
+            });
+        }
+    }
+    Ok(parsed)
 }
 
 /// Resolve the Firecracker binary for the rootfs setup VM.
@@ -1587,6 +1718,14 @@ pub fn compute_sha256(data: &[u8]) -> String {
 pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Result<PathBuf> {
     let (plan, _plan_sha_full, _plan_sha_short) = load_plan()?;
 
+    if let Some(given) = &plan.guest.rootfs {
+        anyhow::ensure!(
+            rootfs_type != Some("btrfs"),
+            "[guest] rootfs is an ext4 disk, and this kernel profile boots a btrfs one"
+        );
+        return super::guest_files::in_store(given, paths::rootfs_dir(), "given-", ".raw").await;
+    }
+
     // Generate all scripts and compute hash of the complete init script
     let setup_script = generate_setup_script(&plan);
     let install_script = generate_install_script();
@@ -1686,10 +1825,11 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
             .context("rewriting the Layer 2 rootfs")
             .and_then(|done| done.context("syncing the Layer 2 rootfs"));
             match rewrite {
-                Ok(Some((before, after))) => {
+                Ok(Some(rewrite)) => {
                     info!(
-                        extents_before = before,
-                        extents_after = after,
+                        extents_before = rewrite.before,
+                        extents_after = rewrite.after,
+                        uncompressed = rewrite.uncompressed,
                         "rewrote the Layer 2 rootfs in few extents"
                     );
                     temp_rootfs.publish(&rootfs_path, "rootfs").await
@@ -3293,6 +3433,7 @@ async fn boot_vm_for_setup(
                 true,
                 false,
                 crate::commands::common::firecracker_drive_queue(&firecracker_bin),
+                crate::commands::common::firecracker_takes_discard(&firecracker_bin),
             ),
         )
         .await?;
@@ -4363,9 +4504,9 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
-        "1e71936faf981e61f78c0718ff7565143475b775",
+        "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
 
     /// The fork commits whose arm64 snapshot load writes the complement of the saved bits to
@@ -4377,10 +4518,46 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
-        "1e71936faf981e61f78c0718ff7565143475b775",
+        "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
+
+    /// The fork commits whose arm64 snapshot holds the input line of every SPI
+    /// (`KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO`, `gic::gicv3::regs::level_info`, ejc3/firecracker),
+    /// one for each branch an arm64 profile builds. Without it a level-triggered interrupt
+    /// asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
+    const SAVES_SPI_LINES_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs and nested profiles.
+        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
+        // gpu.arm64: the same commit cherry-picked onto the gpu chain.
+        "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
+    ];
+
+    /// No device of fcvm's guests raises a level-triggered interrupt today, so a pin that
+    /// moves to a commit without the SPI lines fails no VM test.
+    #[test]
+    fn every_arm64_firecracker_pin_saves_the_spi_lines() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let global = &plan.firecracker.as_ref().unwrap().commit;
+        let mut checked = 0;
+        for (name, arches) in &plan.kernel_profiles {
+            let Some(profile) = arches.get("arm64") else {
+                continue;
+            };
+            // A profile that names no fork of its own runs the [firecracker] build.
+            let commit = profile.firecracker_commit.as_ref().unwrap_or(global);
+            checked += 1;
+            assert!(
+                SAVES_SPI_LINES_COMMITS.contains(&commit.as_str()),
+                "{name}.arm64 pins Firecracker {commit}, which is not known to save the SPIs' \
+                 input lines in a snapshot. Add it to SAVES_SPI_LINES_COMMITS once `git \
+                 merge-base --is-ancestor <a listed commit of its branch> {commit}` succeeds in \
+                 the fork, or the fix has been cherry-picked onto it"
+            );
+        }
+        assert!(checked > 3, "only {checked} arm64 profiles were checked");
+    }
 
     /// A pin that moves to a commit without that fix brings #2172 back, and only a test that
     /// reads KVM's own state as root would say so.
@@ -4886,5 +5063,68 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             amd64.firecracker_branch.as_deref(),
             Some(global.branch.as_str())
         );
+    }
+
+    /// Repeated `load_config` calls for an unchanged file reuse the parsed `Plan`
+    /// instead of re-reading, hashing, and TOML-parsing on every call, and
+    /// immediately reload when the file is modified or atomically replaced.
+    ///
+    /// Uses a test-local cache and counter so concurrent library tests running in
+    /// the same process cannot perturb the assertions, and also checks that two
+    /// distinct config paths coexist in the cache without evicting each other.
+    #[test]
+    fn load_config_caches_unchanged_file_and_invalidates_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rootfs-config.toml");
+        let other_path = dir.path().join("other-config.toml");
+        std::fs::write(&path, EMBEDDED_CONFIG).unwrap();
+        std::fs::write(&other_path, EMBEDDED_CONFIG).unwrap();
+        let path_str = path.to_str().unwrap();
+        let other_str = other_path.to_str().unwrap();
+
+        let cache = std::sync::Mutex::new(Vec::new());
+        let parses = std::sync::atomic::AtomicUsize::new(0);
+        let bump = || {
+            parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+
+        let (plan1, sha1, short1) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "first load must parse"
+        );
+
+        // Interleaving another config path must not evict the first path's entry.
+        let _ = load_config_with_cache(Some(other_str), &cache, bump).unwrap();
+        assert_eq!(parses.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        let (plan2, sha2, short2) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "second load of unchanged config must hit cache even after loading another path"
+        );
+        assert_eq!(sha1, sha2);
+        assert_eq!(short1, short2);
+        assert_eq!(plan1.paths.data_dir, plan2.paths.data_dir);
+
+        // Atomic replacement with updated content must invalidate the cache.
+        let tmp = dir.path().join("rootfs-config.toml.new");
+        let updated = format!("{EMBEDDED_CONFIG}\n# updated-marker\n");
+        std::fs::write(&tmp, &updated).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let (_plan3, sha3, _short3) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "atomic replacement must invalidate cache and re-parse"
+        );
+        assert_ne!(sha1, sha3);
+
+        // Smoke-check the public `load_config` entry point on the updated file.
+        let (_pub_plan, pub_sha, _) = load_config(Some(path_str)).unwrap();
+        assert_eq!(pub_sha, sha3);
     }
 }

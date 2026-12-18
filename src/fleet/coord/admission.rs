@@ -3,9 +3,11 @@
 //!
 //! - [`Seats`]: at most `--direct-capacity` viewers hold a seat (direct and aggregated
 //!   streams). A seat is kept while its connection is open and for [`SEAT_GRACE`] after it
-//!   closes, for a page that reconnects with its ticket. A viewer that arrives with every
-//!   seat held, or whose client already holds [`SEATS_PER_CLIENT`], is late: broadcast
-//!   only, for the whole connection.
+//!   closes or its page is hidden, for a page that comes back with its ticket. A viewer that
+//!   arrives with every seat held, or whose client already holds its share
+//!   ([`Seats::share`]), is late: broadcast only.
+//! - [`Place`]: one connection's admission as it changes: given back while its page is hidden,
+//!   moved to another tab of the same browser when that tab asks (`take_seat`), and taken again.
 //! - With Turnstile on, a connection that has not passed it is [`Admitted::Unverified`]: the
 //!   broadcast only, and no seat until it verifies. A seat ticket the coordinator still holds
 //!   counts as verified: it was given to a connection that had passed.
@@ -16,20 +18,22 @@
 //!   playback key pair.
 
 use anyhow::{bail, Context, Result};
+use fleet_core::protocol::ServerMsg;
 use ring::signature::{EcdsaKeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// How long a closed connection's seat waits for the page to come back with its ticket.
 pub const SEAT_GRACE: Duration = Duration::from_secs(60);
-/// Seats one client key (`live::client_key`) may hold when seats are limited. Without it one
-/// client could take all `--direct-capacity` seats (500, the wall's measured capacity) by
-/// opening that many connections and leave every later viewer on the broadcast. A page holds
-/// one seat; two lets a second device or tab of the same household or office be seated, and
-/// a reconnect with its ticket takes its own seat back without counting again. A client past
-/// it watches the broadcast, which shows the same picture.
-pub const SEATS_PER_CLIENT: usize = 2;
+/// One client key (`live::client_key`) may hold this fraction of the seats (1/10), so 50 of the
+/// default 500: an office or a carrier's address is many people, and it still takes ten
+/// addresses to fill the fleet. Each seat streams once from every tile, so 50 are 50 of the 500
+/// viewers a tile was measured to serve (fleet/renderer/README.md, "Viewers per renderer").
+pub const SHARE_DIVISOR: usize = 10;
+/// The least a client's share may be, for a fleet with few seats.
+pub const MIN_SHARE: usize = 2;
 /// How long a direct token lasts, and how often a seated connection gets a new one.
 pub const DIRECT_TOKEN_SECS: u64 = 600;
 pub const DIRECT_REFRESH: Duration = Duration::from_secs(300);
@@ -194,11 +198,10 @@ pub(super) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 pub enum Admitted {
     /// A seat: direct streams, and the broadcast if the viewer switches to it.
     Seat { ticket: String },
-    /// Every seat was held when it arrived: the broadcast only.
+    /// Every seat was held, or its client held its share: the broadcast only.
     Late,
-    /// Its client already held [`SEATS_PER_CLIENT`] seats when it arrived: the broadcast only,
-    /// like a late viewer, but a free seat elsewhere is no reason to reload.
-    ClientFull,
+    /// Another tab of the same browser took its seat (`take_seat`): the broadcast only.
+    Moved,
     /// Turnstile is on and the connection has not passed it: the broadcast only, until it
     /// verifies and is admitted again.
     Unverified,
@@ -211,20 +214,90 @@ impl Admitted {
     }
 }
 
+/// Who asks for a seat.
+#[derive(Debug, Clone, Copy)]
+pub struct Who<'a> {
+    /// The client key its share is counted by.
+    pub client: &'a str,
+    /// The random id the page keeps in its browser's own storage, the same in every tab. It
+    /// alone says that two tabs are one person's: an address does not.
+    pub browser: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for Who<'a> {
+    fn from(client: &'a str) -> Self {
+        Who {
+            client,
+            browser: None,
+        }
+    }
+}
+
+/// `id` when it can be a browser's id (a UUID as the page makes it, or any 16 to 64 letters,
+/// digits and dashes). Anything else is no id: a short one could be guessed.
+pub fn browser_id(id: Option<String>) -> Option<String> {
+    id.filter(|b| {
+        (16..=64).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    })
+}
+
 struct Seat {
     /// Open connections holding it (a page has one; two with the same ticket share it).
     open: usize,
     /// The client key it was given to.
     client: String,
-    /// When the last connection closed.
+    /// The browser it was given to.
+    browser: Option<String>,
+    since: Instant,
+    /// When the last connection closed or its page was hidden.
     closed_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Held {
+    seats: HashMap<String, Seat>,
+    /// Per browser with an open connection: rung when a seat of that browser is given back or
+    /// moved, so its other tabs look at once.
+    bells: HashMap<String, watch::Sender<()>>,
+}
+
+impl Held {
+    fn ring(&self, browser: Option<&str>) {
+        if let Some(b) = browser.and_then(|b| self.bells.get(b)) {
+            b.send_replace(());
+        }
+    }
+
+    /// The ticket of a seat of `browser` that no open, visible page holds.
+    fn own_idle(&self, browser: Option<&str>) -> Option<String> {
+        let browser = browser?;
+        self.seats
+            .iter()
+            .find(|(_, s)| s.open == 0 && s.browser.as_deref() == Some(browser))
+            .map(|(t, _)| t.clone())
+    }
+
+    fn seat(&mut self, who: Who, now: Instant) -> Admitted {
+        let ticket = uuid::Uuid::new_v4().simple().to_string();
+        self.seats.insert(
+            ticket.clone(),
+            Seat {
+                open: 1,
+                client: who.client.to_string(),
+                browser: who.browser.map(str::to_string),
+                since: now,
+                closed_at: None,
+            },
+        );
+        Admitted::Seat { ticket }
+    }
 }
 
 /// The seats. `capacity` `None` seats everyone.
 pub struct Seats {
     capacity: Option<usize>,
     grace: Duration,
-    held: Mutex<HashMap<String, Seat>>,
+    held: Mutex<Held>,
 }
 
 impl Seats {
@@ -241,56 +314,63 @@ impl Seats {
         self
     }
 
-    fn expire(&self, held: &mut HashMap<String, Seat>, now: Instant) {
-        held.retain(|_, s| {
+    /// The held seats, those past their grace gone.
+    fn held_now(&self, now: Instant) -> std::sync::MutexGuard<'_, Held> {
+        let mut held = self.held.lock().unwrap();
+        held.seats.retain(|_, s| {
             s.open > 0
                 || s.closed_at
                     .is_none_or(|c| now.duration_since(c) < self.grace)
         });
+        held
     }
 
-    /// Admit a new connection from `client` (its client key). A ticket the page kept from a
-    /// seat it still holds (open, or closed within the grace) gets that seat back; otherwise a
-    /// free seat, unless seats are limited and `client` already holds [`SEATS_PER_CLIENT`];
+    /// The seats one client may hold; `None` when everyone is seated.
+    pub fn share(&self) -> Option<usize> {
+        self.capacity.map(|c| (c / SHARE_DIVISOR).max(MIN_SHARE))
+    }
+
+    fn client_full(&self, held: &Held, client: &str) -> bool {
+        self.share()
+            .is_some_and(|n| held.seats.values().filter(|s| s.client == client).count() >= n)
+    }
+
+    fn room(&self, held: &Held, client: &str) -> bool {
+        self.capacity.is_none_or(|c| held.seats.len() < c) && !self.client_full(held, client)
+    }
+
+    fn admit_new(&self, held: &mut Held, who: Who, now: Instant) -> Admitted {
+        if self.room(held, who.client) {
+            return held.seat(who, now);
+        }
+        // Nobody watches it: the tab that held it is hidden or closed.
+        if let Some(t) = held.own_idle(who.browser) {
+            held.seats.remove(&t);
+            held.ring(who.browser);
+            return held.seat(who, now);
+        }
+        Admitted::Late
+    }
+
+    /// Admit a new connection. A ticket the page kept from a seat it still holds (open, or given
+    /// back within the grace) gets that seat back; otherwise a free seat, unless the client
+    /// already holds its share; otherwise a seat of the same browser that no visible page holds;
     /// else late.
-    pub fn admit(&self, ticket: Option<&str>, client: &str, now: Instant) -> Admitted {
-        let mut held = self.held.lock().unwrap();
-        self.expire(&mut held, now);
-        if let Some(t) = ticket {
-            if let Some(s) = held.get_mut(t) {
-                s.open += 1;
-                s.closed_at = None;
-                return Admitted::Seat {
-                    ticket: t.to_string(),
-                };
-            }
+    pub fn admit<'a>(
+        &self,
+        ticket: Option<&str>,
+        who: impl Into<Who<'a>>,
+        now: Instant,
+    ) -> Admitted {
+        let mut held = self.held_now(now);
+        if let Some(a) = ticket.and_then(|t| Self::reopen(&mut held, t)) {
+            return a;
         }
-        // The client's own limit first: a client at it is not offered a seat that frees later.
-        if self.client_full(&held, client) {
-            return Admitted::ClientFull;
-        }
-        if self.capacity.is_some_and(|c| held.len() >= c) {
-            return Admitted::Late;
-        }
-        let ticket = uuid::Uuid::new_v4().simple().to_string();
-        held.insert(
-            ticket.clone(),
-            Seat {
-                open: 1,
-                client: client.to_string(),
-                closed_at: None,
-            },
-        );
-        Admitted::Seat { ticket }
+        self.admit_new(&mut held, who.into(), now)
     }
 
-    /// The seat `ticket` names, when this coordinator still holds it (open, or closed within
-    /// the grace); never a new seat. How an unverified connection that kept its ticket gets its
-    /// seat back.
-    pub fn resume(&self, ticket: &str, now: Instant) -> Option<Admitted> {
-        let mut held = self.held.lock().unwrap();
-        self.expire(&mut held, now);
-        let s = held.get_mut(ticket)?;
+    fn reopen(held: &mut Held, ticket: &str) -> Option<Admitted> {
+        let s = held.seats.get_mut(ticket)?;
         s.open += 1;
         s.closed_at = None;
         Some(Admitted::Seat {
@@ -298,31 +378,103 @@ impl Seats {
         })
     }
 
-    /// A seated connection closed.
-    pub fn release(&self, ticket: &str, now: Instant) {
-        let mut held = self.held.lock().unwrap();
-        if let Some(s) = held.get_mut(ticket) {
-            s.open = s.open.saturating_sub(1);
-            if s.open == 0 {
-                s.closed_at = Some(now);
-            }
+    /// The seat `ticket` names, when this coordinator still holds it (open, or given back within
+    /// the grace); never a new seat. How an unverified connection that kept its ticket gets its
+    /// seat back.
+    pub fn resume(&self, ticket: &str, now: Instant) -> Option<Admitted> {
+        Self::reopen(&mut self.held_now(now), ticket)
+    }
+
+    /// The viewer asked for the live video in this tab: a seat as [`Seats::admit`] gives one,
+    /// otherwise the one its browser has held longest in another tab, which loses it. Never a
+    /// seat of another browser, whatever its address.
+    pub fn take(&self, who: Who, now: Instant) -> Admitted {
+        let mut held = self.held_now(now);
+        let a = self.admit_new(&mut held, who, now);
+        if !a.late() {
+            return a;
         }
-        self.expire(&mut held, now);
+        let Some(browser) = who.browser else {
+            return a;
+        };
+        let own = held
+            .seats
+            .iter()
+            .filter(|(_, s)| s.browser.as_deref() == Some(browser))
+            .min_by_key(|(_, s)| s.since)
+            .map(|(t, _)| t.clone());
+        let Some(own) = own else {
+            return a;
+        };
+        held.seats.remove(&own);
+        let a = held.seat(who, now);
+        held.ring(who.browser);
+        a
     }
 
-    /// Whether `client` holds its share of seats. Only where a late viewer has a broadcast to
-    /// watch: unlimited seats mean no broadcast.
-    fn client_full(&self, held: &HashMap<String, Seat>, client: &str) -> bool {
-        self.capacity.is_some()
-            && held.values().filter(|s| s.client == client).count() >= SEATS_PER_CLIENT
+    /// A seated connection closed, or its page was hidden.
+    pub fn release(&self, ticket: &str, now: Instant) {
+        let mut held = self.held_now(now);
+        let Some(s) = held.seats.get_mut(ticket) else {
+            return;
+        };
+        s.open = s.open.saturating_sub(1);
+        if s.open == 0 {
+            s.closed_at = Some(now);
+            let browser = s.browser.clone();
+            held.ring(browser.as_deref());
+        }
     }
 
-    /// Whether a new connection from `client` would get a seat now: one is free, and the
-    /// client does not already hold its share.
-    pub fn free(&self, client: &str, now: Instant) -> bool {
+    /// Whether `ticket` still names a seat: not once another tab took it.
+    pub fn holds(&self, ticket: &str, now: Instant) -> bool {
+        self.held_now(now).seats.contains_key(ticket)
+    }
+
+    /// Rung when a seat of `browser` is given back or moved.
+    pub fn bell(&self, browser: &str) -> watch::Receiver<()> {
         let mut held = self.held.lock().unwrap();
-        self.expire(&mut held, now);
-        self.capacity.is_none_or(|c| held.len() < c) && !self.client_full(&held, client)
+        held.bells.retain(|_, b| b.receiver_count() > 0);
+        held.bells
+            .entry(browser.to_string())
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe()
+    }
+
+    /// Whether [`Seats::admit`] would seat a new connection of `who` now.
+    pub fn free<'a>(&self, who: impl Into<Who<'a>>, now: Instant) -> bool {
+        let who = who.into();
+        let held = self.held_now(now);
+        self.room(&held, who.client) || held.own_idle(who.browser).is_some()
+    }
+
+    fn own_idle(&self, browser: Option<&str>, now: Instant) -> bool {
+        self.held_now(now).own_idle(browser).is_some()
+    }
+
+    /// Whether another tab of `browser` holds a seat, which [`Seats::take`] would move.
+    pub fn movable(&self, browser: Option<&str>, now: Instant) -> bool {
+        browser.is_some()
+            && self
+                .held_now(now)
+                .seats
+                .values()
+                .any(|s| s.browser.as_deref() == browser)
+    }
+
+    /// Why `client` gets no seat, in words for the viewer. Its own limit first: a seat that
+    /// frees elsewhere is none for it.
+    pub fn why_late(&self, client: &str, now: Instant) -> String {
+        let held = self.held_now(now);
+        match self.share() {
+            Some(n) if self.client_full(&held, client) => format!(
+                "{n} pages on your network are showing live video, the most one network may have."
+            ),
+            _ => match self.capacity {
+                Some(n) => format!("All {n} places for live video are taken."),
+                None => "There is no live video for this page.".into(),
+            },
+        }
     }
 
     pub fn capacity(&self) -> Option<usize> {
@@ -331,9 +483,119 @@ impl Seats {
 
     /// Seats held now (open or within their grace).
     pub fn held(&self, now: Instant) -> usize {
-        let mut held = self.held.lock().unwrap();
-        self.expire(&mut held, now);
-        held.len()
+        self.held_now(now).seats.len()
+    }
+}
+
+/// One connection's admission, and what its page was last told of it.
+pub struct Place {
+    pub admitted: Admitted,
+    visible: bool,
+    /// When its page was hidden and its seat given back: held for the grace, then anyone's.
+    resting: Option<Instant>,
+    /// The hidden page was told to close its streams: another tab has the seat.
+    paused: bool,
+    /// Its page has no broadcast to show instead: it is seated as soon as there is room.
+    waits: bool,
+    told_at: Instant,
+    told: Option<(Option<String>, bool, bool)>,
+}
+
+/// What happened to a [`Place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing the page did: time passed, or a tab of the same browser gave a seat back or took one.
+    Look,
+    /// The page asked for a fresh admission (`playback`).
+    Asked,
+    /// The page passed its check.
+    Verified,
+    Visible(bool),
+    /// The viewer asked for the live video here (`take_seat`).
+    Take,
+}
+
+impl Place {
+    pub fn new(admitted: Admitted, waits: bool, now: Instant) -> Self {
+        Place {
+            admitted,
+            visible: true,
+            resting: None,
+            paused: false,
+            waits,
+            told_at: now,
+            told: None,
+        }
+    }
+
+    fn rest(&mut self, seats: &Seats, now: Instant) {
+        if let (Admitted::Seat { ticket }, None) = (&self.admitted, self.resting) {
+            seats.release(ticket, now);
+            self.resting = Some(now);
+        }
+    }
+
+    /// The hidden page may still stream (it stops within the grace), and its seat is another
+    /// tab's already.
+    fn seat_taken_while_hidden(&self, seats: &Seats, now: Instant) -> bool {
+        match (&self.admitted, self.resting) {
+            (Admitted::Seat { ticket }, Some(since)) => {
+                !self.paused && now.duration_since(since) < seats.grace && !seats.holds(ticket, now)
+            }
+            _ => false,
+        }
+    }
+
+    /// The last message could not be queued: the next change sends it again.
+    pub fn unsent(&mut self) {
+        self.told = None;
+        self.paused = false;
+    }
+
+    fn apply(&mut self, seats: &Seats, who: Who, change: Change, now: Instant) {
+        if let Change::Visible(v) = change {
+            self.visible = v;
+        }
+        match (&self.admitted, change) {
+            (Admitted::Unverified, Change::Verified) => {
+                self.admitted = seats.admit(None, who, now);
+            }
+            (Admitted::Unverified, _) => {}
+            (Admitted::Seat { ticket }, _) if self.resting.is_some() => {
+                if self.visible {
+                    self.admitted = seats.admit(Some(ticket), who, now);
+                    self.resting = None;
+                    self.paused = false;
+                }
+            }
+            (Admitted::Seat { ticket }, _) => {
+                if !seats.holds(ticket, now) {
+                    self.admitted = Admitted::Moved;
+                }
+            }
+            (Admitted::Late | Admitted::Moved, Change::Take) => {
+                let a = seats.take(who, now);
+                if !a.late() {
+                    self.admitted = a;
+                }
+            }
+            (Admitted::Late | Admitted::Moved, _) => {
+                if self.visible && (self.waits || seats.own_idle(who.browser, now)) {
+                    let a = seats.admit(None, who, now);
+                    if !a.late() {
+                        self.admitted = a;
+                    }
+                }
+            }
+        }
+        if !self.visible {
+            self.rest(seats, now);
+        }
+    }
+
+    /// The connection ended: its seat waits out the grace.
+    pub fn leave(&mut self, seats: &Seats, now: Instant) {
+        self.rest(seats, now);
     }
 }
 
@@ -409,13 +671,14 @@ pub enum Playback {
     Open(String),
 }
 
-/// What a late viewer is told beside its disabled toggle.
-pub const LATE_REASON: &str = "Direct streams are full, so you are watching the broadcast.";
-/// What a viewer whose client already holds its direct seats is told.
-pub const CLIENT_FULL_REASON: &str =
-    "Your network already has 2 direct streams open, so this page watches the broadcast.";
+/// What a viewer whose other tab took the live video is told. No reason names a broadcast: one
+/// connection admits every mode, the Phones, Windows and Minecraft pages have none, and the
+/// coordinator may run without one, so each page says what it shows instead.
+pub const MOVED_REASON: &str = "You moved the live video to another tab.";
+/// Added for a viewer who could move the live video here from a tab of the same browser.
+pub const OWN_TAB_REASON: &str = "One of them is another tab of yours.";
 /// What a connection that has not passed Turnstile is told.
-pub const UNVERIFIED_REASON: &str = "One check first, then the direct streams.";
+pub const UNVERIFIED_REASON: &str = "One check first, then the live video.";
 
 /// The admission policy of one coordinator: its seats, the key direct tokens are made with,
 /// and the broadcast's playback.
@@ -439,18 +702,97 @@ impl Gate {
         }
     }
 
+    /// Bring `place` up to date with `change`: the message its page must get now, if any. A
+    /// hidden page that gave its seat back hears nothing until it is shown, except to close its
+    /// streams when another tab of its browser has the seat before they would have closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &self,
+        place: &mut Place,
+        change: Change,
+        viewer: &str,
+        who: Who,
+        origin: Option<&str>,
+        now_ms: u64,
+        now: Instant,
+    ) -> Option<ServerMsg> {
+        let before = place.admitted.clone();
+        place.apply(&self.seats, who, change, now);
+        let asked = matches!(change, Change::Asked | Change::Take | Change::Verified);
+        if place.resting.is_some() && !asked {
+            let taken = place.seat_taken_while_hidden(&self.seats, now);
+            place.paused |= taken;
+            return taken.then_some(ServerMsg::Pause {});
+        }
+        let due = now.duration_since(place.told_at) >= DIRECT_REFRESH;
+        let news = asked
+            || place.told.is_none()
+            || place.admitted != before
+            || (place.admitted.late() && place.told != Some(self.says(&place.admitted, who, now)));
+        (due || news)
+            .then(|| ServerMsg::Admission(self.tell(place, viewer, who, origin, now_ms, now)))
+    }
+
+    /// The admission message for `place` as it is, noted as told.
+    pub fn tell(
+        &self,
+        place: &mut Place,
+        viewer: &str,
+        who: Who,
+        origin: Option<&str>,
+        now_ms: u64,
+        now: Instant,
+    ) -> fleet_core::protocol::Admission {
+        let m = self.message(&place.admitted, viewer, who, origin, now_ms, now);
+        let told = (m.reason.clone(), m.seat_free, m.movable);
+        if m.locked && !m.verify && place.told.as_ref().is_none_or(|t| t.0 != told.0) {
+            tracing::info!(
+                %viewer,
+                client = %who.client,
+                reason = m.reason.as_deref(),
+                held = self.seats.held(now),
+                movable = m.movable,
+                "a page gets no live video"
+            );
+        }
+        place.told = Some(told);
+        place.told_at = now;
+        m
+    }
+
+    /// Why a page has no seat, whether a new connection would get one, and whether another tab
+    /// of its browser holds one it can move here.
+    fn says(&self, admitted: &Admitted, who: Who, now: Instant) -> (Option<String>, bool, bool) {
+        let movable = self.seats.movable(who.browser, now);
+        let reason = match admitted {
+            Admitted::Seat { .. } => return (None, false, false),
+            Admitted::Unverified => return (Some(UNVERIFIED_REASON.into()), false, false),
+            Admitted::Moved => MOVED_REASON.into(),
+            Admitted::Late => {
+                let why = self.seats.why_late(who.client, now);
+                if movable {
+                    format!("{why} {OWN_TAB_REASON}")
+                } else {
+                    why
+                }
+            }
+        };
+        (Some(reason), self.seats.free(who, now), movable)
+    }
+
     /// The admission message for a connection admitted as `admitted`, acting as `viewer`
-    /// for the client key `client` from a page at `origin`, at `now_ms` (unix ms).
-    pub fn message(
+    /// for `who` from a page at `origin`, at `now_ms` (unix ms).
+    pub fn message<'a>(
         &self,
         admitted: &Admitted,
         viewer: &str,
-        client: &str,
+        who: impl Into<Who<'a>>,
         origin: Option<&str>,
         now_ms: u64,
         now: Instant,
     ) -> fleet_core::protocol::Admission {
         use fleet_core::protocol::{Admission, Token};
+        let who = who.into();
         let now_s = now_ms / 1000;
         let broadcast = match &self.playback {
             None => None,
@@ -463,7 +805,7 @@ impl Gate {
             Some(Playback::Signed(_)) if origin.is_none() => None,
             Some(Playback::Signed(s)) => {
                 let exp = now_s + PLAYBACK_TOKEN_SECS;
-                match s.url(origin, &self.key.viewer_id(client), exp) {
+                match s.url(origin, &self.key.viewer_id(who.client), exp) {
                     Ok(value) => Some(Token {
                         value,
                         expires_at: exp * 1000,
@@ -475,53 +817,28 @@ impl Gate {
                 }
             }
         };
-        match admitted {
+        let (reason, seat_free, movable) = self.says(admitted, who, now);
+        let (seat, direct) = match admitted {
             Admitted::Seat { ticket } => {
                 let exp = now_s + DIRECT_TOKEN_SECS;
-                Admission {
-                    seat: Some(ticket.clone()),
-                    locked: false,
-                    reason: None,
-                    direct: Some(Token {
-                        value: self.key.direct_token(viewer, exp),
-                        expires_at: exp * 1000,
-                    }),
-                    broadcast,
-                    seat_free: false,
-                    capacity: self.seats.capacity(),
-                    verify: false,
-                }
+                let direct = Token {
+                    value: self.key.direct_token(viewer, exp),
+                    expires_at: exp * 1000,
+                };
+                (Some(ticket.clone()), Some(direct))
             }
-            Admitted::Late => Admission {
-                seat: None,
-                locked: true,
-                reason: Some(LATE_REASON.into()),
-                direct: None,
-                broadcast,
-                seat_free: self.seats.free(client, now),
-                capacity: self.seats.capacity(),
-                verify: false,
-            },
-            Admitted::ClientFull => Admission {
-                seat: None,
-                locked: true,
-                reason: Some(CLIENT_FULL_REASON.into()),
-                direct: None,
-                broadcast,
-                seat_free: false,
-                capacity: self.seats.capacity(),
-                verify: false,
-            },
-            Admitted::Unverified => Admission {
-                seat: None,
-                locked: true,
-                reason: Some(UNVERIFIED_REASON.into()),
-                direct: None,
-                broadcast,
-                seat_free: false,
-                capacity: self.seats.capacity(),
-                verify: true,
-            },
+            _ => (None, None),
+        };
+        Admission {
+            locked: seat.is_none(),
+            seat,
+            reason,
+            direct,
+            broadcast,
+            seat_free,
+            movable,
+            capacity: self.seats.capacity(),
+            verify: *admitted == Admitted::Unverified,
         }
     }
 }
@@ -709,24 +1026,31 @@ mod tests {
         assert!(s.free("c", now));
     }
 
-    /// One client cannot take every seat: past `SEATS_PER_CLIENT` its connections watch the
-    /// broadcast while other clients are still seated, and its own ticket still brings a page
-    /// back to its seat.
+    /// One client cannot take every seat: past its share its connections are late while other
+    /// clients are still seated, and its own ticket still brings a page back to its seat.
     #[test]
     fn one_client_holds_at_most_its_share_of_seats() {
-        let s = Seats::new(Some(10));
+        assert_eq!(Seats::new(Some(500)).share(), Some(50));
+        assert_eq!(Seats::new(Some(3)).share(), Some(MIN_SHARE));
+        assert_eq!(Seats::new(None).share(), None);
+        let s = Seats::new(Some(40));
+        let share = s.share().unwrap();
+        assert_eq!(share, 4);
         let now = Instant::now();
         let mut tickets = Vec::new();
-        for _ in 0..SEATS_PER_CLIENT {
+        for _ in 0..share {
             let Admitted::Seat { ticket } = s.admit(None, "a", now) else {
                 panic!("no seat")
             };
             tickets.push(ticket);
         }
-        assert_eq!(s.admit(None, "a", now), Admitted::ClientFull);
-        assert!(s.admit(None, "a", now).late());
+        assert_eq!(s.admit(None, "a", now), Admitted::Late);
+        assert_eq!(
+            s.why_late("a", now),
+            "4 pages on your network are showing live video, the most one network may have."
+        );
         assert!(matches!(s.admit(None, "b", now), Admitted::Seat { .. }));
-        assert_eq!(s.held(now), SEATS_PER_CLIENT + 1);
+        assert_eq!(s.held(now), share + 1);
         // A page reconnecting with its ticket takes its own seat back.
         s.release(&tickets[0], now);
         assert_eq!(
@@ -735,7 +1059,103 @@ mod tests {
                 ticket: tickets[0].clone()
             }
         );
-        assert!(CLIENT_FULL_REASON.contains(&SEATS_PER_CLIENT.to_string()));
+    }
+
+    const ANN: &str = "ann-0123456789abcdef";
+    const BOB: &str = "bob-0123456789abcdef";
+
+    fn at<'a>(client: &'a str, browser: &'a str) -> Who<'a> {
+        Who {
+            client,
+            browser: Some(browser),
+        }
+    }
+
+    /// Two people behind one address: `take` moves only the asker's own seat, the one held
+    /// longest, and the other person's stays. A browser with no seat, or no id, takes none.
+    #[test]
+    fn take_moves_only_a_seat_of_the_same_browser() {
+        let s = Seats::new(Some(2));
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let Admitted::Seat { ticket: bob } = s.admit(None, at("office", BOB), t0) else {
+            panic!("no seat")
+        };
+        let Admitted::Seat { ticket: ann } = s.admit(None, at("office", ANN), t1) else {
+            panic!("no seat")
+        };
+        let stranger = at("office", "eve-0123456789abcdef");
+        assert!(!s.movable(stranger.browser, t1));
+        assert_eq!(s.take(stranger, t1), Admitted::Late);
+        assert_eq!(s.take("office".into(), t1), Admitted::Late);
+        assert!(s.holds(&ann, t1) && s.holds(&bob, t1));
+        assert!(s.movable(Some(ANN), t1));
+        let Admitted::Seat { ticket: moved } = s.take(at("office", ANN), t1) else {
+            panic!("ann's own seat did not move")
+        };
+        assert_ne!(
+            moved, ann,
+            "the tab that lost it cannot come back with its ticket"
+        );
+        assert!(!s.holds(&ann, t1));
+        assert!(s.holds(&bob, t1), "another person's seat was taken");
+        assert_eq!(s.held(t1), 2);
+    }
+
+    /// A page of the same browser gets the seat its hidden tab gave back without waiting for the
+    /// grace, and nobody else does.
+    #[test]
+    fn a_seat_no_visible_tab_holds_goes_to_the_same_browser_at_once() {
+        let s = Seats::new(Some(1));
+        let now = Instant::now();
+        let Admitted::Seat { ticket } = s.admit(None, at("c", ANN), now) else {
+            panic!("no seat")
+        };
+        assert_eq!(s.admit(None, at("c", ANN), now), Admitted::Late, "in use");
+        s.release(&ticket, now);
+        assert_eq!(s.admit(None, at("c", BOB), now), Admitted::Late);
+        assert!(matches!(
+            s.admit(None, at("c", ANN), now),
+            Admitted::Seat { .. }
+        ));
+        assert_eq!(s.held(now), 1);
+    }
+
+    #[test]
+    fn a_browser_id_is_long_and_plain() {
+        let ok = "3f0e8a52-7a7c-4a57-9d8e-6f3f1f6f0a11";
+        assert_eq!(browser_id(Some(ok.into())).as_deref(), Some(ok));
+        for bad in ["", "short", "0123456789abcde\n", &"x".repeat(65)] {
+            assert_eq!(browser_id(Some(bad.into())), None, "{bad:?}");
+        }
+        assert_eq!(browser_id(None), None);
+    }
+
+    /// The reasons reach the pages of modes that have no broadcast, so none may promise one:
+    /// "so this page watches the broadcast" sat over the dark phones and desktops.
+    #[test]
+    fn no_admission_reason_promises_a_broadcast_or_says_seat() {
+        let full = Seats::new(Some(9));
+        for _ in 0..MIN_SHARE {
+            full.admit(None, "c", Instant::now());
+        }
+        for reason in [
+            &Seats::new(Some(0)).why_late("c", Instant::now()),
+            &full.why_late("c", Instant::now()),
+            MOVED_REASON,
+            OWN_TAB_REASON,
+            UNVERIFIED_REASON,
+            crate::fleet::coord::live::LATE_CLAIM,
+        ] {
+            assert!(
+                !reason.to_lowercase().contains("broadcast"),
+                "{reason:?} names the broadcast"
+            );
+            assert!(
+                !reason.to_lowercase().contains("seat"),
+                "{reason:?} says seat, which means nothing to a viewer"
+            );
+        }
     }
 
     /// A client at its share is told so even when every seat is held, and is never offered a
@@ -748,13 +1168,19 @@ mod tests {
             assert!(matches!(s.admit(None, c, t0), Admitted::Seat { .. }));
         }
         // Every seat held, and "a" at its share: its limit, not the capacity, is the reason.
-        assert_eq!(s.admit(None, "a", t0), Admitted::ClientFull);
+        assert_eq!(s.admit(None, "a", t0), Admitted::Late);
+        assert!(s.why_late("a", t0).contains("your network"));
+        assert_eq!(
+            s.why_late("c", t0),
+            "All 3 places for live video are taken."
+        );
         // "c" arrives late; then "b"'s seat frees.
         assert_eq!(s.admit(None, "c", t0), Admitted::Late);
         let b_ticket = s
             .held
             .lock()
             .unwrap()
+            .seats
             .iter()
             .find(|(_, seat)| seat.client == "b")
             .map(|(t, _)| t.clone())

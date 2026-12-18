@@ -11,7 +11,7 @@ import {
   driveInputOf,
   Driver,
   FIRST_CHANGE_GIVE_UP_MS,
-  HEADER_RECENT_MS,
+  EVENT_MS,
   MC_CONNECT_DEADLINE_MS,
   forkTarget,
   markersOf,
@@ -19,13 +19,13 @@ import {
   MATERIALS,
   MC_UNKNOWN,
   minecraftNotice,
-  MC_DRAWN_NOTE,
   MC_FLAT_NOTE,
   MC_MAX_COLUMNS,
   MC_MAX_SIDE,
   sameGrid,
   minecraftView,
-  FIELD_SHARE,
+  FIELD_HEAD_H,
+  FIELD_TILES_SHARE,
   parseViewMsg,
   remapOf,
   shadeOf,
@@ -325,7 +325,7 @@ describe("the view socket's first message", () => {
   it("is the admission's direct token; with no admission at all the coordinator's viewer; nothing for a late viewer", () => {
     expect(JSON.parse(viewFirstMessage(stateWith(minecraftOf(1)))!)).toEqual({ admit: TOKEN });
     expect(JSON.parse(viewFirstMessage(stateWith(minecraftOf(1), "v-4", null))!)).toEqual({ viewer: "v-4" });
-    const late = stateWith(minecraftOf(1), "v-4", { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false });
+    const late = stateWith(minecraftOf(1), "v-4", { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false });
     expect(viewFirstMessage(late)).toBeNull();
     expect(viewFirstMessage(initialState())).toBeNull();
   });
@@ -462,7 +462,8 @@ describe("a server's words", () => {
       expect(c.tps).toBe("20.0 TPS");
       expect(c.upIn).toBe("Up in 1.90 s");
       expect(c.forkedFrom).toBeNull();
-      expect(c.join).toBe(`${c.slot}.example.test:25565`);
+      // its address is for the server on the stage, and for the row's Join
+      expect(c.join).toBeNull();
       expect([c.dark, c.timer, c.error]).toEqual([false, null, null]);
     }
     expect(viewOf(minecraftOf(1), { live: {} }).cards[0]!.tps).toBe("-- TPS");
@@ -505,9 +506,13 @@ describe("a server's words", () => {
     expect(v.cards[0]!.socket).toEqual({ url: "wss://mc-1.example.test/view", first: JSON.stringify({ admit: TOKEN }), key: "wss://mc-1.example.test/view#3" });
     const next = viewOf(with1(minecraftOf(2), 0, { generation: 4 }));
     expect(next.cards[0]!.socket!.key).not.toBe(v.cards[0]!.socket!.key);
-    const none = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false })));
+    const none = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false })));
     expect(none.cards.every((c) => c.socket === null)).toBe(true);
-    expect(none.banner).toMatch(/only to viewers with a direct seat/);
+    expect(none.banner).toBeNull();
+    expect(none.noVideo).toEqual({ text: "All 500 places for live video are taken. It starts here by itself as soon as there is room.", button: null });
+    // hidden for HIDDEN_PAUSE_MS: the coordinator gives this tab's seat away, so it holds no socket
+    const s = stateWith(minecraftOf(2));
+    expect(minecraftView(input({ ...s, ui: { ...s.ui, suspended: true } })).cards.every((c) => c.socket === null)).toBe(true);
   });
 
   it("opens each socket over the family the page's probe chose, and none before it has", () => {
@@ -527,12 +532,22 @@ describe("a server's words", () => {
     // The probe tries the Minecraft servers' own sockets: without them it never settles.
     const page = readFileSync(new URL("../../app/_wall/Minecraft.tsx", import.meta.url), "utf8");
     // the family is probed over the servers' view sockets, and the page asks for the servers' status rows
-    expect(page).toMatch(/new WallClient\(coordUrl, \(st\) => st\.minecraft\?\.tiles \?\? \[\], directUrl, true\)/);
+    expect(page).toMatch(/new WallClient\(coordUrl, \(st\) => st\.minecraft\?\.tiles \?\? \[\], directUrl, \{ minecraft: true, waits: true \}\)/);
+  });
+
+  it("re-measures the stage before paint when flow siblings above or below it appear", () => {
+    // On the first snapshot `mc-stats` (.win-top) mounts above `stageRef`, shifting the stage down
+    // by ~20 px; ResizeObserver fires after paint and leaves `.mc-tile` overlapping `mc-stats`.
+    const mc = readFileSync(new URL("../../app/_wall/Minecraft.tsx", import.meta.url), "utf8");
+    expect(mc).toMatch(/useLayoutEffect\(\(\) => \{[\s\S]*?boxOf\(stageRef\.current\)[\s\S]*?\}, \[stageKey\]\)/);
+    expect(mc).toContain("Boolean(view.header && !view.field)");
+    const win = readFileSync(new URL("../../app/_wall/Windows.tsx", import.meta.url), "utf8");
+    expect(win).toMatch(/useLayoutEffect\(\(\) => \{[\s\S]*?boxOf\(stageRef\.current\)[\s\S]*?\}, \[stageKey\]\)/);
   });
 });
 
 describe("the header", () => {
-  it("counts the servers up and gives the server, the median and slowest restore, the last fork and the last reset all", () => {
+  it("counts the servers up and gives the median and slowest restore", () => {
     const first = (ms: number | null): Partial<MinecraftTile> => ({ last_relaunch: { clicked_at: EPOCH, first_frame_at: ms === null ? null : EPOCH + ms, phases: {} } });
     let m = minecraftOf(4);
     m = with1(m, 0, first(1500));
@@ -540,45 +555,35 @@ describe("the header", () => {
     m = with1(m, 2, first(1900));
     m = with1(m, 3, { phase: "restoring", ...first(null) });
     const h = viewOf(m).header!;
-    expect(h.up).toBe("3 of 4 servers up");
-    expect(h.server).toBe(SERVER);
-    expect(h.median).toBe("Median restore to first chunk 1.90 s");
-    expect(h.slowest).toBe("Slowest 2.60 s");
-    // Nothing to report is no line at all, not "not used yet".
-    expect(h.lastFork).toBeNull();
-    expect(h.lastResetAll).toBeNull();
+    expect(h.up).toBe("3 of 4 up");
+    expect(h.median).toBe("median restore 1.90 s");
+    expect(h.slowest).toBe("slowest 2.60 s");
+    expect(h.event).toBeNull();
     const one = viewOf(with1(minecraftOf(1), 0, { phase: "pending", last_relaunch: null })).header!;
-    expect([one.up, one.median, one.slowest]).toEqual(["0 of 1 server up", "Median restore to first chunk --", "Slowest --"]);
+    expect([one.up, one.median, one.slowest]).toEqual(["0 of 1 up", "median restore --", "slowest --"]);
   });
 
-  it("gives the last fork with its age, snapshot and restore, and the last reset all by whom, while they are recent", () => {
-    const at = NOW - 5 * 60_000;
-    const m = minecraftOf(4, {
-      last_fork: { from: "mc-1", to: "mc-2", clicked_at: at - 2300, by: "viewer:v-5", first_chunk_at: at, snapshot_ms: 640, restore_ms: 1100, total_ms: 2300 },
-      last_reset_all: { clicked_at: at, by: "viewer:v-1", servers: 4 },
-    });
-    const h = viewOf(m).header!;
-    expect(h.lastFork).toBe("Last fork 5 min ago: mc-1 to mc-2 in 2.30 s (snapshot 0.64 s, restore 1.10 s)");
-    expect(h.lastResetAll).toBe("Last reset all 5 min ago: 4 servers, by you");
-    expect(viewOf(m, {}, "v-9").header!.lastResetAll).toBe("Last reset all 5 min ago: 4 servers, by another viewer");
-    // Last night's fork and reset are history: the header drops them.
-    const old = NOW - HEADER_RECENT_MS - 1000;
-    const stale = viewOf(
-      minecraftOf(4, {
-        last_fork: { from: "mc-1", to: "mc-2", clicked_at: old - 3890, by: "viewer:v-5", first_chunk_at: old, snapshot_ms: 1090, restore_ms: 2010, total_ms: 3890 },
-        last_reset_all: { clicked_at: old, by: "viewer:v-1", servers: 4 },
-      }),
-    ).header!;
-    expect([stale.lastFork, stale.lastResetAll]).toEqual([null, null]);
+  it("says a fork or a reset of all as it happens, the newer of the two, and drops it after EVENT_MS", () => {
+    const at = NOW - 5000;
+    const fork = { from: "mc-1", to: "mc-2", clicked_at: at - 2300, by: "viewer:v-5", first_chunk_at: at, snapshot_ms: 640, restore_ms: 1100, total_ms: 2300 };
+    const event = (over: Partial<Minecraft>, you?: string) => viewOf(minecraftOf(4, over), {}, you).header!.event;
+    expect(event({ last_fork: fork })).toBe("mc-1 forked to mc-2 in 2.30 s (snapshot 0.64 s, restore 1.10 s)");
+    const reset = { clicked_at: at + 1000, by: "viewer:v-1", servers: 4 };
+    expect(event({ last_fork: fork, last_reset_all: reset })).toBe("4 servers reset by you");
+    expect(event({ last_fork: fork, last_reset_all: reset }, "v-9")).toBe("4 servers reset by another viewer");
+    // the older one does not come back when it is not the news
+    expect(event({ last_fork: { ...fork, first_chunk_at: at + 2000 }, last_reset_all: reset })).toMatch(/^mc-1 forked/);
+    const old = NOW - EVENT_MS - 1;
+    expect(event({ last_fork: { ...fork, first_chunk_at: old }, last_reset_all: { ...reset, clicked_at: old } })).toBeNull();
   });
 
   it("tells Java Edition players the client and one address to copy when tiles have one, and nothing when none does", () => {
-    expect(viewOf(minecraftOf(2)).header!.join).toEqual({ label: "Join with Java Edition 26.3:", address: "mc-1.example.test:25565" });
+    expect(viewOf(minecraftOf(2)).header!.join).toEqual({ version: "Java Edition 26.3", address: "mc-1.example.test:25565", server: SERVER });
     const none = minecraftOf(2);
     for (const t of none.tiles) t.join = null;
     expect(viewOf(none).header!.join).toBeNull();
     expect(viewOf(none).cards.every((c) => c.join === null)).toBe(true);
-    expect(viewOf(minecraftOf(1, { server: "Some server" })).header!.join).toEqual({ label: "Join with Java Edition:", address: "mc-1.example.test:25565" });
+    expect(viewOf(minecraftOf(1, { server: "Some server" })).header!.join).toEqual({ version: "Java Edition", address: "mc-1.example.test:25565", server: "Some server" });
   });
 
   it("Reset all is on while online, off when the socket is closed", () => {
@@ -665,7 +670,7 @@ describe("taking a server over", () => {
     expect(v.panel).toBeNull();
     const c = v.cards[2]!;
     expect([c.lent, c.mine, c.reset.disabled, c.take.disabled]).toEqual([true, false, true, true]);
-    expect(c.lentText).toBe(`Lent to another viewer until ${new Date(NOW + 97_000).toISOString().slice(11, 19)} UTC`);
+    expect(c.lentText).toBe(`Lent until ${new Date(NOW + 97_000).toISOString().slice(11, 19)} UTC`);
     expect(v.cards[0]!.take.disabled).toBe(false);
   });
 });
@@ -698,7 +703,7 @@ describe("what there is to show, and where", () => {
     expect([v.header, v.cards]).toEqual([null, []]);
   });
 
-  it.each([1, 2, 4, 5, 8])("%s servers: square tiles of one size inside the stage, apart, in the snapshot's rows", (k) => {
+  it.each([1, 2, 4, 5, 8])("%s servers: square tiles of one size inside the stage, as large as it allows", (k) => {
     const v = viewOf(minecraftOf(k));
     const boxes = v.cards.map((c) => c.box!);
     for (const b of boxes) {
@@ -708,7 +713,8 @@ describe("what there is to show, and where", () => {
       expect(b.x + b.w).toBeLessThanOrEqual(STAGE.x + STAGE.w + 1e-6);
     }
     for (const c of v.cards) expect(c.caption!.y + c.caption!.h).toBeLessThanOrEqual(STAGE.y + STAGE.h + 1e-6);
-    expect(new Set(boxes.map((b) => b.y)).size).toBe(Math.ceil(k / 4));
+    // the columns that make them largest, and what is left of the height is split above and below
+    expect(boxes[0]!.w).toBeGreaterThan(k === 1 ? 0.8 * STAGE.h : 200);
   });
 
   it("on a phone with the panel open the held server sits above it, with a compact caption and no buttons", () => {
@@ -743,11 +749,11 @@ describe("a tile whose view is not coming in", () => {
     m.tiles[0]!.frame_url = null;
     const c = viewOf(m, { live: {} }).cards[0]!;
     expect([c.socket, c.stream, c.streamFailed]).toEqual([null, "mc-1 has no IPv6 address yet.", false]);
-    // no direct seat: the banner says so, and the tile does not blame the network
-    const locked = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false }), { live: {} })).cards[0]!;
+    // no live video: the card says why, and the tile does not blame the network
+    const locked = minecraftView(input(stateWith(minecraftOf(2), "v-1", { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false }), { live: {} })).cards[0]!;
     expect(locked.socket).toBeNull();
     expect(locked.streamFailed).toBe(false);
-    expect(locked.stream).not.toMatch(/address/);
+    expect(locked.stream).toBe("No live video in this tab.");
   });
 
   it("cannot be taken over while this page is not connected to it: the turn would run with nothing to drive", () => {
@@ -877,27 +883,23 @@ describe("the 3D view's words", () => {
   it("says on the tile that it is a flat map when the browser has no WebGL2, and nothing when it is 3D", () => {
     const flat = viewOf(minecraftOf(2), { renderer: "flat" });
     expect(flat.renderer).toBe("flat");
-    expect(flat.cards[0]!.note).toBe(MC_FLAT_NOTE);
+    expect(flat.header!.note).toBe(MC_FLAT_NOTE);
     expect(MC_FLAT_NOTE).toBe("Flat map: no WebGL2 in this browser.");
     expect(flat.cards[0]!.ariaLabel).toBe("mc-1, running, flat map");
     const gl = viewOf(minecraftOf(2), { renderer: "3d" });
     expect(gl.renderer).toBe("3d");
-    expect(gl.cards[0]!.note).toBeNull();
+    expect(gl.header!.note).toBeNull();
     expect(gl.cards[0]!.ariaLabel).toBe("mc-1, running");
     // unsaid, the page has not looked yet: nothing claims a flat map
-    expect(viewOf(minecraftOf(2)).cards[0]!.note).toBeNull();
+    expect(viewOf(minecraftOf(2)).header!.note).toBeNull();
     // a 3D view that was lost says so, not that the browser has none
-    const lost = viewOf(minecraftOf(2), { renderer: "flat", lost: true }).cards[0]!;
-    expect(lost.note).toBe("3D view lost; showing the flat map.");
-    expect(lost.ariaLabel).toBe("mc-1, running, flat map");
-    // a view the page draws with less detail to keep up says so
-    const reduced = viewOf(minecraftOf(2), { renderer: "3d", reduced: true }).cards[0]!;
-    expect(reduced.note).toBe("Reduced detail");
-    expect(reduced.ariaLabel).toBe("mc-1, running, reduced detail");
-    // what is drawn from data and what is filled in, said once, with the 3D view only
-    expect(gl.header!.drawn).toBe(MC_DRAWN_NOTE);
-    expect(MC_DRAWN_NOTE).toBe("Drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.");
-    expect(flat.header!.drawn).toBeNull();
+    const lost = viewOf(minecraftOf(2), { renderer: "flat", lost: true });
+    expect(lost.header!.note).toBe("3D view lost; showing the flat map.");
+    expect(lost.cards[0]!.ariaLabel).toBe("mc-1, running, flat map");
+    // a view the page draws with less detail to keep up says so to a screen reader, and nothing on the page: a visitor can do nothing about it
+    const reduced = viewOf(minecraftOf(2), { renderer: "3d", reduced: true });
+    expect(reduced.header!.note).toBeNull();
+    expect(reduced.cards[0]!.ariaLabel).toBe("mc-1, running, reduced detail");
   });
 
   it("names a copy's source, counts the columns that differ from its source's world now, and flies the copy while it is taken", () => {
@@ -944,13 +946,12 @@ describe("the 3D view's words", () => {
     expect(v.opened).toBe("mc-3");
     expect(v.cards.map((c) => c.box !== null)).toEqual([false, false, true, false]);
     const c = v.cards[2]!;
-    expect(c.box!.w).toBe(STAGE.h - 104);
+    // two lines under it: at this size its address does not fit beside the rest
+    expect(c.box!.w).toBe(STAGE.h - 46);
+    // its own address is said now that it is the one on the stage
+    expect(v.cards.map((x) => x.join)).toEqual([null, null, "mc-3.example.test:25565", null]);
     expect(c.box!.w).toBe(c.box!.h);
     expect(c.opened).toBe(true);
-    // the opened 3D view says what is drawn and what is filled in; the flat map draws only data
-    expect(c.about).toBeNull();
-    expect(viewOf(minecraftOf(4), { opened: "mc:3", renderer: "3d" }).cards.map((x) => x.about)).toEqual([null, null, MC_DRAWN_NOTE, null]);
-    expect(viewOf(minecraftOf(4), { opened: "mc:3", renderer: "flat" }).cards[2]!.about).toBeNull();
     // every other server keeps its socket: the worlds are there when the wall comes back
     expect(v.cards.every((x) => x.socket !== null)).toBe(true);
     const wall = viewOf(minecraftOf(4));
@@ -984,20 +985,25 @@ describe("a fleet with a field", () => {
     expect(f.shown).toHaveLength(6);
     expect(new Set(f.shown).size).toBe(6);
     // the field takes its share of the stage and the tiles the rest, and they do not overlap
-    expect(f.box).toEqual({ x: STAGE.x, y: STAGE.y, w: STAGE.w * FIELD_SHARE, h: STAGE.h });
-    // its cells have the room between its words and the rows under them (what one cell is, and what the marks mean), and all 512 fit there
-    expect(f.grid).toEqual({ x: STAGE.x, y: STAGE.y + 92, w: STAGE.w * FIELD_SHARE, h: STAGE.h - 92 - 30 - 34 });
+    // the count across the top, then the field, and beside it the 3D tiles with two fifths of the width
+    expect(f.head).toEqual({ x: STAGE.x, y: STAGE.y, w: STAGE.w, h: FIELD_HEAD_H });
+    const top = STAGE.y + FIELD_HEAD_H;
+    expect([f.box!.x, f.box!.y, f.box!.h]).toEqual([STAGE.x, top, STAGE.h - FIELD_HEAD_H]);
+    expect(f.box!.w / STAGE.w).toBeCloseTo(1 - FIELD_TILES_SHARE, 1);
+    // its cells have the room over the rows under them (what one cell is, and what the marks mean), and all 512 fit there
+    expect(f.grid).toEqual({ ...f.box!, h: f.box!.h - 30 - 34 });
     expect(f.layout!.scrolls).toBe(false);
-    expect(f.layout!.cell).toBe(16);
-    // on a phone the cells keep a size a finger can pick, and scroll
+    expect(f.layout!.cols * f.layout!.rows).toBe(N);
+    // on a phone the cells keep a size a finger can pick
     const phone = viewOf(big(), { statuses: statuses(), renderer: "3d", narrow: true, stage: { x: 0, y: 200, w: 390, h: 520 } }).field!;
-    expect(phone.box).toEqual({ x: 0, y: 200, w: 390, h: 198 });
-    expect([phone.layout!.cell, phone.layout!.scrolls]).toEqual([9, true]);
+    expect(phone.box).toEqual({ x: 0, y: 278, w: 390, h: 194 });
+    expect(Math.min(phone.layout!.cellW, phone.layout!.cellH)).toBeGreaterThanOrEqual(9);
     const placed = v.cards.filter((c) => c.box !== null);
     expect(placed.map((c) => c.slot)).toEqual(f.shown.map((n) => `mc-${n}`));
     for (const c of placed) {
       expect(c.box!.x).toBeGreaterThanOrEqual(f.box!.x + f.box!.w);
-      expect(c.box!.w).toBe(c.box!.h);
+      // a 3D view is as wide as its column; the flat map is a square of blocks
+      expect(c.box!.w / c.box!.h).toBeGreaterThan(1.1);
       expect(c.caption!.y + c.caption!.h).toBeLessThanOrEqual(STAGE.y + STAGE.h + 0.5);
     }
     // six sockets, each to its server's own view URL from the field
@@ -1011,13 +1017,33 @@ describe("a fleet with a field", () => {
     expect(far.fork.title).toBe("Copies its world into the next server on its host.");
     expect(far.upIn).toBe("Up in 0.41 s");
     // the headline and the header's figures are every server's, from the rows
-    expect(f.headline.servers).toBe("512 servers on one host");
-    expect(f.headline.perCpu).toBe("5.1 per busy CPU (100.0 of 192 busy)");
-    expect(v.header!.up).toBe("512 of 512 servers up");
-    expect(v.header!.median).toBe("Median restore to first chunk 0.41 s");
-    expect(f.ariaLabel).toBe("512 servers on one host: 512 running");
+    expect(f.headline.servers).toBe("512 servers · 1 host");
+    expect(f.headline.cpuEach).toBe("0.20 CPU per server (100.0 of 192 CPUs busy)");
+    expect(v.header!.up).toBe("512 of 512 up");
+    expect(v.header!.median).toBe("median restore 0.41 s");
+    expect(f.ariaLabel).toBe("512 servers · 1 host: 512 of 512 up");
+    const flat = viewOf(big(), { statuses: statuses(), renderer: "flat" }).cards.filter((c) => c.box !== null);
+    for (const c of flat) expect(c.box!.w).toBe(c.box!.h);
     // a fleet listed whole has no field
     expect(viewOf(minecraftOf(8)).field).toBeNull();
+  });
+
+  it("gives an opened server's caption a second line where its address does not fit beside the rest", () => {
+    const at = (h: number) => viewOf(minecraftOf(4), { opened: "mc:2", stage: { x: 0, y: 60, w: 960, h } }).cards.find((c) => c.slot === "mc-2")!;
+    const [tall, short] = [at(700), at(420)];
+    expect(tall.join).toBe("mc-2.example.test:25565");
+    expect([tall.caption!.w > 520, tall.caption!.h]).toEqual([true, 30]);
+    // two lines of 13 px at 1.4, under 6 px
+    expect(short.caption!.h).toBeGreaterThanOrEqual(6 + 2 * 13 * 1.4);
+    expect(short.caption!.y + short.caption!.h).toBeLessThanOrEqual(480);
+  });
+
+  it("has an address to join while any listed server has one, whichever servers the 3D tiles show", () => {
+    // only the listed servers carry an address, and the tiles' turns take them to others
+    const later = [300, 301, 302, 303, 304, 305].map((n) => ({ n, at: NOW - 1000 }));
+    const v = viewOf(big(), { statuses: statuses(), renderer: "3d", pins: later });
+    expect(v.cards.filter((c) => c.box !== null).map((c) => c.slot)).toEqual(later.map((x) => `mc-${x.n}`));
+    expect(v.header!.join!.address).toBe("mc-1.example.test:25565");
   });
 
   it("draws nothing for servers whose host has not reported: no rows is not zero servers up", () => {
@@ -1025,9 +1051,9 @@ describe("a fleet with a field", () => {
     expect(v.field!.cells.every((c) => c.phase === "none")).toBe(true);
     // no count at all: "0 of 512 servers up" would be a reading nobody took
     expect(v.field!.headline.states).toBe("not reported yet");
-    expect(v.header!.up).toBe("512 servers, not reported yet");
-    expect(v.field!.ariaLabel).toBe("512 servers on one host: not reported yet");
-    expect(v.header!.median).toBe("Median restore to first chunk --");
+    expect(v.header!.up).toBe("not reported yet");
+    expect(v.field!.ariaLabel).toBe("512 servers · 1 host: not reported yet");
+    expect(v.header!.median).toBe("median restore --");
     // the tiles are the first servers, which the snapshot lists whole
     const shown = v.cards.filter((c) => c.box !== null);
     expect(shown.map((c) => c.slot)).toEqual(["mc-1", "mc-2", "mc-3", "mc-4", "mc-5", "mc-6"]);
@@ -1037,14 +1063,21 @@ describe("a fleet with a field", () => {
     expect([picked.box !== null, picked.dark, picked.timer, picked.ariaLabel]).toEqual([true, true, "Not reported", "mc-300, not reported"]);
     // rows that stopped coming: the same, with how long ago
     const gone = minecraftView(input(stateWith(big()), { statuses: statuses(), renderer: "3d", now: NOW + 9000 }));
-    expect(gone.header!.up).toBe("512 servers, no report for 9 s");
-    // Some servers reported: the count is over those, and the rest are named as not reported
-    // (they are not down: "500 of 512 servers up" would say twelve were).
+    expect(gone.header!.up).toBe("no report for 9 s");
+    // a host that restores a few at a time: the others wait, and the count is over all of them
     const some = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 500 ? row(3, 200, 3, 100, 410) : row(0)))), renderer: "3d" });
-    expect([some.header!.up, some.field!.headline.states]).toEqual(["500 of 500 servers up, 12 not reported", "500 running · 12 not reported"]);
-    // one host of two reporting, some of its servers restoring
+    expect([some.header!.up, some.field!.headline.states]).toEqual(["500 of 512 up", "500 of 512 up · 12 waiting"]);
+    const queued = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 299 ? row(3, 200, 3, 100, 410) : row(0)))), renderer: "3d", pins: [{ n: 300, at: NOW - 1000 }] }).cards.find((c) => c.slot === "mc-300")!;
+    expect([queued.dark, queued.timer, queued.ariaLabel]).toEqual([true, "Waiting", "mc-300, waiting to be restored"]);
+    // a server the snapshot lists says the same as its cell, and keeps a phase its host reported
+    const m = big();
+    const listed = (phase: string) => ({ ...m, tiles: m.tiles.map((t, i) => (i === 2 ? { ...t, phase } : t)) });
+    const third = (phase: string) => viewOf(listed(phase), { statuses: statuses(Array.from({ length: N }, (_, i) => (i === 2 ? row(0) : row(3, 200, 3, 100, 410)))), renderer: "3d", pins: [{ n: 3, at: NOW - 1000 }] }).cards.find((c) => c.slot === "mc-3")!;
+    expect([third("pending").timer, third("pending").ariaLabel]).toEqual(["Waiting", "mc-3, waiting to be restored"]);
+    expect(third("restoring").ariaLabel).toBe("mc-3, restoring");
+    // some up, some restoring, the rest waiting
     const half = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 250 ? row(3, 200, 3, 100, 410) : i < 256 ? row(1) : row(0)))), renderer: "3d" });
-    expect(half.header!.up).toBe("250 of 256 servers up, 256 not reported");
+    expect(half.header!.up).toBe("250 of 512 up");
   });
 
   it("puts a server the viewer picked into one tile, marks it, and moves no other", () => {

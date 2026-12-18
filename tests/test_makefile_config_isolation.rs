@@ -317,6 +317,11 @@ fn make_build_writes_the_config_beside_its_binary_not_the_user_wide_one() {
         "make build writes the shared user-wide config: {}",
         generate[0]
     );
+    assert!(
+        !generate[0].contains("|| true"),
+        "a build that cannot write its config or its checkout's path reports success: {}",
+        generate[0]
+    );
 }
 
 /// The recipe lines of `target`: the tab-indented lines after its rule line (the one

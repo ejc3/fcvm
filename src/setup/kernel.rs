@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use glob::glob;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -43,6 +45,13 @@ pub async fn ensure_kernel(
             profile_name
         )
     })?;
+
+    if profile_name == "default" {
+        if let Some(given) = &super::rootfs::load_plan()?.0.guest.kernel {
+            return super::guest_files::in_store(given, paths::kernel_dir(), "given-", ".bin")
+                .await;
+        }
+    }
 
     if profile.inherits_kernel() {
         // Runtime-only profile — uses default kernel
@@ -478,44 +487,44 @@ async fn ensure_custom_kernel(
 // Custom Kernel Helpers
 // ============================================================================
 
-/// Find the repo root by looking for Cargo.toml going up the directory tree.
+/// Whether `dir` is the root of an fcvm checkout.
+fn is_checkout(dir: &Path) -> bool {
+    dir.join("Cargo.toml").exists() && dir.join("rootfs-config.toml").exists()
+}
+
+/// The fcvm checkout that holds `dir`, if any.
+pub(crate) fn checkout_above(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|dir| is_checkout(dir))
+        .map(Path::to_path_buf)
+}
+
+/// The fcvm checkout to build from: the one that holds the current directory, or this
+/// binary's own.
 pub(crate) fn find_repo_root() -> Option<PathBuf> {
-    // Try CWD first
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("Cargo.toml").exists() && dir.join("rootfs-config.toml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
+    let cwd = std::env::current_dir().ok()?;
+    find_repo_root_from(&cwd, std::env::current_exe().ok().as_deref())
+}
 
-    // Try the repo path baked in at build time. This keeps locally-built
-    // binaries working when invoked from another directory while target/ is a
-    // symlink outside the repo (then /proc/self/exe resolves outside the repo
-    // and the executable-path fallback below cannot find Cargo.toml).
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.join("Cargo.toml").exists() && manifest_dir.join("rootfs-config.toml").exists()
-    {
-        return Some(manifest_dir);
+fn find_repo_root_from(cwd: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = checkout_above(cwd) {
+        return Some(root);
     }
-
-    // Try relative to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            // Check a few levels up from target/release/fcvm
-            for ancestor in exe_dir.ancestors().take(5) {
-                if ancestor.join("Cargo.toml").exists()
-                    && ancestor.join("rootfs-config.toml").exists()
-                {
-                    return Some(ancestor.to_path_buf());
-                }
-            }
-        }
+    // The checkout `make build` recorded beside the binary. `target/` can be a symlink out
+    // of the checkout, and then no directory above the executable is the checkout.
+    let exe = exe?;
+    let recorded = super::rootfs::build_checkout_path_beside(exe)
+        .and_then(|record| std::fs::read(record).ok())
+        .map(|path| PathBuf::from(OsString::from_vec(path)));
+    if let Some(root) = recorded.filter(|root| is_checkout(root)) {
+        return Some(root);
     }
-
-    None
+    // A few levels up from target/release/fcvm.
+    exe.parent()?
+        .ancestors()
+        .take(5)
+        .find(|dir| is_checkout(dir))
+        .map(Path::to_path_buf)
 }
 
 /// Compute SHA for custom kernel based on build inputs from profile config.
@@ -2560,8 +2569,38 @@ pub(crate) fn libc_version_tag() -> String {
 }
 
 fn probe_libc_version_tag() -> String {
-    // Try GNU libc first (most common on host and Ubuntu containers)
-    if let Ok(output) = std::process::Command::new("ldd").arg("--version").output() {
+    probe_libc_version_tag_using("ldd")
+}
+
+/// `ldd` names the program the non-glibc path asks; the glibc path never runs it.
+fn probe_libc_version_tag_using(ldd: &str) -> String {
+    // On glibc the running libc says its own version. `ldd` is a bash script
+    // there, so asking it needs a shell, and a host where none can start would
+    // hash a different tag into the pasta and Firecracker paths (#2669).
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: returns a pointer to a static NUL-terminated string.
+        let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        if let Some(tag) = glibc_version_tag(&version.to_string_lossy()) {
+            return tag;
+        }
+    }
+    probe_libc_version_tag_with_ldd(ldd)
+}
+
+/// `libc-2.39` from the version string glibc reports ("2.39"); `None` when it
+/// holds no dotted version.
+#[cfg_attr(not(target_env = "gnu"), allow(dead_code))]
+fn glibc_version_tag(version: &str) -> Option<String> {
+    let version = version.trim();
+    version.contains('.').then(|| format!("libc-{version}"))
+}
+
+/// Other libcs (musl): ask `ldd --version`. When that cannot run, the tag is
+/// `libc-unknown` on purpose: the binary built for an unidentified libc is not
+/// shared with any other host.
+fn probe_libc_version_tag_with_ldd(ldd: &str) -> String {
+    if let Ok(output) = std::process::Command::new(ldd).arg("--version").output() {
         // ldd --version prints to stdout on glibc, stderr on musl
         let text = String::from_utf8_lossy(&output.stdout);
         let text = if text.is_empty() {
@@ -2578,7 +2617,6 @@ fn probe_libc_version_tag() -> String {
             }
         }
     }
-    // Fallback: unknown libc, binary won't be shared
     "libc-unknown".to_string()
 }
 
@@ -4684,7 +4722,71 @@ async fn update_grub_config_at(
 
 #[cfg(test)]
 mod tests {
+    /// #2669: the tag must not depend on starting `ldd` (a bash script on glibc).
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn libc_tag_on_glibc_is_read_in_process_not_from_ldd() {
+        let from_ldd = probe_libc_version_tag_with_ldd("ldd");
+        assert!(from_ldd.starts_with("libc-2."), "ldd tag: {from_ldd}");
+        assert_eq!(
+            probe_libc_version_tag_using("/nonexistent/ldd"),
+            from_ldd,
+            "tag with no runnable ldd must equal what `ldd --version` reports"
+        );
+    }
+
+    #[test]
+    fn libc_tag_falls_back_to_unknown_only_when_ldd_cannot_run() {
+        assert_eq!(
+            probe_libc_version_tag_with_ldd("/nonexistent/ldd"),
+            "libc-unknown"
+        );
+        assert_eq!(glibc_version_tag("2.39").as_deref(), Some("libc-2.39"));
+        assert_eq!(glibc_version_tag(""), None);
+    }
+
     use super::*;
+
+    /// A binary run from outside its checkout finds the checkout `make build` recorded beside
+    /// it, also when `target/` is a symlink out of the checkout. The current directory's
+    /// checkout comes first, and a record of a checkout that is gone names nothing.
+    #[test]
+    fn a_binary_finds_the_checkout_recorded_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "").unwrap();
+            std::fs::write(root.join("rootfs-config.toml"), "").unwrap();
+            root
+        };
+        let (built, current) = (checkout("built"), checkout("current"));
+        let elsewhere = dir.path().join("elsewhere");
+        let exe = dir.path().join("targets/release/fcvm");
+        let record = crate::setup::rootfs::build_checkout_path_beside(&exe).unwrap();
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(find_repo_root_from(&elsewhere, Some(&exe)), None);
+
+        crate::setup::rootfs::record_checkout(&record, &built.join("src")).unwrap();
+        assert_eq!(
+            find_repo_root_from(&elsewhere, Some(&exe)),
+            Some(built.clone())
+        );
+        assert_eq!(
+            find_repo_root_from(&current.join("src"), Some(&exe)),
+            Some(current)
+        );
+
+        std::fs::remove_file(built.join("Cargo.toml")).unwrap();
+        assert_eq!(find_repo_root_from(&elsewhere, Some(&exe)), None);
+
+        crate::setup::rootfs::record_checkout(&record, &elsewhere).unwrap();
+        assert!(
+            !record.exists(),
+            "a build outside a checkout kept an old record"
+        );
+    }
 
     /// A Firecracker of another commit than the confined policy's gets no filter: nothing
     /// is built or written beside it, so a confined launch finds no filter and refuses it.
@@ -5475,9 +5577,27 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         );
     }
 
+    /// Fails the test at once, naming what to install, on a host without `dpkg-deb`: the
+    /// tests of stored packages build them with it, and [`check_stored_package`] reads them
+    /// with it. A CentOS Stream 10 host has none (#2605).
+    fn require_dpkg_deb() {
+        let found = std::process::Command::new("dpkg-deb")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert!(
+            found.as_ref().is_ok_and(|status| status.success()),
+            "this test runs dpkg-deb, which this host does not have ({found:?}): install \
+             the dpkg package (apt-get install dpkg on Debian and Ubuntu, dnf install dpkg \
+             on Fedora, or from EPEL on CentOS Stream and RHEL)"
+        );
+    }
+
     /// A small package built by `dpkg-deb --build`, its one file of `payload` random bytes
     /// (so its compressed payload is as long as the payload). It needs no root.
     fn build_test_deb(dir: &Path, name: &str, payload: usize) -> PathBuf {
+        require_dpkg_deb();
         let root = dir.join(format!("{name}-root"));
         std::fs::create_dir_all(root.join("DEBIAN")).unwrap();
         std::fs::create_dir_all(root.join("usr/share/fcvm-test")).unwrap();
@@ -5729,6 +5849,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     /// the install fall back to a build. It needs no root: the check fails before `dpkg -i`.
     #[tokio::test]
     async fn a_stored_file_that_is_not_an_archive_is_reported_as_unreadable() {
+        require_dpkg_deb();
         let t = test_store();
         let deb = t.root.join("built.deb");
         std::fs::write(&deb, b"not a deb").unwrap();

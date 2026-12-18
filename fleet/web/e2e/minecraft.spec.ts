@@ -124,27 +124,54 @@ test("each tile draws its world from its own view socket, and says its slot, tic
   // three bots on every tile
   for (const t of Object.values(await tilesNow(page))) expect(t.players.filter((p) => p.name.startsWith("fcvm_bot"))).toHaveLength(3);
   // the header
-  await expect(page.getByTestId("mc-up")).toHaveText("4 of 4 servers up");
-  await expect(page.getByTestId("mc-server")).toHaveText(SERVER);
-  await expect(page.getByTestId("mc-median")).toHaveText(/^Median restore to first chunk \d+\.\d\d s$/);
-  await expect(page.getByTestId("mc-slowest")).toHaveText(/^Slowest \d+\.\d\d s$/);
-  // nothing used yet is no line at all
-  await expect(page.getByTestId("mc-last-fork")).toHaveCount(0);
-  await expect(page.getByTestId("mc-last-reset-all")).toHaveCount(0);
+  await expect(page.getByTestId("mc-up")).toHaveText("4 of 4 up");
+  await expect(page.getByTestId("mc-median")).toHaveText(/^median restore \d+\.\d\d s$/);
+  await expect(page.getByTestId("mc-slowest")).toHaveText(/^slowest \d+\.\d\d s$/);
+  // nothing happened: nothing is said
+  await expect(page.getByTestId("mc-event")).toHaveCount(0);
   await expect(page.getByTestId("mc-stats")).not.toContainText("not used yet");
+  // Join, in the row: the version, one server's address to copy, and the server software; Escape and a press elsewhere close it
+  await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
+  await page.getByTestId("mc-join").click();
   await expect(page.getByTestId("mc-join-address")).toHaveText("mc-1.mc.example.test:25565");
-  await expect(page.getByTestId("mc-join")).toContainText("Join with Java Edition 26.3:");
-  // the join line is one line on a desktop screen
-  if (!isPhone(info)) {
-    expect(await page.getByTestId("mc-join").evaluate((el) => el.getBoundingClientRect().height)).toBeLessThan(40);
-  }
-  // its hint sits in that line, not over the tiles (it once took the wall's centred .hint style)
-  const inRow = await page.getByTestId("mc-join-hint").evaluate((el) => {
-    const h = el.getBoundingClientRect();
-    const row = el.parentElement!.getBoundingClientRect();
-    return getComputedStyle(el).position === "static" && h.top >= row.top - 1 && h.bottom <= row.bottom + 1;
+  await expect(page.getByTestId("mc-join-panel")).toContainText("Join with Java Edition 26.3:");
+  await expect(page.getByTestId("mc-server")).toHaveText(SERVER);
+  await expect(page.getByTestId("mc-join-panel")).toBeInViewport({ ratio: 1 });
+  // and it is over the tiles, all of it, where they reach under it: a press on it is not one on a server
+  const size = page.viewportSize()!;
+  if (!isPhone(info)) await page.setViewportSize({ width: 720, height: 900 });
+  await page.waitForTimeout(200);
+  const over = await page.getByTestId("mc-join-panel").evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const tiles = [...document.querySelectorAll(".mc-tile")].map((t) => t.getBoundingClientRect());
+    const at = [0.05, 0.35, 0.65, 0.95].flatMap((x) => [0.1, 0.5, 0.9].map((y) => [r.x + x * r.width, r.y + y * r.height] as const));
+    return { tile: at.some(([x, y]) => tiles.some((t) => x > t.left && x < t.right && y > t.top && y < t.bottom)), covered: at.filter(([x, y]) => !el.contains(document.elementFromPoint(x, y))).length };
   });
-  expect(inRow).toBe(true);
+  expect(over).toEqual({ tile: true, covered: 0 });
+  await page.setViewportSize(size);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
+  await expect(page.getByTestId("mc-join")).toBeFocused();
+  await page.getByTestId("mc-join").click();
+  await page.locator("footer h1").click({ force: true });
+  await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
+  // a server's own address is said where it is the one looked at, not under every tile
+  await expect(page.getByTestId("mc-join-mc-2")).toHaveCount(0);
+  // a tile's buttons: under the pointer or the keyboard's focus, and always for a finger
+  const shown = () => page.getByTestId("mc-actions-mc-2").evaluate((el) => getComputedStyle(el).opacity);
+  if (isPhone(info)) expect(await shown()).toBe("1");
+  else {
+    await page.mouse.move(2, 2);
+    await expect.poll(shown).toBe("0");
+    await page.getByTestId("mc-canvas-mc-2").hover();
+    await expect.poll(shown).toBe("1");
+    await page.mouse.move(2, 2);
+    await expect.poll(shown).toBe("0");
+    await page.getByTestId("mc-canvas-mc-2").focus();
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("mc-reset-mc-2")).toBeFocused();
+    await expect.poll(shown).toBe("1");
+  }
   // the tab says which mode it is, and a mode that is not one keeps the wall's title
   await expect(page).toHaveTitle("Minecraft");
   const other = await page.context().newPage();
@@ -192,7 +219,7 @@ test("Reset throws a server away: dark with a running timer, then back with a ne
   await expect(page.getByTestId("mc-tile-mc-3")).toHaveAttribute("data-phase", "live", { timeout: 15_000 });
 });
 
-test("Fork copies a running server into the next one: the copy says Forked from, and the header gives the fork's times", async ({ page }) => {
+test("Fork copies a running server into the next one: the copy says Forked from, and the line of facts gives the fork's times for a while", async ({ page }) => {
   await openMinecraft(page);
   await page.getByTestId("mc-fork-mc-3").click();
   await expect(page.getByTestId("mc-timer-mc-4")).toHaveText(/^Forking \d+\.\d s$/);
@@ -201,12 +228,15 @@ test("Fork copies a running server into the next one: the copy says Forked from,
   await expect(page.getByTestId("mc-tile-mc-4")).toHaveAttribute("data-phase", "live", { timeout: 15_000 });
   await expect(page.getByTestId("mc-forked-mc-4")).toHaveText(/^Forked from mc-3 in \d+\.\d\d s/);
   expect(seconds(await page.getByTestId("mc-forked-mc-4").textContent())).toBeGreaterThanOrEqual(2.5);
-  await expect(page.getByTestId("mc-last-fork")).toHaveText(/^Last fork (just now|\d+ s ago): mc-3 to mc-4 in \d+\.\d\d s \(snapshot 0\.60 s, restore \d+\.\d\d s\)$/);
+  await expect(page.getByTestId("mc-event")).toHaveText(/^mc-3 forked to mc-4 in \d+\.\d\d s \(snapshot 0\.60 s, restore \d+\.\d\d s\)$/);
   expect((await mockMc()).tiles[3]).toMatchObject({ forked_from: "mc-3", last_relaunch: { by: "fork:mc-3" } });
   await expect.poll(async () => (await drawnShare(page, "mc-4")).share, { timeout: 10_000 }).toBeGreaterThan(0.9);
   // one fork per 10 s per client
   await page.getByTestId("mc-fork-mc-1").click();
   await expect(page.getByTestId("mc-notice")).toHaveText("one fork per 10 s per client");
+  // an event, not a record: the line goes, and the copy keeps its label
+  await expect(page.getByTestId("mc-event")).toHaveCount(0, { timeout: 20_000 });
+  await expect(page.getByTestId("mc-forked-mc-4")).toBeVisible();
 });
 
 test("taking a server over drives its first bot: a key moves it, the panel times the first change, and giving it back resets the server", async ({ page }, info) => {
@@ -450,7 +480,7 @@ test("a server lent to another viewer shows no panel and cannot be reset, forked
   await page.getByTestId("mc-take-mc-4").click();
   await expect(page.getByTestId("mc-panel")).toBeVisible();
   await expect(other.getByTestId("mc-panel")).toHaveCount(0);
-  await expect(other.getByTestId("mc-lent-mc-4")).toHaveText(/^Lent to another viewer until \d\d:\d\d:\d\d UTC$/);
+  await expect(other.getByTestId("mc-lent-mc-4")).toHaveText(/^Lent until \d\d:\d\d:\d\d UTC$/);
   await expect(other.getByTestId("mc-take-mc-4")).toBeDisabled();
   await expect(other.getByTestId("mc-reset-mc-4")).toBeDisabled();
   await expect(other.getByTestId("mc-take-mc-1")).toBeEnabled();
@@ -638,19 +668,12 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   await openMinecraft(page);
   expect(await renderer(page)).toBe("3d");
   await expect(page.getByTestId("mc-gl")).toHaveCount(1);
-  // what is drawn from data and what is filled in: under the header where there is a line for it, else under an opened server
-  await expect(page.getByTestId("mc-drawn")).toHaveText("Drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.");
-  if (isPhone(test.info())) await expect(page.getByTestId("mc-drawn")).toBeHidden();
-  else await expect(page.getByTestId("mc-drawn")).toBeVisible();
   await expect.poll(async () => (await stageNow(page))!.held).toBe(SLOTS.length);
   const st = (await stageNow(page))!;
-  // a renderer that draws on the CPU starts at the guard's last level, and every tile says the view is reduced
+  // a renderer that draws on the CPU starts at the guard's last level, and every tile's description says the view is reduced
   if (st.software) {
     expect(st.level).toBeGreaterThan(0);
-    for (const slot of SLOTS) {
-      await expect(page.getByTestId(`mc-note-${slot}`)).toHaveText("Reduced detail");
-      await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(/, reduced detail$/);
-    }
+    for (const slot of SLOTS) await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(/, reduced detail$/);
   }
   // six draw calls a world
   expect(st.calls).toBe(SLOTS.length * 6);
@@ -659,8 +682,7 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   expect(new Set(eyes).size).toBe(SLOTS.length);
   // the camera flies: with the frame-time guard off (this renderer is software), a tile's eye moves
   await page.evaluate(() => window.__minecraft!.setBudget(false));
-  // at full detail nothing is said
-  for (const slot of SLOTS) await expect(page.getByTestId(`mc-note-${slot}`)).toHaveCount(0);
+  await expect(page.getByTestId("mc-note")).toHaveCount(0);
   const eye = async () => (await stageNow(page))!.shots["mc:1"]!.eye.join();
   const first = await eye();
   await expect.poll(eye).not.toBe(first);
@@ -696,7 +718,7 @@ test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own mov
   if (dir) await page.screenshot({ path: `${dir}/minecraft-3d-${test.info().project.name}.png` });
 });
 
-test("a browser with no WebGL2 gets the flat map, and every tile says so", async ({ browser }, info) => {
+test("a browser with no WebGL2 gets the flat map, and the page says so", async ({ browser }, info) => {
   const context = await browser.newContext(info.project.use);
   await context.addInitScript(() => {
     const real = HTMLCanvasElement.prototype.getContext;
@@ -709,10 +731,9 @@ test("a browser with no WebGL2 gets the flat map, and every tile says so", async
   expect(await renderer(page)).toBe("flat");
   await expect(page.getByTestId("mc-gl")).toHaveCount(0);
   expect(await stageNow(page)).toBeNull();
-  await expect(page.getByTestId("mc-drawn")).toHaveCount(0);
+  await expect(page.getByTestId("mc-note")).toHaveText("Flat map: no WebGL2 in this browser.");
   expect(await drawnShare(page, SLOTS[0]!, true)).toEqual({ share: 0, colours: 1 });
   for (const slot of SLOTS) {
-    await expect(page.getByTestId(`mc-note-${slot}`)).toHaveText("Flat map: no WebGL2 in this browser.");
     await expect(page.getByTestId(`mc-desc-${slot}`)).toHaveText(new RegExp(`^${slot}, running.*, flat map$`));
     // the canvas is a button that says what it does; what it shows is its description
     await expect(page.getByTestId(`mc-canvas-${slot}`)).toHaveAttribute("aria-label", `Open ${slot}`);
@@ -795,7 +816,8 @@ test("a click or Enter opens one server to the whole stage, and Escape or All se
   await expect(page.getByTestId("mc-close")).toBeVisible();
   // focus goes with the view: to All servers, and back to the tile when the wall returns
   await expect(page.getByTestId("mc-close")).toBeFocused();
-  await expect(page.getByTestId("mc-about-mc-3")).toHaveText("Drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.");
+  // the opened server says its own address
+  await expect(page.getByTestId("mc-join-mc-3")).toHaveText("mc-3.mc.example.test:25565");
   for (const slot of ["mc-1", "mc-2", "mc-4"]) await expect(page.getByTestId(`mc-tile-${slot}`)).toHaveCount(0);
   const big = (await page.getByTestId("mc-tile-mc-3").boundingBox())!;
   expect(big.width).toBeGreaterThan(1.05 * small.width);
@@ -853,7 +875,7 @@ test("a lost WebGL context gives the flat map and says the 3D view was lost; a r
   });
   await expect.poll(() => renderer(page)).toBe("flat");
   await expect(page.locator(".mc-flight")).toHaveCount(0);
-  await expect(page.getByTestId("mc-note-mc-1")).toHaveText("3D view lost; showing the flat map.");
+  await expect(page.getByTestId("mc-note")).toHaveText("3D view lost; showing the flat map.");
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share).toBeGreaterThan(0.9);
   // the tile taking the copy shows its own timer, or the world once it runs: never nothing
   await expect(page.getByTestId("mc-tile-mc-2")).not.toHaveClass(/\btaking\b/);
@@ -866,7 +888,9 @@ test("a lost WebGL context gives the flat map and says the 3D view was lost; a r
 
 // ---- a fleet of hundreds: the field ----------------------------------------------------------
 
-test.describe("a fleet of hundreds of servers on one host", () => {
+test.describe("a fleet of hundreds of servers · 1 host", () => {
+  /** What a cell's readout says of its picture: how old it is, never that it is live. */
+  const PICTURE = "(?:picture not read yet|picture \\d+ s old(?:, \\d+ columns? changed)?)";
   const fieldNow = (page: Page) => page.evaluate(() => window.__minecraft!.view().field);
   const resize = async (servers: number, perHost: number) => {
     await admin("/mock/minecraft", { servers, per_host: perHost, status_off: false });
@@ -875,25 +899,28 @@ test.describe("a fleet of hundreds of servers on one host", () => {
   const openField = async (page: Page, servers: number) => {
     await page.goto("/?mode=minecraft&debug=1");
     await page.waitForFunction(() => window.__minecraft !== undefined);
-    await expect(page.getByTestId("mc-field-servers")).toHaveText(`${servers} servers on one host`, { timeout: 20_000 });
-    await expect(page.getByTestId("mc-field-states")).toHaveText(`${servers} running`, { timeout: 20_000 });
+    await expect(page.getByTestId("mc-field-servers")).toHaveText(`${servers} servers · 1 host`, { timeout: 20_000 });
+    await expect(page.getByTestId("mc-field-states")).toHaveText(`${servers} of ${servers} up`, { timeout: 20_000 });
   };
 
   test.beforeAll(() => resize(512, 512));
   test.afterAll(() => resize(4, 8));
 
-  test("512 servers are 512 cells with real state, six of them drawn in 3D, and only those six open a view socket", async ({ page }, info) => {
+  test("512 servers are 512 cells with real state, six of them drawn in 3D, and only those six hold a view socket open", async ({ page }, info) => {
     await openField(page, 512);
     // the headline: the count, and the density from the host's own readings
-    await expect(page.getByTestId("mc-field-density")).toHaveText(
-      isPhone(info) ? /^\d+\.\d per busy CPU · \d+\.\d per GiB in use$/ : /^\d+\.\d per busy CPU \(\d+\.\d of 192 busy\)$/,
-    );
-    if (!isPhone(info)) await expect(page.getByTestId("mc-field-density-mem")).toHaveText(/^\d+\.\d per GiB in use \(\d+ GiB\)$/);
-    // the field's words fit their room: no line is cut off or laid over another
-    const text = await page.locator(".mc-field-text").evaluate((el) => ({ room: el.clientHeight, need: el.scrollHeight, cut: [...el.querySelectorAll("p")].filter((p) => p.scrollWidth > p.clientWidth + 1).length }));
+    await expect(page.getByTestId("mc-field-density")).toHaveText(/^\d+\.\d\d CPU per server$/);
+    await expect(page.getByTestId("mc-field-density")).toHaveAttribute("title", /^\d+\.\d\d CPU per server \(\d+\.\d of 192 CPUs busy\)$/);
+    await expect(page.getByTestId("mc-field-density-mem")).toHaveText(/^\d+ MiB per server$/);
+    // the count is the largest thing said on the page, and the words fit their room: no line is cut off or laid over another
+    const text = await page.locator(".mc-head").evaluate((el) => ({ room: el.clientHeight, need: el.scrollHeight, cut: [...el.querySelectorAll("p")].filter((p) => p.scrollWidth > p.clientWidth + 1).length }));
     expect(text.need).toBeLessThanOrEqual(text.room);
     expect(text.cut).toBe(0);
-    await expect(page.getByTestId("mc-up")).toHaveText("512 of 512 servers up");
+    const sizes = await page.evaluate(() => {
+      const px = (el: Element) => Number.parseFloat(getComputedStyle(el).fontSize);
+      return { count: px(document.querySelector('[data-testid="mc-field-servers"]')!), rest: Math.max(...[...document.querySelectorAll("main h1, main p, main a, main button, .mc-field p, .mc-tile *, .mc-caption *")].map(px)) };
+    });
+    expect(sizes.count).toBeGreaterThan(1.5 * sizes.rest);
     const f = (await fieldNow(page))!;
     expect(f.cells).toHaveLength(512);
     expect(f.cells.every((c) => c.phase === "running" && c.tps !== null && c.tps >= 19.9 && c.players === 3 && c.ageS !== null)).toBe(true);
@@ -922,9 +949,15 @@ test.describe("a fleet of hundreds of servers on one host", () => {
       expect(t.w).toBeGreaterThan(60);
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    // the field is the larger part of the stage, and its cells fill it
+    if (!isPhone(info)) {
+      expect(boxes.field.w).toBeGreaterThan(0.5 * vp.width);
+      expect(f.layout!.cols * f.layout!.rows, "every row is full").toBe(512);
+      expect(Math.min(f.layout!.cellW, f.layout!.cellH)).toBeGreaterThan(14);
+    }
     // on a laptop every cell is on screen at once; on a phone a cell is never smaller than a finger can pick, and the field scrolls when they do not all fit
     const scroller = page.locator(".mc-field-scroll");
-    expect(f.layout!.cell).toBeGreaterThanOrEqual(9);
+    expect(Math.min(f.layout!.cellW, f.layout!.cellH)).toBeGreaterThanOrEqual(9);
     if (!isPhone(info)) expect(f.layout!.scrolls).toBe(false);
     expect(await scroller.evaluate((el) => el.scrollHeight > el.clientHeight + 1)).toBe(f.layout!.scrolls);
     // the field's own rows fit under the cells: the stepper with what one cell is, and what the marks mean
@@ -936,7 +969,7 @@ test.describe("a fleet of hundreds of servers on one host", () => {
     expect(under.legendBottom).toBeLessThanOrEqual(under.fieldBottom + 0.5);
     expect(under.readoutBottom).toBeLessThanOrEqual(under.legendTop + 0.5);
     expect(under.scrollBottom).toBeLessThanOrEqual(under.legendTop + 0.5);
-    await expect(page.getByTestId("mc-field-legend")).toHaveText("20 TPSslowerrestoringforkingfailednot reportedringed: in 3Dlighter: just up");
+    await expect(page.getByTestId("mc-field-legend")).toHaveText("slowerwaitingrestoringforkingfailedno reportringed: in 3Dglowing: just up");
     // every word of it is inside its room: none cut at the right edge or pushed below
     const legend = await page.getByTestId("mc-field-legend").evaluate((el) => {
       const box = el.getBoundingClientRect();
@@ -963,17 +996,80 @@ test.describe("a fleet of hundreds of servers on one host", () => {
     if (dir) await page.screenshot({ path: `${dir}/minecraft-field-512-${info.project.name}.png` });
   });
 
+  test("a 3D tile's buttons and caption are whole or not drawn, on a short phone too", async ({ page }, info) => {
+    // 2026-12-16, staging at 390x664: every tile was 58 px wide, its buttons read "R", "F", "Ta"
+    // over the picture and the caption's third line was cut off.
+    const sizes = isPhone(info) ? [page.viewportSize()!, { width: 390, height: 664 }] : [page.viewportSize()!, { width: 720, height: 640 }];
+    for (const size of sizes) {
+      await page.setViewportSize(size);
+      await openField(page, 512);
+      await expect(page.locator(".mc-tile")).toHaveCount(6);
+      await expect.poll(async () => Object.values(await tilesNow(page)).filter((t) => t.open).length, { timeout: 20_000 }).toBe(6);
+      const cut = await page.evaluate(() => {
+        const bad: string[] = [];
+        for (const tile of document.querySelectorAll<HTMLElement>(".mc-tile")) {
+          const box = tile.getBoundingClientRect();
+          for (const b of tile.querySelectorAll<HTMLElement>(".buttons .btn")) {
+            const r = b.getBoundingClientRect();
+            if (b.scrollWidth > b.clientWidth + 1 || r.left < box.left - 0.5 || r.right > box.right + 0.5) bad.push(`${tile.dataset.testid} button "${b.textContent}" is ${Math.round(b.clientWidth)} of ${b.scrollWidth} px`);
+          }
+        }
+        for (const cap of document.querySelectorAll<HTMLElement>(".mc-caption")) {
+          const box = cap.getBoundingClientRect();
+          for (const c of cap.children) {
+            const r = c.getBoundingClientRect();
+            if (r.bottom > box.bottom + 0.5 || r.right > box.right + 0.5) bad.push(`${cap.dataset.testid} "${c.textContent}" is outside its caption, ${Math.round(box.width)}x${Math.round(box.height)} px`);
+          }
+        }
+        return bad;
+      });
+      expect(cut, `${size.width}x${size.height}`).toEqual([]);
+      const dir = process.env.FLEET_SCREENSHOT_DIR;
+      if (dir) await page.screenshot({ path: `${dir}/minecraft-field-tiles-${size.width}x${size.height}.png` });
+    }
+  });
+
+  test("a failed server on a tile too narrow for its buttons opens from its tile, and is reset from there", async ({ page }, info) => {
+    // A dark tile's picture did not open its server, so a narrow failed tile had no Reset of its own.
+    const phone = isPhone(info);
+    await page.setViewportSize(phone ? { width: 390, height: 664 } : { width: 720, height: 640 });
+    await openField(page, 512);
+    const f = (await fieldNow(page))!;
+    const k = Array.from({ length: 40 }, (_, j) => j + 17).find((n) => !f.shown.includes(n))!;
+    await admin("/mock/minecraft", { failed: [k] });
+    try {
+      await expect.poll(async () => (await fieldNow(page))!.cells[k - 1]!.phase, { timeout: 10_000 }).toBe("failed");
+      const canvas = (await page.getByTestId("mc-field-canvas").boundingBox())!;
+      const at = { x: canvas.x + ((k - 1) % f.layout!.cols) * f.layout!.cellW + f.layout!.cellW / 2, y: canvas.y + Math.floor((k - 1) / f.layout!.cols) * f.layout!.cellH + f.layout!.cellH / 2 };
+      if (phone) {
+        await page.touchscreen.tap(at.x, at.y);
+        await page.getByTestId("mc-cell-show").tap();
+      } else {
+        await page.mouse.click(at.x, at.y);
+      }
+      const tile = page.getByTestId(`mc-tile-mc-${k}`);
+      await expect(tile).toHaveAttribute("data-phase", "dark");
+      await expect(page.getByTestId(`mc-actions-mc-${k}`)).toHaveCount(0);
+      await page.getByTestId(`mc-canvas-mc-${k}`).click();
+      await page.getByTestId(`mc-reset-mc-${k}`).click();
+      await expect.poll(async () => (await record()).intents.filter((x) => x.name === "minecraft_reset").at(-1)?.args).toEqual({ slot: `mc-${k}` });
+    } finally {
+      await admin("/mock/minecraft", { failed: [] });
+    }
+  });
+
   test("a cell says what its server is, and picking it brings that server into a 3D tile until it is unpinned", async ({ page }, info) => {
     await openField(page, 512);
     const f = (await fieldNow(page))!;
     const phone = isPhone(info);
-    const says = (n: number) => (phone ? new RegExp(`^mc-${n} · running · \\d+\\.\\d TPS$`) : new RegExp(`^mc-${n} · running · \\d+\\.\\d TPS · 3 players · up .+ · restored in \\d+\\.\\d\\d s$`));
+    const says = (n: number) => (phone ? new RegExp(`^mc-${n} · running · \\d+\\.\\d TPS · ${PICTURE}$`) : new RegExp(`^mc-${n} · running · \\d+\\.\\d TPS · 3 players · up .+ · restored in \\d+\\.\\d\\d s · ${PICTURE}$`));
     // a server in the first rows that is not in a tile now
     const i = Array.from({ length: 40 }, (_, k) => k).find((k) => !f.shown.includes(k + 1))!;
     const canvas = (await page.getByTestId("mc-field-canvas").boundingBox())!;
-    const at = { x: canvas.x + (i % f.layout!.cols) * f.layout!.cell + f.layout!.cell / 2, y: canvas.y + Math.floor(i / f.layout!.cols) * f.layout!.cell + f.layout!.cell / 2 };
-    await expect(page.getByTestId("mc-cell-readout")).toHaveText(phone ? "Tap a server, or step to one." : "Pick a server to see it in 3D.");
-    await expect(page.getByTestId("mc-cell-show")).toBeDisabled();
+    const at = { x: canvas.x + (i % f.layout!.cols) * f.layout!.cellW + f.layout!.cellW / 2, y: canvas.y + Math.floor(i / f.layout!.cols) * f.layout!.cellH + f.layout!.cellH / 2 };
+    await expect(page.getByTestId("mc-cell-readout")).toHaveText(phone ? "Tap a square to see which server it is." : "Each square is one server's world from above. Click one to see it in 3D.");
+    // nothing is offered for a server nobody has pointed at
+    for (const id of ["mc-cell-prev", "mc-cell-next", "mc-cell-show"]) await expect(page.getByTestId(id)).toHaveCount(0);
     await page.mouse.move(at.x, at.y);
     await expect(page.getByTestId("mc-cell-readout")).toHaveText(says(i + 1));
     await expect(page.getByTestId(`mc-tile-mc-${i + 1}`)).toHaveCount(0);
@@ -987,26 +1083,33 @@ test.describe("a fleet of hundreds of servers on one host", () => {
     await expect.poll(async () => (await drawnShare(page, `mc-${i + 1}`)).share, { timeout: 20_000 }).toBeGreaterThan(0.9);
     await expect(page.getByTestId(`mc-tps-mc-${i + 1}`)).toHaveText(/^\d+\.\d TPS$/);
     await expect(page.getByTestId(`mc-up-in-mc-${i + 1}`)).toHaveText(/^Up in \d+\.\d\d s$/);
-    for (const b of ["reset", "fork"]) await expect(page.getByTestId(`mc-${b}-mc-${i + 1}`)).toBeEnabled();
     await expect(page.getByTestId(`mc-unpin-mc-${i + 1}`)).toBeVisible();
+    // a tile too narrow for its buttons (a phone's, or a small window's) draws none: its picture opens the server, which has them
+    const narrowTile = !(await view(page)).cards.find((c) => c.slot === `mc-${i + 1}`)!.showActions;
+    if (narrowTile) {
+      await expect(page.getByTestId(`mc-actions-mc-${i + 1}`)).toHaveCount(0);
+      await page.getByTestId(`mc-canvas-mc-${i + 1}`).click();
+    }
+    for (const b of ["reset", "fork"]) await expect(page.getByTestId(`mc-${b}-mc-${i + 1}`)).toBeEnabled();
     // an action names the server itself: Reset on this tile resets this server and no other
     await page.getByTestId(`mc-reset-mc-${i + 1}`).click();
     await expect.poll(async () => (await record()).intents.filter((x) => x.name === "minecraft_reset").at(-1)?.args).toEqual({ slot: `mc-${i + 1}` });
     await expect.poll(async () => (await fieldNow(page))!.cells.filter((c) => c.phase === "restoring").map((c) => c.n), { timeout: 10_000 }).toEqual([i + 1]);
+    if (narrowTile) await page.getByTestId("mc-close").click();
     // it stays on its tile through its restore, and is given back to the rotation by Unpin
     await expect(page.getByTestId(`mc-tile-mc-${i + 1}`)).toHaveAttribute("data-phase", "live", { timeout: 20_000 });
     await page.getByTestId(`mc-unpin-mc-${i + 1}`).click();
     await expect(page.getByTestId(`mc-tile-mc-${i + 1}`)).toHaveCount(0, { timeout: 15_000 });
     expect((await fieldNow(page))!.pinned).toEqual([]);
     // A finger: a cell is smaller than a fingertip, so a tap only points. The row under the
-    // field says what was hit, steps to the next server either way, and Show picks it.
+    // field says what was hit, steps to the next server either way, and See in 3D picks it.
     if (phone) {
       const now = (await fieldNow(page))!;
       const j = Array.from({ length: 40 }, (_, k) => k).find((k) => k !== i && !now.shown.includes(k + 1) && !now.shown.includes(k + 2))!;
       // the page has scrolled to the tiles by now: find the field again
       await page.getByTestId("mc-field-canvas").scrollIntoViewIfNeeded();
       const c2 = (await page.getByTestId("mc-field-canvas").boundingBox())!;
-      await page.touchscreen.tap(c2.x + (j % f.layout!.cols) * f.layout!.cell + f.layout!.cell / 2, c2.y + Math.floor(j / f.layout!.cols) * f.layout!.cell + f.layout!.cell / 2);
+      await page.touchscreen.tap(c2.x + (j % f.layout!.cols) * f.layout!.cellW + f.layout!.cellW / 2, c2.y + Math.floor(j / f.layout!.cols) * f.layout!.cellH + f.layout!.cellH / 2);
       await expect(page.getByTestId("mc-cell-readout")).toHaveText(says(j + 1));
       await page.waitForTimeout(400);
       await expect(page.getByTestId(`mc-tile-mc-${j + 1}`)).toHaveCount(0);
@@ -1040,7 +1143,7 @@ test.describe("a fleet of hundreds of servers on one host", () => {
         const el = document.querySelector(".mc-field-scroll")!;
         return { top: el.scrollTop, view: el.clientHeight, y: row * cell, cell };
       },
-      { row: Math.floor((start - 1 + rows * f.layout!.cols) / f.layout!.cols), cell: f.layout!.cell },
+      { row: Math.floor((start - 1 + rows * f.layout!.cols) / f.layout!.cols), cell: f.layout!.cellH },
     );
     expect(seen.y).toBeGreaterThanOrEqual(seen.top);
     expect(seen.y + seen.cell).toBeLessThanOrEqual(seen.top + seen.view + 0.5);
@@ -1053,6 +1156,93 @@ test.describe("a fleet of hundreds of servers on one host", () => {
       await page.keyboard.press("Enter");
       await expect(page.getByTestId(`mc-tile-mc-${last}`)).toHaveCount(1);
     }
+  });
+
+  test("each cell is its server's own world once read, a few sockets at a time, a reset server first, and nothing is read while the tab is hidden", async ({ page }, info) => {
+    const views = { open: 0, most: 0 };
+    page.on("websocket", (ws) => {
+      if (!ws.url().endsWith("/view")) return;
+      views.most = Math.max(views.most, ++views.open);
+      ws.on("close", () => views.open--);
+    });
+    await openField(page, 512);
+    const sweep = () => page.evaluate(() => window.__minecraft!.sweep()!);
+    await expect.poll(async () => (await sweep()).own.length, { timeout: 30_000 }).toBeGreaterThan(20);
+    // what their bots built is in their colours, which the ground has nowhere
+    const built = () =>
+      page.getByTestId("mc-field-canvas").evaluate((c: HTMLCanvasElement) => {
+        const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+        let [red, blue] = [0, 0];
+        for (let k = 0; k < d.length; k += 4) {
+          if (d[k]! > 190 && d[k + 1]! < 120 && d[k + 2]! < 120) red++;
+          if (d[k + 2]! > 190 && d[k]! < 150 && d[k + 1]! < 150) blue++;
+        }
+        return Math.min(red, blue);
+      });
+    await expect.poll(built).toBeGreaterThan(100);
+    // pointed at, a cell says how old its picture is
+    if (!isPhone(info)) {
+      const f = (await fieldNow(page))!;
+      const i = (await sweep()).own[0]! - 1;
+      const box = (await page.getByTestId("mc-field-canvas").boundingBox())!;
+      await page.mouse.move(box.x + ((i % f.layout!.cols) + 0.5) * f.layout!.cellW, box.y + (Math.floor(i / f.layout!.cols) + 0.5) * f.layout!.cellH);
+      await expect(page.getByTestId("mc-cell-readout")).toHaveText(new RegExp(`^mc-${i + 1} · .* · picture \\d+ s old, \\d+ columns? changed$`));
+    }
+    // a server far down the queue is reset: its new world is read next, before hundreds never read
+    const far = Array.from({ length: 100 }, (_, k) => 512 - k);
+    const before = await sweep();
+    const n = far.find((x) => !before.own.includes(x))!;
+    await page.evaluate((slot) => void window.__minecraft!.client.act("minecraft_reset", { slot }), `mc-${n}`);
+    await expect.poll(async () => (await fieldNow(page))!.cells.find((c) => c.n === n)!.phase, { timeout: 10_000 }).toBe("restoring");
+    await expect.poll(async () => (await sweep()).own.includes(n), { timeout: 12_000 }).toBe(true);
+    const s = await sweep();
+    expect(s.own.length, "it did not wait for the others").toBeLessThan(400);
+    expect(s.failed).toBe(0);
+    // the 3D tiles' six and the sweep's three; a tile's cut may have the old one closing yet
+    expect(s.mostOpen).toBeLessThanOrEqual(3);
+    expect(views.most).toBeLessThanOrEqual(12);
+    // the tab is hidden: what is being read is dropped, and nothing more is
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const hidden = await sweep();
+    expect(hidden.open).toBe(0);
+    await page.waitForTimeout(1500);
+    expect((await sweep()).opened).toBe(hidden.opened);
+    await page.evaluate(() => {
+      delete (document as unknown as { visibilityState?: string }).visibilityState;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect.poll(async () => (await sweep()).opened).toBeGreaterThan(hidden.opened);
+  });
+
+  test("a tile whose world is on its way shows its server's square until the 3D view is there", async ({ page }) => {
+    // hold every view socket of the server picked below back until the test lets it go
+    let go = () => {};
+    const gate = new Promise<void>((done) => (go = done));
+    await page.routeWebSocket(/\/mc-509\/view$/, async (ws) => {
+      const early: (string | Buffer)[] = [];
+      let up: ReturnType<typeof ws.connectToServer> | null = null;
+      ws.onMessage((m) => (up ? up.send(m) : void early.push(m)));
+      await gate;
+      up = ws.connectToServer();
+      up.onMessage((m) => ws.send(m));
+      for (const m of early) up.send(m);
+    });
+    await openField(page, 512);
+    await expect.poll(async () => page.evaluate(() => window.__minecraft!.sweep()!.own.length), { timeout: 20_000 }).toBeGreaterThan(5);
+    const f = (await fieldNow(page))!;
+    await page.locator(".mc-field-scroll").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    const canvas = (await page.getByTestId("mc-field-canvas").boundingBox())!;
+    await page.mouse.click(canvas.x + ((508 % f.layout!.cols) + 0.5) * f.layout!.cellW, canvas.y + (Math.floor(508 / f.layout!.cols) + 0.5) * f.layout!.cellH);
+    const still = page.getByTestId("mc-still-mc-509");
+    await expect(still).toBeVisible();
+    // not read yet either: the starting world, faint
+    await expect(still).toHaveAttribute("data-shown", "false");
+    go();
+    await expect(still).toBeHidden({ timeout: 15_000 });
+    await expect.poll(async () => (await drawnShare(page, "mc-509")).share, { timeout: 20_000 }).toBeGreaterThan(0.9);
   });
 
   test("opening a server from a tile holds it until the viewer closes it, and the field is drawn again after", async ({ browser }, info) => {
@@ -1105,7 +1295,7 @@ test.describe("a fleet of hundreds of servers on one host", () => {
     await openField(page, 512);
     await page.getByTestId("mc-reset-all").click();
     await expect(page.getByTestId("mc-wave")).toHaveText(/^Reset all: \d+ of 512 back · \d+\.\d a second · \d+\.\d s$/, { timeout: 10_000 });
-    await expect(page.getByTestId("mc-field-states")).toHaveText(/^\d+ running · \d+ restoring$/);
+    await expect(page.getByTestId("mc-field-states")).toHaveText(/^\d+ of 512 up · \d+ restoring$/);
     // The tiles keep their servers through it: over the wave's first 5 s at most three tiles cut
     // (one a turn, 2 s apart), where an index into the running servers moved all six every second.
     const cuts = await page.evaluate(
@@ -1130,7 +1320,7 @@ test.describe("a fleet of hundreds of servers on one host", () => {
     const early = await back();
     await expect.poll(back, { timeout: 20_000 }).toBeGreaterThan(early);
     await expect(page.getByTestId("mc-wave")).toHaveText(/^Reset all: 512 servers back in \d+ s \(\d+\.\d a second\)$/, { timeout: 60_000 });
-    await expect(page.getByTestId("mc-field-states")).toHaveText("512 running");
+    await expect(page.getByTestId("mc-field-states")).toHaveText("512 of 512 up");
     // the time stands still once it is whole
     const said = await page.getByTestId("mc-wave").textContent();
     await page.waitForTimeout(1500);
@@ -1149,16 +1339,15 @@ test.describe("a fleet of hundreds of servers on one host", () => {
     await openField(page, 512);
     await admin("/mock/minecraft", { status_off: true });
     try {
-      // no count is given for servers nobody reported: never "0 of 512 servers up"
+      // no count is given for servers nobody reported: never "0 of 512"
       await expect(page.getByTestId("mc-field-states")).toHaveText(/^no report for \d+ s$/, { timeout: 15_000 });
-      await expect(page.getByTestId("mc-up")).toHaveText(/^512 servers, no report for \d+ s$/);
       await expect(page.getByTestId("mc-field-density")).toHaveCount(0);
       await expect(page.getByTestId("mc-field-density-mem")).toHaveCount(0);
       expect((await fieldNow(page))!.cells.every((c) => c.phase === "none" && c.tps === null)).toBe(true);
     } finally {
       await admin("/mock/minecraft", { status_off: false });
     }
-    await expect(page.getByTestId("mc-field-states")).toHaveText("512 running", { timeout: 15_000 });
+    await expect(page.getByTestId("mc-field-states")).toHaveText("512 of 512 up", { timeout: 15_000 });
   });
 
   test("256 servers fit the same way, in larger cells", async ({ page }, info) => {
@@ -1175,4 +1364,91 @@ test.describe("a fleet of hundreds of servers on one host", () => {
       await resize(512, 512);
     }
   });
+});
+
+/** How many of the page's servers show their world. */
+const worlds = async (page: Page) => Object.values(await tilesNow(page)).filter((t) => t.open && t.worldSeq !== null).length;
+
+test("three tabs, two places: the third says why it is dark, and one press moves the live video there from the visitor's own tab", async ({ browser }) => {
+  await admin("/mock/seats", { seats: 2 });
+  const mine = await browser.newContext({ viewport: { width: 1024, height: 640 } });
+  const colleague = await browser.newContext({ viewport: { width: 1024, height: 640 } });
+  try {
+    const other = await colleague.newPage();
+    await openMinecraft(other);
+    const first = await mine.newPage();
+    await openMinecraft(first);
+    const third = await mine.newPage();
+    await third.goto("/?mode=minecraft&debug=1");
+    await expect(third.getByTestId("no-video")).toContainText("2 pages on your network are showing live video, the most one network may have. One of them is another tab of yours.");
+    await expect(third.getByTestId("mc-stream-mc-1")).toHaveText("No live video in this tab.");
+    expect(await third.locator("body").innerText()).not.toMatch(/\bseat/i);
+    // someone else behind the same address, with no tab of their own to take from, is offered no button
+    const stranger = await (await browser.newContext()).newPage();
+    await stranger.goto("/?mode=minecraft&debug=1");
+    await expect(stranger.getByTestId("no-video")).toContainText("It starts here by itself as soon as there is room.");
+    await expect(stranger.getByTestId("watch-here")).toHaveCount(0);
+    await stranger.context().close();
+
+    await third.getByRole("button", { name: "Watch here instead" }).click();
+    await expect.poll(() => worlds(third), { timeout: 20_000 }).toBe(SLOTS.length);
+    await expect(third.getByTestId("no-video")).toHaveCount(0);
+    await expect(first.getByTestId("no-video")).toContainText("You moved the live video to another tab.");
+    await expect(first.getByTestId("no-video")).not.toContainText("One of them");
+    await expect.poll(() => worlds(first)).toBe(0);
+    expect(await worlds(other), "the colleague keeps watching").toBe(SLOTS.length);
+    // and back
+    await first.getByTestId("watch-here").click();
+    await expect.poll(() => worlds(first), { timeout: 20_000 }).toBe(SLOTS.length);
+    await expect(third.getByTestId("watch-here")).toBeVisible();
+    expect(await worlds(other)).toBe(SLOTS.length);
+  } finally {
+    await mine.close();
+    await colleague.close();
+    await admin("/mock/seats", { seats: null });
+  }
+});
+
+test("tabs opened together for the first time agree on the browser's id", async ({ browser }) => {
+  const context = await browser.newContext();
+  try {
+    const pages = await Promise.all(Array.from({ length: 6 }, () => context.newPage()));
+    await Promise.all(pages.map((p) => p.goto("/?mode=minecraft&debug=1")));
+    const ids = await Promise.all(pages.map(async (p) => {
+      await p.waitForFunction(() => window.__minecraft?.client.getState().connection === "open");
+      return p.evaluate(() => window.__minecraft!.client.browser);
+    }));
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(new Set(ids).size).toBe(1);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a hidden tab gives its place back, and the tab that waits for it starts by itself", async ({ context }) => {
+  await admin("/mock/seats", { seats: 1 });
+  try {
+    const first = await context.newPage();
+    // headless pages are always visible: this one says what the test sets
+    await first.addInitScript(() => {
+      let state: DocumentVisibilityState = "visible";
+      Object.defineProperty(document, "visibilityState", { get: () => state });
+      (window as unknown as { __show(on: boolean): void }).__show = (on) => {
+        state = on ? "visible" : "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+    });
+    const show = (on: boolean) => first.evaluate((v) => (window as unknown as { __show(on: boolean): void }).__show(v), on);
+    await openMinecraft(first);
+    const second = await context.newPage();
+    await second.goto("/?mode=minecraft&debug=1");
+    await expect(second.getByTestId("no-video")).toBeVisible();
+    await show(false);
+    await expect.poll(() => worlds(second), { timeout: 20_000 }).toBe(SLOTS.length);
+    await expect(second.getByTestId("no-video")).toHaveCount(0);
+    // the hidden tab's streams close with its place, not once it has been hidden for 45 s
+    await expect.poll(() => worlds(first), { timeout: 5_000 }).toBe(0);
+  } finally {
+    await admin("/mock/seats", { seats: null });
+  }
 });

@@ -476,12 +476,13 @@ pub(crate) mod tests_seam {
     pub(crate) static HOOKS: std::sync::Mutex<Vec<Hook>> = std::sync::Mutex::new(Vec::new());
 }
 
-/// [`ensure_dir`] on a blocking thread, for async callers.
+/// Async wrapper around [`ensure_dir`] for async callers.
+///
+/// Runs inline because `ensure_dir` is a fast local `stat`/`mkdir` path and
+/// offloading it to Tokio's blocking pool spawns OS threads on the clone
+/// start hot path.
 pub async fn ensure_dir_async(dir: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-    let dir = dir.as_ref().to_path_buf();
-    tokio::task::spawn_blocking(move || ensure_dir(dir))
-        .await
-        .map_err(std::io::Error::other)?
+    ensure_dir(dir.as_ref())
 }
 
 // === Mutable per-instance data (use data_dir) ===
@@ -700,15 +701,10 @@ pub async fn create_vm_disk_dir(vm_id: &str) -> anyhow::Result<PathBuf> {
     let dir = vm_disk_dir(vm_id);
     let bucket = vm_bucket(vm_id);
     let vm_disks = vm_disks_dir_of(&dir);
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        crate::store_buckets::ensure(&vm_disks, &bucket)
-            .map(|_| ())
-            .with_context(|| format!("making the bucket {bucket} of {}", vm_disks.display()))
-    })
-    .await
-    .context("the bucket task")??;
-    tokio::fs::create_dir(&dir)
-        .await
+    crate::store_buckets::ensure(&vm_disks, &bucket)
+        .map(|_| ())
+        .with_context(|| format!("making the bucket {bucket} of {}", vm_disks.display()))?;
+    std::fs::create_dir(&dir)
         .or_else(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => Ok(()),
             _ => Err(error),
@@ -723,19 +719,13 @@ pub async fn create_vm_disk_dir(vm_id: &str) -> anyhow::Result<PathBuf> {
 /// one that exists belongs to another VM whose id starts with the same 12 digits in its bucket, and the
 /// start fails rather than share it.
 pub async fn create_vm_runtime_dir(vm_id: &str) -> anyhow::Result<VmDirs> {
-    use anyhow::Context;
     let dirs = VmDirs::for_start(vm_id)?;
     create_vm_disk_dir(vm_id).await?;
     let runtime = runtime_dir();
     let data = data_dir();
-    let own = dirs.runtime.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::runtime_dir::make_vm_dir(&data, &runtime)?;
-        crate::runtime_dir::make_own_vm_dir(&own)
-    })
-    .await
-    .context("the runtime directory task")?
-    .inspect_err(|error| {
+    crate::runtime_dir::make_vm_dir(&data, &runtime)
+        .and_then(|_| crate::runtime_dir::make_own_vm_dir(&dirs.runtime))
+        .inspect_err(|error| {
         // The directory that exists is another VM's, which this start's owner record names
         // (recorded before the create, for crash recovery): drop that entry, or the next
         // sweep removes the running VM's directory (#2500).

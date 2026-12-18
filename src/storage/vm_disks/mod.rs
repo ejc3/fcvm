@@ -120,8 +120,53 @@ impl VmDiskStore {
     /// ([`Origin::Reflink`]). A disk already there (a retried start) is returned as it is.
     ///
     /// Errors: no space, `source` missing, a reflink refused. The disk directory itself is the
-    /// caller's to have made (`crate::paths::create_vm_disk_dir`).
+    /// caller's to have made (`crate::paths::create_vm_disk_dir`). A `source` that is still
+    /// arriving (`crate::storage::arrival`) is refused: this is the disk of a VM that boots, and
+    /// only a restore checks that its VMM waits for the missing pieces.
     pub async fn take(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
+        crate::storage::arrival::ensure_whole(source, "boot a VM on it")?;
+        self.take_with(vm_id, source, true, None).await
+    }
+
+    /// The disk of a VM restored from memory: like [`Self::take`], passing the snapshot's
+    /// precomputed disk extent count (from `config.json`) so small-disk reflinks skip
+    /// clone-time FIEMAP queries. A disk that is still arriving is moved to the VM.
+    pub async fn take_with_extents(
+        &self,
+        vm_id: &str,
+        source: &Path,
+        known_extents: Option<u64>,
+    ) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, true, known_extents).await
+    }
+
+    /// Like [`Self::take`], but executes blocking disk operations inline on the
+    /// calling thread instead of spawning Tokio blocking-pool threads.
+    ///
+    /// Intended for sequential single-VM restore paths (pooled-namespace and
+    /// routed clones) where no other async task runs concurrently with disk
+    /// creation.
+    pub async fn take_inline(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, false, None).await
+    }
+
+    /// Like [`Self::take_inline`], passing the snapshot's precomputed disk extent count.
+    pub async fn take_inline_with_extents(
+        &self,
+        vm_id: &str,
+        source: &Path,
+        known_extents: Option<u64>,
+    ) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, false, known_extents).await
+    }
+
+    async fn take_with(
+        &self,
+        vm_id: &str,
+        source: &Path,
+        offload_blocking: bool,
+        known_extents: Option<u64>,
+    ) -> anyhow::Result<VmDisk> {
         let dir = self.disk_dir(vm_id)?;
         let disks = dir.join(DISKS);
         let (rootfs, made) = crate::storage::disk::DiskManager::new(
@@ -129,6 +174,8 @@ impl VmDiskStore {
             source.to_path_buf(),
             disks.clone(),
         )
+        .with_inline_blocking(!offload_blocking)
+        .with_known_extents(known_extents)
         .create_cow_disk()
         .await?;
         let origin = match made {
@@ -139,7 +186,7 @@ impl VmDiskStore {
             // subvolume too (one created empty), so being a subvolume says nothing.
             Made::Present => {
                 let source_dir = source.parent().map(Path::to_path_buf);
-                let snapshot = tokio::task::spawn_blocking(move || {
+                let check_snapshot = move || {
                     let ids = crate::storage::disk::subvolume_ids;
                     source_dir.is_some_and(|dir| {
                         crate::storage::disk::is_btrfs_subvolume(&disks)
@@ -148,9 +195,14 @@ impl VmDiskStore {
                                 (Ok(made), Ok(from)) if made.parent_uuid == from.uuid
                             )
                     })
-                })
-                .await
-                .context("the disk origin task")?;
+                };
+                let snapshot = if offload_blocking {
+                    tokio::task::spawn_blocking(check_snapshot)
+                        .await
+                        .context("the disk origin task")?
+                } else {
+                    check_snapshot()
+                };
                 if snapshot {
                     Origin::Snapshot
                 } else {
@@ -168,16 +220,11 @@ impl VmDiskStore {
     /// Errors when the directory cannot be removed. A directory already gone is not an error.
     pub async fn retire(&self, vm_id: &str) -> anyhow::Result<()> {
         let dir = self.disk_dir(vm_id)?;
-        let path = dir.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::storage::disk_dir::make_removable(&path);
-            match std::fs::remove_dir_all(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            }
-        })
-        .await
-        .context("the retire task")?
+        crate::storage::disk_dir::make_removable(&dir);
+        match std::fs::remove_dir_all(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
         .with_context(|| format!("removing VM directory {}", dir.display()))
     }
 
@@ -259,6 +306,25 @@ mod tests {
             assert!(store.retire(bad).await.is_err(), "{bad:?}");
             assert!(store.take(bad, root.path()).await.is_err(), "{bad:?}");
         }
+    }
+
+    /// A VM that boots on a disk still arriving would read zeros for what is missing: its VMM was
+    /// never asked whether it waits. Nothing is moved, so a restore can still take the disk.
+    #[tokio::test]
+    async fn a_boot_does_not_take_a_disk_that_is_still_arriving() {
+        let root = tempfile::tempdir().unwrap();
+        let store = VmDiskStore::open(root.path(), euid());
+        let source = root.path().join("disk.raw");
+        std::fs::write(&source, "disk").unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&source), "table").unwrap();
+        let error = store.take(ID_A, &source).await.unwrap_err().to_string();
+        assert!(error.contains("still arriving"), "{error}");
+        assert!(source.exists());
+        store
+            .take_with_extents(ID_A, &source, None)
+            .await
+            .expect("a restore takes it");
+        assert!(!source.exists());
     }
 
     /// A clone whose subvolume snapshot is refused (here its `disks/` is already there, as

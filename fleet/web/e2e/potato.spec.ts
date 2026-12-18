@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { potatoColour } from "../core/potato.ts";
-import { admin, mockState, expectLanding, visibleBox } from "./helpers.ts";
+import { admin, mockState, expectLanding, openPotato, visibleBox } from "./helpers.ts";
 
 type MockRound = { id: number; size: number; started_at: number; hold_ms: number; pace_ms: number | null; holder: number | null };
 type MockPotato = { size: number; round: MockRound | null; next_round_at: number | null; ladder: { size: number; rounds: number; record_pace: number | null }[] };
@@ -17,11 +17,6 @@ const tiles = (page: Page) => page.getByTestId("potato-tile");
 async function startAt(size: number): Promise<void> {
   await admin("/mock/potato", { cpus: 0, players: 8, size, next_in_ms: 500 });
   await expect.poll(async () => (await mockPotato()).round?.size ?? null, { timeout: 10_000 }).toBe(size);
-}
-
-async function openPotato(page: Page): Promise<void> {
-  await page.goto("/?mode=potato&debug=1");
-  await page.waitForFunction(() => window.__potato !== undefined);
 }
 
 /** Every visible element with text of its own under 14 px, or under 4.5:1 against what is behind it (opacity included). */
@@ -166,7 +161,8 @@ test("Restart waits 10 s into a round, then starts the same size again without a
   await expect(page.getByTestId("potato-restart-note")).toHaveText(/^possible 10 s into a round, in \d+ s$/);
   const id = (await mockPotato()).round!.id;
   await expect(restart).toBeEnabled({ timeout: 15_000 });
-  await expect(page.getByTestId("potato-restart-note")).toHaveText("ring of 8 again");
+  await expect(page.getByTestId("potato-restart-note")).toHaveCount(0);
+  await expect(restart).toHaveAttribute("title", "ring of 8 again");
   await restart.click();
   await expect.poll(async () => (await mockPotato()).round?.id ?? null, { timeout: 10_000 }).toBe(id + 1);
   const p = await mockPotato();
@@ -216,22 +212,19 @@ test("on a phone: no sideways scroll, and no text under 14 px, during a round an
   await ctx.close();
 });
 
-for (const scheme of ["light", "dark"] as const) {
-  test(`${scheme}: the page follows the viewer's theme and its text reads at 4.5:1 or better`, async ({ page }) => {
-    await startAt(8);
-    await page.emulateMedia({ colorScheme: scheme });
-    await openPotato(page);
-    await expect(tiles(page)).toHaveCount(8);
-    await expect(page.getByTestId("potato-density")).toBeVisible();
-    // with a player asleep, so its dimmed tile's number is checked too
-    await expect(page.locator('[data-testid="potato-tile"][data-phase="asleep"]').first()).toBeAttached({ timeout: 10_000 });
-    const bg = await page.getByTestId("potato").evaluate((e) => getComputedStyle(e).backgroundColor);
-    const [r, g, b] = bg.match(/\d+/g)!.map(Number) as [number, number, number];
-    if (scheme === "light") expect(Math.min(r, g, b)).toBeGreaterThan(200);
-    else expect(Math.max(r, g, b)).toBeLessThan(40);
-    expect(await textProblems(page)).toEqual([]);
-  });
-}
+test("the page is dark like the other views, whatever theme the viewer prefers, and its text reads at 4.5:1 or better", async ({ page }) => {
+  await startAt(8);
+  await page.emulateMedia({ colorScheme: "light" });
+  await openPotato(page);
+  await expect(tiles(page)).toHaveCount(8);
+  await expect(page.getByTestId("potato-density")).toBeVisible();
+  // with a player asleep, so its dimmed tile's number is checked too
+  await expect(page.locator('[data-testid="potato-tile"][data-phase="asleep"]').first()).toBeAttached({ timeout: 10_000 });
+  const bg = await page.getByTestId("potato").evaluate((e) => getComputedStyle(e).backgroundColor);
+  const [r, g, b] = bg.match(/\d+/g)!.map(Number) as [number, number, number];
+  expect(Math.max(r, g, b)).toBeLessThan(40);
+  expect(await textProblems(page)).toEqual([]);
+});
 
 test("the header switch: the wall links to the potato page, which links back to the wall and the phones", async ({ page }) => {
   await page.goto("/?debug=1");
@@ -477,7 +470,8 @@ test("density: with no allotment (an old agent) the page shows the ring, the mac
 });
 test("potato: the ring is one tab stop; arrows, Home and End move between tiles; a click shows no card, the keyboard does, Escape dismisses it", async ({ page }) => {
   await startAt(8);
-  await openPotato(page);
+  await openPotato(page, { late: true });
+  await expect(tiles(page)).toHaveCount(8);
   const tabbable = await tiles(page).evaluateAll((els) => els.filter((e) => (e as HTMLElement).tabIndex === 0).length);
   expect(tabbable).toBe(1);
   const readout = page.getByTestId("potato-readout");
@@ -506,6 +500,7 @@ test("potato: the stage is a labelled group that owns the named tiles", async ({
   await startAt(8);
   await openPotato(page);
   await expect(page.getByTestId("potato-stage")).toHaveAttribute("role", "group");
+  await expect(tiles(page)).toHaveCount(8);
   for (const t of await tiles(page).all()) await expect(t).toHaveAttribute("aria-label", /^Player \d/);
 });
 
@@ -554,7 +549,7 @@ test("density: one ball, two waking, one saving and four free on 8 CPUs take the
   // on a resize and draws on the frame after, so the form and the width are read in one task after two frames.
   let found = false;
   const tried: string[] = [];
-  for (const [vw, vh] of [[1280, 800], [1200, 760], [1120, 720], [1040, 700], [980, 680], [920, 660], [860, 640]] as const) {
+  for (const [vw, vh] of [[1280, 800], [1200, 760], [1120, 720], [1040, 700], [980, 680], [920, 660], [860, 640], [960, 620], [960, 600], [960, 580], [960, 560], [960, 540]] as const) {
     await page.setViewportSize({ width: vw, height: vh });
     const now = await cpus.evaluate(
       (el) =>
@@ -601,7 +596,7 @@ test("density: one ball, two waking, one saving and four free on 8 CPUs take the
   expect(rows, "the chips stand in two rows").toBe(2);
 });
 
-test("potato: the legend's marks keep their colours in the panel, in the dark and the light scheme", async ({ page }) => {
+test("potato: the legend's marks keep their colours in the panel, which is dark under either colour scheme, as every view is", async ({ page }) => {
   await startAt(8);
   for (const scheme of ["dark", "light"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
@@ -618,11 +613,9 @@ test("potato: the legend's marks keep their colours in the panel, in the dark an
     if (await holder.count()) expect(await holder.evaluate((el) => getComputedStyle(el).boxShadow), `${scheme}: the holder's ring`).toMatch(/rgb/);
     const ball = panel.locator(".lg-ball").first();
     if (await ball.count()) expect(await ball.evaluate((el) => getComputedStyle(el).backgroundImage), `${scheme}: the ball has a fill`).toMatch(/gradient/);
-    // the panel's own colours follow the page's scheme
     const panelBg = await panel.evaluate((el) => getComputedStyle(el).backgroundColor);
     const [r, g, b] = panelBg.match(/\d+/g)!.map(Number) as [number, number, number];
-    if (scheme === "light") expect(Math.min(r, g, b), "a light panel").toBeGreaterThan(200);
-    else expect(Math.max(r, g, b), "a dark panel").toBeLessThan(60);
+    expect(Math.max(r, g, b), `${scheme}: a dark panel`).toBeLessThan(60);
     await page.keyboard.press("Escape");
   }
 });

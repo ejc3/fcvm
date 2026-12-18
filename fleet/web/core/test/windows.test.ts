@@ -217,22 +217,22 @@ describe("the header", () => {
     w = with1(w, 2, first(2400));
     w = with1(w, 3, { phase: "restoring", ...first(null) });
     const h = viewOf(w).header!;
-    expect(h.up).toBe("3 of 4 sandboxes up");
-    expect(h.median).toBe("Median time to desktop 2.40 s");
-    expect(h.slowest).toBe("Slowest 3.10 s");
+    expect(h.up).toBe("3 of 4 up");
+    expect(h.median).toBe("median 2.40 s to desktop");
+    expect(h.slowest).toBe("slowest 3.10 s");
     // an even count: the mean of the two in the middle
-    expect(viewOf(with1(w, 3, { phase: "running", ...first(4000) })).header!.median).toBe("Median time to desktop 2.75 s");
+    expect(viewOf(with1(w, 3, { phase: "running", ...first(4000) })).header!.median).toBe("median 2.75 s to desktop");
     expect(medianMs([5, 1, 3])).toBe(3);
     expect(medianMs([])).toBeNull();
     expect(desktopTimes(w.tiles)).toEqual([2000, 3100, 2400]);
   });
 
-  it("says -- before any sandbox has drawn a desktop, and 1 of 1 sandbox in the singular", () => {
+  it("says -- before any sandbox has drawn a desktop", () => {
     const w = with1(windowsOf(1), 0, { phase: "pending", last_relaunch: null });
     const h = viewOf(w).header!;
-    expect(h.up).toBe("0 of 1 sandbox up");
-    expect(h.median).toBe("Median time to desktop --");
-    expect(h.slowest).toBe("Slowest --");
+    expect(h.up).toBe("0 of 1 up");
+    expect(h.median).toBe("median -- to desktop");
+    expect(h.slowest).toBe("slowest --");
   });
 
   it("gives the last reset all: when, how many, and by whom", () => {
@@ -241,7 +241,7 @@ describe("the header", () => {
     expect(line("viewer:v-3")).toBe("Last reset all: 14:03:20 UTC, 4 sandboxes, by you");
     expect(line("viewer:v-9")).toBe("Last reset all: 14:03:20 UTC, 4 sandboxes, by another viewer");
     expect(line("schedule", 1)).toBe("Last reset all: 14:03:20 UTC, 1 sandbox, by schedule");
-    expect(viewOf(windowsOf(4)).header!.lastResetAll).toBe("Reset all: not used yet");
+    expect(viewOf(windowsOf(4)).header!.lastResetAll).toBeNull();
   });
 
   it("describes the image, and gives its warning and refusal as the coordinator worded them", () => {
@@ -337,7 +337,7 @@ describe("taking a sandbox over", () => {
     expect(v.panel).toBeNull();
     const c = v.cards[2]!;
     expect([c.lent, c.mine, c.reset.disabled, c.take.disabled]).toEqual([true, false, true, true]);
-    expect(c.lentText).toBe(`Lent to another viewer until ${new Date(NOW + 97_000).toISOString().slice(11, 19)} UTC`);
+    expect(c.lentText).toBe(`Lent until ${new Date(NOW + 97_000).toISOString().slice(11, 19)} UTC`);
     // the others stay free
     expect(v.cards[0]!.take.disabled).toBe(false);
   });
@@ -548,10 +548,11 @@ describe("the draw plan", () => {
 
   it("streams nothing to a viewer who has no direct seat", () => {
     let s = stateWith(windowsOf(2));
-    s = reduce(s, { type: "message", text: JSON.stringify({ type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: null, seat_free: false }), at: EPOCH });
+    s = reduce(s, { type: "message", text: JSON.stringify({ type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false }), at: EPOCH });
     const v = windowsView(input(s));
     expect(v.plan.direct).toEqual([]);
-    expect(v.banner).toMatch(/Sandboxes stream only to viewers with a direct seat/);
+    expect(v.noVideo?.text).toMatch(/^All 500 places for live video are taken\./);
+    expect(v.cards.every((c) => c.link?.text === "No live video in this tab.")).toBe(true);
   });
 });
 

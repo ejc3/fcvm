@@ -77,6 +77,21 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(smoke.describe(caught.exception), "the TLS handshake did not finish in time")
             self.assertEqual(near.fileno(), -1, "the TCP socket is closed")
 
+    def test_an_upgrade_that_never_answers_is_not_a_tcp_timeout(self):
+        # Run 49657349178 (#2606): a relaunched EC2 tile's IPv4 frame socket failed with
+        # "timed out" 20 s after its names were published, which is what a TCP connect timeout
+        # prints. A server that took the connection and never answered the upgrade printed the
+        # same text, so the line could not say which.
+        near, far = socket.socketpair()
+        self.addCleanup(far.close)
+        self.addCleanup(near.close)
+        near.settimeout(0.2)  # As create_connection leaves it, shorter.
+        with self.assertRaises(TimeoutError) as caught:
+            smoke.Socket("wss://x-v4.tiles.fcvm.dev/frames", opener=lambda host, port: near)
+        self.assertEqual(smoke.fixed(caught.exception),
+                         ("TimeoutError", "the WebSocket upgrade got no answer in time"))
+        self.assertIn(b"Upgrade: websocket", far.recv(4096), "the request was sent")
+
     def test_a_running_tile_without_ipv4_never_passes(self):
         tile = self.tile()
         tile["frame_url_v4"] = None
@@ -1026,7 +1041,9 @@ class ViewerPathFlowTests(unittest.TestCase):
         tile = lambda i, **k: {"id": f"t:{i}", "slot": f"s-{i}", "half": "fcvm", "phase": "running",
                                "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None, **k}
         state = {"tiles": [tile(1)], "phones": {"tiles": [tile(2)]}, "windows": {"tiles": [tile(3, phase="restoring")]},
-                 "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}}}
+                 "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}},
+                 "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}}
         class Live:
             def __init__(self, *a, **k):
                 opened.append(self)
@@ -1093,7 +1110,7 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_every_mode_is_probed_after_it_settles_and_the_borrow_is_returned(self):
         failed, sent, probed, lines = self.run_flow()
         self.assertEqual(failed, 0, lines)
-        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["t:1", "t:2", "t:3", "t:4"])
+        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["starts", "t:1", "t:2", "t:3", "t:4"])
         self.assertEqual([(m, i, a) for m, i, a, t in probed if t], [("minecraft", "t:4", "tok")])
         self.assertEqual(sent, ["claim_minecraft", "release_minecraft"])
         self.assertTrue(any(l.get("mode") == "potato" and l.get("ok") for l in lines))
@@ -1219,6 +1236,118 @@ class FleetCauseTests(unittest.TestCase):
             self.assertEqual(len(rows), 2, workflow)
             for row in rows:
                 self.assertIn('\\(.cause // "-")', row, workflow)
+
+
+class QuotaHoldTests(unittest.TestCase):
+    """While the coordinator reports that EC2 refused a GPU host for the account's G vCPU quota,
+    the viewer path waits for the hold to clear before it probes. A terminated g4dn.metal counts
+    against the quota while it shuts down, so a wake within about 21 minutes of the hosts' sleep
+    is refused. On 2026-12-15 the prod promote smoke (49516600905) failed and rolled back a
+    release because prod's host was refused from 10:21:05 to 10:34:16 while its settle wait
+    ended at 10:32:17, and the staging deploy smoke (49480242514) failed Windows and Minecraft
+    because staging's host was refused from 07:00:54 to 07:08:45 and the tiles ran at 07:11:26,
+    after its wait ended at 07:10:51."""
+
+    QUOTA = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
+             "reason": "us-east-1 on-demand: VcpuLimitExceeded: You have requested more vCPU capacity"}
+    OTHER = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
+             "reason": "us-east-1 on-demand: InternalError: try again"}
+
+    def run_main(self, refused_until, running_at, failure=None, silent_after=None):
+        """main() over one wall tile: the snapshot carries `failure` (the quota refusal by
+        default) until `refused_until` seconds after the start and the tile runs from
+        `running_at` (None: never). From `silent_after` seconds /live sends nothing more.
+        Returns the result, the seconds the run took, and its lines."""
+        failure = failure or self.QUOTA
+        clock = [100.0]
+        start = clock[0]
+        def state():
+            t = clock[0] - start
+            running = running_at is not None and t >= running_at
+            s = {"tiles": [{"id": "fcvm:1", "slot": "s-1", "half": "fcvm",
+                            "phase": "running" if running else "waiting_capacity",
+                            "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None}],
+                 "fleet": {"power": {"state": "waking"}}}
+            if t < refused_until:
+                s["failures"] = [failure]
+            return s
+        class Live:
+            def __init__(self, *a, **k):
+                self.queue = [{"type": "hello", "viewer": "v-1"},
+                              {"type": "admission", "capacity": 500, "direct": {"value": "tok"}}]
+            def send(self, m): pass
+            def message(self, deadline):
+                clock[0] += 10
+                if clock[0] >= deadline or (silent_after is not None and clock[0] - start > silent_after):
+                    clock[0] = max(clock[0], deadline)
+                    raise TimeoutError("WebSocket response timeout")
+                if self.queue:
+                    return 1, json.dumps(self.queue.pop(0)).encode()
+                return 1, json.dumps({"type": "snapshot", "state": state()}).encode()
+            def close(self): pass
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+            p = smoke.Probe(mode, t["id"], family)
+            p.ok = True
+            return p
+        env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
+               "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
+        def get(url, headers=None):
+            return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
+                302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
+        out = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
+                patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "probe_tile", probe), \
+                patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
+            failed = smoke.main(family="v6", modes=("wall",), relaunch=False, settle_seconds=600)
+        return failed, clock[0] - start, [json.loads(l) for l in out.getvalue().splitlines()]
+
+    def test_tiles_that_run_after_a_quota_hold_longer_than_the_settle_wait_pass(self):
+        # The longest hold measured from a coordinator's log: refused 21 minutes, tiles running
+        # 2.5 minutes after the host was accepted.
+        failed, _, lines = self.run_main(refused_until=1260, running_at=1410)
+        self.assertEqual(failed, 0, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertEqual(hold[0]["family"], "v6")
+        self.assertGreaterEqual(hold[0]["refusedSeconds"], 1200)
+
+    def test_a_quota_hold_that_never_clears_fails_at_its_bound_with_its_cause(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None)
+        self.assertEqual(failed, 1, lines)
+        tile = next(l for l in lines if l.get("tile") == "fcvm:1")
+        self.assertEqual(tile["cause"], "EC2 refused a GPU host launch for the account's quota")
+        self.assertGreaterEqual(took, 600 + smoke.QUOTA_HOLD_SECONDS)
+        self.assertLess(took, 600 + smoke.QUOTA_HOLD_SECONDS + 120)
+
+    def test_a_quota_snapshot_read_again_does_not_extend_the_wait(self):
+        # /live sends its last snapshot at 30 s and nothing after. Each settle wait returns that
+        # same snapshot at its end; reading it again is no new refusal, so the wait ends 600 s
+        # after the last one /live sent and not at the bound.
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None, silent_after=30)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 60, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertLessEqual(hold[0]["refusedSeconds"], 30)
+
+    def test_another_scale_failure_does_not_extend_the_wait(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=900, failure=self.OTHER)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 120)
+        self.assertFalse(any(l.get("quotaHold") for l in lines))
+
+    def test_the_smoke_jobs_outlast_the_longest_wait(self):
+        # The run's own deadline with modes (main), held seat excluded.
+        need = (720 + 900 + smoke.QUOTA_HOLD_SECONDS) / 60
+        root = HERE.parent.parent / ".github/workflows"
+        for workflow in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            text = (root / workflow).read_text()
+            for job in ("ipv4", "ipv6"):
+                body = re.split(r"(?m)^  (?=[\w-]+:\n)", text.split(f"\n  {job}:\n", 1)[1])[0]
+                minutes = re.search(r"(?m)^    timeout-minutes: (.*)$", body)[1]
+                plain = re.fullmatch(r"[0-9]+", minutes)
+                unheld = int(minutes) if plain else int(re.search(r"\|\| ([0-9]+) \}\}$", minutes)[1])
+                self.assertGreaterEqual(unheld, need + 5, f"{workflow} {job}: {minutes}")
 
 
 class PotatoEvidenceTests(unittest.TestCase):
@@ -1524,8 +1653,92 @@ class AttributionTests(unittest.TestCase):
         # game's host is pinned by 33_potato.json's /view/potato/host checks: its final view is
         # after the host has gone.
         for kind in (("wall", "fcvm"), ("wall", "ec2"), ("wall", "lambda"), ("phones", "fcvm"),
-                     ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm")):
+                     ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm"), ("starts", "fcvm")):
             self.assertIn(kind, seen)
+
+    def test_starts_mode_is_discovered_and_probed_over_both_families(self):
+        self.assertIn("starts", smoke.MODES)
+        state = {
+            "starts": {
+                "host": "i-0example0host00a",
+                "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1",
+            }
+        }
+        tiles = smoke.tiles_of(state, "starts")
+        self.assertIsNotNone(tiles)
+        self.assertEqual(len(tiles), 1)
+        half, tile = tiles[0]
+        self.assertEqual(half, "fcvm")
+        self.assertEqual(smoke.tile_attribution(tile), (["i-0example0host00a"], []))
+        # Both v6 and v4 URLs pass endpoint() validation against fleet/published-ports.json.
+        smoke.endpoint(tile["frame_url"], "starts", "v6", "fcvm")
+        smoke.endpoint(tile["frame_url_v4"], "starts", "v4", "fcvm")
+        # sweep_jobs automatically includes Starts when present even if modes omits it.
+        for family in ("v6", "v4"):
+            jobs, failed = smoke.sweep_jobs(state, ("wall",), family, None, "v-1", [])
+            self.assertTrue(any(j[0] == "starts" for j in jobs), (family, jobs))
+            self.assertEqual([f.mode for f in failed], ["wall"])
+        # Explicitly requesting starts when absent fails the sweep.
+        jobs, failed = smoke.sweep_jobs({}, ("starts",), "v4", None, "v-1", [])
+        self.assertEqual(jobs, [])
+        self.assertEqual([f.mode for f in failed], ["starts"])
+        # prove_starts validates FSTR keyframe + sync_reply + verified tick record, and rejects bad magic.
+        keyframe = (
+            b"FSTR"
+            + bytes([1, 1, 0, 0])
+            + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 0)
+            + bytes(40 * 25 * 4)
+        )
+        rec = struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, 1, 1, 1, 0, 100, 50, 20, 10, 1, 1)
+        tick = b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, 2000, 1) + rec
+        sent = []
+        class FakeConn:
+            def __init__(self, msgs):
+                self._msgs = list(msgs)
+            def send(self, msg):
+                sent.append(msg)
+            def message(self, _deadline):
+                return self._msgs.pop(0)
+        detail = smoke.prove_starts(
+            FakeConn([
+                (2, keyframe),
+                (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
+                (2, tick),
+            ]),
+            time.monotonic() + 5,
+            smoke.Probe("starts", "starts", "v4"),
+        )
+        self.assertTrue(detail["verifiedRecords"] >= 1)
+        self.assertTrue(any(m.get("type") == "sync" for m in sent))
+        with self.assertRaises(smoke.InvalidViewerPayload):
+            smoke.prove_starts(
+                FakeConn([(2, b"BAD!" + bytes(32))]),
+                time.monotonic() + 5,
+                smoke.Probe("starts", "starts", "v4"),
+            )
+        # When admission is active, probe_tile must send {"admit": token} before prove_starts.
+        admit_sent = []
+        class AdmitSocket:
+            def __init__(self, url, opener=None):
+                self._msgs = [
+                    (2, keyframe),
+                    (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
+                    (2, tick),
+                ]
+            def send(self, msg):
+                admit_sent.append(msg)
+            def message(self, _deadline):
+                return self._msgs.pop(0)
+            def close(self):
+                pass
+        with patch.object(smoke, "Socket", AdmitSocket):
+            p = smoke.probe_tile("starts", "fcvm", tile, "v4", "direct-tok-1", "v-1", [])
+        self.assertTrue(p.ok, p.error)
+        self.assertTrue(
+            admit_sent and admit_sent[0] == {"admit": "direct-tok-1"},
+            f"expected first starts message to be admit token, got {admit_sent!r}",
+        )
 
     def test_the_summary_line_holds_digests_and_no_line_holds_an_id(self):
         clock, current = [0.0], [{"potato": {"capacity": 96, "host": "i-0example0host00b",
@@ -1655,7 +1868,11 @@ class SmokeHoldTests(unittest.TestCase):
             got = subprocess.run(["bash", "-c", 'echo "$((10#$HOLD_MINUTES * 60))"'], env={"HOLD_MINUTES": given},
                                  capture_output=True, text=True, check=True).stdout.strip()
             self.assertEqual(got, seconds, given)
-        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 120 || 45 }}", wf)
+        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 155 || 60 }}", wf)
+        # The run's deadline with a held seat and a soak: two viewer paths, each with its quota
+        # hold, and the soak's settle wait.
+        held = (720 + 2 * (900 + smoke.QUOTA_HOLD_SECONDS) + smoke.HOLD_SECONDS + smoke.SETTLE_SECONDS + 900) / 60
+        self.assertGreaterEqual(155, held + 5)
         self.assertNotIn("${{ inputs.hold_minutes }}\n", wf.split("run: |", 1)[1].split("\n\n", 1)[0])
 
 
@@ -1734,7 +1951,7 @@ class SoakTests(unittest.TestCase):
         _, line = self.soak(change=change)
         self.assertTrue(line["ok"], line)
         self.assertEqual((line["hosts"][0]["restarts"], line["hosts"][0]["fewestRunning"]), (64, 0))
-        self.assertEqual(line["hosts"][0]["longestNotWellS"], 9)
+        self.assertEqual(line["hosts"][0]["longestNotWellS"], 10)
 
     def test_scattered_low_readings_fail_by_their_share(self):
         def every(n):
@@ -1823,6 +2040,62 @@ class SoakTests(unittest.TestCase):
             self.assertEqual((failed, len(asked), asked.count("mc-90")), (0 if heals else 1, 113, 2))
             self.assertEqual(json.loads(out.getvalue().splitlines()[-1]), {"unlistedServers": 112, "family": "v4", "failed": failed})
 
+    def test_a_failed_server_a_viewer_borrows_before_the_retry_is_probed_again(self):
+        # mc-90 fails the sweep; before the retry a viewer borrows it, so the state lists it.
+        for heals in (True, False):
+            state, asked = self.state(), []
+            def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+                p = smoke.Probe(mode, t["id"], family)
+                p.ok = t["id"] != "mc-90" or (heals and "mc-90" in asked)
+                p.error = ("AssertionError", "timed out")
+                asked.append(t["id"])
+                return p
+            def wait(predicate, by):
+                if "mc-90" in asked:
+                    state["minecraft"]["tiles"].append({"id": "mc:90", "slot": "mc-90", "phase": "borrowed"})
+            with self.subTest(heals=heals), patch.object(smoke, "probe_tile", probe), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                failed = smoke.sweep_unlisted("v4", [], wait, lambda: (state, {}, "v-1"))
+                self.assertEqual((failed, asked.count("mc-90")), (0 if heals else 1, 2))
+
+    def test_a_server_gone_from_the_field_before_the_retry_keeps_its_failure(self):
+        state, asked = self.state(), []
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+            p = smoke.Probe(mode, t["id"], family)
+            p.ok = t["id"] != "mc-90"
+            p.error = ("AssertionError", "timed out")
+            asked.append(t["id"])
+            return p
+        def wait(predicate, by):
+            if "mc-90" in asked:
+                state["minecraft"]["field"]["hosts"][1]["servers"] = [n for n in range(65, 129) if n != 90]
+        with patch.object(smoke, "probe_tile", probe), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(smoke.sweep_unlisted("v4", [], wait, lambda: (state, {}, "v-1")), 1)
+
+    def test_an_outage_that_ends_after_a_silence_still_counts_its_whole_length(self):
+        # Down from t=100; the last bad row and state arrive at t=219, nothing until t=230,
+        # when the server and the wall tile are back: a 130 s outage behind an 11 s silence.
+        def change(t, key):
+            if 100 <= t < 220:
+                return self.message(key, status_rows(64, tps=150))
+            if 220 <= t < 230:
+                return False
+        soak = smoke.Soak(64)
+        soak.start(1000.0)
+        down = self.state(fps=0.0)
+        for t in range(600):
+            if not 220 <= t < 230:
+                soak.see(down if 100 <= t < 220 else self.state(), 1000.0 + t)
+            for key in self.HOSTS:
+                m = change(t, key)
+                if m is not False:
+                    soak.status(m or self.message(key, status_rows(64)), 1000.0 + t)
+        line = soak.report(1600.0)
+        self.assertFalse(line["ok"], line)
+        self.assertIn("a server was down, unanswered or under its tick rate for too long", line["error"])
+        self.assertIn("a wall tile was down for too long", line["error"])
+        self.assertEqual((line["hosts"][0]["longestNotWellS"], line["wall"]["longestDownS"]), (130, 130))
+
     def test_main_soaks_through_the_hold_and_asks_again_after_a_reconnect(self):
         clock, opened = [100.0], []
         case = self
@@ -1881,7 +2154,7 @@ class SoakTests(unittest.TestCase):
                 self.assertIn('--hold-seconds "$((10#$HOLD_MINUTES * 60))" --soak-servers "$((10#$SOAK_SERVERS))"', wf)
                 self.assertIn("HOLD_MINUTES: ${{ inputs.hold_minutes || '0' }}", wf)
                 self.assertIn("SOAK_SERVERS: ${{ inputs.soak_servers || '0' }}", wf)
-                self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 120 || 45 }}", wf)
+                self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 155 || 60 }}", wf)
 
 
 class SmokeWorkflowTests(unittest.TestCase):

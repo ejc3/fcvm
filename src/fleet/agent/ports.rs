@@ -58,6 +58,9 @@ pub enum Mode {
     Windows,
     Minecraft,
     Aggregate,
+    /// A renders host's frame socket (pages mode).
+    Renders,
+    Starts,
 }
 
 static DECLARED: LazyLock<Declared> = LazyLock::new(|| {
@@ -128,6 +131,23 @@ pub fn allocate(
     })
 }
 
+/// Refuse two listeners on one host port, naming both. The HTTP ports run up from `--base-port`
+/// and the TLS ports from `--tls-publish-base`, so enough places on the first run into the
+/// second, and the later of the two VMs could never publish its port. The addresses are not
+/// compared: `--publish-ip` is normally every address, which holds the loopback ports too.
+pub fn check_distinct(listeners: &[(String, u16)]) -> Result<()> {
+    let mut held = std::collections::HashMap::new();
+    for (what, port) in listeners {
+        if let Some(other) = held.insert(port, what) {
+            bail!(
+                "{other} and {what} would both listen on host port {port}; \
+                 set --base-port, --tls-publish-base and --aggregate-port so that no two meet"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `--aggregate-tls-port` must be the declared aggregator port of `--tls-publish-base`.
 pub fn check_aggregate(base: Option<u16>, aggregate: Option<u16>) -> Result<()> {
     if let (Some(b), Some(a)) = (base, aggregate) {
@@ -170,7 +190,14 @@ mod tests {
             assert!(r.count > 0, "{:?} declares no port", r.mode);
             next = span(r).end;
         }
-        for m in [Mode::Slot, Mode::Windows, Mode::Minecraft, Mode::Aggregate] {
+        for m in [
+            Mode::Slot,
+            Mode::Windows,
+            Mode::Minecraft,
+            Mode::Aggregate,
+            Mode::Renders,
+            Mode::Starts,
+        ] {
             assert_eq!(ranges.iter().filter(|r| r.mode == m).count(), 1, "{m:?}");
         }
         // A retired range is no range's, and no other retired range's.
@@ -214,8 +241,10 @@ mod tests {
                 r.mode
             );
         }
-        // IPv4 viewers reach a Minecraft server through the front only (#2119).
+        // IPv4 viewers reach Minecraft, Starts and Renders through the front only (#2119).
         assert!(!d.range(Mode::Minecraft).published);
+        assert!(!d.range(Mode::Starts).published);
+        assert!(!d.range(Mode::Renders).published);
         for m in [Mode::Slot, Mode::Windows, Mode::Aggregate] {
             assert!(d.range(m).published, "{m:?}");
         }
@@ -259,6 +288,16 @@ mod tests {
             .chain(&none.windows)
             .chain(&none.minecraft)
             .all(Option::is_none));
+    }
+
+    /// A renders host's frame socket has one host-local port behind the front.
+    #[test]
+    fn the_frame_socket_has_the_renders_port() {
+        let d = declared();
+        let base = d.gpu_host_ipv4.base;
+        assert!(!d.range(Mode::Renders).published);
+        assert_eq!(port(base, Mode::Renders, 0).unwrap(), base + 2025);
+        assert!(port(base, Mode::Renders, 1).is_err());
     }
 
     /// A host runs as many Minecraft servers as its memory and CPUs hold (512 held 20 TPS on

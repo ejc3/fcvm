@@ -3,15 +3,14 @@
 // desktop widths. A drop is put into the page's own store, so the late tile is any tile we choose.
 
 import { expect, test, type Page } from "@playwright/test";
-import { admin } from "./helpers.ts";
+import { admin, openPotato } from "./helpers.ts";
 
 const SIZES = [16, 32, 64, 96];
 const WIDTHS: [number, number][] = [[320, 700], [360, 760], [1280, 800]];
 
 async function open(page: Page): Promise<void> {
   await admin("/mock/potato", { cpus: 0, players: 8, size: 8, next_in_ms: 500 });
-  await page.goto("/?mode=potato&debug=1");
-  await page.waitForFunction(() => window.__potato !== undefined);
+  await openPotato(page, { late: true });
 }
 
 type Seen = { tile: number; late: string | null; problems: string[] }[];

@@ -35,6 +35,19 @@
                 "syscall": "brk"
             },
             {
+                "args": [
+                    {
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "syscall": "mprotect"
+            },
+            {
                 "comment": "Rust std uses it during panic to print the thread id.",
                 "syscall": "gettid"
             },
@@ -360,10 +373,44 @@
                 "syscall": "openat"
             },
             {
+                "comment": "Used by SyncFileEngine to read into guest memory, and by imago to read VMDK extents",
+                "syscall": "preadv"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "RWF_NOAPPEND",
+                        "index": 5,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 32
+                    }
+                ],
+                "comment": "musl's pwrite and pwritev make this call first, and pwrite64 and pwritev only when the kernel refuses it",
+                "syscall": "pwritev2"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "FCNTL_F_GETFL",
+                        "index": 1,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's pwrite and pwritev when the kernel does not know RWF_NOAPPEND: they look for O_APPEND before they fall back to pwrite64 and pwritev",
+                "syscall": "fcntl"
+            },
+            {
+                "comment": "Used by SyncFileEngine to write from guest memory",
+                "syscall": "pwritev"
+            },
+            {
                 "syscall": "epoll_ctl"
             },
             {
-                "comment": "SyncFileEngine seeks to the request offset before each read/write",
+                "comment": "Used to find the size of the new backing file during drive patch",
                 "syscall": "lseek"
             },
             {
@@ -373,6 +420,19 @@
             {
                 "comment": "Called for expanding the heap",
                 "syscall": "brk"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "syscall": "mprotect"
             },
             {
                 "comment": "Used for re-allocating large memory regions, for example vectors",
@@ -591,6 +651,19 @@
                 "syscall": "getpid"
             },
             {
+                "args": [
+                    {
+                        "comment": "AT_EMPTY_PATH",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 4096
+                    }
+                ],
+                "comment": "Rust std's metadata of an open file on a gnu target, which starts every discard of a drive; the musl build makes fstat",
+                "syscall": "statx"
+            },
+            {
                 "comment": "glibc's stat and lstat on x86_64 (musl uses stat and lstat, which the fork's filter lists)",
                 "syscall": "newfstatat"
             },
@@ -634,6 +707,39 @@
             {
                 "comment": "Called for expanding the heap",
                 "syscall": "brk"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "libc::MAP_ANONYMOUS | libc::MAP_PRIVATE",
+                        "index": 3,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 34
+                    },
+                    {
+                        "comment": "libc::PROT_NONE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 0
+                    }
+                ],
+                "comment": "Used by musl's malloc to reserve pages for its records once brk has failed",
+                "syscall": "mmap"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "libc::PROT_READ | libc::PROT_WRITE",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's malloc to open a reserved page for its records once brk has failed. It holds its lock during the call",
+                "syscall": "mprotect"
             },
             {
                 "comment": "Rust std uses it during panic to print the thread id.",
@@ -1110,6 +1216,32 @@
             {
                 "args": [
                     {
+                        "comment": "RWF_NOAPPEND",
+                        "index": 5,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 32
+                    }
+                ],
+                "comment": "musl's pwrite and pwritev make this call first, and pwrite64 and pwritev only when the kernel refuses it",
+                "syscall": "pwritev2"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "FCNTL_F_GETFL",
+                        "index": 1,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's pwrite and pwritev when the kernel does not know RWF_NOAPPEND: they look for O_APPEND before they fall back to pwrite64 and pwritev",
+                "syscall": "fcntl"
+            },
+            {
+                "args": [
+                    {
                         "comment": "SIGABRT",
                         "index": 2,
                         "op": "eq",
@@ -1221,8 +1353,42 @@
                 "syscall": "ftruncate"
             },
             {
-                "comment": "Used by the block device",
+                "comment": "Used by the block device to find the size of its backing file",
                 "syscall": "lseek"
+            },
+            {
+                "comment": "Used by the block device to read into guest memory, and by the imago VMDK disk image backend",
+                "syscall": "preadv"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "RWF_NOAPPEND",
+                        "index": 5,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 32
+                    }
+                ],
+                "comment": "musl's pwrite and pwritev make this call first, and pwrite64 and pwritev only when the kernel refuses it",
+                "syscall": "pwritev2"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "FCNTL_F_GETFL",
+                        "index": 1,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3
+                    }
+                ],
+                "comment": "Used by musl's pwrite and pwritev when the kernel does not know RWF_NOAPPEND: they look for O_APPEND before they fall back to pwrite64 and pwritev",
+                "syscall": "fcntl"
+            },
+            {
+                "comment": "Used by the block device to write from guest memory",
+                "syscall": "pwritev"
             },
             {
                 "comment": "Used for re-allocating large memory regions, for example vectors",

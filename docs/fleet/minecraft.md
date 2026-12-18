@@ -140,7 +140,10 @@ fcvm's lockfile.
   after a failure with a backoff of 1 s doubling to 30 s. A fork (the generation moves with
   `fork` set) is `fcvm snapshot create` of the source's running VM (the source is not paused for
   longer than the snapshot's own pause and is never stopped), then the target's VM stopped and
-  the fork restored at the target's address, then the fork's snapshot removed. The agent posts
+  the fork restored at the target's address. The fork's snapshot stays while it is the last one
+  of its source or of the copy, because the next fork of either then writes only the memory that
+  server changed since (about 0.5 s, against 3.5 to 4.7 s for the whole 1 GiB). It is removed
+  when both have been snapshotted again, reset or stopped. The agent posts
   each server's scene (its slot, its generation, the admission keys, its driver) and reports
   `restoring`, `forking`, `running` or `failed` with the restore's timings and the time to the
   first chunk.
@@ -153,6 +156,43 @@ fcvm's lockfile.
   tile renderer (3D on one WebGL2 canvas from the tiles' view sockets), the take-over panel with its key
   handling and timer, the mock coordinator's servers and a mock tile, and Playwright tests on
   desktop and phone layouts.
+
+### Without an IPv6 prefix
+
+An agent started without `--ipv6-prefix` runs its servers in fcvm's rootless mode, so it needs
+neither root nor an IPv6 prefix. The gold VM and every server publish their tile's HTTP port (8080
+in the VM) on the host. A server's port is `--base-port` plus the number of GPUs and sandboxes
+plus its index, on `--publish-ip`, and its `frame_url` is `ws://<frame host>:<port>/view`. The gold
+takes the port after the last server's, on loopback. A restore can move a port its snapshot
+published but cannot add one, so a rootless gold and a routed one are different snapshots with
+different keys.
+
+The servers' HTTP ports run up from `--base-port` and every TLS port from `--tls-publish-base`,
+so keep the two further apart than the number of GPUs, sandboxes and servers plus one. With 20100
+and 20200, 100 servers beside 8 GPUs would take the GPUs' TLS ports. The agent refuses to start
+when any two of its listeners would share a host port, and names both.
+
+With `--frame-zone` and `--tls-publish-base` the `frame_url` is
+`wss://<server>.<zone>:<TLS port>/view` instead. A coordinator that publishes DNS names shows a
+view only for a server that reports an address, as it does for every tile. A rootless server
+reports one when the agent has `--public-ipv4-from-imds` and `--tls-publish-base`.
+
+Three things a routed host has are absent. A server's game port (25565) is not published, so
+nobody joins from the Java Edition client. The join limits are therefore not installed. The
+neighbour-table check does not run: its allowances were counted on routed servers, and a rootless
+agent may run in a container where the limits cannot be read.
+
+### A gold snapshot made elsewhere
+
+`--minecraft-snapshot <tag>` names a gold snapshot an agent made before, on this host or on one
+with the same CPU. The agent then makes no gold and asks podman for nothing, so the host needs
+neither podman nor the tile image. It reads `<tag>/` and `<tag>.minecraft.json` in fcvm's
+snapshot directory. `fcvm snapshot export` carries the snapshot without that record, so copy the
+record next to an imported snapshot. The record names the server for the page's header and says
+how the gold's network and TLS were set up. The agent refuses to start when its servers would
+run in the other mode, when only one of the two publishes a TLS port, and when its TLS
+certificate is not where the gold's was (`--tls-dir`, or none): the tile opens its TLS port at
+its start or never, and every restore reads the certificate from the gold's directory.
 
 ### Many servers on one host
 
@@ -381,16 +421,18 @@ rows") names more servers than the page can draw. The page then shows two things
 
 - **The field:** every server a cell on one canvas, with no element per cell, coloured by what
   its host's last status row says: running at 19.5 TPS or more, running slower, restoring,
-  forking, failed. A server whose host has sent no row, or none for 5 s, is an outline: not
-  reported, never zero and never running. Hovering, tapping or the arrow keys give one cell's
+  forking, failed, or waiting for its turn to be restored. A server whose host has sent no row,
+  or none for 5 s, is an outline with "No report" in it where the words fit: not reported, never
+  zero and never running. Hovering, tapping or the arrow keys give one cell's
   line: its state, TPS, players, time since its restore and how long the restore took. A cell
   is lighter for the first minute after its server's restore. The cells shrink to 9 px to fit;
   under that the field scrolls.
 - **Six 3D tiles**, each a real view socket to one server. They cut to other running servers
   every 12 s; a click or Enter on a cell brings that server into the first tile for a minute.
   Only the six servers in tiles, and any lent one, have a socket and a world on the GPU.
-- **The headline** counts the servers and their states from the rows, and gives servers per busy
-  CPU and per GiB in use from the hosts' own readings (`busy`, `mem_used_mib`). With a host
+- **The headline** counts the servers that are up and the states of the others from the rows,
+  and gives the CPU and the memory per server from the hosts' own readings (`busy`,
+  `mem_used_mib`). With a host
   silent, or a reading absent, that part is not shown.
 - **Reset all** is counted as it comes back: "Reset all: 212 of 512 back · 31.8 a second ·
   6.7 s", then the whole time once every server the reset was sent to is back. A reset is over

@@ -495,6 +495,22 @@ async fn test_localhost_overlay_snapshot_export_delete_import_restores() -> Resu
             String::from_utf8_lossy(&out.stderr)
         );
 
+        // The save writes a hole of less than 64 KiB as zeros, and the export has to leave them
+        // out again: a clone whose memory comes from the archive holds a private page for each
+        // page that is in it.
+        let image = fcvm::paths::snapshot_dir()
+            .join(&snapshot)
+            .join("memory.bin");
+        let common::StoredPages { zero, other, .. } = common::stored_pages(&image)?;
+        let archived = archived_memory(&archive)?;
+        println!("memory.bin has {zero} zero pages and {other} others; {archived} bytes archived");
+        anyhow::ensure!(zero > 0, "the save wrote no zero page as data");
+        anyhow::ensure!(
+            archived == other * 4096,
+            "{archived} bytes of the memory image are in the archive, and {other} pages of it \
+             are not all zeros"
+        );
+
         // The importing host: no snapshot and no storage image.
         common::delete_snapshot(&snapshot).await?;
         std::fs::remove_file(&disk)
@@ -578,6 +594,19 @@ async fn test_localhost_overlay_snapshot_export_delete_import_restores() -> Resu
         std::fs::remove_file(disk).ok();
     }
     result
+}
+
+/// The bytes of the guest's memory image that the archive at `path` holds.
+fn archived_memory(path: &std::path::Path) -> Result<u64> {
+    use fcvm::storage::snapshot_archive::{ArchiveReader, EntryName};
+    let mut archive = ArchiveReader::new(std::fs::File::open(path)?)?;
+    let memory = EntryName::Snapshot("memory.bin".into());
+    while let Some(entry) = archive.next_entry()? {
+        if entry.name == memory {
+            return Ok(entry.data_len);
+        }
+    }
+    anyhow::bail!("{} holds no memory image", path.display())
 }
 
 /// Get the immutable image ID (`sha256:…`) of a localhost image via podman.

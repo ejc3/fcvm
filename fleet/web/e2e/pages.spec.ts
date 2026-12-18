@@ -1,0 +1,227 @@
+// Pages mode (`?mode=pages`) against the mock renders host (playwright.pages.config.ts), on a
+// desktop screen and a Pixel 7: images on both halves, counts that rise, the overlay and the
+// transforms through the coordinator's intents, a host that cannot be reached, a failing and a
+// slow image, the recorded table, the mode's words, and a 360 px screen.
+
+import { expect, test, type Page } from "@playwright/test";
+import { referenceRows } from "../core/pages.ts";
+import { isPageText, UNREACHABLE, WAITING } from "../core/pages-text.ts";
+import { RENDERS_REFERENCE } from "../core/renders-reference.gen.ts";
+import { admin, mockState } from "./helpers.ts";
+
+type MockRenders = { pages: { id: string; url: string }[]; overlay?: { text?: string; transform?: string; chromium_only: boolean } };
+const mockRenders = async () => ((await mockState()).state as unknown as { renders?: MockRenders }).renders;
+
+async function openPages(page: Page): Promise<void> {
+  await page.goto("/?mode=pages&debug=1");
+  await page.waitForFunction(() => window.__pages !== undefined);
+}
+
+const tile = (page: Page, side: string, id: string) => page.locator(`[data-testid="pg-tile"][data-side="${side}"][data-page="${id}"]`);
+
+test.describe.configure({ mode: "serial" });
+
+test.beforeEach(async () => {
+  await admin("/mock/renders", { reset: true });
+});
+
+test("one tile per page per side, each with its latest image, from the roster the host reports", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  await expect(page.getByTestId("pg-tile")).toHaveCount(2 * r.pages.length);
+  for (const side of ["fcvm", "kitesurf"]) {
+    await expect(page.locator(`[data-testid="pg-tile"][data-side="${side}"] [data-testid="pg-img"]`).first()).toBeVisible({ timeout: 20_000 });
+  }
+  // every tile, image or not, shows something: an image or a state in words
+  await expect
+    .poll(async () => page.locator('[data-testid="pg-tile"]').evaluateAll((ts) => ts.filter((t) => !t.querySelector('[data-testid="pg-img"]') && !t.querySelector('[data-testid="pg-status"]')).length))
+    .toBe(0);
+  // each name links to its live site
+  const first = r.pages[0]!;
+  await expect(tile(page, "fcvm", first.id).locator("a.pg-name")).toHaveAttribute("href", first.url);
+  await expect(tile(page, "fcvm", first.id).locator("a.pg-name")).toHaveAttribute("aria-label", `${first.id}: open the live site`);
+});
+
+test("a tile's count rises, from the host's figures", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  const count = tile(page, "fcvm", r.pages[0]!.id).getByTestId("pg-count");
+  await expect(count).toHaveText(/^VM \d/, { timeout: 15_000 });
+  const n = (s: string) => Number(s.replace(/[^\d]/g, ""));
+  const before = n(await count.innerText());
+  await expect.poll(async () => n(await count.innerText()), { timeout: 15_000 }).toBeGreaterThan(before);
+  await expect(tile(page, "kitesurf", r.pages[0]!.id).getByTestId("pg-count")).toHaveText(/^render \d/);
+});
+
+test("the overlay: set a text, see the receipt in the band and in the images, then clear it", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await openPages(page);
+  const img = tile(page, "fcvm", r.pages[0]!.id).getByTestId("pg-img");
+  await expect(img).toBeVisible({ timeout: 20_000 });
+  const before = await img.getAttribute("src");
+  await page.getByTestId("pg-text").fill("hello pages");
+  await page.getByTestId("pg-add").click();
+  await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: "hello pages" · \d+ s left$/);
+  expect((await mockRenders())!.overlay?.text).toBe("hello pages");
+  // the controls wait out this viewer's interval, and say so
+  await expect(page.getByTestId("pg-note")).toHaveText("One change every 2 s.");
+  await expect(page.getByTestId("pg-transform-mirror")).toBeDisabled();
+  // the pages are rendered with the text: the image changes
+  await expect.poll(async () => img.getAttribute("src"), { timeout: 20_000 }).not.toBe(before);
+  await expect(page.getByTestId("pg-note")).toHaveCount(0, { timeout: 5000 });
+  await page.getByTestId("pg-clear").click();
+  await expect(page.getByTestId("pg-band")).toHaveCount(0);
+  expect((await mockRenders())!.overlay).toBeUndefined();
+  expect(await page.evaluate(() => window.__pages!.client.getState().pending.length)).toBe(0);
+});
+
+test("a transform from each group; a Chromium-only one leaves Kitesurf's half uncompared", async ({ page }) => {
+  await openPages(page);
+  await expect(page.getByTestId("pg-sooner")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("pg-transform-mirror").click();
+  await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: Mirror · \d+ s left$/);
+  await expect(page.getByTestId("pg-transform-mirror")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("pg-not-applied")).toHaveCount(0);
+  await expect(page.getByTestId("pg-transform-invert")).toBeEnabled({ timeout: 5000 });
+  await page.getByTestId("pg-transform-invert").click();
+  await expect(page.getByTestId("pg-band")).toHaveText(/^On every page: Invert · \d+ s left$/);
+  await expect(page.getByTestId("pg-not-applied")).toHaveText("Invert: not applied here.");
+  await expect(page.getByTestId("pg-half-kitesurf").getByTestId("pg-not-applied")).toBeVisible();
+  await expect(page.getByTestId("pg-sooner")).toHaveCount(0);
+  await expect(page.getByTestId("pg-rate")).toHaveCount(0);
+  await expect(page.locator(".pg-meter.filled")).toHaveCount(0);
+  expect((await mockRenders())!.overlay).toMatchObject({ transform: "invert", chromium_only: true });
+});
+
+test("a refused change says why", async ({ page }) => {
+  await openPages(page);
+  await expect(page.getByTestId("pg-controls")).toBeVisible();
+  // two changes inside this viewer's interval: the second is refused by the coordinator
+  await page.evaluate(() => {
+    window.__pages!.client.act("renders_transform", { name: "flip" });
+    window.__pages!.client.act("renders_transform", { name: "skew" });
+  });
+  await expect(page.getByTestId("pg-refused")).toHaveText("One change every 2 s.");
+});
+
+test("a host that cannot be reached: every tile and the centre say so, with the last numbers", async ({ page }) => {
+  await openPages(page);
+  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+  await admin("/mock/renders", { down: true });
+  const tiles = page.getByTestId("pg-tile");
+  const total = 2 * (await mockRenders())!.pages.length;
+  await expect(tiles).toHaveCount(total);
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(total, { timeout: 20_000 });
+  await expect(page.getByTestId("pg-centre-status")).toContainText(UNREACHABLE);
+  // the last report's numbers stay, with the images last seen dimmed under the words
+  await expect(tiles.first().getByTestId("pg-count")).toHaveText(/\d/);
+  await admin("/mock/renders", { down: false });
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(0, { timeout: 30_000 });
+});
+
+test("a draining host (state.renders.draining): every tile says so while its socket is still trying, before any name has failed", async ({ page }) => {
+  // the host holds every handshake unanswered: the first name's attempt lasts its 5 s deadline
+  const r = (await mockRenders())!;
+  await admin("/mock/renders", { draining: true, hang: true });
+  await openPages(page);
+  // every tile is there before any is counted
+  await expect(page.getByTestId("pg-tile")).toHaveCount(2 * r.pages.length);
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(2 * r.pages.length, { timeout: 3000 });
+  expect(await page.evaluate(() => window.__pages!.frames.getState().link)).toMatchObject({ phase: "connecting", round: 0, family: "v6" });
+  await admin("/mock/renders", { reset: true });
+});
+
+test("with no IPv6 the IPv4 name is used", async ({ page }) => {
+  await admin("/mock/renders", { ipv6_down: true });
+  await openPages(page);
+  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+  const opens = await page.evaluate(() => window.__pages!.frames.opens);
+  expect(opens[0]!.family).toBe("v6");
+  expect(opens.at(-1)!.family).toBe("v4");
+});
+
+test("an image that does not load says so; a slow one waits with the clock", async ({ page }) => {
+  const r = (await mockRenders())!;
+  const id = r.pages[1]!.id;
+  await admin("/mock/renders", { shots_fail: `fcvm/${id}`, shots_slow_ms: 2500 });
+  await openPages(page);
+  const other = tile(page, "kitesurf", id);
+  await expect(other).toHaveAttribute("data-status", WAITING, { timeout: 10_000 });
+  await expect(other.locator(".pg-status .clock")).toHaveText(/^\d+:\d\d$/);
+  await expect(tile(page, "fcvm", id)).toHaveAttribute("data-status", UNREACHABLE, { timeout: 20_000 });
+  await expect(other.getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  await admin("/mock/renders", { shots_ok: `fcvm/${id}`, shots_slow_ms: 0 });
+  await expect(tile(page, "fcvm", id).getByTestId("pg-img")).toBeVisible({ timeout: 20_000 });
+  await expect(tile(page, "fcvm", id)).toHaveAttribute("data-status", "");
+});
+
+test("the recorded table: RENDERS_REFERENCE's held regime, and the one line under it", async ({ page }) => {
+  await openPages(page);
+  const ref = page.getByTestId("pg-reference");
+  await expect(ref.locator("h2")).toHaveText("Recorded runs");
+  await expect(page.getByTestId("pg-not-live")).toHaveText("Not live. From the benchmark report.");
+  await expect(page.getByTestId("pg-not-live").locator("a")).toHaveAttribute("href", "https://ejc3.github.io/fcvm/shared-nothing-renders.html");
+  await expect(ref.locator("caption .cap")).toHaveText("This setup, on the replay");
+  await expect(page.getByTestId("pg-table-sub")).toHaveText(`${RENDERS_REFERENCE.campaign}, ${RENDERS_REFERENCE.date}, ${RENDERS_REFERENCE.instanceType}, kernel ${RENDERS_REFERENCE.kernel}; both sides running at their limit.`);
+  const rows = await page.getByTestId("pg-table-row").evaluateAll((trs) => trs.map((tr) => [...tr.children].map((c) => c.textContent)));
+  expect(rows).toEqual(referenceRows()!.map((r) => [r.label, ...r.values]));
+  await expect(ref.locator(".pg-hosted")).toHaveText("Cloudflare's hosted Browser Run on the live sites: see the benchmark report.");
+  await expect(ref.locator(".pg-hosted a")).toHaveText("benchmark report");
+});
+
+test("every word on the page is one of the mode's", async ({ page }) => {
+  await openPages(page);
+  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("pg-setup-fcvm").click();
+  await page.getByTestId("pg-setup-kitesurf").click();
+  await expect(page.getByTestId("pg-setup-list-kitesurf")).toBeVisible();
+  await page.getByTestId("pg-what").click();
+  await expect(page.getByTestId("pg-what-is")).toBeVisible();
+  const found = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="pages"]')!;
+    const pt = [...root.querySelectorAll("[data-pt]")].map((e) => (e.textContent ?? "").trim());
+    // text that sits in no marked element: there must be none
+    const stray: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const t = (n.textContent ?? "").trim();
+      if (t === "") continue;
+      if (!n.parentElement!.closest("[data-pt], [data-data], [data-shared]")) stray.push(t);
+    }
+    const attrs = [...root.querySelectorAll("[aria-label], [placeholder]")].filter((e) => !e.closest("[data-shared]")).flatMap((e) => [e.getAttribute("aria-label"), e.getAttribute("placeholder")]).filter((x): x is string => x !== null);
+    return { pt, stray, attrs };
+  });
+  expect(found.pt.length).toBeGreaterThan(50);
+  expect(found.stray).toEqual([]);
+  expect([...found.pt, ...found.attrs].filter((s) => !isPageText(s))).toEqual([]);
+});
+
+test("a phone asks the host for less", async ({ page }, info) => {
+  await openPages(page);
+  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+  const r = await fetch(`http://localhost:${process.env.FLEET_E2E_COORD_PORT}/mock/renders`, { method: "POST", body: "{}" });
+  const { wants } = (await r.json()) as { wants: number[] };
+  expect(wants).toEqual([info.project.name === "phone" ? 2000 : 500]);
+});
+
+test("at 360 px wide: no sideways scroll, the short landing line, both tiles of a page side by side", async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 360, height: 780 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const page = await ctx.newPage();
+  await openPages(page);
+  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+  const widths = await page.evaluate(() => {
+    const p = document.querySelector(".pages-page")!;
+    return { scroll: p.scrollWidth, client: p.clientWidth, doc: document.documentElement.scrollWidth, win: window.innerWidth };
+  });
+  expect(widths.scroll).toBeLessThanOrEqual(widths.client);
+  expect(widths.doc).toBeLessThanOrEqual(widths.win);
+  await expect(page.locator(".pages-landing .narrow")).toBeVisible();
+  await expect(page.locator(".pages-landing .wide")).toBeHidden();
+  const r = (await mockRenders())!;
+  const a = await tile(page, "fcvm", r.pages[0]!.id).boundingBox();
+  const b = await tile(page, "kitesurf", r.pages[0]!.id).boundingBox();
+  expect(Math.abs(a!.y - b!.y)).toBeLessThan(2);
+  expect(a!.x).toBeLessThan(b!.x);
+  expect(b!.x + b!.width).toBeLessThanOrEqual(360);
+  await ctx.close();
+});

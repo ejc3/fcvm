@@ -1,8 +1,8 @@
-/* The line under a title and its "What is this?" control. Muted and small; the line wraps, to two lines on a desktop and three on a narrow phone. The panel is a popover under the line on a wide screen and a bottom sheet on a phone. */
-.landing { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; max-width: min(72ch, calc(100vw - 32px)); min-width: 0; text-shadow: none; }
+/* The line beside a title and its "What is this?" control. Muted and small; the line wraps, to two lines on a desktop and three on a narrow phone. The panel is a popover above the line on a wide screen and a sheet on a phone. */
+.landing { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; max-width: calc(100vw - 32px); min-width: 0; text-shadow: none; }
 .landing-line { margin: 0; flex: 0 1 auto; min-width: 0; font-size: 14px; line-height: 1.4; color: var(--muted);  }
 .landing-btn { display: inline; line-height: inherit; vertical-align: baseline; min-height: 0; padding: 14px 4px; margin: -14px 0; background: none; border: 0; color: var(--fcvm); font: 500 14px var(--sans); text-decoration: underline; cursor: pointer; pointer-events: auto; }
-.landing-panel { position: fixed; top: var(--ly, 0); left: var(--lx, 0); z-index: 60; width: min(420px, calc(100vw - 32px)); max-height: 70dvh; overflow-y: auto; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 14px; display: flex; flex-direction: column; gap: 8px; pointer-events: auto; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); }
+.landing-panel { position: fixed; bottom: var(--lb, 0); left: var(--lx, 0); z-index: 60; width: min(420px, calc(100vw - 32px)); max-height: min(70dvh, calc(100dvh - var(--lb, 0px) - 12px)); overflow-y: auto; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 14px; display: flex; flex-direction: column; gap: 8px; pointer-events: auto; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); }
 .landing-panel:focus { outline: none; }
 .landing-close { align-self: flex-end; min-height: 44px; padding: 0 12px; background: none; border: 1px solid var(--line); border-radius: 8px; color: var(--text); font: 500 14px var(--sans); cursor: pointer; }
 .landing-panel p { margin: 0; }
@@ -32,25 +32,25 @@
 .lg-meter .need { position: absolute; top: -4px; bottom: -4px; width: 3px; background: var(--text); border-radius: 2px; }
 .lg-ball { position: absolute; right: -6px; top: -6px; width: 14px; height: 14px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #fff6cf, var(--p-ball) 60%); box-shadow: 0 0 0 2px var(--p-ball-edge); }
 
-/* In the wall's HUD the line is over the picture: give it the HUD's own backing so it reads on any frame. */
-.hud-top .landing-line { color: var(--text); background: rgba(11, 13, 16, 0.55); padding: 2px 8px; border-radius: 6px; }
-/* Narrow in the HUD, so the button stays on the left half and leaves the right half's tiles to the pointer. */
-.hud-top .landing { flex-direction: column; align-items: flex-start; max-width: min(80ch, calc(100vw - 32px)); }
-
-/* The mode switch and the line share a row, so the title block stays two rows tall. */
-.landing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; min-width: 0; max-width: 100%; }
-.landing-row .landing { flex: 1 1 280px; }
-.landing-row .landing-line { flex: 1 1 100%; }
-.landing-row .landing-line { line-height: 1.25; }
-.masthead:has(.landing-row) { flex: 1 1 340px; min-width: 0; }
-@media (max-width: 700px) { .landing-row .landing-line { line-height: 1.15; } }
 .landing-backdrop { position: fixed; inset: 0; z-index: 59; background: transparent; }
-/* On a phone the header gives the stage back what the line takes. */
+
+/* The caption: the title, then the line, on one baseline while they fit. A line that has to
+   wrap is split evenly, so "What is this?" is never alone under it. */
+.page-caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; }
+.page-caption h1 { font-size: 20px; font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; }
+.page-caption .landing { flex: 0 1 auto; max-width: 100%; }
+.page-caption .landing-line { max-width: 100ch; text-wrap: balance; }
+/* What a page says once and quietly: a licence notice, a version. */
+.fine { margin: 0; flex: 1 0 100%; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+/* A page's one line of facts, under the row. */
+.facts { margin: 0; font-size: 14px; line-height: 1.4; color: var(--quiet); font-variant-numeric: tabular-nums; }
+.facts > * + *::before, .fine > * + *::before { content: " · "; white-space: pre; }
+/* On a page with no picture under it the caption is the page's last row. */
+.page-foot { padding: 0 24px 14px; }
 @media (max-width: 700px) {
-  .win-top { gap: 2px; padding-top: 8px; padding-bottom: 4px; }
-  .win-top .masthead, .phones-top .masthead { gap: 4px; }
-  .phones-top { padding-top: 8px; padding-bottom: 8px; min-height: 0; }
+  .page-foot { padding: 0 16px 8px; }
+  .page-caption h1 { font-size: 18px; }
+  .page-caption .landing-line { line-height: 1.25; }
+  /* While a phone, a server or a desktop is held, its view takes the caption's room. */
+  body:has(.win-sheet) .page-foot, body:has(.phone-sheet) .page-foot { display: none; }
 }
-@media (max-width: 700px) { .win-page .win-top .brand h1 { line-height: 1.05; } .landing-row .landing-line { line-height: 1.1; } }
-/* While a server or a desktop is held on a phone, its view takes the room the line used. */
-@media (max-width: 700px) { body:has(.win-sheet) .landing-row .landing { display: none; } }

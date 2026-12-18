@@ -395,17 +395,14 @@ fn helper_main(lock: &std::ffi::OsStr, dir: &Path) -> i32 {
     }
 }
 
-/// [`drop_deleted_subvolumes`] on a blocking thread.
+/// Async wrapper around [`drop_deleted_subvolumes`].
+///
+/// Runs inline: [`drop_deleted_subvolumes`] uses non-blocking `flock` and
+/// returns without waiting for the helper process, so it does not block the
+/// runtime and needs no blocking-pool thread.
 pub async fn drop_deleted_subvolumes_async(path: &Path) {
-    let path = path.to_path_buf();
     let started = std::time::Instant::now();
-    let asked = tokio::task::spawn_blocking({
-        let path = path.clone();
-        move || drop_deleted_subvolumes(&path)
-    })
-    .await
-    .ok()
-    .flatten();
+    let asked = drop_deleted_subvolumes(path);
     if let Some(waiting) = asked {
         tracing::debug!(path = %path.display(), waiting, elapsed_ms = started.elapsed().as_millis() as u64,
             "asked btrfs to drop the deleted subvolumes now");

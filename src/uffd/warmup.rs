@@ -720,6 +720,62 @@ pub(crate) fn request_read(image: &File, request: Request) -> std::io::Result<()
         .map_err(std::io::Error::from)
 }
 
+/// Whether every recorded page in `set` is already resident in `map`'s page cache,
+/// queried in 4 MiB aligned `mincore` windows (zero data copy, at most one syscall per
+/// touched 4 MiB window). Returns `false` if any recorded page is absent or `mincore` fails.
+///
+/// Only valid when the caller is allowed to query residency honestly for this file
+/// (`storage::inherit::may_ask_residency`).
+fn all_recorded_resident(map: &memmap2::Mmap, set: &PageSet, mem_len: u64, page: u64) -> bool {
+    const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+    let map_len = (map.len() as u64).min(mem_len);
+    if map_len == 0 || page == 0 {
+        return true;
+    }
+    let window = WINDOW_BYTES.max(page);
+    let mut vec = vec![0u8; (window / page) as usize];
+    let mut win_start: u64 = u64::MAX;
+    let mut win_end: u64 = 0;
+
+    for run in set.runs() {
+        let (offset, len) = (run.offset, run.len);
+        if len == 0 || offset >= map_len {
+            continue;
+        }
+        let end = offset.saturating_add(len).min(map_len);
+        let mut cursor = (offset / page) * page;
+        while cursor < end {
+            if cursor < win_start || cursor >= win_end {
+                win_start = (cursor / window) * window;
+                win_end = win_start.saturating_add(window).min(map_len);
+                let query_len = (win_end - win_start) as usize;
+                let pages = query_len.div_ceil(page as usize);
+                if vec.len() < pages {
+                    vec.resize(pages, 0);
+                }
+                // SAFETY: [win_start, win_end) is page-aligned and within `map`, and
+                // `vec` has at least `pages` bytes. `mincore` never dereferences the pages.
+                let rc = unsafe {
+                    libc::mincore(
+                        map.as_ptr().add(win_start as usize) as *mut libc::c_void,
+                        query_len,
+                        vec.as_mut_ptr().cast(),
+                    )
+                };
+                if rc != 0 {
+                    return false;
+                }
+            }
+            let idx = ((cursor - win_start) / page) as usize;
+            if vec[idx] & 1 == 0 {
+                return false;
+            }
+            cursor = cursor.saturating_add(page);
+        }
+    }
+    true
+}
+
 /// One warm-up from start to finish, on whatever thread calls it: read the recorded set,
 /// issue the requests, and log one line for each pass. A pass that a new group of replays
 /// interrupts ([`Pace::Restart`]) is followed by another over the set as it is then, with
@@ -731,8 +787,33 @@ fn warm_up_once(
     recorded: &dyn Fn() -> PageSet,
     mem_len: u64,
     shared: &Shared,
+    residency_map: Option<&memmap2::Mmap>,
     mut advise: impl FnMut(Request) -> std::io::Result<()>,
 ) {
+    if trigger == "clone admission" {
+        if let Some(map) = residency_map {
+            let set = recorded();
+            if set.is_empty() {
+                info!(
+                    target: "uffd",
+                    snapshot = %snapshot,
+                    trigger,
+                    pass = 1u64,
+                    "no working set is recorded yet, so there is nothing to read into the page cache"
+                );
+                return;
+            }
+            if all_recorded_resident(map, &set, mem_len, host_page_size()) {
+                tracing::debug!(
+                    target: "uffd",
+                    snapshot = %snapshot,
+                    trigger,
+                    "recorded working set is already resident; skipping redundant warm-up"
+                );
+                return;
+            }
+        }
+    }
     let mut budget = || shared.budget();
     let mut replay_at = || shared.progress.state();
     warm_passes(
@@ -884,12 +965,85 @@ impl Drop for Claim {
     }
 }
 
+type WarmJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct WorkerState {
+    pending: Option<WarmJob>,
+    stopped: bool,
+    alive: bool,
+}
+
+#[derive(Default)]
+struct WorkerSlot {
+    state: std::sync::Mutex<WorkerState>,
+    wake: std::sync::Condvar,
+}
+
+impl WorkerSlot {
+    fn spawn() -> std::io::Result<Arc<Self>> {
+        let slot = Arc::new(Self {
+            state: std::sync::Mutex::new(WorkerState {
+                pending: None,
+                stopped: false,
+                alive: true,
+            }),
+            wake: std::sync::Condvar::new(),
+        });
+        let worker_slot = Arc::clone(&slot);
+        let worker = std::thread::Builder::new()
+            .name("fcvm-ws-warm".to_string())
+            .spawn(move || {
+                struct MarkDead(Arc<WorkerSlot>);
+                impl Drop for MarkDead {
+                    fn drop(&mut self) {
+                        let mut guard = self
+                            .0
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.alive = false;
+                    }
+                }
+                let _dead = MarkDead(Arc::clone(&worker_slot));
+                loop {
+                    let job = {
+                        let mut guard = worker_slot
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while guard.pending.is_none() && !guard.stopped {
+                            guard = worker_slot
+                                .wake
+                                .wait(guard)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        if let Some(job) = guard.pending.take() {
+                            job
+                        } else {
+                            return;
+                        }
+                    };
+                    // Catch panics so one failing job cannot kill the persistent worker
+                    // thread (Claim::drop already clears `running`).
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })?;
+        // Detached on purpose, like the working-set writer: nothing joins this thread,
+        // so a request stuck in the filesystem cannot hold up clone admission, fault
+        // service or the shutdown sequence.
+        drop(worker);
+        Ok(slot)
+    }
+}
+
 /// A copy-mode serve's page cache warm-ups.
 ///
 /// Holds the memory image open for the life of the server, because a warm-up can start at
-/// any clone admission. Stopping or dropping it sets a flag and returns: a running warm-up
-/// starts at most one further request, and no further warm-up starts. Nothing ever joins a
-/// warm-up thread.
+/// any clone admission. Reuses a single lazily-spawned detached worker thread so high
+/// clone admission rates do not churn OS threads on `tasklist_lock`. Stopping or dropping
+/// it sets a flag and wakes the worker to exit without joining it: a running warm-up starts
+/// at most one further request, and no further warm-up starts.
 pub(crate) struct Warmer {
     snapshot: String,
     image: Arc<File>,
@@ -899,10 +1053,25 @@ pub(crate) struct Warmer {
     /// one's final window is still being read waits for it: a pacer per warm-up let two
     /// windows be outstanding at once.
     pacer: Arc<std::sync::Mutex<Pacer<ResidentProbe>>>,
+    /// Optional read-only mapping of the snapshot file used to skip redundant
+    /// `clone admission` warm-ups when `mincore` is truthful (`may_ask_residency`) and
+    /// every recorded page is already resident.
+    residency_map: Option<Arc<memmap2::Mmap>>,
+    worker: std::sync::Mutex<Option<Arc<WorkerSlot>>>,
 }
 
 impl Warmer {
+    #[cfg(test)]
     pub(crate) fn new(snapshot_id: &str, image: Arc<File>, mem_len: u64) -> Self {
+        Self::with_residency_map(snapshot_id, image, mem_len, None)
+    }
+
+    pub(crate) fn with_residency_map(
+        snapshot_id: &str,
+        image: Arc<File>,
+        mem_len: u64,
+        residency_map: Option<Arc<memmap2::Mmap>>,
+    ) -> Self {
         let mut probe = Probe::new(Arc::clone(&image));
         let resident: ResidentProbe = Box::new(move |request| probe.resident(request));
         Self {
@@ -911,14 +1080,16 @@ impl Warmer {
             mem_len,
             shared: Arc::new(Shared::default()),
             pacer: Arc::new(std::sync::Mutex::new(Pacer::new(IN_FLIGHT_BYTES, resident))),
+            residency_map,
+            worker: std::sync::Mutex::new(None),
         }
     }
 
-    /// Start a warm-up of `recorded()` on a detached thread, unless one is already running
-    /// or the serve is stopping. Returns whether a thread was started.
+    /// Start a warm-up of `recorded()` on the warmer's persistent detached thread, unless
+    /// one is already running or the serve is stopping. Returns whether a warm-up was queued.
     ///
-    /// The caller pays for one compare-and-swap and one thread spawn. `recorded` runs on the
-    /// new thread, so copying a large guest's bitmap never delays the caller, which is the
+    /// The caller pays for one compare-and-swap and a condvar wake. `recorded` runs on the
+    /// worker thread, so copying a large guest's bitmap never delays the caller, which is the
     /// server's accept loop when the trigger is a clone admission.
     pub(crate) fn warm_if_idle(
         &self,
@@ -947,7 +1118,7 @@ impl Warmer {
         recorded: impl Fn() -> PageSet + Send + 'static,
         advise: impl FnMut(Request) -> std::io::Result<()> + Send + 'static,
     ) -> bool {
-        if self.shared.stop.load(Ordering::Relaxed) {
+        if self.shared.stop.load(Ordering::Acquire) {
             return false;
         }
         if self
@@ -962,33 +1133,66 @@ impl Warmer {
         let shared = Arc::clone(&self.shared);
         let snapshot = self.snapshot.clone();
         let mem_len = self.mem_len;
-        let worker = std::thread::Builder::new()
-            .name("fcvm-ws-warm".to_string())
-            .spawn(move || {
-                let _claim = claim;
-                warm_up_once(&snapshot, trigger, &recorded, mem_len, &shared, advise);
-            });
-        match worker {
-            // Detached on purpose, like the working-set writer: nothing joins this thread,
-            // so a request stuck in the filesystem cannot hold up clone admission, fault
-            // service or the shutdown sequence.
-            Ok(worker) => {
-                drop(worker);
-                true
+        let residency_map = self.residency_map.clone();
+        let job: WarmJob = Box::new(move || {
+            let _claim = claim;
+            warm_up_once(
+                &snapshot,
+                trigger,
+                &recorded,
+                mem_len,
+                &shared,
+                residency_map.as_deref(),
+                advise,
+            );
+        });
+
+        let mut worker_guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shared.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let needs_spawn = match worker_guard.as_ref() {
+            None => true,
+            Some(slot) => {
+                let s = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                !s.alive || s.stopped
             }
-            // The closure, and the claim inside it, were dropped with the failed spawn.
-            Err(error) => {
-                warn!(
-                    target: "uffd",
-                    snapshot = %self.snapshot,
-                    trigger,
-                    error = %error,
-                    "could not start the page cache warm-up; the restore reads the recorded \
-                     working set from disk on demand"
-                );
-                false
+        };
+        if needs_spawn {
+            match WorkerSlot::spawn() {
+                Ok(slot) => *worker_guard = Some(slot),
+                Err(error) => {
+                    warn!(
+                        target: "uffd",
+                        snapshot = %self.snapshot,
+                        trigger,
+                        error = %error,
+                        "could not start the page cache warm-up; the restore reads the recorded \
+                         working set from disk on demand"
+                    );
+                    return false;
+                }
             }
         }
+        let slot = worker_guard
+            .as_ref()
+            .expect("worker slot initialized above");
+        let mut state = slot
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.stopped {
+            return false;
+        }
+        state.pending = Some(job);
+        slot.wake.notify_one();
+        true
     }
 
     /// Where the clones' replays are, for a warm-up to pace itself by. A clone's handler
@@ -1000,7 +1204,19 @@ impl Warmer {
     /// Tell a running warm-up to end, and start no more. Returns without waiting for the
     /// thread, so at most one further request starts.
     pub(crate) fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Release);
+        let worker_guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = worker_guard.as_ref() {
+            let mut state = slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stopped = true;
+            slot.wake.notify_one();
+        }
     }
 
     #[cfg(test)]
@@ -2109,6 +2325,7 @@ mod tests {
                     &move || recorded.clone(),
                     mem_len,
                     &Shared::default(),
+                    None,
                     |_| Ok(()),
                 );
             });
@@ -2411,5 +2628,94 @@ mod tests {
         assert!(warmer.warm_if_idle("serve start", move || set.clone()));
 
         assert_eq!(wait_until_resident(&mmap, &recorded), Ok(()));
+    }
+
+    /// Repeated warm-ups reuse a single persistent worker thread rather than
+    /// spawning and exiting a new OS thread on every clone admission.
+    #[test]
+    fn warmer_reuses_one_worker_thread_across_triggers() {
+        let mem_len = 64 * G;
+        let warmer = scratch_warmer(mem_len);
+        let tids = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        for _ in 0..10 {
+            let set = set_of(mem_len, &[(G, G)]);
+            let tids = Arc::clone(&tids);
+            assert!(warmer.warm_if_idle_with(
+                "clone admission",
+                move || {
+                    tids.lock().unwrap().push(std::thread::current().id());
+                    set.clone()
+                },
+                |_| Ok(()),
+            ));
+            wait_until_idle(&warmer);
+        }
+
+        let tids = tids.lock().unwrap();
+        assert_eq!(tids.len(), 10);
+        let first = tids[0];
+        assert!(
+            tids.iter().all(|&tid| tid == first),
+            "expected all warm-ups to run on one persistent thread, saw {:?}",
+            *tids
+        );
+    }
+
+    /// When every recorded page is already resident in the snapshot mapping, a
+    /// `clone admission` warm-up skips redundant `posix_fadvise` requests, and
+    /// immediately resumes advising once even one recorded page is evicted.
+    #[test]
+    fn clone_admission_skips_redundant_readahead_when_already_resident() {
+        let page = host_page_size();
+        let len = 8 * MIB;
+        let recorded = [(MIB, 2 * REQUEST_BYTES), (5 * MIB, page)];
+
+        let image = Arc::new(image_on_disk(len));
+        let mmap = Arc::new(cold_mapping(&image, len, &recorded));
+        let warmer = Warmer::with_residency_map(
+            "test-res",
+            Arc::clone(&image),
+            len,
+            Some(Arc::clone(&mmap)),
+        );
+
+        let set = set_of(len, &recorded);
+        // Initial serve-start warm-up populates the cache.
+        assert!(warmer.warm_if_idle("serve start", {
+            let set = set.clone();
+            move || set.clone()
+        }));
+        assert_eq!(wait_until_resident(&mmap, &recorded), Ok(()));
+        wait_until_idle(&warmer);
+
+        // Now all recorded pages are resident: clone admission must issue 0 requests.
+        let calls = Arc::new(AtomicU64::new(0));
+        assert!(warmer.warm_if_idle_with(
+            "clone admission",
+            {
+                let set = set.clone();
+                move || set.clone()
+            },
+            {
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+        ));
+        wait_until_idle(&warmer);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "clone admission should skip readahead when all recorded pages are resident"
+        );
+
+        // Evict one recorded range; the next clone admission must re-warm it.
+        make_cold(&image, &mmap, &[(5 * MIB, page)]);
+        assert!(warmer.warm_if_idle("clone admission", move || set.clone()));
+        assert_eq!(wait_until_resident(&mmap, &recorded), Ok(()));
+        wait_until_idle(&warmer);
     }
 }

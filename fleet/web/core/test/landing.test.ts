@@ -1,19 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { landingPanelText, landingView, POTATO_STRIP, SHARED_LINE, type LandingPage } from "../landing.ts";
+import { landingPanelText, landingView, MC_DRAWN_NOTE, POTATO_STRIP, SHARED_LINE, type LandingPage } from "../landing.ts";
 
 const LINES: Record<LandingPage, string> = {
-  wall: "Each square is a virtual machine with its own NVIDIA GPU. About half are restored by fcvm; the rest are EC2 GPUs started normally.",
+  wall: "Each square is a virtual machine with its own NVIDIA GPU.",
   phones: "Each phone is an Android emulator in its own virtual machine, drawing on its own NVIDIA GPU.",
   potato: "Each player is a virtual machine. After it throws, it is saved as a snapshot and stopped, and must be restored before the ball comes round.",
   windows: "Each tile is a Windows desktop in its own virtual machine, restored from one snapshot.",
   minecraft: "Each tile is a Minecraft server in its own virtual machine, restored from one snapshot with its world loaded.",
 };
 const PANELS: Record<LandingPage, string[]> = {
-  wall: ["Press Restart all and compare how long each side takes to come back."],
+  wall: ["About half are restored by fcvm; the rest are EC2 GPUs started normally.", "Press Restart all and compare how long each side takes to come back."],
   phones: ["Together they draw one scene. Open a phone to see how long its restore took, or take it over for a short time."],
   potato: ["The hold gets a tenth shorter each lap, until a player is still waking when the ball arrives."],
   windows: ["Click a tile to reset it, or take one over for a fixed set of actions."],
-  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join at the address shown."],
+  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join one: Join has the address.", MC_DRAWN_NOTE, "With more servers than fit as tiles, each square is one server's world from above, read about once a minute."],
 };
 
 describe("landing text", () => {
@@ -26,9 +26,10 @@ describe("landing text", () => {
     });
   }
   it("the Wall says EC2 only without Lambda", () => {
-    expect(landingView("wall").line).toContain("EC2");
-    expect(landingView("wall", { lambda: true }).line).not.toContain("EC2");
-    expect(landingView("wall", { lambda: true }).line).toContain("started on AWS the usual way");
+    expect(landingPanelText(landingView("wall")).join(" ")).toContain("EC2");
+    const lambda = landingPanelText(landingView("wall", { lambda: true })).join(" ");
+    expect(lambda).not.toContain("EC2");
+    expect(lambda).toContain("started on AWS the usual way");
   });
   it("only potato has a legend: the strip in the ball's order, and the Hold card's two marks", () => {
     for (const p of ["wall", "phones", "windows", "minecraft"] as const) expect(landingView(p).legend).toBeNull();

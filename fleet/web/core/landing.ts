@@ -1,4 +1,4 @@
-// The line under each page's title and what its "What is this?" control adds. One source for
+// The line beside each page's title and what its "What is this?" control adds. One source for
 // the five pages (wall, phones, potato, windows, minecraft); the views carry the result and
 // one component draws it.
 
@@ -6,16 +6,21 @@ export type LandingPage = "wall" | "phones" | "potato" | "windows" | "minecraft"
 
 export const SHARED_LINE = "fcvm starts virtual machines from saved snapshots instead of booting them.";
 
-const WALL_LINE = "Each square is a virtual machine with its own NVIDIA GPU. About half are restored by fcvm; the rest are EC2 GPUs started normally.";
-/** The Wall's line while the view lists a Lambda tile: the AWS half is no longer EC2 alone. */
-const WALL_LINE_LAMBDA = "Each square is a virtual machine with its own NVIDIA GPU. About half are restored by fcvm; the rest are started on AWS the usual way.";
+/** What the Wall's two halves are, for its panel and About; the halves' own labels say it on the picture. */
+const HALVES = "About half are restored by fcvm; the rest are EC2 GPUs started normally.";
+/** The same while the view lists a Lambda tile: the AWS half is no longer EC2 alone. */
+const HALVES_LAMBDA = "About half are restored by fcvm; the rest are started on AWS the usual way.";
 
-const LINES: Record<Exclude<LandingPage, "wall">, string> = {
+const LINES: Record<LandingPage, string> = {
+  wall: "Each square is a virtual machine with its own NVIDIA GPU.",
   phones: "Each phone is an Android emulator in its own virtual machine, drawing on its own NVIDIA GPU.",
   potato: "Each player is a virtual machine. After it throws, it is saved as a snapshot and stopped, and must be restored before the ball comes round.",
   windows: "Each tile is a Windows desktop in its own virtual machine, restored from one snapshot.",
   minecraft: "Each tile is a Minecraft server in its own virtual machine, restored from one snapshot with its world loaded.",
 };
+
+/** What the Minecraft page draws from the servers' data, and what it fills in. */
+export const MC_DRAWN_NOTE = "The 3D view is drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.";
 
 /** The panel's sentences after the shared line. Only what the line and the labelled controls on the page do not say. */
 const ADDED: Record<LandingPage, string[]> = {
@@ -23,7 +28,7 @@ const ADDED: Record<LandingPage, string[]> = {
   phones: ["Together they draw one scene. Open a phone to see how long its restore took, or take it over for a short time."],
   potato: ["The hold gets a tenth shorter each lap, until a player is still waking when the ball arrives."],
   windows: ["Click a tile to reset it, or take one over for a fixed set of actions."],
-  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join at the address shown."],
+  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join one: Join has the address.", MC_DRAWN_NOTE, "With more servers than fit as tiles, each square is one server's world from above, read about once a minute."],
 };
 
 /** What a legend entry draws: a tile in a phase (with the ball when it holds it), or one of the Hold card's marks. */
@@ -55,7 +60,7 @@ export const POTATO_CATCH_NOTE = "Colour steps on each catch: proof its memory s
 
 export interface LandingView {
   page: LandingPage;
-  /** Under the title, always visible. */
+  /** Beside the title, always visible. */
   line: string;
   /** The "What is this?" control's label. */
   button: string;
@@ -66,13 +71,12 @@ export interface LandingView {
 }
 
 export function landingView(page: LandingPage, opts: { lambda?: boolean } = {}): LandingView {
-  const line = page === "wall" ? (opts.lambda === true ? WALL_LINE_LAMBDA : WALL_LINE) : LINES[page];
   return {
     page,
-    line,
+    line: LINES[page],
     button: "What is this?",
     shared: SHARED_LINE,
-    added: ADDED[page],
+    added: page === "wall" ? [opts.lambda === true ? HALVES_LAMBDA : HALVES, ...ADDED.wall] : ADDED[page],
     legend: page === "potato" ? { title: POTATO_LEGEND_TITLE, strip: POTATO_STRIP, catchNote: POTATO_CATCH_NOTE } : null,
   };
 }

@@ -694,3 +694,24 @@ test("phones: at 360 by 640 with the line at four lines, the page's main control
   expect(b.x + b.width).toBeLessThanOrEqual(360);
 });
 
+
+test("a page with no live video says why over the dark phones, clear of the mode tabs", async ({ browser }) => {
+  // 2026-12-16 on staging: a page whose network already held two direct streams showed the
+  // phones' stage black (there is no broadcast of the phones), and on a phone the banner covered the mode tabs.
+  await admin("/mock/broadcast", { url: "https://example.invalid/broadcast.m3u8", late: true });
+  try {
+    for (const [width, height] of [[1024, 640], [390, 664]] as const) {
+      const page = await (await browser.newContext({ viewport: { width, height } })).newPage();
+      await page.goto("/?mode=phones&debug=1");
+      await expect(page.getByTestId("no-video")).toHaveText("All 500 places for live video are taken. It starts here by itself as soon as there is room.");
+      const bar = (await page.locator(".top-bar").boundingBox())!;
+      const card = (await page.getByTestId("no-video").boundingBox())!;
+      expect(card.y, `${width}x${height}: the card starts under the top bar`).toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
+      expect(card.x).toBeGreaterThanOrEqual(0);
+      expect(card.x + card.width).toBeLessThanOrEqual(width);
+      await page.context().close();
+    }
+  } finally {
+    await admin("/mock/broadcast", { url: null });
+  }
+});

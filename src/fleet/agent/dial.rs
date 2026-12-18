@@ -85,6 +85,7 @@ impl Replay {
             }
             "slot" => format!("slot/{}", s("id")),
             "aggregate" => "aggregate".into(),
+            "starts" | "starts_stopped" => "starts".into(),
             "draining" => "draining".into(),
             "quarantine" => format!("quarantine/{}", s("sbdf")),
             // The Windows image's age and the gold snapshot's state: only the latest is true.
@@ -147,23 +148,35 @@ impl Replay {
     }
 }
 
-/// Pages mode's rule, kept per connection: no `renders` summary until the coordinator at the
-/// other end has sent a `renders` order. The agent outlives its connections, and a
-/// coordinator built before the mode sends no such order and closes the connection on the
-/// summary.
+/// The messages a coordinator has to ask for, kept per connection: a `renders` summary after a
+/// `renders` order, and a `potato_snapshot` while its latest `potato` order has
+/// `snapshot_steps`. The agent outlives its connections, and a coordinator built before one of
+/// these messages asks for none and closes the connection on it.
 #[derive(Default)]
-struct RendersGate {
-    ordered: bool,
+struct AskedGate {
+    renders: bool,
+    snapshot_steps: bool,
 }
 
-impl RendersGate {
+impl AskedGate {
     fn coordinator_frame(&mut self, frame: &str) {
-        self.ordered |= message_type(frame).as_deref() == Some("renders");
+        match message_type(frame).as_deref() {
+            Some("renders") => self.renders = true,
+            Some("potato") => {
+                self.snapshot_steps = serde_json::from_str::<serde_json::Value>(frame)
+                    .is_ok_and(|m| m["round"]["snapshot_steps"] == true);
+            }
+            _ => {}
+        }
     }
 
     /// Whether an agent line goes to this connection now.
     fn passes(&self, line: &str) -> bool {
-        self.ordered || message_type(line).as_deref() != Some("renders")
+        match message_type(line).as_deref() {
+            Some("renders") => self.renders,
+            Some("potato_snapshot") => self.snapshot_steps,
+            _ => true,
+        }
     }
 }
 
@@ -310,7 +323,7 @@ pub async fn run(agent: Agent, cfg: DialCfg) -> Result<()> {
         let (mut sink, mut stream) = ws.split();
         let mut ok = true;
         let mut heard = Instant::now();
-        let mut gate = RendersGate::default();
+        let mut gate = AskedGate::default();
         let mut ping = tokio::time::interval(cfg.silence / 3);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for l in replay.lines() {
@@ -365,7 +378,7 @@ pub async fn run(agent: Agent, cfg: DialCfg) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RendersGate, Replay};
+    use super::{AskedGate, Replay};
 
     /// An operator releases a GPU while its first quarantine waits for its acknowledgement,
     /// and the GPU fails again: the second report replaces the first in the replay, and the
@@ -419,6 +432,21 @@ mod tests {
         assert_eq!(r.lines().len(), 3);
     }
 
+    /// The agent remembers that the last coordinator asked for the steps of the players'
+    /// snapshot. The next one may be built before the message, so each connection has to ask.
+    #[test]
+    fn a_potato_snapshot_step_waits_for_its_connections_order() {
+        let step = r#"{"type":"potato_snapshot","step":"save","for_ms":0}"#;
+        let mut gate = AskedGate::default();
+        assert!(!gate.passes(step));
+        gate.coordinator_frame(r#"{"type":"potato","round":{"round":1}}"#);
+        assert!(!gate.passes(step), "a coordinator that does not ask");
+        gate.coordinator_frame(r#"{"type":"potato","round":{"round":2,"snapshot_steps":true}}"#);
+        assert!(gate.passes(step));
+        gate.coordinator_frame(r#"{"type":"potato","round":null}"#);
+        assert!(!gate.passes(step));
+    }
+
     /// A summary of pages mode goes to a connection only after that connection's coordinator
     /// sent a `renders` order, and is never replayed: the next connection's coordinator may
     /// be one built before the mode.
@@ -426,7 +454,7 @@ mod tests {
     fn a_renders_summary_waits_for_its_connections_order() {
         let report = r#"{"type":"renders","at":1,"sides":{}}"#;
         let slot = r#"{"type":"slot","id":"slot-1","phase":"running","generation":1}"#;
-        let mut gate = RendersGate::default();
+        let mut gate = AskedGate::default();
         assert!(!gate.passes(report));
         assert!(gate.passes(slot));
         gate.coordinator_frame(r#"{"type":"assign","slots":[],"region":null}"#);
@@ -435,7 +463,7 @@ mod tests {
         gate.coordinator_frame(r#"{"type":"renders","order":{"run":false}}"#);
         assert!(gate.passes(report));
         assert!(
-            !RendersGate::default().passes(report),
+            !AskedGate::default().passes(report),
             "a new connection starts closed"
         );
         let mut r = Replay::default();
@@ -447,9 +475,7 @@ mod tests {
         let source = &source[source.find("pub async fn run(").unwrap()..];
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         let connected = source.find("connected to the coordinator").unwrap();
-        let fresh = source
-            .find("let mut gate = RendersGate::default();")
-            .unwrap();
+        let fresh = source.find("let mut gate = AskedGate::default();").unwrap();
         let frame = source.find("gate.coordinator_frame(t.as_str());").unwrap();
         assert!(connected < fresh && fresh < frame);
         assert_eq!(source.matches("if gate.passes(&l) &&").count(), 1);
@@ -467,5 +493,20 @@ mod tests {
         let lines = r.lines();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains(r#""gold":"ready""#), "{lines:?}");
+    }
+
+    #[test]
+    fn the_replay_keeps_the_latest_starts_message() {
+        let mut r = Replay::default();
+        r.note(r#"{"type":"hello","host":"h","arch":"x86_64","gpus":[],"capacity":0}"#);
+        r.note(r#"{"type":"starts","stream_url":"ws://127.0.0.1:20310/starts/v1","ipv6":"2001:db8::2000","ipv4":"192.0.2.10","v4_port":443}"#);
+        let lines = r.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r#""type":"starts""#), "{lines:?}");
+        // A retraction replaces the replayed readiness report so reconnects do not re-advertise it.
+        r.note(r#"{"type":"starts_stopped"}"#);
+        let lines = r.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r#""type":"starts_stopped""#), "{lines:?}");
     }
 }

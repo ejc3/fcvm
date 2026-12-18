@@ -4,7 +4,7 @@
 //! and clone VM creation (snapshot.rs) to ensure consistent behavior.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use nix::unistd::{lseek, Whence};
@@ -1285,12 +1285,16 @@ pub(crate) fn snapshot_space_required(memory_mib: u32, diff: bool) -> u64 {
 /// The free bytes on the filesystem that will hold the snapshot directory `snapshot_dir`
 /// (its parent when it does not exist yet), as `available_after_deletes` reads them.
 pub(crate) async fn snapshot_space_available(snapshot_dir: &Path, required: u64) -> Option<u64> {
-    let statvfs_path = if snapshot_dir.exists() {
-        snapshot_dir
+    available_after_deletes(existing_or_parent(snapshot_dir), required).await
+}
+
+/// `dir`, or its parent when it does not exist yet.
+fn existing_or_parent(dir: &Path) -> &Path {
+    if dir.exists() {
+        dir
     } else {
-        snapshot_dir.parent().unwrap_or(snapshot_dir)
-    };
-    available_after_deletes(statvfs_path, required).await
+        dir.parent().unwrap_or(dir)
+    }
 }
 
 /// A memory snapshot refused because its filesystem has less free space than it needs
@@ -1326,17 +1330,19 @@ impl std::error::Error for SnapshotSpaceShortfall {}
 /// subvolumes: a replaced or pruned snapshot directory is deleted as a subvolume, and its
 /// space comes back on the cleaner thread after the delete returns.
 async fn available_after_deletes(path: &Path, required: u64) -> Option<u64> {
-    let available = |path: &Path| {
-        nix::sys::statvfs::statvfs(path)
-            .ok()
-            .map(|stat| stat.blocks_available() * stat.fragment_size())
-    };
-    let now = available(path)?;
+    let now = available_bytes(path)?;
     if now >= required {
         return Some(now);
     }
     crate::storage::disk::wait_for_deleted_subvolumes(path).await;
-    available(path)
+    available_bytes(path)
+}
+
+/// The free bytes on the filesystem holding `path` now, or None when statvfs fails.
+fn available_bytes(path: &Path) -> Option<u64> {
+    nix::sys::statvfs::statvfs(path)
+        .ok()
+        .map(|stat| stat.blocks_available() * stat.fragment_size())
 }
 
 /// What giving an in-place diff's long zero runs back as holes did.
@@ -1934,36 +1940,113 @@ fn find_cloud_hypervisor_in(
     }
 }
 
-/// Parse Firecracker version from --version output
+/// Parse Firecracker version from `--version` output without compiling a `Regex`.
 ///
-/// Expected format: "Firecracker v1.14.0" or similar
+/// Matches the leftmost `v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`
+/// occurrence (e.g. `"Firecracker v1.17.0-dev+fcvm.drive-overrides"`).
 pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersion> {
-    // Find version number pattern vX.Y.Z, with an optional pre-release suffix (-dev).
-    let version_re =
-        regex::Regex::new(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
-            .context("invalid regex")?;
+    fn is_meta_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
+    }
 
-    let caps = version_re
-        .captures(output)
-        .context("could not parse Firecracker version from output")?;
+    let bytes = output.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let digit_start = if bytes[pos] == b'v' { pos + 1 } else { pos };
+        let mut i = digit_start;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start || i >= bytes.len() || bytes[i] != b'.' {
+            pos += 1;
+            continue;
+        }
+        let major_end = i;
+        i += 1;
+        let minor_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == minor_start || i >= bytes.len() || bytes[i] != b'.' {
+            pos += 1;
+            continue;
+        }
+        let minor_end = i;
+        i += 1;
+        let patch_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == patch_start {
+            pos += 1;
+            continue;
+        }
+        let patch_end = i;
 
-    let major: u32 = caps[1].parse().context("invalid major version")?;
-    let minor: u32 = caps[2].parse().context("invalid minor version")?;
-    let patch: u32 = caps[3].parse().context("invalid patch version")?;
+        let major: u32 = output[digit_start..major_end]
+            .parse()
+            .context("invalid major version")?;
+        let minor: u32 = output[minor_start..minor_end]
+            .parse()
+            .context("invalid minor version")?;
+        let patch: u32 = output[patch_start..patch_end]
+            .parse()
+            .context("invalid patch version")?;
 
-    let build: Vec<&str> = caps
-        .get(5)
-        .map(|build| build.as_str()[1..].split('.').collect())
-        .unwrap_or_default();
-    Ok(FirecrackerVersion {
-        release: (major, minor, patch),
-        prerelease: caps.get(4).is_some(),
-        drive_overrides: build.first() == Some(&"fcvm") && build.contains(&"drive-overrides"),
-        numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
-        write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
-        tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
-        block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
-    })
+        let prerelease = if i + 1 < bytes.len() && bytes[i] == b'-' && is_meta_byte(bytes[i + 1]) {
+            i += 1;
+            while i < bytes.len() && is_meta_byte(bytes[i]) {
+                i += 1;
+            }
+            true
+        } else {
+            false
+        };
+
+        let build_slice = if i + 1 < bytes.len() && bytes[i] == b'+' && is_meta_byte(bytes[i + 1]) {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() && is_meta_byte(bytes[i]) {
+                i += 1;
+            }
+            &output[start..i]
+        } else {
+            ""
+        };
+
+        let mut build = build_slice.split('.');
+        let is_fcvm = build.next() == Some("fcvm");
+        let (mut drive_overrides, mut numa_window, mut write_set, mut tap_fd, mut block_queues) =
+            (false, false, false, false, false);
+        let (mut disk_arrival, mut save_base) = (false, false);
+        if is_fcvm {
+            for tag in build {
+                match tag {
+                    "drive-overrides" => drive_overrides = true,
+                    "numa-window" => numa_window = true,
+                    "write-set" => write_set = true,
+                    "tap-fd" => tap_fd = true,
+                    "block-queues" => block_queues = true,
+                    "disk-arrival" => disk_arrival = true,
+                    "save-base" => save_base = true,
+                    _ => {}
+                }
+            }
+        }
+        return Ok(FirecrackerVersion {
+            release: (major, minor, patch),
+            prerelease,
+            drive_overrides,
+            numa_window,
+            write_set,
+            tap_fd,
+            block_queues,
+            disk_arrival,
+            save_base,
+        });
+    }
+
+    anyhow::bail!("could not parse Firecracker version from output")
 }
 
 /// A Firecracker build's version, from its `--version` output.
@@ -1987,6 +2070,13 @@ pub(crate) struct FirecrackerVersion {
     /// Whether a drive takes a queue count (`block-queues` after `+fcvm.`), which puts the
     /// drive's queue on a worker thread of its own. A build without it refuses the field.
     pub block_queues: bool,
+    /// Whether a drive's requests wait for the pieces of a file that is still arriving
+    /// (`disk-arrival` after `+fcvm.`, `crate::storage::arrival`). Another build reads zeros
+    /// where a piece is missing.
+    pub disk_arrival: bool,
+    /// Whether a Full snapshot takes `base_mem_file_path` (`save-base` after `+fcvm.`). A
+    /// build without it refuses the field.
+    pub save_base: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -2001,6 +2091,15 @@ pub(crate) fn firecracker_takes_numa_window(bin: &Path) -> bool {
         .ok()
         .and_then(|out| parse_firecracker_version(&out).ok())
         .is_some_and(|version| version.numa_window)
+}
+
+/// Whether the Firecracker at `bin` takes a drive's `discard`, which 1.17.0 added. False when
+/// its version cannot be read: the guest then keeps its free blocks, as it did before.
+pub(crate) fn firecracker_takes_discard(bin: &Path) -> bool {
+    crate::version_cache::version_output(bin)
+        .ok()
+        .and_then(|out| parse_firecracker_version(&out).ok())
+        .is_some_and(|version| version.takes_discard())
 }
 
 /// Where the Firecracker at `bin` serves a drive's queue: on a worker thread of the drive's
@@ -2022,7 +2121,7 @@ pub(crate) fn firecracker_drive_queue(bin: &Path) -> crate::firecracker::api::Dr
         }
     };
     if takes {
-        crate::firecracker::api::DriveQueue::Worker
+        crate::firecracker::api::DriveQueue::Workers(1)
     } else {
         crate::firecracker::api::DriveQueue::VmmThread
     }
@@ -2033,6 +2132,11 @@ impl FirecrackerVersion {
     /// itself does not count: a `1.16.0-dev` build can predate changes 1.16.0 includes.
     fn at_least(&self, min: (u32, u32, u32)) -> bool {
         self.release > min || (self.release == min && !self.prerelease)
+    }
+
+    /// Whether a drive takes `discard`. Earlier builds refuse the field.
+    fn takes_discard(&self) -> bool {
+        self.at_least((1, 17, 0))
     }
 }
 
@@ -2063,6 +2167,62 @@ pub(crate) fn tap_queue_needs_its_capability(
             "this clone was lent a pooled namespace, whose TAP is a queue the VMM inherits, and \
              the Firecracker that restores it does not take one (no `tap-fd` in its version): \
              the binary the claim was made for is not the one the restore runs"
+        );
+    }
+    Ok(())
+}
+
+/// Refuse the snapshot of a VM while a disk beside its root disk `disk_path`, or that one, is
+/// still arriving, and that of a VM whose disk reads are recorded.
+pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
+    let disks = disk_path.parent().context("a disk path has a directory")?;
+    crate::storage::disk_reads::ensure_not_recorded(disks)?;
+    crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
+    crate::storage::arrival::ensure_all_whole(disks, "snapshot its VM")
+}
+
+/// Take the snapshot's disk at `source` for the clone, to `dest`, if it is still arriving, as
+/// `create_cow_disk` takes the root disk. Whether it did. What is at `dest` then is a copy that
+/// a btrfs snapshot of the disks' directory made, and nobody fills it.
+fn take_arriving_disk(source: &Path, dest: &Path) -> Result<bool> {
+    use crate::storage::arrival;
+    if !arrival::is_incomplete(source)? {
+        return Ok(false);
+    }
+    arrival::discard_incomplete(dest)?;
+    arrival::take(source, dest, |from, to| std::fs::rename(from, to)).with_context(|| {
+        format!(
+            "taking the arriving disk {} (another clone may have taken it)",
+            source.display()
+        )
+    })?;
+    Ok(true)
+}
+
+/// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
+/// a request back until its pieces are there. Any other would read zeros for them.
+fn arriving_disk_needs_a_vmm_that_waits(
+    disk: &Path,
+    image_disk: Option<&Path>,
+    waits: bool,
+) -> Result<()> {
+    if waits {
+        return Ok(());
+    }
+    let disks = disk
+        .parent()
+        .context("the snapshot's disk has no directory")?;
+    let mut arriving = crate::storage::arrival::incomplete_in(disks)?;
+    if let Some(image) = image_disk {
+        if crate::storage::arrival::is_incomplete(image)? {
+            arriving.push(image.to_path_buf());
+        }
+    }
+    if let Some(disk) = arriving.first() {
+        bail!(
+            "the disk {} is still arriving, and only a Firecracker whose --version says \
+             disk-arrival waits for what has not arrived",
+            disk.display()
         );
     }
     Ok(())
@@ -3021,6 +3181,58 @@ fn serve_prefilled_backing(
     }))
 }
 
+/// What decides on the pages under a clone's memory.
+#[derive(Clone, Copy, Default)]
+struct GuestPages {
+    /// KVM tracks the pages the guest writes.
+    tracked: bool,
+    /// The snapshot's memory is hugetlb pages.
+    hugetlb: bool,
+    /// The guest has a virtual EL2 (ARM64 NV2).
+    nv2: bool,
+    /// The snapshot's VM ran on the host's transparent huge pages, and the snapshot records it.
+    host_thp: bool,
+    /// The guest's memory is an odd number of MiB.
+    odd_mib: bool,
+}
+
+/// The `huge_pages` a snapshot load asks for, or `None` for the setting the snapshot
+/// recorded. A prefilled backing is 2 MiB hugetlbfs pages.
+///
+/// The copy-mode memory server gives long stretches of the guest's free memory to the kernel
+/// (`uffd::handover`), which fills them with 2 MiB pages if the load asks for `Transparent`.
+/// A clone whose writes are tracked does not ask, because KVM then maps 4 KiB of them at a
+/// time. The server keeps the free memory of a hugetlb and of an NV2 clone, so those do not ask
+/// either, and a hugetlb snapshot would lose its pages if they did. Firecracker refuses
+/// `Transparent` for a guest with an odd number of MiB.
+///
+/// A snapshot of a VM that ran on the host's transparent huge pages records `Transparent`, and a
+/// load that reused it would advise the memory of a tracked clone too. The load asks for "None"
+/// there, so that clone restores as a clone of a 4 KiB VM does.
+///
+/// Any other load sends no value, because a Firecracker without the field (an upstream one, or
+/// an older snapshot's recorded binary) refuses a load that names it. ejc3/firecracker took the
+/// field before its version named `drive-overrides`, so a build that names that has it. A clone
+/// on another build starts as before, with 4 KiB pages.
+fn load_huge_pages(
+    backend: &MemoryBackend,
+    pages: GuestPages,
+    firecracker: FirecrackerVersion,
+) -> Option<String> {
+    let asked = match backend {
+        MemoryBackend::Prefilled { .. } => "2M",
+        MemoryBackend::Uffd { .. }
+            if firecracker.drive_overrides
+                && !(pages.tracked || pages.hugetlb || pages.nv2 || pages.odd_mib) =>
+        {
+            crate::firecracker::TRANSPARENT_HUGE_PAGES
+        }
+        _ if pages.host_thp => "None",
+        _ => return None,
+    };
+    Some(asked.to_string())
+}
+
 /// Configuration for restoring a VM from a snapshot
 pub struct SnapshotRestoreConfig {
     /// VM state path (vmstate.bin)
@@ -3029,6 +3241,8 @@ pub struct SnapshotRestoreConfig {
     pub memory_backend: MemoryBackend,
     /// Source disk for CoW copy
     pub source_disk_path: PathBuf,
+    /// Precomputed total extent count of the snapshot's `disk/` files, if recorded.
+    pub disk_extents: Option<u64>,
     /// Original VM lineage (from original cache creation), used for disk redirects.
     pub original_vm_id: String,
     /// Exact vsock base path embedded in the source VMM state. When the load
@@ -3047,10 +3261,17 @@ pub struct SnapshotRestoreConfig {
     pub snapshot_vm_id: Option<String>,
     /// Whether this VM uses hugepages
     pub hugepages: bool,
+    /// Whether the snapshot's VM had its memory advised for the host's transparent huge pages
+    /// (`load_huge_pages`)
+    pub host_thp: bool,
+    /// The guest's memory in MiB
+    pub memory_mib: u32,
     /// Extra disk images to copy from snapshot directory
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
     pub snapshot_dir: Option<PathBuf>,
+    /// Run the VM on the snapshot's own disk file (`--take-cached-disk`).
+    pub cached_disk: Option<Arc<crate::storage::cached_disk::CachedDisk>>,
     /// The Cloud Hypervisor build that wrote the snapshot, as its metadata records it
     /// (`SnapshotMetadata::cloud_hypervisor_version`). A Cloud Hypervisor restore refuses a
     /// snapshot another build wrote; a Firecracker restore does not read it.
@@ -3176,6 +3397,87 @@ enum LoadOverrides {
     /// Every path the vmstate names under the source VMs' directories, so the VMM
     /// needs no mount namespace.
     Everything,
+}
+
+/// Refuse to record the disk reads of a clone of a snapshot with the root disk `root`, the disks
+/// beside it and the image disk `image` while one of them is still arriving. A disk has one table, and that of the
+/// recording would say that a piece is there which has not come. This comes before the clone is
+/// made, because a clone takes an arriving disk out of its snapshot.
+fn ensure_disk_reads_can_be_recorded(root: &Path, image: Option<&Path>) -> Result<()> {
+    let act = "record the disk reads of its VM";
+    std::iter::once(root)
+        .chain(image)
+        .try_for_each(|disk| crate::storage::arrival::ensure_whole(disk, act))?;
+    let disks = root.parent().context("a disk path has a directory")?;
+    crate::storage::arrival::ensure_all_whole(disks, act)
+}
+
+/// Start to record what the clone uses of its disks (`storage::disk_reads`): the root disk and
+/// the `--disk-dir` disks in `vm_dir`, and the image disk `image`. That one is shared with
+/// every VM of the image, so the clone gets it at a path of its own, a symbolic link, beside
+/// which its table lies, and `overrides` gets the entry that names the link.
+fn record_the_disk_reads(
+    list: &Path,
+    vm_dir: &Path,
+    extra_disks: &[crate::storage::SnapshotExtraDisk],
+    image: Option<&Path>,
+    vmstate: &[u8],
+    overrides: &mut Vec<crate::firecracker::api::DriveOverride>,
+) -> Result<crate::storage::disk_reads::DiskReads> {
+    use crate::storage::disk_reads::{DiskReads, RecordedDisk};
+    let archived = |name: &str| {
+        crate::storage::snapshot::snapshot_disk_dir(Path::new("snapshot"))
+            .join(name)
+            .display()
+            .to_string()
+    };
+    let mut disks = vec![RecordedDisk {
+        name: archived(crate::storage::snapshot::SNAPSHOT_DISK_FILE),
+        path: vm_dir.join("rootfs.raw"),
+    }];
+    disks.extend(extra_disks.iter().map(|disk| RecordedDisk {
+        name: archived(&disk.filename),
+        path: vm_dir.join(&disk.filename),
+    }));
+    if let Some(image) = image {
+        let drive_id = image_drive_id(vmstate, extra_disks.len())?;
+        let link = vm_dir.join(crate::storage::disk_reads::IMAGE_LINK);
+        std::os::unix::fs::symlink(image, &link)
+            .with_context(|| format!("linking {} to {}", link.display(), image.display()))?;
+        overrides.push(crate::firecracker::api::DriveOverride {
+            drive_id,
+            path_on_host: link.display().to_string(),
+        });
+        disks.push(RecordedDisk {
+            // An archive's first external file is the image disk (`recorded_externals`).
+            name: "external/0".to_string(),
+            path: link,
+        });
+    }
+    DiskReads::start(list, &disks)
+}
+
+/// The drive of the image disk: the one after the `--disk` and `--disk-dir` disks
+/// (`configure_vm`). The snapshot's metadata does not list `--disk` disks, and with one of
+/// those the number is higher than `extra_disks`, so the vmstate must not name a drive after it.
+///
+/// Firecracker writes the drives' ids into the vmstate one directly after the other. The same
+/// text after a slash is part of a path, such as `/mnt/disk1/fcvm`.
+fn image_drive_id(vmstate: &[u8], extra_disks: usize) -> Result<String> {
+    let names = |id: &str| {
+        let found = |at: usize| vmstate[at..].starts_with(id.as_bytes());
+        (0..vmstate.len()).any(|at| found(at) && (at == 0 || vmstate[at - 1] != b'/'))
+    };
+    let (id, next) = (
+        format!("disk{extra_disks}"),
+        format!("disk{}", extra_disks + 1),
+    );
+    anyhow::ensure!(
+        names(&id) && !names(&next),
+        "the snapshot does not say which drive its image disk is (a VM with --disk disks), so \
+         its disk reads cannot be recorded"
+    );
+    Ok(id)
 }
 
 /// The drives a restored clone's load opens from the clone's own files, when the binary
@@ -3577,6 +3879,8 @@ pub struct RestoreParams<'a> {
     /// for a Linux guest, whose fc-agent takes its generation and clock from the restore
     /// epoch. Cloud Hypervisor only.
     pub raw_ns_helper: Option<&'a mut Option<crate::commands::vm::NsHelper>>,
+    /// The file that gets what the VM uses of its disks (`storage::disk_reads`).
+    pub record_disk_reads: Option<&'a Path>,
 }
 
 /// What a restored guest takes from the host that restores it, not the one that
@@ -3653,6 +3957,68 @@ impl RestoreIdentity {
         // the stream, it writes them to the serial console (fc-agent
         // `console::release_source_snapshot_hold`).
         document[RESTORE_AGENT_LOG_KEY] = serde_json::Value::Bool(true);
+    }
+}
+
+/// The version of what a boot-plan document says to a restored fc-agent ([`RestoreDocument`];
+/// fc-agent's `LatestMetadata`). See [`crate::guest_protocols`] for when to raise it.
+pub const RESTORE_DOCUMENT_VERSION: u32 = 1;
+
+/// What the host tells a restored guest over the boot-plan port. The listener adds the host's
+/// clock when the guest connects.
+pub struct RestoreDocument<'a> {
+    /// New for every restore: the guest does its restore work once per epoch.
+    pub epoch: &'a str,
+    /// Routed clones: the IPv6 that replaces the snapshot's shared guest IPv6.
+    pub clone_ipv6: Option<&'a str>,
+    /// The MTU the guest sets on eth0 before egress opens: this namespace's. Sent on every
+    /// restore, so a clone takes its own namespace's value whatever eth0 had in the snapshot.
+    pub guest_mtu: Option<u32>,
+    /// Whether guest TCP to the gateway goes through the egress proxy: this namespace's
+    /// stack's answer, so a snapshot made under one rootless stack restores under the other
+    /// (fc-agent `proxy::route_gateway`).
+    pub gateway_through_egress_proxy: Option<bool>,
+    /// The command the guest runs in the container before this clone is published
+    /// (`--on-restore`, recorded in the snapshot's metadata). Carried here, per restore, so
+    /// it is no part of the snapshot's cache key.
+    pub restore_hook: Option<&'a str>,
+    /// The GPUs the snapshot load attaches. The guest kernel is not told of them, so fc-agent
+    /// rescans PCI, loads the driver and writes the CDI spec before it acknowledges this
+    /// restore (fc-agent `gpu::attach`).
+    pub gpus: &'a [String],
+    pub gpus_host_scrubbed: bool,
+    /// Always sent: the snapshot's guest runs in whatever mode its source had, and a clone
+    /// that asked for none gets the kernel's own back.
+    pub transparent_hugepage: &'a str,
+    pub identity: &'a RestoreIdentity,
+}
+
+impl RestoreDocument<'_> {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut document = serde_json::json!({
+            "restore-epoch": self.epoch,
+            "transparent-hugepage": self.transparent_hugepage,
+        });
+        if let Some(address) = self.clone_ipv6 {
+            document["clone-ipv6"] = serde_json::json!(address);
+        }
+        if let Some(mtu) = self.guest_mtu {
+            document["guest-mtu"] = serde_json::json!(mtu);
+        }
+        if let Some(through_proxy) = self.gateway_through_egress_proxy {
+            document["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
+        }
+        if let Some(hook) = self.restore_hook {
+            document["restore-hook"] = serde_json::json!(hook);
+        }
+        if !self.gpus.is_empty() {
+            document["gpus"] = serde_json::json!(self.gpus);
+            if self.gpus_host_scrubbed {
+                document["gpus-host-scrubbed"] = serde_json::json!(true);
+            }
+        }
+        self.identity.write_into(&mut document);
+        document
     }
 }
 
@@ -4366,7 +4732,11 @@ async fn prepare_clone_substrate(
         }
 
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take(vm_id, &restore_config.source_disk_path)
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4385,7 +4755,11 @@ async fn prepare_clone_substrate(
         // and its pasta exist. The VMM enters it through the descriptors the pool sent and
         // keeps the lease open for as long as it runs.
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take(vm_id, &restore_config.source_disk_path)
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4414,9 +4788,10 @@ async fn prepare_clone_substrate(
         let (mut child, holder_pid) = spawn_namespace_holder().await?;
 
         let source_disk = restore_config.source_disk_path.clone();
+        let disk_extents = restore_config.disk_extents;
         let disk_task = async {
             let disk = disk_store_of(disk_dir, vm_id)?
-                .take(vm_id, &source_disk)
+                .take_with_extents(vm_id, &source_disk, disk_extents)
                 .await
                 .context("creating CoW disk from snapshot")?;
             let rootfs_path = disk.rootfs;
@@ -4462,7 +4837,11 @@ async fn prepare_clone_substrate(
             namespace.namespace_id = Some(ns_id.to_string());
         }
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take(vm_id, &restore_config.source_disk_path)
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4532,6 +4911,9 @@ async fn prepare_clone_substrate(
             for extra_disk in &restore_config.extra_disks {
                 let source = snap_disk_dir.join(&extra_disk.filename);
                 let dest = vm_dir.join(&extra_disk.filename);
+                if take_arriving_disk(&source, &dest)? {
+                    continue;
+                }
                 if tokio::fs::try_exists(&dest).await.with_context(|| {
                     format!("checking the clone's extra disk {}", extra_disk.filename)
                 })? {
@@ -4563,6 +4945,21 @@ async fn prepare_clone_substrate(
     if let Err(error) = extra_disks_result {
         cleanup_failed_clone_holder(&mut holder_child, "copying clone extra disks").await;
         return Err(error);
+    }
+    if let Some(cached_disk) = &restore_config.cached_disk {
+        let (cached_disk, base) = (
+            Arc::clone(cached_disk),
+            restore_config.source_disk_path.clone(),
+        );
+        let disk = rootfs_path.clone();
+        let taken = tokio::task::spawn_blocking(move || cached_disk.take(&base, &disk))
+            .await
+            .context("the thread that takes the snapshot's disk ended")
+            .and_then(|taken| taken);
+        if let Err(error) = taken {
+            cleanup_failed_clone_holder(&mut holder_child, "taking the snapshot's disk").await;
+            return Err(error);
+        }
     }
 
     Ok(CloneSubstrate {
@@ -4618,7 +5015,7 @@ pub(crate) async fn remove_vm_dirs(runtime_dir: &Path, disk_dir: &Path) -> Resul
 
 /// Remove a VM's runtime directory. A missing directory is not an error.
 pub(crate) async fn remove_runtime_dir(dir: &Path) -> Result<()> {
-    match tokio::fs::remove_dir_all(dir).await {
+    match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => {
@@ -4680,6 +5077,7 @@ pub async fn restore_from_snapshot(
         gpus,
         identity,
         raw_ns_helper,
+        record_disk_reads,
     } = params;
     if raw_ns_helper.is_some() {
         bail!("a raw VM restores on Cloud Hypervisor, not Firecracker");
@@ -4703,6 +5101,11 @@ pub async fn restore_from_snapshot(
     let (firecracker_bin, firecracker_version) =
         restore_firecracker_bin(runtime_config, &firecracker_choice, vm_state)?;
     tap_queue_needs_its_capability(network_config.tap_fd, firecracker_version)?;
+    arriving_disk_needs_a_vmm_that_waits(
+        &restore_config.source_disk_path,
+        vm_state.config.image_disk_path.as_deref(),
+        firecracker_version.disk_arrival,
+    )?;
     // The log's place depends on FCVM_FIRECRACKER_LOG_LEVEL, which can be invalid for a
     // library caller (the CLI checks it first): resolve it here too, before the holder exists.
     let firecracker_log = crate::firecracker::firecracker_log(data_dir, disk_dir)?;
@@ -4719,7 +5122,7 @@ pub async fn restore_from_snapshot(
             restore_config.vmstate_path.display()
         )
     })?;
-    let drive_overrides = snapshot_load_drive_overrides(
+    let mut drive_overrides = snapshot_load_drive_overrides(
         firecracker_version,
         vsock_override.is_some(),
         &vmstate,
@@ -4728,6 +5131,17 @@ pub async fn restore_from_snapshot(
         &restore_config.extra_disks,
         &vm_dir,
     );
+    if record_disk_reads.is_some() {
+        anyhow::ensure!(
+            firecracker_version.disk_arrival && drive_overrides.is_some(),
+            "recording disk reads needs a Firecracker whose --version says disk-arrival and \
+             drive-overrides, and a snapshot whose disks it can be given at other paths"
+        );
+        ensure_disk_reads_can_be_recorded(
+            &restore_config.source_disk_path,
+            vm_state.config.image_disk_path.as_deref(),
+        )?;
+    }
     let load_overrides = overrides_of(drive_overrides.is_some(), vsock_override.is_some());
     let firecracker_args = runtime_config.effective_firecracker_args();
 
@@ -4756,6 +5170,30 @@ pub async fn restore_from_snapshot(
             vm_dir.join("rootfs.raw").display()
         );
     }
+    let disk_reads = match (record_disk_reads, &mut drive_overrides) {
+        (Some(list), Some(overrides)) => {
+            let started = record_the_disk_reads(
+                list,
+                &vm_dir,
+                &restore_config.extra_disks,
+                vm_state.config.image_disk_path.as_deref(),
+                &vmstate,
+                overrides,
+            );
+            match started {
+                Ok(reads) => Some(reads),
+                Err(error) => {
+                    cleanup_failed_clone_holder(
+                        &mut substrate.holder_child,
+                        "recording disk reads",
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
+        }
+        _ => None,
+    };
     let holder_pid_for_post_start = substrate.holder_pid_for_post_start;
 
     let mut vm_manager = VmManager::with_log(
@@ -4764,6 +5202,9 @@ pub async fn restore_from_snapshot(
         firecracker_log,
         decision.clone(),
     );
+    if let Some(reads) = disk_reads {
+        vm_manager.record_disk_reads(reads);
+    }
     vm_manager.set_vm_name(vm_name.to_string());
     // Apply the substrate's namespace/mount isolation to the Firecracker VmManager (the
     // #608 coverage check ran at the top of this function, before any side effects).
@@ -4927,10 +5368,23 @@ pub async fn restore_from_snapshot(
             } => Some(serve_prefilled_backing(socket_path, backing.clone())?),
             _ => None,
         };
-        let huge_pages = match &restore_config.memory_backend {
-            MemoryBackend::Prefilled { .. } => Some("2M".to_string()),
-            _ => None,
-        };
+        let huge_pages = load_huge_pages(
+            &restore_config.memory_backend,
+            GuestPages {
+                tracked: track_dirty_pages,
+                hugetlb: restore_config.hugepages,
+                nv2: firecracker_args
+                    .as_deref()
+                    .is_some_and(crate::setup::firecracker_args_enable_nv2),
+                host_thp: restore_config.host_thp,
+                odd_mib: !restore_config.memory_mib.is_multiple_of(2),
+            },
+            firecracker_version,
+        );
+
+        // This VM's own snapshots hold the setting it is loaded with, and their restores have to
+        // know it (`load_huge_pages`).
+        let host_thp = huge_pages.as_deref() == Some(crate::firecracker::TRANSPARENT_HUGE_PAGES);
 
         // Timing instrumentation: measure snapshot load operation
         let load_start = std::time::Instant::now();
@@ -4959,6 +5413,7 @@ pub async fn restore_from_snapshot(
                 }
             })?;
         let load_duration = load_start.elapsed();
+        vm_state.config.host_thp = host_thp;
         // The load built the VM and left it paused. A confined VMM's threads are checked
         // here, before the guest is resumed, so a clone never runs unfiltered: a failure
         // leaves this block, whose error path kills the VMM.
@@ -5305,7 +5760,7 @@ fn ch_restore_launch_error(error: anyhow::Error, ch_bin: &std::path::Path) -> an
 pub(crate) const CH_SNAPSHOT_OF_ANOTHER_BUILD: &str =
     "a Cloud Hypervisor snapshot restores only on the build that wrote it";
 
-fn ensure_ch_snapshot_written_by(
+pub(crate) fn ensure_ch_snapshot_written_by(
     recorded: Option<&str>,
     running: &str,
     ch_bin: &std::path::Path,
@@ -5325,6 +5780,16 @@ fn ensure_ch_snapshot_written_by(
             ch_bin.display()
         ),
     }
+}
+
+/// This host's Cloud Hypervisor, or an error when it is not the build that wrote the snapshot
+/// (`recorded`, see [`ensure_ch_snapshot_written_by`]).
+pub(crate) fn cloud_hypervisor_for_snapshot(recorded: Option<&str>) -> Result<std::path::PathBuf> {
+    let ch_bin = find_cloud_hypervisor()?;
+    let running = cloud_hypervisor_version(&ch_bin)
+        .with_context(|| format!("{} failed `--version`", ch_bin.display()))?;
+    ensure_ch_snapshot_written_by(recorded, &running, &ch_bin)?;
+    Ok(ch_bin)
 }
 
 /// Whether `maps` (the text of a `/proc/<pid>/maps`) has a mapping of the file with inode
@@ -5392,7 +5857,7 @@ fn memory_file_inode(path: &Path) -> Result<u64> {
 /// before [`Hypervisor::resume`], mirroring Firecracker.
 ///
 /// A snapshot restores only on the Cloud Hypervisor build that wrote it
-/// ([`ensure_ch_snapshot_written_by`]), and the restore fails if the VMM copied the memory
+/// ([`cloud_hypervisor_for_snapshot`]), and the restore fails if the VMM copied the memory
 /// file instead of mapping it ([`ensure_ch_mapped_the_memory_file`]). Mapped against copied,
 /// measured on 4 GiB Windows clones: first desktop frame 2.2 to 2.6 s against 4.2 to 4.6 s
 /// for one, 3.0 s against 8.7 s for eight at once, 845 MiB PSS each against 4,097 MiB.
@@ -5430,12 +5895,21 @@ pub async fn restore_from_snapshot_ch(
         gpus,
         identity: _, // delivered by the caller's boot-plan vsock listener
         raw_ns_helper,
+        record_disk_reads,
     } = params;
+    if record_disk_reads.is_some() {
+        bail!("only a Firecracker VM's disk reads can be recorded, and this one is Cloud Hypervisor's");
+    }
     // Only the Firecracker restore attaches passthrough devices; `snapshot run` and
     // `podman run` refuse --gpu for this backend before getting here.
     if !gpus.is_empty() {
         bail!("a Cloud Hypervisor restore cannot attach passthrough devices ({gpus:?})");
     }
+    arriving_disk_needs_a_vmm_that_waits(
+        &restore_config.source_disk_path,
+        vm_state.config.image_disk_path.as_deref(),
+        false,
+    )?;
     let vm_dir = disk_dir.join("disks");
 
     // CH's own snapshot files live in the `ch/` subdir (written by create_snapshot_ch).
@@ -5451,14 +5925,7 @@ pub async fn restore_from_snapshot_ch(
         );
     }
     // Before any side effect: a snapshot another build wrote is refused, not loaded.
-    let ch_bin = find_cloud_hypervisor()?;
-    let running = cloud_hypervisor_version(&ch_bin)
-        .with_context(|| format!("{} failed `--version`", ch_bin.display()))?;
-    ensure_ch_snapshot_written_by(
-        restore_config.cloud_hypervisor_version.as_deref(),
-        &running,
-        &ch_bin,
-    )?;
+    let ch_bin = cloud_hypervisor_for_snapshot(restore_config.cloud_hypervisor_version.as_deref())?;
 
     // #608 guard (CH analogue of assert_vmstate_rootfs_covered): CH opens the disk paths
     // embedded in config.json directly (no patch_drive), so validate they are covered by the
@@ -5980,21 +6447,31 @@ pub fn build_snapshot_config(
     // A VM started by an fcvm from before the container start notification has an
     // fc-agent that never reports its container's start after a restore. Its snapshot
     // would restore clones that are never healthy, and loading it would be refused.
-    let container_start_version = vm_state.config.container_start_version.ok_or_else(|| {
-        anyhow::anyhow!(
+    // A limited VM's state records its limit in place of the version, so one with neither
+    // may also be a limited VM's that an older fcvm rewrote without the limit.
+    let container_start_version = match (
+        &vm_state.config.host_loopback_ports,
+        vm_state.config.container_start_version,
+    ) {
+        (Some(_), _) => crate::storage::snapshot::SNAPSHOT_LIMITED_CONTAINER_START_VERSION,
+        (None, Some(version)) => version,
+        (None, None) => anyhow::bail!(
             "VM {} was started by an fcvm whose fc-agent does not report its container's \
              start, so clones restored from a snapshot of it would never be reported \
-             healthy; restart it with this fcvm and snapshot it then",
+             healthy, or an older fcvm rewrote its state and dropped its \
+             --host-loopback-ports; restart it with this fcvm and snapshot it then",
             vm_state.vm_id
-        )
-    })?;
+        ),
+    };
 
+    let firecracker_bin = snapshot_firecracker_bin(vm_state, firecracker_pid);
     Ok(crate::storage::SnapshotConfig {
         name: snapshot_key.to_string(),
         vm_id: vm_state.vm_id.clone(),
         generation_id: uuid::Uuid::new_v4(),
         network_boundary_version: crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
         container_start_version,
+        guest_protocols: vm_state.config.guest_protocols.clone(),
         original_vsock_vm_id: Some(original_vsock_vm_id),
         source_vsock_socket_path,
         parent_snapshot: None, // Set by create_snapshot_core after determining diff base
@@ -6004,6 +6481,7 @@ pub fn build_snapshot_config(
         memory_path: snapshot_dir.join("memory.bin"),
         vmstate_path: snapshot_dir.join("vmstate.bin"),
         disk_path: crate::storage::snapshot::snapshot_disk_dir(snapshot_dir).join("disk.raw"),
+        disk_extents: None,
         created_at: jiff::Timestamp::now(),
         snapshot_type,
         // Prod builder always produces Full snapshots; the disk-only path (P2)
@@ -6029,6 +6507,7 @@ pub fn build_snapshot_config(
             guest_thp_restore: vm_state.config.guest_thp_restore,
             dns_override: vm_state.config.dns_override.clone(),
             hugepages: vm_state.config.hugepages,
+            host_thp: vm_state.config.host_thp,
             extra_disks,
             pmem_devices: vm_state.config.pmem_devices.clone(),
             nfs_shares: vm_state.config.nfs_shares.clone(),
@@ -6037,6 +6516,7 @@ pub fn build_snapshot_config(
             port_mappings: vm_state.config.port_mappings.clone(),
             published_guest_ports: Some(vm_state.config.guest_ports()),
             forward_localhost: vm_state.config.forward_localhost.clone(),
+            host_loopback_ports: vm_state.config.host_loopback_ports.clone(),
             network_mode: vm_state.config.network_mode,
             ipv6_prefix: vm_state.config.ipv6_prefix.clone(),
             tty: vm_state.config.tty,
@@ -6049,10 +6529,14 @@ pub fn build_snapshot_config(
             image_disk_path: vm_state.config.image_disk_path.clone(),
             image_disk_identity: vm_state.config.image_disk_identity.clone(),
             hypervisor: vm_state.config.hypervisor,
-            firecracker_bin: snapshot_firecracker_bin(vm_state, firecracker_pid),
+            firecracker_version: firecracker_bin
+                .as_deref()
+                .and_then(firecracker_version_line),
+            firecracker_bin,
             cloud_hypervisor_version: snapshot_cloud_hypervisor_version(vm_state, firecracker_pid)?,
             balloon_mib: vm_state.config.balloon_mib,
             balloon_free_page_reporting: vm_state.config.balloon_free_page_reporting,
+            drive_queues: vm_state.config.drive_queues,
             // Read from the guest by `create_snapshot_core`, just before the pause.
             page_reporting_order: None,
             parked_gpus: 0,
@@ -6080,6 +6564,15 @@ fn snapshot_firecracker_bin(vm_state: &VmState, firecracker_pid: Option<u32>) ->
         Some(RunningExecutable::Replaced) => None,
         Some(RunningExecutable::Unreadable) | None => vm_state.config.firecracker_bin.clone(),
     }
+}
+
+/// The first line `bin` prints for `--version`. It is recorded for `fcvm snapshot check`, and
+/// no restore reads it, so a build that does not answer leaves it out.
+fn firecracker_version_line(bin: &Path) -> Option<String> {
+    let output = crate::version_cache::version_output(bin)
+        .inspect_err(|error| warn!(bin = %bin.display(), error = %format!("{error:#}"), "the snapshot does not record its Firecracker's version"))
+        .ok()?;
+    output.lines().next().map(|line| line.trim().to_string())
 }
 
 /// The Cloud Hypervisor build a snapshot of `vm_state` records: what the executable of the
@@ -6501,13 +6994,14 @@ pub struct SnapshotCreateGenerationLocks {
 fn snapshot_create_lock_requests(
     target_dir: &Path,
     parent_dir: Option<&Path>,
+    consume_parent: bool,
 ) -> Vec<(PathBuf, bool)> {
     let mut requests = vec![(target_dir.to_path_buf(), true)];
     if let Some(parent_dir) = parent_dir {
         // Re-creating the VM's current parent uses the target's exclusive lock for both
         // roles. Trying to flock the same inode through a second fd can self-deadlock.
         if parent_dir != target_dir {
-            requests.push((parent_dir.to_path_buf(), false));
+            requests.push((parent_dir.to_path_buf(), consume_parent));
         }
     }
     // Two creates may have inverse target/parent relationships. A single canonical order
@@ -6517,13 +7011,17 @@ fn snapshot_create_lock_requests(
 }
 
 /// Pin a snapshot create's target generation exclusively and its distinct parent generation
-/// shared. Locks are always acquired in canonical path order to prevent AB/BA deadlocks.
+/// shared, or exclusively when the create gives its memory file back (`consume_parent`). Locks are
+/// always acquired in canonical path order to prevent AB/BA deadlocks.
 pub async fn acquire_snapshot_create_generation_locks(
     target_dir: &Path,
     parent_dir: Option<&Path>,
+    consume_parent: bool,
 ) -> Result<SnapshotCreateGenerationLocks> {
     let mut files = Vec::new();
-    for (snapshot_dir, exclusive) in snapshot_create_lock_requests(target_dir, parent_dir) {
+    for (snapshot_dir, exclusive) in
+        snapshot_create_lock_requests(target_dir, parent_dir, consume_parent)
+    {
         files.push(acquire_snapshot_dir_lock(&snapshot_dir, exclusive).await?);
     }
     // After the generation locks, in the order a memory file rewrite takes them.
@@ -6865,8 +7363,34 @@ async fn publish_snapshot_dir(
                 .await
                 .with_context(|| format!("writing snapshot extra file {}", filename))?;
         }
-        let config_json =
-            serde_json::to_string_pretty(snapshot_config).context("serializing snapshot config")?;
+        let mut config_to_write = snapshot_config.clone();
+        if config_to_write.disk_extents.is_none() {
+            let snap_dir = temp_snapshot_dir.to_path_buf();
+            let snap_dir_fd = crate::storage::disk::open_dir_fd(&snap_dir)
+                .with_context(|| format!("opening staging snapshot dir {}", snap_dir.display()))?;
+            let commit_free = memory_file.is_some();
+            struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
+            config_to_write.disk_extents = tokio::task::spawn_blocking(move || {
+                crate::storage::disk::prepare_snapshot_disk_extents_pinned(
+                    &snap_dir_fd,
+                    &snap_dir,
+                    commit_free,
+                    &cancelled,
+                )
+            })
+            .await
+            .context("disk extent preparation task panicked")?
+            .context("preparing snapshot disk extents")?;
+        }
+        let config_json = serde_json::to_string_pretty(&config_to_write)
+            .context("serializing snapshot config")?;
         tokio::fs::write(temp_snapshot_dir.join("config.json"), &config_json)
             .await
             .context("writing snapshot config")
@@ -7126,6 +7650,8 @@ pub async fn create_disk_only_snapshot_core(
     vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
+
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // One token per create: its freeze and the thaw of its guard order themselves by it.
     let freeze_token = uuid::Uuid::new_v4().simple().to_string();
@@ -8292,12 +8818,173 @@ impl SnapshotBoundaryTimes {
     }
 }
 
+/// Whether the snapshot in `dir` still is the one a VM recorded as its parent, `recorded`.
+///
+/// A VM records its parent by name, and a create of another VM can replace the snapshot of that
+/// name. What this VM did not change since its own parent is not in the new file, which holds
+/// another guest's memory. The caller holds the parent's generation lock, so the answer stays
+/// true for the whole create.
+pub(crate) fn parent_generation_matches(dir: &Path, recorded: Option<uuid::Uuid>) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Generation {
+        generation_id: uuid::Uuid,
+    }
+    let installed = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Generation>(&json).ok())
+        .map(|config| config.generation_id);
+    let matches = installed.is_some() && installed == recorded;
+    if !matches {
+        info!(
+            parent = %dir.display(),
+            ?installed,
+            ?recorded,
+            "the VM's parent snapshot was replaced or removed, or the VM's state does not say \
+             which one it was; saving the VM without a parent"
+        );
+    }
+    matches
+}
+
 /// Whether a parent's `memory.bin` can be a diff's base: it exists and is the store's own
 /// file. A memory file `--memory-dir` put elsewhere (a link) is not: the diff could not share
 /// its extents, and merging onto a copy of it would need the whole memory's space on the
 /// store, more than a diff's space check asks for. The snapshot is a full one instead.
 fn parent_memory_is_a_diff_base(parent_memory: &Path) -> bool {
     std::fs::symlink_metadata(parent_memory).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// What a create may do with the memory file of the VM's parent snapshot, named by the parent's
+/// directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentMemory<'a> {
+    /// The VM has no parent, or its file is not to be used.
+    Unused,
+    /// Save the pages the VM changed over a copy of it that shares its extents, or write a whole
+    /// new file where that is the better way ([`whole_file_from_parent`]).
+    DiffBase(&'a Path),
+    /// Write a whole new file (`--full`), and read the pages the VM does not have from it.
+    Source(&'a Path),
+    /// `Source`, and give it back to the store behind the save (`storage::consume`). The caller
+    /// holds the parent's generation lock exclusively and a `SoleReader` of its memory file.
+    Consumed(&'a Path),
+}
+
+/// The parent's memory file, when the snapshot is a whole new file that Firecracker completes
+/// from it: pages in the VM's memory come from there, and the others from the parent's file.
+///
+/// A clone of a memory server has only the pages it touched. Without this, a save in one file
+/// asks the server for all others, one fault at a time with the VM paused, and they stay in the
+/// VM's memory. A difference avoids most of that, but it writes each run of pages to its own
+/// place in extents the parent shares. A VM without dirty tracking cannot say what it changed,
+/// so its difference is every page it has. One of 96 GiB had 32 GiB in 2 million runs, and the
+/// save took 116 to 119 s, 35 of them waiting for btrfs to reserve metadata. The same bytes in
+/// file order in a new file took 16 to 22 s to write.
+///
+/// A VM that tracks its writes keeps the difference, which can be small. These are saved as
+/// before, by a difference or by a whole file from the VM's memory alone, and the log says why:
+/// - a VM with a balloon: a page it gave back is not in its memory and must not come from the
+///   parent;
+/// - a VM whose memory maps a file (a restore from the file, or from a memory server in minor
+///   mode): Firecracker refuses to complete it from another one. A build that does not report
+///   how the memory is backed is asked, and refuses then ([`refused_the_parents_memory`]);
+/// - a confined VM (`--confine`): Firecracker writes the file with threads that it starts for the
+///   save, and the confined filter lets no thread of a running VMM start another;
+/// - a VM whose Firecracker does not take `base_mem_file_path`, or does not say.
+///
+/// `why_a_difference` is asked when nobody asked for a whole file: a reason to save the VM as a
+/// difference although a whole file can be written ([`why_a_difference_is_better`]).
+async fn whole_file_from_parent(
+    client: &crate::firecracker::FirecrackerClient,
+    parent: ParentMemory<'_>,
+    confined: bool,
+    memory_bytes: u64,
+    why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
+) -> Option<PathBuf> {
+    let (dir, asked) = match parent {
+        ParentMemory::Unused => return None,
+        ParentMemory::DiffBase(dir) => (dir, false),
+        ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
+    };
+    let memory = dir.join("memory.bin");
+    let fits = std::fs::symlink_metadata(&memory)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == memory_bytes);
+    let facts = async {
+        let version = client.version().await?;
+        let takes_a_base = parse_firecracker_version(&version)?.save_base;
+        anyhow::Ok((takes_a_base, client.memory_facts().await?))
+    };
+    let as_before = match facts.await {
+        Err(error) => format!("its Firecracker did not say what it can do: {error:#}"),
+        Ok((_, facts)) if facts.tracks_dirty_pages && !asked => return None,
+        Ok((false, _)) => "its Firecracker cannot do it".to_string(),
+        Ok(_) if confined => "it is confined".to_string(),
+        Ok((_, facts)) if facts.balloon => "it has a balloon".to_string(),
+        Ok((_, facts)) if !facts.anonymous => "its memory maps a file".to_string(),
+        Ok(_) if !fits => {
+            "the parent has no memory file of its own with the VM's memory size".to_string()
+        }
+        Ok(_) if asked => return Some(memory),
+        Ok(_) => match why_a_difference.await {
+            None => return Some(memory),
+            Some(reason) => reason.to_string(),
+        },
+    };
+    info!(
+        parent = %dir.display(),
+        reason = %as_before,
+        "not completing the VM's memory file from its parent's; saving it as before"
+    );
+    None
+}
+
+/// Why a VM that cannot say what it changed is better saved as a difference, or `None` for a
+/// whole file.
+///
+/// A difference writes the pages the VM has, a whole file the parent's data too, but a page costs
+/// a difference more: 3.5 s for each GiB the VM had, against 0.3 s for each GiB of the file (a VM
+/// of 96 GiB with 32 GiB in memory, btrfs). So a whole file is the faster one from about a tenth
+/// of the parent's data. It shares nothing with the parent, so it is taken from an eighth.
+///
+/// The free space is read as it is now. A create that needs a whole file waits for deleted
+/// snapshots to free theirs, and this one does not need it.
+fn why_a_difference_is_better(
+    vm_bytes: Option<u64>,
+    parent_data_bytes: Option<u64>,
+    free_bytes: Option<u64>,
+    whole_bytes: u64,
+) -> Option<&'static str> {
+    match (vm_bytes, parent_data_bytes) {
+        (Some(vm), Some(parent)) if vm.saturating_mul(8) >= parent => {}
+        (Some(_), Some(_)) => return Some("it has little of its memory, so a difference is short"),
+        _ => return Some("how much of its memory it has cannot be read"),
+    }
+    free_bytes
+        .is_some_and(|free| free < whole_bytes)
+        .then_some("the store has no room for a whole file")
+}
+
+/// The bytes of memory a process has, in memory and swapped out, as `/proc/<pid>/status` says.
+fn process_memory_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut bytes = None;
+    for line in status.lines() {
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        // Hugetlb pages are not part of the resident set.
+        if matches!(field, "VmRSS" | "VmSwap" | "HugetlbPages") {
+            let kib: u64 = value.trim().strip_suffix(" kB")?.trim().parse().ok()?;
+            bytes = Some(bytes.unwrap_or(0) + kib * 1024);
+        }
+    }
+    bytes
+}
+
+/// Whether Firecracker refused to complete the memory file from the parent's. It does so before
+/// it writes anything (`CreateSnapshotError::Base`), so the VM can still be saved without it.
+fn refused_the_parents_memory(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Cannot take absent pages from base_mem_file_path")
 }
 
 /// Begin the reclaim owner of a memory file `--memory-dir` is about to create at `target`,
@@ -8355,7 +9042,8 @@ pub async fn create_snapshot_core(
     mut snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket_path: &Path,
-    parent_snapshot_dir: Option<&Path>,
+    parent_memory: ParentMemory<'_>,
+    confined: bool,
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
@@ -8367,6 +9055,7 @@ pub async fn create_snapshot_core(
     // First, before the permit and before anything is staged: a source an earlier
     // create left gated is asked once more, and refused if it stays closed.
     refuse_a_source_left_gated(vsock_socket_path, &snapshot_config.vm_id).await?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // Acquire snapshot concurrency permit BEFORE pausing the VM.
     // This prevents dirty_ratio throttling when many VMs snapshot simultaneously.
@@ -8422,15 +9111,60 @@ pub async fn create_snapshot_core(
     };
     let memory_dir = memory_dir.as_deref();
 
+    let memory_bytes = (snapshot_config.metadata.memory_mib as u64) * 1024 * 1024;
+    // A memory file in --memory-dir takes its space there (a tmpfs's size limit).
+    let space_dir = memory_dir.unwrap_or(snapshot_dir);
+    let whole_bytes = snapshot_space_required(snapshot_config.metadata.memory_mib, false);
+    let why_a_difference = async {
+        use std::os::unix::fs::MetadataExt;
+        let ParentMemory::DiffBase(parent) = parent_memory else {
+            return None;
+        };
+        let vmm = api_socket_peer_pid(client.socket_path()).await;
+        why_a_difference_is_better(
+            vmm.and_then(process_memory_bytes),
+            std::fs::metadata(parent.join("memory.bin"))
+                .ok()
+                .map(|meta| meta.blocks() * 512),
+            available_bytes(existing_or_parent(space_dir)),
+            whole_bytes,
+        )
+    };
+    let whole_file_base = whole_file_from_parent(
+        client,
+        parent_memory,
+        confined,
+        memory_bytes,
+        why_a_difference,
+    )
+    .await;
+    let consumes_parent = matches!(parent_memory, ParentMemory::Consumed(_));
+    anyhow::ensure!(
+        whole_file_base.is_some() || !consumes_parent,
+        "--consume-parent: the VM's memory file cannot be completed from its parent's (the log \
+         says why); nothing was given back"
+    );
+    if let Some(base) = &whole_file_base {
+        info!(
+            snapshot = %snapshot_config.name,
+            parent = %base.display(),
+            "writing a whole memory file, with the pages the VM does not have from its parent's"
+        );
+    }
+
     // Determine base memory for diff snapshot support.
     //
     // Firecracker resets the dirty bitmap after each snapshot, so the diff only
     // contains pages dirtied since the LAST snapshot (not the original restore).
     // The merge base MUST be the immediate parent — skipping levels corrupts memory.
     //
-    // The caller provides parent_snapshot_dir from VmState.config.snapshot_name,
+    // The caller provides the parent's directory from VmState.config.snapshot_name,
     // which tracks the last snapshot created from (or restored into) this VM.
     // This is always the correct diff base.
+    let parent_snapshot_dir = match parent_memory {
+        ParentMemory::DiffBase(dir) if whole_file_base.is_none() => Some(dir),
+        _ => None,
+    };
     let (has_base, base_memory_source, diff_parent_name) =
         if let Some(parent_dir) = parent_snapshot_dir {
             let parent_memory = parent_dir.join("memory.bin");
@@ -8460,15 +9194,22 @@ pub async fn create_snapshot_core(
         let _ = crate::storage::disk::remove_snapshot_dir(snapshot_dir).await;
     }
 
-    let memory_bytes = (snapshot_config.metadata.memory_mib as u64) * 1024 * 1024;
     let snapshot_type = if has_base { "Diff" } else { "Full" };
 
     // Check available disk space before attempting snapshot.
     // Failing ENOSPC mid-snapshot corrupts the VM (Firecracker can't resume properly).
     {
-        // A memory file in --memory-dir takes its space there (a tmpfs's size limit).
-        let space_dir = memory_dir.unwrap_or(snapshot_dir);
-        let required_bytes = snapshot_space_required(snapshot_config.metadata.memory_mib, has_base);
+        let required_bytes = match &whole_file_base {
+            Some(parent) if consumes_parent => {
+                let parent = parent.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::storage::consume::space_required(&parent, memory_bytes)
+                })
+                .await
+                .context("reading the extents of the parent's memory file")?
+            }
+            _ => snapshot_space_required(snapshot_config.metadata.memory_mib, has_base),
+        };
         if let Some(available_bytes) = snapshot_space_available(space_dir, required_bytes).await {
             if available_bytes < required_bytes {
                 return Err(SnapshotSpaceShortfall {
@@ -8755,14 +9496,51 @@ pub async fn create_snapshot_core(
             // failpoint: hold between the read of the balloon and the save, where a
             // target set by `fcvm balloon` must not land.
             failpoint::hit_async("snapshot.post_balloon_read_pre_save").await;
-            snapshot_client
-                .create_snapshot(SnapshotCreate {
+            let save = |base: Option<&PathBuf>| {
+                snapshot_client.create_snapshot(SnapshotCreate {
                     snapshot_type: Some(snapshot_type.to_string()),
                     snapshot_path: temp_vmstate_path.display().to_string(),
                     mem_file_path: temp_memory_path.display().to_string(),
+                    base_mem_file_path: base.map(|base| base.display().to_string()),
                 })
-                .await
-                .context("creating Firecracker snapshot")
+            };
+            let consume = match &whole_file_base {
+                Some(base) if consumes_parent => Some(
+                    crate::storage::consume::ConsumeParent::start(base.clone(), &temp_memory_path),
+                ),
+                _ => None,
+            };
+            let saved = match consume.transpose() {
+                Err(error) => Err(error),
+                Ok(Some(consume)) => {
+                    let saved = save(whole_file_base.as_ref()).await;
+                    let succeeded = saved.is_ok();
+                    if let Err(error) =
+                        tokio::task::spawn_blocking(move || consume.finish(succeeded))
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .and_then(|done| done)
+                    {
+                        warn!(snapshot = %snapshot_config.name, error = %format!("{error:#}"),
+                            "could not give all of the parent's memory file back");
+                    }
+                    saved
+                }
+                Ok(None) => save(whole_file_base.as_ref()).await,
+            };
+            let saved = match saved {
+                Err(error)
+                    if whole_file_base.is_some()
+                        && !consumes_parent
+                        && refused_the_parents_memory(&error) =>
+                {
+                    warn!(snapshot = %snapshot_config.name, error = %format!("{error:#}"),
+                        "saving the VM's memory without its parent's file");
+                    save(None).await
+                }
+                saved => saved,
+            };
+            saved.context("creating Firecracker snapshot")
         }
         Err(error) => Err(error),
     };
@@ -8832,6 +9610,7 @@ pub async fn create_snapshot_core(
                                 snapshot_type: Some("Full".to_string()),
                                 snapshot_path: temp_vmstate_path.display().to_string(),
                                 mem_file_path: full_memory_path.display().to_string(),
+                                base_mem_file_path: None,
                             })
                             .await
                     }
@@ -9315,6 +10094,7 @@ pub async fn create_snapshot_ch(
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
+    ensure_the_vms_disks_are_whole(disk_path)?;
 
     // CH snapshots are always self-contained (no diff base / parent chain).
     snapshot_config.parent_snapshot = None;
@@ -10156,6 +10936,46 @@ mod tests {
         assert!(refused.is_err(), "a dead holder handed out a socket");
         crate::companion::forget(holder_pid);
         crate::network::netns_agent::forget(holder_pid);
+    }
+
+    /// Every field of a restore document, against the fixture that fc-agent's test reads
+    /// (`every_field_of_the_restore_document_is_read`).
+    #[test]
+    fn the_restore_document_of_this_version_keeps_its_fields() {
+        assert_eq!(
+            super::RESTORE_DOCUMENT_VERSION,
+            1,
+            "the fixture is version 1's"
+        );
+        let identity = super::RestoreIdentity {
+            host_ipv6: Some("2001:db8:b::1".parse().unwrap()),
+            dns: Some(crate::commands::podman::GuestDns {
+                servers: vec!["192.0.2.53".to_string()],
+                search: vec!["example.com".to_string()],
+            }),
+            proxy: super::GuestProxy {
+                http_proxy: Some("http://192.0.2.1:3128".to_string()),
+                https_proxy: Some("http://192.0.2.1:3129".to_string()),
+                no_proxy: Some("localhost".to_string()),
+            },
+            ipv6_default_route: Some(true),
+        };
+        let document = super::RestoreDocument {
+            epoch: "epoch-1",
+            clone_ipv6: Some("2001:db8::2"),
+            guest_mtu: Some(65520),
+            gateway_through_egress_proxy: Some(true),
+            restore_hook: Some("true"),
+            gpus: &["0000:01:00.0".to_string()],
+            gpus_host_scrubbed: true,
+            transparent_hugepage: "madvise",
+            identity: &identity,
+        };
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fc-agent/fixtures/restore-document.v1.json"
+        ))
+        .unwrap();
+        assert_eq!(document.to_json(), fixture);
     }
 
     /// The restore document carries the restoring host's identity in the shape
@@ -11371,11 +12191,11 @@ mod tests {
         let parent = Path::new("/snapshots/a-parent");
         let target = Path::new("/snapshots/z-target");
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(parent)),
+            snapshot_create_lock_requests(target, Some(parent), false),
             vec![(parent.to_path_buf(), false), (target.to_path_buf(), true)]
         );
         assert_eq!(
-            snapshot_create_lock_requests(target, Some(target)),
+            snapshot_create_lock_requests(target, Some(target), true),
             vec![(target.to_path_buf(), true)]
         );
     }
@@ -11385,7 +12205,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let parent = tmp.path().join("a-parent");
         let target = tmp.path().join("z-target");
-        let locks = acquire_snapshot_create_generation_locks(&target, Some(&parent))
+        let locks = acquire_snapshot_create_generation_locks(&target, Some(&parent), false)
             .await
             .unwrap();
 
@@ -11415,7 +12235,7 @@ mod tests {
         // attempting a second flock on the same inode.
         let self_parent = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            acquire_snapshot_create_generation_locks(&target, Some(&target)),
+            acquire_snapshot_create_generation_locks(&target, Some(&target), false),
         )
         .await
         .expect("target==parent lock acquisition self-deadlocked")
@@ -12389,6 +13209,81 @@ mod tests {
         );
     }
 
+    /// An fcvm from before --host-loopback-ports drops the limit from every file it rewrites.
+    /// It must not make a restorable snapshot of a limited VM, and this fcvm must not take
+    /// what such a rewrite left for a VM without a limit. That fcvm refuses to snapshot a VM
+    /// whose state has no `container_start_version`, and to load a snapshot whose version is
+    /// not 1, so those are what a limited VM's files hold. An unlimited VM's say 1, as before.
+    #[test]
+    fn a_limit_an_older_fcvm_dropped_is_never_restored_as_no_limit() {
+        let build = |state: &VmState| {
+            let (snapshot, dir) = (SnapshotType::User, Path::new("/tmp/snap"));
+            build_snapshot_config(state, "test-key", snapshot, dir, vec![], vec![], None)
+        };
+        let parse = |config: &serde_json::Value| {
+            let json = serde_json::to_vec(config).unwrap();
+            crate::storage::snapshot::parse_snapshot_config("test-key", &json)
+        };
+        let mut state = make_vm_state("vm-LIM", None);
+        let unlimited = serde_json::to_value(&state).unwrap();
+        assert_eq!(unlimited["config"]["container_start_version"], 1);
+        assert!(unlimited["config"].get("host_loopback_ports").is_none());
+        let config = serde_json::to_value(build(&state).unwrap()).unwrap();
+        assert!(config["metadata"].get("host_loopback_ports").is_none());
+        assert_eq!(config["container_start_version"], 1);
+        parse(&config).unwrap();
+
+        for ports in ["", "8080"] {
+            let limit = ports.parse().unwrap();
+            state.config.limit_host_loopback_ports(Some(limit));
+            let mut written = serde_json::to_value(&state).unwrap();
+            assert!(written["config"]["container_start_version"].is_null());
+            let mut config = serde_json::to_value(build(&state).unwrap()).unwrap();
+            assert_eq!(config["container_start_version"], 2);
+            assert_eq!(
+                parse(&config).unwrap().metadata.host_loopback_ports,
+                state.config.host_loopback_ports
+            );
+
+            let object = written["config"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let rewritten: VmState = serde_json::from_value(written).unwrap();
+            let error = build(&rewritten).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+            let object = config["metadata"].as_object_mut().unwrap();
+            object.remove("host_loopback_ports").unwrap();
+            let error = parse(&config).unwrap_err().to_string();
+            assert!(error.contains("--host-loopback-ports"), "{error}");
+        }
+    }
+
+    /// The snapshot records what its VM's fc-agent speaks, not what the fcvm that takes the
+    /// snapshot does: `snapshot create` can be a newer binary than the VM's own.
+    #[test]
+    fn a_snapshot_records_the_protocols_of_the_vm_it_was_taken_from() {
+        let recorded = |state: &VmState| {
+            build_snapshot_config(
+                state,
+                "test-key",
+                SnapshotType::User,
+                Path::new("/tmp/snap"),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()
+            .guest_protocols
+        };
+        let mut state = make_vm_state("vm-1", None);
+        assert_eq!(recorded(&state), Some(crate::guest_protocols::ours()));
+        let mut older = crate::guest_protocols::ours();
+        older.insert("volumes".to_string(), 1);
+        for theirs in [Some(older), None] {
+            state.config.guest_protocols = theirs.clone();
+            assert_eq!(recorded(&state), theirs);
+        }
+    }
+
     /// A snapshot of a clone carries the clone's pmem devices, so a clone of that
     /// snapshot attaches the same images and checks them against the same identity.
     #[test]
@@ -12920,7 +13815,7 @@ mod tests {
             "restore_from_snapshot_ch",
             body_of(source, "pub async fn restore_from_snapshot_ch("),
             &[
-                "ensure_ch_snapshot_written_by(",
+                "cloud_hypervisor_for_snapshot(",
                 "prepare_clone_substrate(",
                 ".spawn(&spec)",
             ],
@@ -13168,6 +14063,27 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "Resource::LinkedMemory {",
                 "crate::reclaim::forget(",
             ],
+        );
+    }
+
+    /// Only the generation the VM recorded is its parent, not another one of the same name.
+    #[test]
+    fn a_replaced_parent_is_not_the_vms_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let install = |generation: uuid::Uuid| {
+            let config = serde_json::json!({ "name": "t", "generation_id": generation });
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        };
+        assert!(!parent_generation_matches(dir.path(), None), "no snapshot");
+        assert!(!parent_generation_matches(dir.path(), Some(own)), "removed");
+        install(own);
+        assert!(parent_generation_matches(dir.path(), Some(own)));
+        assert!(!parent_generation_matches(dir.path(), None), "not recorded");
+        install(other);
+        assert!(
+            !parent_generation_matches(dir.path(), Some(own)),
+            "replaced"
         );
     }
 
@@ -14881,6 +15797,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 signature,
                 body_of(source, signature),
                 &[
+                    "ensure_the_vms_disks_are_whole(disk_path)?;",
                     "let _staging = record_snapshot_staging(",
                     "clear_staging(",
                     "create_dir_or_subvolume(",
@@ -15006,6 +15923,141 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 ".resume()",
             ],
         );
+    }
+
+    /// A whole new file is completed from the parent's for a VM that cannot say what it changed,
+    /// and for `--full`. Confinement, a balloon, memory that maps a file (a restore from the file, or from a
+    /// memory server in minor mode), a Firecracker without the field or without an answer, and a
+    /// parent file that is not the store's own or has another length each rule it out. So does a
+    /// reason for a difference, but not for `--full`.
+    #[tokio::test]
+    async fn a_whole_file_is_completed_from_the_parent_when_nothing_rules_it_out() {
+        const TRACKED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":true}}"#;
+        const UNTRACKED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false}}"#;
+        const BALLOON: &str = r#"{"balloon":{"amount_mib":0,"free_page_reporting":false},"machine-config":{"track_dirty_pages":false}}"#;
+        const SERVED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/s","backend_type":"Uffd"}}}"#;
+        const FILE: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/m","backend_type":"File"}}}"#;
+        const MINOR: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/s","backend_type":"UffdMinor"}}}"#;
+        const NEW: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides.save-base"}"#;
+        const OLD: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides"}"#;
+        const BYTES: u64 = 8192;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        let memory = parent.join("memory.bin");
+        std::fs::write(&memory, vec![1u8; BYTES as usize]).unwrap();
+        std::os::unix::fs::symlink(&memory, linked.join("memory.bin")).unwrap();
+        let (diff, source) = (
+            ParentMemory::DiffBase(&parent),
+            ParentMemory::Source(&parent),
+        );
+
+        for (row, (version, config, parent, bytes, reason, whole)) in [
+            (NEW, UNTRACKED, diff, BYTES, None, true),
+            (NEW, UNTRACKED, diff, BYTES, Some("a reason"), false),
+            (NEW, TRACKED, diff, BYTES, None, false),
+            (NEW, BALLOON, diff, BYTES, None, false),
+            (OLD, UNTRACKED, diff, BYTES, None, false),
+            (NEW, UNTRACKED, diff, BYTES * 2, None, false),
+            (
+                NEW,
+                UNTRACKED,
+                ParentMemory::DiffBase(&linked),
+                BYTES,
+                None,
+                false,
+            ),
+            (NEW, UNTRACKED, ParentMemory::Unused, BYTES, None, false),
+            (NEW, TRACKED, source, BYTES, None, true),
+            (NEW, UNTRACKED, source, BYTES, Some("a reason"), true),
+            (NEW, BALLOON, source, BYTES, None, false),
+            (OLD, TRACKED, source, BYTES, None, false),
+            (NEW, SERVED, diff, BYTES, None, true),
+            (NEW, SERVED, source, BYTES, None, true),
+            (NEW, FILE, diff, BYTES, None, false),
+            (NEW, FILE, source, BYTES, None, false),
+            (NEW, MINOR, diff, BYTES, None, false),
+            (NEW, MINOR, source, BYTES, None, false),
+            ("not json", UNTRACKED, source, BYTES, None, false),
+            (NEW, "not json", source, BYTES, None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let socket = dir.path().join(format!("api-{row}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/version",
+                    axum::routing::get(move || async move { version }),
+                )
+                .route(
+                    "/vm/config",
+                    axum::routing::get(move || async move { config }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
+            let from =
+                whole_file_from_parent(&client, parent, false, bytes, std::future::ready(reason))
+                    .await;
+            let confined =
+                whole_file_from_parent(&client, parent, true, bytes, std::future::ready(reason))
+                    .await;
+            server.abort();
+            assert_eq!(from, whole.then(|| memory.clone()), "row {row}");
+            assert_eq!(confined, None, "row {row}, confined");
+        }
+    }
+
+    /// A clone that has touched little of a large parent is saved as a difference, and so is one
+    /// whose store has no room, or whose memory cannot be read.
+    #[test]
+    fn a_difference_is_better_for_a_vm_with_little_memory_or_a_store_without_room() {
+        const GIB: u64 = 1 << 30;
+        let whole =
+            |vm, parent, free| why_a_difference_is_better(vm, parent, free, 128 * GIB).is_none();
+        let free = Some(500 * GIB);
+        assert!(whole(Some(33 * GIB), Some(68 * GIB), free));
+        assert!(whole(Some(10 * GIB), Some(80 * GIB), free));
+        assert!(!whole(Some(10 * GIB - 1), Some(80 * GIB), free));
+        assert!(!whole(Some(GIB), Some(78 * GIB), free));
+        assert!(!whole(Some(33 * GIB), Some(68 * GIB), Some(127 * GIB)));
+        assert!(whole(Some(33 * GIB), Some(68 * GIB), None));
+        assert!(!whole(None, Some(68 * GIB), free));
+        assert!(!whole(Some(33 * GIB), None, free));
+    }
+
+    /// Memory that a process touches counts as its own, and a process that is gone has no answer.
+    #[test]
+    fn a_process_has_the_memory_it_touched() {
+        const BYTES: usize = 64 << 20;
+        // Without the black boxes an optimised build leaves out memory that nothing reads.
+        let mut held = vec![1u8; BYTES];
+        std::hint::black_box(&mut held);
+        let bytes = process_memory_bytes(std::process::id()).expect("this process has memory");
+        std::hint::black_box(&held);
+        assert!(bytes >= BYTES as u64, "{bytes} bytes");
+        drop(held);
+        assert_eq!(process_memory_bytes(u32::MAX), None);
+    }
+
+    /// Firecracker's refusal of the parent's file is told from a save that failed: only after
+    /// the refusal is the VM saved without the file.
+    #[test]
+    fn a_refusal_of_the_parents_memory_is_not_a_failed_save() {
+        let refused = anyhow::anyhow!(
+            "Create snapshot error: Cannot take absent pages from base_mem_file_path: guest \
+             memory is not all anonymous memory of the boot"
+        );
+        assert!(refused_the_parents_memory(
+            &refused.context("creating Firecracker snapshot")
+        ));
+        assert!(!refused_the_parents_memory(&anyhow::anyhow!(
+            "Create snapshot error: Cannot write memory file: No space left on device"
+        )));
     }
 
     /// A memory snapshot is not taken of a VM whose guest left its balloon device
@@ -15744,6 +16796,67 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    /// Differential check: the hand-written `parse_firecracker_version` matches the exact
+    /// grammar of the reference regex without calling `Regex::new`.
+    #[test]
+    fn parse_firecracker_version_matches_reference_regex() {
+        let re = regex::Regex::new(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+            .unwrap();
+        let reference = |output: &str| -> Result<FirecrackerVersion> {
+            let caps = re
+                .captures(output)
+                .context("could not parse Firecracker version from output")?;
+            let major: u32 = caps[1].parse()?;
+            let minor: u32 = caps[2].parse()?;
+            let patch: u32 = caps[3].parse()?;
+            let build: Vec<&str> = caps
+                .get(5)
+                .map(|b| b.as_str()[1..].split('.').collect())
+                .unwrap_or_default();
+            Ok(FirecrackerVersion {
+                release: (major, minor, patch),
+                prerelease: caps.get(4).is_some(),
+                drive_overrides: build.first() == Some(&"fcvm")
+                    && build.contains(&"drive-overrides"),
+                numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
+                write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
+                tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
+                block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
+                disk_arrival: build.first() == Some(&"fcvm") && build.contains(&"disk-arrival"),
+                save_base: build.first() == Some(&"fcvm") && build.contains(&"save-base"),
+            })
+        };
+
+        let cases = [
+            "",
+            "no version here",
+            "v1.2",
+            "v1.2.",
+            "1.2.3",
+            "v1.2.3",
+            "vv1.2.3",
+            "Firecracker v1.14.0\n",
+            "Firecracker v1.17.0-dev+fcvm.drive-overrides.numa-window.write-set.tap-fd.block-queues\n",
+            "Firecracker v1.17.0+fcvm.drive-overrides\n",
+            "Firecracker v1.17.0+fcvm.block-queues.disk-arrival\n",
+            "Firecracker v1.17.0-rc.1-2+fcvm.tap-fd\n",
+            "Firecracker v1.17.0-\n",
+            "Firecracker v1.17.0+\n",
+            "Firecracker v1.17.0-dev+\n",
+            "prefix 1.2.3.4 suffix",
+            "utf8 café v2.0.1-alpha+fcvm.block-queues end",
+            "99999999999999999999.1.2 v1.2.3",
+            "a.b.c v0.0.0+other.fcvm.tap-fd",
+        ];
+        for case in cases {
+            assert_eq!(
+                parse_firecracker_version(case).ok(),
+                reference(case).ok(),
+                "mismatch on input {case:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_version_says_whether_firecracker_takes_the_numa_window() {
         for takes in [
@@ -15764,6 +16877,98 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 !parse_firecracker_version(other).unwrap().numa_window,
                 "{other}"
             );
+        }
+    }
+
+    /// A Firecracker that does not wait for a disk's missing pieces would read zeros for them,
+    /// so a restore on one is refused before it takes the disk.
+    #[test]
+    fn a_restore_on_an_arriving_disk_needs_a_vmm_that_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let disks = dir.path().join("disk");
+        std::fs::create_dir(&disks).unwrap();
+        let (root, image) = (disks.join("disk.raw"), dir.path().join("image"));
+        let small = disks.join("disk-dir-0.raw");
+        for arriving in [&root, &small, &image] {
+            arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false).unwrap();
+            let table = crate::storage::arrival::table_of(arriving);
+            std::fs::write(&table, "table").unwrap();
+            arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), true).unwrap();
+            let error = arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("disk-arrival"), "{error}");
+            assert!(error.contains(arriving.to_str().unwrap()), "{error}");
+            std::fs::remove_file(&table).unwrap();
+        }
+        let source = include_str!("common.rs");
+        for restore in [
+            "pub async fn restore_from_snapshot(",
+            "pub async fn restore_from_snapshot_ch(",
+        ] {
+            let body = body_of(source, restore);
+            let asked = body.find("arriving_disk_needs_a_vmm_that_waits(");
+            let taken = body.find("prepare_clone_substrate(");
+            assert!(asked.is_some() && asked < taken, "{restore}");
+        }
+    }
+
+    /// Whoever fills the disk goes on writing to the file it has open, so the clone gets that
+    /// file, also where a copy of the disks' directory put another one.
+    #[test]
+    fn a_clone_takes_an_arriving_disk_and_leaves_a_whole_one() {
+        use crate::storage::arrival::{table_of, PRESENT};
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (source, dest) = (dir.path().join("snapshot"), dir.path().join("clone"));
+        let table = |state: u32| [4u32 << 20, state].map(u32::to_ne_bytes).concat();
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        std::fs::write(&source, "disk").unwrap();
+        std::fs::write(table_of(&source), table(PRESENT)).unwrap();
+        assert!(!take_arriving_disk(&source, &dest).unwrap());
+        assert!(source.exists() && !dest.exists());
+        for copied in [false, true] {
+            std::fs::write(&source, "disk").unwrap();
+            std::fs::write(table_of(&source), table(0)).unwrap();
+            if copied {
+                std::fs::write(&dest, "copy").unwrap();
+                std::fs::write(table_of(&dest), table(0)).unwrap();
+            }
+            let filled = (inode(&source), inode(&table_of(&source)));
+            assert!(take_arriving_disk(&source, &dest).unwrap());
+            assert_eq!((inode(&dest), inode(&table_of(&dest))), filled);
+            assert!(!source.exists() && !table_of(&source).exists());
+        }
+    }
+
+    /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
+    #[test]
+    fn a_vm_with_an_arriving_disk_beside_its_root_disk_is_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, small) = (
+            dir.path().join("rootfs.raw"),
+            dir.path().join("disk-dir-0.raw"),
+        );
+        for disk in [&root, &small] {
+            std::fs::write(disk, "disk").unwrap();
+        }
+        ensure_the_vms_disks_are_whole(&root).unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&small), [0; 8]).unwrap();
+        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        assert!(refused.to_string().contains("disk-dir-0.raw"), "{refused}");
+    }
+
+    #[test]
+    fn the_version_says_whether_a_drive_takes_discard() {
+        for (output, takes) in [
+            ("Firecracker v1.17.0", true),
+            ("Firecracker v1.19.0-dev+fcvm.drive-overrides", true),
+            // A pre-release of 1.17.0 can predate the change.
+            ("Firecracker v1.17.0-dev+fcvm.drive-overrides", false),
+            ("Firecracker v1.16.1", false),
+        ] {
+            let version = parse_firecracker_version(output).unwrap();
+            assert_eq!(version.takes_discard(), takes, "{output}");
         }
     }
 
@@ -15788,6 +16993,104 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn every_disk_of_a_recorded_clone_gets_a_table_and_the_image_a_path_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (disks, image) = (dir.path().join("disks"), dir.path().join("image.img"));
+        std::fs::create_dir(&disks).unwrap();
+        for file in [
+            &disks.join("rootfs.raw"),
+            &disks.join("disk-dir-0.raw"),
+            &image,
+        ] {
+            std::fs::write(file, "disk").unwrap();
+        }
+        let extra = [crate::storage::SnapshotExtraDisk {
+            filename: "disk-dir-0.raw".to_string(),
+            mount_path: "/data".to_string(),
+            read_only: true,
+            drive_id: "disk0".to_string(),
+        }];
+        let mut overrides = Vec::new();
+        let list = dir.path().join("list");
+        let start = |vmstate: &[u8], overrides: &mut Vec<_>| {
+            record_the_disk_reads(&list, &disks, &extra, Some(&image), vmstate, overrides)
+        };
+        // With a --disk disk before it, the image disk is disk2.
+        let refused = start(b"disk0 disk1 disk2", &mut overrides).map(drop);
+        assert!(format!("{:#}", refused.unwrap_err()).contains("--disk"));
+        // An image disk that the vmstate does not name is not taken for one in a path.
+        start(b"rootfsdisk0/mnt/disk1/fcvm", &mut overrides)
+            .map(drop)
+            .unwrap_err();
+        let vmstate = b"disk1rootfsdisk0/mnt/disk2/fcvm/vm-disks/rootfs.raw";
+        let reads = start(vmstate, &mut overrides).unwrap();
+        let link = disks.join("image.raw");
+        assert_eq!(std::fs::read_link(&link).unwrap(), image);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].drive_id, "disk1");
+        assert_eq!(overrides[0].path_on_host, link.display().to_string());
+        for disk in ["rootfs.raw", "disk-dir-0.raw", "image.raw"] {
+            assert!(
+                crate::storage::arrival::is_incomplete(&disks.join(disk)).unwrap(),
+                "{disk}"
+            );
+        }
+        assert!(!crate::storage::arrival::table_of(&image).exists());
+        drop(reads);
+    }
+
+    /// The table of the recording would stand in for that of the disk, whose missing pieces the
+    /// guest would then read as zeros. And the clone takes an arriving root disk with it, so the
+    /// snapshot loses that disk when the restore is refused later.
+    #[test]
+    fn an_image_disk_that_is_still_arriving_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let disks = dir.path().join("disk");
+        std::fs::create_dir(&disks).unwrap();
+        let (root, image) = (disks.join("disk.raw"), dir.path().join("image.img"));
+        let small = disks.join("disk-dir-0.raw");
+        for file in [&root, &small, &image] {
+            std::fs::write(file, "disk").unwrap();
+        }
+        for disk in [&root, &small, &image] {
+            ensure_disk_reads_can_be_recorded(&root, Some(&image)).unwrap();
+            let table = crate::storage::arrival::table_of(disk);
+            std::fs::write(&table, [4096u32, 0].map(u32::to_ne_bytes).concat()).unwrap();
+            let refused = ensure_disk_reads_can_be_recorded(&root, Some(&image)).unwrap_err();
+            assert!(refused.to_string().contains("still arriving"), "{refused}");
+            std::fs::remove_file(table).unwrap();
+        }
+        let source = include_str!("common.rs");
+        assert_in_order(
+            "restore_from_snapshot",
+            body_of(source, "pub async fn restore_from_snapshot("),
+            &[
+                "ensure_disk_reads_can_be_recorded(",
+                "prepare_clone_substrate(",
+                "record_the_disk_reads(",
+            ],
+        );
+    }
+
+    /// Its vmstate would name the clone's own link to the image disk.
+    #[test]
+    fn a_vm_whose_disk_reads_are_recorded_is_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, image) = (dir.path().join("rootfs.raw"), dir.path().join("image.img"));
+        for file in [&root, &image] {
+            std::fs::write(file, "disk").unwrap();
+        }
+        ensure_the_vms_disks_are_whole(&root).unwrap();
+        let link = dir.path().join(crate::storage::disk_reads::IMAGE_LINK);
+        std::os::unix::fs::symlink(&image, link).unwrap();
+        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        assert!(
+            refused.to_string().contains("--record-disk-reads"),
+            "{refused}"
+        );
     }
 
     /// Only an ejc3/firecracker build that says so in its build metadata takes drive
@@ -15971,6 +17274,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             write_set: false,
             tap_fd: false,
             block_queues: false,
+            disk_arrival: false,
+            save_base: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
@@ -16130,21 +17435,116 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!socket.exists(), "the backing socket outlived the handover");
     }
 
-    /// A prefilled load asks Firecracker for 2 MiB pages; others send no page size, so a
-    /// Firecracker without the field never sees it.
+    /// A clone whose free memory goes to the kernel asks for transparent huge pages, a prefilled
+    /// load for 2 MiB pages, another load of a snapshot whose VM ran on transparent huge pages
+    /// for 4 KiB pages, and any other load sends no value. A Firecracker without the field never
+    /// sees it.
     #[test]
-    fn only_a_prefilled_load_names_a_page_size() {
-        let code = include_str!("common.rs");
-        let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
-        let start = code
-            .find("let huge_pages = match &restore_config.memory_backend {")
-            .unwrap();
-        let body = &code[start..start + code[start..].find("};").unwrap()];
-        assert!(
-            body.contains(r#"MemoryBackend::Prefilled { .. } => Some("2M".to_string())"#),
-            "{body}"
-        );
-        assert!(body.contains("_ => None"), "{body}");
+    fn a_load_asks_for_the_pages_its_memory_needs() {
+        let fork =
+            parse_firecracker_version("Firecracker v1.17.0-dev+fcvm.drive-overrides").unwrap();
+        let upstream = parse_firecracker_version("Firecracker v1.17.0").unwrap();
+        let uffd = MemoryBackend::Uffd {
+            socket_path: "/tmp/uffd.sock".into(),
+        };
+        let file = MemoryBackend::File {
+            memory_path: "/tmp/memory.bin".into(),
+            write_set: None,
+        };
+        let prefilled = MemoryBackend::Prefilled {
+            socket_path: "/tmp/prefilled.sock".into(),
+            backing: std::sync::Arc::new(tempfile::tempfile().unwrap()),
+        };
+        let untracked = GuestPages::default();
+        for (row, (backend, pages, asked)) in [
+            (&uffd, untracked, Some("Transparent")),
+            (
+                &uffd,
+                GuestPages {
+                    tracked: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    hugetlb: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    nv2: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    odd_mib: true,
+                    ..untracked
+                },
+                None,
+            ),
+            (&file, untracked, None),
+            (
+                &uffd,
+                GuestPages {
+                    host_thp: true,
+                    ..untracked
+                },
+                Some("Transparent"),
+            ),
+            (
+                &uffd,
+                GuestPages {
+                    host_thp: true,
+                    tracked: true,
+                    ..untracked
+                },
+                Some("None"),
+            ),
+            (
+                &file,
+                GuestPages {
+                    host_thp: true,
+                    ..untracked
+                },
+                Some("None"),
+            ),
+            (
+                &prefilled,
+                GuestPages {
+                    hugetlb: true,
+                    ..untracked
+                },
+                Some("2M"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                load_huge_pages(backend, pages, fork).as_deref(),
+                asked,
+                "row {row}"
+            );
+            // A build that does not know the field gets it only with a prefilled backing or a
+            // snapshot on transparent huge pages, which such a build does not make either.
+            let without = match asked {
+                Some("Transparent") => pages.host_thp.then_some("None"),
+                other => other,
+            };
+            assert_eq!(
+                load_huge_pages(backend, pages, upstream).as_deref(),
+                without,
+                "row {row}, upstream"
+            );
+        }
     }
 
     #[test]

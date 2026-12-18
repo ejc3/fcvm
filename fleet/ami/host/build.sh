@@ -314,6 +314,13 @@ build)
   as_user "podman save --format oci-archive localhost/fcvm-potato:fleet -o /mnt/fcvm-btrfs/potato.oci.tar"
   podman load -q -i /mnt/fcvm-btrfs/potato.oci.tar
   rm -f /mnt/fcvm-btrfs/potato.oci.tar
+  # Starts mode: the vsock ping/state guest image, in root's store for the agent (--starts-image).
+  # The starts-demo child makes its base snapshot when it starts.
+  as_user "cd $SRC && make starts-image STARTS_IMAGE=localhost/fcvm-starts:fleet"
+  as_user "podman save --format oci-archive localhost/fcvm-starts:fleet -o /mnt/fcvm-btrfs/starts.oci.tar"
+  podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar
+  rm -f /mnt/fcvm-btrfs/starts.oci.tar
+  printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet"\n' > /etc/fcvm-fleet/starts.env
   # Minecraft mode: the tile image, in root's store for the agent (--minecraft), started after
   # the checkout. The agent makes its gold snapshot when it starts.
   bg_wait fleet-ami-minecraft-image "$L/minecraft-image.log"

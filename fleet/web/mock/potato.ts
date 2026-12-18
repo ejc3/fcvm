@@ -267,6 +267,7 @@ export class MockPotato {
       next_round_at: this.nextRoundAt,
       colours: COLOURS,
       capacity: this.opts.players,
+      snapshot: null,
       cpus: this.cpus,
       confined: this.cpus === null ? null : true,
       host: "mock-host-1",

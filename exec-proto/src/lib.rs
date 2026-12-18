@@ -55,6 +55,15 @@ const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 /// every exec mode with exec-proto frames, understands STDIN_EOF, STDERR and
 /// RESIZE, and grants STDIN_WINDOW.
 pub const HANDSHAKE_ACK: &str = "ACK2";
+
+/// The version of an exec's messages: the handshake, [`ExecRequest`] and [`Message`]. A
+/// snapshot records it (fcvm's `guest_protocols`, which says when to raise it).
+/// `the_exec_messages_of_this_version_keep_their_bytes` fails when they change.
+pub const EXEC_VERSION: u32 = 1;
+
+/// The version of the lines fc-agent and fcvm exchange on the status, output and
+/// restore-complete ports. A snapshot records it (fcvm's `guest_protocols`).
+pub const CONTROL_VERSION: u32 = 1;
 /// The token servers sent before the framed protocol covered every mode. Such
 /// a server answers a plain exec with JSON lines, and stops forwarding stdin
 /// at the first frame type it does not know. A client that reads this token
@@ -538,6 +547,70 @@ mod restore_frame_tests {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A request with every field, and one frame of every type. A field or a type that is
+    /// added changes the fixture: the version goes up when an fc-agent from before it would
+    /// misread the message, and stays when that agent may ignore it.
+    #[test]
+    fn the_exec_messages_of_this_version_keep_their_bytes() {
+        let request = ExecRequest {
+            command: vec!["sh".into(), "-c".into(), "id".into()],
+            in_container: true,
+            interactive: true,
+            tty: true,
+            tty_size: Some(TtySize {
+                rows: 40,
+                cols: 120,
+            }),
+            env: vec!["A=b".into()],
+            workdir: Some("/w".into()),
+            user: Some("1:2".into()),
+            privileged: true,
+            detach: true,
+        };
+        let mut wire = format!(
+            "{}\n{HANDSHAKE_ACK}\n{HANDSHAKE_GO}\n{}\n",
+            serde_json::to_string(&request).unwrap(),
+            rejection_line("no")
+        )
+        .into_bytes();
+        for message in [
+            Message::Data(b"d".to_vec()),
+            Message::Exit(-2),
+            Message::Error("e".into()),
+            Message::Stdin(b"i".to_vec()),
+            Message::StdinEof,
+            Message::Stderr(b"s".to_vec()),
+            Message::Resize(TtySize { rows: 1, cols: 258 }),
+            Message::StdinWindow(65536),
+        ] {
+            // No wildcard: a new type does not compile until it is in the list above.
+            match message {
+                Message::Data(_)
+                | Message::Exit(_)
+                | Message::Error(_)
+                | Message::Stdin(_)
+                | Message::StdinEof
+                | Message::Stderr(_)
+                | Message::Resize(_)
+                | Message::StdinWindow(_) => wire.extend(message.encode()),
+            }
+        }
+        assert_eq!(
+            (EXEC_VERSION, wire.escape_ascii().to_string()),
+            (
+                1,
+                [
+                    r#"{\"command\":[\"sh\",\"-c\",\"id\"],\"in_container\":true,\"interactive\":true,\"tty\":true,\"tty_size\":{\"rows\":40,\"cols\":120},\"env\":[\"A=b\"],\"workdir\":\"/w\",\"user\":\"1:2\",\"privileged\":true,\"detach\":true}\n"#,
+                    r#"ACK2\nGO\n{\"type\":\"error\",\"data\":\"no\"}\n"#,
+                    r#"\x01\x00\x00\x00\x01d\x02\x00\x00\x00\x04\xff\xff\xff\xfe\x03\x00\x00\x00\x01e\x04\x00\x00\x00\x01i"#,
+                    r#"\x05\x00\x00\x00\x00\x06\x00\x00\x00\x01s\x07\x00\x00\x00\x04\x00\x01\x01\x02\x08\x00\x00\x00\x04\x00\x01\x00\x00"#,
+                ]
+                .concat()
+            ),
+            "an exec's messages changed: see EXEC_VERSION"
+        );
+    }
 
     #[test]
     fn test_data_roundtrip() {

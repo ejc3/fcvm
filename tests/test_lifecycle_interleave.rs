@@ -964,6 +964,47 @@ async fn test_lifecycle_interleave_go_floor_across_ack_stall() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// CASE: slow_first_egress_connection
+// ---------------------------------------------------------------------------
+
+/// Pins: a guest whose egress proxy needs 15 s for its first connection starts its container.
+/// Guests that shared their CPUs with many others took up to 13.6 s, and the agent gave the
+/// launch up after 10 s ("Container failed to start").
+#[tokio::test]
+async fn test_lifecycle_interleave_a_slow_first_egress_connection_does_not_end_the_launch(
+) -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names("ilv-egress");
+    let (mut child, pid, vm_log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &[(
+            "FCVM_GUEST_FAILPOINT",
+            "launch.egress_pre_connect:sleep:15000",
+        )],
+    )
+    .await?;
+    let healthy = common::poll_health_by_pid(pid, 300).await;
+    // Non-vacuity: the delay was armed and hit.
+    let delayed = wait_for_marker(
+        &vm_log,
+        "FAILPOINT launch.egress_pre_connect reached",
+        0,
+        Duration::from_secs(5),
+    )
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    delayed?;
+    healthy.context("a guest whose first egress connection took 15 s")
+}
+
+// ---------------------------------------------------------------------------
 // CASE: healthy_means_live_dataplane
 // ---------------------------------------------------------------------------
 
@@ -1064,7 +1105,7 @@ async fn test_lifecycle_interleave_healthy_means_live_dataplane() -> Result<()> 
     }
 
     // FIRST observation of Healthy → immediately one single-shot curl.
-    let curl = tokio::process::Command::new("curl")
+    let curl = tokio::process::Command::from(common::direct_curl())
         .args([
             "-sS",
             "--max-time",

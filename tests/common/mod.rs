@@ -485,18 +485,52 @@ pub async fn ext4_disk_image(
 
 /// The Firecracker process that fcvm process `fcvm_pid` has started, if it has one now.
 pub fn firecracker_child_of(fcvm_pid: u32) -> Option<u32> {
-    std::fs::read_dir(format!("/proc/{fcvm_pid}/task"))
-        .ok()?
-        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
-        .flat_map(|list| {
-            list.split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-                .collect::<Vec<_>>()
+    firecracker_children(fcvm_pid).into_iter().next()
+}
+
+/// Every process's PID and its parent's, from `/proc/<pid>/stat`. A process that exits
+/// during the scan is left out.
+fn parent_pids() -> Vec<(u32, u32)> {
+    std::fs::read_dir("/proc")
+        .expect("reading /proc")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The command name can hold spaces and parentheses; the fields after the
+            // last ')' are the state, then the parent's PID.
+            let (_, rest) = stat.rsplit_once(')')?;
+            Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
         })
-        .find(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|comm| comm.starts_with("firecracker"))
-        })
+        .collect()
+}
+
+/// The processes whose parent is `parent`, found by the parent PID in each process's
+/// `/proc/<pid>/stat`. Tests never read `/proc/<pid>/task/<tid>/children`: a kernel built
+/// without `CONFIG_PROC_CHILDREN` has no such file, and a test that took its absence for
+/// "no children" failed for that alone (#2605). `no_test_reads_the_proc_children_file`
+/// (tests/test_proc_children.rs) holds every test to this.
+pub fn children_of(parent: u32) -> Vec<u32> {
+    parent_pids()
+        .into_iter()
+        .filter(|&(_, ppid)| ppid == parent)
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Every process below `pid` (not `pid` itself), from one scan of `/proc`.
+pub fn descendants_of(pid: u32) -> Vec<u32> {
+    let all = parent_pids();
+    let mut found = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(parent) = queue.pop() {
+        for &(child, ppid) in &all {
+            if ppid == parent {
+                found.push(child);
+                queue.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// The NUMA policy of process `pid`'s largest mapping (`/proc/<pid>/numa_maps`) and the file
@@ -1189,6 +1223,29 @@ pub fn firecracker_children(parent: u32) -> Vec<u32> {
         }
     }
     found
+}
+
+/// What a host that cannot confine says when asked to, or `None` on one that can (see
+/// `test_confine_rootless_vm`, which asserts the refusal itself).
+pub fn confine_host_refusal() -> Option<String> {
+    let floor = fcvm::confine::LANDLOCK_ABI_FLOOR;
+    let core_pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+        .map(|p| p.trim_end().to_string())
+        .ok();
+    let core_hard = fcvm::confine::core_hard_limit();
+    let core_refusal = match core_pattern.as_deref() {
+        None => Some("process: the host's core_pattern cannot be read".to_string()),
+        Some(p) if p.starts_with('@') => Some(format!("process: the host's core_pattern ({p})")),
+        Some(p) if p.starts_with('|') && core_hard < 1 => Some(format!(
+            "process: the host's core_pattern ({p}) pipes core dumps"
+        )),
+        Some(_) => None,
+    };
+    match fcvm::confine::landlock_abi() {
+        Ok(abi) if abi >= floor => core_refusal,
+        Ok(abi) => Some(format!("landlock: the kernel's Landlock ABI is {abi};")),
+        Err(_) => Some("landlock: Landlock is unavailable".to_string()),
+    }
 }
 
 /// Why the process `vmm` is not a confined VMM, read from /proc and not from anything fcvm
@@ -2449,6 +2506,7 @@ pub fn startup_snapshot_key(base_key: &str) -> String {
         None,
         None,
         fcvm::commands::podman::host_proxy_identity().as_deref(),
+        None,
     )
 }
 
@@ -2506,10 +2564,22 @@ pub struct CurlResult {
     pub error: String,
 }
 
+/// A `curl` for a request that must reach its target directly: a guest, a published port, or
+/// a listener of the test. curl sends every request to `http_proxy` when the environment sets
+/// it, and on a host that exports one the proxy's own answer (an HTTP error page, exit status
+/// 0) reads as an answer from the target. Every curl a test runs on the host is made here
+/// (`host_curls_are_made_by_the_direct_helper`). For a tokio command, use
+/// `tokio::process::Command::from`.
+pub fn direct_curl() -> std::process::Command {
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--noproxy", "*"]);
+    curl
+}
+
 /// Make a single HTTP request via curl and return the result.
 pub async fn curl_check(ip: &str, port: u16, timeout_secs: u32) -> CurlResult {
     let url = format!("http://{}:{}", ip, port);
-    match tokio::process::Command::new("curl")
+    match tokio::process::Command::from(direct_curl())
         .args(["-sS", "--max-time", &timeout_secs.to_string(), &url])
         .output()
         .await
@@ -2556,7 +2626,7 @@ pub async fn curl_check_with_diag(
 
     // Verbose curl to see exactly what happens at TCP level
     let url = format!("http://{}:{}", ip, port);
-    if let Ok(verbose) = tokio::process::Command::new("curl")
+    if let Ok(verbose) = tokio::process::Command::from(direct_curl())
         .args(["-v", "--max-time", "2", &url])
         .output()
         .await
@@ -3218,4 +3288,48 @@ pub async fn get_host_ipv6() -> anyhow::Result<String> {
     }
 
     anyhow::bail!("No global IPv6 address found on host")
+}
+
+/// The 4 KiB pages that a file has data for.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct StoredPages {
+    /// Pages of zeros. A full memory snapshot writes them where they are fewer than 16 in a
+    /// row between two others, and leaves a hole for a longer run.
+    pub zero: u64,
+    pub other: u64,
+    pub longest_zero_run: u64,
+}
+
+#[allow(dead_code)]
+pub fn stored_pages(path: &std::path::Path) -> anyhow::Result<StoredPages> {
+    use anyhow::Context;
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+    let file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let len = file.metadata()?.len();
+    // The next data or hole at or after `from`; `len` when there is none.
+    let seek = |from: u64, whence| {
+        let at = unsafe { libc::lseek(file.as_raw_fd(), from as libc::off_t, whence) };
+        u64::try_from(at).unwrap_or(len)
+    };
+    let mut pages = StoredPages::default();
+    let mut page = [0u8; 4096];
+    let mut at = seek(0, libc::SEEK_DATA);
+    while at < len {
+        let end = seek(at, libc::SEEK_HOLE);
+        let mut run = 0;
+        for offset in (at..end).step_by(page.len()) {
+            file.read_exact_at(&mut page, offset)?;
+            if page.iter().all(|byte| *byte == 0) {
+                pages.zero += 1;
+                run += 1;
+                pages.longest_zero_run = pages.longest_zero_run.max(run);
+            } else {
+                pages.other += 1;
+                run = 0;
+            }
+        }
+        at = seek(end, libc::SEEK_DATA);
+    }
+    Ok(pages)
 }

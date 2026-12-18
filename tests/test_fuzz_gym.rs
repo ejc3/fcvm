@@ -592,6 +592,11 @@ async fn host_sh(script: String) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `host_sh` with the script's stdout on /dev/full, where every write fails.
+async fn host_sh_into_full(script: String) -> Result<String> {
+    host_sh(format!("exec >/dev/full; {script}")).await
+}
+
 /// The block read of a file opened after the restore tells a read that failed, a read
 /// that came back short and an exec whose output never arrived apart from each other and
 /// from data. With dd's status lost in a pipeline and its stderr sent to /dev/null, all
@@ -625,6 +630,18 @@ async fn a_block_read_names_a_failed_read_a_short_read_and_lost_output() {
             .unwrap_err()
     );
     assert!(error.contains("dd read 0 bytes"), "a short read: {error}");
+
+    // The report cannot be written: the exec fails, and does not read as lost output.
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(host_sh_into_full, &path, 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        error.contains("exec failed"),
+        "a report that could not be written: {error}"
+    );
 
     // The exec exits 0 and nothing it printed arrives.
     let error = format!(
@@ -806,36 +823,21 @@ impl Started {
 
     /// Record the helpers now under `pid`, for the teardown oracle.
     fn track(&mut self, pid: u32) {
-        let mut stack = vec![pid];
-        while let Some(p) = stack.pop() {
-            let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
-                continue;
-            };
-            for task in tasks.flatten() {
-                let children =
-                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-                for child in children
-                    .split_whitespace()
-                    .filter_map(|c| c.parse::<u32>().ok())
-                {
-                    let comm =
-                        std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
-                    let comm = comm.trim();
-                    if [
-                        "firecracker",
-                        "cloud-hyperviso",
-                        "pasta",
-                        "sleep",
-                        "unshare",
-                    ]
-                    .iter()
-                    .any(|c| comm.starts_with(c))
-                    {
-                        if let Some(start) = fcvm::utils::process_start_time(child) {
-                            self.helpers.push((child, start, comm.to_string()));
-                        }
-                    }
-                    stack.push(child);
+        for child in common::descendants_of(pid) {
+            let comm = std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
+            let comm = comm.trim();
+            if [
+                "firecracker",
+                "cloud-hyperviso",
+                "pasta",
+                "sleep",
+                "unshare",
+            ]
+            .iter()
+            .any(|c| comm.starts_with(c))
+            {
+                if let Some(start) = fcvm::utils::process_start_time(child) {
+                    self.helpers.push((child, start, comm.to_string()));
                 }
             }
         }
@@ -1896,7 +1898,9 @@ async fn wait_for_startup_snapshot(log: &Path) -> Result<()> {
 /// read and ends with a marker, so a read that failed, a read that came back short and an
 /// exec whose output did not arrive each say which they are. The read used to be
 /// `dd 2>/dev/null | head -c 1`: the pipeline's status is head's, so all three came back
-/// as an empty string from a command that exited 0.
+/// as an empty string from a command that exited 0. The script exits with the report's
+/// status, not with the cleanup's: a report the shell could not write fails the exec
+/// rather than reading as output lost on the way (#2447).
 async fn first_byte_of_block<F, Fut>(run: F, path: &str, block: usize) -> Result<String>
 where
     F: FnOnce(String) -> Fut,
@@ -1906,7 +1910,7 @@ where
         "t=$(mktemp) && dd if={path} of=\"$t\" bs=4096 count=1 skip={block} 2>\"$t.err\" \
          || {{ rc=$?; cat \"$t.err\" >&2; rm -f \"$t\" \"$t.err\"; exit \"$rc\"; }}; \
          printf 'read=%s first=%s;end' \"$(wc -c < \"$t\")\" \"$(head -c 1 \"$t\")\"; \
-         rm -f \"$t\" \"$t.err\""
+         rc=$?; rm -f \"$t\" \"$t.err\"; exit \"$rc\""
     );
     let out = run(script).await?;
     let report = out

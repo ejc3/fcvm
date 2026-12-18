@@ -248,6 +248,11 @@ pub struct VmConfig {
     pub dns_override: Option<Option<String>>,
     /// Which snapshot this process is serving or was cloned from
     pub snapshot_name: Option<String>,
+    /// The `generation_id` that snapshot had when this VM was restored from it or saved to it.
+    /// Another VM can replace the snapshot of that name, and then its memory is not this VM's
+    /// (`commands::common::parent_generation_matches`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_generation: Option<uuid::Uuid>,
     /// Process type: vm (podman run), serve (snapshot serve), clone (snapshot run)
     pub process_type: Option<ProcessType>,
     /// For clones: which serve process PID spawned this clone
@@ -307,6 +312,10 @@ pub struct VmConfig {
     /// from snapshots so forwarding is re-established after restore.
     #[serde(default)]
     pub forward_localhost: Vec<u16>,
+    /// The host loopback ports this VM is limited to (--host-loopback-ports). None: no limit.
+    /// Set with [`VmConfig::limit_host_loopback_ports`]. Absent from a state file while None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
     /// User-defined labels for tagging/filtering VMs
     #[serde(default)]
     pub labels: HashMap<String, String>,
@@ -330,6 +339,11 @@ pub struct VmConfig {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
+    /// Whether this VM's memory is advised for the host's transparent huge pages: a
+    /// `podman prepare`, or a clone whose load asked for them. Its snapshots record it, and
+    /// their restores ask for the pages they need instead of the setting the snapshot holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_thp: bool,
     /// Whether FUSE volumes use portable inode numbering (RemapFs)
     #[serde(default)]
     pub portable_volumes: bool,
@@ -383,16 +397,26 @@ pub struct VmConfig {
     /// guest accepted. False for a VM with no balloon device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
+    /// Queues of each drive when the VM was booted with more than one. A
+    /// snapshot of the VM records it for the cold boots made from that snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// Host PCI addresses (SSSS:BB:DD.F) passed through to this VM (--gpu). They
     /// were attached when the VM was restored; a VM with them can not be snapshotted.
     #[serde(default)]
     pub gpus: Vec<String>,
     /// The container start notification version this VM's fc-agent speaks
     /// (`storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION`). Every VM this fcvm starts
-    /// has it; None is a VM started by an fcvm from before the notification, which
-    /// `snapshot create` refuses to snapshot.
+    /// has it or, in its place, `host_loopback_ports`
+    /// ([`VmConfig::limit_host_loopback_ports`]). A VM with neither was started by an fcvm
+    /// from before the notification, or lost its limit to an older fcvm's rewrite of this
+    /// file, and `snapshot create` refuses it.
     #[serde(default)]
     pub container_start_version: Option<u32>,
+    /// The version of each protocol this VM's fc-agent speaks with its host. A snapshot of the
+    /// VM carries them. None is a VM started by an fcvm that did not record them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_protocols: Option<crate::guest_protocols::GuestProtocols>,
     /// What runs in the guest: a Linux guest with fc-agent (every VM `podman run` starts),
     /// or a raw guest such as Windows (`fcvm vm run`), which runs no fc-agent. Linux for
     /// state files written before this field existed. Always written, so `fcvm ls --json`
@@ -439,6 +463,25 @@ impl Guest {
 }
 
 impl VmConfig {
+    /// Set the VM's `--host-loopback-ports`. A limited VM's state has no
+    /// `container_start_version`, so an fcvm from before the option, which drops the limit
+    /// when it rewrites the file, refuses to snapshot the VM; and a state with neither,
+    /// which such a rewrite leaves, is refused by this one
+    /// (`commands::common::build_snapshot_config`).
+    pub fn limit_host_loopback_ports(&mut self, limit: Option<crate::network::HostLoopbackPorts>) {
+        if limit.is_some() {
+            self.container_start_version = None;
+        }
+        self.host_loopback_ports = limit;
+    }
+
+    /// Record that the VM's guest booted the fc-agent that ships with this fcvm: it applies a
+    /// restore's huge page mode, and speaks this fcvm's protocols.
+    pub fn booted_this_fcvms_agent(&mut self) {
+        self.guest_thp_restore = true;
+        self.guest_protocols = Some(crate::guest_protocols::ours());
+    }
+
     /// The guest ports this VM's guest was set up to publish: the recorded set, or the guest
     /// side of `port_mappings` when none is recorded.
     pub fn guest_ports(&self) -> Vec<crate::network::GuestPort> {
@@ -524,6 +567,7 @@ impl VmState {
                 guest_thp_restore: false,
                 dns_override: None,
                 snapshot_name: None,
+                snapshot_generation: None,
                 process_type: Some(ProcessType::Vm),
                 serve_pid: None,
                 uffd_mode: None,
@@ -533,11 +577,13 @@ impl VmState {
                 port_mappings: Vec::new(),
                 published_guest_ports: None,
                 forward_localhost: Vec::new(),
+                host_loopback_ports: None,
                 network_mode: crate::firecracker::FcNetworkMode::default(),
                 tty: false,
                 interactive: false,
                 labels: HashMap::new(),
                 hugepages: false,
+                host_thp: false,
                 portable_volumes: false,
                 user: None,
                 username: None,
@@ -550,10 +596,12 @@ impl VmState {
                 firecracker_bin: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 gpus: Vec::new(),
                 container_start_version: Some(
                     crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
                 ),
+                guest_protocols: Some(crate::guest_protocols::ours()),
                 guest: Guest::Linux,
                 firmware: None,
                 health_port: None,

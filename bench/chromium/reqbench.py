@@ -285,8 +285,8 @@ SERVE_READY_TIMEOUT_S = 10.0
 # into first-touch tiers again after a clone's faults changed it).
 # fcvm-ws-write is not here: it lives as long as the serve, and the outcome
 # line logged for each clone's publication acknowledges that work. Nor are the
-# fcvm-replay-<index> and fcvm-fault-<index> workers: they are joined before
-# their clone's task returns.
+# fcvm-replay-<index> and fcvm-fault-<index> workers and fcvm-hand-over
+# (src/uffd/handover.rs): they are joined before their clone's task returns.
 SERVE_DETACHED_THREADS = frozenset({"fcvm-holes", "fcvm-ws-warm", "fcvm-ws-order"})
 # The lines that end a clone's working-set publication
 # (src/uffd/working_set.rs): fcvm-ws-write logs "merged" or "failed" once it
@@ -4487,6 +4487,9 @@ def _drive_clone(args, rep, op, endpoint, deadline, fcvm_pid, rec):
             # (cdpdrive --viewport). reqbench's own arms set none, and the
             # WebKit driver above takes none.
             viewport=getattr(args, "viewport", ""),
+            # Pages mode's worker keeps the screenshot's bytes for the frame socket and
+            # writes them after the answer; nothing else asks for them.
+            keep_image=getattr(args, "keep_image", False),
         )
         result = cdpdrive.drive(drive_args)
     return result

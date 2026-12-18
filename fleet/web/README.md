@@ -2,8 +2,9 @@
 
 The page for `docs/fleet/ARCHITECTURE.md`: one image tiled across every GPU, fcvm on the
 left and EC2 on the right, each side as wide as the GPUs it has live, live from each tile's own renderer. The render is the
-page: the image fills the screen (contain-fit, centred), with a row of controls over its top and a strip over its
-bottom (the one button, "Restart all N GPUs", the last race in one line, the next scheduled restart, and what draws the
+page: the image fills the screen (contain-fit, centred), with one row over its top (the site's name, a link to each
+view, then the page's controls; all five views start with the same row, in the same place) and, over its bottom, the
+page's caption (its title and one line) and a strip (the one button, "Restart all N GPUs", the last race in one line, the next scheduled restart, and what draws the
 image: resolution, GPUs, frame rate). Everything over the top and bottom of the image fades when the pointer rests and is back when it moves. A race is drawn on the picture: every
 dark tile counts, each half has one large clock (fcvm freezes when its last tile is back, EC2 keeps counting), each tile
 shows its own time as it relights, and a card gives the result for 8 s before the strip's line takes it over. Each tile asks its renderer for at most `MAX_TILE_PX` (0.5 M)
@@ -24,7 +25,7 @@ deployed.
 | ![Hovering a tile](docs/screenshots/wall-hover.jpg) | ![The Play drawer](docs/screenshots/play-drawer.jpg) |
 | ![An opened VM](docs/screenshots/tile-opened.jpg) | ![A viewer's own GPU](docs/screenshots/own-gpu.jpg) |
 | ![The borrowed tile, as another viewer sees it](docs/screenshots/own-gpu-borrowed-tile.jpg) | ![A failed VM and a reclaimed host](docs/screenshots/failure-failed-and-reclaimed.jpg) |
-| ![The coordinator offline, the picture still live](docs/screenshots/failure-offline.jpg) | ![How it's isolated](docs/screenshots/isolation.jpg) |
+| ![The coordinator offline, the picture still live](docs/screenshots/failure-offline.jpg) | ![What is on the page, and how it's isolated](docs/screenshots/about.jpg) |
 | ![Asleep: the recording over the poster](docs/screenshots/asleep.jpg) | ![Waking, mid-way](docs/screenshots/waking.jpg) |
 
 <img src="docs/screenshots/phone.jpg" alt="The wall on a phone" width="260">
@@ -45,6 +46,8 @@ app/       Next.js (App Router). Draws view models and sends actions:
            _wall/Turnstile.tsx      the check before a viewer's first action
            _wall/Phones.tsx         phones mode (?mode=phones): the phones' own image, bezels, an opened phone
            _wall/Potato.tsx         potato mode (?mode=potato): the ring of player VMs, the ladder, drops
+           _wall/Pages.tsx          pages mode (?mode=pages): a tile per page per side, the centre, the overlay
+           _wall/pages-client.ts    pages mode's frame socket to the renders host, and the tiles' images
            _wall/frames.worker.ts   frame sockets, WebCodecs decoders, one OffscreenCanvas
            _wall/wall-client.ts     the coordinator socket and the store
            wall.css                 the surface's own stylesheet (no component library)
@@ -73,7 +76,8 @@ FLEET_WEB_PORT=<block+0>
 FLEET_MOCK_COORD_PORT=<block+1>
 FLEET_MOCK_RENDER_PORT=<block+2>
 FLEET_MOCK_MINECRAFT_PORT=<block+3>  # the mock Minecraft servers' view sockets, with FLEET_MOCK_MINECRAFT
-FLEET_TEST_BASE_PORT=<block+10>      # tests use it and the next three
+FLEET_MOCK_RENDERS_PORT=<block+4>    # the mock renders host's frame socket and images, with FLEET_MOCK_RENDERS
+FLEET_TEST_BASE_PORT=<block+10>      # tests use it and the next four
 FLEET_MEASURE_BASE_PORT=<block+15>   # measure.ts uses it and the next two
 ```
 
@@ -82,11 +86,12 @@ pnpm install
 pnpm dev:mock         # the page on the mock fleet, next dev
 pnpm build && pnpm start:mock    # the same with a production build
 pnpm lint && pnpm typecheck && pnpm test     # 141 unit tests (vitest)
-pnpm build && pnpm test:e2e                  # the wall's browser tests, then phones mode's and potato mode's (Playwright)
+pnpm build && pnpm test:e2e                  # the wall's browser tests, then each mode's suite (Playwright)
 pnpm build && pnpm exec playwright test -c playwright.phones.config.ts   # phones mode only, against a mock with four phones
 pnpm build && pnpm exec playwright test -c playwright.windows.config.ts  # windows mode only, against a mock with four sandboxes, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.minecraft.config.ts  # minecraft mode only, against a mock with four servers, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.potato.config.ts   # potato mode only, against a mock host with eight players
+pnpm build && pnpm exec playwright test -c playwright.pages.config.ts    # pages mode only, against a mock renders host, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.topbar.config.ts   # every mode's top bar on 390, 360, 1280 and 1728 px screens: each control inside the viewport, 44 px tall on touch
 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm test:e2e   # also rewrites the pictures
 pnpm build && pnpm measure [16 50 100]       # decode and draw cost
@@ -126,10 +131,10 @@ drawn from its own stream (16:9 tiles in the number of columns that makes them l
 the room under the header), labelled with its slot and "Desktop in X.XX s" (click to first desktop
 frame). A tile whose stream has not drawn says it is connecting, or that it cannot reach the
 desktop over the viewer's address family and when it tries again (a frame socket that has not
-opened in 5 s is closed and tried again). The header gives the sandboxes up, the median and
-slowest time to desktop, the last "Reset all", the image's edition, build and age, its warning,
-refusal and gold snapshot state, and, once on the page, "Windows Server 2025 evaluation, for
-demonstration only". Clicking a tile resets that sandbox (`windows_reset`) and it shows a running
+opened in 5 s is closed and tried again). A line under the row gives the sandboxes up, the median
+and slowest time to desktop, and the last "Reset all" once there was one. The caption at the
+bottom gives, once on the page, "Windows Server 2025 evaluation, for demonstration only", with the
+image's edition, build and age, its warning, refusal and gold snapshot state. Clicking a tile resets that sandbox (`windows_reset`) and it shows a running
 timer until its desktop is back; "Reset all" resets every sandbox. "Take over" borrows one
 (`claim_windows`) and opens a panel of the fixed actions its host lists, plus Reset and Give back.
 There is no free input: nothing typed or pointed at reaches Windows. The mock has none unless
@@ -148,9 +153,11 @@ no asset of the game), each player a block figure with its name, from a camera t
 the world. Without WebGL2 it draws the map from above on the tile's own canvas and says so. A
 tile is labelled with
 its slot, the ticks per second its server reports, "Up in X.XX s" (click to first chunk) and, for
-a copy, "Forked from mc-N in X.XX s", with Reset, Fork and Take over. The header gives the
-servers up, the server's name and version, the median and slowest restore, the last fork with
-its snapshot and restore times, the last reset all, and the address Java Edition players join.
+a copy, "Forked from mc-N in X.XX s"; Reset, Fork and Take over are over the picture's lower edge
+under a pointer or the keyboard's focus, and always on a touch screen. A line under the row gives
+the servers up and the median and slowest restore, and for 15 s the last fork or reset of all.
+"Join", in the row, has the version Java Edition players need, a server's address to copy, and the
+server software.
 Take over borrows one (`claim_minecraft`); W A S D, the arrow keys or a drag, space, shift, E and
 Q then drive its first bot over the tile's socket (on-screen buttons on a touch screen), and the
 panel shows the time from a key to the first change it made. Escape or Give back returns it. The
@@ -159,7 +166,8 @@ view sockets (`<block+3>` in `.env.ports`); the other `FLEET_MOCK_MINECRAFT_*` k
 at the top of `mock/main.ts`. With more than 16 servers the snapshot lists the first 16 as tiles
 and names every server in `minecraft.field`, and the page draws the field: every server a cell,
 six of them in 3D tiles. `POST /mock/minecraft {"servers": 512, "per_host": 512}` runs that many
-in place of the ones there, and `{"status_off": true}` stops the hosts' status rows.
+in place of the ones there, `{"status_off": true}` stops the hosts' status rows, and `{"failed": [5]}` has them say
+server 5 failed.
 
 `/?mode=potato` shows the hot potato game (PROTOCOL.md, "Potato mode"): a ring of CPU-only
 player VMs, each drawn in its colour, bright while awake, dim while asleep and with a bar while it
@@ -168,6 +176,24 @@ sleep and wake; the ladder of ring sizes with each size's record and what broke 
 and the Faster and Restart buttons. The mock runs no game unless `FLEET_MOCK_POTATO_PLAYERS=<n>`
 is set; its sleep and wake times and starting pace are the other `FLEET_MOCK_POTATO_*` knobs at
 the top of `mock/main.ts`, and `POST /mock/potato {"size": n}` starts it over at a size.
+
+`/?mode=pages` shows "One VM per page" (PROTOCOL.md, "Pages mode"; docs/fleet/ARCHITECTURE.md,
+"Pages mode", "The page"): one tile per page per side, fcvm on the left and Kitesurf on the right,
+each with the page's latest screenshot, the meter, the count and a strip of one mark per render;
+the centre's figures from the host's report; a text and a transform viewers put on every page;
+each half's Setup list; and under the wall the recorded campaign's table
+(`core/renders-reference.gen.ts`). The roster, the frame socket's names (`state.renders.frame_url`
+and `frame_url_v4`), `draining` and the last report come from `/live`; the page connects to the host's frame socket by its IPv6 name, then its IPv4 one,
+and fetches a tile's image only when its hash changes, at most once a second a tile (every 3 s on
+a phone, which also asks the host for a render a tile every 2 s instead of every 0.5 s). Every
+word is in `core/pages-text.ts`, the owner's text for the mode, and the suite checks every word on
+the page against it. The mock has no renders host unless `FLEET_MOCK_RENDERS=1` is set, with
+`FLEET_MOCK_RENDERS_PORT` for its frame socket (`<block+4>`); the other `FLEET_MOCK_RENDERS_*`
+knobs are at the top of `mock/main.ts`. `POST /mock/renders` sets faults: `{"ipv6_down": true}`,
+`{"down": true}` (neither name answers), `{"draining": true}` (`state.renders.draining`; the host
+goes on serving), `{"absent": true}` (no host of the
+mode), `{"stopped": "fcvm/<page>"}`, `{"unsupported": "<page>"}`, `{"shots_fail": "<side>/<page>"}`,
+`{"shots_slow_ms": n}`, `{"hang": true}` (every handshake held unanswered), and `{"reset": true}`.
 
 ## Production
 
@@ -290,11 +316,19 @@ so and when to try again.
 a Turnstile check (in the Play drawer, or beside the button pressed), then goes. The
 script loads only then.
 
-**A hidden tab.** After `HIDDEN_PAUSE_MS` (5 minutes, `core/store.ts`) hidden, judged
+**A hidden tab.** After `HIDDEN_PAUSE_MS` (45 s, `core/store.ts`) hidden, judged
 from the visibilitychange time so a throttled timer still decides right, the page closes
 every frame stream and stops decoding; the coordinator socket stays. Shown again, the
 last picture stays up while the streams reopen, and the live image fades in over it once
-every region has a frame at one t (the mode switch's rule, with its 4 s limit).
+every region has a frame at one t (the mode switch's rule, with its 4 s limit). The
+coordinator gives a hidden tab's place for live video to the next viewer after 60 s, and the
+tab takes one again when it is shown.
+
+**No live video.** Phones, Windows and Minecraft have no broadcast to fall back on. A page
+there without a place for live video (`fleet/PROTOCOL.md`, `admission`) shows one card over
+the dark stage: why, and either "Watch here instead", which moves the live video from another
+tab of the same browser (the tabs share a random id in IndexedDB), or that it starts by
+itself once there is room.
 
 **Accessibility.** Text is 14 px or larger at 4.5:1 or better against what is behind it
 (a test reads every visible text element), controls are at least 44 px, a Pause button

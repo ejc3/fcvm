@@ -113,7 +113,7 @@ fn test_port_forward_bridged() -> Result<()> {
     let mut direct_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args(["-s", "--max-time", "2", &format!("http://{}:80", guest_ip)])
             .output()
             .context("curl to guest")?;
@@ -146,7 +146,7 @@ fn test_port_forward_bridged() -> Result<()> {
     let mut forward_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args([
                 "-s",
                 "--max-time",
@@ -216,6 +216,9 @@ fn test_port_forward_rootless() -> Result<()> {
         &vm_name,
         "--network",
         "rootless",
+        // The kernel's connection table is smallest in a small guest: 2,048 entries here.
+        "--mem",
+        "256",
         "--publish",
         &publish_arg,
         "--publish",
@@ -283,7 +286,7 @@ fn test_port_forward_rootless() -> Result<()> {
         "Testing access via loopback IP {}:{}...",
         loopback_ip, host_port
     );
-    let output = Command::new("curl")
+    let output = common::direct_curl()
         .args([
             "-s",
             "--max-time",
@@ -307,7 +310,7 @@ fn test_port_forward_rootless() -> Result<()> {
         println!("Loopback access: FAIL");
     }
 
-    let ipv6 = Command::new("curl")
+    let ipv6 = common::direct_curl()
         .args([
             "-s",
             "--max-time",
@@ -322,6 +325,35 @@ fn test_port_forward_rootless() -> Result<()> {
         .context("curl to ::1")?;
     let ipv6_answer = String::from_utf8_lossy(&ipv6.stdout).to_string();
     println!("::1 access: {ipv6_answer}");
+
+    // More short connections than that table held. Each stays in it for two minutes after it
+    // closed, and a full table drops the first packet of every new connection.
+    let requested = std::time::Instant::now();
+    let mut answered = 0;
+    while answered < 2500 && requested.elapsed() < Duration::from_secs(60) {
+        let mut stream = std::net::TcpStream::connect((loopback_ip.as_str(), host_port))
+            .context("connecting to the published port")?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        std::io::Write::write_all(
+            &mut stream,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        let mut answer = String::new();
+        if std::io::Read::read_to_string(&mut stream, &mut answer).is_ok() && !answer.is_empty() {
+            answered += 1;
+        }
+    }
+    let table = Command::new(&fcvm_path)
+        .args(["exec", "--pid", &fcvm_pid.to_string(), "--vm", "--"])
+        .args(["cat", "/proc/sys/net/netfilter/nf_conntrack_count"])
+        .arg("/proc/net/stat/nf_conntrack")
+        .output()
+        .context("reading the guest's connection table")?;
+    let table = String::from_utf8_lossy(&table.stdout).to_string();
+    println!(
+        "{answered} connections in {:?}; the guest's table:\n{table}",
+        requested.elapsed()
+    );
 
     // Cleanup
     println!("Cleaning up...");
@@ -341,6 +373,29 @@ fn test_port_forward_rootless() -> Result<()> {
         ipv6_answer.starts_with("200"),
         "a mapping on the host's ::1 answers {ipv6_answer:?}"
     );
+
+    let tracked: u32 = table.lines().next().unwrap_or("").trim().parse()?;
+    assert!(
+        answered == 2500 && tracked > 2048,
+        "{answered} connections answered, {tracked} tracked"
+    );
+    // One line of hexadecimal counters per CPU under a line of their names.
+    let names: Vec<&str> = table
+        .lines()
+        .nth(1)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    let drop = names
+        .iter()
+        .position(|n| *n == "drop")
+        .context("no drop counter")?;
+    let mut dropped = 0;
+    for cpu in table.lines().skip(2) {
+        let value = cpu.split_whitespace().nth(drop).context("a short line")?;
+        dropped += u64::from_str_radix(value, 16)?;
+    }
+    assert_eq!(dropped, 0, "the guest dropped new connections");
 
     println!("test_port_forward_rootless PASSED");
     Ok(())
@@ -443,7 +498,7 @@ fn test_port_forward_routed() -> Result<()> {
     let mut loopback_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args([
                 "-s",
                 "--max-time",
@@ -477,7 +532,7 @@ fn test_port_forward_routed() -> Result<()> {
     let mut addressed_works = false;
     let retry_start = std::time::Instant::now();
     while retry_start.elapsed() < Duration::from_secs(30) {
-        let output = Command::new("curl")
+        let output = common::direct_curl()
             .args([
                 "-s",
                 "--max-time",
@@ -497,7 +552,7 @@ fn test_port_forward_routed() -> Result<()> {
 
     // Test: nothing listens for that mapping on the VM's loopback IP. curl exits 7
     // when the connection is refused.
-    let stray = Command::new("curl")
+    let stray = common::direct_curl()
         .args([
             "-s",
             "--max-time",

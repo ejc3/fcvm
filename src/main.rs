@@ -96,11 +96,7 @@ fn main() -> Result<()> {
     // Parsed before the runtime exists, because the command decides the runtime's size.
     let cli = cli::Cli::parse();
 
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if let Some(workers) = fcvm::cli::runtime_workers(&cli.cmd) {
-        runtime.worker_threads(workers);
-    }
-    runtime.enable_all().build()?.block_on(run(cli))
+    fcvm::cli::build_runtime(&cli.cmd)?.block_on(run(cli))
 }
 
 async fn run(cli: cli::Cli) -> Result<()> {
@@ -117,14 +113,21 @@ async fn run(cli: cli::Cli) -> Result<()> {
         Commands::Setup(_) => {
             // Setup handles its own path initialization after loading config
         }
+        // It runs the fcvm beside it, and reads and writes the same folders as that one.
+        Commands::Fleet(cli::FleetArgs {
+            cmd: cli::FleetCommand::Agent(_),
+        }) => paths::init_from_config()?,
         Commands::Completions(_)
         | Commands::Fleet(_)
         | Commands::Gpu(_)
+        | Commands::Snapshot(cli::SnapshotArgs {
+            cmd: cli::SnapshotCommands::Check(_),
+        })
         | Commands::Vm(cli::VmArgs {
             cmd: cli::VmCommands::NsHelper(_),
         }) => {
-            // Shell completions, the fleet control plane, the GPU pool commands and the
-            // raw VM's namespace helper don't need config
+            // Shell completions, the rest of the fleet, the GPU pool commands, the check of a
+            // snapshot's config and the raw VM's namespace helper don't need config
             paths::init_with_defaults();
         }
         _ => {

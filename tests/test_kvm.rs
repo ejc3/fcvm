@@ -538,16 +538,7 @@ fn host_stall_state(outer_pid: u32) -> String {
     let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
     let mut out = format!("   host loadavg: {}", read("/proc/loadavg".into()));
     let mut pids = vec![outer_pid];
-    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{outer_pid}/task")) {
-        for task in tasks.flatten() {
-            let children = read(task.path().join("children").display().to_string());
-            pids.extend(
-                children
-                    .split_whitespace()
-                    .filter_map(|p| p.parse::<u32>().ok()),
-            );
-        }
-    }
+    pids.extend(common::children_of(outer_pid));
     for pid in pids {
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
             continue;

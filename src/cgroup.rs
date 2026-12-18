@@ -86,6 +86,15 @@
 //! is removed by a sweep of the parent: the scopes whose owner, the (pid, start time) in
 //! the name, is gone.
 //!
+//! What a removed scope leaves is the kernel's (#2572). Pages charged to it that outlive its
+//! processes (fcvm's log, store files it wrote, a memory file its VMM wrote) are moved to the
+//! parent when it is removed on Linux 7.1 and later, fcvm's host kernel among them. The cgroup
+//! is freed once its writeback is clean and a later removal of a memory cgroup hands its
+//! inodes on, so the dying ones are the starts of about the last writeback interval. An older
+//! kernel keeps the cgroup, dying, until the last such page is freed, so there every start
+//! adds one, and the kernel's per-cgroup work grows with them.
+//! `test_removed_scopes_leave_no_dying_memory_cgroup` checks the host.
+//!
 //! A start sweeps only when a sweep is due ([`sweep_if_due`]): at most once per interval
 //! and parent, from the start that has the turn (`crate::sweep`, the mechanism the owner
 //! records and the routed address leases share). A sweep in every start listed every scope
@@ -778,6 +787,7 @@ pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
             | SnapshotCommands::Ls
             | SnapshotCommands::Export(_)
             | SnapshotCommands::Import(_)
+            | SnapshotCommands::Check(_)
             | SnapshotCommands::SourceGuard(_) => None,
         },
         Commands::Vm(args) => match &args.cmd {

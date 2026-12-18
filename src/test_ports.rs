@@ -161,22 +161,45 @@ pub fn reserved_ports_in_a_row(count: u16) -> (Held, SocketAddrV4) {
 /// address, so a test cannot have a private one.
 ///
 /// The port is below the range the kernel assigns from, so no socket that asks for port 0
-/// gets it, on any address. It is the offset of a guarded port in that range, so two
-/// holders never have the same one. What is left is a socket that binds this number by
-/// name on `::1` or `[::]` in the host's network namespace, which no test in the tree does.
+/// gets it, on any address. `Held` keeps the number bound on [`GUARD_IP`], TCP and UDP, so
+/// two holders never have the same one, and a number some socket already holds on that
+/// address or the wildcard one is passed over. What is left is a socket that binds this
+/// number by name on `::1` or `[::]` in the host's network namespace, which no test in the
+/// tree does.
 pub fn reserved_ipv6_loopback_port() -> (Held, u16) {
     let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .expect("reading ip_local_port_range");
-    let mut bounds = range.split_whitespace().map(|n| n.parse::<u16>().unwrap());
-    let (low, high) = (bounds.next().unwrap(), bounds.next().unwrap());
+    reserved_ipv6_loopback_port_for(&range)
+}
+
+/// [`reserved_ipv6_loopback_port`] for a host whose `ip_local_port_range` reads `range`.
+/// Only the range's first port matters: the ports below it are never assigned, however
+/// wide the range is (32768 to 65535 on CentOS Stream 10, wider than the 31744 ports
+/// below it).
+pub fn reserved_ipv6_loopback_port_for(range: &str) -> (Held, u16) {
+    let low: u16 = range
+        .split_whitespace()
+        .next()
+        .and_then(|low| low.parse().ok())
+        .unwrap_or_else(|| panic!("ip_local_port_range reads {range:?}"));
     assert!(
-        high - low < low - 1024,
-        "the assigned range {low}-{high} is wider than the ports below it"
+        low > 1024,
+        "the kernel assigns ports from {low}, so none from 1024 up is outside its range"
     );
-    let (held, port) = guarded_ports(1);
-    assert!(
-        (low..=high).contains(&port),
-        "{port} is outside {low}-{high}"
-    );
-    (held, 1024 + (port - low))
+    let below = u32::from(low - 1024);
+    // Processes start at different numbers, so they seldom try the same ones.
+    let first = std::process::id() % below;
+    'next: for step in 0..below {
+        let port = 1024 + ((first + step) % below) as u16;
+        let mut held = Vec::new();
+        for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
+            match bound_socket(kind, GUARD_IP, port) {
+                Ok((socket, _)) => held.push(socket),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue 'next,
+                Err(err) => panic!("bind {GUARD_IP}:{port}: {err}"),
+            }
+        }
+        return (held, port);
+    }
+    panic!("every port in 1024..{low} is bound on {GUARD_IP} or the wildcard address");
 }

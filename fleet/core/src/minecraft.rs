@@ -38,7 +38,7 @@ pub struct MinecraftStatus {
     pub mem_used_mib: Option<u64>,
 }
 
-/// One server's status row: its phase (0 not reported, 1 restoring, 2 forking, 3 running,
+/// One server's status row: its phase (0 nothing yet, 1 restoring, 2 forking, 3 running,
 /// 4 failed), ticks per second times ten (255: none), players (255: none), a zero, then two
 /// little-endian 16-bit numbers: seconds since this launch's first chunk and the launch's
 /// milliseconds to that chunk (65535: none; larger values are held at 65534).

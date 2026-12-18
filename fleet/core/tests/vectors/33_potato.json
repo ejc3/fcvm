@@ -818,7 +818,8 @@
         }
       },
       "round": null,
-      "size": 2
+      "size": 2,
+      "snapshot": null
     },
     "races": [],
     "relaunch_all": null,

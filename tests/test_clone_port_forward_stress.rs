@@ -274,7 +274,7 @@ async fn test_clone_port_forward_stress_rootless() -> Result<()> {
                     );
 
                     // 1. Verbose curl to see exact failure point
-                    if let Ok(out) = tokio::process::Command::new("curl")
+                    if let Ok(out) = tokio::process::Command::from(common::direct_curl())
                         .args([
                             "-v",
                             "--max-time",
@@ -351,6 +351,8 @@ async fn test_clone_port_forward_stress_rootless() -> Result<()> {
                                 &hpid_str,
                                 "--net",
                                 "curl",
+                                "--noproxy",
+                                "*",
                                 "-sS",
                                 "--max-time",
                                 "2",
@@ -594,6 +596,8 @@ async fn test_clone_port_forward_stress_rootless() -> Result<()> {
                                 &hpid_str,
                                 "--net",
                                 "curl",
+                                "--noproxy",
+                                "*",
                                 "-sS",
                                 "--max-time",
                                 "2",

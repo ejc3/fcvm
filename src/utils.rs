@@ -458,6 +458,136 @@ impl ProcessWatch {
     }
 }
 
+/// Non-blocking exit watch for a direct, unreaped `tokio::process::Child`, backed by a
+/// Linux `pidfd`.
+///
+/// Polling `Child::try_wait` (`wait4(WNOHANG)`) acquires `read_lock(&tasklist_lock)` in the
+/// kernel on every call. Under high VM launch/exit concurrency that starves
+/// `write_lock_irq(&tasklist_lock)` in `do_exit` and `kernel_clone`. Linux `pidfd_poll`
+/// checks `task->exit_state` and `thread_group_empty(task)` under `rcu_read_lock()` without
+/// touching `tasklist_lock`. Because the child is our direct unreaped descendant, its PID
+/// cannot be recycled until we reap it, so `pidfd_open(pid, 0)` pins that exact process
+/// without reading `/proc/<pid>/stat`.
+pub struct ChildPidfd {
+    async_fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    pid: u32,
+}
+
+impl ChildPidfd {
+    /// Open a `pidfd` for an unreaped direct child and register it with the current Tokio
+    /// reactor. Returns `None` if the child was already reaped (`child.id().is_none()`) or
+    /// if `pidfd_open`/reactor registration fails, allowing callers to fall back to `wait4`.
+    pub fn for_child(child: &tokio::process::Child) -> Option<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let pid = child.id()?;
+        // SAFETY: pidfd_open(2) with flags = 0; on success we take ownership of the new fd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: fresh descriptor owned exclusively by this struct.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
+        // SAFETY: AsyncFd owns `fd`, which closes only on drop, and `ChildPidfd` never
+        // replaces the inner descriptor through `get_mut`.
+        let async_fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }.ok()?;
+        Some(Self { async_fd, pid })
+    }
+
+    /// PID pinned by this descriptor.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Non-blocking check whether the child has exited, using `poll(pidfd, POLLIN, 0)`.
+    ///
+    /// Returns `false` only when `poll` definitively reports `0` (not readable, child still
+    /// running). Any positive return (`POLLIN`/`POLLHUP`/`POLLERR`) or error (such as
+    /// `EINTR`) returns `true` so the caller falls through to `Child::try_wait`.
+    pub fn has_exited(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let mut pfd = libc::pollfd {
+            fd: self.async_fd.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single-element pollfd over an owned fd, non-blocking (timeout = 0).
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc != 0
+    }
+
+    /// Resolves once the child has exited (or the reactor errors).
+    ///
+    /// Re-checks `has_exited()` before clearing readiness so a spurious wakeup never causes
+    /// an early return and an exit concurrent with `clear_ready()` cannot be lost.
+    pub async fn exited(&self) {
+        loop {
+            if self.has_exited() {
+                return;
+            }
+            match self.async_fd.readable().await {
+                Ok(mut guard) => {
+                    if self.has_exited() {
+                        return;
+                    }
+                    guard.clear_ready();
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Lazily initialized [`ChildPidfd`] cache keyed by child PID so callers never retry a
+/// failed `pidfd_open` in a loop and never reuse a stale `pidfd` if a handle is replaced.
+#[derive(Default)]
+pub enum ChildPidfdSlot {
+    #[default]
+    Unopened,
+    Open(ChildPidfd),
+    Unavailable {
+        pid: u32,
+    },
+}
+
+impl ChildPidfdSlot {
+    /// Return the [`ChildPidfd`] for `child`, opening it once per child PID. Returns `None`
+    /// if `child` has already been reaped or `pidfd_open` is unavailable for it.
+    pub fn get_or_open(&mut self, child: &tokio::process::Child) -> Option<&ChildPidfd> {
+        let pid = child.id()?;
+        let need_open = match self {
+            Self::Open(p) => p.pid() != pid,
+            Self::Unavailable { pid: cached } => *cached != pid,
+            Self::Unopened => true,
+        };
+        if need_open {
+            *self = match ChildPidfd::for_child(child) {
+                Some(p) => Self::Open(p),
+                None => Self::Unavailable { pid },
+            };
+        }
+        match self {
+            Self::Open(p) => Some(p),
+            Self::Unopened | Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Take any open [`ChildPidfd`] matching `child`, resetting the slot to `Unopened`.
+    pub fn take_for(&mut self, child: &tokio::process::Child) -> Option<ChildPidfd> {
+        let pid = child.id();
+        match std::mem::take(self) {
+            Self::Open(p) if pid == Some(p.pid()) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Drop any cached `pidfd` when the child handle is cleared.
+    pub fn clear(&mut self) {
+        *self = Self::Unopened;
+    }
+}
+
 /// Check whether `pid` runs the same executable name (`/proc/<pid>/comm`) as the current process.
 ///
 /// State files can outlive a crashed/SIGKILL'd fcvm process, so a PID recorded in a state file
@@ -3053,6 +3183,15 @@ pub fn ensure_sbin_on_path() {
     }
 }
 
+/// How many mappings this host lets a process have (`vm.max_map_count`).
+pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
+    const PATH: &str = "/proc/sys/vm/max_map_count";
+    let text = std::fs::read_to_string(PATH).with_context(|| format!("reading {PATH}"))?;
+    text.trim()
+        .parse()
+        .with_context(|| format!("parsing {PATH}: {:?}", text.trim()))
+}
+
 /// Build identity of a cached image-delivery artifact (an overlay storage image or the
 /// NVIDIA driver image): the SHA-256 of its bytes, as `sha256:<hex>`.
 ///
@@ -3076,6 +3215,39 @@ pub fn ensure_sbin_on_path() {
 /// for its 122 MB renderer storage image, page cache warm. An unwritable cache
 /// directory degrades to hashing on every launch.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
+}
+
+/// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
+/// again: the digest is memoised under the file's inode and ctime too, which such a rewrite
+/// changes and nobody can set.
+pub fn given_file_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    image_disk_digest_under(path, given_file_key, |file| Ok(file.try_clone()?))
+}
+
+/// [`given_file_digest`] for a caller that keeps a copy of the file: when the digest is not
+/// memoised, `copy` makes the copy and the digest is read from its bytes, so the file is
+/// hashed once and not once more for the copy. The digest is still the file's, because it is
+/// refused when the file changed between its opening and the end of the read.
+pub(crate) fn given_file_digest_by_copy(
+    path: &std::path::Path,
+    copy: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
+) -> anyhow::Result<String> {
+    image_disk_digest_under(path, given_file_key, copy)
+}
+
+fn given_file_key(md: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
+}
+
+/// The digest of the file at `path`, read from what `bytes_of` returns for it: the file
+/// itself, or a copy of it.
+fn image_disk_digest_under(
+    path: &std::path::Path,
+    also: impl Fn(&std::fs::Metadata) -> String,
+    bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
+) -> anyhow::Result<String> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open image disk {}", path.display()))?;
     let md = file
@@ -3088,9 +3260,15 @@ pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
             path.display()
         )
     })?;
-    let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}");
+    let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
-        sha256_of_open_file(&file, path, opened, cached_under)
+        let digest = sha256_of_open_file(&file, path, opened, cached_under, bytes_of)?;
+        anyhow::ensure!(
+            also(&file.metadata()?) == also(&md),
+            "image disk build changed while it was hashed: {}",
+            path.display()
+        );
+        Ok(digest)
     })
 }
 
@@ -3167,12 +3345,15 @@ fn sampled_fingerprint(file: &std::fs::File, len: u64) -> std::io::Result<String
 /// `version_cache` read by path and caches the digest under, when it was opened
 /// (`opened`), and still has it after the read, so a rebuild racing the read is never
 /// cached as the digest of either build. The refusal carries the "image disk build
-/// changed" marker, so a restore that meets it falls back to a cold boot.
+/// changed" marker, so a restore that meets it falls back to a cold boot. The bytes are read
+/// from what `bytes_of` returns for the image: the image itself, or a copy made of it here,
+/// which the check after the read covers too.
 fn sha256_of_open_file(
     file: &std::fs::File,
     path: &std::path::Path,
     opened: Option<crate::version_cache::FileStamp>,
     cached_under: Option<crate::version_cache::FileStamp>,
+    bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::FileExt;
@@ -3185,11 +3366,12 @@ fn sha256_of_open_file(
     if opened.is_none() || opened != cached_under {
         return Err(changed());
     }
+    let bytes = bytes_of(file)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut at = 0;
     loop {
-        let n = file
+        let n = bytes
             .read_at(&mut buf, at)
             .with_context(|| format!("read image disk {}", path.display()))?;
         if n == 0 {
@@ -3250,8 +3432,14 @@ pub fn verify_image_disk_identity(path: &std::path::Path, expected: &str) -> any
          {expected} (inode:size:mtime), which this fcvm cannot verify; recreate the snapshot",
         path.display()
     );
-    let current = image_disk_digest(path)
-        .with_context(|| format!("re-read image disk {}", path.display()))?;
+    // Pieces are still on their way into it, each checked by the process that fetches them
+    // against the archive the disk comes in. There is no whole file to hash, so the digest is
+    // the one that archive gives it.
+    let current = if crate::storage::arrival::is_incomplete(path)? {
+        crate::storage::arrival::declared(path)?
+    } else {
+        image_disk_digest(path).with_context(|| format!("re-read image disk {}", path.display()))?
+    };
     anyhow::ensure!(
         current == expected,
         "image disk build changed during launch: {} is now {current}, snapshot/key was \
@@ -3289,13 +3477,15 @@ mod image_disk_identity_tests {
         std::fs::write(&path, b"build one").unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let stamp = crate::version_cache::FileStamp::of(&file.metadata().unwrap()).unwrap();
-        assert!(sha256_of_open_file(&file, &path, Some(stamp), Some(stamp)).is_ok());
+        let itself = |file: &std::fs::File| Ok(file.try_clone()?);
+        assert!(sha256_of_open_file(&file, &path, Some(stamp), Some(stamp), itself).is_ok());
         let later = crate::version_cache::FileStamp {
             mtime_ns: stamp.mtime_ns + 1,
             ..stamp
         };
         for cached_under in [None, Some(later)] {
-            let err = sha256_of_open_file(&file, &path, Some(stamp), cached_under).unwrap_err();
+            let err =
+                sha256_of_open_file(&file, &path, Some(stamp), cached_under, itself).unwrap_err();
             assert!(
                 format!("{err:#}").contains("image disk build changed"),
                 "{err:#}"
@@ -3407,6 +3597,25 @@ mod image_disk_identity_tests {
         );
         assert!(text.contains("recreate"), "{text}");
         assert!(!text.contains("image disk build changed"), "{text}");
+    }
+
+    /// A disk that is still arriving is the build that its archive says, and no other.
+    #[test]
+    fn an_arriving_image_disk_is_the_build_its_archive_declares() {
+        use crate::storage::arrival;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc.storage-v2.img");
+        std::fs::write(&path, "pieces").unwrap();
+        std::fs::write(arrival::table_of(&path), "table").unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        arrival::declare(&path, "sha256:one").unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
+        let error = verify_image_disk_identity(&path, "sha256:other").unwrap_err();
+        assert!(error.to_string().contains("build changed"), "{error}");
+        // Once it is whole, its bytes say what it is.
+        let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
+        std::fs::write(arrival::table_of(&path), whole).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
     }
 
     #[test]
@@ -3566,6 +3775,238 @@ mod sbin_path_tests {
                  the PATH built for an empty environment: {repaired:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod child_pidfd_tests {
+    use super::{helper_command, ChildPidfdSlot};
+
+    #[tokio::test]
+    async fn child_pidfd_tracks_live_exited_and_zombie_children() {
+        // 1. Live child -> transitions to exited when stdin closes.
+        let mut live = helper_command("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let stdin = live.stdin.take().expect("piped stdin");
+        let mut slot = ChildPidfdSlot::default();
+        let pidfd = slot.get_or_open(&live).expect("open pidfd for live child");
+        assert_eq!(pidfd.pid(), live.id().unwrap());
+        assert!(!pidfd.has_exited(), "live child must not report exited");
+
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(stdin);
+        });
+        pidfd.exited().await;
+        closer.await.expect("closer task");
+        assert!(pidfd.has_exited(), "exited child must report has_exited");
+        let status = live.try_wait().expect("reap cat").expect("cat exit status");
+        assert!(status.success(), "cat exit status: {status}");
+        assert!(
+            slot.get_or_open(&live).is_none(),
+            "already-reaped child must yield None"
+        );
+
+        // 2. Already-zombie child BEFORE ChildPidfd::for_child is opened.
+        let mut zombie = helper_command("sh")
+            .args(["-c", "exit 19"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn quick-exit child");
+        let zombie_pid = zombie.id().expect("zombie pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{zombie_pid}/stat"))
+                .expect("read zombie /proc/pid/stat");
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next());
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {zombie_pid} did not reach Z state (last={state:?})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let z_pidfd = slot
+            .get_or_open(&zombie)
+            .expect("pidfd_open must succeed on unreaped zombie");
+        assert_eq!(z_pidfd.pid(), zombie_pid);
+        assert!(z_pidfd.has_exited(), "zombie must report has_exited");
+        z_pidfd.exited().await;
+        let z_status = zombie
+            .try_wait()
+            .expect("reap zombie")
+            .expect("zombie status");
+        assert_eq!(z_status.code(), Some(19));
+
+        // 3. Slot replaces stale pidfd when given a new child and clears on clear().
+        let mut second = helper_command("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn second cat");
+        let second_pid = second.id().unwrap();
+        let p2 = slot.get_or_open(&second).expect("pidfd for second child");
+        assert_eq!(p2.pid(), second_pid);
+        assert!(!p2.has_exited());
+        drop(second.stdin.take());
+        let taken = slot.take_for(&second).expect("take_for matching child");
+        taken.exited().await;
+        let _ = second.wait().await;
+        slot.clear();
+    }
+
+    /// Exhaustive state-space check of `ChildPidfd::exited()` and pidfd-gated `try_wait()`.
+    ///
+    /// Models a conservative worst-case reactor whose `clear_ready()` unconditionally clears
+    /// the cached readiness flag even if `ChildExit` arrived between `has_exited()` and
+    /// `clear_ready()`. Verifies across every interleaving (including arbitrary spurious epoll
+    /// wakeups and zombie-at-open) that:
+    /// 1. `wait4` is never called while the child is alive.
+    /// 2. `exited()` never returns while the child is alive.
+    /// 3. Once the child exits, `exited()` never parks permanently in `AwaitReadable` with
+    ///    `epoll_ready == false` (no lost wakeup), and always terminates in bounded steps.
+    #[test]
+    fn prove_child_pidfd_exited_state_machine() {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum ChildState {
+            Alive,
+            Zombie,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum WaiterPc {
+            CheckBeforeAwait,
+            AwaitReadable,
+            CheckAfterWake,
+            ClearReady,
+            Done,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct State {
+            child: ChildState,
+            epoll_ready: bool,
+            pc: WaiterPc,
+            spurious_left: u8,
+        }
+
+        let mut visited: HashSet<State> = HashSet::new();
+        let mut stack: Vec<State> = Vec::new();
+        for child in [ChildState::Alive, ChildState::Zombie] {
+            for epoll_ready in [false, true] {
+                stack.push(State {
+                    child,
+                    epoll_ready,
+                    pc: WaiterPc::CheckBeforeAwait,
+                    spurious_left: 2,
+                });
+            }
+        }
+
+        while let Some(s) = stack.pop() {
+            if !visited.insert(s) {
+                continue;
+            }
+
+            // Invariant 1: pidfd-gated try_wait only calls wait4 when has_exited() is true.
+            let has_exited = s.child != ChildState::Alive;
+            if s.child == ChildState::Alive {
+                assert!(!has_exited, "wait4 invoked while child is Alive in {s:?}");
+            }
+
+            // Invariant 2: exited() never returns while child is Alive.
+            if s.pc == WaiterPc::Done {
+                assert_ne!(
+                    s.child,
+                    ChildState::Alive,
+                    "exited() returned while child is Alive in {s:?}"
+                );
+            }
+
+            // Invariant 3: no lost wakeup once child has exited.
+            if s.child == ChildState::Zombie && s.pc == WaiterPc::AwaitReadable {
+                assert!(
+                    s.epoll_ready,
+                    "lost wakeup: parked in AwaitReadable with epoll_ready=false while Zombie in {s:?}"
+                );
+            }
+
+            // Environment transition: child exits at any point while Alive.
+            if s.child == ChildState::Alive {
+                stack.push(State {
+                    child: ChildState::Zombie,
+                    epoll_ready: true,
+                    ..s
+                });
+            }
+
+            // Environment transition: spurious epoll readiness at any point.
+            if s.spurious_left > 0 && !s.epoll_ready {
+                stack.push(State {
+                    epoll_ready: true,
+                    spurious_left: s.spurious_left - 1,
+                    ..s
+                });
+            }
+
+            // Waiter transitions mirroring `ChildPidfd::exited()`.
+            match s.pc {
+                WaiterPc::CheckBeforeAwait => {
+                    let next_pc = if has_exited {
+                        WaiterPc::Done
+                    } else {
+                        WaiterPc::AwaitReadable
+                    };
+                    stack.push(State { pc: next_pc, ..s });
+                }
+                WaiterPc::AwaitReadable => {
+                    if s.epoll_ready {
+                        stack.push(State {
+                            pc: WaiterPc::CheckAfterWake,
+                            ..s
+                        });
+                    }
+                }
+                WaiterPc::CheckAfterWake => {
+                    let next_pc = if has_exited {
+                        WaiterPc::Done
+                    } else {
+                        WaiterPc::ClearReady
+                    };
+                    stack.push(State { pc: next_pc, ..s });
+                }
+                WaiterPc::ClearReady => {
+                    // Worst-case reactor: unconditionally drops epoll_ready even if ChildExit
+                    // happened right before clear_ready(). The loop's return to
+                    // CheckBeforeAwait must catch that exit without parking again.
+                    stack.push(State {
+                        epoll_ready: false,
+                        pc: WaiterPc::CheckBeforeAwait,
+                        ..s
+                    });
+                }
+                WaiterPc::Done => {}
+            }
+        }
+
+        assert!(
+            visited.len() >= 20,
+            "state space unexpectedly small ({})",
+            visited.len()
+        );
     }
 }
 

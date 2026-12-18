@@ -206,7 +206,7 @@ const UNVERIFIABLE_FILESYSTEMS: &[(FsType, &str, &str)] = &[
 
 /// How a temp got the image's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CopyMethod {
+pub(crate) enum CopyMethod {
     /// FICLONE: the entry shares the source's extents until the source is rewritten.
     Reflink,
     /// pread/pwrite over the source's data runs, so holes stay holes.
@@ -1993,7 +1993,7 @@ impl StreamDigest {
 }
 
 /// Whether `bytes` are all zero, 16 at a time where it can.
-fn is_zero(bytes: &[u8]) -> bool {
+pub(super) fn is_zero(bytes: &[u8]) -> bool {
     let (words, rest) = bytes.as_chunks::<16>();
     words.iter().all(|word| u128::from_ne_bytes(*word) == 0) && rest.iter().all(|byte| *byte == 0)
 }
@@ -2023,7 +2023,7 @@ fn for_each_data_run(
 
 /// Give `dst` the bytes of `src`, `len` long: FICLONE when the filesystem can share the
 /// extents, otherwise a copy of the data runs.
-fn copy_image(src: &File, dst: &File, len: u64) -> Result<CopyMethod> {
+pub(crate) fn copy_image(src: &File, dst: &File, len: u64) -> Result<CopyMethod> {
     let mut result = ficlone(src, dst);
     // btrfs refuses a clone between a nodatacow file and a copy-on-write one with EINVAL.
     // The temp is still empty, so it can take the source's flag and the clone run again.

@@ -1,13 +1,18 @@
-//! Build pasta (passt) from a pinned upstream commit plus five carried patches.
+//! Build pasta (passt) from a pinned upstream commit plus seven carried patches.
 //!
 //! The pin contains the upstream addr_seen fix for issue #661, the fix that
 //! keeps `-a`, `-g` and `-n` on a host without IPv4, and e055de0, which keeps
 //! the `flow_log_()` macro from reading the state of a NULL flow, so a
 //! published UDP port's listening socket cannot crash pasta on a socket error
 //! (fcvm carried it as a patch until upstream merged it). On top of it fcvm
-//! carries five patches (`scripts/passt-*.patch`) for the pastas of a namespace
-//! pool: `--no-neigh-notify`, and a four-patch series that gives the control
-//! socket a reset request answered with a status (`crate::network::pesto`).
+//! carries six patches (`scripts/passt-*.patch`) for the pastas of a namespace
+//! pool: `--no-neigh-notify`, a four-patch series that gives the control
+//! socket a reset request answered with a status (`crate::network::pesto`), and
+//! a patch that skips empty `fwd_listen_sync()` / idle `fwd_scan_ports()` timer
+//! ticks so pooled pastas with `-t none -u none -T none -U none` do not spawn
+//! periodic `NS_CALL` child processes. A seventh, for every rootless VM, keeps
+//! pasta from sending the guest's traffic to the bridge after the bridge sent a
+//! frame of its own.
 //! The series is prepared for upstream, as `git format-patch` wrote it. fcvm builds pasta on demand into the
 //! content-addressed shared assets directory, so rootless networking does not
 //! depend on the host's distro pasta version.

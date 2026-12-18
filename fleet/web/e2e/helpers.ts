@@ -33,6 +33,32 @@ export async function openWall(page: Page, minSynced = 15, mode: "direct" | "agg
   }
 }
 
+/**
+ * Open the Potato page and wait for its ring. The page sets its test hook before the first
+ * snapshot arrives, and until that snapshot it has no state and no tiles. With `late`, the
+ * coordinator's messages reach the page only after 1.5 s, so a read before the ring is drawn
+ * fails every time.
+ */
+export async function openPotato(page: Page, { late = false } = {}): Promise<void> {
+  if (late) {
+    await page.routeWebSocket(/.*/, (ws) => {
+      const server = ws.connectToServer();
+      let held: (string | Buffer)[] | null = [];
+      setTimeout(() => {
+        for (const m of held!) ws.send(m);
+        held = null;
+      }, 1500);
+      server.onMessage((m) => {
+        if (held) held.push(m);
+        else ws.send(m);
+      });
+    });
+  }
+  await page.goto("/?mode=potato&debug=1");
+  await page.waitForFunction(() => window.__potato !== undefined);
+  await expect(page.getByTestId("potato-tile")).not.toHaveCount(0);
+}
+
 export async function mockState(): Promise<{
   version: number;
   state: Record<string, unknown> & { scene: { words: { text: string }[] } };
@@ -310,7 +336,7 @@ export async function wholeWithin(page: Page, id: string, within: string): Promi
 
 /**
  * The landing line and its "What is this?" control, on the page as it stands: the line is visible
- * below the title and clear of the stage, the control opens and closes by keyboard and by a click
+ * in the caption, beside or below its title, and clear of the stage, the control opens and closes by keyboard and by a click
  * outside, focus returns to it, and on a phone the line is at most two lines high.
  */
 export async function expectLanding(page: Page, o: { stage?: string | null; phone: boolean }): Promise<void> {
@@ -319,8 +345,7 @@ export async function expectLanding(page: Page, o: { stage?: string | null; phon
   await expect(line).toBeVisible();
   const h1 = await page.locator("h1").first().boundingBox();
   const l = (await line.boundingBox())!;
-  // the Wall hides its title on a phone; where there is one, the line sits below it
-  if (h1) expect(l.y, "the line sits below the title").toBeGreaterThanOrEqual(h1.y + h1.height - 1);
+  if (h1) expect(l.y >= h1.y + h1.height - 1 || l.x >= h1.x + h1.width - 1, "the line is beside its title or below it").toBe(true);
   if (opts.stage) {
     const s = await page.getByTestId(opts.stage).boundingBox();
     const apart = l.y + l.height <= s!.y + 1 || s!.y + s!.height <= l.y + 1 || l.x + l.width <= s!.x + 1 || s!.x + s!.width <= l.x + 1;

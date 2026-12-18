@@ -6,12 +6,9 @@
 // on a tile resets that sandbox. The page measures the stage, ticks a clock and draws the view
 // model core/windows.ts computes; every word on it comes from there.
 
-import { Landing } from "./Landing.tsx";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { PageCaption } from "./Landing.tsx";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
-  HIDDEN_PAUSE_MS,
-  SITE,
-  streamsSuspended,
   WINDOWS_ACTION_INTERVAL_MS,
   windowsView,
   type Box,
@@ -22,8 +19,9 @@ import {
 import { canDecodeH264, WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
-import { boxOf, sameBox, useMedia } from "./hooks.ts";
+import { boxOf, sameBox, useMedia, useTabVisibility } from "./hooks.ts";
 import "./windows.css";
 
 const localNow = () => performance.timeOrigin + performance.now();
@@ -51,17 +49,16 @@ function Caption({ c, onTake }: { c: WindowCard; onTake: () => void }) {
             {c.desktopIn}
           </span>
         ) : null}
-        {c.showTake ? (
+        {c.lentText ? (
+          <span className="lent" data-testid={`sandbox-lent-${c.slot}`}>
+            {c.lentText}
+          </span>
+        ) : c.showTake ? (
           <button type="button" className="btn take" disabled={c.take.disabled} title={c.take.title ?? undefined} onClick={onTake} data-testid={`sandbox-take-${c.slot}`}>
             {c.take.label}
           </button>
         ) : null}
       </div>
-      {c.lentText ? (
-        <p className="lent" data-testid={`sandbox-lent-${c.slot}`}>
-          {c.lentText}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -98,8 +95,8 @@ function Sheet({ panel, narrow, top, onGiveBack, onAction }: { panel: WindowsPan
   );
 }
 
-export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null }) {
-  const client = useMemo(() => new WallClient(coordUrl, (st) => st.windows?.tiles ?? [], directUrl), [coordUrl, directUrl]);
+export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
+  const client = useMemo(() => new WallClient(coordUrl, (st) => st.windows?.tiles ?? [], directUrl, { waits: true }), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
   const [canDecode, setCanDecode] = useState(true);
@@ -127,34 +124,7 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
     };
   }, [client]);
 
-  // Hidden tabs do not count as viewers, and after HIDDEN_PAUSE_MS they close their frame streams.
-  useEffect(() => {
-    const send = () => client.setVisible(document.visibilityState === "visible");
-    send();
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const check = () => {
-      const ui = client.getState().ui;
-      const sus = streamsSuspended(ui.hiddenSince, localNow(), HIDDEN_PAUSE_MS);
-      if (sus !== ui.suspended) client.ui({ suspended: sus });
-    };
-    const onVisibility = () => {
-      send();
-      if (document.visibilityState === "hidden") {
-        if (client.getState().ui.hiddenSince === null) client.ui({ hiddenSince: localNow() });
-        timer ??= setInterval(check, 10_000);
-      } else {
-        if (timer) clearInterval(timer);
-        timer = null;
-        client.ui({ hiddenSince: null, suspended: false });
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    if (document.visibilityState === "hidden") onVisibility();
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      if (timer) clearInterval(timer);
-    };
-  }, [client]);
+  useTabVisibility(client);
 
   // Screen size and the stage.
   useEffect(() => {
@@ -184,6 +154,11 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
     [state, now, dpr, stage, narrow, reducedMotion, canDecode],
   );
   viewRef.current = view;
+  const stageKey = `${Boolean(view.header)}:${Boolean(view.banner)}:${Boolean(view.header?.warning)}:${Boolean(view.header?.refused)}:${Boolean(view.header?.gold)}:${narrow}`;
+  useLayoutEffect(() => {
+    const next = boxOf(stageRef.current);
+    setStage((a) => (sameBox(a, next) ? a : next));
+  }, [stageKey]);
 
   // The frame worker gets the canvas once, then plans.
   useEffect(() => {
@@ -224,41 +199,37 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
   const needsVerifyPrompt = view.verify.prompt;
   const sheetTop = stage ? Math.round(narrow ? stage.y + stage.h * 0.5 + 8 : stage.y) : 0;
   const h = view.header;
+  // The notice is always on the page: a phone's caption gives its room to the panel, so it moves up.
+  const labelAbove = narrow && view.panel !== null;
+  const label = h ? <span data-testid="win-label">{h.label}</span> : null;
 
   return (
     <>
       <canvas ref={canvasRef} className={`frames${painted ? " painted" : ""}`} aria-hidden="true" />
       <main className="win-page" data-testid="windows">
-        <header className="win-top">
-          <div className="win-top-row">
-            <div className="masthead">
-              <div className="brand">
-                <span className="site">{SITE}</span>
-                <h1>{view.title}</h1>
-              </div>
-              <div className="landing-row">
-                <ModeSwitch current="windows" />
-                <Landing landing={view.landing} colour="" />
-              </div>
-            </div>
-            <button type="button" className="btn" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("windows_reset", { all: true })} data-testid="win-reset-all">
+        <header className="top-bar">
+          <ModeSwitch current="windows" showStarts={showStarts} />
+          <div className="actions">
+            <button type="button" className="btn quiet" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("windows_reset", { all: true })} data-testid="win-reset-all">
               {view.resetAll.label}
             </button>
           </div>
+        </header>
+        {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
+        {view.banner ? (
+          <p className="win-banner" role="status" data-testid="win-banner">
+            {view.banner}
+          </p>
+        ) : null}
+        <div className="win-top">
           {h ? (
-            <div className="win-stats" data-testid="win-stats">
+            <p className="facts" data-testid="win-stats">
               <span data-testid="win-up">{h.up}</span>
               <span data-testid="win-median">{h.median}</span>
               <span data-testid="win-slowest">{h.slowest}</span>
-              <span data-testid="win-last-reset-all">{h.lastResetAll}</span>
-              {h.image ? <span data-testid="win-image">{h.image}</span> : null}
-            </div>
-          ) : null}
-          {h ? (
-            <p className="win-label" data-testid="win-label">
-              {h.label}
             </p>
           ) : null}
+          {labelAbove ? <p className="fine">{label}</p> : null}
           {h?.warning ? (
             <p className="win-warning" role="status" data-testid="win-warning">
               {h.warning}
@@ -274,78 +245,82 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
               {h.gold}
             </p>
           ) : null}
-        </header>
+        </div>
         <div ref={stageRef} className="win-stage" data-testid="win-stage" />
+        <footer className="page-foot">
+          <PageCaption title={view.title} landing={view.landing}>
+            {h ? (
+              <p className="fine">
+                {labelAbove ? null : label}
+                {h.image ? <span data-testid="win-image">{h.image}</span> : null}
+                {h.lastResetAll ? <span data-testid="win-last-reset-all">{h.lastResetAll}</span> : null}
+              </p>
+            ) : null}
+          </PageCaption>
+        </footer>
       </main>
-      {view.banner ? (
-        <p className="win-banner" role="status" data-testid="win-banner">
-          {view.banner}
-        </p>
-      ) : null}
       {view.sleep ? (
         <div className="win-sleep">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
         </div>
       ) : null}
+      {view.noVideo ? <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} /> : null}
       {view.empty ? (
         <p className="win-empty" role="status" data-testid="win-empty">
           {view.empty}
         </p>
       ) : null}
       <div className="win-layer">
-        {view.cards.map((c) =>
-          c.box ? (
-            <button
-              key={c.id}
-              type="button"
-              className="win-hit"
-              style={at(c.box)}
-              disabled={c.reset.disabled}
-              aria-label={c.ariaLabel}
-              data-testid={`sandbox-hit-${c.slot}`}
-              data-phase={c.dark ? "dark" : "live"}
-              data-link={c.link?.state}
-              onClick={() => void client.act("windows_reset", { slot: c.slot })}
-            >
-              {c.link ? (
-                <span className={`win-link ${c.link.state}`} role="status" data-testid={`sandbox-link-${c.slot}`}>
-                  <span className="text">{c.link.text}</span>
-                  {c.link.detail ? <span className="detail">{c.link.detail}</span> : null}
-                </span>
-              ) : null}
-              {c.dark ? (
-                <span className="dark" data-testid={`sandbox-dark-${c.slot}`}>
-                  {c.timer ? (
-                    <span className="timer" data-testid={`sandbox-timer-${c.slot}`}>
-                      {c.timer}
-                    </span>
-                  ) : null}
-                  {c.error ? (
-                    <span className="error" data-testid={`sandbox-error-${c.slot}`}>
-                      {c.error}
-                    </span>
-                  ) : null}
-                </span>
-              ) : null}
-            </button>
-          ) : null,
-        )}
-        {view.cards.map((c) =>
-          c.box && c.link?.retry ? (
-            <button
-              key={`retry-${c.id}`}
-              type="button"
-              className="btn mini win-retry"
-              style={{ left: c.box.x + c.box.w / 2, top: c.box.y + c.box.h - 12 }}
-              onClick={() => client.retryStream(`d:${c.id}`)}
-              data-testid={`sandbox-retry-${c.slot}`}
-            >
-              Retry
-            </button>
-          ) : null,
-        )}
+        {/* one element per sandbox, so pointing anywhere at it shows its Take over */}
         {view.cards.map((c) => (
-          <Caption key={c.id} c={c} onTake={() => void client.act("claim_windows", { slot: c.slot })} />
+          <div key={c.id} className="win-tile">
+            {c.box ? (
+              <button
+                type="button"
+                className="win-hit"
+                style={at(c.box)}
+                disabled={c.reset.disabled}
+                aria-label={c.ariaLabel}
+                data-testid={`sandbox-hit-${c.slot}`}
+                data-phase={c.dark ? "dark" : "live"}
+                data-link={c.link?.state}
+                onClick={() => void client.act("windows_reset", { slot: c.slot })}
+              >
+                {c.link ? (
+                  <span className={`win-link ${c.link.state}`} role="status" data-testid={`sandbox-link-${c.slot}`}>
+                    <span className="text">{c.link.text}</span>
+                    {c.link.detail ? <span className="detail">{c.link.detail}</span> : null}
+                  </span>
+                ) : null}
+                {c.dark ? (
+                  <span className="dark" data-testid={`sandbox-dark-${c.slot}`}>
+                    {c.timer ? (
+                      <span className="timer" data-testid={`sandbox-timer-${c.slot}`}>
+                        {c.timer}
+                      </span>
+                    ) : null}
+                    {c.error ? (
+                      <span className="error" data-testid={`sandbox-error-${c.slot}`}>
+                        {c.error}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
+            {c.box && c.link?.retry ? (
+              <button
+                type="button"
+                className="btn mini win-retry"
+                style={{ left: c.box.x + c.box.w / 2, top: c.box.y + c.box.h - 12 }}
+                onClick={() => client.retryStream(`d:${c.id}`)}
+                data-testid={`sandbox-retry-${c.slot}`}
+              >
+                Retry
+              </button>
+            ) : null}
+            <Caption c={c} onTake={() => void client.act("claim_windows", { slot: c.slot })} />
+          </div>
         ))}
       </div>
       {view.panel ? <Sheet panel={view.panel} narrow={narrow} top={sheetTop} onGiveBack={() => void client.act("release_windows", { claim: view.panel!.session })} onAction={act} /> : null}

@@ -18,23 +18,15 @@ use std::time::Duration;
 /// Direct children of `pid` whose `comm` starts with `comm`. pasta runs as the
 /// content-addressed `pasta-<sha>.bin`, so its comm is `pasta-` and 9 hex digits.
 fn children_named(pid: u32, comm: &str) -> Vec<u32> {
-    let mut found = Vec::new();
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return found;
-    };
-    for task in tasks.flatten() {
-        let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        for child in children
-            .split_whitespace()
-            .filter_map(|c| c.parse::<u32>().ok())
-        {
-            let name = std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
-            if name.trim().starts_with(comm) {
-                found.push(child);
-            }
-        }
-    }
-    found
+    common::children_of(pid)
+        .into_iter()
+        .filter(|child| {
+            std::fs::read_to_string(format!("/proc/{child}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .starts_with(comm)
+        })
+        .collect()
 }
 
 /// Kill `comm` under the healthy fcvm `child` and require fcvm to exit with an

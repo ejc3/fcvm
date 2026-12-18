@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use tracing::info;
 
+use crate::guest_protocols::GuestProtocols;
 use crate::network::NetworkConfig;
 
 /// Validate a snapshot tag before it can participate in any path operation.
@@ -65,6 +66,11 @@ pub const SNAPSHOT_NETWORK_BOUNDARY_VERSION: u32 = 1;
 /// is refused when it is loaded.
 pub const SNAPSHOT_CONTAINER_START_VERSION: u32 = 1;
 
+/// The same notification, in a snapshot whose VM had `--host-loopback-ports`. An fcvm from
+/// before that option would restore it without the limit, and refuses every version but
+/// [`SNAPSHOT_CONTAINER_START_VERSION`] (one from before #1161 reads no version).
+pub const SNAPSHOT_LIMITED_CONTAINER_START_VERSION: u32 = 2;
+
 /// Type of snapshot - distinguishes user-created from system-generated
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SnapshotType {
@@ -109,6 +115,11 @@ impl std::fmt::Display for SnapshotKind {
 /// kernel flushes nothing but the disks (reflinks, so already clean) to take it.
 pub const SNAPSHOT_DISK_SUBDIR: &str = "disk";
 
+/// Host-local directory beside `disk/` holding read-only reflinked replicas of `disk.raw`
+/// (`0.raw`..`7.raw`) so concurrent `FICLONE` clones do not serialize on a single source
+/// inode's `i_rwsem` (`lock_two_nondirectories`). Skipped by `snapshot export`.
+pub const SNAPSHOT_DISK_SHARDS_SUBDIR: &str = "disk-shards";
+
 /// The memory file's name in a snapshot's directory.
 pub const SNAPSHOT_MEMORY_FILE: &str = "memory.bin";
 
@@ -140,9 +151,15 @@ pub struct SnapshotConfig {
     /// it must be rejected by the host before the VMM is started.
     pub network_boundary_version: u32,
     /// The container start notification version of the VM this snapshot was taken
-    /// from ([`SNAPSHOT_CONTAINER_START_VERSION`]). Required: a snapshot without it is
-    /// refused, see that constant.
+    /// from ([`SNAPSHOT_CONTAINER_START_VERSION`], or
+    /// [`SNAPSHOT_LIMITED_CONTAINER_START_VERSION`] with `metadata.host_loopback_ports`).
+    /// Required: a snapshot without it is refused, see the first constant.
     pub container_start_version: u32,
+    /// The version of each protocol the captured fc-agent speaks with its host. A memory
+    /// snapshot is restored and imported only when they are this fcvm's
+    /// (`crate::guest_protocols::check`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_protocols: Option<GuestProtocols>,
     /// Original VM lineage retained for disk redirects and diagnostics.
     /// When a VM is restored from cache/snapshot, its vmstate still references
     /// the original VM's paths. When snapshotting such a VM, we preserve this
@@ -181,6 +198,13 @@ pub struct SnapshotConfig {
     pub memory_path: PathBuf,
     pub vmstate_path: PathBuf,
     pub disk_path: PathBuf,
+    /// Exact total extents across the snapshot's `disk/` files, counted once when the
+    /// snapshot is published or imported. Lets clones decide between small-disk reflink and
+    /// subvolume snapshot without a clone-time FIEMAP walk. `None` when the disk exceeds the
+    /// extent scan limit, for snapshots written before this field existed, or on filesystems
+    /// that do not report extents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_extents: Option<u64>,
     pub created_at: jiff::Timestamp,
     /// Type of snapshot: User (explicit) or System (auto-generated cache)
     pub snapshot_type: SnapshotType,
@@ -197,6 +221,15 @@ impl SnapshotConfig {
     /// answers the same question without a migration.
     pub fn content_key(&self) -> &str {
         self.content_key.as_deref().unwrap_or(self.name.as_str())
+    }
+
+    /// The protocols that the fc-agent of a clone speaks. A memory snapshot brings its agent
+    /// along; a disk-only one boots this fcvm's own.
+    pub fn clone_guest_protocols(&self) -> Option<GuestProtocols> {
+        match self.kind {
+            SnapshotKind::Full => self.guest_protocols.clone(),
+            SnapshotKind::DiskOnly => Some(crate::guest_protocols::ours()),
+        }
     }
 }
 
@@ -271,6 +304,10 @@ pub struct SnapshotMetadata {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
+    /// Whether the source VM's memory was advised for the host's transparent huge pages. The
+    /// VMM's state records that setting too, and a restore asks for 4 KiB memory instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_thp: bool,
     /// Extra disk images from the baseline VM (for clone disk-dir support)
     #[serde(default)]
     pub extra_disks: Vec<SnapshotExtraDisk>,
@@ -305,6 +342,11 @@ pub struct SnapshotMetadata {
     /// inherited by clones so routed mode re-establishes the host-side relay on restore
     #[serde(default)]
     pub forward_localhost: Vec<u16>,
+    /// The source's `--host-loopback-ports`, which `snapshot run` applies unless it is given
+    /// its own list. None, and absent from the file: the source reached every port and
+    /// address of its host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
     /// Network mode (bridged, rootless, routed) inherited by clones
     #[serde(default)]
     pub network_mode: crate::firecracker::FcNetworkMode,
@@ -360,6 +402,11 @@ pub struct SnapshotMetadata {
     /// field existed; those restore on the binary their kernel profile resolves to.
     #[serde(default)]
     pub firecracker_bin: Option<PathBuf>,
+    /// The first line that binary prints for `--version`. Its suffixes name what the build can
+    /// do (`crate::guest_protocols::check_firecracker_feature`). None when it was not recorded
+    /// or could not be read.
+    #[serde(default)]
+    pub firecracker_version: Option<String>,
     /// What the Cloud Hypervisor that wrote this snapshot prints for `--version`
     /// (`cloud-hypervisor v55.0-117-g4969a51a3d3f`). A restore runs only on a build that
     /// prints the same, because Cloud Hypervisor's saved state is its own build's. None
@@ -382,6 +429,12 @@ pub struct SnapshotMetadata {
     /// device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
+    /// Queues of each drive when the source was booted with more than one. A
+    /// memory restore gets them back with the devices, and nothing can change them there. A
+    /// cold boot of the disk attaches its drives with as many. None for one queue, which is
+    /// also what a snapshot without the field has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// The order the guest reported free pages at (`page_reporting_order`; a reported block
     /// is at least 4 KiB << order), read from the guest's
     /// `/sys/module/page_reporting/parameters/page_reporting_order` just before the pause
@@ -603,13 +656,24 @@ impl SnapshotManager {
             anyhow::bail!("snapshot '{}' not found", name);
         }
 
-        let metadata_json = fs::read(&metadata_path)
-            .await
-            .context("reading snapshot metadata")?;
+        let metadata_json = std::fs::read(&metadata_path).context("reading snapshot metadata")?;
 
         let config = parse_snapshot_config(name, &metadata_json)?;
         let generation = SnapshotGeneration::from_config(&config, &metadata_json);
 
+        Ok((config, generation))
+    }
+
+    /// Load a snapshot that is to be restored. It fails for one that holds a running fc-agent
+    /// this fcvm cannot serve. The other loads accept such a snapshot, so that it can still be
+    /// listed, exported and deleted.
+    pub async fn load_snapshot_for_restore(
+        &self,
+        name: &str,
+    ) -> Result<(SnapshotConfig, SnapshotGeneration)> {
+        let (config, generation) = self.load_snapshot_with_generation(name).await?;
+        crate::storage::consume::ensure_not_consumed(name, &self.snapshots_dir.join(name))?;
+        crate::guest_protocols::check(name, &config)?;
         Ok((config, generation))
     }
 
@@ -751,7 +815,11 @@ pub(crate) async fn check_generation_files(
     let full = config.kind == SnapshotKind::Full;
     let mut artifacts = Vec::new();
     if full {
-        artifacts.push(("memory", dir.join(SNAPSHOT_MEMORY_FILE)));
+        let memory = dir.join(SNAPSHOT_MEMORY_FILE);
+        artifacts.push((
+            "memory",
+            super::memory_runs::beside(&memory).unwrap_or(memory),
+        ));
         artifacts.push(("VM state", dir.join(SNAPSHOT_VMSTATE_FILE)));
     }
     artifacts.push(("disk", snapshot_disk_dir(dir).join(SNAPSHOT_DISK_FILE)));
@@ -839,10 +907,22 @@ pub(crate) fn parse_snapshot_config(name: &str, metadata_json: &[u8]) -> Result<
             missing_or_null.join(", ")
         );
     }
+    let limited = value
+        .pointer("/metadata/host_loopback_ports")
+        .is_some_and(|limit| !limit.is_null());
     match object
         .get("container_start_version")
         .filter(|version| !version.is_null())
     {
+        Some(version)
+            if version.as_u64() == Some(u64::from(SNAPSHOT_LIMITED_CONTAINER_START_VERSION)) =>
+        {
+            anyhow::ensure!(
+                limited,
+                "snapshot '{name}' is of a VM limited by --host-loopback-ports and does not \
+                 say to which ports; delete and recreate the snapshot"
+            );
+        }
         Some(version) if version.as_u64() == Some(u64::from(SNAPSHOT_CONTAINER_START_VERSION)) => {}
         Some(version) => anyhow::bail!(
             "snapshot '{name}' uses container start notification version {version} \
@@ -1108,7 +1188,7 @@ mod tests {
                 Some(serde_json::Value::Null),
                 "container_start_version missing",
             ),
-            ("future-version", Some(serde_json::json!(2)), "version 2"),
+            ("future-version", Some(serde_json::json!(3)), "version 3"),
         ] {
             let snapshot_dir = snapshots.join(name);
             tokio::fs::create_dir_all(&snapshot_dir).await.unwrap();
@@ -1151,6 +1231,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1158,6 +1239,7 @@ mod tests {
             memory_path: PathBuf::from("/path/to/memory.bin"),
             vmstate_path: PathBuf::from("/path/to/vmstate.bin"),
             disk_path: PathBuf::from("/path/to/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1192,6 +1274,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1200,6 +1283,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1210,9 +1294,11 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1371,6 +1457,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1378,6 +1465,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1412,6 +1500,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1420,6 +1509,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1430,9 +1520,11 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1474,6 +1566,7 @@ mod tests {
                 generation_id: uuid::Uuid::new_v4(),
                 network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
                 container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+                guest_protocols: None,
                 original_vsock_vm_id: None,
                 source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
                 parent_snapshot: None,
@@ -1481,6 +1574,7 @@ mod tests {
                 memory_path: PathBuf::from("/memory.bin"),
                 vmstate_path: PathBuf::from("/vmstate.bin"),
                 disk_path: PathBuf::from("/disk.raw"),
+                disk_extents: None,
                 created_at: jiff::Timestamp::now(),
                 snapshot_type: SnapshotType::System,
                 kind: SnapshotKind::Full,
@@ -1515,6 +1609,7 @@ mod tests {
                     guest_thp_restore: false,
                     dns_override: None,
                     hugepages: false,
+                    host_thp: false,
                     extra_disks: vec![],
                     pmem_devices: vec![],
                     nfs_shares: vec![],
@@ -1523,6 +1618,7 @@ mod tests {
                     port_mappings: vec![],
                     published_guest_ports: None,
                     forward_localhost: vec![],
+                    host_loopback_ports: None,
                     network_mode: Default::default(),
                     ipv6_prefix: None,
                     tty: false,
@@ -1533,9 +1629,11 @@ mod tests {
                     image_disk_identity: None,
                     hypervisor: Default::default(),
                     firecracker_bin: None,
+                    firecracker_version: None,
                     cloud_hypervisor_version: None,
                     balloon_mib: None,
                     balloon_free_page_reporting: false,
+                    drive_queues: None,
                     page_reporting_order: None,
                     parked_gpus: 0,
                     guest: Default::default(),
@@ -1564,6 +1662,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1571,6 +1670,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::System,
             kind: SnapshotKind::Full,
@@ -1605,6 +1705,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1613,6 +1714,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1623,9 +1725,11 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1779,6 +1883,7 @@ mod tests {
             generation_id: uuid::Uuid::new_v4(),
             network_boundary_version: SNAPSHOT_NETWORK_BOUNDARY_VERSION,
             container_start_version: SNAPSHOT_CONTAINER_START_VERSION,
+            guest_protocols: None,
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
@@ -1786,6 +1891,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1820,6 +1926,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1828,6 +1935,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1838,9 +1946,11 @@ mod tests {
                 image_disk_identity: None,
                 hypervisor: Default::default(),
                 firecracker_bin: None,
+                firecracker_version: None,
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -2020,6 +2130,7 @@ mod tests {
             guest_thp_restore: false,
             dns_override: None,
             hugepages: false,
+            host_thp: false,
             extra_disks: vec![],
             pmem_devices: vec![],
             nfs_shares: vec![],
@@ -2028,6 +2139,7 @@ mod tests {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: Default::default(),
             ipv6_prefix: Some("2600:1f1c:494:201".to_string()),
             tty: false,
@@ -2038,9 +2150,11 @@ mod tests {
             image_disk_identity: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
+            firecracker_version: None,
             cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             page_reporting_order: None,
             parked_gpus: 0,
             guest: Default::default(),

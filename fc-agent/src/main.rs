@@ -14,6 +14,7 @@ mod agent;
 mod bootplan;
 mod console;
 mod container;
+mod container_dns;
 mod exec;
 mod exec_record;
 mod fdstore;

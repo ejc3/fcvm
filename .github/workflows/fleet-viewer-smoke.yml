@@ -75,8 +75,9 @@ jobs:
     if: ${{ !cancelled() && github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: fleet-stage-deploy
-    # A held seat (hold_minutes, up to 30), a soak's waits and the second viewer path need up to 75 more minutes.
-    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 120 || 45 }}
+    # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold; a held seat
+    # (hold_minutes, up to 30), the second viewer path and a soak's waits need up to 95 more.
+    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 155 || 60 }}
     outputs:
       summary: ${{ steps.verdict.outputs.summary }}
     concurrency:
@@ -138,7 +139,8 @@ jobs:
     if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64]
     environment: fleet-stage-deploy
-    timeout-minutes: 45
+    # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold.
+    timeout-minutes: 60
     outputs:
       summary: ${{ steps.verdict.outputs.summary }}
     concurrency:

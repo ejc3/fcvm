@@ -64,6 +64,7 @@ async fn test_state_persistence() {
             nfs_shares: vec![],
             health_check_url: None,
             snapshot_name: None,
+            snapshot_generation: None,
             process_type: Some(ProcessType::Vm),
             serve_pid: None,
             uffd_mode: None,
@@ -73,6 +74,7 @@ async fn test_state_persistence() {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: Default::default(),
             ipv6_prefix: None,
             kernel_profile: None,
@@ -83,6 +85,7 @@ async fn test_state_persistence() {
             interactive: false,
             labels: std::collections::HashMap::new(),
             hugepages: false,
+            host_thp: false,
             portable_volumes: false,
             user: None,
             username: None,
@@ -95,8 +98,10 @@ async fn test_state_persistence() {
             firecracker_bin: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             gpus: Vec::new(),
             container_start_version: None,
+            guest_protocols: None,
             guest: Default::default(),
             firmware: None,
             health_port: None,
@@ -175,6 +180,7 @@ async fn test_list_vms() {
                 nfs_shares: vec![],
                 health_check_url: None,
                 snapshot_name: None,
+                snapshot_generation: None,
                 process_type: Some(ProcessType::Vm),
                 serve_pid: None,
                 uffd_mode: None,
@@ -184,6 +190,7 @@ async fn test_list_vms() {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 kernel_profile: None,
@@ -194,6 +201,7 @@ async fn test_list_vms() {
                 interactive: false,
                 labels: std::collections::HashMap::new(),
                 hugepages: false,
+                host_thp: false,
                 portable_volumes: false,
                 user: None,
                 username: None,
@@ -206,8 +214,10 @@ async fn test_list_vms() {
                 firecracker_bin: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 gpus: Vec::new(),
                 container_start_version: None,
+                guest_protocols: None,
                 guest: Default::default(),
                 firmware: None,
                 health_port: None,
@@ -273,6 +283,7 @@ async fn test_load_state_by_name_duplicate_detection() {
                 nfs_shares: vec![],
                 health_check_url: None,
                 snapshot_name: None,
+                snapshot_generation: None,
                 process_type: Some(ProcessType::Vm),
                 serve_pid: None,
                 uffd_mode: None,
@@ -282,6 +293,7 @@ async fn test_load_state_by_name_duplicate_detection() {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 kernel_profile: None,
@@ -292,6 +304,7 @@ async fn test_load_state_by_name_duplicate_detection() {
                 interactive: false,
                 labels: std::collections::HashMap::new(),
                 hugepages: false,
+                host_thp: false,
                 portable_volumes: false,
                 user: None,
                 username: None,
@@ -304,8 +317,10 @@ async fn test_load_state_by_name_duplicate_detection() {
                 firecracker_bin: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 gpus: Vec::new(),
                 container_start_version: None,
+                guest_protocols: None,
                 guest: Default::default(),
                 firmware: None,
                 health_port: None,
@@ -366,6 +381,7 @@ async fn test_load_state_by_name_duplicate_detection() {
             nfs_shares: vec![],
             health_check_url: None,
             snapshot_name: None,
+            snapshot_generation: None,
             process_type: Some(ProcessType::Vm),
             serve_pid: None,
             uffd_mode: None,
@@ -375,6 +391,7 @@ async fn test_load_state_by_name_duplicate_detection() {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: Default::default(),
             ipv6_prefix: None,
             kernel_profile: None,
@@ -385,6 +402,7 @@ async fn test_load_state_by_name_duplicate_detection() {
             interactive: false,
             labels: std::collections::HashMap::new(),
             hugepages: false,
+            host_thp: false,
             portable_volumes: false,
             user: None,
             username: None,
@@ -397,8 +415,10 @@ async fn test_load_state_by_name_duplicate_detection() {
             firecracker_bin: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             gpus: Vec::new(),
             container_start_version: None,
+            guest_protocols: None,
             guest: Default::default(),
             firmware: None,
             health_port: None,
@@ -536,6 +556,7 @@ fn make_vm_state(vm_id: &str, name: &str, pid: u32) -> VmState {
             nfs_shares: vec![],
             health_check_url: None,
             snapshot_name: None,
+            snapshot_generation: None,
             process_type: Some(ProcessType::Vm),
             serve_pid: None,
             uffd_mode: None,
@@ -545,6 +566,7 @@ fn make_vm_state(vm_id: &str, name: &str, pid: u32) -> VmState {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: Default::default(),
             ipv6_prefix: None,
             kernel_profile: None,
@@ -555,6 +577,7 @@ fn make_vm_state(vm_id: &str, name: &str, pid: u32) -> VmState {
             interactive: false,
             labels: std::collections::HashMap::new(),
             hugepages: false,
+            host_thp: false,
             portable_volumes: false,
             user: None,
             username: None,
@@ -567,8 +590,10 @@ fn make_vm_state(vm_id: &str, name: &str, pid: u32) -> VmState {
             firecracker_bin: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             gpus: Vec::new(),
             container_start_version: None,
+            guest_protocols: None,
             guest: Default::default(),
             firmware: None,
             health_port: None,
@@ -1434,6 +1459,44 @@ async fn a_dead_state_without_a_name_entry_does_not_hide_the_live_vm_by_name() {
     let found = manager.load_state_by_name("web").await;
     manager.delete_state("vm-live").await.unwrap();
     assert_eq!(found.unwrap().vm_id, "vm-live");
+}
+
+/// An fcvm killed without teardown leaves its state, and until the name is claimed again
+/// that state is the only one with the name. A lookup by the name must not return it, also
+/// when an unrelated process has the PID by now. `fcvm exec --name` took it for the VM and
+/// tried its removed socket until it gave up, while a new VM started under the same name.
+#[tokio::test]
+async fn a_lookup_by_name_does_not_return_the_vm_of_a_dead_fcvm() {
+    let temp_dir = TempDir::new().unwrap();
+    let manager = StateManager::new(temp_dir.path().to_path_buf());
+    manager.init().await.unwrap();
+    // The first PID is above the kernel's PID_MAX_LIMIT, so no process has it. The second
+    // is this test's, which did not start at tick 1.
+    for pid in [4_000_000_000, std::process::id()] {
+        let mut dead = make_vm_state("vm-killed", "web", pid);
+        dead.pid_start_time = Some(1);
+        std::fs::write(
+            state_path_of(&manager, "vm-killed"),
+            serde_json::to_vec(&dead).unwrap(),
+        )
+        .unwrap();
+        let found = manager.load_state_by_name("web").await;
+        let error = found.map(|vm| vm.vm_id).unwrap_err().to_string();
+        assert!(error.starts_with("VM not found: web"), "PID {pid}: {error}");
+    }
+
+    // A state without a start time proves nothing, so it is still found.
+    let unknown = make_vm_state("vm-killed", "web", 4_000_000_000);
+    assert_eq!(unknown.pid_start_time, None);
+    std::fs::write(
+        state_path_of(&manager, "vm-killed"),
+        serde_json::to_vec(&unknown).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manager.load_state_by_name("web").await.unwrap().vm_id,
+        "vm-killed"
+    );
 }
 
 /// What a writer killed between writing its temporary file and renaming it leaves: the

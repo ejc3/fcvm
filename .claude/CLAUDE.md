@@ -1469,6 +1469,13 @@ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf || echo use
 #    fail in under 2 s with "No such file or directory". strace is
 #    tests/test_start_dir_reads.rs's: it reads a start's directory listings from
 #    strace's log, and its tests fail without it.
+#    Two unit-test needs come with Ubuntu and not with every distribution
+#    (#2605): dpkg-deb, which src/setup/kernel.rs's stored-package tests run
+#    (Fedora and EPEL package: dpkg), and gcc's AddressSanitizer and
+#    UndefinedBehaviorSanitizer runtimes, which tests/test_kernel_patch_
+#    invariants.rs links its C harnesses with (build-essential pulls them in
+#    through libgcc-N-dev; Fedora, CentOS Stream and RHEL: libasan libubsan).
+#    Each of those tests fails at once naming the package when it is missing.
 sudo apt-get install -y build-essential git jq qemu-utils busybox-static \
     pkg-config libssl-dev clang make podman skopeo uidmap slirp4netns fuse3 passt \
     btrfs-progs bc bison flex libelf-dev libseccomp-dev \
@@ -2986,9 +2993,18 @@ and oomd killed a session scope holding 138 GB, VM included (#1028).
    remove a scope by pid alone. The name is the scope's owner record
    and the sweep is its reclaim: a `reclaim::Resource` record is per data_dir and per
    user, and a cgroup is per kernel.
+4. **A scope per process needs a kernel that frees a removed memory cgroup** (#2572).
+   Every fcvm process charges pages that outlive it to its scope: its log, the store files
+   it writes, the memory file a VMM writes. Before Linux 7.1 a removed memory cgroup stays
+   allocated, dying, with its per-CPU statistics, until the last of those pages is freed,
+   so every start adds one. fcvm's host kernel (7.3) moves them to the parent when the
+   scope is removed, and frees the cgroup once its writeback is clean and a later removal
+   hands its inodes on. Do not measure start or wake times on an older kernel (a pbox's stock
+   Ubuntu kernel is one): there they rise with the host's dying cgroups.
 
 `test_each_vm_and_memory_server_has_its_own_cgroup` (`tests/test_vm_cgroup.rs`) pins the
-placement, the charge, `--no-swap` and removal.
+placement, the charge, `--no-swap` and removal; `test_removed_scopes_leave_no_dying_memory_cgroup`
+pins rule 4 on the host it runs on.
 
 ### A SWEEP RUNS ONCE AN INTERVAL, AND THERE IS ONE GATE FOR ALL OF THEM
 
@@ -3820,7 +3836,9 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     L1 answers `SEEK_HOLE` from what it has written back. A local filesystem answers it
     from the page cache and is not flushed. Once the map is published, a fault on a hole,
     or on a page the clone's balloon gave back, is answered with zeros and the file is
-    not read. A
+    not read. Long holes leave the userfaultfd at that moment (`src/uffd/handover.rs`), so
+    the kernel answers a touch of them, with 2 MiB pages for a clone without dirty
+    tracking. In what stays, a
     read fault gets `UFFDIO_ZEROPAGE`: the kernel's shared zero page, read-only, so it
     costs the clone no memory until the guest writes it, and that write is a
     copy-on-write fault the server never sees. A write fault gets a private copy of
@@ -4036,15 +4054,15 @@ separately.
   under, the handler moves the generation when it records a REMOVE, a worker checks it before
   each copy, and a stale job goes back to the handler, which plans it again against the
   given-back pages, as it does with a job it still held when the generation moved. The check
-  and the copy are kept apart from the read by a spin gate (`ReplayGate`): the handler holds
+  and the copy are kept apart from the read by a futex-backed gate (`ReplayGate`): the handler holds
   it across each event read and waits for the copies in flight first, a worker holds it from
   its check through one copy (at most 64 KiB on 4 KiB pages, one page on 2 MiB hugetlb
-  pages), and a worker that finds the handler reading waits for the read. The handler takes the gate only when the queue is readable (one `poll`
-  before each chunk it plans), because a read-write lock taken for every read, the empty ones
-  included, made eight threads slower than one (replay 16.5 s against 14.3 s on that set).
-  The spin itself costs about 1.5 s of replay against no exclusion (6.4 to 6.9 s against
-  5.1 s); beginning the read and planning runs while the copies in flight finished measured
-  the same (6.3 to 6.6 s), so the handler spins. The runs of a planned range come out of a
+  pages), and a worker that finds the handler reading parks until the read ends. The uncontended
+  fast path is one atomic CAS with zero syscalls; contended callers park on separate reader and
+  copier bitsets (`FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`, private) instead of spinning across
+  blocking `UFFDIO_COPY` / `read_events` syscalls or preemptions (spinning burned 25 to 28 CPU-ms
+  per start at 700 to 775 starts/s on 192 cores). The handler takes the gate only when the queue is
+  readable (one `poll` before each chunk it plans). The runs of a planned range come out of a
   cursor (`PlainRuns`) one at a time, so a dense 128 GiB set, 2 M runs of 64 KiB, costs the
   fault server no list. A
   pool that cannot start means the handler copies alone, as it does in minor mode, and the
@@ -4079,7 +4097,8 @@ separately.
   write set named, given private zeros, `hole_map_at_start` says
   whether the hole map was published when replay started (before it is, a recorded hole
   is replayed from the file), and the faults on holes are `hole_zero_filled` on the `VM
-  exited` line. In minor mode on shmem the backing memfd
+  exited` line, `holes_before_hand_over` those of them answered while the long holes were still
+  being given to the kernel. In minor mode on shmem the backing memfd
   leaves the snapshot's all-zero pages unwritten (a hugetlb backing is written in full), and
   each stays a hole until a clone touches it, which fills it in the memfd with no fault
   reaching the server. `UFFDIO_CONTINUE` refuses a hole, and a refusal would give up the rest
@@ -4202,7 +4221,10 @@ separately.
   `prefetched_pages`, and `VM exited` with `fault_count`. Compare a recording clone against a
   replaying one; `--uffd-prefetch off` (or `FCVM_UFFD_PREFETCH=off`) gives an inert baseline
   arm — no recording, no replay, no files. In minor mode the replay line's
-  `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled.
+  `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled. On a
+  host whose `transparent_hugepage/shmem_enabled` is not `never`, one touch of a hole fills up
+  to 2 MiB of the memfd, so a recording clone's later touches there are faults it records and
+  the count is above zero from the second clone on.
 - **Replay trades memory for latency.** A replaying clone materialises the recorded set at
   restore instead of faulting it in as it runs. The set is a union over the recording
   windows of a generation's first few clones (above). With the guest's 120 s boot burst gone
@@ -4484,6 +4506,11 @@ ip addr add 172.16.29.1/24 dev tap-vm-c93e8   # Guest is 172.16.29.2
 ### DNS Resolution in VMs
 - VMs use host's DNS servers directly (read from `/etc/resolv.conf`)
 - For systemd-resolved hosts, falls back to `/run/systemd/resolve/resolv.conf`
+- At each boot and restore fcvm asks every server of the list at the same time and gives the guest those
+  that answer, in the list's order (`src/network/silent_nameservers.rs`). A guest waits 5 s for a silent
+  first server on every lookup. podman's pasta puts 169.254.1.1 first in a container and forwards it only to
+  an IPv4 server of the host, so on a host with IPv6 servers alone nothing answers there. A silent server
+  costs a launch 0.1 s. The snapshot key keeps the whole list. When none answers the guest gets them all
 - Traffic flows: Guest → NAT → Host's DNS servers
 - No dnsmasq required
 

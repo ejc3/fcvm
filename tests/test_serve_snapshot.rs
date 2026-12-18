@@ -146,27 +146,10 @@ impl Proc {
 
 /// Every live descendant of `pid`.
 fn descendants(pid: u32) -> Vec<Proc> {
-    let mut out = Vec::new();
-    let mut queue = vec![pid];
-    while let Some(p) = queue.pop() {
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let children =
-                std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            for child in children
-                .split_whitespace()
-                .filter_map(|c| c.parse::<u32>().ok())
-            {
-                if let Some(proc_) = Proc::of(child) {
-                    out.push(proc_);
-                    queue.push(child);
-                }
-            }
-        }
-    }
-    out
+    common::descendants_of(pid)
+        .into_iter()
+        .filter_map(Proc::of)
+        .collect()
 }
 
 async fn wait_gone(procs: &[Proc], timeout: Duration) -> Vec<Proc> {
@@ -278,16 +261,7 @@ async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut children = Vec::new();
     while Instant::now() < deadline {
-        children = std::fs::read_dir(format!("/proc/{serve_pid}/task"))?
-            .flatten()
-            .flat_map(|t| {
-                std::fs::read_to_string(t.path().join("children"))
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .filter_map(|c| c.parse::<u32>().ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        children = common::children_of(serve_pid);
         if children.len() >= 2 {
             break;
         }

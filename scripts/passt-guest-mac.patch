@@ -1,0 +1,136 @@
+From ada1fbe03a3b1ccb95327f0323c5d0915cb139ff Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:26:07 -0800
+Subject: [PATCH] tap: Don't take another host's MAC address for the guest's
+
+tap_add_packet() takes the source of any frame it gets for the guest's
+MAC address. If the guest is behind a bridge, that includes frames of
+the bridge itself: ARP requests, IGMP and MLD reports. After one of
+those, everything we send to the guest goes to the bridge instead, until
+the guest sends again.
+
+A guest that waits for us doesn't send. A SYN, ACK segment lost this way
+is only sent again after the guest repeats its SYN, one second later,
+and data on an idle connection doesn't get through at all.
+
+If the address of the guest was given with -a, we can tell its frames
+from other ones: once we have seen a frame from that address, frames
+from other addresses don't change the MAC address. A guest which asks
+for its address with DHCP has none yet, so its frames still do. We
+already treat an address given with -a as final for addr_seen. Without
+-a, nothing changes.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ tap.c | 81 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/tap.c b/tap.c
+index 49461f0..873b5b2 100644
+--- a/tap.c
++++ b/tap.c
+@@ -1194,6 +1194,83 @@ void tap_handler(struct ctx *c, const struct timespec *now)
+ 	tap6_handler(c, pool_tap6, now);
+ }
+ 
++/* A frame from an address given with -a was seen, see tap_from_guest() */
++static bool tap_guest_mac_known;
++
++/**
++ * tap_from_guest() - Check if a frame may tell us the guest's MAC address
++ * @c:		Execution context
++ * @data:	Frame, starting from its Ethernet header
++ * @proto:	EtherType of the frame, host order
++ *
++ * The guest might share its link with other hosts: if it's behind a bridge,
++ * we also see the ARP requests, and the IGMP and MLD reports, of the bridge
++ * itself. Taking their source for the guest's MAC address sends what's meant
++ * for the guest to the bridge, until the guest's next frame.
++ *
++ * If the guest's address was given with -a, a frame from that address is the
++ * guest's. Once we have seen one, no frame from another address changes the MAC
++ * address.
++ *
++ * Return: true if the source MAC address of the frame is the guest's, as far as
++ *	   we can tell
++ */
++static bool tap_from_guest(const struct ctx *c, const struct iov_tail *data,
++			   uint16_t proto)
++{
++	struct arpmsg am_storage;
++	struct ipv6hdr ip6h_storage;
++	struct iphdr iph_storage;
++	struct ethhdr eh_storage;
++	struct arphdr ah_storage;
++	struct iov_tail l3 = *data;
++	const struct guest_addr *a;
++	const struct ipv6hdr *ip6h;
++	const struct arpmsg *am;
++	const struct iphdr *iph;
++	union inany_addr saddr;
++
++	if (!fwd_get_addr(c, AF_UNSPEC, true, CONF_ADDR_USER))
++		return true;
++
++	if (!IOV_REMOVE_HEADER(&l3, eh_storage))
++		return false;
++
++	switch (proto) {
++	case ETH_P_ARP:
++		if (!IOV_REMOVE_HEADER(&l3, ah_storage) ||
++		    !(am = IOV_PEEK_HEADER(&l3, am_storage)))
++			return false;
++		inany_from_af(&saddr, AF_INET, am->sip);
++		break;
++	case ETH_P_IP:
++		if (!(iph = IOV_PEEK_HEADER(&l3, iph_storage)))
++			return false;
++		/* A guest asking for its address with DHCP has none yet */
++		if (!iph->saddr)
++			return true;
++		inany_from_af(&saddr, AF_INET, &iph->saddr);
++		break;
++	case ETH_P_IPV6:
++		if (!(ip6h = IOV_PEEK_HEADER(&l3, ip6h_storage)))
++			return false;
++		inany_from_af(&saddr, AF_INET6, &ip6h->saddr);
++		break;
++	default:
++		return !tap_guest_mac_known;
++	}
++
++	for_each_addr(a, c->addrs, c->addr_count, AF_UNSPEC) {
++		if ((a->flags & CONF_ADDR_USER) &&
++		    inany_equals(&a->addr, &saddr)) {
++			tap_guest_mac_known = true;
++			return true;
++		}
++	}
++
++	return !tap_guest_mac_known;
++}
++
+ /**
+  * tap_add_packet() - Queue/capture packet, update notion of guest MAC address
+  * @c:		Execution context
+@@ -1213,7 +1290,8 @@ void tap_add_packet(struct ctx *c, struct iov_tail *data,
+ 	if (!eh)
+ 		return;
+ 
+-	if (memcmp(c->guest_mac, eh->h_source, ETH_ALEN)) {
++	if (tap_from_guest(c, data, ntohs(eh->h_proto)) &&
++	    memcmp(c->guest_mac, eh->h_source, ETH_ALEN)) {
+ 		char bufmac[ETH_ADDRSTRLEN];
+ 
+ 		memcpy(c->guest_mac, eh->h_source, ETH_ALEN);
+@@ -1302,6 +1380,7 @@ void tap_defer_handler(struct ctx *c)
+ 	if (!tap_guest_forget_pending)
+ 		return;
+ 
++	tap_guest_mac_known = false;
+ 	memcpy(c->guest_mac, tap_guest_start.mac, ETH_ALEN);
+ 	if (!c->splice_only)
+ 		proto_update_l2_buf(c->guest_mac);
+-- 
+2.53.1-Meta
+

@@ -844,6 +844,7 @@ async fn test_startup_snapshot_is_not_taken_after_the_balloon_target_was_changed
             Some(SET_MIB),
             None,
             fcvm::commands::podman::host_proxy_identity().as_deref(),
+            None,
         );
         let pre_start = ("pre-start snapshot", key.clone());
 

@@ -91,7 +91,7 @@ test("the render is the page: the image fills the screen, everything over it fad
   }
   // The spec line, from live numbers: the image in device pixels, the GPUs, the frame rate.
   await expect(page.getByTestId("spec")).toHaveText(new RegExp(`^${Math.round(L.image.w)}×${Math.round(L.image.h)} · 15 × .+ · \\d+ fps · path traced$`));
-  await expect(page.getByTestId("live")).toHaveText("LIVE");
+  await expect(page.getByTestId("live")).toHaveText("Live");
   // The first time the pointer is over the image, a hint says what a click does; once per browser.
   const t = (await view(page)).tiles.find((x) => x.id === "fcvm:3")!.box!;
   await page.mouse.move(t.x + t.w / 2, t.y + t.h / 2);
@@ -148,7 +148,7 @@ test("after a click on a control everything around the picture fades at rest and
   // Faded, the controls are still in the Tab order, and the one with the keyboard on it stays.
   await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
   await page.keyboard.press("Tab");
-  await expect(page.getByTestId("play")).toBeFocused();
+  await expect(page.getByTestId("github-link")).toBeFocused();
   await page.waitForTimeout(REST_MS);
   expect(await rowsNotAt(page, 1)).toEqual([]);
 
@@ -322,6 +322,13 @@ test("the owner's schedule: a shared countdown, a restart by the schedule, a coo
   await expect(page.getByTestId("dark-ec2:1")).toHaveAttribute("data-kind", "capacity");
   await expect(page.locator(".key-grid button[aria-label^='EC2 VM 1,']")).toHaveAttribute("aria-label", /AWS had no spot GPU/);
   await expect(page.getByTestId("dark-ec2:1")).toHaveClass(/hatched/);
+  // and the hatching stops short of the row and the caption, whose words it would run through
+  const clear = await page.getByTestId("dark-ec2:1").evaluate((el) => {
+    const [top, , bottom] = (/^inset\((.*)\)$/.exec(getComputedStyle(el.parentElement!).clipPath)?.[1] ?? "0px 0px 0px").split(" ").map(Number.parseFloat);
+    const box = (s: string) => document.querySelector(s)!.getBoundingClientRect();
+    return { row: top! >= box(".hud-top .actions").bottom, caption: innerHeight - bottom! <= box(".page-caption").top };
+  });
+  expect(clear).toEqual({ row: true, caption: true });
   await raceOver();
   const st = await fleetNow();
   expect(st.relaunch_all!.by).toBe("schedule");
@@ -457,7 +464,7 @@ test("hovering the image fades in every seam, outlines the tile and labels it, o
   await expect(label).toContainText(/launch time not recorded|last restart \d/);
   // Under the seam's own labels: the hover label covers none of them.
   const top = v.tiles.find((x) => x.id === "fcvm:2")!;
-  await page.mouse.move(top.box!.x + top.box!.w / 2, top.box!.y + 12);
+  await page.mouse.move(top.box!.x + top.box!.w / 2, top.box!.y + 40); // just under the row, whose links take the pointer
   await expect(page.getByTestId("hover-outline")).toHaveAttribute("data-tile", "fcvm VM 2");
   const covered = await page.evaluate(() => {
     const l = document.querySelector(".hover-label")!.getBoundingClientRect();
@@ -727,31 +734,30 @@ test("the header links to the fcvm repository, with the address the isolation pa
   await expect(gh).toHaveAttribute("aria-label", "fcvm on GitHub");
   await expect(gh).toHaveAttribute("title", "fcvm on GitHub");
 
-  await page.getByTestId("isolation-link").click();
+  await page.getByTestId("menu").click();
   await expect(page.getByTestId("isolation-repo")).toHaveAttribute("href", (await gh.getAttribute("href")) ?? "missing");
 });
 
-test("the three header buttons open distinct panels, each at its top", async ({ page }) => {
+test("the two header buttons open distinct panels, each at its top; About also says how a square is isolated", async ({ page }) => {
   await openWall(page, 1);
   const drawer = page.getByTestId("drawer");
   const scrollTop = () => drawer.evaluate((el) => el.scrollTop);
-  // What only the controls have, what only About has, what only the isolation panel has.
-  const controls = [page.getByLabel("Write a word into the world"), page.getByTestId("streams-switch"), page.getByTestId("stats-switch")];
-  const about = [page.getByTestId("about"), page.getByTestId("sentence"), page.getByTestId("counter")];
-  const isolation = [page.getByTestId("isolation"), page.getByTestId("isolation-repo")];
-  const only = async (panel: "play" | "about" | "isolation") => {
+  // What only the controls have, and what only About has.
+  const controls = [page.getByLabel("Write a word into the world"), page.getByTestId("stream-mode"), page.getByTestId("streams-switch"), page.getByTestId("stats-switch")];
+  const about = [page.getByTestId("about"), page.getByTestId("sentence"), page.getByTestId("counter"), page.getByTestId("isolation"), page.getByTestId("isolation-repo")];
+  const only = async (panel: "play" | "about") => {
     await expect(drawer).toHaveCount(1);
-    for (const [name, els] of [["play", controls], ["about", about], ["isolation", isolation]] as const) {
+    for (const [name, els] of [["play", controls], ["about", about]] as const) {
       for (const el of els) await expect(el, `${name} content in the ${panel} panel`).toHaveCount(name === panel ? 1 : 0);
     }
     await expect(drawer).toHaveAttribute("data-panel", panel);
     expect(await scrollTop()).toBe(0);
   };
 
-  // Direct the scene: the controls, without About or the isolation text.
+  // Direct the scene: the controls, without About.
   await page.getByTestId("play").click();
   await only("play");
-  // Scroll the controls down; the other panels still open at their top.
+  // Scroll the controls down; the other panel still opens at its top.
   await drawer.evaluate((el) => {
     el.scrollTop = 300;
   });
@@ -762,25 +768,16 @@ test("the three header buttons open distinct panels, each at its top", async ({ 
   await only("about");
   await expect(page.locator("#about-title")).toBeFocused();
   await expect(page.getByTestId("counter")).toContainText("GPU VMs restored:");
-
-  // The (i): the isolation text only. Opening it replaced About.
-  await page.getByTestId("isolation-link").focus();
-  await page.keyboard.press("Enter");
-  await only("isolation");
-  await expect(page.locator("#isolation-title")).toBeFocused();
   await expect(page.getByTestId("isolation-repo")).toHaveAttribute("href", "https://github.com/ejc3/fcvm");
 
   // Escape closes the panel, and focus goes back to the button that opened it.
   await page.keyboard.press("Escape");
   await expect(drawer).toHaveCount(0);
-  await expect(page.getByTestId("isolation-link")).toBeFocused();
+  await expect(page.getByTestId("menu")).toBeFocused();
 
   // Each button opens its panel on its own, from closed, at the top.
   await page.getByTestId("menu").click();
   await only("about");
-  await page.keyboard.press("Escape");
-  await page.getByTestId("isolation-link").click();
-  await only("isolation");
   await page.getByRole("button", { name: "Close" }).click();
   await expect(drawer).toHaveCount(0);
   await page.getByTestId("play").click();
@@ -800,7 +797,7 @@ test("a word being typed survives switching to another panel and back", async ({
   await expect(page.getByLabel("Write a word into the world")).toHaveValue("half a thought");
 });
 
-test("the count of GPU VMs restored ticks as VMs restore; the isolation panel says how a square is isolated", async ({ page }) => {
+test("the count of GPU VMs restored ticks as VMs restore; About says how a square is isolated", async ({ page }) => {
   await openWall(page, 15);
   const counters = async () => ((await mockState()).state as unknown as { counters: { restores: number; scrubs: number } }).counters;
   const n0 = (await counters()).restores;
@@ -815,10 +812,6 @@ test("the count of GPU VMs restored ticks as VMs restore; the isolation panel sa
   await expect(page.getByTestId("counter-value")).toHaveText(thousands(n0 + 1), { timeout: 10_000 });
   // The new total arrives highlighted: it ticks.
   expect(await page.getByTestId("counter-value").evaluate((el) => getComputedStyle(el).animationName)).toBe("tick");
-  await page.getByRole("button", { name: "Close" }).click();
-  await page.getByTestId("isolation-link").click();
-  await expect(page.getByTestId("drawer")).toBeVisible();
-  await expect(page.locator("#isolation-title")).toBeFocused();
   const panel = page.getByTestId("isolation");
   await expect(panel.locator("p")).toHaveText([
     "Each square is its own virtual machine with its own Linux kernel.",
@@ -833,10 +826,6 @@ test("the count of GPU VMs restored ticks as VMs restore; the isolation panel sa
   try {
     await page.evaluate(() => window.__fleet!.client.send("relaunch", { tile: "fcvm:1" }));
     await expect(panel.locator("p").last()).toHaveText("GPU memory is cleared before a GPU moves to the next virtual machine.", { timeout: 10_000 });
-    // The count is About's, not the isolation panel's.
-    await expect(page.getByTestId("counter-scrubs")).toHaveCount(0);
-    await page.getByTestId("menu").focus();
-    await page.keyboard.press("Enter");
     await expect(page.getByTestId("counter-scrubs")).toHaveText("GPU memory scrubs: 1");
   } finally {
     await admin("/mock/schedule", { gpu_scrub: false });
@@ -1399,18 +1388,19 @@ test("broadcast mode: after a re-tile the keyboard grid keeps the tiles of the f
   }
 });
 
-test("beside Wall / Phones, the header names the streams the picture is drawn from", async ({ page }) => {
+test("over the stream switches, the panel names the streams the picture is drawn from", async ({ page }) => {
   await openWall(page, 15);
+  await page.getByTestId("play").click();
   const shown = await page.evaluate(() => window.__fleet!.client.getState().ui.shownMode);
   await expect(page.getByTestId("stream-mode")).toHaveText(shown === "aggregated" ? "Combined streams" : "Direct streams");
 });
 
-test("a saved broadcast says Broadcast beside Wall / Phones, and the label opens the stream switches", async ({ page }) => {
+test("a saved broadcast says Broadcast over the stream switches", async ({ page }) => {
   // Its own page: openWall's saved mode would be a second init script, run in no defined order.
   try {
     await openBroadcast(page, false);
+    await page.getByTestId("play").click();
     await expect(page.getByTestId("stream-mode")).toHaveText("Broadcast");
-    await page.getByTestId("stream-mode").click();
     await expect(page.getByTestId("broadcast-switch")).toBeVisible({ timeout: 1000 });
     await expect(page.getByTestId("broadcast-switch")).toHaveAttribute("aria-checked", "true");
   } finally {
@@ -1840,7 +1830,7 @@ const subscribers = async () => ((await (await fetch(`${COORD}/mock/render-stats
 
 test("a tab hidden past the limit closes every frame stream and keeps the coordinator socket; shorter, nothing changes", async ({ page }) => {
   await visibility.install(page);
-  // The limit is HIDDEN_PAUSE_MS (5 minutes); the debug page takes a shorter one.
+  // The limit is HIDDEN_PAUSE_MS (45 s); the debug page takes a shorter one.
   await page.addInitScript(() => window.localStorage.setItem("fleet-wall.mode", "direct"));
   await page.goto("/?debug=1&hidden_ms=1500");
   await page.waitForFunction(() => window.__fleet !== undefined);
@@ -2138,15 +2128,13 @@ test("phone: the image full width at the top, the strip under it, one button in 
   const dock = await page.getByTestId("restart-all").boundingBox();
   expect(dock!.y + dock!.height).toBeLessThanOrEqual(vh);
   expect(dock!.y).toBeGreaterThan(vh / 2);
-  // The header holds the GitHub link and the menu in one row with the title; no (i): About carries
-  // the isolation section on a phone.
+  // The header holds the GitHub link and the menu in one row with the title.
   const header = await page.locator(".phone header").boundingBox();
   for (const id of ["github-link", "menu"]) {
     const box = await page.getByTestId(id).boundingBox();
     expect(box!.x + box!.width, id).toBeLessThanOrEqual(vw);
     expect(box!.y + box!.height, id).toBeLessThanOrEqual(header!.y + header!.height);
   }
-  await expect(page.getByTestId("isolation-link")).toHaveCount(0);
   await expect(page.getByTestId("github-link")).toHaveAttribute("href", "https://github.com/ejc3/fcvm");
   await page.getByTestId("menu").click();
   await expect(page.getByTestId("drawer")).toHaveAttribute("data-panel", "about");

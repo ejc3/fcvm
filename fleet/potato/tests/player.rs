@@ -579,6 +579,86 @@ fn a_ball_sent_twice_is_caught_once() {
     );
 }
 
+/// A copy of a ball can be read late: after the player threw, slept, woke and caught again. It
+/// is acknowledged, so its thrower stops, and it is no second catch.
+///
+/// RED BEFORE THE FIX: only a copy of the last ball was known, and the counter went to 3.
+#[test]
+fn a_late_copy_of_an_earlier_ball_is_no_second_catch() {
+    let (report, reports, _conns, _latest) = report_server();
+    let (_a, pa) = player(6, report);
+    let _ = next(&reports); // hello
+    let ball = |seq| Ball {
+        round: 3,
+        seq,
+        ring: vec![format!("127.0.0.1:{pa}"), "127.0.0.1:1".into()],
+        hold_ms: 10,
+        hold_us: None,
+        shrink_permille: 0,
+        min_hold_ms: 0,
+        flight_ms: 10,
+        trail: vec![],
+    };
+    for (seq, catches) in [(0, 1), (2, 2)] {
+        send_ball(pa, &ball(seq));
+        match next(&reports) {
+            Report::Caught { seq: s, proof, .. } => {
+                assert_eq!((s, proof.counter), (seq, catches));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(next(&reports), Report::Dropped { .. }));
+        wake(pa);
+    }
+    send_ball(pa, &ball(0)); // answered ok
+    assert!(
+        reports.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a copy is not caught"
+    );
+    send_ball(pa, &ball(4));
+    match next(&reports) {
+        Report::Caught { proof, .. } => assert_eq!(proof.counter, 3),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// A catcher that closes every connection at once costs an attempt almost nothing, so one flight
+/// holds many of them. The wait for an answer doubles at each, and must stop at its limit.
+///
+/// RED BEFORE THE FIX: the 71st doubling of 10 ms overflowed, and the player never reported.
+#[test]
+fn a_catcher_that_hangs_up_at_once_is_a_drop_and_not_a_panic() {
+    let (report, reports, _conns, _latest) = report_server();
+    let catcher = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp = catcher.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for c in catcher.incoming() {
+            let c = c.unwrap();
+            let mut line = String::new();
+            BufReader::new(&c).read_line(&mut line).unwrap();
+        }
+    });
+    let (_a, pa) = player(14, report);
+    let _ = next(&reports); // hello
+    let ball = Ball {
+        round: 1,
+        seq: 0,
+        ring: vec![format!("127.0.0.1:{pa}"), format!("127.0.0.1:{cp}")],
+        hold_ms: 2000,
+        hold_us: None,
+        shrink_permille: 0,
+        min_hold_ms: 2000,
+        flight_ms: 2000,
+        trail: vec![],
+    };
+    send_ball(pa, &ball);
+    assert!(matches!(next(&reports), Report::Caught { .. }));
+    match next(&reports) {
+        Report::Dropped { attempts, .. } => assert!(attempts > 71, "{attempts} attempts"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 /// A round's end reaches a player holding the ball: its throw is abandoned, and it refuses
 /// that round's balls from then on, so a snapshot taken now holds no throw to resume later.
 #[test]
@@ -778,6 +858,48 @@ fn a_throw_cut_at_the_window_keeps_the_refusal_as_its_reason() {
             assert!(reason.contains("refused: not now"), "{reason}");
             assert!(!reason.contains("not an answer"), "{reason}");
         }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// A rootless catcher's host accepts for it before it is awake: the first connection opens and is
+/// never answered. The throw does not wait on it for the rest of its flight, and the catcher,
+/// awake by the next attempt, gets the ball.
+///
+/// RED BEFORE THE FIX: the first attempt held the whole flight and the ball was dropped after 1 try.
+#[test]
+fn an_attempt_nobody_answers_gives_way_to_the_next() {
+    let (report, reports, _conns, _latest) = report_server();
+    let catcher = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp = catcher.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (_asleep, _) = catcher.accept().unwrap();
+        for c in catcher.incoming() {
+            let mut c = c.unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(c, "{{\"type\":\"ok\"}}").unwrap();
+        }
+    });
+    let (_a, pa) = player(13, report);
+    let _ = next(&reports); // hello
+    let ball = Ball {
+        round: 1,
+        seq: 0,
+        ring: vec![format!("127.0.0.1:{pa}"), format!("127.0.0.1:{cp}")],
+        hold_ms: 1000,
+        hold_us: None,
+        shrink_permille: 0,
+        min_hold_ms: 1000,
+        flight_ms: 1000,
+        trail: vec![],
+    };
+    send_ball(pa, &ball);
+    assert!(matches!(next(&reports), Report::Caught { .. }));
+    match next(&reports) {
+        Report::Threw { attempts, .. } => assert!(attempts > 1, "{attempts}"),
         other => panic!("unexpected {other:?}"),
     }
 }

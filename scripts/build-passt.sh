@@ -10,8 +10,8 @@ set -euo pipefail
 
 PASST_COMMIT="f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
 # A release asset of this repository: passt.top serves only the unpatched snapshot.
-PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}-fcvm-27720e36dd54.tar.xz"
-PASST_TARBALL_SHA256="31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4"
+PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}-fcvm-d3caa36f3462.tar.xz"
+PASST_TARBALL_SHA256="01753484fcd10ffd97c90873b361a22dbf39e43dd363bb153e85d93507de22d5"
 # Key the kept source on the archive so a tree from an older pin or patch set is
 # never picked up.
 BUILD_DIR="${BUILD_DIR:-/tmp/passt-build-${PASST_TARBALL_SHA256:0:12}}"

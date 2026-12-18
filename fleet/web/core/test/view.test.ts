@@ -63,12 +63,11 @@ function view(s: ClientState, now: number, over: Partial<WallInput> = {}) {
   });
 }
 
-it("the wall's line stops saying EC2 when the view lists a Lambda tile", () => {
+it("the wall's panel stops saying EC2 when the view lists a Lambda tile", () => {
   const lam = view(stateWith(lambdaFleet()), EPOCH);
-  expect(lam.landing.line).not.toContain("EC2");
-  expect(lam.landing.line).toBe("Each square is a virtual machine with its own NVIDIA GPU. About half are restored by fcvm; the rest are started on AWS the usual way.");
+  expect(lam.landing.added[0]).toBe("About half are restored by fcvm; the rest are started on AWS the usual way.");
   const ec2 = view(stateWith(fleet(2, 2)), EPOCH);
-  expect(ec2.landing.line).toContain("EC2");
+  expect(ec2.landing.added[0]).toContain("EC2");
 });
 
 function race(start: number, over: Partial<RelaunchAll> = {}): RelaunchAll {
@@ -961,8 +960,7 @@ describe("the stage", () => {
     }
     expect(v.labels.sides[0]!.x).toBeLessThan(v.layout!.halfLineX!);
     expect(v.labels.sides[1]!.x).toBeGreaterThan(v.layout!.halfLineX!);
-    expect(v.landing.line).toBe("Each square is a virtual machine with its own NVIDIA GPU. About half are restored by fcvm; the rest are EC2 GPUs started normally.");
-    expect(v.landing.line).toContain("EC2");
+    expect(v.landing.line).toBe("Each square is a virtual machine with its own NVIDIA GPU.");
   });
 
   it("shortens a half's tag to its name when that half is too narrow for the whole tag", () => {
@@ -1406,7 +1404,7 @@ describe("asleep and waking", () => {
     const st = sleeping({ state: "asleep", asleep_since: EPOCH - 600_000, reason: "budget" });
     let s = stateWith(st);
     // Seats full: this viewer watches the broadcast while the fleet is awake.
-    const late = { type: "admission", seat: null, locked: true, reason: "Direct streams are full, so you are watching the broadcast.", direct: null, broadcast: { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 }, seat_free: false, capacity: 500, verify: false };
+    const late = { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 }, seat_free: false, capacity: 500, verify: false };
     s = msg(s, late);
     const media = { base: "/media", meta: null };
     let v = view(s, EPOCH, { media });

@@ -805,6 +805,10 @@ def drive(args) -> dict:
                 height=h,
                 quality=args.quality if args.format == "jpeg" else 0,
             )
+            # The decoded bytes for a caller that keeps them (pages mode's worker, which
+            # writes them after the answer): a reference, no copy and no extra round trip.
+            if getattr(args, "keep_image", False):
+                out["image"] = raw
             stages["decode_ms"] = (time.monotonic() - t) * 1000
             if args.out_prefix:
                 with open(f"{args.out_prefix}.{args.format}", "wb") as f:

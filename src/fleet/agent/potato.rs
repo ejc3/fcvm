@@ -17,11 +17,14 @@ use super::addr::Prefix;
 use super::ring_cpus::{Cpus, Holder, RingCgroup};
 use super::vm::Vm;
 use anyhow::{bail, Context, Result};
-use fleet_core::potato::{CpuSlot, PotatoEvent, PotatoKind, PotatoProof, PotatoRound, RingStats};
+use fleet_core::potato::{
+    CpuSlot, PotatoEvent, PotatoKind, PotatoProof, PotatoRound, RingStats, SnapshotReport,
+    SnapshotStep,
+};
 use fleet_core::protocol::AgentMsg;
 use fleet_potato::{Inbound, Report, BALL_PORT};
 use std::collections::{BTreeMap, VecDeque};
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,8 +36,10 @@ use tokio::sync::{mpsc, watch, Semaphore};
 pub const REPORT_PORT: u16 = 7071;
 /// The snapshot every player is a clone of.
 pub const GOLD: &str = "potato-gold";
-/// The gold VM's address: the last before the players'.
-const GOLD_OFFSET: u32 = 0xfff;
+/// How many addresses the gold VM's is before player 0's: it takes the last one before the players'.
+const GOLD_BEFORE: u128 = 1;
+/// Where a rootless guest reaches its host's loopback (pasta's `--map-host-loopback`).
+const HOST_FROM_GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 /// How long a wake may take before it counts as failed.
 const WAKE_DEADLINE: Duration = Duration::from_secs(60);
 /// How long a first boot (the gold's, or a clone's assignment) may take.
@@ -65,13 +70,89 @@ const RING_STOP_GRACE: Duration = Duration::from_secs(20);
 /// plus this after it began, whatever is left: well inside the agent unit's 60 s to stop.
 const RING_KILL_WAIT: Duration = Duration::from_secs(5);
 
+/// How the players' ball ports are reached.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Net {
+    /// Every player at an address of its own in the host's prefix: a throw goes from one VM
+    /// to the next, routed by the host.
+    Routed(Prefix),
+    /// On a host with no prefix, or in a container: player `n`'s ball port is published on the
+    /// host's loopback at `ports_from + n`, and the gold's at the port after the last player's.
+    /// A throw leaves the thrower's VM for its host's loopback, where the catcher's port is.
+    Rootless { ports_from: u16, players: u32 },
+}
+
+impl Net {
+    /// The host port of player `n` (`players`: the gold) without a prefix.
+    fn port(ports_from: u16, n: u32) -> Result<u16> {
+        u16::try_from(n)
+            .ok()
+            .and_then(|n| ports_from.checked_add(n))
+            .filter(|port| *port != 0)
+            .with_context(|| format!("no host port is left for potato player {n}"))
+    }
+
+    /// Where the agent reaches player `n`'s ball port.
+    fn player(&self, n: u32) -> Result<SocketAddr> {
+        Ok(match self {
+            Net::Routed(prefix) => (prefix.player_address(n)?, BALL_PORT).into(),
+            Net::Rootless { ports_from, .. } => {
+                (Ipv4Addr::LOCALHOST, Self::port(*ports_from, n)?).into()
+            }
+        })
+    }
+
+    fn gold(&self) -> Result<SocketAddr> {
+        Ok(match self {
+            Net::Routed(prefix) => {
+                let first = u128::from(prefix.player_address(0)?);
+                (Ipv6Addr::from(first - GOLD_BEFORE), BALL_PORT).into()
+            }
+            Net::Rootless { players, .. } => self.player(*players)?,
+        })
+    }
+
+    /// Where another player reaches player `n`'s ball port: its entry in the ball's ring.
+    fn catcher(&self, n: u32) -> Result<SocketAddr> {
+        let mut at = self.player(n)?;
+        if matches!(self, Net::Rootless { .. }) {
+            at.set_ip(HOST_FROM_GUEST.into());
+        }
+        Ok(at)
+    }
+
+    /// The network arguments of an fcvm command whose VM's ball port is reached at `at`.
+    fn args(&self, at: SocketAddr) -> Vec<String> {
+        match self {
+            Net::Routed(prefix) => vec![
+                "--ipv6-prefix".into(),
+                prefix.to_string(),
+                "--ipv6-address".into(),
+                at.ip().to_string(),
+            ],
+            Net::Rootless { .. } => vec!["--publish".into(), format!("{at}:{BALL_PORT}")],
+        }
+    }
+
+    /// The host ports the ring's VMs listen on.
+    pub fn host_ports(&self) -> Result<Vec<(String, u16)>> {
+        let Net::Rootless { players, .. } = self else {
+            return Ok(vec![]);
+        };
+        (0..*players)
+            .map(|n| Ok((format!("potato player {n}"), self.player(n)?.port())))
+            .chain([Ok(("the potato gold VM".into(), self.gold()?.port()))])
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PotatoCfg {
     pub fcvm: PathBuf,
     pub image: String,
     /// The most players this host runs.
     pub players: u32,
-    pub prefix: Prefix,
+    pub net: Net,
     pub mem_mib: u32,
     /// `snapshot create --memory-dir` for a sleep; None keeps the memory on the store.
     pub sleep_memory_dir: Option<PathBuf>,
@@ -113,19 +194,19 @@ impl PotatoCfg {
     }
 
     fn gold_args(&self) -> Result<Vec<String>> {
-        let addr = self.prefix.player_address(0)?;
-        let gold = Ipv6Addr::from(u128::from(addr) - 0x1000 + u128::from(GOLD_OFFSET));
-        Ok(vec![
+        let mut args: Vec<String> = vec![
             "podman".into(),
             "run".into(),
             "--name".into(),
             GOLD.into(),
             "--network".into(),
-            "routed".into(),
-            "--ipv6-prefix".into(),
-            self.prefix.to_string(),
-            "--ipv6-address".into(),
-            gold.to_string(),
+            match self.net {
+                Net::Routed(_) => "routed".into(),
+                Net::Rootless { .. } => "rootless".into(),
+            },
+        ];
+        args.extend(self.net.args(self.net.gold()?));
+        args.extend([
             "--mem".into(),
             self.mem_mib.to_string(),
             "--cpu".into(),
@@ -133,23 +214,22 @@ impl PotatoCfg {
             "--forward-localhost".into(),
             REPORT_PORT.to_string(),
             self.image.clone(),
-        ])
+        ]);
+        Ok(args)
     }
 
     /// `fcvm snapshot run` of `snapshot` as player `n`.
     fn restore_args(&self, snapshot: &str, n: u32) -> Result<Vec<String>> {
-        Ok(vec![
+        let mut args: Vec<String> = vec![
             "snapshot".into(),
             "run".into(),
             "--snapshot".into(),
             snapshot.into(),
             "--name".into(),
             Self::tag(n),
-            "--ipv6-prefix".into(),
-            self.prefix.to_string(),
-            "--ipv6-address".into(),
-            self.prefix.player_address(n)?.to_string(),
-        ])
+        ];
+        args.extend(self.net.args(self.net.player(n)?));
+        Ok(args)
     }
 }
 
@@ -254,6 +334,8 @@ pub(crate) struct Failed {
 /// An operation's end. Every variant that frees a CPU carries an [`Exited`].
 pub(crate) enum Done {
     Gold(Result<()>, Exited),
+    /// The gold's machine is up, and its snapshot is next.
+    GoldUp,
     RetryGold,
     Booted(u32, Result<Ready, Failed>),
     Slept(u32, Result<BTreeMap<String, f64>>, f64, Exited),
@@ -323,13 +405,13 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// One message to a player's ball port and its one-line answer.
-async fn ask(addr: Ipv6Addr, msg: &Inbound, deadline: Duration) -> Result<String> {
+async fn ask(addr: SocketAddr, msg: &Inbound, deadline: Duration) -> Result<String> {
     tokio::time::timeout(deadline, async {
-        let c = TcpStream::connect((addr, BALL_PORT)).await?;
+        let c = TcpStream::connect(addr).await?;
         exchange(c, msg).await
     })
     .await
-    .with_context(|| format!("[{addr}]:{BALL_PORT} did not answer in {deadline:?}"))?
+    .with_context(|| format!("{addr} did not answer in {deadline:?}"))?
 }
 
 /// `msg` over a connection to a player's ball port, and the player's one-line answer.
@@ -346,22 +428,17 @@ async fn exchange(mut c: TcpStream, msg: &Inbound) -> Result<String> {
 /// One probe of a player's ball port: its connect within the budget's connect timeout, and
 /// once connected (the player listens) its answer within the budget's answer timeout.
 async fn probe(
-    addr: Ipv6Addr,
+    addr: SocketAddr,
     budget: super::probe::Budget,
     connected: super::probe::Connected,
 ) -> Result<String> {
-    let c = tokio::time::timeout(budget.connect, TcpStream::connect((addr, BALL_PORT)))
+    let c = tokio::time::timeout(budget.connect, TcpStream::connect(addr))
         .await
-        .with_context(|| {
-            format!(
-                "[{addr}]:{BALL_PORT} did not accept a connection in {:?}",
-                budget.connect
-            )
-        })??;
+        .with_context(|| format!("{addr} did not accept a connection in {:?}", budget.connect))??;
     connected.mark();
     tokio::time::timeout(budget.answer, exchange(c, &Inbound::Probe))
         .await
-        .with_context(|| format!("[{addr}]:{BALL_PORT} did not answer in {:?}", budget.answer))?
+        .with_context(|| format!("{addr} did not answer in {:?}", budget.answer))?
 }
 
 /// How a player's ball port is probed (see [`super::probe`]): every 10 ms with 25 ms for a
@@ -377,7 +454,7 @@ const LISTEN_PACE: super::probe::Pace = super::probe::Pace {
 /// Probe a player's ball port until it answers, up to `deadline`. A probe sent before the port
 /// accepts is lost and its connect ends only at its timeout; the next does not wait for it in
 /// the first second of the wait.
-async fn until_listening(addr: Ipv6Addr, deadline: Duration) -> Result<Instant> {
+async fn until_listening(addr: SocketAddr, deadline: Duration) -> Result<Instant> {
     let mut probes = super::probe::Probes::new(LISTEN_PACE, |budget, connected| {
         probe(addr, budget, connected)
     });
@@ -400,7 +477,7 @@ async fn until_listening(addr: Ipv6Addr, deadline: Duration) -> Result<Instant> 
                 Err(e) => last = format!("{e:#}"),
             },
             _ = &mut end => bail!(
-                "[{addr}]:{BALL_PORT} never answered a probe: {}",
+                "{addr} never answered a probe: {}",
                 last.trim()
             ),
         }
@@ -443,6 +520,12 @@ async fn run_fcvm(
     }
     Ok(text)
 }
+
+/// How long a save's `fcvm snapshot create` may take. It waits up to
+/// [`RESTORE_ACKNOWLEDGEMENT_WAIT_SECS`] for a restore and then takes 0.3 to 3 s. One that never
+/// returned (its process could start no thread) left its player saving for ever, and every
+/// later round ended when the ball came to that player.
+const SAVE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long the agent waits for a slept player's fcvm to exit after `snapshot create --stop`.
 const REAP_DEADLINE: Duration = Duration::from_secs(40);
@@ -561,6 +644,7 @@ pub async fn run(
     let ops = Arc::new(FcvmOps {
         cfg: cfg.clone(),
         sleep_memory,
+        save_deadline: SAVE_DEADLINE,
         boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
         tasks: Default::default(),
         saves: Default::default(),
@@ -575,6 +659,8 @@ pub async fn run(
         players: (0..cfg.players).map(|_| Player::new()).collect(),
         cpus: Cpus::new(cfg.cpus),
         gold_ready: false,
+        snapshot: (SnapshotStep::Boot, Instant::now()),
+        tell_snapshot: false,
         wakes: VecDeque::new(),
         playing: None,
         late: None,
@@ -860,6 +946,8 @@ impl SleepMemory {
 }
 
 pub(crate) struct FcvmOps {
+    /// [`SAVE_DEADLINE`], shorter in a test.
+    save_deadline: Duration,
     cfg: Arc<PotatoCfg>,
     /// None: sleeps keep their memory on the store.
     sleep_memory: Option<Arc<SleepMemory>>,
@@ -1128,9 +1216,7 @@ impl Ops for FcvmOps {
             failed,
             async move {
                 let started = cfg.gold_args().and_then(|args| {
-                    let addr: Ipv6Addr = args
-                        [args.iter().position(|a| a == "--ipv6-address").unwrap() + 1]
-                        .parse()?;
+                    let addr = cfg.net.gold()?;
                     Ok((holder.hold(start_vm(&cfg, &args, GOLD)?), addr))
                 });
                 let (mut gold, addr) = match started {
@@ -1144,6 +1230,7 @@ impl Ops for FcvmOps {
                     while_running(&mut gold, GOLD, until_listening(addr, BOOT_DEADLINE)).await;
                 let created = async {
                     listening?;
+                    let _ = done.send(Done::GoldUp);
                     run_fcvm(
                         &cfg.fcvm,
                         &[
@@ -1184,7 +1271,7 @@ impl Ops for FcvmOps {
             async move {
                 let r = async {
                     let _slot = slots.acquire().await.map_err(|e| unstarted(e.into()))?;
-                    let addr = cfg.prefix.player_address(n).map_err(unstarted)?;
+                    let addr = cfg.net.player(n).map_err(unstarted)?;
                     let args = cfg.restore_args(GOLD, n).map_err(unstarted)?;
                     let mut vm =
                         holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
@@ -1232,9 +1319,10 @@ impl Ops for FcvmOps {
         let vm = vm.map(|vm| holder.hold(vm));
         let failed = move |error, exited| Done::Slept(n, Err(error), 0.0, exited);
         let op = format!("save of player {n}");
+        let deadline = self.save_deadline;
         self.spawn_op(true, op, holder, done.clone(), failed, async move {
             let started = Instant::now();
-            if let (Some(round), Ok(addr)) = (stop, cfg.prefix.player_address(n)) {
+            if let (Some(round), Ok(addr)) = (stop, cfg.net.player(n)) {
                 if let Err(e) = ask(addr, &Inbound::Stop { round }, Duration::from_secs(2)).await {
                     tracing::warn!(player = n, round, error = %format!("{e:#}"), "potato: a round's end did not reach a player");
                 }
@@ -1252,12 +1340,20 @@ impl Ops for FcvmOps {
             let create = Instant::now();
             let reservation = sleep_memory.as_ref().and_then(|m| m.reserve(n));
             let memory_dir = reservation.as_ref().map(|r| r.memory.dir.clone());
-            let r = run_fcvm(
-                &cfg.fcvm,
-                &PotatoCfg::sleep_args(n, vm.pid, memory_dir.as_deref()),
-                cfg.cgroup.as_deref(),
+            let args = PotatoCfg::sleep_args(n, vm.pid, memory_dir.as_deref());
+            // At the deadline the command is killed (`kill_on_drop`), and its VM is stopped below
+            // as after any save that failed.
+            let r = match tokio::time::timeout(
+                deadline,
+                run_fcvm(&cfg.fcvm, &args, cfg.cgroup.as_deref()),
             )
-            .await;
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!(
+                    "fcvm snapshot create had not returned after {deadline:?}"
+                )),
+            };
             match (reservation, &sleep_memory) {
                 (Some(reservation), _) => reservation.finish(),
                 (None, Some(memory)) if r.is_ok() => memory.left(n),
@@ -1312,7 +1408,7 @@ impl Ops for FcvmOps {
                 let started = Instant::now();
                 let r = async {
                     let args = cfg.restore_args(&PotatoCfg::tag(n), n).map_err(unstarted)?;
-                    let addr = cfg.prefix.player_address(n).map_err(unstarted)?;
+                    let addr = cfg.net.player(n).map_err(unstarted)?;
                     let mut vm =
                         holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
                     let listening = while_running(&mut vm, &PotatoCfg::tag(n), async {
@@ -1375,7 +1471,7 @@ impl Ops for FcvmOps {
                 let ring = o
                     .ring
                     .iter()
-                    .map(|n| Ok(format!("[{}]:{BALL_PORT}", cfg.prefix.player_address(*n)?)))
+                    .map(|n| Ok(cfg.net.catcher(*n)?.to_string()))
                     .collect::<Result<Vec<_>>>()?;
                 let hold_ms = o.pace_ms.map_or(o.hold_ms, |p| o.hold_ms.min(p));
                 let ball = fleet_potato::Ball {
@@ -1389,7 +1485,7 @@ impl Ops for FcvmOps {
                     flight_ms: o.flight_ms,
                     trail: Vec::new(),
                 };
-                let first = cfg.prefix.player_address(o.ring[0])?;
+                let first = cfg.net.player(o.ring[0])?;
                 let answer = ask(first, &Inbound::Ball(ball), Duration::from_secs(5)).await?;
                 if let Err(e) = fleet_potato::Reply::ok(&answer) {
                     bail!("the first player refused the ball: {e}");
@@ -1402,7 +1498,7 @@ impl Ops for FcvmOps {
     }
 
     fn pace(&self, n: u32, round: u64, hold_ms: u64) {
-        let Ok(addr) = self.cfg.prefix.player_address(n) else {
+        let Ok(addr) = self.cfg.net.player(n) else {
             return;
         };
         self.spawn(async move {
@@ -1430,6 +1526,10 @@ struct Driver {
     /// Which machines hold one of the ring's CPUs. `set` is its only writer for the players.
     cpus: Cpus,
     gold_ready: bool,
+    /// The step of making the gold, and when it started.
+    snapshot: (SnapshotStep, Instant),
+    /// The coordinator wants to hear the steps (the last order said so).
+    tell_snapshot: bool,
     /// The wakes of the last [`WAKE_WINDOW`] (and always the latest): when each ended, and
     /// how long it took, ms.
     wakes: VecDeque<(Instant, f64)>,
@@ -1476,12 +1576,25 @@ impl Driver {
     }
 
     fn player_of(&self, addr: &str) -> Option<u32> {
-        let ip: Ipv6Addr = addr
-            .rsplit_once(':')
-            .map(|(h, _)| h.trim_start_matches('[').trim_end_matches(']'))?
-            .parse()
-            .ok()?;
-        (0..self.cfg.players).find(|n| self.cfg.prefix.player_address(*n).ok() == Some(ip))
+        let addr: SocketAddr = addr.parse().ok()?;
+        (0..self.cfg.players).find(|n| self.cfg.net.catcher(*n).ok() == Some(addr))
+    }
+
+    /// The gold is at `step` from now on.
+    fn snapshot_step(&mut self, step: SnapshotStep) {
+        self.snapshot = (step, Instant::now());
+        self.report_snapshot();
+    }
+
+    /// Tell the coordinator, and with it the page, how far the gold is, when it asked.
+    fn report_snapshot(&self) {
+        if self.tell_snapshot {
+            let (step, since) = self.snapshot;
+            let for_ms = since.elapsed().as_millis() as u64;
+            let _ = self
+                .out
+                .send(AgentMsg::PotatoSnapshot(SnapshotReport { step, for_ms }));
+        }
     }
 
     fn make_gold(&mut self) {
@@ -1489,10 +1602,15 @@ impl Driver {
         // so a CPU is free.
         let held = self.cpus.take(Holder::Gold);
         debug_assert!(held, "the gold is made while players hold every CPU");
+        self.snapshot_step(SnapshotStep::Boot);
         self.ops.make_gold(self.done.clone());
     }
 
     fn order(&mut self, order: Option<PotatoRound>) {
+        self.tell_snapshot = order.as_ref().is_some_and(|o| o.snapshot_steps);
+        // A step before this order was told to nobody, or to a coordinator that is gone. So may
+        // the last one be: the gold can be done between two rounds.
+        self.report_snapshot();
         let same =
             matches!((&self.playing, &order), (Some(p), Some(o)) if p.order.round == o.round);
         if same {
@@ -2014,11 +2132,13 @@ impl Driver {
                 match made {
                     Ok(()) => {
                         tracing::info!("potato: the player snapshot is ready");
+                        self.snapshot_step(SnapshotStep::Ready);
                         self.gold_ready = true;
                         self.advance();
                     }
                     Err(e) => {
                         tracing::error!(error = %format!("{e:#}"), "potato: making the player snapshot failed; retrying in 10 s");
+                        self.snapshot_step(SnapshotStep::Retry);
                         let done = self.done.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2027,6 +2147,7 @@ impl Driver {
                     }
                 }
             }
+            Done::GoldUp => self.snapshot_step(SnapshotStep::Save),
             Done::RetryGold => self.make_gold(),
             Done::Booted(n, Ok(ready)) => {
                 self.players[n as usize].vm = ready.vm;
@@ -2264,7 +2385,7 @@ mod tests {
                 fcvm: "fcvm".into(),
                 image: "img".into(),
                 players,
-                prefix: Prefix::parse("2001:db8::/80").unwrap(),
+                net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
                 sleep_memory_dir: None,
                 sleep_memory_cap_mib: 0,
@@ -2277,6 +2398,8 @@ mod tests {
             players: (0..players).map(|_| Player::new()).collect(),
             cpus: Cpus::new(cpus),
             gold_ready: false,
+            snapshot: (SnapshotStep::Boot, Instant::now()),
+            tell_snapshot: false,
             wakes: VecDeque::new(),
             playing: None,
             late: None,
@@ -2295,6 +2418,7 @@ mod tests {
             flight_ms: 100,
             colours: 12,
             pace_ms: None,
+            snapshot_steps: false,
         }
     }
 
@@ -2353,6 +2477,57 @@ mod tests {
         d.wakes.push_back((Instant::now(), wake_ms));
         rec.take();
         (d, rec, out)
+    }
+
+    /// Without a prefix each player's ball port is a port of the host's loopback, which another
+    /// player reaches at the gateway of its own network; the agent knows a thrower's target by
+    /// that address.
+    #[test]
+    fn a_rootless_ring_throws_through_the_hosts_loopback() {
+        let net = Net::Rootless {
+            ports_from: 21000,
+            players: 3,
+        };
+        let (d, ..) = driver(3);
+        let mut cfg = (*d.cfg).clone();
+        cfg.net = net.clone();
+        let has = |args: &[String], words: &[&str]| args.windows(words.len()).any(|w| w == words);
+        let gold = cfg.gold_args().unwrap();
+        assert!(has(&gold, &["--network", "rootless"]), "{gold:?}");
+        assert!(
+            has(&gold, &["--publish", "127.0.0.1:21003:7070"]),
+            "{gold:?}"
+        );
+        assert!(has(&gold, &["--forward-localhost", "7071"]), "{gold:?}");
+        let clone = cfg.restore_args(GOLD, 2).unwrap();
+        assert!(
+            has(&clone, &["--publish", "127.0.0.1:21002:7070"]),
+            "{clone:?}"
+        );
+        assert!(!clone.iter().any(|a| a.contains("ipv6")), "{clone:?}");
+        assert_eq!(net.player(1).unwrap().to_string(), "127.0.0.1:21001");
+        assert_eq!(net.catcher(1).unwrap().to_string(), "10.0.2.2:21001");
+        let d = Driver {
+            cfg: Arc::new(cfg),
+            ..d
+        };
+        assert_eq!(d.player_of("10.0.2.2:21001"), Some(1));
+        assert_eq!(d.player_of("10.0.2.2:21003"), None, "the gold is no player");
+        let ports: Vec<u16> = net.host_ports().unwrap().iter().map(|p| p.1).collect();
+        assert_eq!(ports, [21000, 21001, 21002, 21003]);
+        // Past the last port, and port 0, for which the host picks another one.
+        for ports_from in [65534, 0] {
+            let net = Net::Rootless {
+                ports_from,
+                players: 2,
+            };
+            assert!(net.host_ports().is_err(), "from port {ports_from}");
+        }
+
+        let routed = Net::Routed(Prefix::parse("2001:db8::/80").unwrap());
+        assert_eq!(routed.gold().unwrap().to_string(), "[2001:db8::fff]:7070");
+        assert_eq!(routed.catcher(1).unwrap().to_string(), addr(1));
+        assert_eq!(routed.host_ports().unwrap(), []);
     }
 
     #[test]
@@ -2601,6 +2776,7 @@ mod tests {
                 flight_ms: 100,
                 colours: 12,
                 pace_ms: None,
+                snapshot_steps: false,
             },
             seq: 3,
             caught: true,
@@ -2631,6 +2807,7 @@ mod tests {
                 flight_ms: 100,
                 colours: 12,
                 pace_ms: None,
+                snapshot_steps: false,
             },
             seq: 400,
             caught: true,
@@ -2902,7 +3079,7 @@ mod tests {
                 fcvm: "/nonexistent/fcvm".into(),
                 image: "img".into(),
                 players: 2,
-                prefix: Prefix::parse("2001:db8::/80").unwrap(),
+                net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
                 sleep_memory_dir: None,
                 sleep_memory_cap_mib: 0,
@@ -2910,6 +3087,7 @@ mod tests {
                 cgroup: None,
             }),
             sleep_memory: None,
+            save_deadline: SAVE_DEADLINE,
             boot_slots: Arc::new(Semaphore::new(0)),
             tasks: Default::default(),
             saves: Default::default(),
@@ -2946,6 +3124,45 @@ mod tests {
         assert_eq!((rec.take(), d.cpus.in_use()), (vec!["gold".to_string()], 1));
         d.done(Done::Gold(Ok(()), Exited::none()));
         assert_eq!(d.cpus.in_use(), 0);
+    }
+
+    /// A coordinator that asks hears the step the snapshot is at, and then each one when it
+    /// starts, a failed try and the next one too. One that does not ask would close the
+    /// connection on the message, so it is sent none.
+    #[tokio::test]
+    async fn each_step_of_the_players_snapshot_is_reported_to_a_coordinator_that_asks() {
+        let steps = |out: &mut mpsc::UnboundedReceiver<AgentMsg>| -> Vec<_> {
+            std::iter::from_fn(|| out.try_recv().ok())
+                .filter_map(|m| match m {
+                    AgentMsg::PotatoSnapshot(report) => Some(report.step),
+                    _ => None,
+                })
+                .collect()
+        };
+        use SnapshotStep::*;
+        for asks in [true, false] {
+            let (mut d, _rec, mut out) = driver_on(5, 3);
+            d.make_gold();
+            assert_eq!(steps(&mut out), [], "nobody asked yet");
+            let mut order = round(1, vec![0, 1, 2], 400);
+            order.snapshot_steps = asks;
+            d.order(Some(order));
+            d.done(Done::GoldUp);
+            d.done(Done::Gold(Err(anyhow::anyhow!("no space")), Exited::none()));
+            d.done(Done::RetryGold);
+            d.done(Done::GoldUp);
+            d.done(Done::Gold(Ok(()), Exited::none()));
+            let all = [Boot, Save, Retry, Boot, Save, Ready];
+            assert_eq!(steps(&mut out), if asks { &all[..] } else { &[] });
+            // The gold done between two rounds: the next order hears of it.
+            d.order(None);
+            d.snapshot_step(Ready);
+            assert_eq!(steps(&mut out), []);
+            let mut order = round(2, vec![0, 1, 2], 400);
+            order.snapshot_steps = asks;
+            d.order(Some(order));
+            assert_eq!(steps(&mut out), if asks { &all[5..] } else { &[] });
+        }
     }
 
     /// New players boot as CPUs allow, those the ball reaches last first: each sleeps once
@@ -3320,7 +3537,7 @@ mod tests {
                 fcvm,
                 image: "img".into(),
                 players: 4,
-                prefix: Prefix::parse("2001:db8::/80").unwrap(),
+                net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
                 sleep_memory_dir: None,
                 sleep_memory_cap_mib: 0,
@@ -3328,6 +3545,7 @@ mod tests {
                 cgroup: None,
             }),
             sleep_memory: None,
+            save_deadline: SAVE_DEADLINE,
             boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
             tasks: Default::default(),
             saves: Default::default(),
@@ -3398,6 +3616,39 @@ mod tests {
             gone(create),
             "fcvm snapshot create does not run on without the agent"
         );
+    }
+
+    /// A save whose `fcvm snapshot create` never returns fails at its deadline: the command and
+    /// the VM it was saving are gone, and the driver hears of it, so the player starts again
+    /// from the gold. The player used to stay saving for ever.
+    #[tokio::test]
+    async fn a_save_that_never_returns_fails_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ops = fake_fcvm(dir.path(), "trap '' TERM; ready; exec sleep 30", "exit 0");
+        Arc::get_mut(&mut ops).unwrap().save_deadline = Duration::from_secs(3);
+        let (vm, vm_pid) = stand_in(dir.path(), ": > \"$READY\"; exec sleep 30").await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ops.sleep(0, Some(vm), None, tx);
+        let create = pid_in(&dir.path().join("create.pid")).await;
+        let done = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("the save ends at its deadline");
+        let Some(Done::Slept(0, Err(e), _, _)) = done else {
+            panic!("the save did not fail");
+        };
+        assert!(
+            format!("{e:#}").contains("had not returned after 3s"),
+            "{e:#}"
+        );
+        assert!(gone(vm_pid), "the VM is gone when the failure is told");
+        // the command was killed at the deadline; tokio reaps it a moment later
+        for _ in 0..200 {
+            if gone(create) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("fcvm snapshot create runs on");
     }
 
     /// A save that finishes within the ring's time is left to finish: its snapshot is whole,
@@ -3978,7 +4229,7 @@ mod tests {
                 fcvm,
                 image: "img".into(),
                 players: 2,
-                prefix: Prefix::parse("2001:db8::/80").unwrap(),
+                net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
                 sleep_memory_dir: None,
                 sleep_memory_cap_mib: 0,
@@ -3986,6 +4237,7 @@ mod tests {
                 cgroup: None,
             }),
             sleep_memory: None,
+            save_deadline: SAVE_DEADLINE,
             boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
             tasks: Default::default(),
             saves: Default::default(),

@@ -15,6 +15,7 @@ import {
   ladderBarsOf,
   perCpu,
   slotsLayout,
+  makingFits,
   centreClear,
   dropCard,
   dropHeadline,
@@ -103,6 +104,7 @@ function potato(over: Partial<Potato> = {}): Potato {
     size: 4,
     colours: 12,
     capacity: 96,
+    snapshot: null,
     cpus: null,
     confined: null,
     next_round_at: null,
@@ -561,6 +563,12 @@ describe("where the CPU slots go", () => {
     expect(slotsLayout(geo(1000, 760, 32), 8).chip).toBe(40);
   });
 
+  it("puts what the host makes in the ring where it covers no tile, and under the ring on a phone", () => {
+    expect(makingFits(geo(880, 710, 16))).toBe(true);
+    expect(makingFits(geo(800, 610, 32))).toBe(true);
+    expect(makingFits(geo(288, 288, 8))).toBe(false);
+  });
+
   it("drops the labels, then the centre, as the ring shrinks, and never packs the box where it would cross the arc", () => {
     const forms = [700, 600, 520, 460, 400, 358].map((w) => slotsLayout(geo(w, w, 32), 8).form);
     // never the labelled form again once it has been dropped
@@ -728,6 +736,19 @@ describe("Faster and Restart", () => {
 });
 
 describe("the view", () => {
+  it("says what the host makes before the first player can start, and not that a catch is awaited", () => {
+    const first: PotatoRound = { ...potato().round!, seq: null };
+    const during = (step: string) => potatoView(input(stateWith(potato({ round: first, snapshot: { step, at: T - 3_000 } }))));
+    expect(during("boot").making!.line).toBe("starting it, 3 s");
+    expect(during("save").making!.line).toBe("saving it, 3 s");
+    expect(during("retry").making!.line).toContain("next try");
+    expect(during("boot").ring!.caption).toBe("Making the machine every player is a copy of: starting it, 3 s");
+    expect(during("boot").cpuSlots).toBeNull();
+    const after = potatoView(input(stateWith(potato({ round: first }))));
+    expect(after.making).toBeNull();
+    expect(after.ring!.caption).toBe(`Ring of ${first.size}: waiting for the first catch`);
+  });
+
   it("says what it is waiting for when there is no game", () => {
     expect(potatoView(input(initialState())).empty).toBe("Connecting to the fleet.");
     expect(potatoView(input(reduce(initialState(), { type: "socket", status: "closed", at: T }))).empty).toBe("Cannot reach the fleet yet. Trying again.");

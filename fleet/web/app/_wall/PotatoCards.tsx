@@ -97,8 +97,9 @@ export function DensityCard({ d }: { d: DensityView }) {
 }
 
 const W = 320;
-const H = 150;
-const PAD = { l: 30, r: 8, t: 20, b: 28 };
+const H = 160;
+// room over the top line for its words, clear of the line and of a point on it
+const PAD = { l: 30, r: 8, t: 30, b: 28 };
 
 /** CPUs in use against pace, with the allotment as the line no wake can pass. */
 export function ChartCard({ c }: { c: ChartView }) {
@@ -115,7 +116,7 @@ export function ChartCard({ c }: { c: ChartView }) {
       <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${c.title}: ${c.points.length} laps, ${c.k} ${c.noun} is the limit`}>
         <line className="axis" x1={PAD.l} y1={H - PAD.b} x2={W - PAD.r} y2={H - PAD.b} />
         <line className="k-line" x1={PAD.l} y1={y(c.k)} x2={W - PAD.r} y2={y(c.k)} />
-        <text className="k-label" x={PAD.l + 4} y={y(c.k) - 5}>
+        <text className="k-label" x={PAD.l + 4} y={y(c.k) - 12}>
           {c.kLabel}
         </text>
         <path className="steps" d={d} />

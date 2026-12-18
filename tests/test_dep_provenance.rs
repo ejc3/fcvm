@@ -243,7 +243,11 @@ fn run_make(fcvm_dir: &Path, target: &str) -> std::process::Output {
         // interleave other goals' output into the lines under assertion.
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS")
-        .env_remove("FUSE_BACKEND_RS_OVERRIDE");
+        .env_remove("FUSE_BACKEND_RS_OVERRIDE")
+        // The fixtures' only dependencies are path crates and git repositories in the
+        // scratch directory (file://), which Cargo's offline mode refuses to fetch: a suite
+        // started with CARGO_NET_OFFLINE=true failed the fixture build here (#2605).
+        .env_remove("CARGO_NET_OFFLINE");
     drop_priv(&mut cmd);
     // The test process may have written into the scratch since the last
     // chown; hand the whole tree back to the identity the children run as.
