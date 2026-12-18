@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { potatoColour } from "../core/potato.ts";
-import { admin, mockState, expectLanding, visibleBox } from "./helpers.ts";
+import { admin, mockState, expectLanding, openPotato, visibleBox } from "./helpers.ts";
 
 type MockRound = { id: number; size: number; started_at: number; hold_ms: number; pace_ms: number | null; holder: number | null };
 type MockPotato = { size: number; round: MockRound | null; next_round_at: number | null; ladder: { size: number; rounds: number; record_pace: number | null }[] };
@@ -17,11 +17,6 @@ const tiles = (page: Page) => page.getByTestId("potato-tile");
 async function startAt(size: number): Promise<void> {
   await admin("/mock/potato", { cpus: 0, players: 8, size, next_in_ms: 500 });
   await expect.poll(async () => (await mockPotato()).round?.size ?? null, { timeout: 10_000 }).toBe(size);
-}
-
-async function openPotato(page: Page): Promise<void> {
-  await page.goto("/?mode=potato&debug=1");
-  await page.waitForFunction(() => window.__potato !== undefined);
 }
 
 /** Every visible element with text of its own under 14 px, or under 4.5:1 against what is behind it (opacity included). */
@@ -475,7 +470,8 @@ test("density: with no allotment (an old agent) the page shows the ring, the mac
 });
 test("potato: the ring is one tab stop; arrows, Home and End move between tiles; a click shows no card, the keyboard does, Escape dismisses it", async ({ page }) => {
   await startAt(8);
-  await openPotato(page);
+  await openPotato(page, { late: true });
+  await expect(tiles(page)).toHaveCount(8);
   const tabbable = await tiles(page).evaluateAll((els) => els.filter((e) => (e as HTMLElement).tabIndex === 0).length);
   expect(tabbable).toBe(1);
   const readout = page.getByTestId("potato-readout");
@@ -504,6 +500,7 @@ test("potato: the stage is a labelled group that owns the named tiles", async ({
   await startAt(8);
   await openPotato(page);
   await expect(page.getByTestId("potato-stage")).toHaveAttribute("role", "group");
+  await expect(tiles(page)).toHaveCount(8);
   for (const t of await tiles(page).all()) await expect(t).toHaveAttribute("aria-label", /^Player \d/);
 });
 
