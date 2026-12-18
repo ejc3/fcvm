@@ -1869,6 +1869,7 @@ HTTP/1.1 connections to one host): 7 connections. A source is an IPv4 address or
 | connections of any kind in all | 2048 | 256 x 7 = 1792, with a margin for handshakes in progress and a reloading page's old connections | closed at accept, before any TLS: no response |
 | connections of any kind from one source | 64 | 8 x 7 = 56, with the same margin | closed at accept |
 | new connections from one source | a burst of 64, then 16 a second | eight viewers reconnecting their seven connections at once; the page reconnects after 0.5 s, doubling to 10 s, under 6 a second for eight at the cap | closed at accept |
+| new connections from all sources together | a burst of 2048, then 256 a second | 256 viewers reconnecting their seven connections at once after the frame process restarts (1792); 256 viewers at the 10 s cap open 179 a second; without it each source, and each IPv6 /64 is one, has a burst of its own | closed at accept |
 
 The same limits apply on both paths, to the viewer's own address. Over IPv6 a viewer connects
 straight to the socket. Over IPv4 it connects through the host's IPv4 front, which connects from
