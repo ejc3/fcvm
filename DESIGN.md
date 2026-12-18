@@ -1692,17 +1692,18 @@ the VM's fcvm exits or its state is removed. A VM that was booted is not checked
 
 **Zero pages are holes**: with the default Firecracker build (`[firecracker]` in `rootfs-config.toml`, used by every
 kernel profile that does not set its own `firecracker_repo`), a Full snapshot written to a new memory file leaves
-every all-zero 4 KiB page as a hole. The fork tests each page as it dumps, so `memory.bin` stores only the non-zero
-pages and a hole reads back as zeros. With dirty tracking on, a diff from that build also holds the pages a discard
-emptied (balloon inflation, free page reporting) as zeros: a discard is not a guest write, so KVM's dirty log never
-records it, and the fork marks each discarded range itself. A diff writes every page the VM touched or a discard
-emptied, zeros included, and its merge punches each run of its all-zero pages at least `MERGE_MIN_PUNCH` long,
-measured within its 8 MiB merge window, as a hole, so memory a restored guest gave back in runs that long is a hole in
-its snapshot. The `nested` arm64 profile builds its own NV2 fork, which writes every page of a Full snapshot that
-holds data, leaves the pages the guest never wrote as holes without reading them (reading one would map it to the
-zero page, and the guest's first write after the resume would then be a copy-on-write, #1264), and leaves discarded
-pages out of a diff. A diff starts from a clone or copy of the parent's `memory.bin`,
-which on btrfs shares the parent's extents, so a child keeps its parent's holes.
+every run of all-zero 4 KiB pages of 64 KiB or more as a hole, which reads back as zeros. The fork tests each page as
+it dumps. A shorter run is written with the data around it, because each hole ends an extent, and a guest with
+scattered free memory gave a file of more than a million. With dirty tracking on, a diff from that build also holds
+the pages a discard emptied (balloon inflation, free page reporting) as zeros: a discard is not a guest write, so
+KVM's dirty log never records it, and the fork marks each discarded range itself. A diff writes every page the VM
+touched or a discard emptied, zeros included, and its merge punches each run of its all-zero pages at least
+`MERGE_MIN_PUNCH` long, measured within its 8 MiB merge window, as a hole, so memory a restored guest gave back in
+runs that long is a hole in its snapshot. The `nested` arm64 profile builds its own NV2 fork, which writes every page
+of a Full snapshot that holds data, leaves the pages the guest never wrote as holes without reading them (reading one
+would map it to the zero page, and the guest's first write after the resume would then be a copy-on-write, #1264), and
+leaves discarded pages out of a diff. A diff starts from a clone or copy of the parent's `memory.bin`, which on btrfs
+shares the parent's extents, so a child keeps its parent's holes.
 
 **A snapshot of a restored VM**: a VM that was itself restored from a snapshot is saved as a diff, written in
 place when the store allows it. The VM's state names that snapshot and its `generation_id`. The VM is saved as a full
@@ -3918,7 +3919,7 @@ still load):
   Not for `--hugepages`, an odd `--mem`, a host kernel without transparent huge pages, or
   the `nested` profile (only the log is off there: a huge page collapse on the host can
   drop the inner guest's stage-2 mappings). The snapshot key does not include either. A
-  full snapshot leaves each 4 KiB page of zeros as a hole, so huge pages do not make it
+  full snapshot leaves runs of zero pages as holes, so huge pages do not make it
   larger. The VMM's state records `Transparent`; the snapshot's metadata has `host_thp`,
   and a restore of it loads with `"None"`. A `snapshot create` on the prepare's VM works: the first
   is full, and a later one is a whole file again, or a diff that takes every resident page where

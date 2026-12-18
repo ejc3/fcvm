@@ -113,9 +113,14 @@ archives = [
 # - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
 # - the UffdMinor memory backend: clones map one sealed file of the snapshot's
 #   memory and share its clean pages (--uffd-mode minor);
-# - a Full snapshot written to a new memory file leaves all-zero 4 KiB pages and
-#   never-mapped guest memory as holes, and with dirty tracking a snapshot holds
-#   the pages a discard emptied (balloon, free page reporting) as zeros;
+# - a Full snapshot written to a new memory file leaves runs of zeros of 64 KiB
+#   or more as holes, never-mapped guest memory among them, and with dirty
+#   tracking a snapshot holds the pages a discard emptied (balloon, free page
+#   reporting) as zeros;
+# - base_mem_file_path: a Full snapshot of a VM restored through userfaultfd
+#   reads the pages the VM does not have from the memory file it was restored
+#   from, and writes one new file in file order (ejc3/firecracker#36);
+# - a Diff without dirty tracking takes the pages the host swapped out;
 # - --numa-balancing-after-secs, which keeps new guest memory out of NUMA
 #   balancing for that long (fcvm passes 60). Guest memory that maps a memfd (a
 #   clone of a --uffd-mode minor serve) is left as it is;
@@ -209,7 +214,7 @@ archives = [
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (6 at this commit), checked before anything is
 # decoded. A file
@@ -233,8 +238,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/base-9b58cc99-level-info-signal-safe"
-commit = "61253de1595b11bb60f457bf516d856729d374c6"
+branch = "fcvm/save-from-base-9b58cc99-level-info"
+commit = "68ca6aa159456987d94c4880519c724f3c7088d9"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
