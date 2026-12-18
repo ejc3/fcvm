@@ -922,6 +922,9 @@ CLOSE frame when done                  ───→     Close TCP, cleanup
 
 **Guest Side** (`fc-agent/src/proxy.rs`):
 - iptables REDIRECT captures outbound TCP (excluding local, link-local, MMDS)
+- The agent installs a family's rules in one transaction, with one program that reads the nat
+  table and one `iptables-restore`, then connects. The container starts after the first
+  connection, or the launch fails after 30 s (`FIRST_CONNECT_LIMIT`)
 - Single writer task serializes frame writes to vsock
 - Reader task routes incoming frames to per-stream channels via `DashMap`
 - Per-connection handler: accept → SO_ORIGINAL_DST → OPEN → relay DATA
@@ -1689,20 +1692,40 @@ the VM's fcvm exits or its state is removed. A VM that was booted is not checked
 
 **Zero pages are holes**: with the default Firecracker build (`[firecracker]` in `rootfs-config.toml`, used by every
 kernel profile that does not set its own `firecracker_repo`), a Full snapshot written to a new memory file leaves
-every all-zero 4 KiB page as a hole. The fork tests each page as it dumps, so `memory.bin` stores only the non-zero
-pages and a hole reads back as zeros. With dirty tracking on, a diff from that build also holds the pages a discard
-emptied (balloon inflation, free page reporting) as zeros: a discard is not a guest write, so KVM's dirty log never
-records it, and the fork marks each discarded range itself. A diff writes every page the VM touched or a discard
-emptied, zeros included, and its merge punches each run of its all-zero pages at least `MERGE_MIN_PUNCH` long,
-measured within its 8 MiB merge window, as a hole, so memory a restored guest gave back in runs that long is a hole in
-its snapshot. The `nested` arm64 profile builds its own NV2 fork, which writes every page of a Full snapshot that
-holds data, leaves the pages the guest never wrote as holes without reading them (reading one would map it to the
-zero page, and the guest's first write after the resume would then be a copy-on-write, #1264), and leaves discarded
-pages out of a diff. A diff starts from a clone or copy of the parent's `memory.bin`,
-which on btrfs shares the parent's extents, so a child keeps its parent's holes.
+every run of all-zero 4 KiB pages of 64 KiB or more as a hole, which reads back as zeros. The fork tests each page as
+it dumps. A shorter run is written with the data around it, because each hole ends an extent, and a guest with
+scattered free memory gave a file of more than a million. With dirty tracking on, a diff from that build also holds
+the pages a discard emptied (balloon inflation, free page reporting) as zeros: a discard is not a guest write, so
+KVM's dirty log never records it, and the fork marks each discarded range itself. A diff writes every page the VM
+touched or a discard emptied, zeros included, and its merge punches each run of its all-zero pages at least
+`MERGE_MIN_PUNCH` long, measured within its 8 MiB merge window, as a hole, so memory a restored guest gave back in
+runs that long is a hole in its snapshot. The `nested` arm64 profile builds its own NV2 fork, which writes every page
+of a Full snapshot that holds data, leaves the pages the guest never wrote as holes without reading them (reading one
+would map it to the zero page, and the guest's first write after the resume would then be a copy-on-write, #1264), and
+leaves discarded pages out of a diff. A diff starts from a clone or copy of the parent's `memory.bin`, which on btrfs
+shares the parent's extents, so a child keeps its parent's holes.
 
 **A snapshot of a restored VM**: a VM that was itself restored from a snapshot is saved as a diff, written in
-place when the store allows it:
+place when the store allows it. The VM's state names that snapshot and its `generation_id`. The VM is saved as a full
+snapshot instead when that snapshot is gone, when the snapshot of that name now has another id (another VM was saved
+under the name, or it was deleted and made again, and its memory is not the VM's), and when the state has no id (an
+older fcvm started the VM): `parent_generation_matches`, `src/commands/common.rs`.
+
+A VM without dirty tracking cannot say what it changed, so its diff is every page it has, in millions of short runs.
+Such a VM, and any VM with `--full`, is saved as one new file: Firecracker writes the pages the VM has from its memory
+and reads the others from the parent's `memory.bin`. Without `--full` this needs a VM that has at least an eighth of
+the parent's data in memory, and room for a whole file. A confined VM, one with a balloon, one whose
+memory maps a file, and one whose Firecracker does not name `save-base` are saved without the parent's file:
+`whole_file_from_parent`, `src/commands/common.rs`.
+
+The store then holds two whole memory files until the parent is deleted. `--consume-parent` (with `--full --stop`)
+gives the parent's back while the new one is written: Firecracker puts each 4 MiB piece together before it writes any
+of it, so data in a chunk of the new file says that the save no longer reads that chunk of the parent's, and fcvm
+punches it. A save that fails half way costs the parent, so its memory file is renamed to `memory.consumed` before the
+first byte goes, and a restore of it is refused. It needs a parent that nothing but the VM reads:
+`src/storage/consume.rs`.
+
+The two ways to write a diff:
 
 - **In place.** Before the pause, fcvm clones the parent's `memory.bin` into the new snapshot with FICLONE
   (`clone_base_for_in_place_diff`, `src/commands/common.rs`), and Firecracker writes the dirty pages into that clone:
@@ -1950,14 +1973,14 @@ temporaries are left out.
 **Purpose**: Install the snapshot that an archive from `fcvm snapshot export` carries.
 
 ```bash
-fcvm snapshot import [--input <FILE> | --input-socket <SOCKET>]
+fcvm snapshot import [--input <FILE> | --input-socket <SOCKET> | --input-dir <DIR> [--memory-arrives]]
 
 # Over a pipe
 ssh other-host 'fcvm snapshot export nginx-warm' | fcvm snapshot import
 ```
 
-The snapshot is installed under the tag it was exported from. Without `--input` or
-`--input-socket` the archive is read from stdin, and a terminal is refused.
+The snapshot is installed under the tag it was exported from. Without one of the
+three options the archive is read from stdin, and a terminal is refused.
 
 **A pipe is read by one thread, and other inputs by several.** Each file of an archive has a
 SHA-256 of its own in the trailer, and one core computes about 1.4 GiB of it a second, so an
@@ -1973,6 +1996,99 @@ import fails on any other answer, and on a connection that closes before that le
 closes the connection when it has the file, so a server has to expect a client that leaves
 early. It is for an archive that is stored in pieces, which the server fetches as they are
 asked for.
+
+`--input-dir` names a directory where the archive is unpacked already: `manifest.json`,
+`trailer.json`, and every other file under its name in the archive. The import moves the
+files into the snapshot, so DIR has to be on the snapshot store's filesystem and serves one
+import. A move is a rename, or on btrfs, where the snapshot is a subvolume that no rename
+enters, a reflink. It checks that each file of the trailer is there, a regular file of the recorded
+length, and it does not compute the digests: whoever unpacked the archive answers for the
+bytes. A caller that fetches an archive in pieces it has checked can write them with any
+number of threads, and a file then arrives faster than one thread hashes it. Two files can be
+copied and not moved. A pmem image is, because its store names images by content, so the
+import copies and hashes it. A `memory.bin` on btrfs is, unless it is nodatacow (`chattr +C` on
+the directory it is unpacked into), because btrfs may have compressed it.
+
+**A disk can arrive after the import.** The process that unpacks the archive into DIR may still be
+filling the snapshot's disks (`snapshot/disk/disk.raw` and those of `--disk-dir` beside it) and the
+image disk, if that is a storage image, when the import runs. It says so with a table beside the
+file, at its path with `.arriving` added: 32-bit words in the host's byte order, the piece size and
+then one state per piece (0 missing, 1 present, 2 failed, 3 missing and waited for). The process
+checks a piece, writes it, stores 1, and never writes it again. Firecracker's block device holds
+each request of the VM until the pieces it touches are present, so nothing overwrites what the VM
+wrote, and the VM reads no byte that was not checked. A piece that failed, or does not come within
+60 s, is an I/O error in the VM: whoever fills the disk then has to stop the VM and start over. The
+process never removes a table, because by then its path can belong to another file. A table in which
+every piece is present means nothing, and the disk is whole. Until that moment:
+
+- the first clone takes the disk itself, with its table, because a copy would lack what comes
+  later. The snapshot has no disk for a second clone.
+- a restore is refused unless Firecracker's `--version` says `disk-arrival`. Another build would
+  read zeros.
+- the VM is not snapshotted, the snapshot is not exported, and no VM boots on the disk without
+  a memory image.
+- nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
+  crash of the host. The image disk's build is the one its archive names
+  (`<disk>.arriving.sha256`), and a snapshot that recorded another build does not take it.
+- the image disk, which lies in the host's image cache, counts as one that this host does not
+  have, because whoever fills it may be gone. The next import, or a launch that needs the disk,
+  replaces it. It does so under the lock of the image. A restore holds that lock until
+  Firecracker has the disk open, and a VM that has it open keeps the one it has.
+
+**Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
+of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone
+is whole and gets a table that says every piece is missing, Firecracker asks for a piece at the first
+request that touches it, and fcvm answers and writes a line to FILE
+(`src/storage/disk_reads.rs`):
+
+    {"disk":"snapshot/disk/disk.raw","offset":8388608,"length":4194304,"at_ms":1700000000000}
+
+`disk` is the file's name in an archive of the snapshot (`external/0` is the image disk), and the
+lines are in the order of first use. A piece the guest has in its memory is not used from the disk
+and not listed. At most 8,192 pieces of a disk are listed. The image disk is shared by the VMs of
+its image, so the clone opens it through a symbolic link in its own directory, and the table lies
+beside the link. An image disk that is still arriving is refused, because the table beside the link
+would hide which of its pieces are missing. `snapshot create` refuses a clone with such a link, because
+Firecracker would write the link's path into the snapshot, and any other recorded clone until every
+piece of its disks was used, as it refuses one whose disks are arriving.
+
+**Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
+`snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
+--memory-from SOCK`, and the process that has the memory, the sender, sends it to SOCK while the
+VM runs. It goes straight into the guest, so the image is never a file on this host. The server is
+`src/uffd/arriving.rs`.
+
+`memory.runs` is little-endian: the bytes `FCVMRUN1`, the image's length as a 64-bit number, then
+the offset and the length of each run of data. Runs are whole pages of 4,096 bytes, in order, and
+do not touch. The rest of the image is zeros.
+
+fcvm makes SOCK, for its own user only, once Firecracker is there. A connection says with its
+first byte what it is for: `C` for the one control connection, `D` for one of up to 64 data
+connections.
+
+- On the control connection each side writes lines of JSON. The sender begins with
+  `{"hello":1}`. fcvm says `{"want":[OFFSET,...]}` for pages that the VM waits for, each once,
+  and `{"done":true}` when every page of every run is in the guest. The sender says
+  `{"failed":"REASON"}` when it cannot get a part.
+- On a data connection the sender writes frames: the number of runs (1 to 65,536) and the number
+  of bytes (up to 64 MiB) as 32-bit numbers, the offset and the length of each run as 64-bit
+  numbers, then the bytes of the runs in that order. A run lies inside one run of `memory.runs`
+  and may begin and end inside a page. Every byte is sent once, in any order, on any connection.
+
+A page of a run is answered only with the bytes that came for it. A vCPU that touches it earlier
+sleeps until then. A page outside the runs, or one the balloon gave back, is zeros. The sender
+answers for the bytes: it checks each part before it sends any of it. fcvm checks that a frame
+stays inside the runs, that no byte comes twice, and that every page came before it says `done`.
+
+The memory cannot arrive whole when the sender says `failed`, when the control connection closes
+before `done`, when a data connection closes inside a frame, when a frame or a line breaks a rule
+above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm then kills the VM
+and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
+sender may close everything.
+
+`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` refuse such a
+snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
+pages, without nested virtualization and without GPUs.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
@@ -2851,7 +2967,7 @@ It is a separate profile, not the default, because module support and the
 Kconfig patch would change the default kernel's release identity and every
 default snapshot cache key for VMs that never see a GPU, and because GPU VMs
 need the device-passthrough Firecracker build and `--enable-pci`, which the
-profile carries (`firecracker_branch = "fcvm/gpu-phone-9b58cc99"`, the
+profile carries (`firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"`, the
 `[firecracker]` chain with the gpu commits on top). No release is published for
 it yet; `make setup-gpu` builds it locally.
 
@@ -3619,6 +3735,10 @@ On 6.18.3, ARM64 FEAT_NV2 corrupted L2 vsock/FUSE data under double Stage 2 tran
 
 A snapshot of a VM with `--map` volumes holds the guest's FUSE mounts in its memory. A clone gets its own VolumeServers, and the guest's mounts reconnect to them over vsock without being mounted again. Each mount keeps the settings fc-agent made it with: read-only or read-write, with or without the writeback cache.
 
+The guest and its host speak five protocols over vsock, and each side is built with its own copy of the messages: `volumes` (the FUSE messages of `--map`), `exec`, `egress-proxy`, `boot-plan` (the document a restored guest reads) and `control` (the lines on the status, output and restore-complete ports). A VM that boots gets its fc-agent from the fcvm that serves it, but the fc-agent in a memory snapshot is the one the snapshot was made with. A snapshot therefore records the version of each protocol its fc-agent speaks (`guest_protocols` in `config.json`, `src/guest_protocols.rs`). fcvm refuses a memory snapshot that records another version, or none, when it restores it and when it imports it, and names what differs. It still lists, exports and deletes such a snapshot. `volumes` counts only for a snapshot with mapped directories. Restored anyway, a guest with other `volumes` messages acknowledges its restore and hangs on its first use of a mapped directory, because it reconnects the map without end. It can still be Healthy, when its health check needs no mapped directory.
+
+`fcvm snapshot check --config FILE` makes the same decision from `config.json` alone, so a host can ask before it fetches an archive. `--require-vmm-feature` also asks whether the Firecracker the snapshot restores on can do something, which its recorded version line says (`firecracker_version`). A version goes up when an fc-agent and an fcvm from before and after a change do not understand each other. For each protocol a test fails when its messages change without that decision. The versions are part of the snapshot cache key, so a run finds no cached snapshot that it would refuse.
+
 The guest names files by the inode numbers and handles the source's servers gave it, and holds them across the snapshot: an open file, a mapped binary, a working directory, a directory whose entries it cached. Every snapshot therefore records, for each volume, an inode table: the path each of those inodes has at the snapshot and the highest handle given out. A portable volume's RemapFs keeps that table as it runs. A plain volume's server builds it from the inodes its backend holds (`PassthroughFs::capture_inodes`, `PassthroughFs::inode_table`). The backend drops an inode only at the guest's FORGET, so the inodes are captured while the guest is paused, one reference each, and their paths are read after it resumes: a resumed guest closes and forgets files at once, and reading paths inside the pause would lengthen it by one readlink per held inode (about 5.8 us each). A clone's server restores from the table through RemapFs, so the guest's inodes resolve by path and its handles are reopened. An inode whose file was deleted or moved out of the volume before the snapshot is recorded as gone and refused. A snapshot that has no table for a volume (one made before tables were recorded for plain volumes) is a cache miss for `podman run`, which rebuilds it; restored by hand, its clone answers an error for every inode the guest held (#1684).
 
 A snapshot made by an fc-agent from before read-only maps were mounted read-only keeps read-write, writeback-cached mounts for them in every clone, until the snapshot is made again. The automatic snapshot cache does that by itself: its key covers the path of the fc-agent initrd, which is named after the hash of the fc-agent binary, so a new fc-agent never restores an older one's snapshot. A snapshot made with `fcvm snapshot create` or `fcvm podman prepare --tag` has to be made again by hand.
@@ -3688,18 +3808,6 @@ still load):
   first cold boot of a VM with the switch checks that the guest brought the
   device up and fails the run if it did not
   (`test_free_page_reporting_run_fails_when_the_guest_leaves_the_balloon_inactive`).
-- **Drive queues** (`--drive-queues N`, default 1): Firecracker serves a drive's
-  queue on one thread, one request at a time, so with one queue a guest's
-  parallel reads wait for each other. With N, each drive has N queues and N
-  host threads (`fc_q0_rootfs` and so on), and the guest spreads its vCPUs over
-  them. A read that the guest serves from its own page cache gains nothing.
-  N may not exceed the vCPUs, and Firecracker is the only backend with it; both are checked before
-  the snapshot cache is looked up. The guest finds the queues at boot and the
-  saved device state holds them, so N is in the snapshot key (left out when it
-  is 1, which keeps older keys) and a restore cannot change it. It is recorded
-  as `drive_queues` in the VM's state and in snapshot metadata, and a clone
-  that boots from the disk gets the source's number, or its own vCPU count if
-  that is lower (`test_drive_queues_follow_the_vm_through_its_snapshots`).
   The check reads the balloon's statistics first. A balloon that holds
   memory was inflated by the guest's driver, and a device whose guest has
   sent its memory counters has served its statistics queue. Either shows an
@@ -3733,6 +3841,31 @@ still load):
   2.3 s and 1.1 s, and rewriting it once the guest had reported it took
   18.7 s and 19.4 s. Use the switch where giving memory back matters more
   than that.
+- **Drive queues** (`--drive-queues N`; default one per vCPU): Firecracker
+  serves a drive's queue on one thread, one request at a time, so with one queue a
+  guest's parallel reads wait for each other. With N, each drive has N queues and N
+  host threads (`fc_q0_rootfs` and so on), and the guest spreads its vCPUs over
+  them. A read that the guest serves from its own page cache gains nothing, and
+  neither does a guest with one reader.
+  The default is decided once the run's Firecracker is known and before the
+  snapshot key is built (`default_drive_queues`, `src/commands/podman/mod.rs`). It
+  is one queue on Cloud Hypervisor, and one, with a warning, on a Firecracker whose
+  `--version` does not say `block-queues`: that build refuses a drive with a queue
+  count, and the run did not ask for one. An explicit N above 1 is refused in both
+  cases. N may not exceed the vCPUs. That and the backend are checked before the
+  snapshot cache is looked up.
+  The guest finds the queues at boot and the saved device state holds them, so N
+  is in the snapshot key (left out when it is 1) and a restore cannot change it: a
+  snapshot made with one queue restores with one. It is recorded as `drive_queues`
+  in the VM's state and in snapshot metadata, and a clone that boots from the disk
+  gets the source's number, or its own vCPU count if that is lower
+  (`test_drive_queues_follow_the_vm_through_its_snapshots`).
+- **Free disk blocks**: a file deleted in the guest stays in the VM's disk file, and in every
+  snapshot of the VM, until the guest gives its blocks back. Every writable drive offers
+  discard to the guest when the Firecracker's `--version` is 1.17.0 or later (an earlier build
+  refuses the field), so `fstrim -v /` in the guest makes the free blocks holes in the file on
+  the host. Nothing runs `fstrim` for the guest. Discard is part of the device state in a
+  snapshot: a clone has it only if the VM at the start of its line was booted with it.
 - **Balloon target on a snapshot cache hit**: the snapshot key says whether a
   balloon device exists and not its target, so `podman run` invocations that
   differ only in the `--balloon` value share one pre-start snapshot. Whether
@@ -3791,6 +3924,24 @@ still load):
   content that changed under an unchanged key, which the pre-start snapshot holds
   too. `test_prepare_and_run_share_the_pre_start_snapshot_across_health_checks`
   covers a prepare and a run restoring a run's pre-start snapshot.
+- **A prepare's VM has no dirty log and huge pages** (`guest_memory_plan`,
+  `src/commands/podman/vm_config.rs`): it takes one full snapshot and ends, so nothing
+  reads the log, and with the log on KVM maps guest memory in 4 KiB pages whatever backs
+  it. Firecracker gets `track_dirty_pages: false` and `huge_pages: "Transparent"`
+  (`madvise(MADV_HUGEPAGE)`), which also works where the host's setting cannot be changed.
+  Not for `--hugepages`, an odd `--mem`, a host kernel without transparent huge pages, or
+  the `nested` profile (only the log is off there: a huge page collapse on the host can
+  drop the inner guest's stage-2 mappings). The snapshot key does not include either. A
+  full snapshot leaves runs of zero pages as holes, so huge pages do not make it
+  larger. The VMM's state records `Transparent`; the snapshot's metadata has `host_thp`,
+  and a restore of it loads with `"None"`. A `snapshot create` on the prepare's VM works: the first
+  is full, and a later one is a whole file again, or a diff that takes every resident page where
+  Firecracker cannot complete a file from the parent's.
+  Measured with a 96 GiB guest that writes all of its memory at boot (`init_on_free=1`),
+  from fcvm's start to the first guest program: 434 to 444 s with the log, 440 s without
+  it on 4 KiB pages, 1.7 to 11.0 s with huge pages. On a host whose page cache was full (2
+  of 235 GiB free in 2 MiB blocks) it was 339 s, 158 s after dropping the cache, and 3.2 s
+  after that with `defrag` set to `madvise` as well.
 - **Snapshot space before the boot** (#968): a `podman prepare` fails without
   its snapshot, and a cold `--gpu` run without its pre-start snapshot, so both
   check the snapshot filesystem before any VM process exists, with the
@@ -4050,6 +4201,28 @@ kernel's zero page with one `UFFDIO_ZEROPAGE`, as a read fault on a hole is answ
 gives an NV2 clone and hugetlb memory private copies of zeros instead. Fault-around steps
 over holes, and still runs after a fault on one, since a page of zeros among data says
 nothing about its neighbours.
+
+Long holes leave the userfaultfd as soon as the map is published (`src/uffd/handover.rs`,
+`UFFDIO_UNREGISTER`), before the first fault is answered when the map is there by then. The
+guest's touch of one is then an ordinary anonymous fault: no vCPU sleeps until a server thread
+has run, and the server spends nothing. They are the longest holes that `vm.max_map_count`
+leaves room for, because each splits a mapping of the VMM. Replay steps over them, and what the
+balloon gives back in one raises no REMOVE event and reads zeros. A clone restored with
+`--no-dirty-tracking` also asks Firecracker for transparent huge pages (`huge_pages:
+Transparent` in the load), so one fault fills 2 MiB of such a hole. With dirty tracking KVM maps
+4 KiB of it at a time whatever the host has, so those clones do not ask. 32 guest threads that
+wrote 8 GiB of free memory took 38 to 39 s with every hole in the userfaultfd, 31 to 32 s with
+the long ones out of it, and 1.3 to 1.8 s with 2 MiB pages too (three runs each, on a host that
+is itself a VM). Holes stay in the userfaultfd for an NV2 clone, whose reads would map the zero
+page (below), for hugetlb memory, and for `snapshot create`'s probe, whose writes the server
+counts.
+
+`UFFDIO_UNREGISTER` wakes the threads that sleep in the range, but a thread whose fault is under
+way during the call can fall asleep on a page that is not registered any more, with its event
+queued. No populate call wakes it, because each fails with ENOENT there. So the server answers
+ENOENT with `UFFDIO_WAKE`, after it has checked that the page is one it handed over: on any
+other page the kernel would hand the guest zeros in place of what it kept there, and the clone
+is stopped.
 
 The kind of zero answer depends on the fault. A read fault, on a hole or on a page the
 balloon gave back, gets `UFFDIO_ZEROPAGE`, which maps the kernel's shared zero page

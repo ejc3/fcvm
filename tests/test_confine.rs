@@ -204,10 +204,10 @@ fn thread_write_chars(pid: u32) -> Result<Vec<(u32, String, u64)>> {
     Ok(threads)
 }
 
-/// A VM's root drive is served by a worker thread of its own, not by Firecracker's VMM
-/// thread, which also serves vsock and the network: the guest writes 256 MiB to its disk and
-/// flushes it, and the bytes are written by the thread `fc_q0_rootfs` while the VMM thread
-/// writes next to nothing. With the queue on the VMM thread, that thread is the one in
+/// A VM's root drive is served by worker threads of its own, one per queue, not by
+/// Firecracker's VMM thread, which also serves vsock and the network: the guest writes 256 MiB
+/// to its disk and flushes it, and the bytes are written by the threads `fc_q0_rootfs`,
+/// `fc_q1_rootfs` and so on while the VMM thread writes next to nothing. With the queue on the VMM thread, that thread is the one in
 /// `write` for the whole write-out, and nothing else of the VM is served meanwhile.
 ///
 /// `confine` runs the same under the confined policy, whose `blk_worker` category is the
@@ -215,7 +215,7 @@ fn thread_write_chars(pid: u32) -> Result<Vec<(u32, String, u64)>> {
 /// filter, and the VM answers afterwards.
 async fn a_drive_writes_on_its_worker_thread(confine: bool) -> Result<()> {
     if confine {
-        if let Some(refusal) = host_refusal() {
+        if let Some(refusal) = common::confine_host_refusal() {
             // `test_confine_rootless_vm` asserts the refusal itself.
             println!("this host cannot confine ({refusal}): nothing to run here");
             return Ok(());
@@ -273,16 +273,24 @@ async fn a_drive_writes_on_its_worker_thread(confine: bool) -> Result<()> {
                 .with_context(|| format!("thread {tid} is gone"))?;
             Ok(is - was)
         };
-        let worker = after
+        let workers: Vec<u32> = after
             .iter()
-            .find(|(_, name, _)| name == "fc_q0_rootfs")
+            .filter(|(_, name, _)| name.starts_with("fc_q") && name.ends_with("_rootfs"))
             .map(|(tid, _, _)| *tid)
-            .with_context(|| format!("no worker thread fc_q0_rootfs: {after:?}"))?;
-        const MIB: u64 = 1 << 20;
-        let (by_worker, by_vmm) = (written(worker)?, written(vmm)?);
+            .collect();
         anyhow::ensure!(
-            by_worker >= 256 * MIB,
-            "the guest wrote 256 MiB to its disk and the worker thread wrote {by_worker} bytes"
+            !workers.is_empty(),
+            "no worker thread of the root drive: {after:?}"
+        );
+        const MIB: u64 = 1 << 20;
+        let by_workers = workers
+            .iter()
+            .map(|tid| written(*tid))
+            .sum::<Result<u64>>()?;
+        let by_vmm = written(vmm)?;
+        anyhow::ensure!(
+            by_workers >= 256 * MIB,
+            "the guest wrote 256 MiB to its disk and the worker threads wrote {by_workers} bytes"
         );
         anyhow::ensure!(
             by_vmm < 16 * MIB,
@@ -351,29 +359,6 @@ async fn assert_a_confined_start_is_refused(vm_name: &str, expected: &str) -> Re
     );
     println!("refused, as required: {expected}");
     Ok(())
-}
-
-/// What a host that cannot confine says when asked to, or `None` on one that can (see
-/// `test_confine_rootless_vm`, which asserts the refusal itself).
-fn host_refusal() -> Option<String> {
-    let floor = fcvm::confine::LANDLOCK_ABI_FLOOR;
-    let core_pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern")
-        .map(|p| p.trim_end().to_string())
-        .ok();
-    let core_hard = fcvm::confine::core_hard_limit();
-    let core_refusal = match core_pattern.as_deref() {
-        None => Some("process: the host's core_pattern cannot be read".to_string()),
-        Some(p) if p.starts_with('@') => Some(format!("process: the host's core_pattern ({p})")),
-        Some(p) if p.starts_with('|') && core_hard < 1 => Some(format!(
-            "process: the host's core_pattern ({p}) pipes core dumps"
-        )),
-        Some(_) => None,
-    };
-    match fcvm::confine::landlock_abi() {
-        Ok(abi) if abi >= floor => core_refusal,
-        Ok(abi) => Some(format!("landlock: the kernel's Landlock ABI is {abi};")),
-        Err(_) => Some("landlock: Landlock is unavailable".to_string()),
-    }
 }
 
 /// The Firecracker `fcvm setup` built for the default profile.
@@ -534,7 +519,7 @@ fn an_unfiltered_thread() -> Result<String> {
 #[tokio::test]
 async fn test_confine_cold_boot_kills_a_vmm_whose_filter_installs_nothing() -> Result<()> {
     let (vm_name, _, _, _) = common::unique_names("confine-cold-empty");
-    if let Some(expected) = host_refusal() {
+    if let Some(expected) = common::confine_host_refusal() {
         return assert_a_confined_start_is_refused(&vm_name, &expected).await;
     }
     let dir = tempfile::tempdir()?;
@@ -603,7 +588,7 @@ async fn test_confine_cold_boot_kills_a_vmm_whose_filter_installs_nothing() -> R
 #[tokio::test]
 async fn test_confine_refuses_a_filter_that_does_not_confine() -> Result<()> {
     let (base_name, clone_name, snapshot, _) = common::unique_names("confine-filter");
-    if let Some(expected) = host_refusal() {
+    if let Some(expected) = common::confine_host_refusal() {
         // No filter is handed over on a host that cannot confine: the start is refused.
         return assert_a_confined_start_is_refused(&base_name, &expected).await;
     }
@@ -909,6 +894,23 @@ fn the_compiled_filter_traps_a_syscall_the_policy_does_not_list() -> Result<()> 
     assert!(
         libc::WIFSIGNALED(trapped) && libc::WTERMSIG(trapped) == libc::SIGSYS,
         "socket under the vcpu filter: wait status {trapped:#x}"
+    );
+
+    // A discard on a drive's worker thread starts with the metadata of the drive's open file,
+    // which a gnu build asks with `statx` and AT_EMPTY_PATH: trapped, a guest that gave blocks
+    // back stopped the VMM. The child's call fails, on fd -1, once it is let through. A `statx`
+    // with any other flags stays refused on that thread.
+    let worker = &programs["blk_worker"];
+    let of_a_file = [-1, 0, libc::c_long::from(libc::AT_EMPTY_PATH)];
+    let asked = status_under_filter(worker, libc::SYS_statx, of_a_file);
+    assert!(
+        libc::WIFEXITED(asked) && libc::WEXITSTATUS(asked) == 7,
+        "statx of an open file under the blk_worker filter: wait status {asked:#x}"
+    );
+    let trapped = status_under_filter(worker, libc::SYS_statx, [-1, 0, 0]);
+    assert!(
+        libc::WIFSIGNALED(trapped) && libc::WTERMSIG(trapped) == libc::SIGSYS,
+        "statx without AT_EMPTY_PATH under the blk_worker filter: wait status {trapped:#x}"
     );
 
     // A snapshot save on aarch64 asks the vGIC, from the VMM thread, whether each vCPU has

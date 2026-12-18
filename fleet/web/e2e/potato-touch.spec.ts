@@ -2,13 +2,12 @@
 // a long press shows a tile's readout wholly inside the stage, a plain tap does not.
 
 import { expect, test, type Page } from "@playwright/test";
-import { admin, mockState, visibleBox } from "./helpers.ts";
+import { admin, mockState, openPotato, visibleBox } from "./helpers.ts";
 
 async function open(page: Page): Promise<void> {
   await admin("/mock/potato", { cpus: 0, players: 8, size: 8, next_in_ms: 500 });
   await expect.poll(async () => (((await mockState()).state as unknown as { potato: { round: unknown } }).potato.round ? 1 : 0), { timeout: 10_000 }).toBe(1);
-  await page.goto("/?mode=potato&debug=1");
-  await page.waitForFunction(() => window.__potato !== undefined);
+  await openPotato(page);
 }
 
 const touch = (page: Page, index: number, type: "pointerdown" | "pointerup") =>

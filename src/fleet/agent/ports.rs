@@ -58,6 +58,9 @@ pub enum Mode {
     Windows,
     Minecraft,
     Aggregate,
+    /// A renders host's frame socket (pages mode).
+    Renders,
+    Starts,
 }
 
 static DECLARED: LazyLock<Declared> = LazyLock::new(|| {
@@ -187,7 +190,14 @@ mod tests {
             assert!(r.count > 0, "{:?} declares no port", r.mode);
             next = span(r).end;
         }
-        for m in [Mode::Slot, Mode::Windows, Mode::Minecraft, Mode::Aggregate] {
+        for m in [
+            Mode::Slot,
+            Mode::Windows,
+            Mode::Minecraft,
+            Mode::Aggregate,
+            Mode::Renders,
+            Mode::Starts,
+        ] {
             assert_eq!(ranges.iter().filter(|r| r.mode == m).count(), 1, "{m:?}");
         }
         // A retired range is no range's, and no other retired range's.
@@ -231,8 +241,10 @@ mod tests {
                 r.mode
             );
         }
-        // IPv4 viewers reach a Minecraft server through the front only (#2119).
+        // IPv4 viewers reach Minecraft, Starts and Renders through the front only (#2119).
         assert!(!d.range(Mode::Minecraft).published);
+        assert!(!d.range(Mode::Starts).published);
+        assert!(!d.range(Mode::Renders).published);
         for m in [Mode::Slot, Mode::Windows, Mode::Aggregate] {
             assert!(d.range(m).published, "{m:?}");
         }
@@ -276,6 +288,16 @@ mod tests {
             .chain(&none.windows)
             .chain(&none.minecraft)
             .all(Option::is_none));
+    }
+
+    /// A renders host's frame socket has one host-local port behind the front.
+    #[test]
+    fn the_frame_socket_has_the_renders_port() {
+        let d = declared();
+        let base = d.gpu_host_ipv4.base;
+        assert!(!d.range(Mode::Renders).published);
+        assert_eq!(port(base, Mode::Renders, 0).unwrap(), base + 2025);
+        assert!(port(base, Mode::Renders, 1).is_err());
     }
 
     /// A host runs as many Minecraft servers as its memory and CPUs hold (512 held 20 TPS on

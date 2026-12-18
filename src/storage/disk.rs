@@ -649,6 +649,10 @@ pub(crate) fn refresh_imported_snapshot_disk_extents(
     remove_disk_shards_at(&snap_dir_fd);
 
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
+    // The shards would lack what arrives later, and the count would be wrong by then.
+    if !super::arrival::incomplete_in(&disk_dir).is_ok_and(|disks| disks.is_empty()) {
+        return None;
+    }
     let clone_limit = clone_reflink_max_extents(
         std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
         std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
@@ -889,10 +893,22 @@ pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         .create_new(true)
         .mode(mode)
         .open(dst)?;
-    // SAFETY: both descriptors are open for the duration of the call.
-    let rc = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE as _, source.as_raw_fd()) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
+    let clone = || {
+        // SAFETY: both descriptors are open for the duration of the call.
+        match unsafe { libc::ioctl(target.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    let cloned = clone().or_else(|error| {
+        // btrfs refuses a clone between files whose nodatacow flags differ.
+        if crate::storage::inode_flags::match_nodatacow(&source, &target) {
+            clone()
+        } else {
+            Err(error)
+        }
+    });
+    if let Err(error) = cloned {
         drop(target);
         let _ = std::fs::remove_file(dst);
         return Err(error);
@@ -1080,9 +1096,13 @@ pub fn create_linked_memory_file(target: &Path, link: &Path) -> Result<()> {
 
 /// Refuse a restore of snapshot `name` whose memory file, `memory_path`, is a link to a file
 /// that no longer exists: one `snapshot create --memory-dir` left in a tmpfs that a reboot
-/// cleared, or that was removed by hand. The restore stops here with that reason, before it
+/// cleared, or that was removed by hand. Refuse one that a later create consumed
+/// (`storage::consume`) or whose memory is not here yet, too. The restore stops here with that reason, before it
 /// sets anything up, rather than in Firecracker's snapshot load.
 pub fn ensure_memory_file_present(memory_path: &Path, name: &str) -> Result<()> {
+    if let Some(dir) = memory_path.parent() {
+        super::consume::ensure_not_consumed(name, dir)?;
+    }
     let linked = std::fs::symlink_metadata(memory_path).is_ok_and(|m| m.file_type().is_symlink());
     if linked && !memory_path.exists() {
         let target = std::fs::read_link(memory_path).unwrap_or_default();
@@ -1092,6 +1112,11 @@ pub fn ensure_memory_file_present(memory_path: &Path, name: &str) -> Result<()> 
             target.display()
         );
     }
+    anyhow::ensure!(
+        super::memory_runs::beside(memory_path).is_none(),
+        "snapshot {name} was imported with --memory-arrives, so its memory is not on this host: \
+         only `snapshot run --snapshot {name} --memory-from` restores it"
+    );
     Ok(())
 }
 
@@ -1484,6 +1509,23 @@ impl DiskManager {
 
         if disk_path.exists() {
             return Ok((disk_path, Made::Present));
+        }
+
+        // A copy of a disk that is still arriving would lack what arrives later, so the first
+        // clone takes the disk itself, and the snapshot has none for a second one.
+        if super::arrival::is_incomplete(&self.base_rootfs)? {
+            crate::paths::ensure_dir(&self.vm_dir).context("creating VM directory")?;
+            super::arrival::take(&self.base_rootfs, &disk_path, |from, to| {
+                std::fs::rename(from, to)
+            })
+            .with_context(|| {
+                format!(
+                    "taking the arriving disk {} (another clone may have taken it)",
+                    self.base_rootfs.display()
+                )
+            })?;
+            info!(disk = %disk_path.display(), "took the snapshot's disk, which is still arriving");
+            return Ok((disk_path, Made::Reflink));
         }
 
         // A base in a snapshot's disk directory (a btrfs subvolume holding the
@@ -2269,6 +2311,29 @@ pub fn parse_size(s: &str) -> Result<u64> {
 mod snapshot_dir_tests {
     use super::*;
 
+    /// A copy of a disk that is still arriving would lack what arrives after it, so a clone
+    /// takes the disk itself, table and all.
+    #[tokio::test]
+    async fn a_clone_takes_a_disk_that_is_still_arriving() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("disk.raw");
+        std::fs::write(&base, "disk").unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&base), "table").unwrap();
+        let inode = std::fs::metadata(&base).unwrap().ino();
+        let vm_dir = dir.path().join("vm");
+
+        let disk = DiskManager::new("vm".to_string(), base.clone(), vm_dir)
+            .create_cow_disk()
+            .await
+            .unwrap()
+            .0;
+
+        assert_eq!(std::fs::metadata(&disk).unwrap().ino(), inode);
+        assert!(crate::storage::arrival::table_of(&disk).exists());
+        assert!(!base.exists() && !crate::storage::arrival::table_of(&base).exists());
+    }
+
     /// The clone's disk is reflinked in this process: on a filesystem that clones it is made,
     /// on one that does not the refusal is reported and nothing is left, and create_cow_disk
     /// starts no `cp` (main ran one per clone).
@@ -2869,6 +2934,30 @@ mod snapshot_dir_tests {
             unshared > 0 && unshared < 24 << 20,
             "expected partial compaction keeping base shared (0 < unshared < 24 MiB), got {unshared} bytes"
         );
+    }
+
+    /// A copy of a disk that is still arriving would give a later clone zeros for what came after
+    /// it, once the disk itself is whole.
+    #[test]
+    fn a_disk_that_is_still_arriving_gets_no_shards() {
+        let dir = btrfs_tempdir();
+        let disk = dir.path().join("disk").join("disk.raw");
+        std::fs::create_dir(disk.parent().unwrap()).unwrap();
+        std::fs::write(&disk, vec![0x42u8; 65_536]).unwrap();
+        let table = crate::storage::arrival::table_of(&disk);
+        std::fs::write(&table, [65_536u32, 0].map(u32::to_ne_bytes).concat()).unwrap();
+        let shards = dir
+            .path()
+            .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
+        assert_eq!(
+            refresh_imported_snapshot_disk_extents(dir.path(), true),
+            None
+        );
+        assert!(!shards.exists());
+
+        std::fs::remove_file(&table).unwrap();
+        assert!(refresh_imported_snapshot_disk_extents(dir.path(), true).is_some());
+        assert!(shards.exists(), "control: a whole disk gets them");
     }
 
     /// Pre-existing (e.g. archived) `disk-shards/` must be discarded on import refresh

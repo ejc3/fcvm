@@ -5833,7 +5833,12 @@ class ServeAcknowledgementSourcePin(unittest.TestCase):
                          "a server thread is spawned without a literal name")
         self.assertNotRegex(text, r"thread::spawn\(",
                             "an unnamed server thread would carry its parent's name")
-        self.assertEqual(set(names), reqbench.SERVE_DETACHED_THREADS | {"fcvm-ws-write"})
+        # `snapshot run --memory-from` starts these for its one VM and joins them before the
+        # server's task returns. A `snapshot serve` starts none.
+        arriving = {"fcvm-mem-fault", "fcvm-mem-copy"}
+        # fcvm-hand-over is joined when its clone's state is dropped, as the fault workers are.
+        self.assertEqual(set(names),
+                         reqbench.SERVE_DETACHED_THREADS | {"fcvm-ws-write", "fcvm-hand-over"} | arriving)
         for name in names:
             self.assertLessEqual(len(name), 15, f"/proc comm truncates {name!r}")
         ready = self.source("src/commands/snapshot.rs").split("fn serve_ready_record(", 1)[1]

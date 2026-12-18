@@ -1,6 +1,7 @@
 pub mod bridged;
 pub mod egress_proxy;
 pub mod fingerprint;
+pub mod host_access;
 pub mod names;
 pub mod namespace;
 pub mod netns_agent;
@@ -10,6 +11,7 @@ pub mod portmap;
 pub mod relay_socket;
 pub mod routed;
 pub mod rtnl;
+mod silent_nameservers;
 pub mod sock_destroy;
 pub mod source_limit;
 pub mod tcp_proxy;
@@ -20,8 +22,10 @@ pub mod udp_publish;
 pub mod veth;
 
 pub use bridged::BridgedNetwork;
+pub use host_access::HostLoopbackPorts;
 pub use pasta::PastaNetwork;
 pub use routed::{require_routed_for_address, RoutedNetwork};
+pub use silent_nameservers::silent_nameservers;
 pub use types::*;
 
 use anyhow::{Context, Result};

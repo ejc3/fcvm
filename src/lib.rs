@@ -7,6 +7,7 @@ pub mod confine;
 pub mod firecracker;
 pub mod fleet;
 pub mod gpu;
+pub mod guest_protocols;
 pub mod health;
 pub mod hypervisor;
 pub mod image_archive;

@@ -8,12 +8,10 @@
 import { PageCaption } from "./Landing.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
-  HIDDEN_PAUSE_MS,
   PHONES_LINK,
   mirrorLeadMs,
   mirrorBanded,
   serverNow,
-  streamsSuspended,
   zoomProgressAt,
   phonesView,
   sameViewer,
@@ -38,9 +36,10 @@ import type { MirrorIn, MirrorOut, MirrorStatsMsg } from "./mirror/mirror-msgs.t
 import { canDecodeH264, WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { Timeline } from "./FocusPanel.tsx";
-import { boxOf, budgetParam, sameBox, saveData, useMedia } from "./hooks.ts";
+import { boxOf, budgetParam, sameBox, saveData, useMedia, useTabVisibility } from "./hooks.ts";
 import "./phones.css";
 
 const localNow = () => performance.timeOrigin + performance.now();
@@ -218,7 +217,7 @@ function PanelView({
 }
 
 export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; mediaUrl: string; showStarts?: boolean }) {
-  const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl, false, PHONES_LINK), [coordUrl, directUrl]);
+  const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl, { link: PHONES_LINK, waits: true }), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
   const [canDecode, setCanDecode] = useState(true);
@@ -254,34 +253,7 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
     };
   }, [client]);
 
-  // Hidden tabs do not count as viewers, and after HIDDEN_PAUSE_MS they close their frame streams.
-  useEffect(() => {
-    const send = () => client.setVisible(document.visibilityState === "visible");
-    send();
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const check = () => {
-      const ui = client.getState().ui;
-      const sus = streamsSuspended(ui.hiddenSince, localNow(), HIDDEN_PAUSE_MS);
-      if (sus !== ui.suspended) client.ui({ suspended: sus });
-    };
-    const onVisibility = () => {
-      send();
-      if (document.visibilityState === "hidden") {
-        if (client.getState().ui.hiddenSince === null) client.ui({ hiddenSince: localNow() });
-        timer ??= setInterval(check, 10_000);
-      } else {
-        if (timer) clearInterval(timer);
-        timer = null;
-        client.ui({ hiddenSince: null, suspended: false });
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    if (document.visibilityState === "hidden") onVisibility();
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      if (timer) clearInterval(timer);
-    };
-  }, [client]);
+  useTabVisibility(client);
 
   // Screen size and the stage.
   useEffect(() => {
@@ -645,11 +617,7 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
         </div>
       ) : null}
-      {view.dark ? (
-        <p className="phones-empty" role="status" data-testid="phones-dark">
-          {view.dark}
-        </p>
-      ) : null}
+      {view.noVideo ? <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} /> : null}
       {view.empty ? (
         <p className="phones-empty" role="status" data-testid="phones-empty">
           {view.empty}

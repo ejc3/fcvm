@@ -154,6 +154,9 @@ pub enum Resource {
     /// Removed unless `link`, the published snapshot's `memory.bin`, names it: a create killed
     /// before it published leaves the file to be removed, one killed after keeps it.
     LinkedMemory { path: PathBuf, link: PathBuf },
+    /// A socket that `snapshot run --memory-from` made at a path of its caller's. Removed only
+    /// while the path still names that inode, so never a socket another run made there.
+    Socket { path: PathBuf, inode: u64 },
     /// A named network namespace (`ip netns add`).
     Netns { name: String },
     /// A host network interface. Deleting one end of a veth pair deletes the other.
@@ -190,6 +193,7 @@ impl Resource {
                 | Resource::SnapshotStaging { .. }
                 | Resource::Temp { .. }
                 | Resource::LinkedMemory { .. }
+                | Resource::Socket { .. }
                 | Resource::Unknown
         )
     }
@@ -210,6 +214,7 @@ impl std::fmt::Display for Resource {
             Resource::Unknown => write!(f, "a resource of a kind this build does not know"),
             Resource::Temp { path } => write!(f, "temporary {}", path.display()),
             Resource::LinkedMemory { path, .. } => write!(f, "memory file {}", path.display()),
+            Resource::Socket { path, .. } => write!(f, "socket {}", path.display()),
             Resource::Netns { name } => write!(f, "network namespace {name}"),
             Resource::Link { name } => write!(f, "interface {name}"),
             Resource::Rule { program, args } => write!(f, "{program} {}", args.join(" ")),
@@ -1177,6 +1182,10 @@ async fn undo(resource: &Resource) -> Undo {
         Resource::Unknown => Undo::Done,
         Resource::Temp { path } => undo_temp(path).await,
         Resource::LinkedMemory { path, link } => undo_linked_memory(path, link),
+        Resource::Socket { path, inode } => match tokio::fs::symlink_metadata(path).await {
+            Ok(found) if std::os::unix::fs::MetadataExt::ino(&found) != *inode => Undo::Done,
+            _ => undo_temp(path).await,
+        },
         Resource::Netns { name } => {
             undo_result(crate::network::namespace::delete_namespace(name).await)
         }
@@ -2535,6 +2544,10 @@ mod tests {
         for refused in [
             Resource::Temp {
                 path: elsewhere.clone(),
+            },
+            Resource::Socket {
+                path: elsewhere.clone(),
+                inode: 1,
             },
             Resource::LinkedMemory {
                 path: elsewhere.clone(),

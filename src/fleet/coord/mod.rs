@@ -2001,7 +2001,10 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                         format!("127.0.0.1:{}", lambda_front::AGGREGATOR_BEHIND).parse()?;
                     argv.extend(["--tls-listen".into(), behind.to_string()]);
                     let cert = crate::fleet::aggregate::tls::CertFile::load(&dir.join(tls::FILE))?;
-                    tokio::spawn(cert.clone().watch(crate::fleet::aggregate::tls::RELOAD));
+                    tokio::spawn(
+                        cert.clone()
+                            .watch(crate::fleet::aggregate::tls::RELOAD, "Lambda front"),
+                    );
                     let zone = args
                         .dns_subzone
                         .clone()

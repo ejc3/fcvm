@@ -178,6 +178,7 @@ pub fn zone_of(state: &State, apex: &str) -> Zone {
         .hosts
         .values()
         .filter_map(|h| h.aggregate_published.as_ref())
+        .chain(f.hosts.values().filter_map(|h| h.starts_published.as_ref()))
         .chain(f.ec2_aggregate_published.as_ref())
         .chain(
             f.renders

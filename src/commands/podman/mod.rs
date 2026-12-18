@@ -846,6 +846,11 @@ async fn verify_prepared_snapshot_in(
         );
         return Ok(None);
     }
+    if let Err(consumed) = crate::storage::consume::ensure_not_consumed(snapshot_key, &snapshot_dir)
+    {
+        info!(snapshot_key = %snapshot_key, reason = %consumed, "rebuilding the prepared snapshot");
+        return Ok(None);
+    }
     if config.metadata.guest_thp != target.guest_thp {
         let mode = |m: &Option<String>| m.clone().unwrap_or_else(|| "the kernel's default".into());
         let (recorded, wanted) = (mode(&config.metadata.guest_thp), mode(&target.guest_thp));
@@ -1041,17 +1046,45 @@ fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
 /// Firecracker refuses only once the VM is half configured, and more than one on Cloud
 /// Hypervisor. Checked before the snapshot cache is looked up, as the balloon is.
 fn validate_drive_queues(args: &RunArgs) -> Result<()> {
+    let Some(count) = args.several_drive_queues() else {
+        return Ok(());
+    };
     anyhow::ensure!(
-        args.drive_queues == 1 || args.drive_queues <= u16::from(args.cpu),
-        "--drive-queues {} is more than --cpu {}: a guest uses at most one queue per vCPU",
-        args.drive_queues,
+        count <= u16::from(args.cpu),
+        "--drive-queues {count} is more than --cpu {}: a guest uses at most one queue per vCPU",
         args.cpu
     );
     anyhow::ensure!(
-        args.drive_queues == 1 || args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
+        args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
         "--drive-queues is not supported with --hypervisor cloud-hypervisor"
     );
     Ok(())
+}
+
+/// The queues of each drive for a run without `--drive-queues`: one per vCPU, so that a vCPU's
+/// read does not wait for another vCPU's. One where the VMM has no more to give: Cloud
+/// Hypervisor, and a Firecracker whose version does not say `block-queues`. That run asked for
+/// nothing the VMM lacks, so it is not refused.
+fn default_drive_queues(
+    args: &RunArgs,
+    runtime_config: &crate::commands::common::RuntimeConfig,
+) -> Result<u16> {
+    use crate::firecracker::api::DriveQueue;
+    if args.cpu == 1 || args.hypervisor != crate::cli::args::Hypervisor::Firecracker {
+        return Ok(1);
+    }
+    let firecracker = crate::commands::common::find_firecracker(runtime_config)?;
+    match crate::commands::common::firecracker_drive_queue(&firecracker) {
+        DriveQueue::Workers(_) => Ok(args.cpu.into()),
+        DriveQueue::VmmThread => {
+            warn!(
+                firecracker = %firecracker.display(),
+                "this Firecracker's --version does not say block-queues: each drive has one \
+                 queue, so parallel reads of a drive wait for each other"
+            );
+            Ok(1)
+        }
+    }
 }
 
 /// Refuse `--nfs` without bridged networking. The share is exported to the guest's IP.
@@ -1176,7 +1209,11 @@ fn snapshot_restore_args(
         snapshot: Some(snapshot_key.to_string()),
         name: Some(args.name.clone()),
         rootless_stack: args.rootless_stack,
+        // This run's own: the pre-start key does not hold it, so the snapshot's recorded
+        // limit may be another run's.
+        host_loopback_ports: args.host_loopback_ports.clone(),
         exec: None,
+        take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
         no_swap: args.no_swap,
         confine: args.confine,
@@ -1214,6 +1251,8 @@ fn snapshot_restore_args(
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
         write_set_probe: false,
+        memory_from: None,
+        record_disk_reads: None,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's
         // recorded check may be another run's (#953), and the timeout is in no key.
@@ -1482,6 +1521,21 @@ pub(crate) fn lock_image_cache_entries(
     lock_image_cache_entries_for(image_cache_dir, digest, crate::setup::sudo_invoker())
 }
 
+/// The lock of the image whose disk `disk` is, unless the disk is there and whole, for a restore
+/// to hold until its VMM has the disk open: an import or a launch replaces a disk that lacks
+/// pieces, with its table, under this lock. Nobody replaces a whole one.
+pub(crate) fn lock_incomplete_image_disk(disk: &Path) -> Result<Option<std::fs::File>> {
+    if crate::storage::arrival::is_whole(disk)? {
+        return Ok(None);
+    }
+    let parts = disk
+        .parent()
+        .zip(disk.file_name().and_then(|name| name.to_str()));
+    let (dir, name) = parts.with_context(|| format!("{} names no disk", disk.display()))?;
+    let digest = name.split('.').next().unwrap_or(name);
+    lock_image_cache_entries(dir, digest).map(Some)
+}
+
 /// [`lock_image_cache_entries`] for the sudo invoker `invoker`.
 fn lock_image_cache_entries_for(
     image_cache_dir: &std::path::Path,
@@ -1635,6 +1689,8 @@ async fn export_localhost_image_disk(
             // Guest mounts this as additionalImageStore — no podman load needed.
             let storage_img_path =
                 expected_image_disk_path(&digest, crate::firecracker::ImageMode::Overlay);
+            // One that an import left incomplete is built anew.
+            crate::storage::arrival::discard_incomplete(&storage_img_path)?;
             if !storage_img_path.exists() {
                 info!(image = %args.image, digest = %digest, "Building overlay storage image");
                 build_storage_image(&archive_path, &storage_img_path).await?;
@@ -1660,6 +1716,18 @@ async fn export_localhost_image_disk(
     drop(lock_file);
 
     Ok(disk_path)
+}
+
+/// Refuse a `--host-loopback-ports` this run could not keep, and a `--forward-localhost` port
+/// it leaves out.
+fn validate_host_loopback_ports(args: &RunArgs) -> Result<()> {
+    let limit = args.host_loopback_ports.as_ref();
+    crate::network::host_access::require_enforceable(
+        limit,
+        args.network.into(),
+        args.rootless_stack,
+    )?;
+    crate::network::host_access::check_forwarded(limit, &args.forward_localhost, "drop")
 }
 
 /// The `--publish` mappings of a run, parsed before anything else reads the specs.
@@ -1801,6 +1869,7 @@ async fn prepare_vm_for_lifecycle(
              (supported modes: rootless, routed)"
         );
     }
+    validate_host_loopback_ports(&args)?;
 
     let port_mappings = publish_mappings(&args)?;
     resolve_image_archive(&mut args, &paths::image_cache_dir())?;
@@ -1979,7 +2048,9 @@ async fn prepare_vm_for_lifecycle(
     let image_disk_path: Option<PathBuf> = if exports_localhost_image(&args) {
         let resolved_mode = resolve_image_mode(&args);
         let expected = expected_image_disk_path(&image_identifier, resolved_mode);
-        if resolved_mode == crate::firecracker::ImageMode::Overlay && expected.exists() {
+        if resolved_mode == crate::firecracker::ImageMode::Overlay
+            && crate::storage::arrival::is_whole(&expected)?
+        {
             // Warm-cache fast path: stat-only, preserves clone hot-path
             // latency. Non-overlay modes attach the archive itself and keep
             // the full path for its validation/re-export logic.
@@ -1998,6 +2069,9 @@ async fn prepare_vm_for_lifecycle(
     } else {
         args.image_disk_override.clone()
     };
+    if let Some(disk) = &image_disk_path {
+        crate::storage::arrival::ensure_whole(disk, "boot a VM with it")?;
+    }
 
     // Build identity (SHA-256, `utils::image_disk_digest`) of the exact file that
     // will be attached; a rebuild at the same path is a different identity. Overlay
@@ -2064,7 +2138,17 @@ async fn prepare_vm_for_lifecycle(
     // key (via fc_config or the fallback launch config) and the bridged
     // network's guest DNS below, so the hashed value and the guest-visible
     // value cannot diverge on a mid-launch resolv.conf change (#863).
-    let boot_inputs = GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config);
+    let boot_inputs =
+        GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config, args.network.into()).await;
+    let given_inputs = boot_inputs.answering();
+    if let Some(limit) = &args.host_loopback_ports {
+        let dns = guest_dns(args.dns.as_deref(), &given_inputs.host_dns(), &[]);
+        limit.check_resolvers(&dns.servers)?;
+    }
+    // Before the key is built: the number is in it, and in the state of the VM.
+    if args.drive_queues.is_none() {
+        args.drive_queues = Some(default_drive_queues(&args, &runtime_config)?);
+    }
 
     // What VMs of processes killed without teardown left on the host goes first.
     crate::reclaim::reclaim_abandoned_if_due().await;
@@ -2142,6 +2226,7 @@ async fn prepare_vm_for_lifecycle(
             args.balloon,
             run_host_ipv6(&args.env),
             host_proxy_identity().as_deref(),
+            args.host_loopback_ports.as_ref(),
         );
 
         let mut prepare_target = None;
@@ -2415,6 +2500,9 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.port_mappings = port_mappings.clone();
     vm_state.config.published_guest_ports = Some(crate::network::GuestPort::of(&port_mappings));
     vm_state.config.forward_localhost = args.forward_localhost.clone();
+    vm_state
+        .config
+        .limit_host_loopback_ports(args.host_loopback_ports.clone());
     vm_state.config.network_mode = args.network.into();
     vm_state.config.hypervisor = args.hypervisor.into();
     vm_state.config.ipv6_prefix = launch_ipv6_prefix(&args);
@@ -2507,12 +2595,12 @@ async fn prepare_vm_for_lifecycle(
     let network: Result<Box<dyn NetworkManager>> = async {
         let network: Box<dyn NetworkManager> = match args.network {
             NetworkMode::Bridged => {
-                // The guest's resolver is the first hashed host_dns entry,
+                // The guest's resolver is the first host_dns entry that answered,
                 // threaded from the same resolution the snapshot key saw instead
                 // of re-read inside setup() (#863). Fail closed like the old
                 // in-setup read did: a bridged guest NATs straight out and needs
                 // a real resolver, and --dns is the override.
-                if args.dns.is_none() && boot_inputs.host_dns().is_empty() {
+                if args.dns.is_none() && given_inputs.host_dns().is_empty() {
                     bail!(
                         "no usable host DNS server for bridged mode: neither {} named a \
                      nameserver this guest can reach (the warning above says what each \
@@ -2522,7 +2610,7 @@ async fn prepare_vm_for_lifecycle(
                 }
                 Box::new(
                     BridgedNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
-                        .with_dns_server(boot_inputs.host_dns().first().cloned()),
+                        .with_dns_server(given_inputs.host_dns().first().cloned()),
                 )
             }
             NetworkMode::Routed => {
@@ -2540,7 +2628,7 @@ async fn prepare_vm_for_lifecycle(
                 // domains are derived from. Letting routed read the host again
                 // would give the guest one resolver while its search list and its
                 // key describe another.
-                net = net.with_ipv6_dns(crate::network::first_ipv6_nameserver(&boot_inputs.dns));
+                net = net.with_ipv6_dns(crate::network::first_ipv6_nameserver(&given_inputs.dns));
                 if !args.forward_localhost.is_empty() {
                     net = net.with_forward_localhost(args.forward_localhost.clone());
                 }
@@ -2569,6 +2657,7 @@ async fn prepare_vm_for_lifecycle(
                     PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                         .with_loopback_ip(loopback_ip)
                         .with_dns_server(args.dns.clone())
+                        .with_host_loopback_ports(args.host_loopback_ports.clone())
                         .with_publish_limit_per_source(
                             args.publish_limit_per_source.map(|n| n as usize),
                         );
@@ -2803,12 +2892,12 @@ async fn prepare_vm_for_lifecycle(
     // Broadcast channel for container output (used by VmHandle::subscribe_logs())
     let (log_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1000);
 
+    let prepare = lifecycle.is_prepare();
     // `podman prepare` forwards none of the container's output, so keep it in the VM's directory;
     // teardown stops the writer, waits for it, and copies the file out (listeners::CONTAINER_LOG).
     // Subscribed before the output listener starts, so no line is sent before there is a receiver.
-    let container_log = lifecycle
-        .is_prepare()
-        .then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
+    let container_log =
+        prepare.then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
 
     // For non-TTY mode, use async output listener
     let output_reconnect = Arc::new(tokio::sync::Notify::new());
@@ -2828,7 +2917,7 @@ async fn prepare_vm_for_lifecycle(
                 log_tx_clone,
                 reconnect,
                 non_blocking_output,
-                !lifecycle.is_prepare(),
+                !prepare,
                 None,
                 drain,
             )
@@ -2849,8 +2938,9 @@ async fn prepare_vm_for_lifecycle(
     // Services use mutual TLS with client certs, not source IP matching.
     let egress_proxy_handle = if matches!(args.network, NetworkMode::Rootless) {
         let socket_path = vsock_socket_path.clone();
+        let limit = args.host_loopback_ports.clone();
         Some(crate::companion::spawn_task("egress proxy", async move {
-            crate::network::egress_proxy::run_egress_proxy(&socket_path).await
+            crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
         }))
     } else {
         None
@@ -2876,6 +2966,7 @@ async fn prepare_vm_for_lifecycle(
             fc_config,
             runtime_config: &runtime_config,
             boot_inputs,
+            prepare,
         },
         network.as_mut(),
         &state_manager,
@@ -3531,7 +3622,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             *ctx.cache_verdict.lock().unwrap() = CacheVerdict::Doomed;
                             return Ok(None);
                         }
-                        outcome @ (SnapshotOutcome::Created | SnapshotOutcome::Existing) => {
+                        outcome @ (SnapshotOutcome::Created(_) | SnapshotOutcome::Existing) => {
                             // NV2 (vEL2) guests: do NOT ack fc-agent and do NOT resume
                             // into this VM — tear it down and restore the snapshot we just
                             // produced (or that another process installed under this key
@@ -3567,7 +3658,11 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                 ctx.restore_from_cache = Some(key.clone());
                                 return Ok(None);
                             }
-                            if matches!(outcome, SnapshotOutcome::Existing) {
+                            if let SnapshotOutcome::Created(generation) = outcome {
+                                info!(snapshot_key = %key, "Pre-start snapshot created successfully");
+                                ctx.vm_state.config.snapshot_name = Some(key.clone());
+                                ctx.vm_state.config.snapshot_generation = Some(generation);
+                            } else {
                                 // Another process's snapshot holds another guest's memory.
                                 // This cold-booted VM records no parent, so its next
                                 // snapshot is a full one (#1231).
@@ -3576,17 +3671,6 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                     "Pre-start snapshot installed by another process; not \
                                      recorded as this VM's diff parent"
                                 );
-                            } else {
-                                info!(snapshot_key = %key, "Pre-start snapshot created successfully");
-                                ctx.vm_state.config.snapshot_name = Some(key.clone());
-                                // Locked read-modify-write: only update snapshot_name so the
-                                // health monitor's concurrent writes are not clobbered.
-                                let _ = ctx
-                                    .state_manager
-                                    .update_state(&ctx.vm_state.vm_id, |state| {
-                                        state.config.snapshot_name = Some(key.clone());
-                                    })
-                                    .await;
                             }
                         }
                         SnapshotOutcome::Failed(e) if !ctx.args.gpu.is_empty() => {
@@ -3656,6 +3740,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             ctx.args.balloon,
                             run_host_ipv6(&ctx.args.env),
                             host_proxy_identity().as_deref(),
+                            ctx.args.host_loopback_ports.as_ref(),
                         );
 
                     // Skip if startup snapshot already exists
@@ -3704,18 +3789,10 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                              recorded as this VM's diff parent"
                                         );
                                     }
-                                    SnapshotOutcome::Created => {
+                                    SnapshotOutcome::Created(generation) => {
                                         info!(snapshot_key = %startup_key, "Startup snapshot created successfully");
                                         ctx.vm_state.config.snapshot_name = Some(startup_key.clone());
-                                        // Locked read-modify-write: only update snapshot_name so the
-                                        // health monitor's concurrent writes are not clobbered.
-                                        let _ = ctx
-                                            .state_manager
-                                            .update_state(&ctx.vm_state.vm_id, |state| {
-                                                state.config.snapshot_name =
-                                                    Some(startup_key.clone());
-                                            })
-                                            .await;
+                                        ctx.vm_state.config.snapshot_generation = Some(generation);
                                     }
                                     SnapshotOutcome::Failed(e) => {
                                         warn!(snapshot_key = %startup_key, error = %e, "Failed to create startup snapshot");
@@ -4026,7 +4103,7 @@ pub(crate) async fn install_prepared_startup_snapshot(
     // Acquire a shared generation lease immediately after the creator releases its exclusive
     // install lock. Keep it through verified cleanup and JSON publication.
     let cache = match install {
-        SnapshotInstall::Created => PreparedCache::Created,
+        SnapshotInstall::Created(_) => PreparedCache::Created,
         SnapshotInstall::Existing => PreparedCache::Hit,
         SnapshotInstall::BalloonTargetChanged { started_at, now } => bail!(
             "the VM's balloon target was changed from {} to {} while it was being prepared, \
@@ -4881,7 +4958,7 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
-            drive_queues: 1,
+            drive_queues: None,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
@@ -4901,6 +4978,7 @@ mod tests {
             no_snapshot: true,
             user: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             hugepages: false,
             portable_volumes: false,
             image_mode: None,
@@ -5435,7 +5513,7 @@ mod tests {
             let mut args = test_args();
             args.balloon = balloon;
             let key = key_for(&args, GuestBootInputs::default());
-            let startup = startup_snapshot_key(&key, args.balloon, None, None);
+            let startup = startup_snapshot_key(&key, args.balloon, None, None, None);
             (key, startup)
         };
         let (key_64, startup_64) = names(Some(64));
@@ -5461,7 +5539,7 @@ mod tests {
             "a run without --balloon keeps the startup name it had"
         );
         assert_eq!(
-            startup_snapshot_key("abc123def456", None, None, None),
+            startup_snapshot_key("abc123def456", None, None, None, None),
             "abc123def456-startup"
         );
     }
@@ -5478,7 +5556,8 @@ mod tests {
                 .map(|a| vec![format!("HOST_IPV6={a}")])
                 .unwrap_or_default();
             let key = key_for(&args, GuestBootInputs::default());
-            let startup = startup_snapshot_key(&key, args.balloon, run_host_ipv6(&args.env), None);
+            let address = run_host_ipv6(&args.env);
+            let startup = startup_snapshot_key(&key, args.balloon, address, None, None);
             (key, startup)
         };
         let (key_a, startup_a) = names(Some("2001:db8:a::1"));
@@ -5500,6 +5579,7 @@ mod tests {
             Some(u32::MAX),
             Some("2001:db8:a::1".parse().unwrap()),
             proxy_identity(|_| Some("http://203.0.113.9:3128".to_string())).as_deref(),
+            Some(&"1,2".parse().unwrap()),
         ))
         .expect("the longest startup name is a valid snapshot name");
 
@@ -5511,15 +5591,15 @@ mod tests {
         };
         let podman = code(include_str!("mod.rs"));
         for call in [
-            "startup_snapshot_key(&startup_base,args.balloon,run_host_ipv6(&args.env),host_proxy_identity().as_deref(),)",
-            "startup_snapshot_key(base,ctx.args.balloon,run_host_ipv6(&ctx.args.env),host_proxy_identity().as_deref(),)",
+            "startup_snapshot_key(&startup_base,args.balloon,run_host_ipv6(&args.env),host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),)",
+            "startup_snapshot_key(base,ctx.args.balloon,run_host_ipv6(&ctx.args.env),host_proxy_identity().as_deref(),ctx.args.host_loopback_ports.as_ref(),)",
         ] {
             assert!(podman.contains(call), "podman run no longer calls {call}");
         }
         assert_eq!(podman.matches("startup_snapshot_key(").count(), 2);
         assert!(
             code(include_str!("../snapshot.rs"))
-                .contains("startup_snapshot_key(base_key,args.balloon,args.host_ipv6,crate::commands::podman::host_proxy_identity().as_deref(),)"),
+                .contains("startup_snapshot_key(base_key,args.balloon,args.host_ipv6,crate::commands::podman::host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),)"),
             "a clone saves the startup snapshot under the address and proxies it restored with"
         );
     }
@@ -5540,16 +5620,75 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 12);
         let key = key_for(&test_args(), GuestBootInputs::default());
-        let startup_a = startup_snapshot_key(&key, None, None, Some(&a));
+        let startup_a = startup_snapshot_key(&key, None, None, Some(&a), None);
         assert_eq!(startup_a, format!("{key}-proxy{a}-startup"));
         assert!(
             !startup_a.contains("203.0.113"),
             "the name holds a proxy URL: {startup_a}"
         );
-        assert_ne!(startup_a, startup_snapshot_key(&key, None, None, Some(&b)));
+        assert_ne!(
+            startup_a,
+            startup_snapshot_key(&key, None, None, Some(&b), None)
+        );
         assert_eq!(
-            startup_snapshot_key(&key, None, None, None),
+            startup_snapshot_key(&key, None, None, None, None),
             format!("{key}-startup")
+        );
+    }
+
+    /// A startup snapshot holds a workload that ran while it could reach what its run's
+    /// --host-loopback-ports allowed, so runs with different limits share the pre-start
+    /// snapshot, which is taken before the workload starts, and have a startup snapshot each.
+    /// A restore of either gets its own run's limit, not the one the snapshot recorded.
+    #[test]
+    fn two_host_loopback_limits_share_the_pre_start_snapshot_and_not_the_startup_one() {
+        let names = |limit: Option<&str>| {
+            let mut args = test_args();
+            args.host_loopback_ports = limit.map(|ports| ports.parse().unwrap());
+            let key = key_for(&args, GuestBootInputs::default());
+            let limit = args.host_loopback_ports.as_ref();
+            let startup = startup_snapshot_key(&key, None, None, None, limit);
+            let restore = snapshot_restore_args(&args, &key, None, (None, None));
+            assert_eq!(restore.host_loopback_ports.as_ref(), limit);
+            assert!(!restore.inherit_recorded_hook);
+            (key, startup)
+        };
+        let all = [None, Some(""), Some("80"), Some("80,81")].map(names);
+        for (i, (key, startup)) in all.iter().enumerate() {
+            assert_eq!(*key, all[0].0);
+            assert!(
+                all[..i].iter().all(|(_, other)| other != startup),
+                "{startup}"
+            );
+        }
+        assert_eq!(all[0].1, format!("{}-startup", all[0].0));
+    }
+
+    /// `podman run` refuses a limit it could not keep before it sets anything up: under pasta
+    /// or outside rootless networking, and with a --forward-localhost port left out of it.
+    #[test]
+    fn a_host_loopback_limit_the_run_cannot_keep_is_refused() {
+        let mut args = test_args();
+        args.host_loopback_ports = Some("8080".parse().unwrap());
+        args.network = NetworkMode::Rootless;
+        let refusal = |args: &RunArgs| validate_host_loopback_ports(args).unwrap_err().to_string();
+        assert!(refusal(&args).contains("--rootless-stack tun"));
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        args.forward_localhost = vec![8080];
+        validate_host_loopback_ports(&args).unwrap();
+        args.forward_localhost = vec![8080, 9099];
+        assert!(refusal(&args).contains("Add 9099 to the list or drop --forward-localhost 9099"));
+        args.network = NetworkMode::Routed;
+        assert!(refusal(&args).contains("is not supported with"));
+        args.host_loopback_ports = None;
+        validate_host_loopback_ports(&args).unwrap();
+        let source = include_str!("mod.rs");
+        let prepare = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
+        assert!(
+            prepare
+                .find("validate_host_loopback_ports(&args)?")
+                .unwrap()
+                < prepare.find("GuestBootInputs::resolve(").unwrap()
         );
     }
 
@@ -5988,20 +6127,30 @@ mod tests {
             queues_checked < looked_up,
             "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --drive-queues"
         );
+        let queues_decided = prepare
+            .find("default_drive_queues(&args, &runtime_config)?")
+            .expect("a run without --drive-queues never gets its number");
+        let keyed = prepare
+            .find("build_firecracker_config(")
+            .expect("prepare_vm_for_lifecycle builds no snapshot key");
+        assert!(
+            queues_decided < keyed,
+            "the snapshot key is built before the number of drive queues is decided"
+        );
     }
 
     /// `--drive-queues` is refused by name where the VM could not have the queues: more than
-    /// its vCPUs, and more than one on Cloud Hypervisor. One queue is every VM's default.
+    /// its vCPUs, and more than one on Cloud Hypervisor.
     #[test]
     fn more_drive_queues_than_vcpus_are_refused() {
         let with = |drive_queues, cpu| {
             let mut args = test_args();
-            args.drive_queues = drive_queues;
+            args.drive_queues = Some(drive_queues);
             args.cpu = cpu;
             args
         };
         validate_drive_queues(&with(8, 8)).expect("a queue for each vCPU");
-        validate_drive_queues(&with(1, 1)).expect("the default");
+        validate_drive_queues(&with(1, 1)).expect("one queue on one vCPU");
         let error = validate_drive_queues(&with(8, 4)).unwrap_err().to_string();
         assert!(
             error.contains("--drive-queues 8") && error.contains("--cpu 4"),
@@ -6011,8 +6160,44 @@ mod tests {
         args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
         let error = validate_drive_queues(&args).unwrap_err().to_string();
         assert!(error.contains("cloud-hypervisor"), "{error}");
-        args.drive_queues = 1;
-        validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
+        for one in [Some(1), None] {
+            args.drive_queues = one;
+            validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
+        }
+    }
+
+    /// Without `--drive-queues` a drive has a queue per vCPU, and one where the
+    /// VMM has no more to give, which is not an error: a Firecracker that takes no queue count
+    /// would refuse the VM at its first drive, and Cloud Hypervisor is given none.
+    #[test]
+    fn a_drive_has_a_queue_per_vcpu_by_default() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let build = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho 'Firecracker v{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::commands::common::RuntimeConfig {
+                firecracker_bin: Some(path),
+                ..Default::default()
+            }
+        };
+        let takes_a_count = build("queues", "1.19.0-dev+fcvm.drive-overrides.block-queues");
+        let takes_none = build("upstream", "1.17.0");
+        let queues = |cpu, config: &crate::commands::common::RuntimeConfig| {
+            let mut args = test_args();
+            args.cpu = cpu;
+            default_drive_queues(&args, config).unwrap()
+        };
+        for cpu in [1, 2, 4, 32] {
+            assert_eq!(queues(cpu, &takes_a_count), u16::from(cpu), "{cpu} vCPUs");
+            assert_eq!(queues(cpu, &takes_none), 1, "{cpu} vCPUs, no queue count");
+        }
+
+        let mut args = test_args();
+        args.cpu = 8;
+        args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
+        assert_eq!(default_drive_queues(&args, &takes_a_count).unwrap(), 1);
     }
 
     /// A rootless or routed `--nfs` run is refused before it boots, by name (#1009: they
@@ -6419,6 +6604,70 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// A name server that did not answer is not given to the guest, and is still in the
+    /// key: whether a server answers in time must not decide which snapshot a run finds.
+    #[test]
+    fn a_silent_name_server_is_kept_from_the_guest_and_stays_in_the_key() {
+        let all = || {
+            resolvers(
+                &["169.254.1.1", "2001:db8::a", "2001:db8::b"],
+                &["a.example"],
+            )
+        };
+        let one_silent = || GuestBootInputs {
+            withheld_dns: vec!["169.254.1.1".to_string()],
+            ..all()
+        };
+        assert_eq!(boot_inputs_key(all()), boot_inputs_key(one_silent()));
+        let given = "fcvm_dns=2001:db8::a|2001:db8::b fcvm_dns_search=a.example";
+        let boot_args = boot_args_for(&test_args(), one_silent());
+        assert!(boot_args.contains(given), "{boot_args}");
+        assert!(boot_args_for(&test_args(), all()).contains("fcvm_dns=169.254.1.1|2001:db8::a|"));
+
+        // A mode that gives one server gives the first that answers.
+        for network in [NetworkMode::Bridged, NetworkMode::Routed] {
+            let args = RunArgs {
+                network,
+                ..test_args()
+            };
+            assert_eq!(key_for(&args, all()), key_for(&args, one_silent()));
+            assert_eq!(
+                one_silent()
+                    .answering()
+                    .for_launch(args.network.into(), &[])
+                    .host_dns()[0],
+                "2001:db8::a"
+            );
+        }
+    }
+
+    /// A routed guest reaches no IPv4 server and a bridged one no IPv6 server. The quick
+    /// answer of one does not take a server of use from the guest, and none is given to
+    /// it in the place of one.
+    #[test]
+    fn a_guest_is_given_the_name_servers_its_network_mode_reaches() {
+        // The first server asked is so quick that the others count as silent.
+        let given = |network: NetworkMode, servers: &[&str]| {
+            let mut inputs = resolvers(servers, &["a.example"]);
+            inputs.withhold_dns(network.into(), |asked| {
+                asked.iter().skip(1).cloned().collect()
+            });
+            inputs.answering().host_dns()
+        };
+        let (v4, v6) = (["192.0.2.1", "192.0.2.2"], ["2001:db8::a", "2001:db8::b"]);
+        let mixed = [v4[0], v6[0], v4[1], v6[1]];
+        assert_eq!(given(NetworkMode::Bridged, &mixed), [v4[0]]);
+        assert_eq!(given(NetworkMode::Routed, &mixed), [v6[0]]);
+        assert_eq!(given(NetworkMode::Rootless, &mixed), [v4[0]]);
+        // The first IPv4 server is silent: not the IPv6 one after it.
+        let mut inputs = resolvers(&mixed, &["a.example"]);
+        inputs.withhold_dns(NetworkMode::Bridged.into(), |_| vec![v4[0].to_string()]);
+        assert_eq!(inputs.answering().host_dns(), [v4[1]]);
+        // No server of use: the list stays, and routed mode looks for another one.
+        assert_eq!(given(NetworkMode::Bridged, &v6), v6);
+        assert_eq!(given(NetworkMode::Routed, &v4), v4);
     }
 
     /// #863: bridged mode forwards exactly one resolver to the guest
@@ -8192,6 +8441,47 @@ mod tests {
                 "{name} was taken as the disk of an image"
             );
         }
+    }
+
+    /// A disk that lacks pieces and its table are two files, which are replaced under the lock of
+    /// the image. A restore that opened the disk of one and the table of the other would read
+    /// zeros, so it holds the lock from its check until the VMM has both open.
+    #[test]
+    fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
+        let cache = tempfile::tempdir().unwrap();
+        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        std::fs::write(&disk, "pieces").unwrap();
+        assert!(lock_incomplete_image_disk(&disk).unwrap().is_none());
+        std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
+        let held = lock_incomplete_image_disk(&disk).unwrap();
+        let other = std::fs::File::open(cache.path().join("0123456789abcdef.lock")).unwrap();
+        assert!(other.try_lock().is_err(), "the lock is not held");
+        drop(held);
+        other.try_lock().unwrap();
+
+        let restore = include_str!("../snapshot.rs");
+        let at = |what: &str| {
+            let found: Vec<_> = restore.match_indices(what).map(|(at, _)| at).collect();
+            assert_eq!(found.len(), 1, "{what}");
+            found[0]
+        };
+        let order = [
+            at("image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;"),
+            at("crate::utils::verify_image_disk_identity(disk, expected)?;"),
+            at("super::common::restore_from_snapshot(\n                restore_params"),
+            at("    drop(image_disk_lock);"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        let launch = include_str!("mod.rs");
+        let locked = launch
+            .find("let lock_file = lock_image_cache_entries(")
+            .unwrap();
+        let discarded = launch.find("arrival::discard_incomplete(&storage_img_path)?;");
+        assert!(discarded.is_some_and(|at| at > locked));
+        // A disk named by a disk-only snapshot is not replaced, so the boot refuses it.
+        let asked = launch.find("arrival::ensure_whole(disk, \"boot a VM with it\")?;");
+        let hashed = launch.find("crate::utils::image_disk_digest(p)");
+        assert!(asked.is_some() && asked < hashed);
     }
 
     /// The lock of an image is a flock, which needs no write access to the lock file. A

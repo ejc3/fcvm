@@ -41,7 +41,7 @@ import time
 PROGRAMS = (
     r"corpus_serve\.py", r"renders_worker\.py", r"guardexec\.py", r"wpt-engine\.mjs",
     r"(^|/)workerd( |$)", r"(^|/)firecracker( |$)", r"fcvm snapshot (run|serve)",
-    r"(^|/)pasta( |$)", r"fleet renders-(bench|reap)",
+    r"(^|/)pasta( |$)", r"fleet renders-(bench|reap|frames)",
 )
 
 
@@ -155,7 +155,8 @@ def leftovers(opts, before, after, reaped, cgroups):
         "ports": ports,
         "run dir": [opts.run_dir] if os.path.exists(opts.run_dir) else [],
         "2 MiB pages": [f"{before['pages'] - after['pages']} fewer free"] if after["pages"] < before["pages"] else [],
-        "reaper": [f"{k}={reaped[k]}" for k in ("cgroups_left", "resources_left", "run_dir_left") if reaped.get(k)],
+        "reaper": [f"{k}={reaped[k]}" for k in ("cgroups_left", "resources_left", "sockets_left", "run_dir_left")
+                   if reaped.get(k)],
     }
 
 

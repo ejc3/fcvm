@@ -256,6 +256,9 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
+        SnapshotCommands::Check(check_args) => {
+            super::snapshot_check::cmd_snapshot_check(check_args)
+        }
         SnapshotCommands::SourceGuard(guard_args) => {
             super::snapshot_guard::cmd_snapshot_source_guard(guard_args).await
         }
@@ -557,15 +560,7 @@ fn restore_map_count_shortfall(
     metadata: &crate::storage::SnapshotMetadata,
     memory_mib: u32,
 ) -> Result<Option<MapCountShortfall>> {
-    restore_map_count_shortfall_with(metadata, memory_mib, read_max_map_count)
-}
-
-fn read_max_map_count() -> Result<u64> {
-    const PATH: &str = "/proc/sys/vm/max_map_count";
-    let text = std::fs::read_to_string(PATH).with_context(|| format!("reading {PATH}"))?;
-    text.trim()
-        .parse()
-        .with_context(|| format!("parsing {PATH}: {:?}", text.trim()))
+    restore_map_count_shortfall_with(metadata, memory_mib, crate::utils::read_max_map_count)
 }
 
 /// The UFFD mode an implicit server runs for a restore that cannot take a minor-mode split
@@ -1137,17 +1132,22 @@ fn create_records_write_set(
 
 /// `snapshot create`'s write-set probe: `snapshot run --snapshot <tag> --write-set-probe` of
 /// the binary `exe`. It publishes no host port, because the source still holds its listeners,
-/// and it is confined when the source is (`confine`).
+/// and it is confined when the source is (`confine`). A source with `--host-loopback-ports`
+/// (`limited`) recorded it in the snapshot, which then restores on the TUN stack alone.
 fn write_set_probe_command(
     exe: &Path,
     snapshot_name: &str,
     name: &str,
     confine: bool,
+    limited: bool,
 ) -> tokio::process::Command {
     let mut command = super::podman::restore_probe_command(exe, snapshot_name, name);
     command
         .args(["--write-set-probe", "--publish", PUBLISH_NONE])
         .args(confine.then_some("--confine"));
+    if limited {
+        command.args(["--rootless-stack", "tun"]);
+    }
     command
 }
 
@@ -1208,6 +1208,7 @@ async fn record_write_set_by_probe(
     snapshot_dir: &Path,
     memory: &Path,
     confine: bool,
+    limited: bool,
 ) {
     let started = std::time::Instant::now();
     let probe = async {
@@ -1217,6 +1218,7 @@ async fn record_write_set_by_probe(
             snapshot_name,
             &format!("write-set-{}", std::process::id()),
             confine,
+            limited,
         );
         // The probe stops itself; an error here names a probe that exited unrecorded or ran
         // past the guard, and the sidecar below is what decides.
@@ -1270,6 +1272,30 @@ async fn record_write_set_by_probe(
     }
 }
 
+/// The list of the data in the memory of a snapshot that `--memory-from` restores.
+fn arriving_memory_runs(
+    config: &crate::storage::SnapshotConfig,
+    name: &str,
+) -> Result<crate::storage::memory_runs::MemoryRuns> {
+    use crate::storage::memory_runs::{beside, MemoryRuns};
+    let list = beside(&config.memory_path).with_context(|| {
+        format!("--memory-from is for a snapshot imported with --memory-arrives, and {name} is not")
+    })?;
+    anyhow::ensure!(
+        config.metadata.guest.runs_fc_agent(),
+        "--memory-from does not restore {name}, whose guest runs no fc-agent"
+    );
+    let runs = MemoryRuns::read(&list)?;
+    let memory = u64::from(config.metadata.memory_mib) << 20;
+    anyhow::ensure!(
+        runs.image_len() == memory,
+        "{} is of an image of {} bytes, and the snapshot's memory has {memory}",
+        list.display(),
+        runs.image_len()
+    );
+    Ok(runs)
+}
+
 /// Choose the memory transport for a restore with no serve process.
 ///
 /// `nv2` says whether this restore launches Firecracker with `--enable-nv2`
@@ -1304,6 +1330,25 @@ fn direct_restore_memory(
     } else {
         DirectRestoreMemory::File
     }
+}
+
+/// Memory that arrives (`uffd::ArrivingMemory`) goes into 4 KiB pages of a Firecracker that a
+/// userfaultfd serves.
+fn refuse_arriving_memory(
+    cloud_hypervisor: bool,
+    hugepages: bool,
+    nv2: bool,
+    gpus: bool,
+) -> Result<()> {
+    for (has, what) in [
+        (cloud_hypervisor, "a Cloud Hypervisor snapshot"),
+        (hugepages, "a VM on huge pages"),
+        (nv2, "a VM with nested virtualization"),
+        (gpus, "a VM with GPUs"),
+    ] {
+        anyhow::ensure!(!has, "--memory-from does not restore {what}");
+    }
+    Ok(())
 }
 
 /// How the wait for the restored guest's output channel ended without an error.
@@ -1437,7 +1482,7 @@ enum RestoreAck {
 /// after the guest acknowledges the exact restore generation. Same contract
 /// rules as the serve record: add fields, never rename or remove them.
 ///
-/// `backend` is the memory transport (`uffd` | `uffd-file` | `hugepage-prefilled` | `file`), the
+/// `backend` is the memory transport (`uffd` | `uffd-file` | `uffd-arriving` | `hugepage-prefilled` | `file`), the
 /// vocabulary benchmark arms use; `hypervisor` names the VMM, so a
 /// cloud-hypervisor file restore is distinguishable from a firecracker one.
 /// `ack_ms` is the host-observed clock from the start of the restore call to
@@ -1604,11 +1649,35 @@ async fn load_snapshot_create_target(
 pub(crate) fn open_snapshot_working_set(
     snapshot_dir: &Path,
 ) -> Result<(crate::uffd::WorkingSetStore, u64)> {
+    open_working_set_with(snapshot_dir, crate::uffd::WorkingSetStore::open)
+}
+
+/// [`open_snapshot_working_set`] of a snapshot whose generation lock the caller holds
+/// exclusively.
+fn open_held_snapshot_working_set(
+    snapshot_dir: &Path,
+) -> Result<(crate::uffd::WorkingSetStore, u64)> {
+    open_working_set_with(
+        snapshot_dir,
+        crate::uffd::WorkingSetStore::open_held_generation,
+    )
+}
+
+fn open_working_set_with(
+    snapshot_dir: &Path,
+    open: impl FnOnce(
+        &Path,
+        u64,
+        &Path,
+        &Path,
+        &crate::uffd::WorkingSetKey,
+    ) -> Result<crate::uffd::WorkingSetStore>,
+) -> Result<(crate::uffd::WorkingSetStore, u64)> {
     let memory = snapshot_dir.join("memory.bin");
     let mem_len = std::fs::metadata(&memory)
         .with_context(|| format!("reading the size of {}", memory.display()))?
         .len();
-    let store = crate::uffd::WorkingSetStore::open(
+    let store = open(
         &memory,
         mem_len,
         &snapshot_dir.join("config.json"),
@@ -1799,6 +1868,18 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         Duration::from_secs(args.await_restore),
     )
     .await?;
+    // The same for a parent that cannot be consumed: the VM is left running. The create asks
+    // again once it holds the parent's generation lock.
+    let mut consumed_parent = None;
+    if args.consume_parent {
+        let parent = vm_state.config.snapshot_name.as_deref().context(
+            "--consume-parent: the VM has no parent snapshot (a create that fails forgets it)",
+        )?;
+        validate_snapshot_name(parent).context("invalid parent snapshot name in VM state")?;
+        let dir = paths::snapshot_dir().join(parent);
+        ensure_sole_reader(pid, &dir).await?;
+        consumed_parent = Some((parent.to_string(), dir));
+    }
     // From here the VM may be paused, so it is stopped on every way out, a panic included
     // (a print to a closed stdout panics while the source is still paused).
     let guard = StopOnDrop {
@@ -1808,6 +1889,17 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
     let mut args = args;
     args.expect_vm_id = Some(vm_state.vm_id.clone());
     let created = cmd_snapshot_create(args).await;
+    let created = match &consumed_parent {
+        Some((name, dir)) if crate::storage::consume::ensure_not_consumed(name, dir).is_err() => {
+            created.with_context(|| {
+                format!(
+                    "--consume-parent: the snapshot was not made, and its parent '{name}' cannot be \
+                     restored either, because part of its memory was given back"
+                )
+            })
+        }
+        _ => created,
+    };
     let mut guard = guard;
     guard.armed = false;
     drop(guard);
@@ -1938,6 +2030,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     if !vm_disk_path.exists() {
         anyhow::bail!("VM disk not found at {}", vm_disk_path.display());
     }
+    super::common::ensure_the_vms_disks_are_whole(&vm_disk_path)?;
+    if let Some(parent) = &vm_state.config.snapshot_name {
+        let memory = paths::snapshot_dir().join(parent).join("memory.bin");
+        anyhow::ensure!(
+            crate::storage::memory_runs::beside(&memory).is_none(),
+            "the VM's memory arrived over --memory-from from the snapshot {parent}, and a \
+             snapshot of such a VM is not supported"
+        );
+    }
 
     // Control clients are created where they are used, on the same socket path: a
     // Firecracker VM's for a disk-only capture's balloon read and for the memory
@@ -2011,6 +2112,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         let generation_locks = super::common::acquire_snapshot_create_generation_locks(
             &snapshot_dir,
             expected_parent_dir.as_deref(),
+            args.consume_parent,
         )
         .await?;
         failpoint::hit_async("snapshot.create.locked").await;
@@ -2058,12 +2160,36 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         } else {
             None
         };
+        let generation = fresh_state.config.snapshot_generation;
         break (
             generation_locks,
             vm_lock,
-            expected_parent_dir,
+            // A disk-only snapshot has no use for a parent.
+            expected_parent_dir.filter(|dir| {
+                args.disk_only || super::common::parent_generation_matches(dir, generation)
+            }),
             vsock_socket_path,
         );
+    };
+
+    // --consume-parent: nothing but this VM reads the parent's memory file, and with its
+    // generation lock held exclusively nothing else can begin to. What the new snapshot
+    // inherits is read now, because it is bound to the file as it is.
+    let (_sole_reader, consumed_set) = if args.consume_parent {
+        let parent = parent_dir
+            .as_deref()
+            .filter(|parent| *parent != snapshot_dir.as_path())
+            .context("--consume-parent: the VM has no parent snapshot of another name")?;
+        let pid = vm_state
+            .pid
+            .context("the VM's state names no fcvm process")?;
+        let sole = sole_reader(pid, parent)?;
+        let set = args
+            .inherit_working_set
+            .then(|| open_held_snapshot_working_set(parent));
+        (Some(sole), set)
+    } else {
+        (None, None)
     };
 
     // The parent generation's write set, read now, while this create pins that generation:
@@ -2159,9 +2285,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         snapshot_config.clone(),
                         &vm_disk_path,
                         vsock_socket_path,
-                        // A memory file in --memory-dir is a full snapshot: there is no
-                        // diff parent to merge into.
-                        parent_dir.as_deref().filter(|_| args.memory_dir.is_none()),
+                        parent_memory(parent_dir.as_deref(), &args),
+                        vm_state.confinement.is_some(),
                         inode_tables,
                         if args.stop {
                             super::common::SnapshotSourceDisposition::LeavePaused
@@ -2294,13 +2419,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     let recorded = if args.disk_only {
         Ok(Some(()))
     } else {
-        let recorded_snapshot_name = snapshot_name.clone();
-        state_manager
-            .update_state(&vm_state.vm_id, |state| {
-                state.config.snapshot_name = Some(recorded_snapshot_name);
-            })
-            .await
-            .map(|opt| opt.map(|_| ()))
+        let parent = (snapshot_name.clone(), snapshot_config.generation_id);
+        record_diff_parent(&state_manager, &vm_state.vm_id, Some(parent)).await
     }
     .context("saving snapshot name to VM state")?;
     if recorded.is_none() {
@@ -2331,7 +2451,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 );
                 None
             }
-            Some(parent) => match open_snapshot_working_set(parent) {
+            Some(parent) => match consumed_set.unwrap_or_else(|| open_snapshot_working_set(parent))
+            {
                 Ok(store) => Some(store),
                 Err(error) => {
                     warn!(
@@ -2454,6 +2575,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             &snapshot_dir,
             &snapshot_config.memory_path,
             vm_state.confinement.is_some(),
+            vm_state.config.host_loopback_ports.is_some(),
         )
         .await;
     }
@@ -2470,6 +2592,38 @@ fn fc_agent_vsock(vsock_socket_path: &Option<PathBuf>) -> Result<&Path> {
     vsock_socket_path
         .as_deref()
         .context("a raw VM runs no fc-agent")
+}
+
+/// `--consume-parent`: proof that only the VM of the fcvm process `pid` reads the memory file of
+/// the snapshot in `parent`. The caller holds its generation lock exclusively.
+fn sole_reader(pid: u32, parent: &Path) -> Result<crate::storage::consume::SoleReader> {
+    crate::storage::consume::SoleReader::of(
+        pid,
+        &parent.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
+    )
+    .with_context(|| format!("--consume-parent: {} is kept", parent.display()))
+}
+
+/// Whether [`sole_reader`] would have its proof now. The answer waits for whoever holds the
+/// parent's generation lock, because two creates may ask for one parent at the same time.
+async fn ensure_sole_reader(pid: u32, parent: &Path) -> Result<()> {
+    let _generation = super::common::acquire_snapshot_dir_lock(parent, true).await?;
+    sole_reader(pid, parent).map(drop)
+}
+
+/// What a create does with the memory file of the VM's parent snapshot: a memory file in
+/// `--memory-dir` has no parent file to share, and `--full` asks for a file of its own.
+fn parent_memory<'a>(
+    parent: Option<&'a Path>,
+    args: &SnapshotCreateArgs,
+) -> super::common::ParentMemory<'a> {
+    use super::common::ParentMemory;
+    match parent {
+        Some(parent) if args.consume_parent => ParentMemory::Consumed(parent),
+        Some(parent) if args.memory_dir.is_none() && args.full => ParentMemory::Source(parent),
+        Some(parent) if args.memory_dir.is_none() => ParentMemory::DiffBase(parent),
+        _ => ParentMemory::Unused,
+    }
 }
 
 /// What `snapshot create` can do with a raw VM (no fc-agent): a Cloud Hypervisor memory
@@ -2854,6 +3008,21 @@ where
     }
 }
 
+/// What `--take-cached-disk` needs, when it is `wanted`, while the restore holds `lock` shared.
+fn cached_disk_of(
+    wanted: bool,
+    lock: &std::fs::File,
+    snapshot_dir: &Path,
+) -> Option<std::sync::Arc<crate::storage::cached_disk::CachedDisk>> {
+    if !wanted {
+        return None;
+    }
+    crate::storage::cached_disk::CachedDisk::new(lock, snapshot_dir)
+        .inspect_err(|error| warn!(error = %format!("{error:#}"), "--take-cached-disk is not used"))
+        .ok()
+        .map(std::sync::Arc::new)
+}
+
 /// Refuse the `snapshot run` flags a disk-only clone cannot honour, so the cold-boot
 /// path fails loud instead of silently dropping them.
 fn ensure_disk_only_run_supports(args: &SnapshotRunArgs) -> Result<()> {
@@ -2865,6 +3034,9 @@ fn ensure_disk_only_run_supports(args: &SnapshotRunArgs) -> Result<()> {
             "--firecracker-bin does not apply to disk-only snapshots: they cold-boot on the \
              kernel profile's Firecracker"
         );
+    }
+    if args.take_cached_disk {
+        bail!("--take-cached-disk is not supported for disk-only clones: only a restore of a memory snapshot takes the disk");
     }
     if !args.gpu.is_empty() {
         bail!(
@@ -2921,8 +3093,8 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
 
     // Load snapshot configuration while holding the generation lock.
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
-    let snapshot_config = snapshot_manager
-        .load_snapshot(&args.snapshot_name)
+    let (snapshot_config, _) = snapshot_manager
+        .load_snapshot_for_restore(&args.snapshot_name)
         .await
         .context("loading snapshot configuration")?;
     ensure_not_disk_only(snapshot_config.kind, "snapshot serve")?;
@@ -3589,7 +3761,7 @@ fn write_set_for_restore(
 }
 
 async fn cmd_snapshot_run_inner(
-    args: SnapshotRunArgs,
+    mut args: SnapshotRunArgs,
     attempted_generation: &mut Option<SnapshotGeneration>,
     prepared_out: &mut Option<super::podman::PreparedSnapshot>,
     port_listeners: PortListeners,
@@ -3678,7 +3850,7 @@ async fn cmd_snapshot_run_inner(
     // Load snapshot configuration
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
     let (mut snapshot_config, snapshot_generation) = snapshot_manager
-        .load_snapshot_with_generation(&snapshot_name)
+        .load_snapshot_for_restore(&snapshot_name)
         .await
         .context("loading snapshot configuration")?;
     *attempted_generation = Some(snapshot_generation);
@@ -3704,6 +3876,8 @@ async fn cmd_snapshot_run_inner(
             &snapshot_name,
         )?;
     }
+    // The clone's own limit from here on, for every path below that reads the arguments.
+    args.host_loopback_ports = clone_host_loopback_ports(&args, &snapshot_config.metadata)?;
     let recorded_volumes = snapshot_config.metadata.volumes.clone();
     snapshot_config.metadata.volumes = clone_volumes(&recorded_volumes, &args.map)?;
     // A moved directory must hold every file the snapshot's guest holds in that volume: a
@@ -3766,12 +3940,29 @@ async fn cmd_snapshot_run_inner(
         snapshot_config.metadata.guest.runs_fc_agent(),
         &snapshot_name,
     )?;
+    let arriving_memory = match &args.memory_from {
+        Some(from) => Some((
+            from.clone(),
+            arriving_memory_runs(&snapshot_config, &snapshot_name)?,
+        )),
+        None => {
+            crate::storage::disk::ensure_memory_file_present(
+                &snapshot_config.memory_path,
+                &snapshot_name,
+            )?;
+            None
+        }
+    };
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
     // memory-restore setup runs (and hand off the dir lock so the reflink is
     // protected against a concurrent re-create of the tag).
     if snapshot_config.kind == crate::storage::SnapshotKind::DiskOnly {
+        anyhow::ensure!(
+            args.record_disk_reads.is_none(),
+            "--record-disk-reads needs a snapshot with memory, and '{snapshot_name}' has only a disk"
+        );
         return cmd_snapshot_run_disk_only(
             snapshot_name,
             snapshot_config,
@@ -3796,7 +3987,6 @@ async fn cmd_snapshot_run_inner(
         .await;
     }
 
-    crate::storage::disk::ensure_memory_file_present(&snapshot_config.memory_path, &snapshot_name)?;
     info!(
         snapshot = %snapshot_name,
         image = %snapshot_config.metadata.image,
@@ -3852,6 +4042,7 @@ async fn cmd_snapshot_run_inner(
     let mut early_prefill: Option<EarlyPrefill> = None;
     let early_gpus = crate::gpu::canonical_sbdfs(&args.gpu).unwrap_or_default();
     if uffd_socket.is_none()
+        && arriving_memory.is_none()
         && snapshot_config.metadata.hypervisor == crate::hypervisor::Backend::Firecracker
     {
         if let Ok(map_count) = restore_map_count_shortfall(
@@ -3923,6 +4114,7 @@ async fn cmd_snapshot_run_inner(
 
     // Save snapshot tracking info in clone state
     vm_state.config.snapshot_name = Some(snapshot_name.clone());
+    vm_state.config.snapshot_generation = Some(snapshot_config.generation_id);
     vm_state.config.process_type = Some(crate::state::ProcessType::Clone);
     vm_state.config.serve_pid = serve_pid; // Track which serve spawned us (None for direct mode)
     vm_state.config.labels = super::podman::parse_labels(&args.label);
@@ -3933,6 +4125,7 @@ async fn cmd_snapshot_run_inner(
         volume_state_from_snapshot(&snapshot_config.metadata.volumes);
     vm_state.config.volumes = volume_specs;
     vm_state.config.portable_volumes = portable_volumes;
+    vm_state.config.guest_protocols = snapshot_config.clone_guest_protocols();
     // Same for the boot-plan fields: a snapshot taken FROM this clone must record
     // the original kernel profile / image device, or grand-clones lose them.
     // The balloon record is one of them for a Cloud Hypervisor clone: a snapshot
@@ -3951,10 +4144,12 @@ async fn cmd_snapshot_run_inner(
     // specific build (see SnapshotMetadata::image_disk_identity). The error is
     // classified as a snapshot-load failure, so the podman hit path
     // invalidates this snapshot and falls back to a fresh boot.
+    let mut image_disk_lock = None;
     if let (Some(disk), Some(expected)) = (
         snapshot_config.metadata.image_disk_path.as_deref(),
         snapshot_config.metadata.image_disk_identity.as_deref(),
     ) {
+        image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;
         crate::utils::verify_image_disk_identity(disk, expected)?;
     }
     // Firecracker reopens each pmem store entry at its recorded path on load, and the
@@ -4308,9 +4503,10 @@ async fn cmd_snapshot_run_inner(
     // Start egress proxy for rootless mode only
     if matches!(network_mode, FcNetworkMode::Rootless) {
         let socket_path = clone_vsock_base.clone();
+        let limit = args.host_loopback_ports.clone();
         setup.egress_proxy_handle =
             Some(crate::companion::spawn_task("egress proxy", async move {
-                crate::network::egress_proxy::run_egress_proxy(&socket_path).await
+                crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
             }));
     }
 
@@ -4345,15 +4541,23 @@ async fn cmd_snapshot_run_inner(
     // the mode's resolver, and the restore document gives the guest all of them
     // (`RestoreIdentity::dns`): the snapshot's are the preparing host's, which
     // another host's network may not reach.
+    let boot_inputs = super::podman::GuestBootInputs::resolve(
+        snapshot_config.metadata.source_dns_override(),
+        &runtime_config,
+        network_mode,
+    )
+    .await;
     let resolvers = restore_resolvers(
         network_mode,
         snapshot_config.metadata.source_dns_override(),
-        super::podman::GuestBootInputs::resolve(
-            snapshot_config.metadata.source_dns_override(),
-            &runtime_config,
-        )
-        .for_launch(network_mode, &[]),
+        boot_inputs.answering().for_launch(network_mode, &[]),
     );
+    if let (Some(limit), Some(dns)) = (
+        &args.host_loopback_ports,
+        restore_document_dns(&snapshot_config.metadata, &resolvers, network_mode),
+    ) {
+        setup_try!(limit.check_resolvers(&dns.servers));
+    }
     // Handed-over listeners serve routed mode and the rootless TUN stack; bridged mode
     // and pasta close them.
     let mut port_listeners = Some(port_listeners);
@@ -4426,6 +4630,7 @@ async fn cmd_snapshot_run_inner(
             let net = PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                 .with_loopback_ip(loopback_ip)
                 .with_dns_server(resolvers.mode_server.clone())
+                .with_host_loopback_ports(args.host_loopback_ports.clone())
                 .with_restore_mode()
                 .with_publish_limit_per_source(args.publish_limit_per_source.map(|n| n as usize))
                 .with_port_listeners(port_listeners.take().unwrap_or_default())
@@ -4519,6 +4724,9 @@ async fn cmd_snapshot_run_inner(
     // whatever this clone listens on, so a snapshot of the clone records those.
     vm_state.config.published_guest_ports = Some(snapshot_config.metadata.guest_ports());
     vm_state.config.forward_localhost = snapshot_config.metadata.forward_localhost.clone();
+    vm_state
+        .config
+        .limit_host_loopback_ports(args.host_loopback_ports.clone());
     vm_state.config.network_mode = network_mode;
     vm_state.config.ipv6_prefix = restore_prefix;
     vm_state.config.tty = tty_mode;
@@ -4609,7 +4817,26 @@ async fn cmd_snapshot_run_inner(
     // `snapshot create`'s probe: the writes its implicit server tracks, which it publishes as
     // the write set.
     let mut write_tracker: Option<Arc<crate::uffd::WriteTracker>> = None;
-    let memory_backend = if is_ch {
+    let memory_backend = if let Some((from, runs)) = arriving_memory {
+        let nv2 = runtime_config
+            .effective_firecracker_args()
+            .as_deref()
+            .is_some_and(crate::setup::firecracker_args_enable_nv2);
+        setup_try!(refuse_arriving_memory(
+            is_ch,
+            hugepages,
+            nv2,
+            !args.gpu.is_empty()
+        ));
+        let owners = setup_try!(crate::reclaim::owner_dir());
+        let server = setup_try!(crate::uffd::ArrivingMemory::bind(
+            &data_dir, &from, &owners, runs
+        ));
+        let socket_path = server.socket_path();
+        let cancel = setup.implicit_uffd_cancel.clone();
+        setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
+        MemoryBackend::Uffd { socket_path }
+    } else if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
         MemoryBackend::File {
@@ -4895,6 +5122,7 @@ async fn cmd_snapshot_run_inner(
     }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
+    let cached_disk = cached_disk_of(args.take_cached_disk, &snapshot_shared_lock, &snapshot_dir);
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         memory_backend,
@@ -4905,9 +5133,12 @@ async fn cmd_snapshot_run_inner(
         vsock_target_dir: clone_vsock_base.parent().map(std::path::Path::to_path_buf),
         snapshot_vm_id,
         hugepages,
+        host_thp: snapshot_config.metadata.host_thp,
+        memory_mib: snapshot_config.metadata.memory_mib,
         extra_disks: snapshot_config.metadata.extra_disks.clone(),
         snapshot_dir: Some(snapshot_dir),
         cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
+        cached_disk,
     };
 
     // Run clone setup using shared restore function
@@ -4990,44 +5221,9 @@ async fn cmd_snapshot_run_inner(
     // steps its clock to the value it reads, so a stamp taken here would leave
     // that clock behind by however long the restore takes.
     let restore_epoch = super::common::new_restore_epoch();
-    let mut restore_latest = serde_json::json!({
-        "restore-epoch": restore_epoch,
-    });
-    if let Some((_, ref new_ipv6)) = clone_ipv6_swap {
-        restore_latest["clone-ipv6"] = serde_json::Value::String(new_ipv6.clone());
+    if gpus_host_scrubbed && !gpus.is_empty() {
+        info!(gpus = ?gpus, "every GPU was scrubbed on the host since its last VM");
     }
-    // The MTU the guest sets on eth0 before egress opens: this namespace's. Sent on
-    // every restore, so a clone takes its own namespace's value whatever eth0 had in
-    // the snapshot. An fc-agent from before this field ignores it and keeps 1500.
-    if let Some(mtu) = network_config.guest_mtu {
-        restore_latest["guest-mtu"] = serde_json::json!(mtu);
-    }
-    // Whether guest TCP to the gateway goes through the egress proxy: this namespace's
-    // stack's answer, so a snapshot made under one rootless stack restores under the
-    // other (fc-agent `proxy::route_gateway`).
-    if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
-        restore_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
-    }
-    // The command the guest runs in the container before this clone is published
-    // (`--on-restore`, recorded in the snapshot's metadata). Carried here, per
-    // restore, so it is no part of the snapshot's cache key.
-    if let Some(ref hook) = vm_state.config.restore_hook {
-        restore_latest["restore-hook"] = serde_json::Value::String(hook.clone());
-    }
-    // The GPUs the snapshot load attaches. The guest kernel is not told of them, so
-    // fc-agent rescans PCI, loads the driver and writes the CDI spec before it
-    // acknowledges this restore (fc-agent `gpu::attach`).
-    if !gpus.is_empty() {
-        restore_latest["gpus"] = serde_json::json!(gpus);
-        if gpus_host_scrubbed {
-            info!(gpus = ?gpus, "every GPU was scrubbed on the host since its last VM");
-            restore_latest["gpus-host-scrubbed"] = serde_json::Value::Bool(true);
-        }
-    }
-    // Always sent: the snapshot's guest runs in whatever mode its source had, and
-    // a clone that asked for none gets the kernel's own back.
-    restore_latest["transparent-hugepage"] =
-        serde_json::Value::String(restore_thp_mode(&vm_state.config.guest_thp));
     // This host's identity, which the guest takes before its restore hook runs: the
     // host identity address it was given and the resolvers chosen above.
     let restore_identity = super::common::RestoreIdentity {
@@ -5041,7 +5237,20 @@ async fn cmd_snapshot_run_inner(
         // This namespace's IPv6 mode, not the one the snapshot's guest booted with.
         ipv6_default_route: super::common::ipv6_default_route(&network_config),
     };
-    restore_identity.write_into(&mut restore_latest);
+    let restore_latest = super::common::RestoreDocument {
+        epoch: &restore_epoch,
+        clone_ipv6: clone_ipv6_swap
+            .as_ref()
+            .map(|(_, new_ipv6)| new_ipv6.as_str()),
+        guest_mtu: network_config.guest_mtu,
+        gateway_through_egress_proxy: network_config.gateway_through_egress_proxy,
+        restore_hook: vm_state.config.restore_hook.as_deref(),
+        gpus: &gpus,
+        gpus_host_scrubbed,
+        transparent_hugepage: &restore_thp_mode(&vm_state.config.guest_thp),
+        identity: &restore_identity,
+    }
+    .to_json();
     let bootplan_socket = format!(
         "{}_{}",
         clone_vsock_base.display(),
@@ -5083,6 +5292,7 @@ async fn cmd_snapshot_run_inner(
         gpus: &gpus,
         identity: &restore_identity,
         raw_ns_helper: None,
+        record_disk_reads: args.record_disk_reads.as_deref(),
     };
     // Restore via the backend that created the snapshot. Both are boxed as `dyn Hypervisor`
     // so the downstream health/exit/cleanup handling is backend-agnostic.
@@ -5157,18 +5367,21 @@ async fn cmd_snapshot_run_inner(
     // release the shared per-snapshot lock so creators are not blocked for the lifetime
     // of this clone.
     drop(snapshot_shared_lock);
+    // The VMM has the image disk and its table open.
+    drop(image_disk_lock);
     failpoint::hit_async("restore.unlocked").await;
 
     // A memory server that killed this clone's VMM during the load (a refusal at its
     // concurrent-clone cap, a failed handshake) wrote why before the kill; the load itself
     // reports only a closed connection. Read before the cleanup removes the directory.
-    let setup_result = setup_result.map_err(|error| {
+    let with_the_servers_reason = |error| {
         restore_failure_with_its_memory_server(
             error,
             crate::uffd::failure::read_failure(&data_dir),
             serve_pid,
         )
-    });
+    };
+    let setup_result = setup_result.map_err(with_the_servers_reason);
     let (mut vm_manager, mut holder_child) = setup_try!(setup_result);
 
     // The VMM is now owned by the normal lifecycle. Move every companion out of
@@ -5285,7 +5498,9 @@ async fn cmd_snapshot_run_inner(
                 "✓ VM '{}' cloned from snapshot '{}' (UFFD mode)",
                 vm_name, snapshot_name
             );
-            if use_uffd {
+            if args.memory_from.is_some() {
+                println!("  Memory pages arrive while the VM runs");
+            } else if use_uffd {
                 println!("  Memory pages served on-demand by UFFD serve process");
             } else {
                 println!("  Memory pages served on-demand from snapshot file");
@@ -5299,7 +5514,9 @@ async fn cmd_snapshot_run_inner(
             println!("  Memory loaded from file");
         }
         println!("  Disk uses CoW overlay");
-        let backend = if use_uffd {
+        let backend = if args.memory_from.is_some() {
+            "uffd-arriving"
+        } else if use_uffd {
             "uffd"
         } else if is_uffd {
             "uffd-file"
@@ -5412,6 +5629,7 @@ async fn cmd_snapshot_run_inner(
                 }
             },
         };
+        let exec_result = exec_result.map_err(with_the_servers_reason);
         let exec_interrupted = cancel.is_cancelled();
 
         // Cleanup resources (exec path has no health monitor)
@@ -5457,7 +5675,9 @@ async fn cmd_snapshot_run_inner(
         if let Some(handle) = implicit_uffd_handle.take() {
             match handle.await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(error = %error, "implicit UFFD server failed"),
+                Ok(Err(error)) => {
+                    warn!(error = format!("{error:#}"), "implicit UFFD server failed")
+                }
                 Err(error) => {
                     warn!(error = %error, "implicit UFFD server task did not join cleanly")
                 }
@@ -5722,6 +5942,8 @@ async fn cmd_snapshot_run_inner(
             }
         },
     };
+    // The server can kill the VMM after the load as well, while the guest has yet to answer.
+    let verify_result = verify_result.map_err(with_the_servers_reason);
 
     if verify_result.is_err() {
         super::common::record_restore_failed(&state_manager, &vm_id).await;
@@ -5994,6 +6216,13 @@ async fn cmd_snapshot_run_inner(
                         let reboot_plan = if !gpus.is_empty() {
                             None
                         } else {
+                            // The host's name servers of now, not of the restore.
+                            let boot_inputs = super::podman::GuestBootInputs::resolve(
+                                snapshot_config.metadata.source_dns_override(),
+                                &runtime_config,
+                                network_mode,
+                            )
+                            .await;
                             match build_clone_reboot_plan(
                                 &snapshot_config.metadata,
                                 &port_mappings,
@@ -6011,6 +6240,8 @@ async fn cmd_snapshot_run_inner(
                                 &clone_vsock_base,
                                 // The clone's own mode, which may be its run's override.
                                 vm_state.config.guest_thp.clone(),
+                                boot_inputs,
+                                args.host_loopback_ports.as_ref(),
                             )
                             .await
                             {
@@ -6123,9 +6354,7 @@ async fn cmd_snapshot_run_inner(
                                     // boot from the host time it stamps. Owned here so the
                                     // exit path aborts it like the restore's.
                                     bootplan_handle = relaunch_bootplan;
-                                    // The relaunch booted this fcvm's fc-agent, which
-                                    // applies a restore's huge page mode.
-                                    vm_state.config.guest_thp_restore = true;
+                                    vm_state.config.booted_this_fcvms_agent();
                                     // The rebooted guest set up the ports of the
                                     // clone's own mappings when it booted.
                                     let rebooted_ports =
@@ -6134,7 +6363,7 @@ async fn cmd_snapshot_run_inner(
                                         Some(rebooted_ports.clone());
                                     let _ = state_manager
                                         .update_state(&vm_id, |state| {
-                                            state.config.guest_thp_restore = true;
+                                            state.config.booted_this_fcvms_agent();
                                             state.config.published_guest_ports = Some(rebooted_ports.clone());
                                         })
                                         .await;
@@ -6204,6 +6433,7 @@ async fn cmd_snapshot_run_inner(
                             args.balloon,
                             args.host_ipv6,
                             crate::commands::podman::host_proxy_identity().as_deref(),
+                            args.host_loopback_ports.as_ref(),
                         );
 
                         // Skip if startup snapshot already exists. Both backends take one
@@ -6250,16 +6480,10 @@ async fn cmd_snapshot_run_inner(
                                                  not recorded as this VM's diff parent"
                                             );
                                         }
-                                        SnapshotOutcome::Created => {
+                                        SnapshotOutcome::Created(generation) => {
                                             info!(snapshot_key = %startup_key, "Startup snapshot created successfully");
                                             vm_state.config.snapshot_name = Some(startup_key.clone());
-                                            // Locked read-modify-write: only update snapshot_name so the
-                                            // health monitor's concurrent writes are not clobbered.
-                                            let _ = state_manager
-                                                .update_state(&vm_state.vm_id, |state| {
-                                                    state.config.snapshot_name = Some(startup_key.clone());
-                                                })
-                                                .await;
+                                            vm_state.config.snapshot_generation = Some(generation);
                                         }
                                         SnapshotOutcome::Failed(e) => {
                                             warn!(snapshot_key = %startup_key, error = %e, "Failed to create startup snapshot");
@@ -6372,7 +6596,7 @@ async fn cmd_snapshot_run_inner(
     if let Some(handle) = implicit_uffd_handle.take() {
         match handle.await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(error = %error, "implicit UFFD server failed"),
+            Ok(Err(error)) => warn!(error = format!("{error:#}"), "implicit UFFD server failed"),
             Err(error) => {
                 warn!(error = %error, "implicit UFFD server task did not join cleanly")
             }
@@ -6587,7 +6811,9 @@ fn vmm_exit_failure(status: &Result<std::process::ExitStatus>) -> Option<String>
 /// the shared configure-and-boot primitive consumes.
 ///
 /// Errors when the clone's shape isn't relaunchable yet (extra disks need their
-/// already-restored images re-attached, which the cold-boot path doesn't do).
+/// already-restored images re-attached, which the cold-boot path doesn't do), or when
+/// `host_loopback_ports`, the clone's own limit, keeps the guest from every resolver in
+/// `boot_inputs` it would use.
 #[allow(clippy::too_many_arguments)]
 async fn build_clone_reboot_plan(
     meta: &crate::storage::SnapshotMetadata,
@@ -6605,6 +6831,8 @@ async fn build_clone_reboot_plan(
     disk_path: &std::path::Path,
     vsock_socket_path: &std::path::Path,
     guest_thp: Option<String>,
+    boot_inputs: super::podman::GuestBootInputs,
+    host_loopback_ports: Option<&crate::network::HostLoopbackPorts>,
 ) -> Result<(
     super::podman::RebootSpec,
     RunArgs,
@@ -6618,6 +6846,15 @@ async fn build_clone_reboot_plan(
     }
     if meta.tty {
         bail!("clone uses TTY mode; reboot-in-place doesn't re-create the TTY session yet");
+    }
+    if let Some(limit) = host_loopback_ports {
+        // The servers `build_runtime_boot_args` gives the guest.
+        let dns = super::podman::guest_dns(
+            network_config.dns_server.as_deref(),
+            &boot_inputs.answering().host_dns(),
+            &[],
+        );
+        limit.check_resolvers(&dns.servers)?;
     }
 
     let synth_args = run_args_from_snapshot_metadata(
@@ -6675,7 +6912,7 @@ async fn build_clone_reboot_plan(
         &initrd_path,
         &None,
         runtime_config,
-        super::podman::GuestBootInputs::resolve(synth_args.dns.as_deref(), runtime_config),
+        boot_inputs,
         &volume_mappings,
     );
     let mut boot_args = super::podman::build_runtime_boot_args(network_config, &launch_config);
@@ -6815,8 +7052,9 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
-        // The source's count, or fewer when this boot has fewer vCPUs.
-        drive_queues: meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1),
+        // The source's count, or fewer when this boot has fewer vCPUs. A source that records
+        // none had one queue, and the clone does not take the default instead.
+        drive_queues: Some(meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1)),
         network,
         rootless_stack: crate::cli::RootlessStack::Pasta,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
@@ -6843,6 +7081,8 @@ fn run_args_from_snapshot_metadata(
         no_snapshot: true,
         user: meta.user.clone(),
         forward_localhost: meta.forward_localhost.clone(),
+        // `snapshot run` sets the clone's own (`clone_host_loopback_ports`).
+        host_loopback_ports: meta.host_loopback_ports.clone(),
         hugepages: meta.hugepages,
         portable_volumes: meta.volumes.iter().any(|v| v.portable),
         // Recorded delivery mode so the MMDS plan tells fc-agent how to re-attach
@@ -7119,6 +7359,11 @@ async fn cmd_snapshot_run_raw(
         balloon_mib: args.balloon.or(meta.balloon_mib),
     };
 
+    let cached_disk = cached_disk_of(
+        args.take_cached_disk,
+        &snapshot_shared_lock,
+        &paths::snapshot_dir().join(&snapshot_name),
+    );
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         // Unused by the Cloud Hypervisor restore, which reads its own `ch/` directory.
@@ -7139,9 +7384,12 @@ async fn cmd_snapshot_run_raw(
             .is_some()
             .then(|| snapshot_config.vm_id.clone()),
         hugepages: false,
+        host_thp: false,
+        memory_mib: meta.memory_mib,
         extra_disks: meta.extra_disks.clone(),
         snapshot_dir: Some(paths::snapshot_dir().join(&snapshot_name)),
         cloud_hypervisor_version: meta.cloud_hypervisor_version.clone(),
+        cached_disk,
     };
     // The clone's first boot is generation 0 of its own id, served from before it resumes.
     if let Err(e) = super::vm::write_generation(&data_dir, &vm_id, 0) {
@@ -7172,6 +7420,7 @@ async fn cmd_snapshot_run_raw(
             gpus: &[],
             identity: &super::common::RestoreIdentity::default(),
             raw_ns_helper: Some(&mut ns_helper),
+            record_disk_reads: args.record_disk_reads.as_deref(),
         },
         &mut network,
         &state_manager,
@@ -7293,6 +7542,7 @@ async fn cmd_snapshot_run_disk_only(
         // The request's stack: a snapshot's metadata does not name one, and either
         // restores it.
         rootless_stack: args.rootless_stack,
+        host_loopback_ports: args.host_loopback_ports.clone(),
         ..run_args
     };
 
@@ -7431,6 +7681,41 @@ pub(crate) fn per_restore_setting(
     }
 }
 
+/// The `--host-loopback-ports` of a clone: the caller's own, else the snapshot's for a
+/// command-line `snapshot run` ([`per_restore_setting`]'s rule). A clone never gets more than
+/// its snapshot recorded unless its caller lists it. A list the clone's network cannot keep,
+/// or one that leaves out a port the guest forwards, is refused.
+fn clone_host_loopback_ports(
+    args: &SnapshotRunArgs,
+    meta: &crate::storage::SnapshotMetadata,
+) -> Result<Option<crate::network::HostLoopbackPorts>> {
+    let limit = match &args.host_loopback_ports {
+        Some(given) => Some(given.clone()),
+        None if args.inherit_recorded_hook => meta.host_loopback_ports.clone(),
+        None => None,
+    };
+    anyhow::ensure!(
+        args.host_loopback_ports.is_none() || meta.guest.runs_fc_agent(),
+        "--host-loopback-ports does not apply to a raw guest, whose namespace has no way out"
+    );
+    crate::network::host_access::require_enforceable(
+        limit.as_ref(),
+        meta.network_mode,
+        args.rootless_stack,
+    )
+    .with_context(|| match &meta.host_loopback_ports {
+        Some(recorded) => format!("the snapshot records --host-loopback-ports \"{recorded}\""),
+        None => "restoring the snapshot".to_string(),
+    })?;
+    // The guest set up its relays when its source booted, so a clone has them all.
+    crate::network::host_access::check_forwarded(
+        limit.as_ref(),
+        &meta.forward_localhost,
+        "restore a snapshot of a VM run without",
+    )?;
+    Ok(limit)
+}
+
 /// The clone keeps the resolver its snapshot baked into the guest.
 ///
 /// fc-agent wrote resolv.conf at the source's boot, so the restored guest
@@ -7455,13 +7740,17 @@ pub(crate) fn keep_baked_resolver(
 
 /// Record `parent` as the snapshot the VM's next diff is written over, or none. Returns None when
 /// the VM's state file no longer exists.
-async fn record_diff_parent(
+pub(crate) async fn record_diff_parent(
     state_manager: &StateManager,
     vm_id: &str,
-    parent: Option<String>,
+    parent: Option<(String, uuid::Uuid)>,
 ) -> Result<Option<()>> {
+    let (name, generation) = parent.unzip();
     state_manager
-        .update_state(vm_id, |state| state.config.snapshot_name = parent)
+        .update_state(vm_id, |state| {
+            state.config.snapshot_name = name;
+            state.config.snapshot_generation = generation;
+        })
         .await
         .map(|opt| opt.map(|_| ()))
 }
@@ -7699,24 +7988,50 @@ mod tests {
     ///
     /// RED BEFORE THE FIX: the parent stayed recorded through the save, and a failed create
     /// returned with it unchanged.
+    ///
+    /// The automatic snapshots of `podman run` (`create_podman_snapshot`) hold to it too, and
+    /// record the new parent before they give the VM's lock back: a `snapshot create` that waits
+    /// for the lock would otherwise read the old one.
     #[test]
     fn the_diff_parent_is_cleared_before_the_save_and_a_failed_clear_stops_the_create() {
-        let source = include_str!("snapshot.rs");
-        let code = source.split("#[cfg(test)]").next().unwrap();
-        let body = &code[code.find("async fn cmd_snapshot_create(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let cleared = body
-            .find("record_diff_parent(&state_manager, &vm_state.vm_id, None)")
-            .expect("cmd_snapshot_create does not clear the diff parent");
-        let saved = body
-            .find("create_snapshot_core(")
-            .expect("the memory snapshot");
-        assert!(cleared < saved, "the diff parent is cleared after the save");
-        let clear = &body[cleared..saved];
-        assert!(
-            clear.contains(".context(\"clearing the VM's diff parent before the snapshot\")?"),
-            "a failed clear does not stop the create"
-        );
+        for (source, function) in [
+            (include_str!("snapshot.rs"), "async fn cmd_snapshot_create("),
+            (
+                include_str!("podman/snapshot.rs"),
+                "pub async fn create_podman_snapshot(",
+            ),
+        ] {
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            let body = &code[code.find(function).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let cleared = body
+                .find("record_diff_parent(&state_manager, &vm_state.vm_id, None)")
+                .unwrap_or_else(|| panic!("{function} does not clear the diff parent"));
+            let saved = body
+                .find("create_snapshot_core(")
+                .expect("the memory snapshot");
+            assert!(
+                cleared < saved,
+                "{function}: the diff parent is cleared after the save"
+            );
+            assert!(
+                body[cleared..saved]
+                    .contains(".context(\"clearing the VM's diff parent before the snapshot\")?"),
+                "{function}: a failed clear does not stop the create"
+            );
+            let recorded = body.rfind("record_diff_parent(").expect("the clear above");
+            assert!(
+                saved < recorded,
+                "{function} does not record the new parent"
+            );
+            let unlocked = body[saved..]
+                .find("drop(_vm_lock)")
+                .map_or(body.len(), |at| saved + at);
+            assert!(
+                recorded < unlocked,
+                "{function}: the new parent is recorded after the VM's lock is given back"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7732,6 +8047,7 @@ mod tests {
         );
         state.config.snapshot_name = Some("old".to_string());
         manager.save_state(&state).await.unwrap();
+        let generation = uuid::Uuid::new_v4();
         record_diff_parent(&manager, "vm-lineage", None)
             .await
             .unwrap();
@@ -7744,18 +8060,23 @@ mod tests {
                 .snapshot_name,
             None
         );
-        record_diff_parent(&manager, "vm-lineage", Some("new".to_string()))
+        record_diff_parent(
+            &manager,
+            "vm-lineage",
+            Some(("new".to_string(), generation)),
+        )
+        .await
+        .unwrap();
+        let config = manager.load_state("vm-lineage").await.unwrap().config;
+        assert_eq!(config.snapshot_name.as_deref(), Some("new"));
+        assert_eq!(config.snapshot_generation, Some(generation));
+        record_diff_parent(&manager, "vm-lineage", None)
             .await
             .unwrap();
+        let config = manager.load_state("vm-lineage").await.unwrap().config;
         assert_eq!(
-            manager
-                .load_state("vm-lineage")
-                .await
-                .unwrap()
-                .config
-                .snapshot_name
-                .as_deref(),
-            Some("new")
+            (config.snapshot_name, config.snapshot_generation),
+            (None, None)
         );
     }
 
@@ -8294,9 +8615,24 @@ mod tests {
         let after =
             &source[relaunched..relaunched + source[relaunched..].find("continue;").unwrap()];
         assert_eq!(
-            after.matches("guest_thp_restore = true;").count(),
+            after.matches("config.booted_this_fcvms_agent();").count(),
             2,
             "the relaunch must mark the clone, in memory and in its state file: {after}"
+        );
+        // What a clone of an older snapshot without maps can hold.
+        let mut state = crate::state::VmState::new("vm-1".into(), "alpine".into(), 1, 512);
+        state.config.guest_thp_restore = false;
+        state
+            .config
+            .guest_protocols
+            .as_mut()
+            .unwrap()
+            .insert("volumes".to_string(), 1);
+        state.config.booted_this_fcvms_agent();
+        assert!(state.config.guest_thp_restore);
+        assert_eq!(
+            state.config.guest_protocols,
+            Some(crate::guest_protocols::ours())
         );
     }
 
@@ -8464,12 +8800,142 @@ mod tests {
         assert!(!probes(true));
     }
 
+    /// A clone gets the snapshot's --host-loopback-ports unless its caller lists its own, so
+    /// `snapshot run` with no option never widens a recorded limit. A cache hit takes the
+    /// run's, none included: the pre-start key does not hold it. Where the clone's network
+    /// cannot keep the limit, the restore is refused.
+    #[test]
+    fn a_clone_keeps_the_recorded_host_loopback_limit_unless_it_is_given_one() {
+        use crate::cli::RootlessStack;
+        let limit = |ports: &str| Some(ports.parse::<crate::network::HostLoopbackPorts>().unwrap());
+        let clone = |given: Option<&str>, recorded: Option<&str>, inherit, stack| {
+            let mut args = snapshot_runtime_args_without_overrides();
+            args.host_loopback_ports = given.and_then(limit);
+            args.inherit_recorded_hook = inherit;
+            args.rootless_stack = stack;
+            let mut meta = metadata_fixture();
+            meta.network_mode = FcNetworkMode::Rootless;
+            meta.host_loopback_ports = recorded.and_then(limit);
+            // As the restore reads it: from the snapshot's config.json.
+            let meta = serde_json::from_value(serde_json::to_value(meta).unwrap()).unwrap();
+            clone_host_loopback_ports(&args, &meta)
+        };
+        let tun = RootlessStack::Tun;
+        for (given, recorded, inherit, gets) in [
+            (None, Some("80,81"), true, limit("80,81")),
+            (None, Some(""), true, limit("")),
+            (Some("80"), Some("80,81"), true, limit("80")),
+            (Some("80,82"), Some("80"), true, limit("80,82")),
+            (Some("80"), None, true, limit("80")),
+            (None, None, true, None),
+            (Some("80"), Some("81"), false, limit("80")),
+            (None, Some("81"), false, None),
+        ] {
+            assert_eq!(
+                clone(given, recorded, inherit, tun).unwrap(),
+                gets,
+                "given {given:?}, recorded {recorded:?}, inherit {inherit}"
+            );
+        }
+        let pasta = RootlessStack::Pasta;
+        for (given, recorded) in [(None, Some("80")), (Some("80"), None)] {
+            let error = format!("{:#}", clone(given, recorded, true, pasta).unwrap_err());
+            assert!(error.contains("needs --rootless-stack tun"), "{error}");
+        }
+        assert_eq!(clone(None, None, true, pasta).unwrap(), None);
+        assert_eq!(clone(None, Some("80"), false, pasta).unwrap(), None);
+    }
+
+    /// A rebooting clone boots with its host's resolvers of that moment, so its plan is refused
+    /// when the clone's own limit, which may not be the snapshot's, keeps the guest from them.
+    #[tokio::test]
+    async fn a_reboot_that_leaves_a_limited_clone_without_a_resolver_is_refused() {
+        let plan = |recorded: &str, own: &str| {
+            let mut meta = metadata_fixture();
+            meta.network_mode = FcNetworkMode::Rootless;
+            meta.host_loopback_ports = Some(recorded.parse().unwrap());
+            let own: crate::network::HostLoopbackPorts = own.parse().unwrap();
+            async move {
+                build_clone_reboot_plan(
+                    &meta,
+                    &[],
+                    "clone",
+                    1,
+                    256,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &crate::network::NetworkConfig::default(),
+                    &RuntimeConfig::default(),
+                    Path::new("/disk.raw"),
+                    Path::new("/vm/vsock.sock"),
+                    None,
+                    host_inputs(&[(&["10.0.2.2"], &[])]),
+                    Some(&own),
+                )
+                .await
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default()
+            }
+        };
+        let refused = "add 53 to the list";
+        let error = plan("53,8080", "8080").await;
+        assert!(error.contains(refused), "{error}");
+        // Past the check, the plan needs a kernel, which a unit test's host may not have.
+        let error = plan("8080", "53,8080").await;
+        assert!(!error.contains(refused), "{error}");
+
+        let source = include_str!("snapshot.rs");
+        let call = source.find("match build_clone_reboot_plan(").unwrap();
+        let call = &source[call..call + source[call..].find(".await").unwrap()];
+        assert!(
+            call.contains("args.host_loopback_ports.as_ref(),"),
+            "{call}"
+        );
+    }
+
+    /// A clone can run for days before it reboots, and its host's name servers can change
+    /// meanwhile. The reboot reads them again instead of using those of the restore. Pinned
+    /// at the source, because the reboot path launches a VMM.
+    #[test]
+    fn a_rebooted_clone_is_given_the_name_servers_its_host_has_then() {
+        let source = include_str!("snapshot.rs");
+        let plan = source.find("let reboot_plan = if").unwrap();
+        let end = source.find("match build_clone_reboot_plan(").unwrap();
+        let before = &source[plan..end];
+        assert!(before.contains("GuestBootInputs::resolve("), "{before}");
+    }
+
+    /// The guest of a snapshot keeps the relays its source set up, so a list that leaves out
+    /// one of their ports is refused, whichever kind of snapshot it is: the check runs before
+    /// the disk-only clone takes its own path.
+    #[test]
+    fn a_clones_list_without_a_forwarded_port_is_refused() {
+        let mut args = snapshot_runtime_args_without_overrides();
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        let mut meta = metadata_fixture();
+        meta.network_mode = FcNetworkMode::Rootless;
+        meta.forward_localhost = vec![8080, 9099];
+        args.host_loopback_ports = Some("8080,9099".parse().unwrap());
+        clone_host_loopback_ports(&args, &meta).unwrap();
+        args.host_loopback_ports = Some("8080".parse().unwrap());
+        let error = format!("{:#}", clone_host_loopback_ports(&args, &meta).unwrap_err());
+        assert!(error.contains("--forward-localhost 9099"), "{error}");
+        assert!(error.contains("Add 9099 to the list or restore"), "{error}");
+    }
+
     /// The probe keeps the source's confinement and publishes no host port: the source still
     /// holds its listeners, and a probe that inherited them would fail to bind.
     #[test]
     fn the_write_set_probe_is_confined_like_its_source_and_publishes_nothing() {
         for confine in [false, true] {
-            let command = write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine);
+            // A limit goes with the confinement here only to cover both values of each.
+            let limited = confine;
+            let command =
+                write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine, limited);
             let args: Vec<_> = command
                 .as_std()
                 .get_args()
@@ -8485,6 +8951,12 @@ mod tests {
                 args.contains(&"--confine".to_string()),
                 confine,
                 "confine={confine}: {args:?}"
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|pair| pair == ["--rootless-stack", "tun"]),
+                limited,
+                "a limited snapshot restores on the TUN stack alone: {args:?}"
             );
         }
     }
@@ -8893,7 +9365,7 @@ mod tests {
         let check = body
             .find("snapshot_config.metadata.check_host_kernel(")
             .expect("no host kernel check");
-        assert!(body.find("load_snapshot_with_generation").unwrap() < check);
+        assert!(body.find("load_snapshot_for_restore(").unwrap() < check);
         assert!(check < body.find("clone_volumes(").unwrap());
         assert!(check < body.find("SnapshotRestoreConfig {").unwrap());
         let builder = include_str!("common.rs");
@@ -8915,6 +9387,7 @@ mod tests {
             guest_thp_restore: false,
             dns_override: Some(None),
             hugepages: false,
+            host_thp: false,
             extra_disks: vec![],
             pmem_devices: vec![],
             nfs_shares: vec![],
@@ -8923,6 +9396,7 @@ mod tests {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: crate::firecracker::FcNetworkMode::Rootless,
             ipv6_prefix: None,
             tty: false,
@@ -8933,6 +9407,7 @@ mod tests {
             image_disk_identity: None,
             hypervisor: Default::default(),
             firecracker_bin: None,
+            firecracker_version: None,
             cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
@@ -9000,9 +9475,9 @@ mod tests {
             )
             .drive_queues
         };
-        assert_eq!(queues(Some(8), 8), 8);
-        assert_eq!(queues(Some(8), 2), 2);
-        assert_eq!(queues(None, 8), 1);
+        assert_eq!(queues(Some(8), 8), Some(8));
+        assert_eq!(queues(Some(8), 2), Some(2));
+        assert_eq!(queues(None, 8), Some(1));
 
         // Without a recorded user there must be no USER env.
         let mut meta2 = meta.clone();
@@ -9680,6 +10155,28 @@ mod tests {
         );
     }
 
+    /// Two creates that ask to consume one parent ask one after the other: the first one's
+    /// question takes the lock its VM reads the parent under away for a moment.
+    #[tokio::test]
+    async fn a_create_asks_for_a_parent_only_while_no_other_does() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("memory.bin"), b"memory").unwrap();
+        let reader = std::fs::File::open(parent.join("memory.bin")).unwrap();
+        reader.try_lock_shared().unwrap();
+        let pid = std::process::id();
+        let other = crate::commands::common::acquire_snapshot_dir_lock(&parent, true)
+            .await
+            .unwrap();
+        let asked =
+            tokio::time::timeout(Duration::from_millis(500), ensure_sole_reader(pid, &parent))
+                .await;
+        assert!(asked.is_err(), "asked beside another create: {asked:?}");
+        drop(other);
+        ensure_sole_reader(pid, &parent).await.unwrap();
+    }
+
     /// A warm GPU snapshot that was published while the source did not get its GPUs
     /// back is still recorded as the VM's diff parent before the failure is returned:
     /// the VMM reset its dirty pages against it, so a later diff over the older parent
@@ -9701,7 +10198,7 @@ mod tests {
             "a failed source recovery returns before the snapshot is recorded"
         );
         let kept = at("gpu_recovery_failure = warm.recovery;");
-        let recorded = at("state.config.snapshot_name = Some(recorded_snapshot_name);");
+        let recorded = at("record_diff_parent(&state_manager, &vm_state.vm_id, Some(parent))");
         let returned = at("Some(error) => Err(error),");
         assert!(kept < recorded && recorded < returned);
     }
@@ -9837,6 +10334,7 @@ mod tests {
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            host_loopback_ports: None,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -9850,10 +10348,13 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            memory_from: None,
+            record_disk_reads: None,
             guest_thp: None,
             health_check: None,
             prepare: None,
             no_dirty_tracking: false,
+            take_cached_disk: false,
             no_swap: false,
             confine: false,
             vsock_dir: None,
@@ -10137,7 +10638,7 @@ mod tests {
     fn both_restore_documents_carry_the_restoring_hosts_identity() {
         let snapshot = include_str!("snapshot.rs");
         let written = snapshot
-            .find("restore_identity.write_into(&mut restore_latest);")
+            .find("identity: &restore_identity,")
             .expect("the vsock restore document no longer carries the host identity");
         let served = snapshot
             .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
@@ -10166,7 +10667,7 @@ mod tests {
 
         let snapshot = include_str!("snapshot.rs");
         let written = snapshot
-            .find("restore_latest[\"guest-mtu\"] = serde_json::json!(mtu);")
+            .find("guest_mtu: network_config.guest_mtu,\n        gateway_through")
             .expect("the vsock restore document no longer carries the guest MTU");
         let served = snapshot
             .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
@@ -10190,7 +10691,7 @@ mod tests {
         assert!(agent.contains("#[serde(rename = \"gateway-through-egress-proxy\", default)]"));
         let snapshot = include_str!("snapshot.rs");
         let written = snapshot
-            .find("restore_latest[\"gateway-through-egress-proxy\"] = serde_json::json!(through_proxy);")
+            .find("gateway_through_egress_proxy: network_config.gateway_through_egress_proxy,\n        restore_hook")
             .expect("the vsock restore document no longer carries the gateway route");
         let served = snapshot
             .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
@@ -10515,6 +11016,34 @@ mod tests {
         );
     }
 
+    /// A create with a parent writes a difference over it unless `--full` or `--memory-dir`
+    /// asks for the whole memory.
+    #[test]
+    fn full_and_memory_dir_take_no_diff_base() {
+        use super::super::common::ParentMemory;
+        use clap::Parser;
+        let parent = Path::new("/s/parent");
+        let base = |options: &[&str]| {
+            let argv = ["fcvm", "snapshot", "create", "vm"].iter().chain(options);
+            let crate::cli::Commands::Snapshot(args) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().cmd
+            else {
+                panic!("not a snapshot command");
+            };
+            let crate::cli::SnapshotCommands::Create(args) = args.cmd else {
+                panic!("not a create");
+            };
+            assert_eq!(parent_memory(None, &args), ParentMemory::Unused);
+            parent_memory(Some(parent), &args)
+        };
+        let full = ParentMemory::Source(parent);
+        assert_eq!(base(&[]), ParentMemory::DiffBase(parent));
+        assert_eq!(base(&["--inherit-working-set"]), base(&[]));
+        assert_eq!(base(&["--full"]), full);
+        assert_eq!(base(&["--full", "--inherit-working-set"]), full);
+        assert_eq!(base(&["--memory-dir", "/dev/shm"]), ParentMemory::Unused);
+    }
+
     /// `snapshot create` of a raw VM is a Cloud Hypervisor memory snapshot only: the
     /// captures that go through fc-agent, and the Firecracker-only options, are refused.
     #[test]
@@ -10526,6 +11055,8 @@ mod tests {
             disk_only: false,
             inherit_working_set: false,
             no_probe: false,
+            full: false,
+            consume_parent: false,
             gpu_warm: false,
             stop: false,
             expect_vm_id: None,
@@ -10569,6 +11100,7 @@ mod tests {
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
+            host_loopback_ports: None,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -10582,10 +11114,13 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            memory_from: None,
+            record_disk_reads: None,
             guest_thp: None,
             health_check: None,
             prepare: None,
             no_dirty_tracking: false,
+            take_cached_disk: false,
             no_swap: false,
             confine: false,
             vsock_dir: None,
@@ -11700,6 +12235,16 @@ mod watchdog_exit_classification_tests {
                 unrecorded.contains(expected),
                 "no {expected:?} in: {unrecorded}"
             );
+        }
+
+        // Every result that can end the clone's start with an error takes the reason.
+        let source: String = include_str!("snapshot.rs").split_whitespace().collect();
+        for result in ["setup_result", "exec_result", "verify_result"] {
+            let taken = format!(
+                "let{result}={result}.map_err({});",
+                "with_the_servers_reason"
+            );
+            assert!(source.contains(&taken), "{result} loses the reason");
         }
 
         // No memory server of its own to look at: a File restore.

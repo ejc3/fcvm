@@ -25,6 +25,7 @@
 //!   until the queue drains; memory stays bounded either way.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,11 +35,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
+
+use super::HostLoopbackPorts;
 
 /// Vsock port for egress proxy (must match fc-agent/src/vsock.rs EGRESS_PROXY_PORT).
 pub const VSOCK_EGRESS_PROXY_PORT: u32 = 52000;
+
+/// The version of the frames below, which fc-agent's proxy speaks with this one. A snapshot
+/// records it ([`crate::guest_protocols`], which says when to raise it). Both sides' tests
+/// read `fc-agent/fixtures/egress-proxy.v1.hex`.
+pub const EGRESS_PROXY_VERSION: u32 = 1;
 
 /// Frame header size: stream_id(4) + type(1) + flags(1) + payload_len(4) = 10
 const FRAME_HEADER_SIZE: usize = 10;
@@ -78,6 +86,25 @@ const AF_INET6: u8 = 0x06;
 /// the other waited 117 s with no record of where its request was.
 const STALL_REPORT_AFTER: Duration = Duration::from_secs(10);
 const STALL_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How many destinations this fcvm dials at once. A guest can ask for thousands in a second:
+/// EdenFS fetching 341,028 files from its content store opened up to 21,376 connections in
+/// 10 s, with 8,272 waiting for the answer to their SYN. When fcvm runs in a container, the
+/// container's own pasta or slirp4netns carries them all. pasta dropped 407,555 packets of
+/// that burst, and requests to the container's published port got nothing for 4 s.
+///
+/// pasta on one core of an EPYC Genoa opened 20,000 connections without a dropped packet with
+/// 64 at once, in 5.5 s. With 128 at once it dropped 5,357 packets and took 8.3 s, with 256
+/// 36,383 and 9.5 s. The others wait for their turn, and none is refused.
+const DIALS_AT_ONCE: usize = 64;
+/// A dial that takes longer than this gives its turn to the next one and goes on without it,
+/// so destinations that do not answer delay the others by this much and not by the minutes
+/// the kernel sends SYNs for. A handshake across an ocean takes less.
+const DIAL_TURN: Duration = Duration::from_millis(250);
+/// A dial that has waited this long goes on without a turn. fc-agent closes the guest's
+/// connection when the destination has not answered 30 s after the guest asked for it, and
+/// that time includes the wait.
+const DIAL_WAIT: Duration = Duration::from_secs(10);
 
 /// Milliseconds since this process first asked, the clock the stream records use.
 fn now_ms() -> u64 {
@@ -246,8 +273,13 @@ type StreamSender = mpsc::Sender<(u8, Vec<u8>)>;
 ///
 /// Listens on the Firecracker vsock Unix socket path for the guest's
 /// single multiplexed connection. Each accepted connection runs a
-/// multiplexed session handling many TCP streams.
-pub async fn run_egress_proxy(vsock_socket_path: &Path) -> Result<()> {
+/// multiplexed session handling many TCP streams. `limit` is the VM's
+/// `--host-loopback-ports`, asked before each connection is opened.
+pub async fn run_egress_proxy(
+    vsock_socket_path: &Path,
+    limit: Option<HostLoopbackPorts>,
+) -> Result<()> {
+    let limit = limit.map(Arc::new);
     let socket_path = format!("{}_{VSOCK_EGRESS_PROXY_PORT}", vsock_socket_path.display());
 
     // Remove stale socket if it exists
@@ -262,8 +294,9 @@ pub async fn run_egress_proxy(vsock_socket_path: &Path) -> Result<()> {
         match listener.accept().await {
             Ok((stream, _)) => {
                 info!("egress proxy: new multiplexed session");
+                let limit = limit.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_mux_session(stream).await {
+                    if let Err(e) = handle_mux_session(stream, limit).await {
                         debug!(error = %e, "egress proxy session ended");
                     }
                 });
@@ -309,7 +342,10 @@ fn parse_open_payload(payload: &[u8]) -> Option<(IpAddr, u16)> {
 
 /// Handle a single multiplexed vsock session.
 /// Reads frames, dispatches to per-stream handlers, relays to real TCP destinations.
-async fn handle_mux_session(vsock_stream: UnixStream) -> Result<()> {
+async fn handle_mux_session(
+    vsock_stream: UnixStream,
+    limit: Option<Arc<HostLoopbackPorts>>,
+) -> Result<()> {
     let registry = ActivityRegistry::default();
     let scan_registry = registry.clone();
     let stall_scan = tokio::spawn(async move {
@@ -325,14 +361,18 @@ async fn handle_mux_session(vsock_stream: UnixStream) -> Result<()> {
             }
         }
     });
-    let result = relay_mux_session(vsock_stream, registry).await;
+    let result = relay_mux_session(vsock_stream, registry, limit).await;
     stall_scan.abort();
     result
 }
 
 /// Read frames from one vsock session, dispatch them to per-stream handlers, and relay to
 /// the real TCP destinations, recording each stream in `registry`.
-async fn relay_mux_session(vsock_stream: UnixStream, registry: ActivityRegistry) -> Result<()> {
+async fn relay_mux_session(
+    vsock_stream: UnixStream,
+    registry: ActivityRegistry,
+    limit: Option<Arc<HostLoopbackPorts>>,
+) -> Result<()> {
     let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
 
     let (vsock_read, vsock_write) = vsock_stream.into_split();
@@ -409,8 +449,11 @@ async fn relay_mux_session(vsock_stream: UnixStream, registry: ActivityRegistry)
                 ));
                 registry.lock().unwrap().insert(stream_id, activity.clone());
                 let registry = registry.clone();
+                let limit = limit.clone();
                 tokio::spawn(async move {
-                    handle_stream(stream_id, dest_ip, dest_port, stream_rx, wtx, &activity).await;
+                    let dest = SocketAddr::new(dest_ip, dest_port);
+                    let limit = limit.as_deref();
+                    handle_stream(stream_id, dest, limit, stream_rx, wtx, &activity).await;
                     let mut open = registry.lock().unwrap();
                     // A stream id the guest has reused since names another stream.
                     if open
@@ -458,24 +501,84 @@ pub fn host_destination(dest: IpAddr) -> IpAddr {
     }
 }
 
+/// The dials in progress, for every guest connection of this process.
+static DIALS: Dials = Dials::new(DIALS_AT_ONCE, DIAL_TURN, DIAL_WAIT);
+
+struct Dials {
+    turns: Semaphore,
+    turn: Duration,
+    wait: Duration,
+}
+
+impl Dials {
+    const fn new(at_once: usize, turn: Duration, wait: Duration) -> Self {
+        Self {
+            turns: Semaphore::const_new(at_once),
+            turn,
+            wait,
+        }
+    }
+
+    /// Runs `connect` once it is its turn, first come, first served, or once it has waited
+    /// for `wait`. Dropping the future gives up its place or its turn.
+    async fn dial<T>(&self, connect: impl Future<Output = T>) -> T {
+        let turn = tokio::time::timeout(self.wait, self.turns.acquire()).await;
+        let mut connect = std::pin::pin!(connect);
+        match tokio::time::timeout(self.turn, &mut connect).await {
+            Ok(connected) => connected,
+            Err(_) => {
+                drop(turn);
+                connect.await
+            }
+        }
+    }
+}
+
 /// Dial a guest destination from the host. The guest's IPv4 gateway is the host's
 /// loopback, 127.0.0.1 or, when 127.0.0.1 refuses, ::1
 /// ([`super::tcp_proxy::connect_host_loopback`], the fallback routed mode's relay makes):
 /// a guest connection through this proxy is accepted before the host side dials, so the
 /// guest cannot see a refusal and retry the IPv6 gateway itself, as fc-agent's
 /// `--forward-localhost` relay does under pasta. The IPv6 gateway is ::1 alone.
-async fn connect_destination(dest_ip: IpAddr, dest_port: u16) -> Result<TcpStream> {
+///
+/// A destination `limit` refuses is not dialed. Every dial but one to the IPv4 gateway, which does
+/// not leave this host, waits for its turn ([`DIALS_AT_ONCE`]).
+async fn connect_destination(
+    dest: SocketAddr,
+    limit: Option<&HostLoopbackPorts>,
+) -> Result<TcpStream> {
+    let (dest_ip, dest_port) = (dest.ip(), dest.port());
+    let allowed = || match limit.map(|limit| limit.check(dest_ip, Some(dest_port))) {
+        Some(Err(why)) => anyhow::bail!("refused by --host-loopback-ports: {why}"),
+        _ => Ok(()),
+    };
     if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {
+        allowed()?;
         return super::tcp_proxy::connect_host_loopback(dest_port).await;
     }
-    Ok(TcpStream::connect((host_destination(dest_ip), dest_port)).await?)
+    let dest = SocketAddr::new(host_destination(dest_ip), dest_port);
+    connect_in_turn(&DIALS, dest, allowed).await
+}
+
+/// Connects to `dest` once it is its turn, when `allowed` agrees at that moment: an address
+/// can become this host's own while its dial waits.
+async fn connect_in_turn(
+    dials: &Dials,
+    dest: SocketAddr,
+    allowed: impl Fn() -> Result<()>,
+) -> Result<TcpStream> {
+    let connect = async {
+        allowed()?;
+        Ok(TcpStream::connect(dest).await?)
+    };
+    dials.dial(connect).await
 }
 
 /// Handle a single TCP stream: connect to destination, relay DATA frames.
 async fn handle_stream(
     stream_id: u32,
-    dest_ip: IpAddr,
-    dest_port: u16,
+    dest: SocketAddr,
+    limit: Option<&HostLoopbackPorts>,
     mut stream_rx: mpsc::Receiver<(u8, Vec<u8>)>,
     writer_tx: mpsc::Sender<Vec<u8>>,
     activity: &Arc<StreamActivity>,
@@ -487,7 +590,7 @@ async fn handle_stream(
     // has closed the connection. Dropping the connect closes the socket, which would
     // otherwise send SYNs until the kernel gave up. The end of the session does the same.
     let connected = tokio::select! {
-        connected = connect_destination(dest_ip, dest_port) => connected,
+        connected = connect_destination(dest, limit) => connected,
         _ = stream_rx.recv() => {
             debug!(stream_id, "egress proxy: the guest ended the stream during the connect");
             return;
@@ -498,7 +601,7 @@ async fn handle_stream(
         Err(e) => {
             warn!(
                 stream_id,
-                dest = %format!("{}:{}", dest_ip, dest_port),
+                %dest,
                 error = %e,
                 "egress proxy: TCP connect failed"
             );
@@ -581,18 +684,49 @@ async fn send_frame(
     frame_type: u8,
     payload: &[u8],
 ) -> bool {
+    writer_tx
+        .send(encode_frame(stream_id, frame_type, payload))
+        .await
+        .is_ok()
+}
+
+fn encode_frame(stream_id: u32, frame_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
     frame.extend_from_slice(&stream_id.to_le_bytes());
     frame.push(frame_type);
     frame.push(0); // flags
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(payload);
-    writer_tx.send(frame).await.is_ok()
+    frame
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixture holds one frame per line: an OPEN of each address family, then one of
+    /// every other type. fc-agent's test builds the same lines with its own code.
+    #[test]
+    fn the_frames_of_this_version_keep_their_bytes() {
+        assert_eq!(EGRESS_PROXY_VERSION, 1, "the fixture is version 1's");
+        let fixture: Vec<Vec<u8>> = include_str!("../../fc-agent/fixtures/egress-proxy.v1.hex")
+            .lines()
+            .map(|line| hex::decode(line).unwrap())
+            .collect();
+        let opened = |frame: &[u8]| parse_open_payload(&frame[FRAME_HEADER_SIZE..]).unwrap();
+        assert_eq!(opened(&fixture[0]), ("192.0.2.1".parse().unwrap(), 443));
+        assert_eq!(opened(&fixture[1]), ("2001:db8::1".parse().unwrap(), 8080));
+        let ours = [
+            encode_frame(7, FRAME_OPEN, &fixture[0][FRAME_HEADER_SIZE..]),
+            encode_frame(8, FRAME_OPEN, &fixture[1][FRAME_HEADER_SIZE..]),
+            encode_frame(7, FRAME_DATA, b"data"),
+            encode_frame(7, FRAME_CLOSE, &[]),
+            encode_frame(7, FRAME_RST, &[]),
+            encode_frame(7, FRAME_OPEN_OK, &[]),
+            encode_frame(8, FRAME_OPEN_FAIL, &[]),
+        ];
+        assert_eq!(ours.as_slice(), fixture.as_slice());
+    }
 
     /// Guest TCP to its gateway arrives here (fc-agent redirects it like any other
     /// destination) and is dialed at the host's loopback; every other address as it is.
@@ -629,6 +763,170 @@ mod tests {
         (header[4], payload)
     }
 
+    /// An OPEN payload for `dest`.
+    fn open_payload(dest: SocketAddr) -> Vec<u8> {
+        let mut open = match dest.ip() {
+            IpAddr::V4(ip) => [&[AF_INET][..], &ip.octets()].concat(),
+            IpAddr::V6(ip) => [&[AF_INET6][..], &ip.octets()].concat(),
+        };
+        open.extend(dest.port().to_be_bytes());
+        open
+    }
+
+    /// With --host-loopback-ports, a guest that writes its own frames to the proxy reaches a
+    /// listed port through the gateway and nothing else of this host's: not another port, and
+    /// not a listed one by a loopback address or an address of the host. The service listens on
+    /// every address, so each refusal is the limit's; without the limit all of them connect.
+    #[tokio::test]
+    async fn a_limited_guest_opens_only_a_listed_port_through_the_gateway() {
+        let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
+        let listed = listener.local_addr().unwrap().port();
+        let other = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
+        let unlisted = other.local_addr().unwrap().port();
+        let own = nix::ifaddrs::getifaddrs()
+            .unwrap()
+            .filter_map(|interface| interface.address)
+            .filter_map(|address| match address.as_sockaddr_in6() {
+                Some(v6) => Some(IpAddr::V6(v6.ip())),
+                None => address.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip())),
+            })
+            // Link-local needs a scope, which an OPEN frame does not carry.
+            .filter(|ip| !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+            .map(|ip| SocketAddr::new(ip, listed));
+        let mut refused: Vec<SocketAddr> = own.collect();
+        for text in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::"] {
+            refused.push(SocketAddr::new(text.parse().unwrap(), listed));
+        }
+        refused.push(SocketAddr::new("10.0.2.2".parse().unwrap(), unlisted));
+        let gateway = SocketAddr::new("10.0.2.2".parse().unwrap(), listed);
+
+        for limit in [None, Some(listed.to_string().parse().unwrap())] {
+            let limited = limit.is_some();
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let registry = ActivityRegistry::default();
+            let session = tokio::spawn(relay_mux_session(host, registry, limit.map(Arc::new)));
+            for (id, dest) in refused.iter().chain([&gateway]).enumerate() {
+                let open = frame(id as u32, FRAME_OPEN, &open_payload(*dest));
+                guest.write_all(&open).await.unwrap();
+                let expected = if limited && *dest != gateway {
+                    FRAME_OPEN_FAIL
+                } else {
+                    FRAME_OPEN_OK
+                };
+                assert_eq!(
+                    read_frame(&mut guest).await.0,
+                    expected,
+                    "{dest}, limited: {limited}"
+                );
+            }
+            drop(guest);
+            let _ = session.await;
+        }
+    }
+
+    /// 100 dials with 10 turns: never more than 10 at once, and every one of them runs.
+    #[tokio::test]
+    async fn dials_wait_for_their_turn_and_all_of_them_run() {
+        let dials = Dials::new(10, Duration::from_secs(60), Duration::from_secs(60));
+        let (running, most) = (AtomicU64::new(0), AtomicU64::new(0));
+        let dial = || {
+            dials.dial(async {
+                let now = running.fetch_add(1, Ordering::Relaxed) + 1;
+                most.fetch_max(now, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, Ordering::Relaxed);
+            })
+        };
+        let done = futures_util::future::join_all((0..100).map(|_| dial())).await;
+        assert_eq!((done.len(), most.into_inner()), (100, 10));
+    }
+
+    /// A destination that never answers keeps its turn for DIAL_TURN and not for good, and
+    /// the dial itself goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_without_an_answer_gives_its_turn_to_the_next() {
+        let dials = Dials::new(1, Duration::from_secs(1), Duration::from_secs(60));
+        let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+        let slow = dials.dial(answered);
+        let next = async {
+            dials.dial(async {}).await;
+            answer.send(()).unwrap();
+        };
+        let both =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(slow, next) });
+        assert_eq!(both.await.expect("the next dial never ran").0, Ok(()));
+    }
+
+    /// fc-agent gives a destination 30 s from the moment the guest asked, so a dial does not
+    /// wait for its turn for longer than DIAL_WAIT.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_waited_long_goes_on_without_a_turn() {
+        let dials = Dials::new(1, Duration::from_secs(600), DIAL_WAIT);
+        let slow = dials.dial(std::future::pending::<()>());
+        let next = async {
+            let asked = tokio::time::Instant::now();
+            dials.dial(async {}).await;
+            asked.elapsed()
+        };
+        tokio::select! {
+            biased;
+            () = slow => unreachable!("it never ends"),
+            waited = next => assert!((DIAL_WAIT..DIAL_WAIT * 2).contains(&waited), "{waited:?}"),
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the next dial waits for more than 30 s"),
+        }
+    }
+
+    /// Whether a destination may be dialed is asked when its socket opens, not when the guest
+    /// asked for it.
+    #[tokio::test]
+    async fn a_dial_that_is_not_allowed_any_more_when_its_turn_comes_is_refused() {
+        let dials = Dials::new(1, Duration::from_secs(60), Duration::from_secs(60));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = listener.local_addr().unwrap();
+        let is_allowed = AtomicBool::new(true);
+        let turn = dials.turns.acquire().await.unwrap();
+        let waiting = connect_in_turn(&dials, dest, || {
+            anyhow::ensure!(is_allowed.load(Ordering::Relaxed), "not allowed any more");
+            Ok(())
+        });
+        // join! polls in this order, so the dial waits before its destination is refused.
+        let (connected, ()) = tokio::join!(biased; waiting, async {
+            is_allowed.store(false, Ordering::Relaxed);
+            drop(turn);
+        });
+        let refused = connected.expect_err("the dial went on").to_string();
+        assert_eq!(refused, "not allowed any more");
+    }
+
+    /// A guest that opens more streams than there are turns fills them: the session's dials
+    /// go through DIALS. The listener accepts nothing, so once its queue is full each
+    /// further connect waits for an answer.
+    #[tokio::test]
+    async fn the_dials_of_a_guest_take_turns() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let full = socket.listen(1).unwrap();
+        let open = open_payload(full.local_addr().unwrap());
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default(), None));
+        for id in 0..2 * DIALS_AT_ONCE as u32 {
+            guest
+                .write_all(&frame(id, FRAME_OPEN, &open))
+                .await
+                .unwrap();
+        }
+        let filled = async {
+            while DIALS.turns.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), filled)
+            .await
+            .expect("the guest's dials do not take turns");
+        drop(guest);
+        let _ = session.await;
+    }
+
     /// A request the guest sends in two DATA frames reaches the destination without waiting
     /// for the destination to acknowledge the first: each frame is written to the
     /// destination's socket as it arrives.
@@ -638,7 +936,7 @@ mod tests {
         let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
-        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default()));
+        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default(), None));
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());
         guest.write_all(&frame(9, FRAME_OPEN, &open)).await.unwrap();
@@ -689,7 +987,7 @@ mod tests {
         }
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(addr.port().to_be_bytes());
         guest.write_all(&frame(5, FRAME_OPEN, &open)).await.unwrap();
@@ -721,7 +1019,7 @@ mod tests {
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
 
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());
@@ -817,7 +1115,7 @@ mod tests {
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
 
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());

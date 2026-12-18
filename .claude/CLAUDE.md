@@ -3836,7 +3836,9 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     L1 answers `SEEK_HOLE` from what it has written back. A local filesystem answers it
     from the page cache and is not flushed. Once the map is published, a fault on a hole,
     or on a page the clone's balloon gave back, is answered with zeros and the file is
-    not read. A
+    not read. Long holes leave the userfaultfd at that moment (`src/uffd/handover.rs`), so
+    the kernel answers a touch of them, with 2 MiB pages for a clone without dirty
+    tracking. In what stays, a
     read fault gets `UFFDIO_ZEROPAGE`: the kernel's shared zero page, read-only, so it
     costs the clone no memory until the guest writes it, and that write is a
     copy-on-write fault the server never sees. A write fault gets a private copy of
@@ -4095,7 +4097,8 @@ separately.
   write set named, given private zeros, `hole_map_at_start` says
   whether the hole map was published when replay started (before it is, a recorded hole
   is replayed from the file), and the faults on holes are `hole_zero_filled` on the `VM
-  exited` line. In minor mode on shmem the backing memfd
+  exited` line, `holes_before_hand_over` those of them answered while the long holes were still
+  being given to the kernel. In minor mode on shmem the backing memfd
   leaves the snapshot's all-zero pages unwritten (a hugetlb backing is written in full), and
   each stays a hole until a clone touches it, which fills it in the memfd with no fault
   reaching the server. `UFFDIO_CONTINUE` refuses a hole, and a refusal would give up the rest
@@ -4218,7 +4221,10 @@ separately.
   `prefetched_pages`, and `VM exited` with `fault_count`. Compare a recording clone against a
   replaying one; `--uffd-prefetch off` (or `FCVM_UFFD_PREFETCH=off`) gives an inert baseline
   arm — no recording, no replay, no files. In minor mode the replay line's
-  `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled.
+  `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled. On a
+  host whose `transparent_hugepage/shmem_enabled` is not `never`, one touch of a hole fills up
+  to 2 MiB of the memfd, so a recording clone's later touches there are faults it records and
+  the count is above zero from the second clone on.
 - **Replay trades memory for latency.** A replaying clone materialises the recorded set at
   restore instead of faulting it in as it runs. The set is a union over the recording
   windows of a generation's first few clones (above). With the guest's 120 s boot burst gone
@@ -4500,6 +4506,11 @@ ip addr add 172.16.29.1/24 dev tap-vm-c93e8   # Guest is 172.16.29.2
 ### DNS Resolution in VMs
 - VMs use host's DNS servers directly (read from `/etc/resolv.conf`)
 - For systemd-resolved hosts, falls back to `/run/systemd/resolve/resolv.conf`
+- At each boot and restore fcvm asks every server of the list at the same time and gives the guest those
+  that answer, in the list's order (`src/network/silent_nameservers.rs`). A guest waits 5 s for a silent
+  first server on every lookup. podman's pasta puts 169.254.1.1 first in a container and forwards it only to
+  an IPv4 server of the host, so on a host with IPv6 servers alone nothing answers there. A silent server
+  costs a launch 0.1 s. The snapshot key keeps the whole list. When none answers the guest gets them all
 - Traffic flows: Guest → NAT → Host's DNS servers
 - No dnsmasq required
 

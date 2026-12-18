@@ -1,5 +1,5 @@
-# The split-flap guest worker (fleet/starts).
-# The binary is static (musl); alpine supplies sh and timeout for fcvm restore.
+# The starts split-flap guest (fleet/starts). Build: make starts-image
+# The binary is static (musl); alpine supplies the sh and timeout fcvm's restore path expects.
 FROM docker.io/library/alpine:3.20
 COPY starts-guest /usr/local/bin/starts-guest
 ENTRYPOINT ["/usr/local/bin/starts-guest"]

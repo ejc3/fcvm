@@ -7,6 +7,7 @@ use hyperlocal::{UnixClientExt, Uri as UnixUri};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
+use tracing::warn;
 
 use super::config::BalloonDevice;
 
@@ -71,21 +72,27 @@ impl FirecrackerClient {
         }
         let req = req.body(Full::new(Bytes::from(json.unwrap_or_default())))?;
 
-        tokio::time::timeout(self.request_timeout, async {
+        let reply = tokio::time::timeout(self.request_timeout, async {
             let resp = self.client.request(req).await?;
             let status = resp.status();
             let body = resp.into_body().collect().await?.to_bytes();
             anyhow::Ok((status, body))
         })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Firecracker API {} {} timed out after {:?}",
-                method,
-                path,
-                self.request_timeout
-            )
-        })?
+        .await;
+        match reply {
+            Ok(reply) => reply,
+            Err(_) => {
+                for thread in super::threads::behind(&self.socket_path).await {
+                    warn!("Firecracker gave no answer to {method} {path}: {thread}");
+                }
+                anyhow::bail!(
+                    "Firecracker API {} {} timed out after {:?}",
+                    method,
+                    path,
+                    self.request_timeout
+                )
+            }
+        }
     }
 
     /// Send a JSON body. Firecracker answers 204 (or 200) when it accepts one.
@@ -226,6 +233,30 @@ impl FirecrackerClient {
         }))
     }
 
+    /// What decides how the VM's memory is saved, from one `GET /vm/config`.
+    pub async fn memory_facts(&self) -> Result<MemoryFacts> {
+        let config: VmConfig = self.get("/vm/config").await?;
+        Ok(MemoryFacts {
+            tracks_dirty_pages: config.machine_config.track_dirty_pages,
+            balloon: config.balloon.is_some(),
+            anonymous: config
+                .machine_config
+                .mem_backend
+                .is_none_or(|backend| backend.backend_type == "Uffd"),
+        })
+    }
+
+    /// The version of the VMM that runs the VM, which can be an older build than the binary at
+    /// its path.
+    pub async fn version(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Version {
+            firecracker_version: String,
+        }
+        let version: Version = self.get("/version").await?;
+        Ok(version.firecracker_version)
+    }
+
     /// Target of the VM's balloon device in MiB, or None when the VM has no balloon
     /// device. See `balloon_device`.
     pub async fn balloon_target_mib(&self) -> Result<Option<u32>> {
@@ -321,7 +352,7 @@ pub struct MachineConfig {
     pub cpu_template: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_dirty_pages: Option<bool>,
-    /// Enable 2MB hugepage-backed guest memory ("2M" or None)
+    /// Guest memory backing: "2M" (hugetlbfs), "Transparent" (MADV_HUGEPAGE), or None (4 KiB)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huge_pages: Option<String>,
 }
@@ -374,17 +405,24 @@ pub struct Drive {
     /// does not know, so this is sent only to a build that takes it ([`DriveQueue`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_queues: Option<u16>,
+    /// The guest may give back blocks it no longer uses (`fstrim`, `mount -o discard`), and
+    /// Firecracker punches a hole there in the drive's file. Sent for a writable drive only,
+    /// and only to a build that takes it (`firecracker_takes_discard`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discard: Option<bool>,
 }
 
 impl Drive {
     /// The config of a drive, the only place one is built: every drive fcvm attaches takes
-    /// its queue's place from the binary it is attached to.
+    /// its queue's place from the binary it is attached to, and offers the guest discard when
+    /// that binary takes the field (`takes_discard`) and the drive can be written.
     pub fn new(
         drive_id: String,
         path_on_host: String,
         is_root_device: bool,
         is_read_only: bool,
         queue: DriveQueue,
+        takes_discard: bool,
     ) -> Self {
         Drive {
             drive_id,
@@ -397,6 +435,7 @@ impl Drive {
                 DriveQueue::Workers(count) => Some(count),
                 DriveQueue::VmmThread => None,
             },
+            discard: (takes_discard && !is_read_only).then_some(true),
         }
     }
 }
@@ -467,6 +506,11 @@ pub struct SnapshotCreate {
     pub mem_file_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_type: Option<String>, // "Full" or "Diff"
+    /// A file of the guest's memory that holds every page the VMM does not have, for a Full
+    /// snapshot of a VM a memory server backs: the VMM reads those pages from it and not
+    /// through the userfaultfd. Only a build whose version says `save-base` takes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_mem_file_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -631,6 +675,35 @@ struct VmConfig {
     /// a build that leaves the member out means the same: both read as None.
     #[serde(default)]
     balloon: Option<VmConfigBalloon>,
+    #[serde(default, rename = "machine-config")]
+    machine_config: VmConfigMachine,
+}
+
+/// The machine configuration as `GET /vm/config` reports it.
+#[derive(Debug, Default, Deserialize)]
+struct VmConfigMachine {
+    #[serde(default)]
+    track_dirty_pages: bool,
+    #[serde(default)]
+    mem_backend: Option<VmConfigMemBackend>,
+}
+
+/// Where the VM's memory came from. `GET /vm/config` leaves it out for a VM that was booted, and
+/// older builds leave it out for every VM.
+#[derive(Debug, Deserialize)]
+struct VmConfigMemBackend {
+    backend_type: String,
+}
+
+/// What decides how a VM's memory is saved. See [`FirecrackerClient::memory_facts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryFacts {
+    pub tracks_dirty_pages: bool,
+    pub balloon: bool,
+    /// Whether the memory is anonymous, as far as the VMM says: the VM was booted, or a memory
+    /// server copies pages to it. The memory of a restore from the file, or of a server in minor
+    /// mode, maps a file.
+    pub anonymous: bool,
 }
 
 /// A balloon device as `GET /vm/config` reports it.
@@ -726,6 +799,7 @@ mod tests {
                 true,
                 false,
                 queue,
+                false,
             ))
             .unwrap()
         };
@@ -749,6 +823,29 @@ mod tests {
             })
         );
         assert_eq!(drive(DriveQueue::Workers(8))["num_queues"], 8);
+    }
+
+    /// A guest can give a drive's free blocks back only when the drive offers discard.
+    /// Firecracker refuses the member on a read-only drive, and a build before 1.17.0 does not
+    /// know it, so neither is sent it.
+    #[test]
+    fn a_writable_drive_offers_discard_to_a_build_that_takes_it() {
+        let discard = |is_read_only, takes_discard| {
+            serde_json::to_value(Drive::new(
+                "rootfs".to_string(),
+                "/data/rootfs.raw".to_string(),
+                true,
+                is_read_only,
+                DriveQueue::Workers(1),
+                takes_discard,
+            ))
+            .unwrap()
+            .get("discard")
+            .cloned()
+        };
+        assert_eq!(discard(false, true), Some(serde_json::json!(true)));
+        assert_eq!(discard(true, true), None, "a read-only drive");
+        assert_eq!(discard(false, false), None, "a build that does not take it");
     }
 
     /// A build that takes no queue count would serve one queue and say nothing, so asking it
