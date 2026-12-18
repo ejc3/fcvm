@@ -3527,7 +3527,6 @@ mod tests {
         }
     }
 
-
     /// Regenerating the config (`make build` runs `fcvm setup --generate-config --force`)
     /// keeps a host's required confinement and otherwise writes the embedded config.
     #[test]
