@@ -34,6 +34,7 @@
 #include "../src/threads.h"
 #include "../src/world.h"
 #include "check.h"
+#include "clouds_check.h"
 #include "tls_check.h"
 
 struct ServerTest {
@@ -706,6 +707,7 @@ static void check_autopilot_lap() {
 }
 
 int main() {
+  clouds::run();
   // --- direct-stream admission (fleet/PROTOCOL.md "admission"; the same vector is in
   // src/fleet/coord/admission.rs: key 07 x 32, viewer v-3, expiry 1000)
   {

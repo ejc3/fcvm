@@ -36,7 +36,7 @@ $(OUT)/fleet-renderer-test: tests/test_gpu.cpp tests/check.h $(CORE_O) $(OUT)/nv
 	$(NVCC) $(GENCODE) -o $@ $(OUT)/test_gpu.o $(CORE_O) $(OUT)/nvenc.o $(OUT)/render.o $(LDLIBS)
 
 # Host-only tests need no CUDA: g++ and the NVENC header.
-$(OUT)/test-host: tests/test_host.cpp tests/check.h src/*.cpp src/*.h
+$(OUT)/test-host: tests/test_host.cpp tests/*.h src/*.cpp src/*.h
 	@mkdir -p $(OUT)
 	$(CXX) -O1 -std=c++17 -Wall -I$(NVCH) -o $@ tests/test_host.cpp src/json.cpp src/scene.cpp src/admit.cpp src/access.cpp src/proto.cpp src/subscriber.cpp src/nvenc.cpp src/h264.cpp src/jpeg.cpp src/tls.cpp src/server.cpp -lssl -lcrypto -ldl -lpthread
 

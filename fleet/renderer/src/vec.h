@@ -10,6 +10,8 @@
 #define HD inline
 #endif
 
+#define PI_F 3.14159265f
+
 struct V2 { float x, y; };
 struct V3 { float x, y, z; };
 struct alignas(16) V4 { float x, y, z, w; };
