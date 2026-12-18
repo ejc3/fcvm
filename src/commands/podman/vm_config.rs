@@ -664,6 +664,10 @@ const NTP_SERVER_LIMIT: usize = 4;
 /// answer for [`DEFAULT_NTP_POOL`] it took 30 s, all of it on the launch path.
 const NTP_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long before the launch's limit the direct lookup of an NTP name gives up, with what it
+/// has: its threads start after the launch's deadline was set.
+const NTP_DIRECT_MARGIN: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Extract the `server`/`pool` hostnames from a chrony configuration.
 ///
 /// Both directives are collected: some distributions (Ubuntu included) ship only
@@ -788,7 +792,8 @@ fn host_ntp_servers() -> Vec<String> {
 /// The addresses of `names` within `limit` ([`resolve_within`]). Each name is asked of the
 /// system resolver (`system`, which also knows the hosts file and the search domains) and of
 /// every one of `servers` on `port` at the same time, and the first of the two that has
-/// addresses for it answers.
+/// addresses for it answers. The direct lookup ends [`NTP_DIRECT_MARGIN`] before `limit`, so
+/// what it has by then reaches the caller before the caller stops listening.
 fn resolve_ntp_names(
     names: Vec<String>,
     servers: Vec<String>,
@@ -813,7 +818,10 @@ fn resolve_ntp_names(
             .name("fcvm-ntp-lookup".to_string())
             .spawn(move || {
                 let _ = say.send(crate::network::lookup_everywhere(
-                    &asked, &servers, port, limit,
+                    &asked,
+                    &servers,
+                    port,
+                    limit.saturating_sub(NTP_DIRECT_MARGIN),
                 ));
             })?;
         let mut failed = None;
@@ -3399,6 +3407,17 @@ driftfile /var/lib/chrony/drift
     /// every A question for `name` with `address` and every other question with no address,
     /// or says nothing when `address` is `None`.
     fn fake_name_server(at: &str, port: u16, name: &str, address: Option<[u8; 4]>) -> u16 {
+        fake_name_server_of(at, port, name, address, true)
+    }
+
+    /// [`fake_name_server`] that says nothing to a question other than A when `others` is false.
+    fn fake_name_server_of(
+        at: &str,
+        port: u16,
+        name: &str,
+        address: Option<[u8; 4]>,
+        others: bool,
+    ) -> u16 {
         let socket = std::net::UdpSocket::bind((at, port)).unwrap();
         let port = socket.local_addr().unwrap().port();
         let wanted: Vec<u8> = name
@@ -3414,6 +3433,9 @@ driftfile /var/lib/chrony/drift
                 reply[2] |= 0x80;
                 let asked = &question[12..length - 4];
                 let qtype = &question[length - 4..length - 2];
+                if qtype != [0, 1] && !others {
+                    continue;
+                }
                 if asked == wanted.as_slice() && qtype == [0, 1] {
                     reply[7] = 1;
                     reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
@@ -3451,6 +3473,34 @@ driftfile /var/lib/chrony/drift
             ["192.0.2.10".parse::<std::net::IpAddr>().unwrap()]
         );
         assert!(took < NTP_LOOKUP_LIMIT, "took {took:?}");
+    }
+
+    /// A server that answers A and never AAAA still gives its addresses within the bound,
+    /// with the system resolver stalled: the direct lookup does not wait out the launch's
+    /// whole limit for the question nobody answers.
+    #[test]
+    fn ntp_names_resolve_within_the_bound_when_one_family_is_never_answered() {
+        let name = "ntp.fcvm-test.invalid";
+        let port = fake_name_server_of("127.0.12.3", 0, name, Some([192, 0, 2, 11]), false);
+        let system = |_: &str| -> std::io::Result<Vec<std::net::IpAddr>> {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Err(std::io::Error::other("timed out"))
+        };
+        let started = std::time::Instant::now();
+        let resolved = resolve_ntp_names(
+            vec![name.to_string()],
+            vec!["127.0.12.3".to_string()],
+            port,
+            NTP_LOOKUP_LIMIT,
+            system,
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            resolved,
+            ["192.0.2.11".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // The unanswered question has 100 ms after the answered one, not the whole limit.
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
     }
 
     /// A guest with no NTP source silently drifts, so the plan must never be empty

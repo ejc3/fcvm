@@ -114,7 +114,8 @@ fn read_reply(message: &[u8], ids: &[u16]) -> Option<(usize, u8, Vec<IpAddr>)> {
 /// next, so a silent first server costs it every lookup; here a silent server costs
 /// nothing. The first reply to each question that says what the name holds (no error, or
 /// no such name) settles that question; a failure or a refusal leaves it to the other
-/// servers. Gives up after `limit`, with what was settled by then.
+/// servers. Gives up after `limit` with what was settled by then, and [`THE_OTHERS`] after
+/// the first addresses.
 pub fn lookup_everywhere(
     name: &str,
     servers: &[String],
@@ -195,13 +196,19 @@ pub fn lookup_everywhere(
     drop(say);
     let mut settled = [false; 2];
     let mut addresses = Vec::new();
+    // Once one question has addresses, the other has THE_OTHERS more: a server that answers
+    // one family and not the other must not hold back the addresses it gave.
+    let mut end = deadline;
     while !settled.iter().all(|settled| *settled) {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = end.saturating_duration_since(Instant::now());
         let Ok((which, rcode, found)) = said.recv_timeout(left) else {
             break;
         };
         // 0 is no error and 3 no such name: both say what the name holds.
         if (rcode == 0 || rcode == 3) && !std::mem::replace(&mut settled[which], true) {
+            if !found.is_empty() {
+                end = end.min(Instant::now() + THE_OTHERS);
+            }
             addresses.extend(found);
         }
     }
