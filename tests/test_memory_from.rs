@@ -136,6 +136,16 @@ fn send(socket: &Path, image: &Path, runs: &[(u64, u64)], end: End) -> Result<us
     anyhow::bail!("fcvm closed the connection before it said done")
 }
 
+/// The command `step` of the list that the sender's service keeps to.
+fn listed(step: &str, words: &[(&str, &str)]) -> Result<Vec<String>> {
+    let list = common::image_bake::List::read()?;
+    let own = ["import_before_memory", "restore_before_memory"].map(String::from);
+    assert_eq!(list.run_by(Some("test_memory_from")), own.into());
+    let args = list.command(step)?.args.iter();
+    args.map(|arg| common::image_bake::fill(arg, words.iter().copied()))
+        .collect()
+}
+
 /// Import the archive that is unpacked in `unpacked` without its memory image.
 async fn import(unpacked: &Path, work: &Path, runs: &[(u64, u64)], image_len: u64) -> Result<()> {
     let dir = work.join("import");
@@ -156,14 +166,9 @@ async fn import(unpacked: &Path, work: &Path, runs: &[(u64, u64)], image_len: u6
         .chain(words.flat_map(u64::to_le_bytes))
         .collect();
     std::fs::write(dir.join("snapshot/memory.runs"), list)?;
-    fcvm(&[
-        "snapshot",
-        "import",
-        "--memory-arrives",
-        "--input-dir",
-        dir.to_str().context("a path in UTF-8")?,
-    ])
-    .await?;
+    let words = [("DIR", dir.to_str().context("a path in UTF-8")?)];
+    let import = listed("import_before_memory", &words)?;
+    fcvm(&import.iter().map(String::as_str).collect::<Vec<_>>()).await?;
     Ok(())
 }
 
@@ -189,6 +194,8 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
             "--name",
             &baseline,
             "--no-snapshot",
+            "--publish",
+            "10080:8080",
             common::TEST_IMAGE,
         ],
         &baseline,
@@ -225,16 +232,16 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     })?;
 
     let socket = work.join("sender.sock");
-    let run = [
-        "snapshot",
-        "run",
-        "--snapshot",
-        &snapshot,
-        "--name",
-        &clone,
-        "--memory-from",
-        socket.to_str().context("a path in UTF-8")?,
+    let words = [
+        ("TAG", snapshot.as_str()),
+        ("NAME", &clone),
+        ("SOCKET", socket.to_str().context("a path in UTF-8")?),
+        ("PORT", "10080"),
+        ("HOST_IPV6", "2001:db8::2"),
+        ("HOOK", "touch /tmp/restored"),
     ];
+    let run = listed("restore_before_memory", &words)?;
+    let run: Vec<&str> = run.iter().map(String::as_str).collect();
     let sender = |end| {
         let (socket, image, runs) = (socket.clone(), image.clone(), runs.clone());
         tokio::task::spawn_blocking(move || send(&socket, &image, &runs, end))
@@ -243,7 +250,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     // A killed run leaves its socket to the next one, which takes the same path.
     import(&unpacked, work, &runs, image_len).await?;
     let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
-    command.args(run);
+    command.args(&run);
     common::set_test_pdeathsig(&mut command);
     let mut killed = command.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -267,7 +274,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
         import(&unpacked, work, &runs, image_len).await?;
         let sent = sender(end);
         let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
-        command.args(run).env(fcvm::sweep::EVERY_ENV, "reclaim=0");
+        command.args(&run).env(fcvm::sweep::EVERY_ENV, "reclaim=0");
         common::set_test_pdeathsig(&mut command);
         let out = tokio::time::timeout(Duration::from_secs(90), command.output())
             .await
@@ -297,6 +304,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     assert!(wanted > 0, "the guest never waited for its memory");
     println!("the guest asked for {wanted} pages before they were there");
     let after = common::exec_in_vm(pid, &[sums]).await?;
+    common::exec_in_container(pid, &["test", "-e", "/tmp/restored"]).await?;
     common::kill_process(pid).await;
     assert_eq!(after, before, "the guest's memory is not what it was");
     fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
