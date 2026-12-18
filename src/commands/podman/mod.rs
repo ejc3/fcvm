@@ -846,6 +846,11 @@ async fn verify_prepared_snapshot_in(
         );
         return Ok(None);
     }
+    if let Err(consumed) = crate::storage::consume::ensure_not_consumed(snapshot_key, &snapshot_dir)
+    {
+        info!(snapshot_key = %snapshot_key, reason = %consumed, "rebuilding the prepared snapshot");
+        return Ok(None);
+    }
     if config.metadata.guest_thp != target.guest_thp {
         let mode = |m: &Option<String>| m.clone().unwrap_or_else(|| "the kernel's default".into());
         let (recorded, wanted) = (mode(&config.metadata.guest_thp), mode(&target.guest_thp));

@@ -672,6 +672,7 @@ impl SnapshotManager {
         name: &str,
     ) -> Result<(SnapshotConfig, SnapshotGeneration)> {
         let (config, generation) = self.load_snapshot_with_generation(name).await?;
+        crate::storage::consume::ensure_not_consumed(name, &self.snapshots_dir.join(name))?;
         crate::guest_protocols::check(name, &config)?;
         Ok((config, generation))
     }

@@ -1187,11 +1187,6 @@ impl WorkingSetStore {
         generation_lock_path: &Path,
         workload: &WorkingSetKey,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            mem_len <= MAX_MEM_LEN,
-            "memory image {} is {mem_len} bytes, past the {MAX_MEM_LEN}-byte working-set limit",
-            mem_file_path.display()
-        );
         let generation_file = File::options()
             .create(true)
             .read(true)
@@ -1207,6 +1202,31 @@ impl WorkingSetStore {
         let generation_lock = Flock::lock(generation_file, FlockArg::LockShared)
             .map_err(|(_, err)| err)
             .context("locking snapshot generation while opening its working set")?;
+        let store = Self::open_held_generation(
+            mem_file_path,
+            mem_len,
+            generation_config_path,
+            generation_lock_path,
+            workload,
+        );
+        generation_lock.unlock().map_err(|(_, err)| err).ok();
+        store
+    }
+
+    /// [`Self::open`] for a caller that holds the generation's lock itself: a second `flock` on
+    /// it from this process would wait on an exclusive one.
+    pub(crate) fn open_held_generation(
+        mem_file_path: &Path,
+        mem_len: u64,
+        generation_config_path: &Path,
+        generation_lock_path: &Path,
+        workload: &WorkingSetKey,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            mem_len <= MAX_MEM_LEN,
+            "memory image {} is {mem_len} bytes, past the {MAX_MEM_LEN}-byte working-set limit",
+            mem_file_path.display()
+        );
         let generation_config = std::fs::read(generation_config_path).with_context(|| {
             format!(
                 "reading snapshot generation config {}",
@@ -1250,7 +1270,6 @@ impl WorkingSetStore {
             }
             None => PageSet::empty(mem_len),
         };
-        generation_lock.unlock().map_err(|(_, err)| err).ok();
 
         Ok(Self {
             path,
