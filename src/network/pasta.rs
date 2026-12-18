@@ -1468,9 +1468,10 @@ impl PastaNetwork {
         Ok(kept.get_or_init(|| answer).clone())
     }
 
-    /// Whether this network namespace reaches IPv6 addresses beyond its own links: it has a
-    /// global address, or a route to one. A container on slirp4netns has only a link-local
-    /// address, and a default route over it that works.
+    /// Whether this network namespace has IPv6 beyond its own links: a global address, or a
+    /// route to one. A container on slirp4netns has only a link-local address and a default
+    /// route over it. That a route exists does not say that anything answers there, and the
+    /// guest is then no better off than its host.
     fn ipv6_reaches_out(&self) -> bool {
         self.host_ipv6().is_some() || Self::routes_global_ipv6()
     }
@@ -1479,9 +1480,10 @@ impl PastaNetwork {
     /// the route up and sends nothing.
     fn routes_global_ipv6() -> bool {
         let global = std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 1);
-        std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
-            .and_then(|socket| socket.connect((global, 53)))
-            .is_ok()
+        let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) else {
+            return false; // no IPv6 at all
+        };
+        socket.connect((global, 53)).is_ok()
     }
 
     /// The first global-scope IPv6 address of this network namespace's interfaces that is
@@ -5364,10 +5366,10 @@ mod tests {
                     "ip link add veth0 type veth peer name veth1 \
                      && ip -6 addr add fe80::1/64 dev veth0 nodad \
                      && ip link set veth0 up && ip link set veth1 up && {route} \
-                     && {INSIDE}=1 exec {} --exact {name} --nocapture",
-                    test.display()
+                     && {INSIDE}=1 exec \"$1\" --exact \"$2\" --nocapture"
                 );
-                let ran = host.run(&["sh", "-c", &script]);
+                let test = test.to_str().expect("the test binary's path is UTF-8");
+                let ran = host.run(&["sh", "-c", &script, "sh", test, &name]);
                 let said = String::from_utf8_lossy(&ran.stdout);
                 assert!(
                     said.contains(&format!("reaches out: {expected}")),
