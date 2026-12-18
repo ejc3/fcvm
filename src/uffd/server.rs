@@ -2830,6 +2830,10 @@ struct FaultRouting {
     handed: [u64; 7],
     /// Every demand fault, by read size.
     faults: [u64; 7],
+    /// Of the clone's `hole_zero_filled`, the faults whose answer was decided before the
+    /// hand-over of its long holes had ended ([`HandOverState::unfinished`]). The others are on
+    /// holes that stay in the userfaultfd.
+    holes_before_hand_over: u64,
 }
 
 impl FaultRouting {
@@ -3148,6 +3152,9 @@ struct FaultJob {
     write: bool,
     trace_t0: u64,
     answer: WorkerAnswer,
+    /// The hand-over of the clone's long holes had not ended when the handler decided the
+    /// answer.
+    before_hand_over: bool,
     /// The [`ReplayGate`] generation the handler decided the answer under. A REMOVE read
     /// since may have given the page back, so a worker that finds a later generation answers
     /// nothing and returns the job.
@@ -3253,9 +3260,11 @@ struct FaultLane {
     page_size: usize,
     trace_origin: Option<std::time::Instant>,
     back: tokio::sync::mpsc::UnboundedSender<WorkerReturn>,
-    /// Faults the workers answered, and of those how many were holes they filled with zeros.
+    /// Faults the workers answered, of those how many were holes they filled with zeros, and
+    /// of these how many were decided before the hand-over had ended.
     answered: std::sync::atomic::AtomicU64,
     holes: std::sync::atomic::AtomicU64,
+    holes_before_hand_over: std::sync::atomic::AtomicU64,
     /// Set when the clone's [`FaultWorkers`] is dropped or a worker finds the clone gone. A
     /// worker reads it before each job's source read, so the clone's jobs still queued then
     /// are not read.
@@ -3413,6 +3422,7 @@ impl FaultWorkers {
                 back: back_tx,
                 answered: std::sync::atomic::AtomicU64::new(0),
                 holes: std::sync::atomic::AtomicU64::new(0),
+                holes_before_hand_over: std::sync::atomic::AtomicU64::new(0),
                 stop: std::sync::atomic::AtomicBool::new(false),
                 busy: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -3446,6 +3456,7 @@ struct RetiredWorkers {
     handed: u64,
     answered: u64,
     holes: u64,
+    holes_before_hand_over: u64,
     stale: u64,
 }
 
@@ -3461,6 +3472,7 @@ impl FaultWorkers {
             handed,
             answered: lane.answered.load(Ordering::Relaxed),
             holes: lane.holes.load(Ordering::Relaxed),
+            holes_before_hand_over: lane.holes_before_hand_over.load(Ordering::Relaxed),
             stale,
         }
     }
@@ -3545,6 +3557,8 @@ fn answer_fault(lane: &FaultLane, mmap: &[u8], job: FaultJob) -> Option<WorkerRe
                 && matches!(outcome, FaultOutcome::Resolved)
             {
                 lane.holes.fetch_add(1, Ordering::Relaxed);
+                lane.holes_before_hand_over
+                    .fetch_add(u64::from(job.before_hand_over), Ordering::Relaxed);
             }
             if refused {
                 let _ = lane.back.send(WorkerReturn::ZeroPageRefused);
@@ -3651,6 +3665,7 @@ fn handle_worker_returns(
                     workers.stale += 1;
                 }
                 let zero = zero_answer(ctx, &state.removed, job.offset);
+                let before_hand_over = state.hand_over.unfinished();
                 let fill = zero.map(|_| ctx.zero_fill(job.write, state.zero_page_refused));
                 match resolve_fault(
                     uffd,
@@ -3668,7 +3683,8 @@ fn handle_worker_returns(
                             let t1 = t.now_ns();
                             t.record(job.offset as u64, job.trace_t0, t1);
                         }
-                        state.count_zero_fill(zero, matches!(outcome, FaultOutcome::Resolved));
+                        let installed = matches!(outcome, FaultOutcome::Resolved);
+                        state.count_zero_fill(zero, installed, before_hand_over);
                     }
                     FaultOutcome::VmGone => return Ok(false),
                     FaultOutcome::Retry => {
@@ -3858,6 +3874,13 @@ impl HandOverState {
     fn running(&self) -> bool {
         matches!(self, Self::Started(hand_over) if !hand_over.is_finished())
     }
+
+    /// Whether a long hole can still be in the userfaultfd although it is to be handed over.
+    /// Asked before the ioctl that answers a fault: once the hand-over has ended, no populate
+    /// call installs a page in a hole it took.
+    fn unfinished(&self) -> bool {
+        matches!(self, Self::Waiting) || self.running()
+    }
 }
 
 impl VmState {
@@ -4026,19 +4049,27 @@ impl VmState {
     fn retire_fault_workers(&mut self) -> Option<RetiredWorkers> {
         let retired = self.fault_workers.take()?.retire();
         self.hole_zero_filled += retired.holes;
+        self.routing.holes_before_hand_over += retired.holes_before_hand_over;
         Some(retired)
     }
 
     /// Count a fault answered with zeros, under its reason, when this handler's ioctl
     /// installed the page (`installed`). A page another populator installed first is not
-    /// counted.
-    fn count_zero_fill(&mut self, zero: Option<ZeroReason>, installed: bool) {
-        let counter = match zero {
-            Some(ZeroReason::GivenBack) => &mut self.given_back.zero_filled,
-            Some(ZeroReason::Hole) => &mut self.hole_zero_filled,
-            None => return,
-        };
-        *counter += u64::from(installed);
+    /// counted. `before_hand_over` is [`HandOverState::unfinished`] from before the ioctl.
+    fn count_zero_fill(
+        &mut self,
+        zero: Option<ZeroReason>,
+        installed: bool,
+        before_hand_over: bool,
+    ) {
+        match zero.filter(|_| installed) {
+            Some(ZeroReason::GivenBack) => self.given_back.zero_filled += 1,
+            Some(ZeroReason::Hole) => {
+                self.hole_zero_filled += 1;
+                self.routing.holes_before_hand_over += u64::from(before_hand_over);
+            }
+            None => {}
+        }
     }
 
     /// Close a parked fault's trace interval at the retry that resolved it.
@@ -6161,6 +6192,7 @@ fn log_clone_finished(ctx: &VmContext<'_>, state: &mut VmState, reason: &str) {
         vm_id = %ctx.vm_id,
         fault_count = state.fault_count,
         hole_zero_filled = state.hole_zero_filled,
+        holes_before_hand_over = state.routing.holes_before_hand_over,
         elapsed_secs = format!("{:.1}", elapsed.as_secs_f64()),
         pages_per_sec = format!("{:.0}", rate),
         reason,
@@ -6500,6 +6532,7 @@ fn retry_parked_faults(ctx: &VmContext<'_>, uffd: &Uffd, state: &mut VmState) ->
         // the fault was parked. A fill that lands before that REMOVE's zap is dropped by
         // it. The granule stays in the set, so the page's next fault gets zeros again.
         let zero = zero_answer(ctx, &state.removed, parked.file_offset);
+        let before_hand_over = state.hand_over.unfinished();
         let fill = zero.map(|_| ctx.zero_fill(parked.write, state.zero_page_refused));
         match resolve_fault(
             uffd,
@@ -6513,7 +6546,8 @@ fn retry_parked_faults(ctx: &VmContext<'_>, uffd: &Uffd, state: &mut VmState) ->
             outcome @ (FaultOutcome::Resolved
             | FaultOutcome::AlreadyPresent
             | FaultOutcome::Unregistered) => {
-                resolved.push((page, zero, matches!(outcome, FaultOutcome::Resolved)))
+                let installed = matches!(outcome, FaultOutcome::Resolved);
+                resolved.push((page, zero, installed, before_hand_over))
             }
             FaultOutcome::VmGone => return Ok(false),
             FaultOutcome::Retry => {
@@ -6537,11 +6571,11 @@ fn retry_parked_faults(ctx: &VmContext<'_>, uffd: &Uffd, state: &mut VmState) ->
             }
         }
     }
-    for (page, zero, filled) in resolved {
+    for (page, zero, installed, before_hand_over) in resolved {
         let Some(parked) = state.parked_faults.by_page.remove(&page) else {
             continue;
         };
-        state.count_zero_fill(zero, filled);
+        state.count_zero_fill(zero, installed, before_hand_over);
         // Logged for every fault that does resolve, so a deadline that fires has a healthy
         // distribution to be compared with.
         debug!(
@@ -6832,6 +6866,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                     // a hole in the memory file reads as zeros. Either way the fault is
                     // answered with zeros and the snapshot is not read.
                     let zero = zero_answer(ctx, &state.removed, offset_in_file);
+                    let before_hand_over = state.hand_over.unfinished();
 
                     // Record demand, never replay: the set converges on what the guest
                     // actually requested rather than recursively recording its prediction.
@@ -6924,6 +6959,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                             write,
                             trace_t0,
                             answer,
+                            before_hand_over,
                             generation: ctx.gate.generation(),
                         };
                         if workers.submit(job) {
@@ -6948,7 +6984,8 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                                 let t1 = t.now_ns();
                                 t.record(offset_in_file as u64, trace_t0, t1);
                             }
-                            state.count_zero_fill(zero, matches!(outcome, FaultOutcome::Resolved));
+                            let installed = matches!(outcome, FaultOutcome::Resolved);
+                            state.count_zero_fill(zero, installed, before_hand_over);
                             // The vCPU is awake and its trace interval is closed. The rest
                             // of its granule is speculation and costs that fault nothing.
                             //
@@ -13297,6 +13334,9 @@ mod tests {
             "the exit line is logged before the workers are joined"
         );
         assert!(log[..exit].contains("hole_zero_filled = state.hole_zero_filled,"));
+        assert!(
+            log[..exit].contains("holes_before_hand_over = state.routing.holes_before_hand_over,")
+        );
         // The counters are read after the drop, which waits for the lane's jobs in a worker.
         let retire_fn = &source[source.find(concat!("fn re", "tire(self)")).unwrap()..];
         let retire_fn = &retire_fn[..retire_fn.find("\n    }\n").unwrap()];
@@ -13345,6 +13385,7 @@ mod tests {
             write: false,
             trace_t0: 0,
             answer: WorkerAnswer::Snapshot,
+            before_hand_over: false,
             generation,
         }
     }
@@ -13499,6 +13540,7 @@ mod tests {
             write: false,
             trace_t0: 0,
             answer: WorkerAnswer::Snapshot,
+            before_hand_over: false,
             generation: ctx.gate.generation(),
         };
         assert!(workers.submit(job(2)));
@@ -16753,6 +16795,66 @@ mod tests {
             match vcpu.finish_within(Duration::from_millis(50)) {
                 Ok(_) => panic!("the thread woke by itself, so this test would show nothing"),
                 Err(vcpu) => vcpu,
+            }
+        }
+
+        /// The VMM can touch a page of the hole before the hand-over has taken it. The server
+        /// answers that fault like one on a short hole, and the exit line counts it apart, so
+        /// that a fault on a long hole after the hand-over still shows. On the handler and on a
+        /// fault worker.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_fault_on_the_hole_is_counted_by_whether_the_hand_over_had_ended() {
+            for on_worker in [false, true] {
+                let (clone, uffd) = clone_with_a_long_hole();
+                let (base, mem_size, mappings) = (clone.base, clone.mem_size, clone.mappings);
+                let source = Arc::new(clone.source);
+                let gate = Arc::new(ReplayGate::default());
+                let ctx = VmContext {
+                    vm_id: "counted",
+                    mappings: &mappings,
+                    source: &source,
+                    page_size: PAGE,
+                    page_mask: !(PAGE - 1),
+                    mem_size,
+                    gate: &gate,
+                };
+                let mut state = waiting();
+                if on_worker {
+                    state.fault_workers = FaultWorkers::start(&uffd, &source, &ctx, None);
+                    assert!(state.fault_workers.is_some());
+                }
+                let touch = |state: &mut VmState, page: usize| {
+                    let vcpu = FaultingReader::spawn(base + page * PAGE);
+                    while !vcpu.thread.is_finished() {
+                        drain_events(&uffd, &ctx, state).expect("serving");
+                    }
+                    assert_eq!(vcpu.finish("the fault was served").0, 0);
+                };
+
+                touch(&mut state, HOLE.start);
+                let (hand_over, release) = HandOver::held();
+                state.hand_over = HandOverState::Started(hand_over);
+                touch(&mut state, HOLE.start + 1);
+                drop(release);
+                while state.hand_over.running() {
+                    std::thread::yield_now();
+                }
+                // The hand-over has ended and took nothing.
+                touch(&mut state, HOLE.start + 2);
+
+                let retired = state.retire_fault_workers();
+                assert_eq!(
+                    retired.map_or(0, |workers| workers.answered),
+                    3 * u64::from(on_worker)
+                );
+                assert_eq!(
+                    (state.hole_zero_filled, state.routing.holes_before_hand_over),
+                    (3, 2),
+                    "all, before the hand-over had ended; on a worker: {on_worker}"
+                );
+                drop(state);
+                // SAFETY: this test's own mapping, with no thread left that uses it.
+                unsafe { libc::munmap(base as *mut libc::c_void, mem_size) };
             }
         }
 

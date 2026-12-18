@@ -6059,14 +6059,21 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
     combine_with_cleanup(verdict, cleanup_errors)
 }
 
-/// `hole_zero_filled` from the memory server's exit line for the clone `vm_id`: the faults on
-/// holes of the memory file that it answered with zeros. `None` when no exit line for that
-/// clone carries the field.
-fn hole_zero_fills_for(log: &str, vm_id: &str) -> Option<u64> {
+/// `hole_zero_filled` and `holes_before_hand_over` from the memory server's exit line for the
+/// clone `vm_id`: the faults on holes of the memory file that it answered with zeros, and those
+/// of them it met before the kernel had all the long holes. `None` when no exit line for that
+/// clone carries both.
+fn hole_zero_fills_for(log: &str, vm_id: &str) -> Option<(u64, u64)> {
     log.lines()
         .filter(|line| line.contains("VM exited"))
         .filter(|line| field(line, "vm_id=").as_deref() == Some(vm_id))
-        .find_map(|line| field(line, "hole_zero_filled=")?.parse().ok())
+        .find_map(|line| {
+            let count = |name: &str| field(line, name)?.parse().ok();
+            Some((
+                count("hole_zero_filled=")?,
+                count("holes_before_hand_over=")?,
+            ))
+        })
 }
 
 /// The sha256 of each of `paths` inside the guest of the VM `pid`, in order.
@@ -6146,7 +6153,11 @@ fn data_pages(path: &std::path::Path, count: usize) -> Result<Vec<u64>> {
 /// asked for.
 ///
 /// For each clone the server says how much it gave away, which is what the long holes of
-/// memory.bin add up to, and it answers no more faults on holes than the short ones have pages.
+/// memory.bin add up to, and from then on it answers no more faults on holes than the short ones
+/// have pages. It gives them away beside the clone's faults, so a page of a long hole that the
+/// VMM or the guest touches first is a fault it answers. The first clone reads part of the zero
+/// file with that thread held, so it has such faults every time. The second is not held.
+///
 /// Each clone takes fewer faults in all than the zero file has pages: with its pages stored as
 /// data, or served one by one, reading it would take that many.
 ///
@@ -6159,10 +6170,16 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
     const RANDOM_FILE: &str = "/dev/shm/fcvm-holes-random";
     const ZERO_BYTES: u64 = 256 << 20;
     const RANDOM_BYTES: u64 = 16 << 20;
+    // What the first clone reads of the zero file while its hand-over is held: more pages than
+    // the short holes have, and few enough that the clone stays under the zero file's pages.
+    const HELD_BYTES: u64 = 64 << 20;
+    const HANDED_OVER: &str = "handed the clone's free memory to the kernel";
     // SAFETY: sysconf has no preconditions.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .context("reading the host page size")?;
     let (source_name, clone_name, snapshot_name, _) = common::unique_names("holes");
+    let hold_dir = tempfile::tempdir().context("creating the directory of the hold's file")?;
+    let release = hold_dir.path().join("release");
     let snapshot_path = fcvm::paths::snapshot_dir().join(&snapshot_name);
     let mut source: Option<(tokio::process::Child, u32)> = None;
     let mut serve: Option<(tokio::process::Child, u32)> = None;
@@ -6231,20 +6248,23 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             short_holes / page
         );
         // The most a clone may ask the server for: fewer faults in all than the zero file has
-        // pages, and no more on holes than the short ones have.
+        // pages, and once the long holes are given away, no more on holes than the short ones
+        // have.
         let zero_pages = ZERO_BYTES / page;
         let checks = |log: &str, vm: &str, faults: u64| -> Vec<String> {
             let mut wrong = Vec::new();
             let handed = log
                 .lines()
-                .filter(|line| line.contains("handed the clone's free memory to the kernel"))
+                .filter(|line| line.contains(HANDED_OVER))
                 .find(|line| field(line, "vm_id=").as_deref() == Some(vm));
             let mib = handed.and_then(|line| field(line, " mib=")?.parse().ok());
             let refused = handed.and_then(|line| field(line, "refused=")?.parse().ok());
-            let on_holes = hole_zero_fills_for(log, vm);
+            let (on_holes, before) = hole_zero_fills_for(log, vm).unzip();
+            let after = on_holes.zip(before).map(|(all, before)| all - before);
             println!(
                 "  {vm}: {mib:?} MiB given to the kernel ({refused:?} holes refused), {faults} \
-                 faults, {on_holes:?} of them on holes; the zero file is {zero_pages} pages"
+                 faults, {on_holes:?} of them on holes, {before:?} of these before the kernel \
+                 had them; the zero file is {zero_pages} pages"
             );
             if mib != Some(long_holes >> 20) || refused != Some(0u64) {
                 wrong.push(format!(
@@ -6253,10 +6273,10 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
                     long_holes >> 20
                 ));
             }
-            if on_holes.is_none_or(|pages| pages > short_holes / page) {
+            if after.is_none_or(|pages| pages > short_holes / page) {
                 wrong.push(format!(
-                    "the server answered {on_holes:?} faults of {vm} on holes, and the holes it \
-                     keeps have {} pages",
+                    "the server answered {after:?} faults of {vm} on holes after it had given \
+                     the long ones away, and the holes it keeps have {} pages",
                     short_holes / page
                 ));
             }
@@ -6278,10 +6298,14 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             "--uffd-prefetch-record-window",
             "3600",
         ];
-        let (child, serve_pid, serve_log) =
-            common::spawn_fcvm_with_log_path(&serve_args, "uffd-serve-holes")
-                .await
-                .context("spawning the memory server")?;
+        // The first clone's hand-over waits until that clone has read `HELD_BYTES`.
+        let hold = format!("uffd.pre_hand_over:block_until_file:{}", release.display());
+        let (child, serve_pid, serve_log) = common::spawn_fcvm_with_env_and_log_path(
+            &serve_args,
+            &[("FCVM_FAILPOINT", hold.as_str())],
+        )
+        .await
+        .context("spawning the memory server")?;
         serve = Some((child, serve_pid));
         common::poll_serve_ready(&snapshot_name, serve_pid, 60).await?;
         // The server maps the holes of memory.bin once it has bound its socket, and serves
@@ -6315,6 +6339,19 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         common::poll_health_by_pid(clone_pid, 150)
             .await
             .context("the copy-mode clone never became healthy")?;
+        common::exec_in_vm(
+            clone_pid,
+            &[&format!(
+                "/usr/bin/head -c {HELD_BYTES} {ZERO_FILE} > /dev/null"
+            )],
+        )
+        .await
+        .context("reading the zero file while the hand-over is held")?;
+        std::fs::write(&release, b"").context("letting the hand-over go on")?;
+        serve_log_until(&serve_log, 60, "the hand-over", |log| {
+            log.contains(HANDED_OVER)
+        })
+        .await?;
 
         let clone_sums = guest_sha256s(clone_pid, &[ZERO_FILE, RANDOM_FILE]).await?;
         for ((path, want), got) in [ZERO_FILE, RANDOM_FILE]
@@ -6340,6 +6377,14 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         .await?;
         let (first_vm, faults) = faults_by_vm(&log)[0].clone();
         wrong.extend(checks(&log, &first_vm, faults));
+        let before = hole_zero_fills_for(&log, &first_vm).map(|(_, before)| before);
+        if before.is_none_or(|pages| pages <= short_holes / page) {
+            wrong.push(format!(
+                "{first_vm} read {} pages of zeros while its long holes were still the \
+                 server's, which counted {before:?} faults on holes before the kernel had them",
+                HELD_BYTES / page
+            ));
+        }
 
         // Once the first clone's faults are merged into the working set, a second clone replays
         // them beside the memory that was given to the kernel.
@@ -6412,8 +6457,12 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         ))),
     };
 
-    // The clones first, then the server they depend on, then the source.
+    // The clones first, then the server they depend on, then the source. A clone's end waits for
+    // its hand-over, so one that a failure above left held is let go before.
     let mut cleanup_errors = Vec::new();
+    if let Err(error) = std::fs::write(&release, b"") {
+        cleanup_errors.push(format!("letting the hand-over go on: {error}"));
+    }
     for (role, process) in [
         ("replaying clone", replay.take()),
         ("copy-mode clone", clone.take()),

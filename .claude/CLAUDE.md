@@ -4097,7 +4097,8 @@ separately.
   write set named, given private zeros, `hole_map_at_start` says
   whether the hole map was published when replay started (before it is, a recorded hole
   is replayed from the file), and the faults on holes are `hole_zero_filled` on the `VM
-  exited` line. In minor mode on shmem the backing memfd
+  exited` line, `holes_before_hand_over` those of them answered while the long holes were still
+  being given to the kernel. In minor mode on shmem the backing memfd
   leaves the snapshot's all-zero pages unwritten (a hugetlb backing is written in full), and
   each stays a hole until a clone touches it, which fills it in the memfd with no fault
   reaching the server. `UFFDIO_CONTINUE` refuses a hole, and a refusal would give up the rest
