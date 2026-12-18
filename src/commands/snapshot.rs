@@ -1878,23 +1878,9 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         validate_snapshot_name(parent).context("invalid parent snapshot name in VM state")?;
         let dir = paths::snapshot_dir().join(parent);
         refuse_a_clone_of_a_separate_serve(vm_state.config.serve_pid, parent)?;
-        // Whether the VM's memory file can be completed from the parent's is the VMM's answer,
-        // which changes nothing: asked here, a VM whose memory maps a file is left running.
-        if matches!(
-            vm_state.config.hypervisor,
-            crate::hypervisor::Backend::Firecracker
-        ) {
-            let client = crate::firecracker::FirecrackerClient::new(
-                vm_state.vm_runtime_dir().join("firecracker.sock"),
-            )?;
-            super::common::ensure_parent_can_be_consumed(
-                &client,
-                &dir,
-                vm_state.confinement.is_some(),
-                u64::from(vm_state.config.memory_mib) << 20,
-            )
-            .await?;
-        }
+        // Asked here, a VM whose memory file cannot be completed from the parent's is left
+        // running.
+        ensure_vm_parent_can_be_consumed(&vm_state, &dir).await?;
         ensure_sole_reader(pid, &dir).await?;
         consumed_parent = Some((parent.to_string(), dir));
     }
@@ -2636,6 +2622,28 @@ fn refuse_a_clone_of_a_separate_serve(serve_pid: Option<u32>, parent: &str) -> R
             super::common::CONSUMABLE_RESTORE
         ),
     }
+}
+
+/// Whether the memory file of the VM can be completed from its parent's in `dir`, asked of its
+/// Firecracker, which changes nothing (#2722). A VM of another backend is not asked here: its
+/// create decides as before.
+async fn ensure_vm_parent_can_be_consumed(vm_state: &VmState, dir: &Path) -> Result<()> {
+    if !matches!(
+        vm_state.config.hypervisor,
+        crate::hypervisor::Backend::Firecracker
+    ) {
+        return Ok(());
+    }
+    let client = crate::firecracker::FirecrackerClient::new(
+        vm_state.vm_runtime_dir().join("firecracker.sock"),
+    )?;
+    super::common::ensure_parent_can_be_consumed(
+        &client,
+        dir,
+        vm_state.confinement.is_some(),
+        u64::from(vm_state.config.memory_mib) << 20,
+    )
+    .await
 }
 
 /// Whether [`sole_reader`] would have its proof now. The answer waits for whoever holds the
@@ -10255,7 +10263,7 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("cmd_snapshot_create_and_stop has no `{needle}`"))
         };
-        assert!(at("ensure_parent_can_be_consumed(") < at("StopOnDrop {"));
+        assert!(at("ensure_vm_parent_can_be_consumed(") < at("StopOnDrop {"));
     }
 
     /// A warm GPU snapshot that was published while the source did not get its GPUs
