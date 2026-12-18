@@ -7,7 +7,8 @@
 //!
 //! A page of a run is answered only with the bytes that arrived for it. A vCPU that touches it
 //! before then sleeps, and the sender is asked for the page. A page outside the runs is zeros,
-//! and so is one that the guest's balloon gave back. If the memory cannot arrive whole, the VM
+//! and so is one that the guest's balloon gave back. The kernel answers those by itself where
+//! they are many in a row (`super::handover`), and it answers every page once all have arrived. If the memory cannot arrive whole, the VM
 //! is killed, because a VM that sleeps on a page for good is no better than a dead one: the
 //! reason goes where `snapshot run` finds it (`super::failure`).
 
@@ -29,7 +30,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use userfaultfd::{Error, Event, EventBuffer, Uffd};
 
-use super::prefetch::errno_of;
+use super::handover::{self, HandOver, Holes};
+use super::holes::HoleMap;
+use super::prefetch::{errno_of, Region};
 use super::server::{
     handshake, kill_unpinned_peer, register_peer_pidfd, GuestRegionUffdMapping, PeerVmm,
     HANDSHAKE_TIMEOUT, MAX_UNIX_SOCKET_PATH_LEN, PRIVATE_SOCKET_NAME,
@@ -126,6 +129,8 @@ struct Memory {
     uffd: Uffd,
     regions: Vec<GuestRegionUffdMapping>,
     runs: MemoryRuns,
+    /// The long stretches outside the runs, which the kernel answers.
+    holes: Arc<Holes>,
     limits: Limits,
     /// Pages that a frame brought: a second one that names the page is refused.
     claimed: Bits,
@@ -167,11 +172,13 @@ impl Memory {
         limits: Limits,
     ) -> Self {
         let pages = runs.image_len() / PAGE;
+        let holes = Arc::new(holes_between(&runs, &regions));
         let left = runs.data_len() / PAGE;
         Self {
             uffd,
             regions,
             runs,
+            holes,
             limits,
             claimed: Bits::new(pages),
             done: Bits::new(pages),
@@ -275,7 +282,20 @@ impl Memory {
             "every page of the VM's memory has arrived"
         );
         self.complete.store(true, SeqCst);
+        self.hand_over_all();
         self.say_done()
+    }
+
+    /// Every page is in the guest, or is zeros: the kernel needs this server no more.
+    fn hand_over_all(&self) {
+        for region in &self.regions {
+            let handed =
+                handover::unregister(&self.uffd, region.base_host_virt_addr as usize, region.size);
+            if let Err(errno) = handed {
+                // The region's faults are answered here as before.
+                warn!(target: "uffd", ?errno, "a region of the VM's memory stays with this server");
+            }
+        }
     }
 
     /// Say `done`, once. Before the control connection is there, its thread says it.
@@ -574,6 +594,16 @@ impl Memory {
                     Ok(Answer::Given)
                 }
                 Some(libc::EAGAIN) => Ok(Answer::Again),
+                // The kernel has the page. The vCPU can be one that the call which gave it the
+                // page left asleep (`handover::unregister`).
+                Some(libc::ENOENT)
+                    if self.complete.load(SeqCst) || self.holes.run_at(offset as usize, 1).0 =>
+                {
+                    self.uffd
+                        .wake(address as *mut _, PAGE as usize)
+                        .context("waking a vCPU")?;
+                    Ok(Answer::Given)
+                }
                 _ => Err(error).with_context(|| format!("zeros for the page at {offset}")),
             },
         }
@@ -604,6 +634,19 @@ impl Memory {
         );
         Ok(())
     }
+}
+
+/// The long stretches of the image that no run covers, in the VMM's memory.
+fn holes_between(runs: &MemoryRuns, regions: &[GuestRegionUffdMapping]) -> Holes {
+    let mut map = HoleMap::new(runs.image_len() as usize);
+    let mut end = 0;
+    for (start, len) in runs.runs().iter().copied().chain([(runs.image_len(), 0)]) {
+        map.insert(end as usize, (start - end) as usize);
+        end = start + len;
+    }
+    let regions: Vec<Region> = regions.iter().map(GuestRegionUffdMapping::region).collect();
+    let (min, max) = handover::limits();
+    Holes::of(&map, &regions, min, max)
 }
 
 /// Write a line to the sender. One that is gone is not an error here: the thread that reads
@@ -718,6 +761,8 @@ struct Serving {
     failures: mpsc::UnboundedReceiver<anyhow::Error>,
     failed: mpsc::UnboundedSender<anyhow::Error>,
     faults: JoinHandle<()>,
+    /// Gives the kernel what no run covers. None if its thread did not start.
+    hand_over: Option<HandOver>,
     /// Closes when it is dropped, which ends the thread that answers faults.
     stop_faults: UnixStream,
     connections: Vec<(UnixStream, JoinHandle<()>)>,
@@ -729,6 +774,11 @@ impl Serving {
         let socket = SenderSocket::listen(from, owners)?;
         let (failed, failures) = mpsc::unbounded_channel();
         let (stop_faults, stop) = UnixStream::pair().context("making a socket pair")?;
+        let hand_over = HandOver::start(&memory.uffd, Arc::clone(&memory.holes), "arriving")
+            .inspect_err(|error| {
+                warn!(target: "uffd", error = %format!("{error:#}"), "free memory stays with this server");
+            })
+            .ok();
         let (serving, report) = (Arc::clone(&memory), failed.clone());
         let faults = std::thread::Builder::new()
             .name("fcvm-mem-fault".into())
@@ -744,9 +794,15 @@ impl Serving {
             failures,
             failed,
             faults,
+            hand_over,
             stop_faults,
             connections: Vec::new(),
         })
+    }
+
+    /// Whether the free memory is still on its way to the kernel ([`HandOver::is_finished`]).
+    fn handing_over(&self) -> bool {
+        self.hand_over.as_ref().is_some_and(|it| !it.is_finished())
     }
 
     /// Serve until `gone`, which is Ok, or until the memory cannot arrive any more.
@@ -758,8 +814,9 @@ impl Serving {
                 biased;
                 () = &mut gone => return Ok(()),
                 Some(error) = self.failures.recv() => return Err(error),
+                () = tokio::time::sleep(Duration::from_millis(1)), if self.handing_over() => {}
                 connection = self.socket.listener.accept(),
-                    if !self.memory.said_done.load(SeqCst) =>
+                    if !self.memory.said_done.load(SeqCst) && !self.handing_over() =>
                 {
                     let (stream, _) = connection.context("accepting the sender's connection")?;
                     self.connect(stream)?;
@@ -974,6 +1031,19 @@ mod tests {
 
     impl Vm {
         fn start(limits: Limits) -> Self {
+            let (base, memory, dir) = Self::memory(limits);
+            let from = dir.path().join("sender.sock");
+            Self {
+                base,
+                serving: Serving::start(memory, &from, dir.path()).unwrap(),
+                from,
+                _dir: dir,
+                done: Arc::default(),
+            }
+        }
+
+        /// The memory alone, with nothing that serves it.
+        fn memory(limits: Limits) -> (usize, Memory, tempfile::TempDir) {
             // SAFETY: a fresh anonymous mapping. It stays for the life of the process, because
             // a thread may still wait for a page of it.
             let base = unsafe {
@@ -1009,15 +1079,7 @@ mod tests {
             std::fs::write(&list, list_of((PAGES * P) as u64, RUNS)).unwrap();
             let runs = MemoryRuns::read(&list).unwrap();
             let regions = vec![region(0, half), region(half, 0)];
-            let from = dir.path().join("sender.sock");
-            let memory = Memory::new(uffd, regions, runs, limits);
-            Self {
-                base,
-                serving: Serving::start(memory, &from, dir.path()).unwrap(),
-                from,
-                _dir: dir,
-                done: Arc::default(),
-            }
+            (base, Memory::new(uffd, regions, runs, limits), dir)
         }
 
         fn at(&self, offset: usize) -> usize {
@@ -1156,6 +1218,99 @@ mod tests {
         .unwrap();
         vm.serving.stop().await;
         assert!(!vm.from.exists(), "the socket was left behind");
+    }
+
+    /// Once every page has arrived the kernel answers the VM, a page that was given back
+    /// included, and a thread that the change left asleep is woken when its fault is read.
+    #[test]
+    fn the_kernel_has_the_memory_once_all_of_it_has_arrived() {
+        let (base, memory, _dir) = Vm::memory(QUICK);
+        // The image's page 8, which is data, and its page 9, which is zeros.
+        let (data, zeros) = (base as *mut libc::c_void, (base + P) as *mut libc::c_void);
+        // A thread that sleeps on a page which left the userfaultfd without a wake, which is
+        // what `handover::unregister` can leave behind.
+        let (tell, told) = std::sync::mpsc::channel();
+        let address = zeros as usize;
+        std::thread::spawn(move || {
+            // SAFETY: a page of the mapping, which stays for the life of the process.
+            let byte = unsafe { std::ptr::read_volatile(address as *const u8) };
+            let _ = tell.send(byte);
+        });
+        let mut ready = libc::pollfd {
+            fd: memory.uffd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd that outlives the call.
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 5000) }, 1);
+        // SAFETY: fresh memory over one page of the mapping.
+        let over = unsafe {
+            libc::mmap(
+                zeros,
+                P,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(over, zeros);
+        let early = told.recv_timeout(Duration::from_millis(50));
+        assert!(
+            early.is_err(),
+            "the thread woke by itself: this shows nothing"
+        );
+
+        for (start, len) in RUNS {
+            let bytes = image(*start as usize, *len as usize);
+            memory.put(*start, &bytes).unwrap();
+        }
+        assert!(memory.complete.load(SeqCst));
+        let mut faults = Vec::new();
+        memory
+            .read_events(&mut EventBuffer::new(8), &mut faults)
+            .unwrap();
+        for fault in &faults {
+            assert!(matches!(memory.answer(*fault).unwrap(), Answer::Given));
+        }
+        let read = told.recv_timeout(Duration::from_secs(5));
+        memory.uffd.wake(zeros, P).unwrap();
+        assert_eq!(read, Ok(0), "the thread is still asleep");
+
+        // SAFETY: a page of the mapping. No thread serves it, so the calls end only if the
+        // kernel needs nobody for them.
+        unsafe {
+            assert_eq!(libc::madvise(data, P, libc::MADV_DONTNEED), 0);
+            assert_eq!(std::ptr::read_volatile(data.cast::<u8>()), 0);
+        }
+        assert!(memory.uffd.read_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn long_stretches_outside_the_runs_go_to_the_kernel() {
+        let megabytes = |count: u64| count << 20;
+        let list = tempfile::NamedTempFile::new().unwrap();
+        // Holes of 3 MiB, 8 pages and, up to the end, 7 MiB.
+        let (first, second) = (megabytes(3), megabytes(3) + 9 * PAGE);
+        let end = megabytes(5);
+        let data = [(first, PAGE), (second, end - second)];
+        std::fs::write(list.path(), list_of(megabytes(12), &data)).unwrap();
+        let runs = MemoryRuns::read(list.path()).unwrap();
+        let region = GuestRegionUffdMapping {
+            base_host_virt_addr: 0x4000_0000,
+            size: megabytes(12) as usize,
+            offset: 0,
+            page_size: P,
+        };
+        let holes = holes_between(&runs, &[region]);
+        for (at, want) in [
+            (0, (true, first)),
+            (first, (false, end - first)),
+            (end, (true, megabytes(7))),
+        ] {
+            let (handed, len) = holes.run_at(at as usize, megabytes(12) as usize);
+            assert_eq!((handed, len as u64), want, "{at}");
+        }
     }
 
     /// However a sender ends before the last byte is in the guest, the server says why, and a

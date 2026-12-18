@@ -4746,6 +4746,33 @@ fn host_jobs_upload_the_vmm_logs_teardown_keeps() {
     }
 }
 
+/// The root lanes run the tests as root and upload their logs as the runner's user. A file
+/// that the `tempfile` crate makes is for its owner alone, so one such log failed the upload,
+/// and with it three lanes in which every test had passed (run 50280210161). A test makes its
+/// log with `TestLogger`.
+#[test]
+fn test_logs_are_not_private_temporary_files() {
+    let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut read = 0;
+    for entry in std::fs::read_dir(tests).expect("list tests/") {
+        let path = entry.expect("read tests/").path();
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        read += 1;
+        let source = std::fs::read_to_string(&path).expect("read a test");
+        for (at, _) in source.match_indices("tempfile_in(") {
+            let argument = source[at..].split(')').next().unwrap_or_default();
+            assert!(
+                !argument.contains("TEST_LOG_DIR") && !argument.contains("fcvm-test-logs"),
+                "{} makes a log that only its owner reads: {argument})",
+                path.display()
+            );
+        }
+    }
+    assert!(read > 50, "read only {read} files of {tests}");
+}
+
 /// The RustSec database changes without a commit here, so Lint alone notices a new
 /// advisory only when some later change runs it, and then fails that change. The
 /// scheduled workflow runs the same two checks Lint runs, every day.

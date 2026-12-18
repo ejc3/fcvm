@@ -2056,7 +2056,8 @@ piece of its disks was used, as it refuses one whose disks are arriving.
 `snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
 --memory-from SOCK`, and the process that has the memory, the sender, sends it to SOCK while the
 VM runs. It goes straight into the guest, so the image is never a file on this host. The server is
-`src/uffd/arriving.rs`.
+`src/uffd/arriving.rs`. Stretches of the image without data go to the kernel at the start
+(`src/uffd/handover.rs`), and all of guest memory does when the last page has arrived.
 
 `memory.runs` is little-endian: the bytes `FCVMRUN1`, the image's length as a 64-bit number, then
 the offset and the length of each run of data. Runs are whole pages of 4,096 bytes, in order, and
@@ -3942,6 +3943,18 @@ still load):
   it on 4 KiB pages, 1.7 to 11.0 s with huge pages. On a host whose page cache was full (2
   of 235 GiB free in 2 MiB blocks) it was 339 s, 158 s after dropping the cache, and 3.2 s
   after that with `defrag` set to `madvise` as well.
+- **`podman prepare --prefault-memory`** (off by default): Firecracker allocates all guest
+  memory (`MADV_POPULATE_WRITE`) and enters it in the stage-2 tables
+  (`KVM_PRE_FAULT_MEMORY`, x86_64, Linux 6.11) with one thread per vCPU after the vCPUs are
+  configured and before they run. The allocation comes first: the KVM call acts as a read
+  fault and would map the shared zero page. It needs no host setting, so it is for a host whose
+  settings are not the caller's. The same 96 GiB guest on a host with a full page cache, three
+  runs each: 425, 465 and 450 s to its first program without the flag, 97, 111 and 100 s with
+  it. The pages are still 4 KiB there. On a host that is itself a VM the guest's first writes
+  stay slower than with 2 MiB pages although KVM takes no fault for them any more (25 million
+  page faults became 18,768). `InstanceStart` answers when the memory is there, so its request
+  gets 15 minutes. The flag is on the launch config only, never in the snapshot key, and a
+  Firecracker without `prefault` in its version is refused.
 - **Snapshot space before the boot** (#968): a `podman prepare` fails without
   its snapshot, and a cold `--gpu` run without its pre-start snapshot, so both
   check the snapshot filesystem before any VM process exists, with the

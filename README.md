@@ -222,6 +222,13 @@ sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
 echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
 ```
 
+`--prefault-memory` needs neither setting: the VMM allocates all of the VM's memory and maps
+it before the guest starts, with one thread per vCPU, whatever pages the host has. The VM then
+takes all of `--mem` from the start, and a small guest that touches little of its memory only
+gets slower. It needs a Firecracker whose `--version` has `prefault` in it, and a `prepare`
+that is given another one fails before the guest starts. A `prepare` that restores a cached
+pre-start snapshot ignores it.
+
 A `prepare` whose image import is already in the cache, from a `podman run` of the same
 image and VM shape, restores that pre-start snapshot instead of booting cold, then waits
 for healthy as a cold `prepare` does. `--health-check` is not part of that snapshot's
@@ -483,6 +490,8 @@ veth-host ←──veth pair──→ veth-ns
 ### Egress Proxy
 
 In rootless mode, outbound IPv4 TCP goes through a transparent egress proxy that multiplexes all connections over a single vsock. No configuration needed. In routed mode, all traffic goes native IPv6 — no proxy.
+
+fcvm dials at most 64 destinations at once, and further connections wait for their turn, so a guest that opens thousands in a second does not flood the network of a container that fcvm runs in. A dial that gets no answer for 250 ms goes on without its turn, and one that has waited 10 s goes on without waiting for one.
 
 ### Host Service Access
 
@@ -797,6 +806,12 @@ or on a host without cgroup2.
 | **Overlay** (default) | `--image-mode overlay` | Pre-built ext4 image, mounted as `additionalImageStore` |
 | **Btrfs** | `--image-mode btrfs` | Native btrfs subvolumes, reflink-copied per VM |
 | **Archive** | `--image-mode archive` | Docker tar archive, `podman load` at boot (slowest) |
+
+An image can also be given as a file, and then the host needs no podman. `docker-archive:FILE`
+is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 image of
+a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one image; the guest
+mounts it, as in overlay mode, and loads nothing. Its files must have the ids they have in the
+container, which they have when root or `podman unshare mkfs.ext4 -d` writes the image.
 
 Btrfs mode requires a btrfs kernel profile: `./fcvm setup --kernel-profile btrfs --build-kernels`
 

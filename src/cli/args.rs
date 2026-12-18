@@ -1621,6 +1621,15 @@ pub struct PrepareArgs {
     #[arg(long)]
     pub no_record_working_set: bool,
 
+    /// Allocate and map all of the VM's memory on the host before the VM starts, so the
+    /// guest does not wait for it page by page. Use it for a VM that writes most of its
+    /// memory, on a host whose free memory is not in large blocks. The VM then takes all of
+    /// `--mem` from the start. Needs a Firecracker whose version says `prefault`. No effect
+    /// on a prepare that restores a cached pre-start snapshot. Not part of the snapshot's
+    /// cache key.
+    #[arg(long)]
+    pub prefault_memory: bool,
+
     #[command(flatten)]
     pub run: RunArgs,
 }
@@ -1992,7 +2001,8 @@ pub struct RunArgs {
     pub image_mode: Option<ImageMode>,
 
     /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
-    /// one saved to a file, which needs no podman on the host
+    /// one saved to a file, or podman-store:FILE for an ext4 image of a podman store that holds
+    /// one image. The two files need no podman on the host
     pub image: String,
 
     /// Command and arguments to run in container (alternative to --cmd)

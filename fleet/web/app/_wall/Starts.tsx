@@ -534,45 +534,47 @@ export function Starts({
     <div className="starts-page" data-testid="starts-page">
       <header className="top-bar starts-topbar">
         <ModeSwitch current="starts" showStarts={showStarts} />
-        <div className="actions starts-header-controls">
-          <div className="starts-seg" role="group" aria-label="Starts demo mode" data-testid="starts-submodes">
+        {noStream ? null : (
+          <div className="actions starts-header-controls">
+            <div className="starts-seg" role="group" aria-label="Starts demo mode" data-testid="starts-submodes">
+              <button
+                type="button"
+                aria-pressed={hud.mode === "ping"}
+                onClick={() => onModeChange("ping")}
+                data-testid="starts-mode-ping"
+              >
+                Ping
+              </button>
+              <button
+                type="button"
+                aria-pressed={hud.mode === "remember"}
+                onClick={() => onModeChange("remember")}
+                data-testid="starts-mode-remember"
+              >
+                Remember
+              </button>
+              <button
+                type="button"
+                aria-pressed={hud.mode === "show"}
+                onClick={() => onModeChange("show")}
+                data-testid="starts-mode-show"
+              >
+                Show
+              </button>
+            </div>
             <button
               type="button"
-              aria-pressed={hud.mode === "ping"}
-              onClick={() => onModeChange("ping")}
-              data-testid="starts-mode-ping"
+              className="starts-btn starts-sound-btn"
+              aria-pressed={soundOn}
+              aria-label={soundOn ? "Mute sound" : "Enable split-flap sound"}
+              onClick={() => setSoundOn((prev) => !prev)}
+              data-testid="starts-sound"
             >
-              Ping
-            </button>
-            <button
-              type="button"
-              aria-pressed={hud.mode === "remember"}
-              onClick={() => onModeChange("remember")}
-              data-testid="starts-mode-remember"
-            >
-              Remember
-            </button>
-            <button
-              type="button"
-              aria-pressed={hud.mode === "show"}
-              onClick={() => onModeChange("show")}
-              data-testid="starts-mode-show"
-            >
-              Show
+              <VolumeIcon on={soundOn} />
+              <span className="starts-sound-label">{soundOn ? "Sound" : "Muted"}</span>
             </button>
           </div>
-          <button
-            type="button"
-            className="starts-btn starts-sound-btn"
-            aria-pressed={soundOn}
-            aria-label={soundOn ? "Mute sound" : "Enable split-flap sound"}
-            onClick={() => setSoundOn((prev) => !prev)}
-            data-testid="starts-sound"
-          >
-            <VolumeIcon on={soundOn} />
-            <span className="starts-sound-label">{soundOn ? "Sound" : "Muted"}</span>
-          </button>
-        </div>
+        )}
       </header>
 
       <main className="starts-main">
