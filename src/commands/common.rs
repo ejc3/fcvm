@@ -8918,15 +8918,18 @@ pub enum ParentMemory<'a> {
 ///
 /// `why_a_difference` is asked when nobody asked for a whole file: a reason to save the VM as a
 /// difference although a whole file can be written ([`why_a_difference_is_better`]).
+///
+/// `Err` carries the reason, or `None` where there is nothing to say (no parent, or a VM that
+/// tracks its writes and was not asked for a whole file).
 async fn whole_file_from_parent(
     client: &crate::firecracker::FirecrackerClient,
     parent: ParentMemory<'_>,
     confined: bool,
     memory_bytes: u64,
     why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, Option<String>> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused => return None,
+        ParentMemory::Unused => return Err(None),
         ParentMemory::DiffBase(dir) => (dir, false),
         ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
     };
@@ -8940,7 +8943,7 @@ async fn whole_file_from_parent(
     };
     let as_before = match facts.await {
         Err(error) => format!("its Firecracker did not say what it can do: {error:#}"),
-        Ok((_, facts)) if facts.tracks_dirty_pages && !asked => return None,
+        Ok((_, facts)) if facts.tracks_dirty_pages && !asked => return Err(None),
         Ok((false, _)) => "its Firecracker cannot do it".to_string(),
         Ok(_) if confined => "it is confined".to_string(),
         Ok((_, facts)) if facts.balloon => "it has a balloon".to_string(),
@@ -8948,9 +8951,9 @@ async fn whole_file_from_parent(
         Ok(_) if !fits => {
             "the parent has no memory file of its own with the VM's memory size".to_string()
         }
-        Ok(_) if asked => return Some(memory),
+        Ok(_) if asked => return Ok(memory),
         Ok(_) => match why_a_difference.await {
-            None => return Some(memory),
+            None => return Ok(memory),
             Some(reason) => reason.to_string(),
         },
     };
@@ -8959,7 +8962,41 @@ async fn whole_file_from_parent(
         reason = %as_before,
         "not completing the VM's memory file from its parent's; saving it as before"
     );
-    None
+    Err(Some(as_before))
+}
+
+/// What a `--consume-parent` refusal says after its reason: the one restore whose VM can be
+/// consumed.
+pub(crate) const CONSUMABLE_RESTORE: &str =
+    "only a VM restored through fcvm's own memory server in copy mode can be consumed \
+     (`FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy fcvm snapshot run --snapshot TAG`)";
+
+/// Refuses `--consume-parent` for a Firecracker VM whose memory file cannot be completed from
+/// its parent's `dir`, with the reason. It asks the VMM what it can do and changes nothing, so
+/// `snapshot create --stop` asks it before it arms the guard that stops the VM (#2722); the
+/// create asks again once it holds the parent's generation lock.
+pub(crate) async fn ensure_parent_can_be_consumed(
+    client: &crate::firecracker::FirecrackerClient,
+    dir: &Path,
+    confined: bool,
+    memory_bytes: u64,
+) -> Result<()> {
+    match whole_file_from_parent(
+        client,
+        ParentMemory::Consumed(dir),
+        confined,
+        memory_bytes,
+        std::future::ready(None),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(reason) => anyhow::bail!(
+            "--consume-parent: the VM's memory file cannot be completed from its parent's: {}; \
+             nothing was given back and the VM was not stopped. {CONSUMABLE_RESTORE}",
+            reason.as_deref().unwrap_or("no reason given")
+        ),
+    }
 }
 
 /// Why a VM that cannot say what it changed is better saved as a difference, or `None` for a
@@ -9154,20 +9191,24 @@ pub async fn create_snapshot_core(
             whole_bytes,
         )
     };
-    let whole_file_base = whole_file_from_parent(
+    let whole_file_base = match whole_file_from_parent(
         client,
         parent_memory,
         confined,
         memory_bytes,
         why_a_difference,
     )
-    .await;
+    .await
+    {
+        Ok(base) => Some(base),
+        Err(reason) if matches!(parent_memory, ParentMemory::Consumed(_)) => anyhow::bail!(
+            "--consume-parent: the VM's memory file cannot be completed from its parent's: {}; \
+             nothing was given back. {CONSUMABLE_RESTORE}",
+            reason.as_deref().unwrap_or("no reason given")
+        ),
+        Err(_) => None,
+    };
     let consumes_parent = matches!(parent_memory, ParentMemory::Consumed(_));
-    anyhow::ensure!(
-        whole_file_base.is_some() || !consumes_parent,
-        "--consume-parent: the VM's memory file cannot be completed from its parent's (the log \
-         says why); nothing was given back"
-    );
     if let Some(base) = &whole_file_base {
         info!(
             snapshot = %snapshot_config.name,
@@ -16026,13 +16067,53 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
             let from =
                 whole_file_from_parent(&client, parent, false, bytes, std::future::ready(reason))
-                    .await;
+                    .await
+                    .ok();
             let confined =
                 whole_file_from_parent(&client, parent, true, bytes, std::future::ready(reason))
-                    .await;
+                    .await
+                    .ok();
             server.abort();
             assert_eq!(from, whole.then(|| memory.clone()), "row {row}");
             assert_eq!(confined, None, "row {row}, confined");
+        }
+    }
+
+    /// `--consume-parent` of a VM whose memory maps a file (a restore from the file) is refused
+    /// with the reason and the restore that can be consumed, and one served by fcvm's memory
+    /// server in copy mode is not refused (#2722).
+    #[tokio::test]
+    async fn a_parent_that_cannot_be_consumed_is_refused_with_the_reason() {
+        const FILE: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/m","backend_type":"File"}}}"#;
+        const SERVED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/s","backend_type":"Uffd"}}}"#;
+        const NEW: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides.save-base"}"#;
+        const BYTES: u64 = 8192;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("memory.bin"), vec![1u8; BYTES as usize]).unwrap();
+        for (row, config) in [FILE, SERVED].into_iter().enumerate() {
+            let socket = dir.path().join(format!("api-{row}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let app = axum::Router::new()
+                .route("/version", axum::routing::get(|| async { NEW }))
+                .route(
+                    "/vm/config",
+                    axum::routing::get(move || async move { config }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
+            let asked = ensure_parent_can_be_consumed(&client, &parent, false, BYTES).await;
+            server.abort();
+            if config == FILE {
+                let error = format!("{:#}", asked.unwrap_err());
+                assert!(error.contains("its memory maps a file"), "{error}");
+                assert!(error.contains("FCVM_UFFD_MODE=copy"), "{error}");
+                assert!(!error.contains("the log says why"), "{error}");
+            } else {
+                asked.unwrap();
+            }
         }
     }
 

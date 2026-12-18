@@ -1877,6 +1877,23 @@ async fn cmd_snapshot_create_and_stop(args: SnapshotCreateArgs) -> Result<()> {
         )?;
         validate_snapshot_name(parent).context("invalid parent snapshot name in VM state")?;
         let dir = paths::snapshot_dir().join(parent);
+        // Whether the VM's memory file can be completed from the parent's is the VMM's answer,
+        // which changes nothing: asked here, a VM whose memory maps a file is left running.
+        if matches!(
+            vm_state.config.hypervisor,
+            crate::hypervisor::Backend::Firecracker
+        ) {
+            let client = crate::firecracker::FirecrackerClient::new(
+                vm_state.vm_runtime_dir().join("firecracker.sock"),
+            )?;
+            super::common::ensure_parent_can_be_consumed(
+                &client,
+                &dir,
+                vm_state.confinement.is_some(),
+                u64::from(vm_state.config.memory_mib) << 20,
+            )
+            .await?;
+        }
         ensure_sole_reader(pid, &dir).await?;
         consumed_parent = Some((parent.to_string(), dir));
     }
@@ -10175,6 +10192,24 @@ mod tests {
         assert!(asked.is_err(), "asked beside another create: {asked:?}");
         drop(other);
         ensure_sole_reader(pid, &parent).await.unwrap();
+    }
+
+    /// `--stop --consume-parent` asks whether the parent can be consumed before it arms the
+    /// guard that stops the VM, so a VM whose memory maps a file is refused and left running
+    /// (#2722).
+    #[test]
+    fn a_parent_that_cannot_be_consumed_is_refused_before_the_vm_is_stopped() {
+        let code = include_str!("snapshot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let body = &code[code.find("async fn cmd_snapshot_create_and_stop(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("cmd_snapshot_create_and_stop has no `{needle}`"))
+        };
+        assert!(at("ensure_parent_can_be_consumed(") < at("StopOnDrop {"));
     }
 
     /// A warm GPU snapshot that was published while the source did not get its GPUs
