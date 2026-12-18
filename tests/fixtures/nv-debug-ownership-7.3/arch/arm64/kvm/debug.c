@@ -1,5 +1,7 @@
 /*
- * Verbatim line range from Linux v7.3.8 arch/arm64/kvm/debug.c, which the arm64 nested guest kernel pins:
+ * Verbatim line range from Linux v7.3.9 arch/arm64/kvm/debug.c, which the arm64 nested guest kernel pins:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.9/arch/arm64/kvm/debug.c
+ * The excerpted lines are the same in Linux v7.3.8 arch/arm64/kvm/debug.c, which the host kernel pins:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/kvm/debug.c
  * Complete source SHA256: 5af843f9c4752c9a6e743baef626344a5557210474af32f6bd60d9f3dfaca500
  * Lines 129-242.

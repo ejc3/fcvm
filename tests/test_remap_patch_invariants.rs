@@ -332,8 +332,8 @@ fn kernel_versions(value: &toml::Value, path: &str, found: &mut Vec<(String, Str
 /// 6.18.60 passed 9 of 9, while host 6.18.60 with any guest from 6.19 wedged.
 /// So the arm64 nested host kernel moved to the 7.3 series first (7.3.3, then 7.3.6). The
 /// x86_64 guests stayed on the 6.18 longterm line until the hosts that run them were on
-/// 7.3. Every deployable guest profile and both host kernels pin 7.3.8 now, the newest
-/// stable release.
+/// 7.3. Every deployable guest profile pins 7.3.9 now, the newest stable release. Both host kernels
+/// pin 7.3.8, because a host release moves the runner images with it.
 ///
 /// A profile on the 6.18 line has a floor.
 ///
@@ -399,14 +399,14 @@ fn deployable_kernel_profiles_pin_a_supported_working_kernel() {
     }
 
     for (profile, release) in [
-        ("kernel_profiles.default.arm64", "7.3.8"),
-        ("kernel_profiles.default.amd64", "7.3.8"),
-        ("kernel_profiles.nested.arm64", "7.3.8"),
+        ("kernel_profiles.default.arm64", "7.3.9"),
+        ("kernel_profiles.default.amd64", "7.3.9"),
+        ("kernel_profiles.nested.arm64", "7.3.9"),
         ("kernel_profiles.nested.arm64.host_kernel", "7.3.8"),
-        ("kernel_profiles.nested.amd64", "7.3.8"),
+        ("kernel_profiles.nested.amd64", "7.3.9"),
         ("kernel_profiles.nested.amd64.host_kernel", "7.3.8"),
-        ("kernel_profiles.btrfs.arm64", "7.3.8"),
-        ("kernel_profiles.btrfs.amd64", "7.3.8"),
+        ("kernel_profiles.btrfs.arm64", "7.3.9"),
+        ("kernel_profiles.btrfs.amd64", "7.3.9"),
     ] {
         assert!(
             toml_section(&config, profile)

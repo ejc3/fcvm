@@ -1,5 +1,7 @@
 /*
- * Verbatim line ranges from Linux v7.3.8 arch/arm64/include/asm/kvm_emulate.h:
+ * Verbatim line ranges from Linux v7.3.9 arch/arm64/include/asm/kvm_emulate.h:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.9/arch/arm64/include/asm/kvm_emulate.h
+ * The excerpted lines are the same in Linux v7.3.8 arch/arm64/include/asm/kvm_emulate.h, which the host kernel pins:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/include/asm/kvm_emulate.h
  * Complete source SHA256: 92f7093348c599dee6b7901c24b6685fd6ff9d2caaf447f397b73477cf1c8944
  * Lines 334-337, 412-421, 439-447, 454-463, 499-521, each range separated by one blank line.
