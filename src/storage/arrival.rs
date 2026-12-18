@@ -5,6 +5,7 @@
 //! device waits for the pieces a request touches, so a VM can start on such a disk. The process
 //! that fills it checks each piece before it stores [`PRESENT`]. It never removes the table: by
 //! then the path can be another file's. A table in which every piece is present means nothing.
+//! The table may also be a link to one that lies in memory, where no store waits for the disk.
 //! What fcvm does with the file until then:
 //!
 //! - a clone takes the file and its table (a copy would lack what arrives later);
@@ -42,7 +43,11 @@ pub fn is_incomplete(path: &Path) -> Result<bool> {
     let table = table_of(path);
     let words = match std::fs::read(&table) {
         Ok(words) => words,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // A link whose table is gone, as one in memory is after a restart, says that the file was
+        // arriving, and not that it is whole.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::fs::symlink_metadata(&table).is_ok())
+        }
         Err(error) => return Err(error).with_context(|| format!("reading {}", table.display())),
     };
     Ok(words
@@ -195,6 +200,32 @@ mod tests {
             assert_eq!(is_incomplete(&disk).unwrap(), incomplete, "{states:?}");
             assert_eq!(ensure_whole(&disk, "copy it").is_err(), incomplete);
         }
+    }
+
+    /// The process that fills a disk may keep the table in memory, with a link to it beside the
+    /// disk, since a store to a page that is being written out waits for the disk.
+    #[test]
+    fn a_file_whose_table_is_behind_a_link_is_whole_only_while_the_table_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, moved) = (dir.path().join("disk.raw"), dir.path().join("moved.raw"));
+        let table = dir.path().join("in-memory");
+        let write = |state: u32| {
+            std::fs::write(&table, [4u32 << 20, state].map(u32::to_ne_bytes).concat()).unwrap();
+        };
+        std::fs::write(&disk, "disk").unwrap();
+        write(0);
+        std::os::unix::fs::symlink(&table, table_of(&disk)).unwrap();
+        take(&disk, &moved, |a, b| std::fs::rename(a, b)).unwrap();
+        assert!(is_incomplete(&moved).unwrap());
+        write(PRESENT);
+        assert!(is_whole(&moved).unwrap());
+        std::fs::remove_file(&table).unwrap();
+        assert!(
+            is_incomplete(&moved).unwrap(),
+            "nobody can say what arrived"
+        );
+        assert!(discard_incomplete(&moved).unwrap());
+        assert!(!moved.exists() && std::fs::symlink_metadata(table_of(&moved)).is_err());
     }
 
     /// A look at the table that falls between the two halves of a replacement finds none.
