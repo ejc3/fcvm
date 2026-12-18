@@ -1,7 +1,7 @@
 {
     "fork": {
         "repo": "ejc3/firecracker",
-        "commit": "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "commit": "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
         "files": "resources/seccomp/fork-<arch>-unknown-linux-musl.json, the fork's resources/seccomp/<arch>-unknown-linux-musl.json at that commit"
     },
     "remove": [
@@ -238,10 +238,6 @@
             "why": "a virtio device attached to a running Nitro Enclave: fcvm never asks Firecracker for an enclave (no_request_asks_for_an_enclave_or_a_vmdk_image). MAP_SHARED | MAP_FIXED | MAP_POPULATE over the enclave's memory."
         },
         {
-            "syscall": "preadv",
-            "why": "the imago VMDK disk backend and its descriptor paths: a drive is a VMDK image only when its request says so, and fcvm's requests never name an image format (no_request_asks_for_an_enclave_or_a_vmdk_image). Its vectored reads."
-        },
-        {
             "syscall": "readlink",
             "arches": [
                 "x86_64"
@@ -342,6 +338,28 @@
             "rule": {
                 "syscall": "statx",
                 "comment": "Rust std's metadata (fstat and stat) on a gnu target; the musl build makes fstat and newfstatat"
+            }
+        },
+        {
+            "arches": [
+                "x86_64",
+                "aarch64"
+            ],
+            "classes": [
+                "blk_worker"
+            ],
+            "rule": {
+                "syscall": "statx",
+                "comment": "Rust std's metadata of an open file on a gnu target, which starts every discard of a drive; the musl build makes fstat",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4096,
+                        "comment": "AT_EMPTY_PATH"
+                    }
+                ]
             }
         },
         {

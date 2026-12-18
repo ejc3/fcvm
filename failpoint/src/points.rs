@@ -32,6 +32,8 @@ pub const HOST_POINTS: &[&str] = &[
     "snapshot.import.pre_publish",
     "snapshot.install.pre_rename",
     "snapshot.install.post_rename",
+    "snapshot.parent_reader_refused",
+    "snapshot.parent_window_given_back",
     "snapshot.post_balloon_read_pre_save",
     "snapshot.post_resume_pre_reopen",
     "snapshot.post_save_pre_resume",
@@ -39,6 +41,7 @@ pub const HOST_POINTS: &[&str] = &[
     "snapshot.startup.pre_create",
     "teardown.pre_kill",
     "teardown.pre_remove_data_dir",
+    "uffd.pre_hand_over",
     "uffd.refusal.pre_record",
     "working_set.pre_persist",
 ];

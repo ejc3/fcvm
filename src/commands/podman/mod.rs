@@ -846,6 +846,11 @@ async fn verify_prepared_snapshot_in(
         );
         return Ok(None);
     }
+    if let Err(consumed) = crate::storage::consume::ensure_not_consumed(snapshot_key, &snapshot_dir)
+    {
+        info!(snapshot_key = %snapshot_key, reason = %consumed, "rebuilding the prepared snapshot");
+        return Ok(None);
+    }
     if config.metadata.guest_thp != target.guest_thp {
         let mode = |m: &Option<String>| m.clone().unwrap_or_else(|| "the kernel's default".into());
         let (recorded, wanted) = (mode(&config.metadata.guest_thp), mode(&target.guest_thp));
@@ -1041,17 +1046,45 @@ fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
 /// Firecracker refuses only once the VM is half configured, and more than one on Cloud
 /// Hypervisor. Checked before the snapshot cache is looked up, as the balloon is.
 fn validate_drive_queues(args: &RunArgs) -> Result<()> {
+    let Some(count) = args.several_drive_queues() else {
+        return Ok(());
+    };
     anyhow::ensure!(
-        args.drive_queues == 1 || args.drive_queues <= u16::from(args.cpu),
-        "--drive-queues {} is more than --cpu {}: a guest uses at most one queue per vCPU",
-        args.drive_queues,
+        count <= u16::from(args.cpu),
+        "--drive-queues {count} is more than --cpu {}: a guest uses at most one queue per vCPU",
         args.cpu
     );
     anyhow::ensure!(
-        args.drive_queues == 1 || args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
+        args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
         "--drive-queues is not supported with --hypervisor cloud-hypervisor"
     );
     Ok(())
+}
+
+/// The queues of each drive for a run without `--drive-queues`: one per vCPU, so that a vCPU's
+/// read does not wait for another vCPU's. One where the VMM has no more to give: Cloud
+/// Hypervisor, and a Firecracker whose version does not say `block-queues`. That run asked for
+/// nothing the VMM lacks, so it is not refused.
+fn default_drive_queues(
+    args: &RunArgs,
+    runtime_config: &crate::commands::common::RuntimeConfig,
+) -> Result<u16> {
+    use crate::firecracker::api::DriveQueue;
+    if args.cpu == 1 || args.hypervisor != crate::cli::args::Hypervisor::Firecracker {
+        return Ok(1);
+    }
+    let firecracker = crate::commands::common::find_firecracker(runtime_config)?;
+    match crate::commands::common::firecracker_drive_queue(&firecracker) {
+        DriveQueue::Workers(_) => Ok(args.cpu.into()),
+        DriveQueue::VmmThread => {
+            warn!(
+                firecracker = %firecracker.display(),
+                "this Firecracker's --version does not say block-queues: each drive has one \
+                 queue, so parallel reads of a drive wait for each other"
+            );
+            Ok(1)
+        }
+    }
 }
 
 /// Refuse `--nfs` without bridged networking. The share is exported to the guest's IP.
@@ -1180,6 +1213,7 @@ fn snapshot_restore_args(
         // limit may be another run's.
         host_loopback_ports: args.host_loopback_ports.clone(),
         exec: None,
+        take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
         no_swap: args.no_swap,
         confine: args.confine,
@@ -1217,6 +1251,8 @@ fn snapshot_restore_args(
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
         write_set_probe: false,
+        memory_from: None,
+        record_disk_reads: None,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's
         // recorded check may be another run's (#953), and the timeout is in no key.
@@ -2102,10 +2138,16 @@ async fn prepare_vm_for_lifecycle(
     // key (via fc_config or the fallback launch config) and the bridged
     // network's guest DNS below, so the hashed value and the guest-visible
     // value cannot diverge on a mid-launch resolv.conf change (#863).
-    let boot_inputs = GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config);
+    let boot_inputs =
+        GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config, args.network.into()).await;
+    let given_inputs = boot_inputs.answering();
     if let Some(limit) = &args.host_loopback_ports {
-        let dns = guest_dns(args.dns.as_deref(), &boot_inputs.host_dns(), &[]);
+        let dns = guest_dns(args.dns.as_deref(), &given_inputs.host_dns(), &[]);
         limit.check_resolvers(&dns.servers)?;
+    }
+    // Before the key is built: the number is in it, and in the state of the VM.
+    if args.drive_queues.is_none() {
+        args.drive_queues = Some(default_drive_queues(&args, &runtime_config)?);
     }
 
     // What VMs of processes killed without teardown left on the host goes first.
@@ -2553,12 +2595,12 @@ async fn prepare_vm_for_lifecycle(
     let network: Result<Box<dyn NetworkManager>> = async {
         let network: Box<dyn NetworkManager> = match args.network {
             NetworkMode::Bridged => {
-                // The guest's resolver is the first hashed host_dns entry,
+                // The guest's resolver is the first host_dns entry that answered,
                 // threaded from the same resolution the snapshot key saw instead
                 // of re-read inside setup() (#863). Fail closed like the old
                 // in-setup read did: a bridged guest NATs straight out and needs
                 // a real resolver, and --dns is the override.
-                if args.dns.is_none() && boot_inputs.host_dns().is_empty() {
+                if args.dns.is_none() && given_inputs.host_dns().is_empty() {
                     bail!(
                         "no usable host DNS server for bridged mode: neither {} named a \
                      nameserver this guest can reach (the warning above says what each \
@@ -2568,7 +2610,7 @@ async fn prepare_vm_for_lifecycle(
                 }
                 Box::new(
                     BridgedNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
-                        .with_dns_server(boot_inputs.host_dns().first().cloned()),
+                        .with_dns_server(given_inputs.host_dns().first().cloned()),
                 )
             }
             NetworkMode::Routed => {
@@ -2586,7 +2628,7 @@ async fn prepare_vm_for_lifecycle(
                 // domains are derived from. Letting routed read the host again
                 // would give the guest one resolver while its search list and its
                 // key describe another.
-                net = net.with_ipv6_dns(crate::network::first_ipv6_nameserver(&boot_inputs.dns));
+                net = net.with_ipv6_dns(crate::network::first_ipv6_nameserver(&given_inputs.dns));
                 if !args.forward_localhost.is_empty() {
                     net = net.with_forward_localhost(args.forward_localhost.clone());
                 }
@@ -2850,12 +2892,12 @@ async fn prepare_vm_for_lifecycle(
     // Broadcast channel for container output (used by VmHandle::subscribe_logs())
     let (log_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1000);
 
+    let prepare = lifecycle.is_prepare();
     // `podman prepare` forwards none of the container's output, so keep it in the VM's directory;
     // teardown stops the writer, waits for it, and copies the file out (listeners::CONTAINER_LOG).
     // Subscribed before the output listener starts, so no line is sent before there is a receiver.
-    let container_log = lifecycle
-        .is_prepare()
-        .then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
+    let container_log =
+        prepare.then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
 
     // For non-TTY mode, use async output listener
     let output_reconnect = Arc::new(tokio::sync::Notify::new());
@@ -2875,7 +2917,7 @@ async fn prepare_vm_for_lifecycle(
                 log_tx_clone,
                 reconnect,
                 non_blocking_output,
-                !lifecycle.is_prepare(),
+                !prepare,
                 None,
                 drain,
             )
@@ -2924,6 +2966,7 @@ async fn prepare_vm_for_lifecycle(
             fc_config,
             runtime_config: &runtime_config,
             boot_inputs,
+            prepare,
         },
         network.as_mut(),
         &state_manager,
@@ -3579,7 +3622,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             *ctx.cache_verdict.lock().unwrap() = CacheVerdict::Doomed;
                             return Ok(None);
                         }
-                        outcome @ (SnapshotOutcome::Created | SnapshotOutcome::Existing) => {
+                        outcome @ (SnapshotOutcome::Created(_) | SnapshotOutcome::Existing) => {
                             // NV2 (vEL2) guests: do NOT ack fc-agent and do NOT resume
                             // into this VM — tear it down and restore the snapshot we just
                             // produced (or that another process installed under this key
@@ -3615,7 +3658,11 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                 ctx.restore_from_cache = Some(key.clone());
                                 return Ok(None);
                             }
-                            if matches!(outcome, SnapshotOutcome::Existing) {
+                            if let SnapshotOutcome::Created(generation) = outcome {
+                                info!(snapshot_key = %key, "Pre-start snapshot created successfully");
+                                ctx.vm_state.config.snapshot_name = Some(key.clone());
+                                ctx.vm_state.config.snapshot_generation = Some(generation);
+                            } else {
                                 // Another process's snapshot holds another guest's memory.
                                 // This cold-booted VM records no parent, so its next
                                 // snapshot is a full one (#1231).
@@ -3624,17 +3671,6 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                     "Pre-start snapshot installed by another process; not \
                                      recorded as this VM's diff parent"
                                 );
-                            } else {
-                                info!(snapshot_key = %key, "Pre-start snapshot created successfully");
-                                ctx.vm_state.config.snapshot_name = Some(key.clone());
-                                // Locked read-modify-write: only update snapshot_name so the
-                                // health monitor's concurrent writes are not clobbered.
-                                let _ = ctx
-                                    .state_manager
-                                    .update_state(&ctx.vm_state.vm_id, |state| {
-                                        state.config.snapshot_name = Some(key.clone());
-                                    })
-                                    .await;
                             }
                         }
                         SnapshotOutcome::Failed(e) if !ctx.args.gpu.is_empty() => {
@@ -3753,18 +3789,10 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                              recorded as this VM's diff parent"
                                         );
                                     }
-                                    SnapshotOutcome::Created => {
+                                    SnapshotOutcome::Created(generation) => {
                                         info!(snapshot_key = %startup_key, "Startup snapshot created successfully");
                                         ctx.vm_state.config.snapshot_name = Some(startup_key.clone());
-                                        // Locked read-modify-write: only update snapshot_name so the
-                                        // health monitor's concurrent writes are not clobbered.
-                                        let _ = ctx
-                                            .state_manager
-                                            .update_state(&ctx.vm_state.vm_id, |state| {
-                                                state.config.snapshot_name =
-                                                    Some(startup_key.clone());
-                                            })
-                                            .await;
+                                        ctx.vm_state.config.snapshot_generation = Some(generation);
                                     }
                                     SnapshotOutcome::Failed(e) => {
                                         warn!(snapshot_key = %startup_key, error = %e, "Failed to create startup snapshot");
@@ -4075,7 +4103,7 @@ pub(crate) async fn install_prepared_startup_snapshot(
     // Acquire a shared generation lease immediately after the creator releases its exclusive
     // install lock. Keep it through verified cleanup and JSON publication.
     let cache = match install {
-        SnapshotInstall::Created => PreparedCache::Created,
+        SnapshotInstall::Created(_) => PreparedCache::Created,
         SnapshotInstall::Existing => PreparedCache::Hit,
         SnapshotInstall::BalloonTargetChanged { started_at, now } => bail!(
             "the VM's balloon target was changed from {} to {} while it was being prepared, \
@@ -4930,7 +4958,7 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
-            drive_queues: 1,
+            drive_queues: None,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
@@ -6099,20 +6127,30 @@ mod tests {
             queues_checked < looked_up,
             "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --drive-queues"
         );
+        let queues_decided = prepare
+            .find("default_drive_queues(&args, &runtime_config)?")
+            .expect("a run without --drive-queues never gets its number");
+        let keyed = prepare
+            .find("build_firecracker_config(")
+            .expect("prepare_vm_for_lifecycle builds no snapshot key");
+        assert!(
+            queues_decided < keyed,
+            "the snapshot key is built before the number of drive queues is decided"
+        );
     }
 
     /// `--drive-queues` is refused by name where the VM could not have the queues: more than
-    /// its vCPUs, and more than one on Cloud Hypervisor. One queue is every VM's default.
+    /// its vCPUs, and more than one on Cloud Hypervisor.
     #[test]
     fn more_drive_queues_than_vcpus_are_refused() {
         let with = |drive_queues, cpu| {
             let mut args = test_args();
-            args.drive_queues = drive_queues;
+            args.drive_queues = Some(drive_queues);
             args.cpu = cpu;
             args
         };
         validate_drive_queues(&with(8, 8)).expect("a queue for each vCPU");
-        validate_drive_queues(&with(1, 1)).expect("the default");
+        validate_drive_queues(&with(1, 1)).expect("one queue on one vCPU");
         let error = validate_drive_queues(&with(8, 4)).unwrap_err().to_string();
         assert!(
             error.contains("--drive-queues 8") && error.contains("--cpu 4"),
@@ -6122,8 +6160,44 @@ mod tests {
         args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
         let error = validate_drive_queues(&args).unwrap_err().to_string();
         assert!(error.contains("cloud-hypervisor"), "{error}");
-        args.drive_queues = 1;
-        validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
+        for one in [Some(1), None] {
+            args.drive_queues = one;
+            validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
+        }
+    }
+
+    /// Without `--drive-queues` a drive has a queue per vCPU, and one where the
+    /// VMM has no more to give, which is not an error: a Firecracker that takes no queue count
+    /// would refuse the VM at its first drive, and Cloud Hypervisor is given none.
+    #[test]
+    fn a_drive_has_a_queue_per_vcpu_by_default() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let build = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho 'Firecracker v{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::commands::common::RuntimeConfig {
+                firecracker_bin: Some(path),
+                ..Default::default()
+            }
+        };
+        let takes_a_count = build("queues", "1.19.0-dev+fcvm.drive-overrides.block-queues");
+        let takes_none = build("upstream", "1.17.0");
+        let queues = |cpu, config: &crate::commands::common::RuntimeConfig| {
+            let mut args = test_args();
+            args.cpu = cpu;
+            default_drive_queues(&args, config).unwrap()
+        };
+        for cpu in [1, 2, 4, 32] {
+            assert_eq!(queues(cpu, &takes_a_count), u16::from(cpu), "{cpu} vCPUs");
+            assert_eq!(queues(cpu, &takes_none), 1, "{cpu} vCPUs, no queue count");
+        }
+
+        let mut args = test_args();
+        args.cpu = 8;
+        args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
+        assert_eq!(default_drive_queues(&args, &takes_a_count).unwrap(), 1);
     }
 
     /// A rootless or routed `--nfs` run is refused before it boots, by name (#1009: they
@@ -6530,6 +6604,70 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// A name server that did not answer is not given to the guest, and is still in the
+    /// key: whether a server answers in time must not decide which snapshot a run finds.
+    #[test]
+    fn a_silent_name_server_is_kept_from_the_guest_and_stays_in_the_key() {
+        let all = || {
+            resolvers(
+                &["169.254.1.1", "2001:db8::a", "2001:db8::b"],
+                &["a.example"],
+            )
+        };
+        let one_silent = || GuestBootInputs {
+            withheld_dns: vec!["169.254.1.1".to_string()],
+            ..all()
+        };
+        assert_eq!(boot_inputs_key(all()), boot_inputs_key(one_silent()));
+        let given = "fcvm_dns=2001:db8::a|2001:db8::b fcvm_dns_search=a.example";
+        let boot_args = boot_args_for(&test_args(), one_silent());
+        assert!(boot_args.contains(given), "{boot_args}");
+        assert!(boot_args_for(&test_args(), all()).contains("fcvm_dns=169.254.1.1|2001:db8::a|"));
+
+        // A mode that gives one server gives the first that answers.
+        for network in [NetworkMode::Bridged, NetworkMode::Routed] {
+            let args = RunArgs {
+                network,
+                ..test_args()
+            };
+            assert_eq!(key_for(&args, all()), key_for(&args, one_silent()));
+            assert_eq!(
+                one_silent()
+                    .answering()
+                    .for_launch(args.network.into(), &[])
+                    .host_dns()[0],
+                "2001:db8::a"
+            );
+        }
+    }
+
+    /// A routed guest reaches no IPv4 server and a bridged one no IPv6 server. The quick
+    /// answer of one does not take a server of use from the guest, and none is given to
+    /// it in the place of one.
+    #[test]
+    fn a_guest_is_given_the_name_servers_its_network_mode_reaches() {
+        // The first server asked is so quick that the others count as silent.
+        let given = |network: NetworkMode, servers: &[&str]| {
+            let mut inputs = resolvers(servers, &["a.example"]);
+            inputs.withhold_dns(network.into(), |asked| {
+                asked.iter().skip(1).cloned().collect()
+            });
+            inputs.answering().host_dns()
+        };
+        let (v4, v6) = (["192.0.2.1", "192.0.2.2"], ["2001:db8::a", "2001:db8::b"]);
+        let mixed = [v4[0], v6[0], v4[1], v6[1]];
+        assert_eq!(given(NetworkMode::Bridged, &mixed), [v4[0]]);
+        assert_eq!(given(NetworkMode::Routed, &mixed), [v6[0]]);
+        assert_eq!(given(NetworkMode::Rootless, &mixed), [v4[0]]);
+        // The first IPv4 server is silent: not the IPv6 one after it.
+        let mut inputs = resolvers(&mixed, &["a.example"]);
+        inputs.withhold_dns(NetworkMode::Bridged.into(), |_| vec![v4[0].to_string()]);
+        assert_eq!(inputs.answering().host_dns(), [v4[1]]);
+        // No server of use: the list stays, and routed mode looks for another one.
+        assert_eq!(given(NetworkMode::Bridged, &v6), v6);
+        assert_eq!(given(NetworkMode::Routed, &v4), v4);
     }
 
     /// #863: bridged mode forwards exactly one resolver to the guest

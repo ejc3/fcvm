@@ -1225,6 +1225,29 @@ pub fn firecracker_children(parent: u32) -> Vec<u32> {
     found
 }
 
+/// What a host that cannot confine says when asked to, or `None` on one that can (see
+/// `test_confine_rootless_vm`, which asserts the refusal itself).
+pub fn confine_host_refusal() -> Option<String> {
+    let floor = fcvm::confine::LANDLOCK_ABI_FLOOR;
+    let core_pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+        .map(|p| p.trim_end().to_string())
+        .ok();
+    let core_hard = fcvm::confine::core_hard_limit();
+    let core_refusal = match core_pattern.as_deref() {
+        None => Some("process: the host's core_pattern cannot be read".to_string()),
+        Some(p) if p.starts_with('@') => Some(format!("process: the host's core_pattern ({p})")),
+        Some(p) if p.starts_with('|') && core_hard < 1 => Some(format!(
+            "process: the host's core_pattern ({p}) pipes core dumps"
+        )),
+        Some(_) => None,
+    };
+    match fcvm::confine::landlock_abi() {
+        Ok(abi) if abi >= floor => core_refusal,
+        Ok(abi) => Some(format!("landlock: the kernel's Landlock ABI is {abi};")),
+        Err(_) => Some("landlock: Landlock is unavailable".to_string()),
+    }
+}
+
 /// Why the process `vmm` is not a confined VMM, read from /proc and not from anything fcvm
 /// reports: a thread under no seccomp filter, a thread that can gain privileges or holds a
 /// capability, or a command line that was not handed the confined filter. Empty when it is
@@ -2541,10 +2564,22 @@ pub struct CurlResult {
     pub error: String,
 }
 
+/// A `curl` for a request that must reach its target directly: a guest, a published port, or
+/// a listener of the test. curl sends every request to `http_proxy` when the environment sets
+/// it, and on a host that exports one the proxy's own answer (an HTTP error page, exit status
+/// 0) reads as an answer from the target. Every curl a test runs on the host is made here
+/// (`host_curls_are_made_by_the_direct_helper`). For a tokio command, use
+/// `tokio::process::Command::from`.
+pub fn direct_curl() -> std::process::Command {
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--noproxy", "*"]);
+    curl
+}
+
 /// Make a single HTTP request via curl and return the result.
 pub async fn curl_check(ip: &str, port: u16, timeout_secs: u32) -> CurlResult {
     let url = format!("http://{}:{}", ip, port);
-    match tokio::process::Command::new("curl")
+    match tokio::process::Command::from(direct_curl())
         .args(["-sS", "--max-time", &timeout_secs.to_string(), &url])
         .output()
         .await
@@ -2591,7 +2626,7 @@ pub async fn curl_check_with_diag(
 
     // Verbose curl to see exactly what happens at TCP level
     let url = format!("http://{}:{}", ip, port);
-    if let Ok(verbose) = tokio::process::Command::new("curl")
+    if let Ok(verbose) = tokio::process::Command::from(direct_curl())
         .args(["-v", "--max-time", "2", &url])
         .output()
         .await
@@ -3253,4 +3288,48 @@ pub async fn get_host_ipv6() -> anyhow::Result<String> {
     }
 
     anyhow::bail!("No global IPv6 address found on host")
+}
+
+/// The 4 KiB pages that a file has data for.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct StoredPages {
+    /// Pages of zeros. A full memory snapshot writes them where they are fewer than 16 in a
+    /// row between two others, and leaves a hole for a longer run.
+    pub zero: u64,
+    pub other: u64,
+    pub longest_zero_run: u64,
+}
+
+#[allow(dead_code)]
+pub fn stored_pages(path: &std::path::Path) -> anyhow::Result<StoredPages> {
+    use anyhow::Context;
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+    let file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let len = file.metadata()?.len();
+    // The next data or hole at or after `from`; `len` when there is none.
+    let seek = |from: u64, whence| {
+        let at = unsafe { libc::lseek(file.as_raw_fd(), from as libc::off_t, whence) };
+        u64::try_from(at).unwrap_or(len)
+    };
+    let mut pages = StoredPages::default();
+    let mut page = [0u8; 4096];
+    let mut at = seek(0, libc::SEEK_DATA);
+    while at < len {
+        let end = seek(at, libc::SEEK_HOLE);
+        let mut run = 0;
+        for offset in (at..end).step_by(page.len()) {
+            file.read_exact_at(&mut page, offset)?;
+            if page.iter().all(|byte| *byte == 0) {
+                pages.zero += 1;
+                run += 1;
+                pages.longest_zero_run = pages.longest_zero_run.max(run);
+            } else {
+                pages.other += 1;
+                run = 0;
+            }
+        }
+        at = seek(end, libc::SEEK_DATA);
+    }
+    Ok(pages)
 }

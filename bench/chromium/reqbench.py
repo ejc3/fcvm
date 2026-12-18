@@ -285,8 +285,8 @@ SERVE_READY_TIMEOUT_S = 10.0
 # into first-touch tiers again after a clone's faults changed it).
 # fcvm-ws-write is not here: it lives as long as the serve, and the outcome
 # line logged for each clone's publication acknowledges that work. Nor are the
-# fcvm-replay-<index> and fcvm-fault-<index> workers: they are joined before
-# their clone's task returns.
+# fcvm-replay-<index> and fcvm-fault-<index> workers and fcvm-hand-over
+# (src/uffd/handover.rs): they are joined before their clone's task returns.
 SERVE_DETACHED_THREADS = frozenset({"fcvm-holes", "fcvm-ws-warm", "fcvm-ws-order"})
 # The lines that end a clone's working-set publication
 # (src/uffd/working_set.rs): fcvm-ws-write logs "merged" or "failed" once it

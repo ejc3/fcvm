@@ -194,7 +194,11 @@ pub(crate) enum ArchiveInput<R> {
     OpenAt(OpenAt<R>),
     /// A directory that holds the archive's files unpacked, each whole and under its name in
     /// the archive: they are moved, not copied, and their bytes are not read.
-    Unpacked(PathBuf),
+    Unpacked {
+        dir: PathBuf,
+        /// The memory image is not there but its list of data is (`storage::memory_runs`).
+        memory_arrives: bool,
+    },
 }
 
 /// The files of a checked archive that are still to be installed.
@@ -298,7 +302,10 @@ pub async fn cmd_snapshot_import(args: SnapshotImportArgs) -> Result<()> {
     let host = ImportHost::configured();
     let started = Instant::now();
     let input: ArchiveInput<Box<dyn Read + Send>> = match (&args.input, args.input_socket) {
-        _ if args.input_dir.is_some() => ArchiveInput::Unpacked(args.input_dir.unwrap_or_default()),
+        _ if args.input_dir.is_some() => ArchiveInput::Unpacked {
+            dir: args.input_dir.unwrap_or_default(),
+            memory_arrives: args.memory_arrives,
+        },
         (Some(path), _) => {
             let file =
                 File::open(path).with_context(|| format!("opening --input {}", path.display()))?;
@@ -641,8 +648,11 @@ fn read_and_check<R: Read + 'static>(
     let buffered = |input| BufReader::with_capacity(INPUT_BUFFER, input);
     // Another archive version is refused here, by its manifest.
     let mut reader = match input {
-        ArchiveInput::Unpacked(dir) => {
-            let mut files = UnpackedArchive::open(&dir)?;
+        ArchiveInput::Unpacked {
+            dir,
+            memory_arrives,
+        } => {
+            let mut files = UnpackedArchive::open(&dir, memory_arrives)?;
             let config_json = files.take_first(CONFIG_FILE, MAX_CONFIG_BYTES)?;
             let config_entry = ArchiveEntry {
                 name: EntryName::Snapshot(PathBuf::from(CONFIG_FILE)),
@@ -784,6 +794,7 @@ fn check_config(
     );
     // The loader's parser: the snapshot versions this fcvm restores, and nothing else.
     let config = parse_snapshot_config(&manifest.tag, config_json)?;
+    crate::guest_protocols::check(&manifest.tag, &config)?;
 
     let disagreements = [
         ("the tag", config.name != manifest.tag),
@@ -1721,8 +1732,8 @@ fn stage_files<R: Read + Send>(
     // the sidecar with the rest of the directory.
     let working_set = install_working_set(staging, archive, archived_set);
 
-    // One whose disk is still arriving cannot survive a crash whole, synced or not.
-    if !arrival::is_incomplete(&snapshot_disk_dir(staging).join(SNAPSHOT_DISK_FILE))? {
+    // One with a disk that is still arriving cannot survive a crash whole, synced or not.
+    if arrival::incomplete_in(&snapshot_disk_dir(staging))?.is_empty() {
         super::podman::sync_generation(staging).context("syncing the staged snapshot")?;
     }
     let externals = archive
@@ -2725,17 +2736,17 @@ mod tests {
     async fn an_archive_of_another_version_is_refused() {
         let (fake, mut archive) = exported().await;
         // The manifest's version, which is the first thing in the archive's first entry.
-        let version = b"\"archive_version\": 1,";
+        let version = b"\"archive_version\": 2,";
         let at = archive
             .windows(version.len())
             .position(|window| window == version)
             .unwrap();
-        archive[at + version.len() - 2] = b'2';
+        archive[at + version.len() - 2] = b'1';
 
         let message = refusal(&fake, &host_of(&fake), archive).await;
 
         assert!(
-            message.contains("the archive is version 2 and this fcvm reads version 1"),
+            message.contains("the archive is version 1 and this fcvm reads version 2"),
             "{message}"
         );
     }
@@ -3850,7 +3861,7 @@ mod tests {
     /// Launches read a Docker archive in the image cache without asking whether it is whole, so an
     /// import takes none that is still arriving, and no other file that nobody asks about.
     #[tokio::test]
-    async fn only_the_root_disk_and_a_storage_image_may_arrive() {
+    async fn only_the_snapshots_disks_and_a_storage_image_may_arrive() {
         let (fake, externals) = fake_snapshot_with_externals();
         let archived = fake.image_cache().join("0123456789abcdef.docker.tar");
         std::fs::rename(&externals.image_disk, &archived).unwrap();
@@ -3866,7 +3877,10 @@ mod tests {
         for name in ["external/0", "snapshot/vmstate.bin", "snapshot/memory.bin"] {
             let table = arrival::table_of(&unpacked.join(name));
             std::fs::write(&table, [0; 8]).unwrap();
-            let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
+            let input = ArchiveInput::<std::io::Empty>::Unpacked {
+                dir: unpacked.clone(),
+                memory_arrives: false,
+            };
             let error = super::import_snapshot(&host_of(&fake), input)
                 .await
                 .unwrap_err();
@@ -3915,7 +3929,10 @@ mod tests {
             other.lock().unwrap();
             let host = host_of(&fake);
             let import = tokio::spawn(async move {
-                let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked);
+                let input = ArchiveInput::<std::io::Empty>::Unpacked {
+                    dir: unpacked,
+                    memory_arrives: false,
+                };
                 super::import_snapshot(&host, input).await
             });
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -5068,6 +5085,7 @@ mod tests {
 
     async fn install_unpacked(arriving: bool) {
         let (fake, externals) = fake_snapshot_with_externals();
+        std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
         let before = image_of(&fake.dir());
         let archive = export_of(&fake).await;
         std::fs::remove_dir_all(fake.dir()).unwrap();
@@ -5076,21 +5094,26 @@ mod tests {
         crate::storage::unpacked_archive::unpack(&archive, &unpacked);
         let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
         let image = inode(&unpacked.join("external/0"));
-        let disk = inode(&unpacked.join("snapshot/disk/disk.raw"));
+        let disks = ["disk/disk.raw", "disk/disk-dir-0.raw"];
+        let moved = disks.map(|name| inode(&unpacked.join("snapshot").join(name)));
         if arriving {
-            for name in ["snapshot/disk/disk.raw", "external/0"] {
+            for name in [
+                "snapshot/disk/disk.raw",
+                "snapshot/disk/disk-dir-0.raw",
+                "external/0",
+            ] {
                 std::fs::write(arrival::table_of(&unpacked.join(name)), [0; 8]).unwrap();
             }
         }
 
-        let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
+        let input = unpacked_input(unpacked.clone(), false);
         let imported = super::import_snapshot(&host_of(&fake), input)
             .await
             .unwrap();
 
         assert_eq!(imported.tag, TAG);
         assert!(imported.externals.iter().all(|external| external.installed));
-        let installed_disk = fake.dir().join("disk/disk.raw");
+        let installed = disks.map(|name| fake.dir().join(name));
         let installed_image = &imported.externals[0].path;
         assert_eq!(
             inode(installed_image),
@@ -5098,10 +5121,10 @@ mod tests {
             "the image disk is the unpacked file, not a copy"
         );
         assert!(
-            !arriving || inode(&installed_disk) == disk,
-            "the root disk was copied while it was arriving"
+            !arriving || installed.each_ref().map(|disk| inode(disk)) == moved,
+            "a disk was copied while it was arriving"
         );
-        for path in [&installed_disk, installed_image] {
+        for path in installed.iter().chain([installed_image]) {
             let table = arrival::table_of(path);
             assert_eq!(table.exists(), arriving, "{}", table.display());
             // The tables are not among the files compared below.
@@ -5134,6 +5157,60 @@ mod tests {
         assert_eq!(staging_records(&fake), Vec::<String>::new());
     }
 
+    fn unpacked_input(dir: PathBuf, memory_arrives: bool) -> ArchiveInput<std::io::Empty> {
+        ArchiveInput::Unpacked {
+            dir,
+            memory_arrives,
+        }
+    }
+
+    /// The memory image of an archive can stay away: its list of data is installed in its
+    /// place, and every command that opens the image says so. A list of another image, or none
+    /// at all, is refused, and so is a list without the flag.
+    #[tokio::test]
+    async fn an_unpacked_archive_whose_memory_arrives_is_installed_with_its_list() {
+        use crate::storage::memory_runs::{beside, list_of, MemoryRuns, MEMORY_RUNS_FILE};
+        for (list, memory_arrives, refused) in [
+            (Some(0), true, None),
+            (Some(4096), true, Some("of a memory image of")),
+            (None, true, Some(MEMORY_RUNS_FILE)),
+            (Some(0), false, Some("lacks snapshot/memory.bin")),
+        ] {
+            let (fake, archive) = exported().await;
+            let unpacked = fake.root.path().join("unpacked");
+            crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+            let memory = unpacked.join("snapshot/memory.bin");
+            let len = std::fs::metadata(&memory).unwrap().len();
+            std::fs::remove_file(&memory).unwrap();
+            if let Some(more) = list {
+                let list = list_of(len + more, &[(4096, 4096)]);
+                std::fs::write(unpacked.join("snapshot").join(MEMORY_RUNS_FILE), list).unwrap();
+            }
+
+            let input = unpacked_input(unpacked, memory_arrives);
+            let imported = super::import_snapshot(&host_of(&fake), input).await;
+
+            let image = fake.dir().join("memory.bin");
+            if let Some(why) = refused {
+                let error = format!("{:#}", imported.unwrap_err());
+                assert!(error.contains(why), "{error}");
+                assert!(!fake.dir().exists(), "{why}");
+                continue;
+            }
+            imported.unwrap();
+            let installed = beside(&image).expect("the list is not beside the image's place");
+            assert_eq!(
+                MemoryRuns::read(&installed).unwrap().runs(),
+                &[(4096, 4096)]
+            );
+            let config = SnapshotManager::new(fake.host.snapshots_dir.clone())
+                .load_snapshot(TAG)
+                .await
+                .unwrap();
+            crate::storage::disk::ensure_memory_file_present(&config.memory_path, TAG).unwrap_err();
+        }
+    }
+
     /// The installed memory image is nodatacow, so btrfs stores it uncompressed: one unpacked
     /// into such a file is moved, and one that is not is copied into one that is.
     #[tokio::test]
@@ -5156,7 +5233,7 @@ mod tests {
                 "control: the unpacked file"
             );
 
-            let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked);
+            let input = unpacked_input(unpacked, false);
             super::import_snapshot(&host_of(&fake), input)
                 .await
                 .unwrap();
@@ -5185,7 +5262,7 @@ mod tests {
                 std::os::unix::fs::symlink(unpacked.join("elsewhere"), &disk).unwrap();
             }
             let before = tree(fake.root.path());
-            let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
+            let input = unpacked_input(unpacked.clone(), false);
             let error = super::import_snapshot(&host_of(&fake), input)
                 .await
                 .unwrap_err();

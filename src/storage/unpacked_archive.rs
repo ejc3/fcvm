@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
-use super::snapshot::{snapshot_disk_dir, SNAPSHOT_DISK_FILE};
+use super::memory_runs::{MemoryRuns, MEMORY_RUNS_FILE};
+use super::snapshot::{snapshot_disk_dir, SNAPSHOT_MEMORY_FILE};
 use super::snapshot_archive::{
     parse_entry_name, parse_manifest, ArchiveEntry, ArchiveManifest, EntryData, EntryName, Trailer,
     ARCHIVE_VERSION, CHUNK, MANIFEST_NAME, TRAILER_NAME,
@@ -28,7 +29,9 @@ pub struct UnpackedArchive {
 }
 
 impl UnpackedArchive {
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// With `memory_arrives` the memory image is not there: `memory.runs` is, in its place, and
+    /// is the archive's file from here on.
+    pub fn open(dir: &Path, memory_arrives: bool) -> Result<Self> {
         let read = |name: &str| {
             let path = dir.join(name);
             std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
@@ -43,11 +46,27 @@ impl UnpackedArchive {
         );
         let mut entries = Vec::new();
         let mut externals = 0;
-        for record in trailer.entries {
+        for mut record in trailer.entries {
             if record.name == MANIFEST_NAME {
                 continue;
             }
-            let name = parse_entry_name(&record.name)?;
+            let mut name = parse_entry_name(&record.name)?;
+            if memory_arrives && name == EntryName::Snapshot(SNAPSHOT_MEMORY_FILE.into()) {
+                let relative = PathBuf::from(MEMORY_RUNS_FILE);
+                record.name = format!("snapshot/{MEMORY_RUNS_FILE}");
+                let path = dir.join(&record.name);
+                let runs = MemoryRuns::read(&path)?;
+                ensure!(
+                    runs.image_len() == record.len,
+                    "{} is of a memory image of {} bytes, and the archive's has {}",
+                    path.display(),
+                    runs.image_len(),
+                    record.len
+                );
+                record.len = std::fs::metadata(&path)?.len();
+                record.data_len = record.len;
+                name = EntryName::Snapshot(relative);
+            }
             if let EntryName::External(index) = name {
                 ensure!(
                     index == externals,
@@ -106,8 +125,8 @@ impl UnpackedArchive {
         Ok(bytes)
     }
 
-    /// Whether another process is still filling one of the files. That can be the root disk or a
-    /// storage image: every reader of those asks (`crate::storage::arrival`).
+    /// Whether another process is still filling one of the files. That can be one of the snapshot's
+    /// disks or a storage image: every reader of those asks (`crate::storage::arrival`).
     pub fn has_arriving(&self) -> Result<bool> {
         let mut arriving = false;
         for (entry, path) in self.files() {
@@ -116,7 +135,7 @@ impl UnpackedArchive {
             }
             let may = match &entry.name {
                 EntryName::Snapshot(name) => {
-                    *name == snapshot_disk_dir(Path::new("")).join(SNAPSHOT_DISK_FILE)
+                    name.parent() == Some(&snapshot_disk_dir(Path::new("")))
                 }
                 EntryName::External(index) => {
                     self.manifest.externals.get(*index).is_some_and(|external| {
@@ -126,7 +145,7 @@ impl UnpackedArchive {
             };
             ensure!(
                 may,
-                "{} is still arriving, and only a snapshot's root disk and a storage image may",
+                "{} is still arriving, and only a snapshot's disks and a storage image may",
                 path.display()
             );
             arriving = true;

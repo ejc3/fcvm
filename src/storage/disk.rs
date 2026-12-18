@@ -650,8 +650,7 @@ pub(crate) fn refresh_imported_snapshot_disk_extents(
 
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
     // The shards would lack what arrives later, and the count would be wrong by then.
-    let disk = disk_dir.join(crate::storage::snapshot::SNAPSHOT_DISK_FILE);
-    if super::arrival::is_incomplete(&disk).unwrap_or(true) {
+    if !super::arrival::incomplete_in(&disk_dir).is_ok_and(|disks| disks.is_empty()) {
         return None;
     }
     let clone_limit = clone_reflink_max_extents(
@@ -1097,9 +1096,13 @@ pub fn create_linked_memory_file(target: &Path, link: &Path) -> Result<()> {
 
 /// Refuse a restore of snapshot `name` whose memory file, `memory_path`, is a link to a file
 /// that no longer exists: one `snapshot create --memory-dir` left in a tmpfs that a reboot
-/// cleared, or that was removed by hand. The restore stops here with that reason, before it
+/// cleared, or that was removed by hand. Refuse one that a later create consumed
+/// (`storage::consume`) or whose memory is not here yet, too. The restore stops here with that reason, before it
 /// sets anything up, rather than in Firecracker's snapshot load.
 pub fn ensure_memory_file_present(memory_path: &Path, name: &str) -> Result<()> {
+    if let Some(dir) = memory_path.parent() {
+        super::consume::ensure_not_consumed(name, dir)?;
+    }
     let linked = std::fs::symlink_metadata(memory_path).is_ok_and(|m| m.file_type().is_symlink());
     if linked && !memory_path.exists() {
         let target = std::fs::read_link(memory_path).unwrap_or_default();
@@ -1109,6 +1112,11 @@ pub fn ensure_memory_file_present(memory_path: &Path, name: &str) -> Result<()> 
             target.display()
         );
     }
+    anyhow::ensure!(
+        super::memory_runs::beside(memory_path).is_none(),
+        "snapshot {name} was imported with --memory-arrives, so its memory is not on this host: \
+         only `snapshot run --snapshot {name} --memory-from` restores it"
+    );
     Ok(())
 }
 

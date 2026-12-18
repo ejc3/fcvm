@@ -1803,15 +1803,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
-    /// Queues of each drive (default: 1). Firecracker serves a queue on a thread of its own,
-    /// one request at a time, so with one queue every read of a drive waits for the read
-    /// before it. More queues let that many vCPUs read at once, which helps a guest that reads
-    /// data its host has not cached. No more than --cpu, and Firecracker only.
+    /// Queues of each drive (default: one per vCPU). Firecracker serves a queue on a thread of
+    /// its own, one request at a time, so with one queue every read of a drive waits for the
+    /// read before it. More queues let that many vCPUs read at once, which helps a guest that
+    /// reads data its host has not cached. No more than --cpu.
     /// Each drive costs one host thread per queue.
+    /// Firecracker only: a Cloud Hypervisor VM, and one on a Firecracker whose --version does
+    /// not say block-queues, has one queue and is refused more.
     /// Part of the snapshot key: the guest finds its queues at boot, so a restored VM keeps
     /// the number it was booted with.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
-    pub drive_queues: u16,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32))]
+    pub drive_queues: Option<u16>,
 
     /// Network mode: bridged (requires sudo) or rootless (no sudo)
     #[arg(long, value_enum, default_value_t = NetworkMode::Rootless)]
@@ -2046,9 +2048,11 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// `--drive-queues` when it asks for more than the one queue every VM has.
+    /// The queues of each drive when there are more than one. The podman launch sets
+    /// `drive_queues` from `--drive-queues` or the default before anything reads it
+    /// (`podman::default_drive_queues`).
     pub fn several_drive_queues(&self) -> Option<u16> {
-        (self.drive_queues > 1).then_some(self.drive_queues)
+        self.drive_queues.filter(|count| *count > 1)
     }
 
     /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
@@ -2090,6 +2094,13 @@ pub enum SnapshotCommands {
     /// installs becomes this host's cached disk for that image. Import only archives whose
     /// exporter you would let create snapshots on this host.
     Import(SnapshotImportArgs),
+    /// Say whether this fcvm can restore a snapshot, from its config.json alone
+    ///
+    /// Exits 0 when it can. Otherwise it exits 1 and says why: the snapshot's fc-agent speaks
+    /// other versions of the protocols between guest and host, the snapshot is in another
+    /// format, or it needs another host kernel or another Cloud Hypervisor build. Nothing else
+    /// of the snapshot is read, so a host can ask this before it fetches an archive.
+    Check(SnapshotCheckArgs),
     /// Internal: undoes what a memory snapshot create changed on its source VM if the create
     /// stops before reopening the source (`commands::snapshot_guard`)
     #[command(hide = true)]
@@ -2147,6 +2158,18 @@ pub struct SnapshotExportArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct SnapshotCheckArgs {
+    /// The snapshot's config.json, or - for stdin
+    #[arg(long, value_name = "FILE")]
+    pub config: std::path::PathBuf,
+
+    /// Also fail unless the version of the snapshot's Firecracker names FEATURE after
+    /// `+fcvm.` (for example block-queues). May be repeated.
+    #[arg(long, value_name = "FEATURE")]
+    pub require_vmm_feature: Vec<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct SnapshotImportArgs {
     /// Read the archive from FILE. Without this the archive is read from stdin, which must
     /// not be a terminal. The snapshot is installed under the tag it was exported from, which
@@ -2171,6 +2194,12 @@ pub struct SnapshotImportArgs {
     /// beside it (`<disk>.arriving`, see DESIGN.md) may still be filled while the VM runs.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["input", "input_socket"])]
     pub input_dir: Option<std::path::PathBuf>,
+
+    /// The memory image is not in DIR: snapshot/memory.runs is, in its place, and says which
+    /// parts of the image are data (see DESIGN.md). Only `snapshot run --memory-from` restores
+    /// such a snapshot, and whoever unpacked the archive sends the memory while the VM starts.
+    #[arg(long, requires = "input_dir")]
+    pub memory_arrives: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2202,6 +2231,9 @@ pub struct SnapshotCreateArgs {
     /// from the new memory file. Each first-touch tier freezes after four covering recordings,
     /// so a new snapshot whose workload differs from its parent's keeps the parent's frozen
     /// tiers until its sidecar is deleted; unfrozen tiers take recordings on top.
+    /// The parent's set does not name what its clones wrote into long stretches of free memory,
+    /// because the kernel answers those touches and the memory server never hears of them. The
+    /// new snapshot holds that data, and its first clone faults it in and records it.
     /// Firecracker memory snapshots only; a failure to inherit is logged and leaves the
     /// snapshot without a set.
     #[arg(long, conflicts_with = "disk_only")]
@@ -2218,6 +2250,25 @@ pub struct SnapshotCreateArgs {
     /// a set then records it.
     #[arg(long, conflicts_with = "disk_only")]
     pub no_probe: bool,
+
+    /// Write the whole guest memory into a new memory file, even when the VM has a parent
+    /// snapshot that a difference could be written over.
+    ///
+    /// Without it a VM that was restored from a snapshot, or snapshotted before, is saved as
+    /// the pages it changed, written into a copy of the parent's memory file that shares the
+    /// parent's extents. That is less to write when few pages changed, but each changed page
+    /// goes to its own place in a shared extent, so a VM that changed many scattered pages can
+    /// take longer to save that way than whole. A VM restored with `--no-dirty-tracking` has
+    /// no record of what it changed, and its difference is every page it has in memory. Where
+    /// its Firecracker can, such a VM is saved whole without this option too, if the store has
+    /// room.
+    /// The new snapshot shares no memory extents with the parent. Pages the VM never touched
+    /// are read from the parent's memory file. With a Firecracker that cannot do that, a VM
+    /// that is confined or has a balloon, or one restored from the file or from a memory server in minor mode,
+    /// they are read through the VM's own memory during the save, with the VM paused.
+    /// Cloud Hypervisor snapshots are always whole.
+    #[arg(long, conflicts_with = "disk_only")]
+    pub full: bool,
 
     /// Snapshot a VM that has GPUs attached, with its CUDA processes' GPU memory in the
     /// snapshot (a "warm GPU snapshot").
@@ -2242,6 +2293,24 @@ pub struct SnapshotCreateArgs {
     /// touched and is left running. Firecracker VMs only.
     #[arg(long, conflicts_with_all = ["disk_only", "gpu_warm"])]
     pub stop: bool,
+
+    /// Give the memory file of the VM's parent snapshot back to the store while the new one is
+    /// written, so that the store never holds both. For a store without room for two memory
+    /// files of a large VM.
+    ///
+    /// The price: a save that fails half way costs the parent too. It cannot be restored any more
+    /// from the moment the first part of it is given back, also when the create then fails or is
+    /// killed, and every command that would restore it says so. Use it for a parent you can get
+    /// again, and delete the parent afterwards. The save asks for less free space: the memory less
+    /// what the parent gives back, and 8 GiB.
+    ///
+    /// Only with `--full` and `--stop`: the new snapshot then holds every page itself, and the VM
+    /// never asks its memory server for another one. The create refuses, and gives nothing back,
+    /// when another clone or a memory server reads the parent's memory file, when a separate
+    /// `snapshot serve` serves the VM, and where the memory file cannot be completed from the
+    /// parent's. It waits for an export of the parent.
+    #[arg(long, requires_all = ["full", "stop"], conflicts_with_all = ["disk_only", "gpu_warm", "memory_dir"])]
+    pub consume_parent: bool,
 
     /// How long to wait, in seconds, for the restore of a VM that was restored from a
     /// snapshot to be acknowledged, before refusing to snapshot it. The default refuses at
@@ -2437,6 +2506,17 @@ pub struct SnapshotRunArgs {
     #[arg(long)]
     pub no_dirty_tracking: bool,
 
+    /// Run the VM on the snapshot's own disk file, and leave the snapshot the copy. Reads
+    /// then find what is already in this host's memory of that file, which after a
+    /// `snapshot import` is the whole disk; a copy starts with nothing in memory. For a host
+    /// that restores a snapshot once: a later restore gets the file that is not in memory.
+    /// The VM keeps a copy, with a warning, while another command uses the snapshot, when
+    /// another user owns the disk, or where the store cannot exchange the two files (btrfs
+    /// with the snapshot in a subvolume of its own, where fcvm puts it when it can; overlayfs
+    /// has none).
+    #[arg(long, conflicts_with = "pid")]
+    pub take_cached_disk: bool,
+
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
     /// enters before it starts anything (see `FCVM_CGROUP_PARENT`). Guest memory is then
     /// never swapped; under pressure the kernel evicts file cache instead. Needs root, or an
@@ -2524,6 +2604,23 @@ pub struct SnapshotRunArgs {
     /// the guest holds no host identity address. Also read from FCVM_HOST_IPV6.
     #[arg(long, value_name = "ADDR", env = "FCVM_HOST_IPV6")]
     pub host_ipv6: Option<std::net::Ipv6Addr>,
+
+    /// Take the memory of a snapshot that was imported with --memory-arrives from whoever
+    /// connects to the Unix socket SOCK. fcvm makes the socket once the VMM is there, and SOCK
+    /// must not exist before. The guest runs while its memory arrives: a processor that touches
+    /// a page before it is there waits for it. If the memory cannot arrive whole, the VM is
+    /// killed and this command fails. DESIGN.md has the protocol.
+    #[arg(long, value_name = "SOCK", requires = "snapshot")]
+    pub memory_from: Option<std::path::PathBuf>,
+
+    /// Write to the new file FILE which 4 MiB pieces of its disks the VM uses, one line of JSON
+    /// for each piece at its first use: the disk as an archive of the snapshot names it, the
+    /// piece's offset and length in it, and the time in milliseconds since 1970. At most 8,192
+    /// pieces of a disk are listed. Whoever sends the snapshot to another host can send these
+    /// pieces first. A VM with an image disk cannot be snapshotted then, and any other not before it
+    /// has used all of its disk.
+    #[arg(long, value_name = "FILE", conflicts_with = "memory_from")]
+    pub record_disk_reads: Option<std::path::PathBuf>,
 
     // ========================================================================
     // Internal fields - not exposed via CLI, used for startup snapshot support
@@ -3335,6 +3432,26 @@ mod tests {
             panic!("expected `snapshot run` command");
         };
         *run
+    }
+
+    /// A clone of a memory server shares the snapshot with the server, which holds its lock
+    /// for as long as it runs, so the disk could never be taken.
+    #[test]
+    fn take_cached_disk_is_off_and_not_for_a_served_clone() {
+        assert!(!parse_snapshot_run(&[]).take_cached_disk);
+        assert!(parse_snapshot_run(&["--take-cached-disk"]).take_cached_disk);
+        let served = [
+            "fcvm",
+            "snapshot",
+            "run",
+            "--pid",
+            "42",
+            "--take-cached-disk",
+        ];
+        assert_eq!(
+            Cli::try_parse_from(served).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     #[test]

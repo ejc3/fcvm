@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::cli::RunArgs;
 use crate::hypervisor::firecracker::FirecrackerBackend;
@@ -17,7 +17,11 @@ use super::types::SnapshotOutcome;
 /// Uses SnapshotManager to check for the snapshot with snapshot_key as name.
 pub async fn check_podman_snapshot(snapshot_key: &str) -> Option<SnapshotConfig> {
     let snapshot_manager = SnapshotManager::new(paths::snapshot_dir());
-    snapshot_manager.load_snapshot(snapshot_key).await.ok()
+    let (config, _) = snapshot_manager
+        .load_snapshot_for_restore(snapshot_key)
+        .await
+        .ok()?;
+    Some(config)
 }
 
 /// The startup snapshot's name, from the pre-start key and the run's `--balloon`.
@@ -224,7 +228,8 @@ pub(crate) fn keeps_installed_generation(existing: ExistingGeneration, installed
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotInstall {
-    Created,
+    /// The new snapshot's `generation_id`.
+    Created(uuid::Uuid),
     Existing,
     /// Not taken, and the VM was not paused: a startup snapshot whose VM is no
     /// longer at the balloon target its run started with.
@@ -289,6 +294,7 @@ pub async fn create_podman_snapshot(
             crate::commands::common::acquire_snapshot_create_generation_locks(
                 &snapshot_dir,
                 expected_parent_dir.as_deref(),
+                false,
             ),
         )
         .await?;
@@ -332,10 +338,15 @@ pub async fn create_podman_snapshot(
 
         let vsock_socket_path =
             crate::commands::common::recorded_vsock_socket_path(&fresh_state)?.to_path_buf();
+        let generation = fresh_state.config.snapshot_generation;
         break (
             generation_locks,
             vm_lock,
-            expected_parent_key.clone(),
+            expected_parent_key.clone().filter(|_| {
+                expected_parent_dir.as_deref().is_some_and(|dir| {
+                    crate::commands::common::parent_generation_matches(dir, generation)
+                })
+            }),
             vsock_socket_path,
         );
     };
@@ -399,6 +410,7 @@ pub async fn create_podman_snapshot(
     )?;
     // The only record of which content a caller-named generation holds.
     snapshot_config.content_key = Some(content_key.to_string());
+    let generation = snapshot_config.generation_id;
 
     // Every volume's inode table is written into the temp (.creating) directory by
     // create_snapshot_core BEFORE the atomic rename, so a finalized snapshot can never exist
@@ -430,6 +442,11 @@ pub async fn create_podman_snapshot(
     let parent_write_set = parent_dir
         .as_deref()
         .and_then(|parent| crate::commands::snapshot::read_parent_write_set(parent, snapshot_key));
+    // The save resets the VM's dirty pages, so a create that fails after it must not leave the
+    // old parent recorded: the next difference over that parent would miss them.
+    crate::commands::snapshot::record_diff_parent(&state_manager, &vm_state.vm_id, None)
+        .await
+        .context("clearing the VM's diff parent before the snapshot")?;
     let published_memory = match client {
         Some(client) => Some(
             crate::commands::common::create_snapshot_core(
@@ -437,7 +454,11 @@ pub async fn create_podman_snapshot(
                 snapshot_config,
                 disk_path,
                 &vsock_socket_path,
-                parent_dir.as_deref(),
+                parent_dir.as_deref().map_or(
+                    crate::commands::common::ParentMemory::Unused,
+                    crate::commands::common::ParentMemory::DiffBase,
+                ),
+                vm_state.confinement.is_some(),
                 Some(&extra_files),
                 source_disposition,
                 None,
@@ -478,6 +499,18 @@ pub async fn create_podman_snapshot(
         );
     }
 
+    // Under the VM's lock: a `snapshot create` that waits for it reads this parent. The snapshot
+    // is published, so a failed write is not the create's failure: with no parent recorded, the
+    // VM's next snapshot is a full one.
+    let parent = (snapshot_key.to_string(), generation);
+    if let Err(error) =
+        crate::commands::snapshot::record_diff_parent(&state_manager, &vm_state.vm_id, Some(parent))
+            .await
+    {
+        warn!(%snapshot_key, error = %format!("{error:#}"),
+            "the snapshot is not recorded as the VM's diff parent");
+    }
+
     // The VM is saved and the snapshot published. Give the locks back before the memory
     // file is measured, so no clone, create or balloon change waits on the walk.
     drop(_vm_lock);
@@ -486,7 +519,7 @@ pub async fn create_podman_snapshot(
         published_memory.log_data_runs().await;
     }
 
-    Ok(SnapshotInstall::Created)
+    Ok(SnapshotInstall::Created(generation))
 }
 
 /// Create a snapshot with signal interruption support.
@@ -518,7 +551,7 @@ pub async fn create_snapshot_interruptible(
                 SnapshotOutcome::Interrupted
             } else {
                 match install {
-                    SnapshotInstall::Created => SnapshotOutcome::Created,
+                    SnapshotInstall::Created(generation) => SnapshotOutcome::Created(generation),
                     SnapshotInstall::Existing => SnapshotOutcome::Existing,
                     SnapshotInstall::BalloonTargetChanged { .. } => SnapshotOutcome::NotTaken,
                 }
@@ -559,6 +592,7 @@ pub(super) fn build_firecracker_config(
     use crate::firecracker::{BootSource, Drive, FcNetworkMode, FirecrackerConfig, MachineConfig};
 
     let network_mode: FcNetworkMode = args.network.into();
+    let given_dns = boot_inputs.given_dns(network_mode);
     let boot_inputs = boot_inputs.for_launch(network_mode, volume_mappings);
 
     let port_mappings = crate::network::PortMapping::parse_all_lenient(&args.publish);
@@ -627,6 +661,7 @@ pub(super) fn build_firecracker_config(
         image_disk_identity,
         host_dns: boot_inputs.host_dns(),
         dns_search: boot_inputs.dns_search(),
+        given_dns,
         fuse_readers: boot_inputs.fuse_readers,
         fuse_trace_rate: boot_inputs.fuse_trace_rate,
         fuse_max_write: boot_inputs.fuse_max_write,

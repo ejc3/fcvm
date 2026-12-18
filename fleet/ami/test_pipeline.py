@@ -856,6 +856,10 @@ class PipelineTests(unittest.TestCase):
         # one written on 2026-12-02 by an older build (ejc3/aws#1315).
         rootfs = (HERE.parent.parent / "src/setup/rootfs.rs").read_text()
         self.assertIn('exe.parent()?.join("build-config").join(CONFIG_FILE)', rootfs)
+        # It also reads its checkout's path there. The gpu and phone profiles name their kernels by
+        # hashing files of the checkout, and the warm VMs start outside it: without the record they
+        # stopped at "kernel build_inputs pattern 'kernel/gpu-x86.conf' matched no files".
+        self.assertIn('exe.parent()?.join("build-config").join("checkout")', rootfs)
         for build in ("host/build.sh", "renders/build.sh"):
             with self.subTest(build=build), tempfile.TemporaryDirectory(prefix="fleet-install-fcvm-") as directory:
                 root = Path(directory)
@@ -866,6 +870,7 @@ class PipelineTests(unittest.TestCase):
                     (release / name).write_text("#!/bin/sh\n")
                     (release / name).chmod(0o755)
                 (release / "build-config/rootfs-config.toml").write_text("# this build's config\n")
+                (release / "build-config/checkout").write_text(str(root / "src"))
                 source = (HERE / build).read_text()
                 steps = [line for line in source.splitlines()
                          if "target/release" in line and "/usr/local/bin" in line and not line.lstrip().startswith("#")]
@@ -885,6 +890,13 @@ class PipelineTests(unittest.TestCase):
                 installed = dest / "build-config/rootfs-config.toml"
                 self.assertTrue(installed.is_file(), "no config beside the installed fcvm")
                 self.assertEqual(installed.read_text(), "# this build's config\n")
+                record = dest / "build-config/checkout"
+                self.assertTrue(record.is_file(), "the installed fcvm does not know its checkout")
+                self.assertEqual(record.read_text(), str(root / "src"))
+                (release / "build-config/checkout").unlink()
+                result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, "installed an fcvm without its checkout's record")
 
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
@@ -2359,8 +2371,14 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertEqual(log, "-6 addr replace 2600:1f00:aaaa:bbbb:cccc::1/128 dev ens5 nodad\n")
         self.assertEqual(out, 'RENDERS_ADDRESS_ARGS="--publish-ip 10.20.30.40 --public-ipv4-from-imds'
                               ' --frames-ipv6 2600:1f00:aaaa:bbbb:cccc::1"\n')
+        # a VPC's address may be in the shared address space (RFC 6598), which AWS allows for
+        # a VPC's CIDR and Python does not count as private (#2160)
+        done, out, log = self.address_script({**files, "local-ipv4": "100.64.1.2"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--publish-ip 100.64.1.2 ", out)
         # anything else fails, writes nothing and adds no address
         hostile = [
+            ({**files, "local-ipv4": "100.128.0.1"}, None),
             ({**files, key: ""}, None), ({**files, "local-ipv4": ""}, None), (files, ""),
             ({**files, "local-ipv4": "10.20.30.40\" --dial x"}, None),
             ({**files, "local-ipv4": "10.20.30.40\nRENDERS_ADDRESS_ARGS=x"}, None),

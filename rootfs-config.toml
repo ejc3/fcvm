@@ -113,9 +113,14 @@ archives = [
 # - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
 # - the UffdMinor memory backend: clones map one sealed file of the snapshot's
 #   memory and share its clean pages (--uffd-mode minor);
-# - a Full snapshot written to a new memory file leaves all-zero 4 KiB pages and
-#   never-mapped guest memory as holes, and with dirty tracking a snapshot holds
-#   the pages a discard emptied (balloon, free page reporting) as zeros;
+# - a Full snapshot written to a new memory file leaves runs of zeros of 64 KiB
+#   or more as holes, never-mapped guest memory among them, and with dirty
+#   tracking a snapshot holds the pages a discard emptied (balloon, free page
+#   reporting) as zeros;
+# - base_mem_file_path: a Full snapshot of a VM restored through userfaultfd
+#   reads the pages the VM does not have from the memory file it was restored
+#   from, and writes one new file in file order (ejc3/firecracker#36);
+# - a Diff without dirty tracking takes the pages the host swapped out;
 # - --numa-balancing-after-secs, which keeps new guest memory out of NUMA
 #   balancing for that long (fcvm passes 60). Guest memory that maps a memfd (a
 #   clone of a --uffd-mode minor serve) is left as it is;
@@ -164,6 +169,10 @@ archives = [
 #   holds: the saved value used to be written to the clear-registers as well,
 #   which left every interrupt the new VM starts with enabled (all sixteen SGIs)
 #   enabled whatever the guest had done (#2172, firecracker#6486);
+# - the handlers of the signals that end Firecracker allocate nothing and take no lock.
+#   A handler that logged through the logger could wait for a lock its own thread held,
+#   and the VM then hung with an empty log; and the filters of a musl build let every
+#   thread's malloc go on after brk has failed (ejc3/firecracker#35);
 # - the default seccomp policy installed once per process. fcvm builds for the
 #   gnu target, which has no policy of its own, so that policy is upstream's
 #   unimplemented.json: every syscall of the native architecture allowed;
@@ -197,22 +206,37 @@ archives = [
 #   its interrupts masked (#2179). A guest with EL2 gets the hypervisor
 #   virtual timer's interrupt in its device tree. Upstream documents nested
 #   virtualization as unsupported.
+# - on arm64 a snapshot holds the input line of every SPI
+#   (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), written last at a load: a user read of
+#   GICD_ISPENDR returns the latch alone, so without it a level-triggered interrupt
+#   asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
+#   No device of fcvm's guests raises a level-triggered interrupt today.
+# - /machine-config takes prefault_memory: one thread per vCPU allocates all guest
+#   memory (MADV_POPULATE_WRITE) and maps it (KVM_PRE_FAULT_MEMORY, x86_64) before
+#   the vCPUs start.
+# - a drive may name the arrival file of a disk that is still being written
+#   (disk-arrival): a request waits for the pieces it needs.
+# - a drive takes up to 254 pieces of guest memory per request
+#   (VIRTIO_BLK_F_SEG_MAX, upstream issue firecracker#6441). Without it the guest
+#   sends one request for each contiguous piece, 32 for a 128 KiB read into
+#   scattered pages. A VM keeps what it was booted with: one restored from a
+#   snapshot of layout 6 goes on sending one piece per request.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
-# with a mark of its own layout (5 at this commit), checked before anything is
-# decoded. A file
+# with a mark of its own layout (106 at this commit, which also reads 6), checked
+# before anything is decoded. A file
 # without the mark, which is every file an earlier build wrote (formats 10, 12
 # and the nested builds' 13), and a file of another layout are refused with
 # "Invalid data version". A restore uses the binary the snapshot recorded
 # (SnapshotMetadata::firecracker_bin) while that file exists. A snapshot whose
 # binary is gone, or that records none, is loaded with this build, is refused,
 # and the error says to re-create it or pass --firecracker-bin. An earlier
-# build refuses a file of this one: the chain on 2a8d0138c (layout 4) by its
-# mark, and the v1.17.0-based builds, default and nested, when the decode fails
-# ("bitcode error").
+# build refuses a file of this one: the builds of this base before the SPI lines
+# (layout 5) and the chain on 2a8d0138c (layout 4) by its mark, and the
+# v1.17.0-based builds, default and nested, when the decode fails ("bitcode error").
 # `fcvm setup` builds this automatically; `find_firecracker()` uses it.
 # `commit` is required. Setup keeps a binary already built for it without
 # contacting the remote. Otherwise it fetches the commit by its hash, which
@@ -224,15 +248,18 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/base-9b58cc99-topology-local"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+branch = "fcvm/one-9b58cc99-level-info"
+commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
-# a42bc5231d44 (v55.0 plus 750 commits) with one patch of fcvm's own, on the branch
-# `fcvm-pause-freezes-counter` of ejc3/cloud-hypervisor: on arm64 a pause and resume in place
-# sets the guest's counter back to its value at the pause, so a snapshot's source does not
-# count the pause (#2173). The restore options fcvm passes are upstream's
+# a42bc5231d44 (v55.0 plus 750 commits) with two patches of fcvm's own, on the branch
+# `fcvm-vgic-level-info` of ejc3/cloud-hypervisor, both for arm64 (#2173): a pause and resume
+# in place sets the guest's counter back to its value at the pause, so a snapshot's source
+# does not count the pause; and a snapshot holds the input line of every SPI
+# (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), so a level-triggered interrupt asserted and not yet
+# acknowledged at the pause is pending in the clone. The restore options fcvm passes are
+# upstream's
 # (memory_restore_mode=copyonwrite since v54.0, and clock_restore_mode=preserve, which is on
 # main and in no release yet).
 # `commit` is required. The binary's name is a hash of the repo, the commit, the
@@ -241,7 +268,7 @@ commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
 # it, so moving this pin means every Cloud Hypervisor snapshot is created again.
 [cloud_hypervisor]
 repo = "ejc3/cloud-hypervisor"
-commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
+commit = "acca62afd7ccc52316525208303a91284ec387ee"
 
 # Published builds of the pinned VMMs above (src/setup/vmm_artifacts.rs). vmm.yml builds each
 # Firecracker pin of a published kernel profile and the Cloud Hypervisor pin from source, per
@@ -256,32 +283,32 @@ commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
 repo = "ejc3/fcvm"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-184bd44bb193.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "9c2b2f78b55934ad32fd4355a7fe570a14bf0133ca531e9c111873029d807cf7"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-41b129c5dd7a.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "83d3b827edbcd0c07b7a6b443a587c07fb0236bf5c9f25f2512cbc3cc2f10159"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-5143650bd9c5.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
-arch = "aarch64"
-libc = "libc-2.36"
-sha256 = "6701bf1cfa5e5acf510725198d274248aec504718e5f3c3ab44215b7ade33b70"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-7d6f676fc316.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+name = "cloud-hypervisor-10632c82a0c9.bin"
+commit = "acca62afd7ccc52316525208303a91284ec387ee"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "b82468234de17029f06aa59d6f9e54824ca8d996dbee929abf289482d9a46ad0"
+sha256 = "1dbb9a5a2781b4281d3bf0a3c952d4c5705dd00b0c0e9b3ae1a2d808c54775ce"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-6b7dd4f8db11.bin"
+commit = "acca62afd7ccc52316525208303a91284ec387ee"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "f54dff1ab5e9e3c406c0293077fff1a4791d499f56ec34659385e92d405e48e8"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-add78410798c.bin"
+commit = "acca62afd7ccc52316525208303a91284ec387ee"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "a4c2b0fa9b9c41e18e1ee20844296f9c12dede7565f4e1941084053d8c42b130"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-e18f39485536.bin"
+commit = "acca62afd7ccc52316525208303a91284ec387ee"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "2a66fd43ca4d0e985b75a61f0f7835036532817ec858720d93eb3a6ad971b07f"
 
 [[vmm_artifacts.files]]
 name = "container-runtime-bebd9c98acad-aarch64.tar.xz"
@@ -298,32 +325,32 @@ libc = "libc-2.39"
 sha256 = "3f563ca4de7c3c6364aa392f7ff0ea45941be89b913edd50911c6a1ffa24a0dd"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-2fc071a3587e.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "a69c32574151b1e8434c43cc307752e96c8736e162143a9e4edeac65ff206c59"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-46fe3252fc14.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "08cdd45bddda82c62150a203a827d14a906f86481365ba721f8e7d4e88b3601e"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-b3cbd4bc518e.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+name = "firecracker-default-35cc49e0af2b.bin"
+commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
 arch = "aarch64"
 libc = "libc-2.36"
-sha256 = "6279cb7973e674dd46eaee05d9f7fba02ddaf36bcae72d529bd17de6b7dddccf"
+sha256 = "539dedeec248bec7d3cac75782e7961e76f8319424271a8cbb8236c8275bdea3"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-da179b284663.bin"
-commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
+name = "firecracker-default-36584b9a8aa0.bin"
+commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "76226da764a24e09a257b3a5eb0e1fb11bf20149102f121f0135bc086bde069e"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-c44da394124d.bin"
+commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "3c7ef6a9a67dd4ac7de56813e51c1aeef1a63cbfd275c5af6ddacf9a03545411"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-c75f94222496.bin"
+commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "a57d53a11fcd79ac7388c73fd466066a0308402410508fa374abd7aa13cbd44f"
+sha256 = "8eb3ac4c27dbba263c71d88b6abdc645424bdd0ef8f254bc5cce06b88fab33dd"
 
 # Rootfs Modification Plan
 #
@@ -584,8 +611,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 #   (prefilled hugepages, crate::storage::hugepage_spares) MAP_SHARED.
 # The rest of VFIO passthrough is upstream's own on this base.
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fcvm/gpu-phone-9b58cc99"
-firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
+firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -633,8 +660,8 @@ patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
 # The gpu.arm64 build (see there).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fcvm/gpu-phone-9b58cc99"
-firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
+firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -685,8 +712,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # nested virtualization state in a snapshot and gives every runnable vCPU a paravirtual kick
 # at a snapshot load (#2131).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "fcvm/gpu-phone-9b58cc99"
-firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99-level-info"
+firecracker_commit = "2a793a34dddf90a2eb5997b37813582ab7a9e7a8"
 firecracker_args = "--enable-pci"
 boot_args = "net.ifnames=0"
 

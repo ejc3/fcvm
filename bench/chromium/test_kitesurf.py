@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -46,19 +47,16 @@ def png(width, height, pixel_of):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 class ReplayServer:
-    """corpus_serve.py on ephemeral ports, as a context manager."""
+    """corpus_serve.py on ephemeral ports, as a context manager. The server takes the
+    ports itself and says which: a port found free before it starts can be taken by
+    another program meanwhile, and the server then exits at once."""
 
     def __init__(self, *extra):
         self.extra = list(extra)
         self.tmp = tempfile.mkdtemp()
-        self.http, self.tls = free_port(), free_port()
+        # 0 takes a free one. A test sets both for a server that shares another's ports.
+        self.http = self.tls = 0
 
     def __enter__(self):
         # Output goes to a file, never a pipe nobody drains: CI's Python logs each
@@ -73,12 +71,16 @@ class ReplayServer:
              *self.extra], stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
+            exited = self.proc.poll() is not None
             with open(self.log_path) as handle:
-                if "replaying on" in handle.read():
-                    return self
-            if self.proc.poll() is not None:
+                said = handle.read()
+            ports = re.search(r"replaying on http://127\.0\.0\.1:(\d+) and https://127\.0\.0\.1:(\d+)\n", said)
+            if ports:
+                self.http, self.tls = int(ports[1]), int(ports[2])
+                return self
+            if exited:
                 self.log.close()
-                raise RuntimeError("corpus_serve exited during start-up")
+                raise RuntimeError(f"corpus_serve exited during start-up: {said}")
             time.sleep(0.05)
         self.proc.kill()
         self.proc.wait()

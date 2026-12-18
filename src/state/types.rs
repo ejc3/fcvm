@@ -248,6 +248,11 @@ pub struct VmConfig {
     pub dns_override: Option<Option<String>>,
     /// Which snapshot this process is serving or was cloned from
     pub snapshot_name: Option<String>,
+    /// The `generation_id` that snapshot had when this VM was restored from it or saved to it.
+    /// Another VM can replace the snapshot of that name, and then its memory is not this VM's
+    /// (`commands::common::parent_generation_matches`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_generation: Option<uuid::Uuid>,
     /// Process type: vm (podman run), serve (snapshot serve), clone (snapshot run)
     pub process_type: Option<ProcessType>,
     /// For clones: which serve process PID spawned this clone
@@ -334,6 +339,11 @@ pub struct VmConfig {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
+    /// Whether this VM's memory is advised for the host's transparent huge pages: a
+    /// `podman prepare`, or a clone whose load asked for them. Its snapshots record it, and
+    /// their restores ask for the pages they need instead of the setting the snapshot holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_thp: bool,
     /// Whether FUSE volumes use portable inode numbering (RemapFs)
     #[serde(default)]
     pub portable_volumes: bool,
@@ -387,7 +397,7 @@ pub struct VmConfig {
     /// guest accepted. False for a VM with no balloon device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
-    /// Queues of each drive when the VM was booted with more than one (--drive-queues). A
+    /// Queues of each drive when the VM was booted with more than one. A
     /// snapshot of the VM records it for the cold boots made from that snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_queues: Option<u16>,
@@ -403,6 +413,10 @@ pub struct VmConfig {
     /// file, and `snapshot create` refuses it.
     #[serde(default)]
     pub container_start_version: Option<u32>,
+    /// The version of each protocol this VM's fc-agent speaks with its host. A snapshot of the
+    /// VM carries them. None is a VM started by an fcvm that did not record them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_protocols: Option<crate::guest_protocols::GuestProtocols>,
     /// What runs in the guest: a Linux guest with fc-agent (every VM `podman run` starts),
     /// or a raw guest such as Windows (`fcvm vm run`), which runs no fc-agent. Linux for
     /// state files written before this field existed. Always written, so `fcvm ls --json`
@@ -459,6 +473,13 @@ impl VmConfig {
             self.container_start_version = None;
         }
         self.host_loopback_ports = limit;
+    }
+
+    /// Record that the VM's guest booted the fc-agent that ships with this fcvm: it applies a
+    /// restore's huge page mode, and speaks this fcvm's protocols.
+    pub fn booted_this_fcvms_agent(&mut self) {
+        self.guest_thp_restore = true;
+        self.guest_protocols = Some(crate::guest_protocols::ours());
     }
 
     /// The guest ports this VM's guest was set up to publish: the recorded set, or the guest
@@ -546,6 +567,7 @@ impl VmState {
                 guest_thp_restore: false,
                 dns_override: None,
                 snapshot_name: None,
+                snapshot_generation: None,
                 process_type: Some(ProcessType::Vm),
                 serve_pid: None,
                 uffd_mode: None,
@@ -561,6 +583,7 @@ impl VmState {
                 interactive: false,
                 labels: HashMap::new(),
                 hugepages: false,
+                host_thp: false,
                 portable_volumes: false,
                 user: None,
                 username: None,
@@ -578,6 +601,7 @@ impl VmState {
                 container_start_version: Some(
                     crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
                 ),
+                guest_protocols: Some(crate::guest_protocols::ours()),
                 guest: Guest::Linux,
                 firmware: None,
                 health_port: None,

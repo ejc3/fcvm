@@ -670,6 +670,20 @@ mount --bind /proc /newroot/proc
 mount --bind /sys /newroot/sys
 mount --bind /dev /newroot/dev
 
+# btrfs-convert keeps the ext4 filesystem it converted as a file in the subvolume
+# ext2_saved, so that the conversion can be undone. Nothing reads it. It goes before the
+# packages are installed, so that they can use the space it held. Blocks that nothing uses
+# again keep their old bytes in the image file, because setup does not trim the disk.
+if [ -d /newroot/ext2_saved ]; then
+    echo "FCVM Layer 2 Setup: Deleting the ext4 filesystem that btrfs-convert saved..."
+    if ! chroot /newroot btrfs subvolume delete --commit-after /ext2_saved || \
+        ! chroot /newroot btrfs subvolume sync /; then
+        echo "FCVM_SETUP_FAILED: ext2_saved was not deleted"
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+        echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f
+    fi
+fi
+
 # Install packages using chroot
 echo "FCVM Layer 2 Setup: Installing packages..."
 chroot /newroot /bin/bash /tmp/install-packages.sh
@@ -3419,6 +3433,7 @@ async fn boot_vm_for_setup(
                 true,
                 false,
                 crate::commands::common::firecracker_drive_queue(&firecracker_bin),
+                crate::commands::common::firecracker_takes_discard(&firecracker_bin),
             ),
         )
         .await?;
@@ -4489,9 +4504,9 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
-        "1e71936faf981e61f78c0718ff7565143475b775",
+        "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
 
     /// The fork commits whose arm64 snapshot load writes the complement of the saved bits to
@@ -4503,10 +4518,46 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
+        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
-        "1e71936faf981e61f78c0718ff7565143475b775",
+        "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
+
+    /// The fork commits whose arm64 snapshot holds the input line of every SPI
+    /// (`KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO`, `gic::gicv3::regs::level_info`, ejc3/firecracker),
+    /// one for each branch an arm64 profile builds. Without it a level-triggered interrupt
+    /// asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
+    const SAVES_SPI_LINES_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs and nested profiles.
+        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
+        // gpu.arm64: the same commit cherry-picked onto the gpu chain.
+        "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
+    ];
+
+    /// No device of fcvm's guests raises a level-triggered interrupt today, so a pin that
+    /// moves to a commit without the SPI lines fails no VM test.
+    #[test]
+    fn every_arm64_firecracker_pin_saves_the_spi_lines() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let global = &plan.firecracker.as_ref().unwrap().commit;
+        let mut checked = 0;
+        for (name, arches) in &plan.kernel_profiles {
+            let Some(profile) = arches.get("arm64") else {
+                continue;
+            };
+            // A profile that names no fork of its own runs the [firecracker] build.
+            let commit = profile.firecracker_commit.as_ref().unwrap_or(global);
+            checked += 1;
+            assert!(
+                SAVES_SPI_LINES_COMMITS.contains(&commit.as_str()),
+                "{name}.arm64 pins Firecracker {commit}, which is not known to save the SPIs' \
+                 input lines in a snapshot. Add it to SAVES_SPI_LINES_COMMITS once `git \
+                 merge-base --is-ancestor <a listed commit of its branch> {commit}` succeeds in \
+                 the fork, or the fix has been cherry-picked onto it"
+            );
+        }
+        assert!(checked > 3, "only {checked} arm64 profiles were checked");
+    }
 
     /// A pin that moves to a commit without that fix brings #2172 back, and only a test that
     /// reads KVM's own state as root would say so.

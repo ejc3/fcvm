@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 /// Verifies:
 /// - Root filesystem (/) is btrfs
 /// - No loopback file at /var/lib/containers/btrfs.img
+/// - Setup deleted the ext4 filesystem that btrfs-convert saved
 /// - Podman uses btrfs storage driver
 /// - Container runs successfully
 #[tokio::test]
@@ -89,6 +90,18 @@ async fn test_btrfs_rootfs_native() -> Result<()> {
         loopback_check, "absent",
         "Loopback file should not exist on native btrfs root, got: {}",
         loopback_check
+    );
+
+    // Setup deleted the ext4 filesystem that btrfs-convert saved.
+    println!("\n   Checking the subvolumes of the root filesystem...");
+    let subvolumes = common::exec_in_vm(fcvm_pid, &["btrfs", "subvolume", "list", "/"])
+        .await
+        .context("listing the root filesystem's subvolumes")?;
+    println!("  subvolumes: {}", subvolumes.trim());
+    assert!(
+        !subvolumes.contains("ext2_saved"),
+        "setup left btrfs-convert's copy of the ext4 filesystem: {}",
+        subvolumes
     );
 
     // Step 5: Verify btrfs storage driver

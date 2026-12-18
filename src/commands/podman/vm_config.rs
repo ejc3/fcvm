@@ -219,7 +219,8 @@ pub(crate) fn guest_dns(
 /// and threaded into BridgedNetwork from the same resolution, #863). Every
 /// other token is emitted from `launch_config`, the same hashed
 /// FirecrackerConfig the snapshot key is computed from, so the hashed value
-/// and the value the guest boots with cannot diverge (#821).
+/// and the value the guest boots with cannot diverge (#821). The one exception
+/// is `given_dns`, which every restore sets again.
 pub(crate) fn build_runtime_boot_args(
     network_config: &crate::network::NetworkConfig,
     launch_config: &crate::firecracker::FirecrackerConfig,
@@ -269,11 +270,11 @@ pub(crate) fn build_runtime_boot_args(
     // --dns override), else the hashed host fallback resolved at config
     // construction (#821).
     {
-        let dns = guest_dns(
-            network_config.dns_server.as_deref(),
-            &launch_config.host_dns,
-            &launch_config.dns_search,
-        );
+        let (host_dns, dns_search) = match &launch_config.given_dns {
+            Some(given) => (&given.servers, &given.search_domains),
+            None => (&launch_config.host_dns, &launch_config.dns_search),
+        };
+        let dns = guest_dns(network_config.dns_server.as_deref(), host_dns, dns_search);
 
         if !dns.servers.is_empty() {
             if !boot_args.is_empty() {
@@ -1220,7 +1221,51 @@ pub(super) struct VmSetupParams<'a> {
     /// (snapshots disabled) the fallback launch config is built from this
     /// same copy instead of reading the host again mid-launch.
     pub boot_inputs: GuestBootInputs,
+    /// Whether this is a `podman prepare`'s VM: it takes one full snapshot and ends.
+    pub prepare: bool,
 }
+
+/// How the VMM backs a cold-booted VM's memory.
+#[derive(Debug, PartialEq, Eq)]
+struct GuestMemoryPlan {
+    /// Keep KVM's dirty log, which a diff snapshot of this VM reads.
+    track_dirty_pages: bool,
+    /// Advise the memory for the host's transparent huge pages.
+    host_thp: bool,
+}
+
+/// The memory plan of a cold boot. `snapshots` is whether the run may take one.
+///
+/// A `podman prepare`'s VM takes one full snapshot of its whole memory and ends, so nothing
+/// reads its dirty log. The log makes KVM map guest memory in 4 KiB pages, so each first write
+/// to one is a fault of its own, and huge pages under it gain nothing. Without it the memory
+/// is advised for the host's transparent huge pages: a first write then maps 2 MiB. A guest
+/// that writes all of its memory while it boots (`init_on_free=1`) waits for those faults.
+///
+/// The advice is left out where it cannot apply or could cost more than it gains:
+/// `--hugepages` memory is on huge pages already, Firecracker refuses it for a `--mem` that is
+/// not a whole number of 2 MiB pages, a host kernel without transparent huge pages fails the
+/// madvise, and on the `nested` (NV2) profile a change of the host's mapping (khugepaged
+/// collapsing pages) can drop the inner guest's stage-2 mappings.
+fn guest_memory_plan(
+    snapshots: bool,
+    prepare: bool,
+    args: &RunArgs,
+    nv2: bool,
+    host_has_thp: bool,
+) -> GuestMemoryPlan {
+    GuestMemoryPlan {
+        track_dirty_pages: snapshots && !prepare,
+        host_thp: prepare
+            && host_has_thp
+            && !nv2
+            && !args.hugepages
+            && args.mem_mib().is_multiple_of(2),
+    }
+}
+
+/// The host's transparent huge page setting; absent from a kernel built without them.
+const HOST_THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
 
 /// Helper function that runs VM setup and returns VmManager on success.
 /// This allows the caller to cleanup network resources on error.
@@ -1361,6 +1406,11 @@ pub(crate) struct GuestBootInputs {
     /// resolver that was selected (CWE-200). Grouped, a narrowing cannot drop
     /// a server without dropping its domains.
     pub dns: Vec<crate::network::ResolverGroup>,
+    /// The servers of `dns` that did not answer this launch or that the guest cannot
+    /// reach. The guest is not given them (`answering`). They stay in `dns` and so in the snapshot key: a restore
+    /// gives its guest the servers that answer then, and one late answer must not
+    /// make another snapshot.
+    pub withheld_dns: Vec<String>,
     pub fuse_readers: Option<String>,
     pub fuse_trace_rate: Option<String>,
     pub fuse_max_write: Option<String>,
@@ -1375,15 +1425,49 @@ impl GuestBootInputs {
     /// emitted (neither the nameservers nor the search list), and hashing the
     /// host state anyway would only fragment cache keys between hosts whose
     /// guests boot identically.
-    pub(crate) fn resolve(
+    pub(crate) async fn resolve(
         dns_override: Option<&str>,
         runtime_config: &crate::commands::common::RuntimeConfig,
+        network_mode: crate::firecracker::FcNetworkMode,
     ) -> Self {
         // Read each resolv.conf source once and derive both the nameservers and
         // the search domains from that one snapshot: two reads could disagree
         // mid-launch, and the key hashes what this launch saw (#821).
         let sources = crate::network::RESOLV_CONF_SOURCES.map(crate::network::ResolvSource::read);
-        Self::from_sources(dns_override, &sources, runtime_config)
+        let mut inputs = Self::from_sources(dns_override, &sources, runtime_config);
+        // Off the runtime's thread: it waits for the servers' answers.
+        tokio::task::spawn_blocking(move || {
+            inputs.withhold_dns(network_mode, crate::network::silent_nameservers);
+            inputs
+        })
+        .await
+        .expect("asking the host's name servers panicked")
+    }
+
+    /// Set `withheld_dns` for a guest of `network_mode`. `silent` says which of the servers
+    /// it is given do not answer. It is asked about those the guest can reach: a routed
+    /// guest reaches no IPv4 server and a bridged one no IPv6 server, so the quick answer
+    /// of one must not cut short the wait for a server of use. The others are withheld
+    /// too, except when the host has no server that the guest can reach.
+    pub(super) fn withhold_dns(
+        &mut self,
+        network_mode: crate::firecracker::FcNetworkMode,
+        silent: impl Fn(&[String]) -> Vec<String>,
+    ) {
+        use crate::firecracker::FcNetworkMode;
+        let (reachable, others): (Vec<_>, Vec<_>) =
+            self.host_dns()
+                .into_iter()
+                .partition(|server| match network_mode {
+                    FcNetworkMode::Bridged => server.parse::<std::net::Ipv4Addr>().is_ok(),
+                    FcNetworkMode::Routed => server.parse::<std::net::Ipv6Addr>().is_ok(),
+                    FcNetworkMode::Rootless => true,
+                });
+        self.withheld_dns = if reachable.is_empty() {
+            Vec::new()
+        } else {
+            [silent(&reachable), others].concat()
+        };
     }
 
     /// The resolution above, over a named set of sources.
@@ -1423,6 +1507,7 @@ impl GuestBootInputs {
         };
         Self {
             dns,
+            withheld_dns: Vec::new(),
             fuse_readers: runtime_config
                 .fuse_readers
                 .map(|r| r.to_string())
@@ -1445,6 +1530,32 @@ impl GuestBootInputs {
             }
         }
         servers
+    }
+
+    /// These inputs with only the resolvers that the guest is given.
+    pub(crate) fn answering(&self) -> Self {
+        let mut given = self.clone();
+        let withheld = std::mem::take(&mut given.withheld_dns);
+        for group in &mut given.dns {
+            group.servers.retain(|server| !withheld.contains(server));
+        }
+        given.dns.retain(|group| !group.servers.is_empty());
+        given
+    }
+
+    /// What the guest is given where that is not what the key holds.
+    pub(crate) fn given_dns(
+        &self,
+        network_mode: crate::firecracker::FcNetworkMode,
+    ) -> Option<crate::network::ResolverGroup> {
+        if self.withheld_dns.is_empty() {
+            return None;
+        }
+        let given = self.answering().for_launch(network_mode, &[]);
+        Some(crate::network::ResolverGroup {
+            servers: given.host_dns(),
+            search_domains: given.dns_search(),
+        })
     }
 
     /// The search domains that belong to those resolvers.
@@ -1562,6 +1673,7 @@ pub(crate) fn build_launch_config(
 ) -> crate::firecracker::FirecrackerConfig {
     use crate::firecracker::{BootSource, Drive, FcNetworkMode, FirecrackerConfig, MachineConfig};
     let network_mode: FcNetworkMode = args.network.into();
+    let given_dns = boot_inputs.given_dns(network_mode);
     let boot_inputs = boot_inputs.for_launch(network_mode, volume_mappings);
     let extra_disks = snapshot_key_extra_disks(args);
 
@@ -1634,6 +1746,7 @@ pub(crate) fn build_launch_config(
         image_disk_identity: None,
         host_dns: boot_inputs.host_dns(),
         dns_search: boot_inputs.dns_search(),
+        given_dns,
         fuse_readers: boot_inputs.fuse_readers,
         fuse_trace_rate: boot_inputs.fuse_trace_rate,
         fuse_max_write: boot_inputs.fuse_max_write,
@@ -1941,6 +2054,7 @@ async fn run_vm_setup_inner(
         fc_config,
         runtime_config,
         boot_inputs,
+        prepare,
     } = params;
     // Setup storage - just need CoW copy (fc-agent is injected via initrd at boot)
     let disk = crate::commands::common::disk_store_of(disk_dir, vm_id)?
@@ -2068,12 +2182,18 @@ async fn run_vm_setup_inner(
     // Use fc_config from cache check if available, otherwise build fresh.
     // IMPORTANT: fc_config uses content-addressed base_rootfs path for cache key,
     // but launch must use per-instance CoW copy path (rootfs_path).
-    //
-    // Enable dirty page tracking only when snapshots are enabled (fc_config is Some).
-    // With hugepages, dirty tracking splits 2MB Stage 2 block mappings to 4K,
-    // so we avoid it when snapshots are disabled (--no-snapshot / FCVM_NO_SNAPSHOT).
-    let track_dirty_pages = fc_config.is_some();
-    let launch_config = fc_config
+    let host_thp_mode = std::fs::read_to_string(HOST_THP).ok();
+    let nv2 = vmm_extra_args
+        .as_deref()
+        .is_some_and(crate::setup::firecracker_args_enable_nv2);
+    let memory = guest_memory_plan(
+        fc_config.is_some(),
+        prepare,
+        args,
+        nv2,
+        host_thp_mode.is_some(),
+    );
+    let mut launch_config = fc_config
         .map(|config| config.with_rootfs_path(rootfs_path.to_path_buf()))
         .unwrap_or_else(|| {
             build_launch_config(
@@ -2087,6 +2207,18 @@ async fn run_vm_setup_inner(
                 volume_mappings,
             )
         });
+    if memory.host_thp {
+        // Set on the launch config only: the snapshot key is taken from the config before it.
+        launch_config.machine_config.huge_pages =
+            Some(crate::firecracker::TRANSPARENT_HUGE_PAGES.to_string());
+        vm_state.config.host_thp = true;
+    }
+    info!(
+        track_dirty_pages = memory.track_dirty_pages,
+        host_thp = memory.host_thp,
+        host_thp_mode = host_thp_mode.as_deref().map_or("absent", str::trim),
+        "guest memory"
+    );
 
     let mut runtime_boot_args = build_runtime_boot_args(network_config, &launch_config);
     if bootplan_over_vsock {
@@ -2105,7 +2237,7 @@ async fn run_vm_setup_inner(
         fc_args: vmm_extra_args,
         launch_config,
         boot_args: runtime_boot_args,
-        track_dirty_pages,
+        track_dirty_pages: memory.track_dirty_pages,
         image_disk_path: image_disk_path.map(|p| p.to_path_buf()),
         image_disk_identity,
         vsock_socket_path: vsock_socket_path.to_path_buf(),
@@ -2141,6 +2273,45 @@ async fn run_vm_setup_inner(
 
 #[cfg(test)]
 mod tests {
+    /// A prepare's VM keeps no dirty log and is advised for huge pages, where the advice can
+    /// apply. A run keeps its log while it may take a snapshot, and is never advised.
+    #[test]
+    fn only_a_prepares_vm_runs_untracked_on_transparent_huge_pages() {
+        use crate::cli::args::{Cli, Commands, PodmanCommands};
+        use clap::Parser as _;
+        let args = |extra: &[&str]| {
+            let mut argv = vec!["fcvm", "podman", "run", "--name", "t"];
+            argv.extend_from_slice(extra);
+            argv.push("nginx");
+            match Cli::try_parse_from(argv).unwrap().cmd {
+                Commands::Podman(podman) => match podman.cmd {
+                    PodmanCommands::Run(args) => args,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        };
+        let plain = args(&["--mem", "2048"]);
+        let plan = |snapshots, prepare, args: &_, nv2, thp| {
+            let plan = super::guest_memory_plan(snapshots, prepare, args, nv2, thp);
+            (plan.track_dirty_pages, plan.host_thp)
+        };
+        assert_eq!(plan(true, true, &plain, false, true), (false, true));
+        assert_eq!(plan(true, false, &plain, false, true), (true, false));
+        assert_eq!(plan(false, false, &plain, false, true), (false, false));
+        // No advice: nested virtualization, a host kernel without huge pages, hugetlbfs
+        // memory, and an odd size.
+        assert_eq!(plan(true, true, &plain, true, true), (false, false));
+        assert_eq!(plan(true, true, &plain, false, false), (false, false));
+        for extra in [&["--hugepages", "--mem", "2048"][..], &["--mem", "2049"]] {
+            assert_eq!(
+                plan(true, true, &args(extra), false, true),
+                (false, false),
+                "{extra:?}"
+            );
+        }
+    }
+
     /// A proxy the host reaches on its loopback address is, inside a guest, the guest's
     /// own loopback, so every pull through it failed with "proxyconnect tcp: dial tcp
     /// 127.0.0.1:<port>: connection refused" (#1461). A rootless guest reaches the host's
@@ -2523,8 +2694,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_prefers_runtime_config_fuse_readers_and_drops_fallback_on_dns_override() {
+    #[tokio::test]
+    async fn resolve_prefers_runtime_config_fuse_readers_and_drops_fallback_on_dns_override() {
         let runtime_config = crate::commands::common::RuntimeConfig {
             firecracker_bin: None,
             firecracker_args: None,
@@ -2532,7 +2703,12 @@ mod tests {
             fuse_readers: Some(8),
             gpu_driver_image: None,
         };
-        let inputs = GuestBootInputs::resolve(Some("10.0.2.2"), &runtime_config);
+        let inputs = GuestBootInputs::resolve(
+            Some("10.0.2.2"),
+            &runtime_config,
+            crate::firecracker::FcNetworkMode::Rootless,
+        )
+        .await;
         assert_eq!(inputs.fuse_readers.as_deref(), Some("8"));
         assert!(
             inputs.host_dns().is_empty(),

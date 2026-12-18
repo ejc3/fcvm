@@ -150,6 +150,10 @@ books; `fork-chain` runs in all eight.
 that is R5 alone (`today_r5_*`, `Proofs.lean`). `strayEnable` is not searched for the NV2 rule
 books: no NV2 configuration has an offline CPU.
 
+`lostDeviceIrq` (level device only) is break 3 of `BREAKS.md`, and fcvm's pins of both VMMs
+no longer have it: they save and restore `KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO` (#2173), the rule
+`levelInfo` that `forkChain_repaired` adds. The rows keep the commits they name.
+
 [a] For a guest hypervisor every cell is about the model's guest hypervisor, which is an
 ordinary guest with its tick on the physical counter and one mask of its nested guest: see
 "What `nv` covers". R1 to R3 say nothing of its other interrupt state. The model's guest

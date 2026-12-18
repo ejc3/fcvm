@@ -3019,7 +3019,7 @@ async fn test_clone_port_forward_bridged() -> Result<()> {
         "  Testing port forwarding via veth IP {}:{}...",
         veth_host_ip, host_port
     );
-    let forward_result = tokio::process::Command::new("curl")
+    let forward_result = tokio::process::Command::from(common::direct_curl())
         .args([
             "-s",
             "--max-time",
@@ -4000,9 +4000,18 @@ async fn test_snapshot_export_delete_import_restores() -> Result<()> {
         // create from a VM with no parent snapshot (cold-booted, as in the SnapshotDisabled
         // lane) has already recorded one through its probe. A create from a restored VM may
         // inherit its parent's write set and run no probe. So the pages are added to whatever
-        // the create left, and the sidecar must then hold exactly the union of the two.
+        // the create left, and the sidecar must then hold exactly the union of the two. They
+        // are pages of data: the kernel answers a clone's accesses to a long hole, and a
+        // memory server replays nothing into one.
         let created = snapshots.load_snapshot(&snapshot_name).await?;
-        let added = vec![(0, 16 * 4096), (1 << 20, 4096)];
+        let added: Vec<(u64, u64)> = data_pages(&snapshot_dir.join("memory.bin"), 32)?
+            .into_iter()
+            .map(|page| (page, 4096))
+            .collect();
+        anyhow::ensure!(
+            !added.is_empty(),
+            "the memory file of {snapshot_name} holds no data"
+        );
         let before = {
             let (store, before) = snapshot_working_set(&snapshot_name)?;
             anyhow::ensure!(
@@ -4847,6 +4856,41 @@ fn filled_holes_by_vm(log: &str) -> Vec<(String, u64)> {
     replayed_by_vm(log, "filled_holes_mapped=")
 }
 
+/// How many 4 KiB pages of `runs`, each an (offset, length), are all zeros in the memory image at `mem_path`. A MINOR
+/// server leaves exactly those pages of its backing memfd as holes.
+fn zero_pages_in(
+    mem_path: &std::path::Path,
+    runs: impl Iterator<Item = (u64, u64)>,
+) -> Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let image = std::fs::File::open(mem_path)?;
+    let mut page = [0u8; 4096];
+    let mut zero = 0;
+    for (start, len) in runs {
+        for offset in (start..start + len).step_by(page.len()) {
+            image.read_exact_at(&mut page, offset)?;
+            zero += u64::from(page.iter().all(|byte| *byte == 0));
+        }
+    }
+    Ok(zero)
+}
+
+/// Whether a replay that mapped `mapped` pages at filled holes kept to the `recorded` ones. Fewer is
+/// no failure: replay does not map a page that the guest faulted in before replay reached it, nor
+/// one that the host has swapped out.
+fn mapped_only_recorded_holes(mapped: Option<u64>, recorded: u64) -> bool {
+    mapped.is_some_and(|mapped| mapped <= recorded)
+}
+
+#[test]
+fn a_replay_may_map_fewer_holes_than_the_recording_names() {
+    assert!(mapped_only_recorded_holes(Some(512), 512));
+    assert!(mapped_only_recorded_holes(Some(510), 512));
+    assert!(!mapped_only_recorded_holes(Some(513), 512));
+    assert!(!mapped_only_recorded_holes(Some(1), 0));
+    assert!(!mapped_only_recorded_holes(None, 0));
+}
+
 /// Prefetched page count for one exact clone. A serve log can contain entries for several
 /// clones, so callers must never infer clone identity from log ordering.
 fn prefetched_pages_for_vm(prefetched: &[(String, u64)], vm_id: &str) -> Option<u64> {
@@ -5326,15 +5370,17 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
         let mut generation_lock_name = snapshot_dir_name.to_os_string();
         generation_lock_name.push(".lock");
         let generation_lock_path = snapshot_dir.with_file_name(generation_lock_name);
-        let recorded_pages = fcvm::uffd::WorkingSetStore::open(
+        let recorded = fcvm::uffd::WorkingSetStore::open(
             &mem_path,
             mem_len,
             &snapshot_dir.join("config.json"),
             &generation_lock_path,
             &fcvm::uffd::WorkingSetKey::UNKEYED,
         )?
-        .to_prefetch()
-        .len();
+        .to_prefetch();
+        let recorded_pages = recorded.len();
+        let recorded_holes =
+            zero_pages_in(&mem_path, recorded.runs().map(|run| (run.offset, run.len)))?;
         anyhow::ensure!(
             recorded_pages > 0,
             "the recorded working set must not be empty"
@@ -5384,19 +5430,26 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
             100.0 - (replay_faults as f64 / recorder_faults as f64) * 100.0
         );
 
-        // MINOR only. Clone 1 filled every hole it touched without a fault, so its recording
-        // holds no hole and clone 2's replay maps none. Clone 2's touches of those filled
-        // holes were MINOR faults, which it recorded, so once its faults are merged the next
-        // clone's replay asks the memfd about them and maps them.
+        // MINOR only. A clone fills a hole it touches without a fault, so the page it touched
+        // is not in its recording. The kernel decides how much one such touch fills. With 4 KiB
+        // pages it is that page, and clone 1's recording holds no hole. With large shmem pages
+        // (`transparent_hugepage/shmem_enabled` other than `never`) it is up to 2 MiB, and
+        // clone 1's later touch of a page filled that way is a MINOR fault, which it records.
+        // So clone 2's replay maps no hole but those the recording names. Clone 2's touches of
+        // filled holes are MINOR faults, which it records, so once its faults are merged the next
+        // clone's replay asks the memfd about them and maps them: clone B below must map some.
         let minor = uffd_mode == "minor";
         if minor {
             let replay_filled = filled_holes_by_vm(&log)
                 .into_iter()
                 .find_map(|(vm, pages)| (vm == *replay_vm_id).then_some(pages));
             anyhow::ensure!(
-                replay_filled == Some(0),
-                "clone 2 replays clone 1's recording, which holds no hole clone 1 filled, yet \
-                 its replay reported filled_holes_mapped={replay_filled:?}"
+                mapped_only_recorded_holes(replay_filled, recorded_holes),
+                "clone 1's recording names {recorded_holes} holes of the memory image, yet clone \
+                 2's replay reported filled_holes_mapped={replay_filled:?}"
+            );
+            println!(
+                "  ✓ clone 2's replay mapped {replay_filled:?} of the {recorded_holes} recorded holes"
             );
             serve_log_until(&serve_log, 60, "clone 2's faults to be merged", |log| {
                 log.lines().any(|line| {
@@ -5573,12 +5626,12 @@ async fn fpr_mount(pid: u32, fill_mib: u64) -> Result<()> {
     Ok(())
 }
 
-/// Take `fill_mib` MiB of the guest's free memory.
-async fn fpr_fill(pid: u32, fill_mib: u64) -> Result<()> {
+/// Take `fill_mib` MiB of the guest's free memory, with the bytes of `source`.
+async fn fpr_fill(pid: u32, fill_mib: u64, source: &str) -> Result<()> {
     common::exec_in_vm(
         pid,
         &[&format!(
-            "/usr/bin/dd if=/dev/zero of={FPR_TMPFS}/fill bs=1M count={fill_mib} status=none"
+            "/usr/bin/dd if={source} of={FPR_TMPFS}/fill bs=1M count={fill_mib} status=none"
         )],
     )
     .await
@@ -5639,13 +5692,14 @@ fn rss_anon_mib(pid: u32) -> Result<u64> {
 /// reported memory itself: its resident memory falls, the VM keeps answering, and
 /// memory the guest still holds is intact.
 ///
-/// The sizes come from the guest. Each clone drops its file cache, reads MemFree,
-/// and fills a tmpfs with 70 percent of it. Deleting the file frees that memory,
-/// and the guest reports it over the next seconds. The copy-mode clone then waits
-/// until the memory server has heard of half the fill given back, counted from the
-/// delete, and fills the same amount again. The memory the clone has not given back
-/// is then at most MemFree less half the fill, which is less than the fill, so part
-/// of the second fill has to land on memory the clone gave back.
+/// The sizes come from the guest. The source drops its file cache, reads MemFree, and
+/// fills a tmpfs with 70 percent of it before the snapshot. The copy-mode clone deletes
+/// that file, which frees the memory, and the guest reports it over the next seconds. The
+/// clone waits until the memory server has heard of half the fill given back, counted from
+/// the delete, and fills the same amount again. The free memory the clone has not given
+/// back is then at most the source's MemFree less half the fill, which is less than the
+/// fill, so part of the second fill has to land on memory the clone gave back. The
+/// File-backed clone deletes the source's fill and does the same with a fill of its own.
 ///
 /// The source boots with `--no-snapshot`: the snapshot key does not cover the fcvm
 /// binary, so a cached source would hide a boot request that stopped carrying the
@@ -5711,6 +5765,19 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
                  its balloon are {features}, and bit 5 is not set"
             ));
         }
+
+        // The fill is data in the snapshot, so its memory stays with the memory server. Free
+        // memory goes to the kernel at the restore, and the server hears nothing of it.
+        let free_mib = guest_free_mib_after_dropping_caches(source_pid).await?;
+        anyhow::ensure!(
+            free_mib >= LEAST_FREE_MIB,
+            "control: the source has {free_mib} MiB free of {MEM_MIB}"
+        );
+        let source_fill_mib = free_mib * 7 / 10;
+        fpr_mount(source_pid, source_fill_mib).await?;
+        fpr_fill(source_pid, source_fill_mib, "/dev/urandom")
+            .await
+            .context("the source's fill")?;
 
         // A failed create may still have installed a partial generation, so cleanup
         // owns this tag from before the create.
@@ -5783,19 +5850,9 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
             .await
             .context("the copy-mode clone never became healthy")?;
 
-        let free_mib = guest_free_mib_after_dropping_caches(clone_pid).await?;
-        anyhow::ensure!(
-            free_mib >= LEAST_FREE_MIB,
-            "control: the copy-mode clone has {free_mib} MiB free of {MEM_MIB}"
-        );
-        let fill_mib = free_mib * 7 / 10;
+        guest_free_mib_after_dropping_caches(clone_pid).await?;
+        let fill_mib = source_fill_mib;
         let half_fill_mib = fill_mib / 2;
-        fpr_mount(clone_pid, fill_mib).await?;
-        fpr_fill(clone_pid, fill_mib)
-            .await
-            .context("the first fill")?;
-        // Counted from here. A block the guest reported before the fill and the
-        // fill then took is in use again, and is not free memory given back.
         let before_free = remembered_bytes(
             &tokio::fs::read_to_string(&serve_log)
                 .await
@@ -5822,7 +5879,7 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
                  {fill_mib} MiB, not the {half_fill_mib} MiB that is half of it: {error:#}"
             ));
         }
-        fpr_fill(clone_pid, fill_mib)
+        fpr_fill(clone_pid, fill_mib, "/dev/zero")
             .await
             .context("the second fill")?;
 
@@ -5894,6 +5951,9 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
         let (vmm_pid, _) = find_firecracker_descendant(file_pid)
             .context("control: no firecracker process under the File-backed clone")?;
 
+        // The source's fill goes first: this part fills memory of its own.
+        fpr_free(file_pid).await?;
+
         // Memory the guest keeps across the discards, to be read back afterwards.
         let keep_md5 = || async {
             common::exec_in_vm(file_pid, &["/usr/bin/md5sum /dev/shm/fcvm-fpr-keep"])
@@ -5922,7 +5982,7 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
         let fill_mib = free_mib * 7 / 10;
         let half_fill_mib = fill_mib / 2;
         fpr_mount(file_pid, fill_mib).await?;
-        fpr_fill(file_pid, fill_mib)
+        fpr_fill(file_pid, fill_mib, "/dev/zero")
             .await
             .context("the File-backed clone's fill")?;
         let filled = rss_anon_mib(vmm_pid)?;
@@ -5999,14 +6059,21 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
     combine_with_cleanup(verdict, cleanup_errors)
 }
 
-/// `hole_zero_filled` from the memory server's exit line for the clone `vm_id`: the faults on
-/// holes of the memory file that it answered with zeros. `None` when no exit line for that
-/// clone carries the field.
-fn hole_zero_fills_for(log: &str, vm_id: &str) -> Option<u64> {
+/// `hole_zero_filled` and `holes_before_hand_over` from the memory server's exit line for the
+/// clone `vm_id`: the faults on holes of the memory file that it answered with zeros, and those
+/// of them it met before the kernel had all the long holes. `None` when no exit line for that
+/// clone carries both.
+fn hole_zero_fills_for(log: &str, vm_id: &str) -> Option<(u64, u64)> {
     log.lines()
         .filter(|line| line.contains("VM exited"))
         .filter(|line| field(line, "vm_id=").as_deref() == Some(vm_id))
-        .find_map(|line| field(line, "hole_zero_filled=")?.parse().ok())
+        .find_map(|line| {
+            let count = |name: &str| field(line, name)?.parse().ok();
+            Some((
+                count("hole_zero_filled=")?,
+                count("holes_before_hand_over=")?,
+            ))
+        })
 }
 
 /// The sha256 of each of `paths` inside the guest of the VM `pid`, in order.
@@ -6027,23 +6094,75 @@ async fn guest_sha256s(pid: u32, paths: &[&str]) -> Result<Vec<String>> {
     Ok(sums)
 }
 
+/// The next hole or data of `file` from `from` on, or `end` when there is none.
+fn next_extent(file: &std::fs::File, from: i64, whence: libc::c_int, end: i64) -> Result<i64> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: lseek on an open file has no memory preconditions.
+    match unsafe { libc::lseek(file.as_raw_fd(), from, whence) } {
+        at if at >= 0 => Ok(at),
+        // No data after `from`: the rest is one hole.
+        _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) => Ok(end),
+        _ => Err(std::io::Error::last_os_error()).context("seeking in the memory file"),
+    }
+}
+
+/// The bytes of `path` in holes of at least `long` bytes, and in shorter ones.
+fn hole_bytes(path: &std::path::Path, long: u64) -> Result<(u64, u64)> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let end = i64::try_from(file.metadata()?.len())?;
+    let (mut at, mut long_bytes, mut short_bytes) = (0, 0, 0);
+    while at < end {
+        let hole = next_extent(&file, at, libc::SEEK_HOLE, end)?;
+        at = if hole < end {
+            next_extent(&file, hole, libc::SEEK_DATA, end)?
+        } else {
+            end
+        };
+        let len = u64::try_from(at - hole)?;
+        *(if len >= long {
+            &mut long_bytes
+        } else {
+            &mut short_bytes
+        }) += len;
+    }
+    Ok((long_bytes, short_bytes))
+}
+
+/// The offsets of the first page of each of the first `count` runs of data in `path`.
+fn data_pages(path: &std::path::Path, count: usize) -> Result<Vec<u64>> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let end = i64::try_from(file.metadata()?.len())?;
+    let (mut at, mut pages) = (0, Vec::new());
+    while pages.len() < count {
+        let data = next_extent(&file, at, libc::SEEK_DATA, end)?;
+        if data >= end {
+            break;
+        }
+        pages.push(u64::try_from(data)?);
+        at = next_extent(&file, data, libc::SEEK_HOLE, end)?;
+    }
+    Ok(pages)
+}
+
 /// HOLES IN THE MEMORY FILE, END TO END. A Full snapshot stores the guest's all-zero pages
-/// as holes in memory.bin, and a copy-mode memory server answers a fault on a hole with the
-/// kernel's zero page without reading the file. The source writes a file of zeros and a
-/// control file of random bytes to /dev/shm before the snapshot. A copy-mode clone reads both
-/// back with the checksums the source took, and the server's exit line counts at least one
-/// fault answered from a hole for every page of the zero file.
+/// as holes in memory.bin. A copy-mode memory server gives the holes of 64 KiB and more to the
+/// kernel, which answers a touch there with zeros and tells nobody, and answers a fault on a
+/// shorter one with the kernel's zero page. Neither reads the file. The source writes a file of
+/// zeros and a control file of random bytes to /dev/shm before the snapshot. Two clones read
+/// both back with the checksums the source took, the second after replay of what the first
+/// asked for.
 ///
-/// Those faults are recorded. The serve records for an hour after each clone's handshake, so
-/// the first clone's reads, which come after it is healthy, fall inside the window however
-/// slowly it boots. A second clone replays them, so its replay fills at least the zero file's
-/// pages with zeros, it reads both files back with the same checksums, and it takes fewer
-/// faults on holes than the zero file has pages.
+/// For each clone the server says how much it gave away, which is what the long holes of
+/// memory.bin add up to, and from then on it answers no more faults on holes than the short ones
+/// have pages. It gives them away beside the clone's faults, so a page of a long hole that the
+/// VMM or the guest touches first is a fault it answers. The first clone reads part of the zero
+/// file with that thread held, so it has such faults every time. The second is not held.
+///
+/// Each clone takes fewer faults in all than the zero file has pages: with its pages stored as
+/// data, or served one by one, reading it would take that many.
 ///
 /// The source boots with `--no-snapshot`, so its user snapshot is Full. A snapshot over a
-/// cached parent is a Diff, whose dirty zero pages are written as data. This needs a
-/// Firecracker whose Full dump leaves all-zero pages as holes. With one that writes them as
-/// data, memory.bin has no holes and the count is zero.
+/// cached parent is a Diff, whose dirty zero pages are written as data.
 #[tokio::test]
 async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
     const MEM_MIB: &str = "2048";
@@ -6051,10 +6170,16 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
     const RANDOM_FILE: &str = "/dev/shm/fcvm-holes-random";
     const ZERO_BYTES: u64 = 256 << 20;
     const RANDOM_BYTES: u64 = 16 << 20;
+    // What the first clone reads of the zero file while its hand-over is held: more pages than
+    // the short holes have, and few enough that the clone stays under the zero file's pages.
+    const HELD_BYTES: u64 = 64 << 20;
+    const HANDED_OVER: &str = "handed the clone's free memory to the kernel";
     // SAFETY: sysconf has no preconditions.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .context("reading the host page size")?;
     let (source_name, clone_name, snapshot_name, _) = common::unique_names("holes");
+    let hold_dir = tempfile::tempdir().context("creating the directory of the hold's file")?;
+    let release = hold_dir.path().join("release");
     let snapshot_path = fcvm::paths::snapshot_dir().join(&snapshot_name);
     let mut source: Option<(tokio::process::Child, u32)> = None;
     let mut serve: Option<(tokio::process::Child, u32)> = None;
@@ -6116,6 +6241,53 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         common::create_snapshot_by_pid(source_pid, &snapshot_name)
             .await
             .context("creating the snapshot")?;
+        let (long_holes, short_holes) = hole_bytes(&snapshot_path.join("memory.bin"), 64 << 10)?;
+        println!(
+            "  memory.bin: {} MiB in holes of 64 KiB and more, {} pages in shorter ones",
+            long_holes >> 20,
+            short_holes / page
+        );
+        // The most a clone may ask the server for: fewer faults in all than the zero file has
+        // pages, and once the long holes are given away, no more on holes than the short ones
+        // have.
+        let zero_pages = ZERO_BYTES / page;
+        let checks = |log: &str, vm: &str, faults: u64| -> Vec<String> {
+            let mut wrong = Vec::new();
+            let handed = log
+                .lines()
+                .filter(|line| line.contains(HANDED_OVER))
+                .find(|line| field(line, "vm_id=").as_deref() == Some(vm));
+            let mib = handed.and_then(|line| field(line, " mib=")?.parse().ok());
+            let refused = handed.and_then(|line| field(line, "refused=")?.parse().ok());
+            let (on_holes, before) = hole_zero_fills_for(log, vm).unzip();
+            let after = on_holes.zip(before).map(|(all, before)| all - before);
+            println!(
+                "  {vm}: {mib:?} MiB given to the kernel ({refused:?} holes refused), {faults} \
+                 faults, {on_holes:?} of them on holes, {before:?} of these before the kernel \
+                 had them; the zero file is {zero_pages} pages"
+            );
+            if mib != Some(long_holes >> 20) || refused != Some(0u64) {
+                wrong.push(format!(
+                    "the server gave {mib:?} MiB of {vm} to the kernel ({refused:?} holes \
+                     refused), and the long holes of memory.bin are {} MiB",
+                    long_holes >> 20
+                ));
+            }
+            if after.is_none_or(|pages| pages > short_holes / page) {
+                wrong.push(format!(
+                    "the server answered {after:?} faults of {vm} on holes after it had given \
+                     the long ones away, and the holes it keeps have {} pages",
+                    short_holes / page
+                ));
+            }
+            if faults >= zero_pages {
+                wrong.push(format!(
+                    "{vm} took {faults} faults, not fewer than the {zero_pages} pages of the \
+                     zero file it read"
+                ));
+            }
+            wrong
+        };
 
         let serve_args = [
             "snapshot",
@@ -6126,10 +6298,14 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             "--uffd-prefetch-record-window",
             "3600",
         ];
-        let (child, serve_pid, serve_log) =
-            common::spawn_fcvm_with_log_path(&serve_args, "uffd-serve-holes")
-                .await
-                .context("spawning the memory server")?;
+        // The first clone's hand-over waits until that clone has read `HELD_BYTES`.
+        let hold = format!("uffd.pre_hand_over:block_until_file:{}", release.display());
+        let (child, serve_pid, serve_log) = common::spawn_fcvm_with_env_and_log_path(
+            &serve_args,
+            &[("FCVM_FAILPOINT", hold.as_str())],
+        )
+        .await
+        .context("spawning the memory server")?;
         serve = Some((child, serve_pid));
         common::poll_serve_ready(&snapshot_name, serve_pid, 60).await?;
         // The server maps the holes of memory.bin once it has bound its socket, and serves
@@ -6163,6 +6339,19 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         common::poll_health_by_pid(clone_pid, 150)
             .await
             .context("the copy-mode clone never became healthy")?;
+        common::exec_in_vm(
+            clone_pid,
+            &[&format!(
+                "/usr/bin/head -c {HELD_BYTES} {ZERO_FILE} > /dev/null"
+            )],
+        )
+        .await
+        .context("reading the zero file while the hand-over is held")?;
+        std::fs::write(&release, b"").context("letting the hand-over go on")?;
+        serve_log_until(&serve_log, 60, "the hand-over", |log| {
+            log.contains(HANDED_OVER)
+        })
+        .await?;
 
         let clone_sums = guest_sha256s(clone_pid, &[ZERO_FILE, RANDOM_FILE]).await?;
         for ((path, want), got) in [ZERO_FILE, RANDOM_FILE]
@@ -6186,37 +6375,19 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             !faults_by_vm(log).is_empty()
         })
         .await?;
-        let zero_pages = ZERO_BYTES / page;
-        let first_vm = faults_by_vm(&log)[0].0.clone();
-        match hole_zero_fills_for(&log, &first_vm) {
-            None => wrong.push(
-                "the memory server's exit line for the clone has no hole_zero_filled field"
-                    .to_string(),
-            ),
-            Some(fills) => {
-                println!(
-                    "  copy-mode clone: {fills} faults answered from holes; the zero file is \
-                     {zero_pages} pages"
-                );
-                if fills == 0 {
-                    wrong.push(
-                        "the memory server answered no fault from a hole: memory.bin stored the \
-                         guest's zero pages as data, or the server did not map its holes"
-                            .to_string(),
-                    );
-                } else if fills < zero_pages {
-                    wrong.push(format!(
-                        "the memory server answered {fills} faults from holes, fewer than the \
-                         {zero_pages} pages of the zero file the clone read, so part of that \
-                         file was served from memory.bin as data"
-                    ));
-                }
-            }
+        let (first_vm, faults) = faults_by_vm(&log)[0].clone();
+        wrong.extend(checks(&log, &first_vm, faults));
+        let before = hole_zero_fills_for(&log, &first_vm).map(|(_, before)| before);
+        if before.is_none_or(|pages| pages <= short_holes / page) {
+            wrong.push(format!(
+                "{first_vm} read {} pages of zeros while its long holes were still the \
+                 server's, which counted {before:?} faults on holes before the kernel had them",
+                HELD_BYTES / page
+            ));
         }
 
-        // The first clone's faults on the zero file's holes were recorded. Once they are
-        // merged into the working set, a second clone's replay fills those pages with zeros,
-        // so its reads of the zero file take no fault.
+        // Once the first clone's faults are merged into the working set, a second clone replays
+        // them beside the memory that was given to the kernel.
         serve_log_until(
             &serve_log,
             60,
@@ -6262,36 +6433,10 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
             faults_by_vm(log).len() >= 2
         })
         .await?;
-        let replay_vm = faults_by_vm(&log)[1].0.clone();
-        let replayed = replayed_by_vm(&log, "hole_zero_filled_pages=")
-            .into_iter()
-            .find_map(|(vm, pages)| (vm == replay_vm).then_some(pages));
-        let replay_fills = hole_zero_fills_for(&log, &replay_vm);
-        println!(
-            "  replaying clone: replay filled {replayed:?} pages of holes with zeros, and \
-             {replay_fills:?} faults were answered from holes"
-        );
-        match replayed {
-            None => wrong.push(
-                "the replaying clone has no replay line with hole_zero_filled_pages".to_string(),
-            ),
-            Some(pages) if pages < zero_pages => wrong.push(format!(
-                "replay filled {pages} pages of holes with zeros, fewer than the {zero_pages} \
-                 pages of the zero file the first clone read"
-            )),
-            Some(_) => {}
-        }
-        match replay_fills {
-            None => wrong.push(
-                "the memory server's exit line for the replaying clone has no hole_zero_filled \
-                 field"
-                    .to_string(),
-            ),
-            Some(fills) if fills >= zero_pages => wrong.push(format!(
-                "the replaying clone still took {fills} faults on holes, not fewer than the \
-                 {zero_pages} pages of the zero file its replay should have filled"
-            )),
-            Some(_) => {}
+        let (replay_vm, faults) = faults_by_vm(&log)[1].clone();
+        wrong.extend(checks(&log, &replay_vm, faults));
+        if prefetched_pages_for_vm(&prefetched_by_vm(&log), &replay_vm).unwrap_or(0) == 0 {
+            wrong.push("the second clone replayed nothing".to_string());
         }
         anyhow::Ok(())
     }
@@ -6312,8 +6457,12 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         ))),
     };
 
-    // The clones first, then the server they depend on, then the source.
+    // The clones first, then the server they depend on, then the source. A clone's end waits for
+    // its hand-over, so one that a failure above left held is let go before.
     let mut cleanup_errors = Vec::new();
+    if let Err(error) = std::fs::write(&release, b"") {
+        cleanup_errors.push(format!("letting the hand-over go on: {error}"));
+    }
     for (role, process) in [
         ("replaying clone", replay.take()),
         ("copy-mode clone", clone.take()),
@@ -7808,22 +7957,18 @@ const ASYNC_PF_NMI_SOURCE: &str = include_str!("data/async_pf_nmi.c");
 /// Without the fix the clone panicked within seconds in every run, after about 19,000 of the 262,144
 /// page faults 1 GiB takes.
 ///
-/// The NMIs come from the guest's PMU, and only an AMD host gives a Firecracker guest one: the Intel
-/// CPUID normalization (`update_performance_monitoring_entry`) zeroes leaf 0xA, so an Intel guest has
-/// no hardware events and cannot take this panic from perf. On Intel the test therefore asserts that
-/// precondition instead, so a Firecracker change that starts exposing the PMU there turns it red.
+/// The NMIs come from the guest's hardware counters, so the test covers the race only in a guest that
+/// has some. The pinned Firecracker gives no x86 guest any: on Intel the CPUID normalization
+/// (`update_performance_monitoring_entry`) zeroes leaf 0xA, and on AMD `KvmVm::new` turns the PMU off
+/// in KVM and denies its MSRs (upstream 3cab6eaa93). The test asks the guest. With a `cpu` event source
+/// the reproducer must sample on every thread. Without one it must open no event, and perf in that
+/// guest cannot raise the NMI.
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
 async fn test_async_pf_inside_nmi_does_not_panic_a_restored_guest() -> Result<()> {
     const FILL_MIB: u32 = 1024;
     const THREADS: u32 = 4;
     const READ_SECS: u64 = 20;
-    let host_is_intel = std::fs::read_to_string("/proc/cpuinfo")
-        .context("reading /proc/cpuinfo")?
-        .lines()
-        .find(|line| line.starts_with("vendor_id"))
-        .context("no vendor_id in /proc/cpuinfo")?
-        .ends_with("GenuineIntel");
     let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("apfnmi");
     let snapshot_path = fcvm::paths::snapshot_dir().join(&snapshot_name);
     let mut baseline: Option<(tokio::process::Child, u32)> = None;
@@ -7942,25 +8087,34 @@ async fn test_async_pf_inside_nmi_does_not_panic_a_restored_guest() -> Result<()
             }
             let out = common::exec_in_vm(clone_pid, &["cat /tmp/apfnmi.out"]).await.unwrap_or_default();
             if out.contains("survived") {
-                if host_is_intel {
-                    // An Intel guest has no PMU (see the doc comment), so the race is unreachable.
-                    anyhow::ensure!(
-                        out.contains("perf_event_open: No such file or directory")
-                            && out.contains(&format!("sampling events opened: 0 of {THREADS}")),
-                        "an Intel guest opened hardware sampling events, so Firecracker now \
-                         exposes the PMU there and this host must run the full check: {out:?}"
-                    );
-                    println!("  ✓ Intel guest has no hardware PMU, so perf cannot raise the NMIs");
-                } else {
-                    // Without sampling events the reads prove nothing: the race needs the NMIs.
-                    anyhow::ensure!(
-                        out.contains(&format!("sampling events opened: {THREADS} of {THREADS}")),
-                        "the reproducer could not open a hardware sampling event on every \
-                         thread: {out:?}"
-                    );
-                    println!(
-                        "  ✓ clone survived {READ_SECS} s of async page faults under call-chain sampling"
-                    );
+                let has_counters = common::exec_in_vm(
+                    clone_pid,
+                    &["if [ -e /sys/bus/event_source/devices/cpu ]; then echo yes; else echo no; fi"],
+                )
+                .await?;
+                match has_counters.trim() {
+                    "yes" => {
+                        // Without sampling events the reads prove nothing: the race needs the NMIs.
+                        anyhow::ensure!(
+                            out.contains(&format!("sampling events opened: {THREADS} of {THREADS}")),
+                            "the guest has hardware counters, but the reproducer could not open a \
+                             sampling event on every thread: {out:?}"
+                        );
+                        println!(
+                            "  ✓ clone survived {READ_SECS} s of async page faults under \
+                             call-chain sampling"
+                        );
+                    }
+                    "no" => {
+                        anyhow::ensure!(
+                            out.contains("perf_event_open: No such file or directory")
+                                && out.contains(&format!("sampling events opened: 0 of {THREADS}")),
+                            "the guest has no hardware counters, yet the reproducer opened \
+                             sampling events: {out:?}"
+                        );
+                        println!("  ✓ the guest has no hardware counters: the race is NOT covered here");
+                    }
+                    other => anyhow::bail!("unexpected answer about the guest's counters: {other:?}"),
                 }
                 break;
             }
@@ -10085,6 +10239,101 @@ async fn a_create_with_no_probe_leaves_the_recording_to_the_first_clone() -> Res
         let _ = child.wait().await;
     }
     let _ = common::delete_snapshot(&snapshot_name).await;
+    outcome
+}
+
+/// `snapshot create --inherit-working-set --no-probe` of a clone gives the new snapshot the
+/// working set of the clone's snapshot, page for page, and restores nothing. The clone's
+/// snapshot has no write set here, as an imported one has none, so without `--no-probe` the
+/// create would restore the new snapshot and add that clone's pages to the set.
+#[tokio::test]
+async fn a_create_with_no_probe_keeps_the_inherited_working_set() -> Result<()> {
+    let (baseline_name, clone_name, parent, child) = common::unique_names("wsinherit");
+    let (mut baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    // The default create of a cold-booted source: its probe records the parent's working set.
+    let created = async {
+        common::poll_health_by_pid(baseline_pid, 120).await?;
+        snapshot_create_said(baseline_pid, &parent, &[]).await
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline.wait().await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (status, said) = created?;
+        anyhow::ensure!(status.success(), "the parent's create failed: {said}");
+        let (sidecar, provisional) = write_set_paths(&parent)?;
+        anyhow::ensure!(
+            provisional.is_file(),
+            "the parent's create ran no probe: {said}"
+        );
+        std::fs::remove_file(&provisional)?;
+        let (_, recorded) = snapshot_working_set(&parent)?;
+        anyhow::ensure!(!recorded.is_empty(), "the parent has no working set");
+
+        // A memory server's clone, which claims no write set for the parent.
+        let (vm, pid) = common::spawn_fcvm_with_env(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &parent,
+                "--name",
+                &clone_name,
+            ],
+            &[("FCVM_FORCE_UFFD", "1")],
+        )
+        .await?;
+        clones.push((vm, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        anyhow::ensure!(!sidecar.exists(), "the clone recorded a write set");
+        let (status, said) = snapshot_create_said(
+            pid,
+            &child,
+            &[
+                "--inherit-working-set",
+                "--no-probe",
+                "--await-restore",
+                "60",
+            ],
+        )
+        .await?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        let (_, provisional) = write_set_paths(&child)?;
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set") && !provisional.exists(),
+            "the create restored the snapshot to record its sets: {said}"
+        );
+        let (_, inherited) = snapshot_working_set(&child)?;
+        anyhow::ensure!(
+            working_set_pages(&inherited) == working_set_pages(&recorded),
+            "the new snapshot's working set has {} pages, its parent's {}",
+            working_set_pages(&inherited).len(),
+            working_set_pages(&recorded).len()
+        );
+        Ok(())
+    }
+    .await;
+    for (mut vm, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = vm.wait().await;
+    }
+    let _ = common::delete_snapshot(&child).await;
+    let _ = common::delete_snapshot(&parent).await;
     outcome
 }
 

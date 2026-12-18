@@ -500,10 +500,15 @@ fn write_archive<W: Write>(
     let pmem_devices = &config.metadata.pmem_devices;
     crate::storage::pmem::check_snapshot_pmem_images(data_dir, pmem_devices)
         .with_context(|| format!("checking the pmem images of snapshot '{tag}'"))?;
-    let root = snapshot_disk_dir(dir).join(SNAPSHOT_DISK_FILE);
-    let image = config.metadata.image_disk_path.as_ref();
-    for disk in std::iter::once(&root).chain(image) {
-        crate::storage::arrival::ensure_whole(disk, "export the snapshot")?;
+    // By name, because a disk that a clone took while it was arriving left nothing in the
+    // directory.
+    let disks = snapshot_disk_dir(dir);
+    let small = &config.metadata.extra_disks;
+    let named = std::iter::once(disks.join(SNAPSHOT_DISK_FILE))
+        .chain(small.iter().map(|disk| disks.join(&disk.filename)))
+        .chain(config.metadata.image_disk_path.clone());
+    for disk in named {
+        crate::storage::arrival::ensure_whole(&disk, "export the snapshot")?;
     }
     let externals = open_externals(tag, &host.image_cache_dir, config)?;
     let manifest = build_manifest(
@@ -531,11 +536,12 @@ fn write_archive<W: Write>(
     let mut entries = Vec::with_capacity(files.len() + externals.len());
     for relative in &files {
         let is_memory = relative == Path::new(SNAPSHOT_MEMORY_FILE);
-        // What the writer has read of this file once the append returns, failed or not: an
-        // append that fails in the file's headers has read none of it.
+        // What the writer has read of this file once the append returns, failed or not. An
+        // append that fails in the file's headers has read none of it, except of the memory
+        // image, which is looked through for zero pages before its headers are written.
         let read_before = writer.data_bytes_read();
         let record = if let Some(mut memory) = memory.take_if(|_| is_memory) {
-            let appended = writer.append_snapshot_file(relative, &memory.file);
+            let appended = writer.append_memory_image(relative, &memory.file);
             memory.read = writer.data_bytes_read() > read_before;
             // `memory` is dropped at the end of this block, which ends the mark and gives
             // the file back now, not when the files that sort after it are written.
@@ -929,10 +935,7 @@ fn mincore_answers_for(file: &File) -> bool {
 /// on this host.
 fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    // The disk is whole ([`write_archive`]), and then its table says nothing.
-    let arrival_table = crate::storage::arrival::table_of(
-        &snapshot_disk_dir(Path::new("")).join(SNAPSHOT_DISK_FILE),
-    );
+    let disks = snapshot_disk_dir(Path::new(""));
     let mut pending = vec![PathBuf::new()];
     while let Some(relative_dir) = pending.pop() {
         let absolute = dir.join(&relative_dir);
@@ -947,7 +950,8 @@ fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
             if is_lock_or_temporary(&entry.file_name())
                 || is_write_set(&entry.file_name())
                 || is_keyed_working_set(&entry.file_name())
-                || relative == arrival_table
+                // The disks are whole ([`write_archive`]), and then a table says nothing.
+                || (relative_dir == disks && crate::storage::arrival::is_table(&relative))
                 || relative == Path::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
             {
                 continue;
@@ -1742,6 +1746,39 @@ pub(crate) mod tests {
         assert_eq!(manifest.memory.map(|memory| memory.len), Some(MEMORY_LEN));
     }
 
+    /// Firecracker writes a hole of less than 64 KiB in the guest's memory as zeros. The
+    /// export leaves them out again, so a guest that gets its memory from the archive holds
+    /// no page for them.
+    #[tokio::test]
+    async fn the_memory_images_zero_pages_are_not_exported() {
+        let fake = fake_snapshot();
+        std::fs::remove_file(fake.memory()).unwrap();
+        let zeros = vec![0u8; 15 * PAGE as usize];
+        let bytes = [pattern(1, PAGE), zeros, pattern(2, PAGE)].concat();
+        sparse(&fake.memory(), MEMORY_LEN, &[(MIB, bytes)]);
+        assert_eq!(
+            data_runs(&fake.memory()),
+            [(MIB, MIB + 17 * PAGE)],
+            "control: the zeros are data in the file"
+        );
+
+        let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+
+        let mut reader = ArchiveReader::new(archive.as_slice()).unwrap();
+        let mut runs = Vec::new();
+        while let Some(entry) = reader.next_entry().unwrap() {
+            if entry.name == EntryName::Snapshot("memory.bin".into()) {
+                while let Some((offset, bytes)) = reader.next_run().unwrap() {
+                    runs.push((offset, offset + bytes.len() as u64));
+                }
+            }
+        }
+        assert_eq!(
+            runs,
+            [(MIB, MIB + PAGE), (MIB + 16 * PAGE, MIB + 17 * PAGE)]
+        );
+    }
+
     /// A disk-only snapshot has no memory image: the manifest says so and the archive has
     /// no `memory.bin`.
     #[tokio::test]
@@ -1926,7 +1963,8 @@ pub(crate) mod tests {
 
         let dir = fake.dir();
         let mut create = tokio::spawn(async move {
-            crate::commands::common::acquire_snapshot_create_generation_locks(&dir, None).await
+            crate::commands::common::acquire_snapshot_create_generation_locks(&dir, None, false)
+                .await
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(500), &mut create)
@@ -2164,6 +2202,7 @@ pub(crate) mod tests {
             let _create = crate::commands::common::acquire_snapshot_create_generation_locks(
                 &fake.host.snapshots_dir.join(TAG),
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -2211,10 +2250,10 @@ pub(crate) mod tests {
         assert!(!in_use(&elsewhere), "the failed export kept its mark");
     }
 
-    /// The output fails while the memory image's headers are written, before any of its data
-    /// is read: the image keeps the pages it had in the page cache.
+    /// The output fails while the memory image's headers are written. The image has been read
+    /// by then, for its zero pages, so it leaves the page cache like one that was written.
     #[tokio::test]
-    async fn a_failure_in_the_memory_images_headers_leaves_the_image_in_the_page_cache() {
+    async fn a_failure_in_the_memory_images_headers_gives_the_image_back() {
         const MEMORY_NAME: &[u8] = b"GNU.sparse.name=snapshot/memory.bin\n";
         let fake = fake_snapshot();
         // One run that leaves 1024 bytes of the export's buffer free. The memory image's two
@@ -2247,13 +2286,13 @@ pub(crate) mod tests {
         assert!(
             refused.len() - name_at <= 512,
             "control: the refused write holds {} bytes after the memory image's pax records, \
-             so it came after the entry's file header and the image's data may have been read",
+             so it came after the entry's file header, not while the headers were written",
             refused.len() - name_at
         );
         assert_eq!(
             resident_pages(&mapped, 0, MEMORY_LEN),
-            cached,
-            "an export that read none of the memory image's data dropped it from the page cache"
+            0,
+            "an export that failed after it had read the memory image left it in the page cache"
         );
         assert!(!in_use(&fake.memory()), "the failed export kept its mark");
     }
@@ -2480,13 +2519,23 @@ pub(crate) mod tests {
         assert_reads_back(read_back(&files, "external/0"), &disk);
     }
 
+    fn small_disk() -> crate::storage::snapshot::SnapshotExtraDisk {
+        serde_json::from_value(serde_json::json!({
+            "filename": "disk-dir-0.raw", "mount_path": "/small", "read_only": true, "drive_id": "disk0",
+        }))
+        .unwrap()
+    }
+
     /// The archive of a disk that is still arriving would hold zeros for what is missing, and its
     /// digests would say that it is right. A table left beside a disk that is whole stays here.
     #[tokio::test]
     async fn a_disk_that_is_still_arriving_is_not_exported() {
         let (fake, externals) = fake_snapshot_with_externals();
         let root = fake.dir().join("disk/disk.raw");
-        for disk in [&root, &externals.image_disk] {
+        let small = fake.dir().join("disk/disk-dir-0.raw");
+        std::fs::write(&small, "a small disk").unwrap();
+        fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
+        for disk in [&root, &small, &externals.image_disk] {
             let table = crate::storage::arrival::table_of(disk);
             let states = |last: u32| [4096, 1, last].map(u32::to_ne_bytes).concat();
             std::fs::write(&table, states(0)).unwrap();
@@ -2500,6 +2549,22 @@ pub(crate) mod tests {
             let (_, files) = read_archive(&archive).unwrap();
             let mut names = files.iter().map(|file| file.name.to_string_lossy());
             assert!(!names.any(|name| name.contains("arriving")));
+        }
+    }
+
+    /// A clone takes a disk that is still arriving out of the snapshot, table and all.
+    #[tokio::test]
+    async fn a_snapshot_whose_disk_a_clone_took_is_not_exported() {
+        for name in ["disk.raw", "disk-dir-0.raw"] {
+            let (fake, _externals) = fake_snapshot_with_externals();
+            std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
+            fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
+            std::fs::remove_file(fake.dir().join("disk").join(name)).unwrap();
+            let out = SharedBuf::default();
+            let message = export_failure(&fake, out.clone()).await;
+            assert!(message.contains("looking for the disk"), "{message}");
+            assert!(message.contains(name), "{message}");
+            assert!(out.bytes().is_empty());
         }
     }
 

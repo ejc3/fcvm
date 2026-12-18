@@ -121,6 +121,15 @@ Snapshot a running VM and restore clones from it. Two modes: UFFD (memory server
 ./fcvm snapshot run --pid <serve_pid> --exec "curl localhost"
 ```
 
+A clone's disk is a copy-on-write copy of the snapshot's, and Linux caches a file by its
+inode, so the clone's reads start with nothing in memory, even right after a `snapshot
+import` has left the whole disk there. `snapshot run --snapshot <TAG> --take-cached-disk`
+gives the clone the snapshot's own file and leaves the snapshot the copy. Use it on a host
+that restores a snapshot once. The clone keeps a copy, with a warning, while another command
+uses the snapshot, when another user owns the disk, or when the snapshot is in a btrfs
+subvolume of its own, where fcvm puts it on btrfs when it can. On overlayfs, as in most
+containers, there are no subvolumes and the exchange works.
+
 A clone inherits the snapshot's port mappings, host address included. An address and
 port belong to one VM at a time, so a clone of a VM published on a host address fails
 to start with "Address already in use" while its source or another clone runs.
@@ -166,7 +175,9 @@ pre-start snapshot key, and the container the clone launches is given that value
 startup snapshot's container already runs with one, so the startup snapshot's name
 carries it. The guest's resolv.conf is rewritten with the resolvers and search domains a
 boot on the restoring host would give it, unless the snapshot was made with `--dns`; a
-restore that cannot write it fails.
+restore that cannot write it fails. A running container that has the guest's list gets the
+new one too. A container with a resolv.conf of its own, or with other name servers in it,
+keeps what it has.
 
 ### Building a Snapshot Without Leaving a VM Behind
 
@@ -195,6 +206,21 @@ Before it prints its record, `prepare` restores a snapshot that has no recorded 
 set once through a memory server and tears the clone down, which records the pages a
 restore touches. The first restore that follows replays them instead of faulting each one
 in. `--no-record-working-set` skips that restore.
+
+The VM a `prepare` boots runs without dirty page tracking and asks for the host's
+transparent huge pages, so a guest that writes much of its memory gets it faster. Restores
+of the snapshot use 4 KiB pages, as any other restore does. The host's
+`/sys/kernel/mm/transparent_hugepage/enabled` has to be `madvise` or `always`. The VM can
+take more host memory while it runs, because a 2 MiB page is taken whole.
+
+The gain depends on the host's free memory being in 2 MiB blocks, and a host that has just
+copied and unpacked images has few: its page cache is full. On a host that runs nothing
+else, empty the cache and let a huge page fault gather free memory before the `prepare`:
+
+```bash
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+```
 
 A `prepare` whose image import is already in the cache, from a `podman run` of the same
 image and VM shape, restores that pre-start snapshot instead of booting cold, then waits
@@ -564,9 +590,10 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
 | `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that) |
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
-| `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen) |
+| `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs, `--record-disk-reads <FILE>` lists which parts of its disks the VM uses) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
-| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>` |
+| `fcvm snapshot check` | Say whether this fcvm can restore a snapshot, from its `config.json` alone (`--config <FILE>`, or `-` for stdin), before anything else of it is fetched |
+| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>`, whose memory can follow later (`--memory-arrives`) |
 | `fcvm serve` | Start HTTP API server |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
@@ -587,7 +614,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --guest-thp <MODE>    Guest transparent huge pages: always, madvise or never (default: the guest kernel's); applied at boot and at every restore, not in the snapshot key, inherited by `snapshot run`
 --balloon <MIB>       Balloon device target; runs that differ only in the target share the pre-start snapshot
 --free-page-reporting Guest reports freed memory and the host takes it back (needs --balloon, Firecracker only, not with --hugepages; the run fails if the guest refuses it; in the snapshot key)
---drive-queues <N>    Queues of each drive, each served by a host thread (default: 1; at most --cpu; Firecracker only; in the snapshot key)
+--drive-queues <N>    Queues of each drive, each served by a host thread (default: one per vCPU; at most --cpu; Firecracker only, 1 elsewhere; in the snapshot key)
 --privileged          Allow device access and mknod in container
 --image-mode <MODE>   overlay (default), btrfs, or archive
 --portable-volumes    Path-hash inode numbers in the guest (snapshots restore held inodes by path either way)
@@ -642,7 +669,8 @@ Firecracker with two layers:
   and `fstatfs`, which that Firecracker calls and its filter omits. It has no process
   creation, exec, ptrace, mount, bpf, unshare or setns. The VMM runs with
   `MALLOC_ARENA_MAX=1`, so that glibc grows the heap with `brk`, which the allowlist has,
-  and not a thread's own arena with `mprotect`, which two of its three classes lack; and
+  and does not reserve an arena for each thread with a kind of `mmap` that three of the
+  four thread classes lack; and
   with `TZ=<UTC>0`, so that glibc reads no time zone file at the first log line, which the
   API and vCPU threads could not do. Firecracker's own log is therefore stamped in UTC.
 
@@ -693,11 +721,9 @@ not apply yet. Until it does, confinement narrows what a compromised VMM can ask
 kernel for; it is not a boundary between the VMM and the rest of the user's files.
 
 **A syscall outside the allowlist kills the VMM, and the guest with it.** fcvm logs at ERROR
-which Firecracker thread made which syscall. One case is known where the thread hangs
-instead: Firecracker's handler for the trap writes a log line, and a syscall trapped while
-that thread was already writing one (glibc reading the time zone file for the first line)
-left the API thread stopped, the guest running and nothing reported. `TZ=<UTC>0` removes
-that call; a trap in the same place from another cause would do the same. The allowlist covers what fcvm's test suites
+which Firecracker thread made which syscall. That holds at any point of the thread, also while
+it allocates memory or writes a log line: Firecracker's handler for the trap allocates nothing
+and takes no lock. The allowlist covers what fcvm's test suites
 ask of Firecracker; a workload that takes Firecracker down a path they do not can hit a
 syscall it does not list. Check a workload first with `FCVM_CONFINE_SECCOMP=log`: a syscall
 outside the allowlist is then allowed and the kernel records it as an audit record of type

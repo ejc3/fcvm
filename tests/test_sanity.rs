@@ -2027,10 +2027,10 @@ async fn test_prepare_refuses_a_snapshot_that_cannot_fit_before_booting() -> Res
 ///
 /// The plan reaches Firecracker as one `PUT /mmds`, and parsing it takes more heap than the
 /// API thread has used before. A glibc build grows that thread's own malloc arena with
-/// mprotect: a body of 22 KB made the API thread call it, and one of 15 KB did not. The
-/// confined policy's api class does not list mprotect (it is the filter of a musl build,
-/// whose heap grows with brk), so that call stopped a confined VMM, until a confined launch
-/// set `MALLOC_ARENA_MAX=1` (`confine::CONFINED_VMM_ENV`). `make test-confine` runs this
+/// mprotect: a body of 22 KB made the API thread call it, and one of 15 KB did not. That
+/// call stopped a confined VMM while the confined policy's api class did not list it. A
+/// confined launch also sets `MALLOC_ARENA_MAX=1` (`confine::CONFINED_VMM_ENV`), so that no
+/// thread has an arena of its own to grow. `make test-confine` runs this
 /// with every VMM confined. `--no-snapshot` keeps the start a cold boot, the only start
 /// that sends the whole plan.
 #[tokio::test]

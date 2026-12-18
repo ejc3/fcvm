@@ -161,10 +161,10 @@ pub struct FirecrackerConfig {
     /// --balloon are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon: Option<BalloonDevice>,
-    /// Queues of each drive, from --drive-queues, when the run asks for more than one. The guest
-    /// sizes its block layer by them at boot and the saved device state holds them, so a restore
-    /// cannot change the number. None (one queue, the default) is skip-serialized so existing
-    /// keys are unchanged.
+    /// Queues of each drive when there are more than one: --drive-queues, or one per vCPU
+    /// (`podman::default_drive_queues`). The guest sizes its block layer by them at boot and the
+    /// saved device state holds them, so a restore cannot change the number. None (one queue)
+    /// is skip-serialized.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_queues: Option<u16>,
     /// Whether fc-agent straces the container (fc_agent_strace=1 on the kernel
@@ -207,6 +207,11 @@ pub struct FirecrackerConfig {
     /// default) is skip-serialized so existing keys are unchanged.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_search: Vec<String>,
+    /// The resolvers and search domains the guest is given when a server of
+    /// `host_dns` did not answer this launch or is out of its reach. Not in the key: a restore gives its
+    /// guest the servers that answer then (`GuestBootInputs::answering`).
+    #[serde(skip)]
+    pub given_dns: Option<crate::network::ResolverGroup>,
     /// FUSE reader thread count (RuntimeConfig.fuse_readers or
     /// FCVM_FUSE_READERS), forwarded as `fuse_readers=`. Changes fc-agent's
     /// FUSE thread and memory shape captured in the snapshot, so part of the
@@ -297,6 +302,7 @@ impl Default for FirecrackerConfig {
             image_disk_identity: None,
             host_dns: Vec::new(),
             dns_search: Vec::new(),
+            given_dns: None,
             fuse_readers: None,
             fuse_trace_rate: None,
             fuse_max_write: None,
@@ -349,11 +355,14 @@ impl Default for BootSource {
     }
 }
 
+/// Firecracker's `huge_pages` value that advises guest memory with `madvise(MADV_HUGEPAGE)`.
+pub const TRANSPARENT_HUGE_PAGES: &str = "Transparent";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MachineConfig {
     pub vcpu_count: u8,
     pub mem_size_mib: u32,
-    /// 2MB hugepage backing ("2M" or None)
+    /// Guest memory backing: "2M" (hugetlbfs), [`TRANSPARENT_HUGE_PAGES`], or None (4 KiB)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huge_pages: Option<String>,
 }
@@ -494,7 +503,10 @@ impl FirecrackerConfig {
         // schema in the cache key so an old cache directory cannot become a
         // permanent parse miss that also blocks creation at the same tag.
         const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
-        let json = serde_json::to_string(&(SNAPSHOT_SCHEMA_VERSION, self))
+        // The protocols of the fc-agent that a boot captures, so a snapshot this fcvm would
+        // refuse to restore is a cache miss and is made again.
+        let protocols = crate::guest_protocols::ours();
+        let json = serde_json::to_string(&(SNAPSHOT_SCHEMA_VERSION, protocols, self))
             .expect("FirecrackerConfig serialization failed");
         compute_sha256(json.as_bytes())[..12].to_string()
     }
@@ -555,12 +567,13 @@ impl FirecrackerConfig {
     /// that don't affect cache but are needed for launch.
     ///
     /// `track_dirty_pages`: enable KVM dirty page tracking for diff snapshots.
-    /// Should be true when creating a snapshot cache (need accurate diffs),
-    /// false when snapshots are disabled (avoids splitting hugepage 2MB Stage 2
-    /// block mappings to 4K).
+    /// Should be true when a diff snapshot of this VM may follow, and false when
+    /// snapshots are disabled or the VM takes one full snapshot and ends (avoids
+    /// splitting 2MB Stage 2 block mappings to 4K).
     ///
     /// `pci_transport`: Firecracker was started with its PCI transport on.
     /// `drive_queue`: where the started binary serves a drive's queue.
+    /// `drive_discard`: the started binary takes a drive's `discard`.
     pub async fn apply(
         &self,
         client: &super::api::FirecrackerClient,
@@ -568,6 +581,7 @@ impl FirecrackerConfig {
         track_dirty_pages: bool,
         pci_transport: bool,
         drive_queue: super::api::DriveQueue,
+        drive_discard: bool,
     ) -> Result<()> {
         let full_boot_args = launch_boot_args(
             &self.boot_source.boot_args,
@@ -587,7 +601,7 @@ impl FirecrackerConfig {
         // Set machine config
         // Dirty page tracking enables diff snapshots but has a cost with hugepages:
         // KVM splits 2MB Stage 2 block mappings to 4K for per-page tracking.
-        // Only enable when we'll actually create a snapshot (cache miss path).
+        // Only enable when a diff snapshot of this VM may follow.
         client
             .set_machine_config(super::api::MachineConfig {
                 vcpu_count: self.machine_config.vcpu_count,
@@ -610,6 +624,7 @@ impl FirecrackerConfig {
                         drive.is_root_device,
                         drive.is_read_only,
                         drive_queue,
+                        drive_discard,
                     ),
                 )
                 .await?;
@@ -878,7 +893,7 @@ mod tests {
     /// hash deliberately and document the cache invalidation.
     #[test]
     fn test_snapshot_key_golden() {
-        assert_eq!(test_config().snapshot_key(), "4278f265ad63");
+        assert_eq!(test_config().snapshot_key(), "ebc78246c4b5");
     }
 
     /// A memory snapshot is in its VMM's own format, so a Cloud Hypervisor run and a
@@ -1357,8 +1372,8 @@ mod tests {
         );
         // Without a URL the startup snapshot's base is the pre-start key, as it was.
         assert_eq!(plain.startup_snapshot_base_key(), plain.snapshot_key());
-        // With one it is the key the whole config hashed to before this change.
-        assert_eq!(status.startup_snapshot_base_key(), "d2f3072bd94a");
+        // With one it is the hash of the whole config.
+        assert_eq!(status.startup_snapshot_base_key(), "c75bba19eca0");
     }
 
     #[test]
