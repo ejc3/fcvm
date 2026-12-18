@@ -39,10 +39,10 @@ tracing-log = "0.2"  # Bridge log crate to tracing
 # Both forks are versioned `<release>-fcvm.N`: fbsource vendors them beside the crates.io release they fork, and refuses two packages with one name and version.
 fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "1ce91b2f3f9318a616530362a0b8e5b60c8df0cc", default-features = false, features = ["fusedev"] }
 
-# FUSE client: upstream fuser master a64c2c8 (which has clone_fd and n_threads) plus
+# FUSE client: upstream fuser master 23774e9 (v0.20.0) (which has clone_fd and n_threads) plus
 # FUSE_REMAP_FILE_RANGE, and each reader's 16 MiB request buffer mapped MAP_NORESERVE so it
 # is not commit-accounted (fuse-pipe/tests/integration.rs reader_buffers_are_not_commit_accounted)
-fuser = { git = "https://github.com/ejc3/fuser.git", rev = "ebc69e04729d818484e737ed286227782c0de857" }
+fuser = { git = "https://github.com/ejc3/fuser.git", rev = "2b69507c60fc820b70ec46d9d86748bbb073b651" }
 
 # Concurrent data structures
 dashmap = "6"
