@@ -74,6 +74,71 @@ pub const RATE_SOURCES: usize = 16_384;
 /// viewer's address: its signature, and the most of it this socket reads.
 pub const PROXY_SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 pub const MAX_PROXY_HEADER: usize = 16 + 216;
+/// The type of the header's TLV that carries the front's token: the first of the types PROXY
+/// protocol v2 leaves to applications (0xE0 to 0xEF).
+pub const PP2_TYPE_FRONT_TOKEN: u8 = 0xE0;
+/// The environment variable that gives the frame process the front's token, in hex. The
+/// environment of a process is readable by its own user and root only, unlike its arguments.
+pub const FRONT_TOKEN_ENV: &str = "FCVM_FRAMES_FRONT_TOKEN";
+
+/// A secret the IPv4 front and the frame process share, which the front puts in every PROXY
+/// header it sends. Any process on the host can connect from the host's own address (a guest's
+/// connection through pasta among them) and send a header naming any viewer; one without the
+/// token is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FrontToken([u8; 32]);
+
+impl FrontToken {
+    pub fn random() -> FrontToken {
+        use rand::TryRng;
+        let mut k = [0u8; 32];
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut k)
+            .expect("the OS random source failed");
+        FrontToken(k)
+    }
+
+    pub fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn from_hex(text: &str) -> anyhow::Result<FrontToken> {
+        let bytes = hex::decode(text.trim())
+            .map_err(|e| anyhow::anyhow!("the front's token is not hex: {e}"))?;
+        let k = <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| anyhow::anyhow!("the front's token is not 32 bytes"))?;
+        Ok(FrontToken(k))
+    }
+
+    /// The token given to this process in [`FRONT_TOKEN_ENV`].
+    pub fn from_env() -> anyhow::Result<FrontToken> {
+        let text = std::env::var(FRONT_TOKEN_ENV).map_err(|_| {
+            anyhow::anyhow!(
+                "a listener behind the IPv4 front needs the front's token in {FRONT_TOKEN_ENV}"
+            )
+        })?;
+        FrontToken::from_hex(&text)
+    }
+
+    /// Whether `given` is this token, in time that does not depend on where they differ.
+    pub(crate) fn matches(&self, given: &[u8; 32]) -> bool {
+        self.0
+            .iter()
+            .zip(given)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+    }
+}
+
+/// A token the tests share between a front and a frame socket.
+#[cfg(test)]
+pub(crate) const TEST_TOKEN: FrontToken = FrontToken([7; 32]);
+
+impl std::fmt::Debug for FrontToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrontToken(..)")
+    }
+}
 
 /// The deadlines of a connection's phases.
 #[derive(Debug, Clone, Copy)]
@@ -245,13 +310,21 @@ pub enum Full {
 }
 
 /// The PROXY protocol v2 header for a connection from `src` to `dst` (IPv4 when both are, an
-/// IPv4 address written as IPv4-mapped beside an IPv6 one).
-pub fn proxy_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
+/// IPv4 address written as IPv4-mapped beside an IPv6 one), carrying `token` in a TLV of type
+/// [`PP2_TYPE_FRONT_TOKEN`].
+pub fn proxy_header(src: SocketAddr, dst: SocketAddr, token: &FrontToken) -> Vec<u8> {
+    proxy_header_with(src, dst, Some(&token.0))
+}
+
+/// [`proxy_header`] with any token TLV or none (the tests send headers the front does not).
+fn proxy_header_with(src: SocketAddr, dst: SocketAddr, token: Option<&[u8]>) -> Vec<u8> {
+    let tlv = token.map_or(0, |t| 3 + t.len());
     let mut out = PROXY_SIGNATURE.to_vec();
     out.push(0x21); // version 2, PROXY
     match (src.ip(), dst.ip()) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
-            out.extend_from_slice(&[0x11, 0, 12]);
+            out.push(0x11);
+            out.extend_from_slice(&((12 + tlv) as u16).to_be_bytes());
             out.extend_from_slice(&s.octets());
             out.extend_from_slice(&d.octets());
         }
@@ -260,13 +333,19 @@ pub fn proxy_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
                 IpAddr::V4(a) => a.to_ipv6_mapped(),
                 IpAddr::V6(a) => a,
             };
-            out.extend_from_slice(&[0x21, 0, 36]);
+            out.push(0x21);
+            out.extend_from_slice(&((36 + tlv) as u16).to_be_bytes());
             out.extend_from_slice(&v6(s).octets());
             out.extend_from_slice(&v6(d).octets());
         }
     }
     out.extend_from_slice(&src.port().to_be_bytes());
     out.extend_from_slice(&dst.port().to_be_bytes());
+    if let Some(t) = token {
+        out.push(PP2_TYPE_FRONT_TOKEN);
+        out.extend_from_slice(&(t.len() as u16).to_be_bytes());
+        out.extend_from_slice(t);
+    }
     out
 }
 
@@ -277,8 +356,13 @@ pub enum Proxy {
     None,
     /// More bytes are needed: the header is this long in all.
     Need(usize),
-    /// A whole header, `len` bytes, naming the connection's source (none for LOCAL).
-    Header { len: usize, src: Option<SocketAddr> },
+    /// A whole header, `len` bytes, naming the connection's source (none for LOCAL), and the
+    /// front's token when it carries one ([`PP2_TYPE_FRONT_TOKEN`]).
+    Header {
+        len: usize,
+        src: Option<SocketAddr>,
+        token: Option<[u8; 32]>,
+    },
     /// A header this socket does not take.
     Invalid(&'static str),
 }
@@ -304,7 +388,14 @@ pub fn parse_proxy(buf: &[u8]) -> Proxy {
         return Proxy::Invalid("a PROXY header of another version");
     }
     match head[12] & 0x0f {
-        0 => return Proxy::Header { len, src: None }, // LOCAL: the front's own check
+        // LOCAL: the front's own check
+        0 => {
+            return Proxy::Header {
+                len,
+                src: None,
+                token: None,
+            }
+        }
         1 => {}
         _ => return Proxy::Invalid("a PROXY header with an unknown command"),
     }
@@ -317,18 +408,37 @@ pub fn parse_proxy(buf: &[u8]) -> Proxy {
         };
         Some(SocketAddr::new(ip, port))
     };
-    let src = match head[13] {
-        0x11 if body.len() >= 12 => addr(&body[0..4], &body[8..10]),
-        0x21 if body.len() >= 36 => addr(&body[0..16], &body[32..34]),
+    let (src, mut tlvs) = match head[13] {
+        0x11 if body.len() >= 12 => (addr(&body[0..4], &body[8..10]), &body[12..]),
+        0x21 if body.len() >= 36 => (addr(&body[0..16], &body[32..34]), &body[36..]),
         0x11 | 0x21 => return Proxy::Invalid("a PROXY header shorter than its addresses"),
         _ => return Proxy::Invalid("a PROXY header of another family or protocol"),
     };
-    match src {
-        Some(src) => Proxy::Header {
-            len,
-            src: Some(src),
-        },
-        None => Proxy::Invalid("a PROXY header whose source does not parse"),
+    let Some(src) = src else {
+        return Proxy::Invalid("a PROXY header whose source does not parse");
+    };
+    // The TLVs after the addresses: a type, a two-byte length and that many bytes each.
+    let mut token = None;
+    while !tlvs.is_empty() {
+        let Some(&[kind, hi, lo]) = tlvs.get(..3) else {
+            return Proxy::Invalid("a PROXY header whose TLVs do not parse");
+        };
+        let n = u16::from_be_bytes([hi, lo]) as usize;
+        let Some(value) = tlvs.get(3..3 + n) else {
+            return Proxy::Invalid("a PROXY header whose TLVs do not parse");
+        };
+        if kind == PP2_TYPE_FRONT_TOKEN {
+            match <[u8; 32]>::try_from(value) {
+                Ok(t) if token.is_none() => token = Some(t),
+                _ => return Proxy::Invalid("a PROXY header with a token that is not one"),
+            }
+        }
+        tlvs = &tlvs[3 + n..];
+    }
+    Proxy::Header {
+        len,
+        src: Some(src),
+        token,
     }
 }
 
@@ -415,38 +525,50 @@ fn fix_buffers(tcp: &TcpStream) -> io::Result<()> {
 }
 
 /// The connection's viewer and the bytes read past any PROXY header, which the connection is
-/// served from first. Behind the IPv4 front (`proxied`) every connection begins with a header
-/// naming its viewer; on any other listener none does. A connection that breaks that rule, or
-/// whose header does not parse, is an error.
+/// served from first. Behind the IPv4 front (`proxied`, its token) every connection begins with
+/// a header naming its viewer and carrying the front's token; on any other listener none
+/// begins with a header. A connection that breaks that rule, or whose header does not parse,
+/// is an error.
 async fn proxy_source(
     tcp: &mut TcpStream,
     peer: SocketAddr,
-    proxied: bool,
+    proxied: Option<&FrontToken>,
 ) -> io::Result<(SocketAddr, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(64);
     loop {
-        match parse_proxy(&buf) {
-            Proxy::None if proxied => {
+        match (parse_proxy(&buf), proxied) {
+            (Proxy::None, Some(_)) => {
                 return Err(io::Error::other(
                     "no PROXY header on the IPv4 front's listener",
                 ))
             }
-            Proxy::None => return Ok((peer, buf)),
-            Proxy::Invalid(why) => return Err(io::Error::other(why)),
-            Proxy::Header { .. } if !proxied => {
+            (Proxy::None, None) => return Ok((peer, buf)),
+            (Proxy::Invalid(why), _) => return Err(io::Error::other(why)),
+            (Proxy::Header { .. }, None) => {
                 return Err(io::Error::other(
                     "a PROXY header on a listener the IPv4 front does not relay to",
                 ))
             }
-            Proxy::Header { src: None, .. } => {
+            (Proxy::Header { token, .. }, Some(want))
+                if !token.is_some_and(|t| want.matches(&t)) =>
+            {
+                return Err(io::Error::other(
+                    "a PROXY header without the IPv4 front's token",
+                ))
+            }
+            (Proxy::Header { src: None, .. }, Some(_)) => {
                 return Err(io::Error::other("a PROXY header that names no viewer"))
             }
-            Proxy::Header {
-                len,
-                src: Some(src),
-            } => return Ok((src, buf.split_off(len))),
-            Proxy::Need(_) => {}
+            (
+                Proxy::Header {
+                    len,
+                    src: Some(src),
+                    ..
+                },
+                Some(_),
+            ) => return Ok((src, buf.split_off(len))),
+            (Proxy::Need(_), _) => {}
         }
         let mut chunk = [0u8; 64];
         let n = tcp.read(&mut chunk).await?;
@@ -607,13 +729,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Wire<T> {
 /// Accept on `listener` for as long as the task runs: admit each connection or close it at
 /// once, then serve `app` on it (with TLS when `tls` is given) under the deadlines above. The
 /// request's extensions carry [`ConnectInfo<Peer>`], the connection's [`Reads`] and its
-/// [`Places`], which an upgraded WebSocket holds for its life. A `proxied` listener is the one
-/// the IPv4 front relays to: it takes connections only from this host's own address, each
-/// beginning with a PROXY header that names its viewer, and admits the viewer by that address.
+/// [`Places`], which an upgraded WebSocket holds for its life. A `proxied` listener (given the
+/// front's token) is the one the IPv4 front relays to: it takes connections only from this
+/// host's own address, each beginning with a PROXY header that names its viewer and carries
+/// the token, and admits the viewer by that address.
 pub async fn serve(
     listener: TcpListener,
     tls: Option<Arc<CertFile>>,
-    proxied: bool,
+    proxied: Option<FrontToken>,
     admission: Arc<Admission>,
     app: Router,
     deadlines: Deadlines,
@@ -634,7 +757,7 @@ pub async fn serve(
         }
         // Behind the front a connection counts against the total at accept and against its
         // viewer's caps once the header names the viewer; elsewhere against its peer's at once.
-        let admitted = if proxied {
+        let admitted = if proxied.is_some() {
             if !tcp.local_addr().is_ok_and(|l| l.ip() == peer.ip()) {
                 tracing::debug!(target: "renders", %peer, "frame socket: closed, the front's listener takes only this host's connections");
                 continue;
@@ -657,7 +780,7 @@ pub async fn serve(
             let handshake_by = tokio::time::Instant::now() + deadlines.handshake;
             let (viewer, read) = match tokio::time::timeout_at(
                 handshake_by,
-                proxy_source(&mut tcp, peer, proxied),
+                proxy_source(&mut tcp, peer, proxied.as_ref()),
             )
             .await
             {
@@ -668,7 +791,7 @@ pub async fn serve(
                 }
                 Err(_) => return,
             };
-            let places = if proxied {
+            let places = if proxied.is_some() {
                 match admission.admit_source(viewer.ip(), tokio::time::Instant::now()) {
                     Ok(source) => Arc::new(Places {
                         _total: first._total,
@@ -1014,7 +1137,7 @@ mod tests {
             let deadlines = limits.deadlines;
             let server_tls = use_tls.then(|| certs.clone());
             tokio::spawn(super::serve(
-                listener, server_tls, false, admission, app, deadlines,
+                listener, server_tls, None, admission, app, deadlines,
             ));
 
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -1179,25 +1302,76 @@ mod tests {
         let v4 = proxy_header(
             "198.51.100.7:51000".parse().unwrap(),
             "10.1.2.3:20217".parse().unwrap(),
+            &TEST_TOKEN,
         );
         assert_eq!(
             parse_proxy(&v4),
             Proxy::Header {
-                len: 28,
-                src: Some("198.51.100.7:51000".parse().unwrap())
+                len: 28 + 35,
+                src: Some("198.51.100.7:51000".parse().unwrap()),
+                token: Some(TEST_TOKEN.0),
             }
         );
         let v6 = proxy_header(
             "[2001:db8::7]:443".parse().unwrap(),
             "[2001:db8::1]:443".parse().unwrap(),
+            &TEST_TOKEN,
         );
         assert_eq!(
             parse_proxy(&v6),
             Proxy::Header {
-                len: 52,
-                src: Some("[2001:db8::7]:443".parse().unwrap())
+                len: 52 + 35,
+                src: Some("[2001:db8::7]:443".parse().unwrap()),
+                token: Some(TEST_TOKEN.0),
             }
         );
+        // the TLVs: none, one of another type passed over, a token of another length or a
+        // second token refused, one cut short refused
+        let (src, dst) = (
+            "198.51.100.7:1".parse().unwrap(),
+            "10.1.2.3:2".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_proxy(&proxy_header_with(src, dst, None)),
+            Proxy::Header {
+                len: 28,
+                src: Some(src),
+                token: None
+            }
+        );
+        let mut other = proxy_header_with(src, dst, None);
+        other.extend_from_slice(&[0x04, 0, 2, 9, 9]); // PP2_TYPE_NOOP
+        other[15] += 5;
+        let mut tail = proxy_header(src, dst, &TEST_TOKEN);
+        tail.extend_from_slice(&[0x04, 0, 0]);
+        tail[15] += 3;
+        assert_eq!(
+            parse_proxy(&other),
+            Proxy::Header {
+                len: 33,
+                src: Some(src),
+                token: None
+            }
+        );
+        assert!(matches!(
+            parse_proxy(&tail),
+            Proxy::Header { token: Some(_), .. }
+        ));
+        let mut twice = proxy_header(src, dst, &TEST_TOKEN);
+        twice.extend_from_within(28..);
+        twice[15] += 35;
+        for (what, h) in [
+            ("a short token", proxy_header_with(src, dst, Some(&[7; 31]))),
+            ("two tokens", twice),
+            ("a TLV cut short", {
+                let mut h = proxy_header_with(src, dst, None);
+                h.extend_from_slice(&[0xE0, 0, 32, 1]);
+                h[15] += 4;
+                h
+            }),
+        ] {
+            assert!(matches!(parse_proxy(&h), Proxy::Invalid(_)), "{what}");
+        }
         // bytes after the header are not the header's
         let mut more = v4.clone();
         more.extend_from_slice(&[22, 3, 1]);
@@ -1212,7 +1386,14 @@ mod tests {
         };
         let mut local = v4.clone();
         local[12] = 0x20;
-        assert_eq!(parse_proxy(&local), Proxy::Header { len: 28, src: None });
+        assert_eq!(
+            parse_proxy(&local),
+            Proxy::Header {
+                len: 28 + 35,
+                src: None,
+                token: None
+            }
+        );
         for (what, h) in [
             ("version 1", with(12, 0x11)),
             ("unknown command", with(12, 0x22)),
@@ -1222,6 +1403,7 @@ mod tests {
             assert!(matches!(parse_proxy(&h), Proxy::Invalid(_)), "{what}");
         }
         let mut short = v4[..16].to_vec();
+        short[14] = 0;
         short[15] = 4;
         short.extend_from_slice(&[1, 2, 3, 4]);
         assert!(
@@ -1264,7 +1446,7 @@ mod tests {
             ..LIMITS
         });
         let addr = serve_proxied(&frames).await;
-        let header = |src: &str| proxy_header(src.parse().unwrap(), addr);
+        let header = |src: &str| proxy_header(src.parse().unwrap(), addr, &TEST_TOKEN);
         let mut held = tcp_from(addr, "127.0.0.1").await;
         held.write_all(&header("198.51.100.7:40000")).await.unwrap();
         assert!(!closed_within(&mut held, Duration::from_millis(300)).await);
@@ -1307,6 +1489,44 @@ mod tests {
         bad.write_all(&h).await.unwrap();
         assert!(closed_within(&mut bad, Duration::from_secs(2)).await);
         drop(held);
+    }
+
+    /// On the front's listener a PROXY header from this host's own address that does not carry
+    /// the front's token is refused: any process on the host can connect from that address (a
+    /// guest's connection through pasta among them), and such a header could name any viewer.
+    #[tokio::test]
+    async fn a_proxy_header_without_the_fronts_token_is_refused() {
+        let (frames, _store) = frames(LIMITS);
+        let addr = serve_proxied(&frames).await;
+        let request = b"GET /nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let answer = |mut c: TcpStream, first: Vec<u8>| async move {
+            c.write_all(&first).await.unwrap();
+            c.write_all(request).await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut out)).await;
+            out
+        };
+        let src: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let from_host = || tcp_from(addr, "127.0.0.1");
+        let without = answer(from_host().await, proxy_header_with(src, addr, None)).await;
+        assert!(
+            without.is_empty(),
+            "a header with no token was served: {}",
+            String::from_utf8_lossy(&without)
+        );
+        let wrong = proxy_header(src, addr, &FrontToken([8; 32]));
+        let wrong = answer(from_host().await, wrong).await;
+        assert!(
+            wrong.is_empty(),
+            "a header with another token was served: {}",
+            String::from_utf8_lossy(&wrong)
+        );
+        let right = answer(from_host().await, proxy_header(src, addr, &TEST_TOKEN)).await;
+        assert!(
+            right.starts_with(b"HTTP/1.1 404"),
+            "{}",
+            String::from_utf8_lossy(&right)
+        );
     }
 
     /// A source opens a burst of connections and then at its rate; past it a connection is
@@ -1431,16 +1651,20 @@ mod tests {
         );
         // a LOCAL header (no viewer)
         let mut local = tcp_from(proxied, "127.0.0.1").await;
-        let mut h = proxy_header("198.51.100.7:1".parse().unwrap(), proxied);
+        let mut h = proxy_header("198.51.100.7:1".parse().unwrap(), proxied, &TEST_TOKEN);
         h[12] = 0x20;
         local.write_all(&h).await.unwrap();
         assert!(closed_within(&mut local, Duration::from_secs(2)).await);
         // the plain listener: a header from this host is refused
         let plain = serve(&frames).await;
         let mut with = tcp_from(plain, "127.0.0.1").await;
-        with.write_all(&proxy_header("198.51.100.7:1".parse().unwrap(), plain))
-            .await
-            .unwrap();
+        with.write_all(&proxy_header(
+            "198.51.100.7:1".parse().unwrap(),
+            plain,
+            &TEST_TOKEN,
+        ))
+        .await
+        .unwrap();
         assert!(closed_within(&mut with, Duration::from_secs(2)).await);
         // and without one it is served, counted against its own address's cap of 1
         let mut held = tcp_from(plain, "127.0.0.1").await;
@@ -1481,13 +1705,17 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { frames.serve(listener, Some(certs), true).await });
+        tokio::spawn(async move { frames.serve(listener, Some(certs), Some(TEST_TOKEN)).await });
         let started = tokio::time::Instant::now();
         let mut c = tcp_from(addr, "127.0.0.1").await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        c.write_all(&proxy_header("198.51.100.7:1".parse().unwrap(), addr))
-            .await
-            .unwrap();
+        c.write_all(&proxy_header(
+            "198.51.100.7:1".parse().unwrap(),
+            addr,
+            &TEST_TOKEN,
+        ))
+        .await
+        .unwrap();
         // the ClientHello's first bytes, then nothing
         c.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
         assert!(closed_within(&mut c, Duration::from_secs(3)).await);

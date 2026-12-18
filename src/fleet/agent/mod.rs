@@ -737,6 +737,15 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 v4_port,
                 public_ipv4.clone(),
             );
+            // The proxied listener takes only headers carrying the front's token. With no
+            // front, nothing relays to it, and a token nobody holds refuses every header.
+            module.frames_front_token = Some(
+                ipv4_front
+                    .as_ref()
+                    .map_or_else(crate::fleet::renders::wire::FrontToken::random, |f| {
+                        f.frame_token()
+                    }),
+            );
             frames_probe = module
                 .frames_tls_listen
                 .iter()
