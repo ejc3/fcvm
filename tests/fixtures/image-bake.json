@@ -173,6 +173,18 @@
         "--no-probe",
         "--stop"
       ]
+    },
+    "save_and_consume_parent": {
+      "args": [
+        "snapshot", "create",
+        "--pid", "{PID}",
+        "--tag", "{TAG}",
+        "--inherit-working-set",
+        "--full",
+        "--no-probe",
+        "--stop",
+        "--consume-parent"
+      ]
     }
   }
 }

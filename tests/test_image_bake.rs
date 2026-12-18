@@ -290,6 +290,17 @@ fn programs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether this user may copy a file descriptor of another of its processes (pidfd_getfd).
+fn may_take_a_lock_over() -> Result<bool> {
+    let scope = match std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
+        Ok(scope) => scope,
+        // A kernel without Yama restricts nothing here.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(nix::unistd::geteuid().is_root() || scope.trim() == "0")
+}
+
 /// The tables of `config` but for `without`.
 fn tables(config: &str, without: &[&str]) -> String {
     let mut left_out = false;
@@ -534,6 +545,40 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
         .await?;
     assert_eq!(read, format!("{written}\nfrom the map"));
     vm.stop().await;
+
+    // The next save of the chain gives its parent's memory back while it writes. The snapshot
+    // needs nothing of the parent after that. For it fcvm takes over the lock that the VM's
+    // fcvm holds. A user whom the kernel does not let do that gets a refusal that leaves the VM
+    // running, and saves as before.
+    let mut vm = host.start("restore", &again).await?;
+    let more = "echo more >> /tmp/www/own && sha256sum /tmp/www/own";
+    let written = host.in_container("again", more).await?;
+    let pid = vm.pid.to_string();
+    let last = [("PID", &*pid), ("TAG", "last"), ("NAME", "last")];
+    let saved = host.run("save_and_consume_parent", &last).await;
+    if may_take_a_lock_over()? {
+        saved?;
+    } else {
+        let refused = format!("{:#}", saved.unwrap_err());
+        assert!(refused.contains("--consume-parent: "), "{refused}");
+        assert!(refused.contains(" is kept"), "{refused}");
+        assert!(refused.contains("pidfd_getfd needs"), "{refused}");
+        host.in_container("again", "true").await?;
+        host.run("save", &last).await?;
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(60), vm.child.wait()).await;
+    ended.context("--stop left the VM running")??;
+    host.run("delete", &[("TAG", "round")]).await?;
+    let last = [
+        ("TAG", "last"),
+        ("NAME", "last"),
+        ("HOST_IPV6", "2001:db8::4"),
+    ];
+    let vm = host.start("restore", &last).await?;
+    let read = host.in_container("last", "sha256sum /tmp/www/own").await?;
+    assert_eq!(read, written);
+    vm.stop().await;
+
     let reads = std::fs::read_to_string(at("disk-reads"))?;
     let first = reads.lines().next().context("no disk read is recorded")?;
     let first: serde_json::Value = serde_json::from_str(first)?;
