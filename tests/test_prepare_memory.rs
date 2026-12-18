@@ -38,6 +38,8 @@ struct GuestMapping {
     anon_huge_kib: u64,
     /// MADV_HUGEPAGE: the `hg` flag.
     advised: bool,
+    /// The kernel's own answer to whether a fault in the mapping may take a huge page.
+    eligible: bool,
 }
 
 fn guest_mapping(vmm: u32) -> Result<GuestMapping> {
@@ -52,12 +54,15 @@ fn guest_mapping(vmm: u32) -> Result<GuestMapping> {
         size_kib: 0,
         anon_huge_kib: 0,
         advised: false,
+        eligible: false,
     };
     for line in smaps.lines() {
         if let Some(value) = line.strip_prefix("Size:") {
             current.size_kib = kib(value)?;
         } else if let Some(value) = line.strip_prefix("AnonHugePages:") {
             current.anon_huge_kib = kib(value)?;
+        } else if let Some(value) = line.strip_prefix("THPeligible:") {
+            current.eligible = kib(value)? == 1;
         } else if let Some(flags) = line.strip_prefix("VmFlags:") {
             // The last line of each mapping's block.
             mappings.push(GuestMapping {
@@ -70,6 +75,17 @@ fn guest_mapping(vmm: u32) -> Result<GuestMapping> {
         .into_iter()
         .max_by_key(|mapping| mapping.size_kib)
         .context("the VMM has no mapping")
+}
+
+/// How many faults that may take a huge page the host has served with small ones since it booted,
+/// because it had no free 2 MiB block. One fault stands for one 2 MiB of the faulting mapping.
+fn huge_page_refusals() -> Result<u64> {
+    let vmstat = std::fs::read_to_string("/proc/vmstat").context("reading /proc/vmstat")?;
+    let count = vmstat
+        .lines()
+        .find_map(|line| line.strip_prefix("thp_fault_fallback "))
+        .context("/proc/vmstat has no thp_fault_fallback")?;
+    Ok(count.trim().parse()?)
 }
 
 /// Wait until the guest of `prepare` answers an exec.
@@ -149,6 +165,7 @@ async fn check(snapshot_first: bool) -> Result<()> {
     let (name, clone_name, tag, _) = common::unique_names("prepare-mem");
     let (early_tag, diff_tag) = (format!("{tag}-early"), format!("{tag}-diff"));
     let mem = MEM_MIB.to_string();
+    let refusals_before = huge_page_refusals()?;
     // Prepare refuses to run under the SnapshotDisabled lane's FCVM_NO_SNAPSHOT.
     let (mut prepare, pid, log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
         &[
@@ -193,12 +210,15 @@ async fn check(snapshot_first: bool) -> Result<()> {
         "the prepare's VM: {config}"
     );
     let mapping = guest_mapping(vmm)?;
-    println!("  prepare: {mapping:?}");
-    assert!(mapping.advised, "{mapping:?}");
-    // The guest wrote 512 MiB. A fragmented host gives fewer huge pages than that.
+    let refusals = huge_page_refusals()? - refusals_before;
+    println!("  prepare: {mapping:?}, the host refused {refusals} huge pages");
+    assert!(mapping.advised && mapping.eligible, "{mapping:?}");
+    // The guest wrote 512 MiB. Half of that is in huge pages, but for those the host had no free
+    // 2 MiB block for, each of which it counted.
+    let missing = (DATA_MIB * 1024).saturating_sub(mapping.anon_huge_kib) / 2048;
     assert!(
-        mapping.anon_huge_kib >= DATA_MIB * 1024,
-        "the guest's memory is not in huge pages: {mapping:?}"
+        refusals >= missing,
+        "{missing} huge pages are missing and the host refused {refusals}: {mapping:?}"
     );
 
     if snapshot_first {
