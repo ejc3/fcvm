@@ -3253,6 +3253,32 @@ mod tests {
         );
     }
 
+    /// A clone that takes the snapshot's disk while it is still arriving locks and writes a
+    /// marker beside it. An extra disk at the marker's name would be truncated by that clone,
+    /// so the name is refused before anything is written.
+    #[tokio::test]
+    async fn a_snapshot_whose_extra_disk_has_the_taken_disk_markers_name_is_refused() {
+        let (fake, archive) = exported().await;
+        let marker = crate::storage::disk::taken_marker_of(Path::new(SNAPSHOT_DISK_FILE));
+        let name = marker.to_str().unwrap().to_string();
+        let mut unpacked = Unpacked::of(&archive);
+        unpacked.edit_config(|config| {
+            config.metadata.extra_disks = vec![extra_disk(&name)];
+        });
+        unpacked
+            .files
+            .push((Path::new("disk").join(&name), b"an extra disk".to_vec()));
+
+        let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
+
+        assert!(
+            message.contains(&format!(
+                "the archived snapshot extra disk disk0 is named {name}"
+            )),
+            "{message}"
+        );
+    }
+
     /// A fake snapshot with an image disk and a pmem entry, exported, and its directory
     /// deleted. The external files are still on the host.
     async fn exported_with_externals() -> (Fake, Externals, Vec<u8>) {

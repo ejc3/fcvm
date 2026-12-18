@@ -1527,6 +1527,10 @@ impl DiskManager {
                     anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
                 }
                 let _ = std::fs::remove_file(&taken_marker);
+            } else if !self.base_rootfs.exists() {
+                // A clone killed after it moved the disk and before it moved the table left
+                // the table here, and the marker still names that clone.
+                anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
             } else {
                 {
                     use std::io::Write;
@@ -2371,7 +2375,7 @@ fn lock_taken_marker(marker: &Path, base: &Path) -> Result<std::fs::File> {
 }
 
 /// Left beside a snapshot's disk by the clone that took it while it was still arriving.
-fn taken_marker_of(base: &Path) -> PathBuf {
+pub(crate) fn taken_marker_of(base: &Path) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
     name.push(".taken");
     PathBuf::from(name)
@@ -2454,6 +2458,34 @@ mod snapshot_dir_tests {
             .unwrap()
             .0;
         assert!(disk.exists() && !base.exists());
+    }
+
+    /// A clone killed after it moved the disk and before it moved the table leaves the table
+    /// without its disk. The next clone is told who took it, and the marker still names that
+    /// clone.
+    #[tokio::test]
+    async fn a_take_a_killed_clone_left_half_done_keeps_its_taker() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("disk.raw");
+        std::fs::write(crate::storage::arrival::table_of(&base), "table").unwrap();
+        let taker = dir.path().join("first/rootfs.raw");
+        std::fs::write(taken_marker_of(&base), taker.display().to_string()).unwrap();
+        let error = DiskManager::new("next".to_string(), base.clone(), dir.path().join("next"))
+            .create_cow_disk()
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!(
+                "an earlier clone took it (as {})",
+                taker.display()
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(taken_marker_of(&base)).unwrap(),
+            taker.display().to_string()
+        );
     }
 
     /// A clone that finds the marker locked is told another clone is taking the disk.
