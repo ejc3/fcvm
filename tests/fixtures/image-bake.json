@@ -1,0 +1,127 @@
+{
+  "about": "The fcvm commands of a service that bakes VM images from podman stores, in the order it runs them, option by option. tests/test_image_bake.rs runs each one with a value for every {WORD}. The service's own tests compare its command lines with this list, so an option it needs is one that this repository tests. Add an option here before the service passes it, and remove it here after.",
+  "env": {
+    "FCVM_CONFIG_DIR": "{WORK}/config",
+    "FCVM_DATA_DIR": "{DATA}",
+    "FCVM_RUNTIME_DIR": "{RUNTIME}",
+    "FCVM_FIRECRACKER_BIN": "{FIRECRACKER}",
+    "RUST_LOG": "info"
+  },
+  "commands": {
+    "config": {
+      "args": ["setup", "--generate-config", "--force"]
+    },
+    "small_prepare": {
+      "args": [
+        "podman", "prepare",
+        "--tag", "{TAG}",
+        "--no-record-working-set",
+        "--setup",
+        "--name", "{NAME}",
+        "--network", "rootless",
+        "--cpu", "2",
+        "--mem", "1024",
+        "--rootfs-size", "1G",
+        "--non-blocking-output",
+        "--image-mode", "overlay",
+        "podman-store:{STORE}"
+      ]
+    },
+    "small_restore": {
+      "args": ["snapshot", "run", "--snapshot", "{TAG}", "--name", "{NAME}"]
+    },
+    "exec": {
+      "args": ["exec", "--name", "{NAME}", "--", "/bin/busybox", "echo", "restored"]
+    },
+    "user_run": {
+      "args": [
+        "podman", "run",
+        "--no-snapshot",
+        "--disk-dir", "{DISK_DIR}:/disk/a:ro",
+        "--user", "30001:100",
+        "--privileged",
+        "--setup",
+        "--name", "{NAME}",
+        "--network", "rootless",
+        "--cpu", "2",
+        "--mem", "1024",
+        "--rootfs-size", "1G",
+        "--non-blocking-output",
+        "--image-mode", "overlay",
+        "podman-store:{STORE}"
+      ]
+    },
+    "export": {
+      "args": ["snapshot", "export", "{TAG}", "--output", "{ARCHIVE}"]
+    },
+    "import": {
+      "args": ["snapshot", "import", "--input", "{ARCHIVE}"]
+    },
+    "prepare": {
+      "env": {
+        "FCVM_BOOT_ARGS": "sysctl.kernel.randomize_va_space=1 mitigations=off init_on_free=1",
+        "FCVM_HOST_IPV6": "{HOST_IPV6}"
+      },
+      "args": [
+        "podman", "prepare",
+        "--setup",
+        "--name", "{NAME}",
+        "--tag", "{TAG}",
+        "--network", "rootless",
+        "--user", "30001:100",
+        "--privileged",
+        "--cpu", "unlimited",
+        "--mem", "{MEM}",
+        "--rootfs-size", "{ROOTFS_SIZE}",
+        "--drive-queues", "32",
+        "--portable-volumes",
+        "--non-blocking-output",
+        "--ready-timeout", "{READY_TIMEOUT}",
+        "--no-record-working-set",
+        "--prefault-memory",
+        "--on-restore", "{HOOK}",
+        "--map", "{MAP_DIR}:/map/a:ro",
+        "--map", "{MAP_DIR}:/map/b:ro",
+        "--disk-dir", "{DISK_DIR}:/disk/a:ro",
+        "--disk-dir", "{DISK_DIR}:/disk/b:ro",
+        "--forward-localhost", "{HOST_PORTS}",
+        "--publish", "{PORT}:8080,{HEALTH_PORT}:8099",
+        "--env", "BAKE_NOTE=from the environment",
+        "--env", "HOST_IPV6={HOST_IPV6}",
+        "--env", "HOST_PORTS={HOST_PORTS}",
+        "--env", "HTTPS_PROXY=",
+        "--env", "HTTP_PROXY=",
+        "--env", "http_proxy=",
+        "--env", "https_proxy=",
+        "--health-check", "http://bake.example.com:8099/ready",
+        "--image-mode", "overlay",
+        "podman-store:{STORE}"
+      ]
+    },
+    "restore": {
+      "env": {
+        "FCVM_FORCE_UFFD": "1",
+        "FCVM_UFFD_PREFETCH_RECORD_WINDOW": "0"
+      },
+      "args": [
+        "snapshot", "run",
+        "--snapshot", "{TAG}",
+        "--name", "{NAME}",
+        "--publish", "{PORT}:8080",
+        "--host-ipv6", "{HOST_IPV6}",
+        "--on-restore", "{HOOK}"
+      ]
+    },
+    "save": {
+      "args": [
+        "snapshot", "create",
+        "--pid", "{PID}",
+        "--tag", "{TAG}",
+        "--inherit-working-set",
+        "--full",
+        "--no-probe",
+        "--stop"
+      ]
+    }
+  }
+}
