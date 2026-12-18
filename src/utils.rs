@@ -3632,6 +3632,7 @@ mod image_disk_identity_tests {
     #[test]
     fn an_arriving_image_disk_is_the_build_its_archive_declares() {
         use crate::storage::arrival;
+        use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("abc.storage-v2.img");
         std::fs::write(&path, "pieces").unwrap();
@@ -3648,7 +3649,6 @@ mod image_disk_identity_tests {
         // It still is once it is whole, and so is no other file that gets its name, however old.
         let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
         std::fs::write(arrival::table_of(&path), whole).unwrap();
-        verify_image_disk_identity(&path, "sha256:one").unwrap();
         let (now, second) = (
             std::time::SystemTime::now(),
             std::time::Duration::from_secs(1),
@@ -3657,6 +3657,8 @@ mod image_disk_identity_tests {
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_modified(mtime).unwrap();
         };
+        set(&arrival::table_of(&path), now + second);
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
         let other = dir.path().join("other");
         std::fs::write(&other, "piecez").unwrap();
         set(&other, now - second);
@@ -3667,6 +3669,16 @@ mod image_disk_identity_tests {
         declare(&path);
         set(&arrival::table_of(&path), now - second);
         set(&path, now - 2 * second);
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        // One write to the file and the table's last store in the same tick of the clock: the
+        // write may be the later one.
+        set(&path, now - 3 * second);
+        let changed = std::fs::metadata(&path).unwrap();
+        let tick = std::time::Duration::new(
+            u64::try_from(changed.ctime()).unwrap(),
+            u32::try_from(changed.ctime_nsec()).unwrap(),
+        );
+        set(&arrival::table_of(&path), std::time::UNIX_EPOCH + tick);
         verify_image_disk_identity(&path, "sha256:one").unwrap_err();
     }
 

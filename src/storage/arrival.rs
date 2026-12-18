@@ -170,8 +170,10 @@ pub fn declared(path: &Path) -> Result<String> {
 /// read.
 ///
 /// The process that fills a file stores the last piece's state in the table after the file's
-/// last byte, so a file whose ctime is later than its table's mtime was changed after it was
-/// whole. Its own mtime would not do, because a copy can set that to any time.
+/// last byte, so only a file whose ctime is earlier than its table's mtime is surely unchanged
+/// since. With the same time on both, a write may have come after that store within one tick of
+/// the filesystem's clock. The file's own mtime would not do, because a copy can set that to any
+/// time.
 pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
     // The table before the record: an import that replaces the file writes its record first.
     let Ok(table) = std::fs::metadata(table_of(path)) else {
@@ -189,7 +191,7 @@ pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
     let mut lines = text.lines();
     let (digest, inode) = (lines.next(), lines.next());
     let is_the_one = inode == Some(found.ino().to_string().as_str());
-    let is_unchanged = (found.ctime(), found.ctime_nsec()) <= (table.mtime(), table.mtime_nsec());
+    let is_unchanged = (found.ctime(), found.ctime_nsec()) < (table.mtime(), table.mtime_nsec());
     Ok(digest
         .filter(|_| is_the_one && is_unchanged)
         .map(str::to_string))

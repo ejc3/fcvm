@@ -4011,17 +4011,19 @@ mod tests {
         std::fs::write(&dest, bytes).unwrap();
         let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
         std::fs::write(arrival::table_of(&dest), whole).unwrap();
+        let now = std::time::SystemTime::now();
+        let set = |path: &Path, mtime| {
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        set(&arrival::table_of(&dest), now + Duration::from_secs(1));
 
         std::fs::remove_dir_all(fake.dir()).unwrap();
         let again = import("again").await.unwrap();
         assert!(!again.externals[0].installed);
 
-        let now = std::time::SystemTime::now();
-        for (path, seconds) in [(&arrival::table_of(&dest), 1), (&dest, 2)] {
-            let file = File::options().write(true).open(path).unwrap();
-            file.set_modified(now - Duration::from_secs(seconds))
-                .unwrap();
-        }
+        set(&arrival::table_of(&dest), now - Duration::from_secs(1));
+        set(&dest, now - Duration::from_secs(2));
         std::fs::remove_dir_all(fake.dir()).unwrap();
         let refused = format!("{:#}", import("changed").await.unwrap_err());
         assert!(
