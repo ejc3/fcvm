@@ -6457,8 +6457,12 @@ async fn test_snapshot_clone_serves_snapshot_holes_as_zeros() -> Result<()> {
         ))),
     };
 
-    // The clones first, then the server they depend on, then the source.
+    // The clones first, then the server they depend on, then the source. A clone's end waits for
+    // its hand-over, so one that a failure above left held is let go before.
     let mut cleanup_errors = Vec::new();
+    if let Err(error) = std::fs::write(&release, b"") {
+        cleanup_errors.push(format!("letting the hand-over go on: {error}"));
+    }
     for (role, process) in [
         ("replaying clone", replay.take()),
         ("copy-mode clone", clone.take()),
