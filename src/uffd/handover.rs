@@ -149,6 +149,7 @@ impl Drop for HandOver {
 }
 
 fn hand_over(uffd: &Uffd, holes: &Holes, stop: &AtomicBool, vm_id: &str) {
+    failpoint::hit("uffd.pre_hand_over");
     let started = std::time::Instant::now();
     let (mut handed, mut bytes, mut refused) = (0u64, 0u64, 0u64);
     let mut last_errno = None;
