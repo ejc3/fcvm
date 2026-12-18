@@ -3215,22 +3215,38 @@ pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
 /// for its 122 MB renderer storage image, page cache warm. An unwritable cache
 /// directory degrades to hashing on every launch.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
-    image_disk_digest_under(path, |_| String::new())
+    image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
 }
 
 /// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
 /// again: the digest is memoised under the file's inode and ctime too, which such a rewrite
 /// changes and nobody can set.
 pub fn given_file_digest(path: &std::path::Path) -> anyhow::Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    image_disk_digest_under(path, |md| {
-        format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
-    })
+    image_disk_digest_under(path, given_file_key, |file| Ok(file.try_clone()?))
 }
 
+/// [`given_file_digest`] for a caller that keeps a copy of the file: when the digest is not
+/// memoised, `copy` makes the copy and the digest is read from its bytes, so the file is
+/// hashed once and not once more for the copy. The digest is still the file's, because it is
+/// refused when the file changed between its opening and the end of the read.
+pub(crate) fn given_file_digest_by_copy(
+    path: &std::path::Path,
+    copy: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
+) -> anyhow::Result<String> {
+    image_disk_digest_under(path, given_file_key, copy)
+}
+
+fn given_file_key(md: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
+}
+
+/// The digest of the file at `path`, read from what `bytes_of` returns for it: the file
+/// itself, or a copy of it.
 fn image_disk_digest_under(
     path: &std::path::Path,
     also: impl Fn(&std::fs::Metadata) -> String,
+    bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open image disk {}", path.display()))?;
@@ -3246,7 +3262,13 @@ fn image_disk_digest_under(
     })?;
     let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
-        sha256_of_open_file(&file, path, opened, cached_under)
+        let digest = sha256_of_open_file(&file, path, opened, cached_under, bytes_of)?;
+        anyhow::ensure!(
+            also(&file.metadata()?) == also(&md),
+            "image disk build changed while it was hashed: {}",
+            path.display()
+        );
+        Ok(digest)
     })
 }
 
@@ -3323,12 +3345,15 @@ fn sampled_fingerprint(file: &std::fs::File, len: u64) -> std::io::Result<String
 /// `version_cache` read by path and caches the digest under, when it was opened
 /// (`opened`), and still has it after the read, so a rebuild racing the read is never
 /// cached as the digest of either build. The refusal carries the "image disk build
-/// changed" marker, so a restore that meets it falls back to a cold boot.
+/// changed" marker, so a restore that meets it falls back to a cold boot. The bytes are read
+/// from what `bytes_of` returns for the image: the image itself, or a copy made of it here,
+/// which the check after the read covers too.
 fn sha256_of_open_file(
     file: &std::fs::File,
     path: &std::path::Path,
     opened: Option<crate::version_cache::FileStamp>,
     cached_under: Option<crate::version_cache::FileStamp>,
+    bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::FileExt;
@@ -3341,11 +3366,12 @@ fn sha256_of_open_file(
     if opened.is_none() || opened != cached_under {
         return Err(changed());
     }
+    let bytes = bytes_of(file)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut at = 0;
     loop {
-        let n = file
+        let n = bytes
             .read_at(&mut buf, at)
             .with_context(|| format!("read image disk {}", path.display()))?;
         if n == 0 {
@@ -3451,13 +3477,15 @@ mod image_disk_identity_tests {
         std::fs::write(&path, b"build one").unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let stamp = crate::version_cache::FileStamp::of(&file.metadata().unwrap()).unwrap();
-        assert!(sha256_of_open_file(&file, &path, Some(stamp), Some(stamp)).is_ok());
+        let itself = |file: &std::fs::File| Ok(file.try_clone()?);
+        assert!(sha256_of_open_file(&file, &path, Some(stamp), Some(stamp), itself).is_ok());
         let later = crate::version_cache::FileStamp {
             mtime_ns: stamp.mtime_ns + 1,
             ..stamp
         };
         for cached_under in [None, Some(later)] {
-            let err = sha256_of_open_file(&file, &path, Some(stamp), cached_under).unwrap_err();
+            let err =
+                sha256_of_open_file(&file, &path, Some(stamp), cached_under, itself).unwrap_err();
             assert!(
                 format!("{err:#}").contains("image disk build changed"),
                 "{err:#}"
