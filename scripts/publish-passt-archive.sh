@@ -28,6 +28,7 @@ PATCHES=(
     scripts/passt-control-4-reset-test.patch
     scripts/passt-skip-empty-fwd-sync.patch
     scripts/passt-guest-mac.patch
+    scripts/passt-flow-table-walks.patch
 )
 
 # pack_tree <parent> <name> <out>
