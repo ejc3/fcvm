@@ -56,19 +56,29 @@ pub(crate) fn copy_under_digest(
     dir: &Path,
     name: impl Fn(&str) -> String,
 ) -> Result<PathBuf> {
+    copy_under_digest_by(given, dir, name, copy_beside)
+}
+
+/// [`copy_under_digest`] with the function that makes the copy.
+fn copy_under_digest_by(
+    given: &Path,
+    dir: &Path,
+    name: impl Fn(&str) -> String,
+    copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+) -> Result<PathBuf> {
     let mut made = None;
     let digest = crate::utils::given_file_digest_by_copy(given, |from| {
-        let (temp, copy) = copy_beside(from, given, dir)?;
-        let bytes = copy.try_clone()?;
-        made = Some((temp, copy));
-        Ok(bytes)
+        let copied = made.insert(copy_beside(from, given, dir));
+        // Without a copy (a full disk) the digest is the file's own: the store may have it.
+        let bytes = copied.as_ref().map_or(from, |(_, copy)| copy);
+        Ok(bytes.try_clone()?)
     })?;
     let stored = dir.join(name(digest.trim_start_matches("sha256:")));
     if stored.exists() {
         return Ok(stored);
     }
     let (temp, copy) = match made {
-        Some(made) => made,
+        Some(made) => made?,
         // The digest was known, and the store has no copy: this one is checked against it.
         None => {
             let (temp, copy) = copy_beside(&std::fs::File::open(given)?, given, dir)?;
@@ -102,7 +112,7 @@ fn copy_beside(
     dir: &Path,
 ) -> Result<(super::StoreTemp, std::fs::File)> {
     crate::paths::ensure_dir(dir)?;
-    let temp = super::StoreTemp::new(&dir.join(given.file_name().context("not a file's path")?))?;
+    let temp = super::StoreTemp::new(&dir.join("given"))?;
     let copy = std::fs::File::options()
         .read(true)
         .write(true)
@@ -187,6 +197,63 @@ mod tests {
         file.write_all_at(&[1], (3 << 20) + (64 << 10)).unwrap();
         file.set_modified(mtime).unwrap();
         assert_eq!(crate::utils::image_disk_digest(&stored).unwrap(), digest);
+    }
+
+    /// A file the store has already is used when no copy can be made of the given one, as on a
+    /// full disk. One the store does not have fails with the copy's error.
+    #[test]
+    fn a_stored_file_is_used_when_no_copy_can_be_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let name = |digest: &str| digest.to_string();
+        let full = |_: &std::fs::File, _: &Path, _: &Path| {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+        };
+        let write = |file: &str, byte: u8| {
+            let path = dir.path().join(file);
+            std::fs::write(&path, [byte; 9000]).unwrap();
+            path
+        };
+        let stored = copy_under_digest(&write("first", 1), &store, name).unwrap();
+        // Another file of the same bytes, whose digest nobody remembers.
+        let again = copy_under_digest_by(&write("again", 1), &store, name, full);
+        assert_eq!(again.unwrap(), stored);
+        let error = copy_under_digest_by(&write("other", 2), &store, name, full).unwrap_err();
+        let error = error.downcast::<std::io::Error>().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    }
+
+    /// A file's name can take up all 255 bytes the filesystem allows; the temporary copy's does
+    /// not grow with it.
+    #[test]
+    fn a_given_file_may_have_the_longest_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("n".repeat(255));
+        std::fs::write(&given, [3u8; 9000]).unwrap();
+        let name = |digest: &str| digest.to_string();
+        let stored = copy_under_digest(&given, &dir.path().join("store"), name).unwrap();
+        assert_eq!(std::fs::read(stored).unwrap(), [3u8; 9000]);
+    }
+
+    /// A file rewritten in place while it is copied, its times set back, leaves a copy of two
+    /// versions. Its ctime tells, and nobody can set that.
+    #[test]
+    fn a_file_rewritten_under_its_old_times_while_it_is_copied_is_refused() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("rootfs.ext4");
+        std::fs::write(&given, [1u8; 9000]).unwrap();
+        let read = crate::utils::given_file_digest_by_copy(&given, |from| {
+            let mtime = from.metadata()?.modified()?;
+            // The clock that ctime is read from moves in steps of up to 10 ms.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let writer = std::fs::File::options().write(true).open(&given)?;
+            writer.write_all_at(&[2], 0)?;
+            writer.set_modified(mtime)?;
+            Ok(from.try_clone()?)
+        });
+        let error = format!("{:#}", read.unwrap_err());
+        assert!(error.contains("changed while it was hashed"), "{error}");
     }
 
     /// The name of a stored file is the digest of the stored bytes, not of the given file read

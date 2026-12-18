@@ -3262,7 +3262,13 @@ fn image_disk_digest_under(
     })?;
     let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
-        sha256_of_open_file(&file, path, opened, cached_under, bytes_of)
+        let digest = sha256_of_open_file(&file, path, opened, cached_under, bytes_of)?;
+        anyhow::ensure!(
+            also(&file.metadata()?) == also(&md),
+            "image disk build changed while it was hashed: {}",
+            path.display()
+        );
+        Ok(digest)
     })
 }
 
