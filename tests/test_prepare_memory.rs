@@ -137,6 +137,29 @@ async fn snapshot_create(pid: u32, tag: &str) -> Result<()> {
     Ok(())
 }
 
+/// Make the prepare's VM healthy, which starts the snapshot its VM ends with.
+///
+/// That can take the exec's answer away: the health check sees the file within milliseconds,
+/// the snapshot pauses the VM, and the VM is killed without running again. So the exec stays
+/// open on purpose (`sleep`), and loses its answer every time instead of now and then. Whether
+/// the file was made is what the prepare's own end says: it succeeds only once the VM is healthy.
+async fn make_healthy(pid: u32) -> Result<()> {
+    let command = "touch /usr/share/nginx/html/ready; sleep 600";
+    let error = match common::exec_in_container(pid, &[command]).await {
+        Ok(_) => anyhow::bail!("the prepare's VM outlived a command of 600 s"),
+        Err(error) => error,
+    };
+    // The kill closes the connection. A save that takes longer than the client's poll of the
+    // VM's vsock epoch is named first.
+    let text = format!("{error:#}");
+    if text.contains("exec connection closed before an exit status was received")
+        || text.contains("exec session orphaned by a VM snapshot pause")
+    {
+        return Ok(());
+    }
+    Err(error.context("making the prepare's VM healthy"))
+}
+
 /// Start a clone straight from snapshot `tag` and wait until it is healthy.
 async fn restore(tag: &str, name: &str) -> Result<(tokio::process::Child, u32)> {
     let (child, pid) =
@@ -232,7 +255,7 @@ async fn check(snapshot_first: bool) -> Result<()> {
         // Written after that snapshot, so only the prepare's own holds it.
         common::exec_in_vm(pid, &["cp /dev/shm/kept /dev/shm/copy"]).await?;
     }
-    common::exec_in_container(pid, &["touch /usr/share/nginx/html/ready"]).await?;
+    make_healthy(pid).await?;
     let status = tokio::time::timeout(Duration::from_secs(600), prepare.wait())
         .await
         .context("the prepare did not end within 600 s")??;
