@@ -1225,6 +1225,29 @@ pub fn firecracker_children(parent: u32) -> Vec<u32> {
     found
 }
 
+/// What a host that cannot confine says when asked to, or `None` on one that can (see
+/// `test_confine_rootless_vm`, which asserts the refusal itself).
+pub fn confine_host_refusal() -> Option<String> {
+    let floor = fcvm::confine::LANDLOCK_ABI_FLOOR;
+    let core_pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+        .map(|p| p.trim_end().to_string())
+        .ok();
+    let core_hard = fcvm::confine::core_hard_limit();
+    let core_refusal = match core_pattern.as_deref() {
+        None => Some("process: the host's core_pattern cannot be read".to_string()),
+        Some(p) if p.starts_with('@') => Some(format!("process: the host's core_pattern ({p})")),
+        Some(p) if p.starts_with('|') && core_hard < 1 => Some(format!(
+            "process: the host's core_pattern ({p}) pipes core dumps"
+        )),
+        Some(_) => None,
+    };
+    match fcvm::confine::landlock_abi() {
+        Ok(abi) if abi >= floor => core_refusal,
+        Ok(abi) => Some(format!("landlock: the kernel's Landlock ABI is {abi};")),
+        Err(_) => Some("landlock: Landlock is unavailable".to_string()),
+    }
+}
+
 /// Why the process `vmm` is not a confined VMM, read from /proc and not from anything fcvm
 /// reports: a thread under no seccomp filter, a thread that can gain privileges or holds a
 /// capability, or a command line that was not handed the confined filter. Empty when it is

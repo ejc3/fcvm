@@ -350,6 +350,28 @@
                 "aarch64"
             ],
             "classes": [
+                "blk_worker"
+            ],
+            "rule": {
+                "syscall": "statx",
+                "comment": "Rust std's metadata of an open file on a gnu target, which starts every discard of a drive; the musl build makes fstat",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4096,
+                        "comment": "AT_EMPTY_PATH"
+                    }
+                ]
+            }
+        },
+        {
+            "arches": [
+                "x86_64",
+                "aarch64"
+            ],
+            "classes": [
                 "vmm"
             ],
             "rule": {

@@ -1,6 +1,8 @@
 //! A guest gives a drive's free blocks back, so that a deleted file does not stay in the VM's
 //! disk and in every snapshot made of it.
 
+#![cfg(feature = "integration-fast")]
+
 mod common;
 
 use anyhow::{Context, Result};
@@ -34,21 +36,28 @@ fn allocated_mib(disk: &PathBuf) -> Result<u64> {
 /// A file written and deleted in the guest leaves the host's file as large as it made it. An
 /// `fstrim` of the guest's root gives that space back, and what the guest still has reads the
 /// same afterwards, from the drive.
-#[tokio::test]
-async fn test_fstrim_in_the_guest_gives_a_deleted_file_back() -> Result<()> {
-    let (name, ..) = common::unique_names("drive-discard");
-    let (mut child, pid) = common::spawn_fcvm_with_logs(
-        &[
-            "podman",
-            "run",
-            "--name",
-            &name,
-            "--no-snapshot",
-            common::TEST_IMAGE,
-        ],
-        &name,
-    )
-    .await?;
+///
+/// `confine` runs the same under the confined policy: the discard is served by the drive's
+/// worker thread, and a call its `blk_worker` category lacks stops the VMM.
+async fn fstrim_gives_a_deleted_file_back(confine: bool) -> Result<()> {
+    if confine {
+        if let Some(refusal) = common::confine_host_refusal() {
+            // `test_confine_rootless_vm` asserts the refusal itself.
+            println!("this host cannot confine ({refusal}): nothing to run here");
+            return Ok(());
+        }
+    }
+    let (name, ..) = common::unique_names(if confine {
+        "confine-discard"
+    } else {
+        "drive-discard"
+    });
+    let mut args = vec!["podman", "run", "--name", &name, "--no-snapshot"];
+    if confine {
+        args.push("--confine");
+    }
+    args.push(common::TEST_IMAGE);
+    let (mut child, pid) = common::spawn_fcvm_with_logs(&args, &name).await?;
     let checked = async {
         common::poll_health_by_pid(pid, 300).await?;
         let disk = root_disk_of(pid)?;
@@ -69,10 +78,26 @@ async fn test_fstrim_in_the_guest_gives_a_deleted_file_back() -> Result<()> {
         let read = "cd /var/tmp && echo 3 > /proc/sys/vm/drop_caches && sha256sum -c sums";
         let said = common::exec_in_vm(pid, &[read]).await?;
         anyhow::ensure!(said.trim().ends_with("kept: OK"), "{said}");
+        if confine {
+            for vmm in common::firecracker_children(pid) {
+                let failures = common::vmm_confinement_failures(vmm);
+                anyhow::ensure!(failures.is_empty(), "not confined: {failures:?}");
+            }
+        }
         Ok(())
     }
     .await;
     common::kill_process(pid).await;
     let _ = child.wait().await;
     checked
+}
+
+#[tokio::test]
+async fn test_fstrim_in_the_guest_gives_a_deleted_file_back() -> Result<()> {
+    fstrim_gives_a_deleted_file_back(false).await
+}
+
+#[tokio::test]
+async fn test_confine_fstrim_in_the_guest_gives_a_deleted_file_back() -> Result<()> {
+    fstrim_gives_a_deleted_file_back(true).await
 }
