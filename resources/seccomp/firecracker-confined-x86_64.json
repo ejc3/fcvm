@@ -651,6 +651,19 @@
                 "syscall": "getpid"
             },
             {
+                "args": [
+                    {
+                        "comment": "AT_EMPTY_PATH",
+                        "index": 2,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 4096
+                    }
+                ],
+                "comment": "Rust std's metadata of an open file on a gnu target, which starts every discard of a drive; the musl build makes fstat",
+                "syscall": "statx"
+            },
+            {
                 "comment": "glibc's stat and lstat on x86_64 (musl uses stat and lstat, which the fork's filter lists)",
                 "syscall": "newfstatat"
             },

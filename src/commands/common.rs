@@ -2093,6 +2093,15 @@ pub(crate) fn firecracker_takes_numa_window(bin: &Path) -> bool {
         .is_some_and(|version| version.numa_window)
 }
 
+/// Whether the Firecracker at `bin` takes a drive's `discard`, which 1.17.0 added. False when
+/// its version cannot be read: the guest then keeps its free blocks, as it did before.
+pub(crate) fn firecracker_takes_discard(bin: &Path) -> bool {
+    crate::version_cache::version_output(bin)
+        .ok()
+        .and_then(|out| parse_firecracker_version(&out).ok())
+        .is_some_and(|version| version.takes_discard())
+}
+
 /// Where the Firecracker at `bin` serves a drive's queue: on a worker thread of the drive's
 /// own when its version says it takes a queue count, and on the VMM thread when it does not
 /// or its version cannot be read.
@@ -2123,6 +2132,11 @@ impl FirecrackerVersion {
     /// itself does not count: a `1.16.0-dev` build can predate changes 1.16.0 includes.
     fn at_least(&self, min: (u32, u32, u32)) -> bool {
         self.release > min || (self.release == min && !self.prerelease)
+    }
+
+    /// Whether a drive takes `discard`. Earlier builds refuse the field.
+    fn takes_discard(&self) -> bool {
+        self.at_least((1, 17, 0))
     }
 }
 
@@ -16890,6 +16904,20 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         std::fs::write(crate::storage::arrival::table_of(&small), [0; 8]).unwrap();
         let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
         assert!(refused.to_string().contains("disk-dir-0.raw"), "{refused}");
+    }
+
+    #[test]
+    fn the_version_says_whether_a_drive_takes_discard() {
+        for (output, takes) in [
+            ("Firecracker v1.17.0", true),
+            ("Firecracker v1.19.0-dev+fcvm.drive-overrides", true),
+            // A pre-release of 1.17.0 can predate the change.
+            ("Firecracker v1.17.0-dev+fcvm.drive-overrides", false),
+            ("Firecracker v1.16.1", false),
+        ] {
+            let version = parse_firecracker_version(output).unwrap();
+            assert_eq!(version.takes_discard(), takes, "{output}");
+        }
     }
 
     #[test]
