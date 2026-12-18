@@ -33,6 +33,32 @@ export async function openWall(page: Page, minSynced = 15, mode: "direct" | "agg
   }
 }
 
+/**
+ * Open the Potato page and wait for its ring. The page sets its test hook before the first
+ * snapshot arrives, and until that snapshot it has no state and no tiles. With `late`, the
+ * coordinator's messages reach the page only after 1.5 s, so a read before the ring is drawn
+ * fails every time.
+ */
+export async function openPotato(page: Page, { late = false } = {}): Promise<void> {
+  if (late) {
+    await page.routeWebSocket(/.*/, (ws) => {
+      const server = ws.connectToServer();
+      let held: (string | Buffer)[] | null = [];
+      setTimeout(() => {
+        for (const m of held!) ws.send(m);
+        held = null;
+      }, 1500);
+      server.onMessage((m) => {
+        if (held) held.push(m);
+        else ws.send(m);
+      });
+    });
+  }
+  await page.goto("/?mode=potato&debug=1");
+  await page.waitForFunction(() => window.__potato !== undefined);
+  await expect(page.getByTestId("potato-tile")).not.toHaveCount(0);
+}
+
 export async function mockState(): Promise<{
   version: number;
   state: Record<string, unknown> & { scene: { words: { text: string }[] } };
