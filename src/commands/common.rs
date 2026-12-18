@@ -15968,8 +15968,11 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     #[test]
     fn a_process_has_the_memory_it_touched() {
         const BYTES: usize = 64 << 20;
-        let held = vec![1u8; BYTES];
+        // Without the black boxes an optimised build leaves out memory that nothing reads.
+        let mut held = vec![1u8; BYTES];
+        std::hint::black_box(&mut held);
         let bytes = process_memory_bytes(std::process::id()).expect("this process has memory");
+        std::hint::black_box(&held);
         assert!(bytes >= BYTES as u64, "{bytes} bytes");
         drop(held);
         assert_eq!(process_memory_bytes(u32::MAX), None);
