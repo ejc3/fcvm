@@ -143,12 +143,14 @@ X
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
     "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
-    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-nic.service" "$HERE/fcvm-fleet-renders-nic-check.service" \
+    "$HERE/fcvm-fleet-renders-nic-check.timer" /etc/systemd/system/
   systemctl daemon-reload
   # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
   # agent.env.
   systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service \
-    fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
+    fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service \
+    fcvm-fleet-renders-nic-check.timer
   # reenable: the store wants the agent, and a builder from a base image still holds the
   # multi-user.target symlink an older image enabled.
   systemctl reenable fcvm-fleet-renders-agent.service
@@ -239,7 +241,8 @@ bake)
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
     "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
-    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-nic.service" "$HERE/fcvm-fleet-renders-nic-check.service" \
+    "$HERE/fcvm-fleet-renders-nic-check.timer" /etc/systemd/system/
   systemctl daemon-reload
   [ -s /etc/fcvm-fleet/renders.env ] || { echo "no /etc/fcvm-fleet/renders.env: run the build phase"; exit 1; }
   [ -s /etc/fcvm-fleet/renders-build.json ] || { echo "no /etc/fcvm-fleet/renders-build.json: run the build phase"; exit 1; }

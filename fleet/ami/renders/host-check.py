@@ -28,7 +28,8 @@ ENV = Path("/etc/fcvm-fleet/renders.env")
 POOL = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")
 SNAPSHOTS = Path("/mnt/fcvm-btrfs/snapshots")
 UNITS = ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service",
-         "fcvm-fleet-renders-address.service", "fcvm-fleet-renders-nic.service")
+         "fcvm-fleet-renders-address.service", "fcvm-fleet-renders-nic.service",
+         "fcvm-fleet-renders-nic-check.timer")
 
 RECORD_FIELDS = ("fcvm_commit", "kitesurf_commit", "bundle_sha256", "kernel_release", "boot_params", "hugepages")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -274,6 +275,13 @@ def nic_problems(conf, proc_root=Path("/proc"), sys_root=Path("/sys")):
     return problems
 
 
+def recheck_nic(conf, proc_root=Path("/proc"), sys_root=Path("/sys")):
+    """What moved off the harness's CPUs since the NIC was pinned, and what could not be pinned
+    back: the boot's pin runs once, and a device reset restores the driver's own affinity."""
+    moved = nic_problems(conf, proc_root, sys_root)
+    return moved, (pin_nic(conf, proc_root, sys_root) if moved else [])
+
+
 def agent_env(conf, record, urls):
     """/etc/fcvm-fleet/renders.env, read by fcvm-fleet-renders-agent.service."""
     return ("# Written at build by fleet/ami/renders/build.sh (host-check.py agent-env) from renders.conf.\n"
@@ -457,8 +465,16 @@ def main(argv):
         for problem in problems:
             print("renders NIC: " + problem, file=sys.stderr)
         return 1 if problems else 0
+    if mode == "nic-recheck":
+        # fcvm-fleet-renders-nic-check.service, as root, once a minute.
+        moved, failed = recheck_nic(conf)
+        for problem in moved:
+            print("renders NIC: pinning back: " + problem, file=sys.stderr)
+        for problem in failed:
+            print("renders NIC: " + problem, file=sys.stderr)
+        return 1 if failed else 0
     if mode not in ("boot", "host"):
-        raise SystemExit("usage: host-check.py boot|host|record|agent-env|user-data|nic-pin")
+        raise SystemExit("usage: host-check.py boot|host|record|agent-env|user-data|nic-pin|nic-recheck")
     problems = check_boot(conf) if mode == "boot" else check_host(conf)
     for problem in problems:
         print("renders host check: " + problem, file=sys.stderr)
