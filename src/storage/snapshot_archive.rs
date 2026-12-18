@@ -73,7 +73,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -83,7 +83,9 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::{EntryType, Header};
+use tracing::info;
 
+use super::pmem_store::is_zero;
 use super::SnapshotKind;
 use crate::hypervisor::Backend;
 
@@ -724,6 +726,132 @@ fn aligned_data_runs(file: &File, len: u64, max_runs: usize) -> Result<Vec<Run>>
     Ok(runs)
 }
 
+/// What an archive does with the all-zero pages among a file's data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZeroPages {
+    /// They are data like any other.
+    Data,
+    /// They are left out, so a reader finds holes there.
+    LeftOut,
+}
+
+/// The page a zero page is looked for in: the granule of a guest's memory image.
+const GUEST_PAGE: u64 = 4096;
+
+/// How much of a memory image one thread of [`without_zero_pages`] takes at a time.
+const ZERO_SCAN_PIECE: u64 = 64 << 20;
+
+/// `runs` of `file` without its all-zero 4 KiB pages. `None` when more than `max_runs` would be
+/// left, which an archive cannot hold: the caller then archives the zeros as data. The bytes
+/// that were read are added to `data_read`, also when a read fails.
+///
+/// Only whole pages at page boundaries are cut, so every cut lies on the 512-byte boundaries
+/// the format asks for. The pieces are read by up to 16 threads, because the archive's map
+/// precedes its data and nothing is written until the whole file has been looked at.
+fn without_zero_pages(
+    file: &File,
+    runs: &[Run],
+    max_runs: usize,
+    data_read: &mut u64,
+) -> Result<Option<Vec<Run>>> {
+    let pieces: Vec<(u64, u64)> = runs
+        .iter()
+        .flat_map(|run| {
+            let run = *run;
+            // Cut at multiples of the piece, so a piece starts inside a page only where its
+            // run does.
+            std::iter::successors(Some(run.offset), |at| {
+                Some((at / ZERO_SCAN_PIECE + 1) * ZERO_SCAN_PIECE)
+            })
+            .take_while(move |at| *at < run.end())
+            .map(move |at| {
+                (
+                    at,
+                    ((at / ZERO_SCAN_PIECE + 1) * ZERO_SCAN_PIECE).min(run.end()),
+                )
+            })
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let read = AtomicU64::new(0);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16)
+        .min(pieces.len());
+    let scan = || -> Result<Vec<(usize, Vec<Run>)>> {
+        let mut buf = vec![0u8; CHUNK];
+        let mut found = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(start, end)) = pieces.get(index) else {
+                return Ok(found);
+            };
+            let mut kept: Vec<Run> = Vec::new();
+            let mut at = start;
+            while at < end {
+                // Up to the next multiple of CHUNK, so every read after the first starts a page.
+                let stop = ((at / CHUNK as u64 + 1) * CHUNK as u64).min(end);
+                let bytes = &mut buf[..(stop - at) as usize];
+                file.read_exact_at(bytes, at)
+                    .with_context(|| format!("reading {} bytes at offset {at}", stop - at))?;
+                read.fetch_add(stop - at, Ordering::Relaxed);
+                let mut page = at;
+                while page < stop {
+                    let page_end = ((page / GUEST_PAGE + 1) * GUEST_PAGE).min(stop);
+                    let whole = page_end - page == GUEST_PAGE;
+                    let range = (page - at) as usize..(page_end - at) as usize;
+                    if !(whole && is_zero(&bytes[range])) {
+                        match kept.last_mut() {
+                            Some(last) if last.end() == page => last.len += page_end - page,
+                            _ => kept.push(Run {
+                                offset: page,
+                                len: page_end - page,
+                            }),
+                        }
+                    }
+                    page = page_end;
+                }
+                at = stop;
+            }
+            found.push((index, kept));
+        }
+    };
+    let found = std::thread::scope(|scope| -> Result<Vec<(usize, Vec<Run>)>> {
+        let mut workers = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            workers.push(
+                std::thread::Builder::new()
+                    .name("fcvm-zero-pages".into())
+                    .spawn_scoped(scope, scan)
+                    .context("starting a thread that looks for zero pages")?,
+            );
+        }
+        let mut found = Vec::with_capacity(pieces.len());
+        for worker in workers {
+            found.extend(
+                worker
+                    .join()
+                    .map_err(|_| anyhow!("a thread that looks for zero pages panicked"))??,
+            );
+        }
+        Ok(found)
+    });
+    *data_read += read.into_inner();
+    let mut found = found?;
+    found.sort_unstable_by_key(|(index, _)| *index);
+    let mut left: Vec<Run> = Vec::new();
+    for run in found.into_iter().flat_map(|(_, kept)| kept) {
+        let full = left.len() == max_runs;
+        match left.last_mut() {
+            // A run that goes on over the end of a piece.
+            Some(last) if last.end() == run.offset => last.len += run.len,
+            _ if full => return Ok(None),
+            _ => left.push(run),
+        }
+    }
+    Ok(Some(left))
+}
+
 /// Fill `buf` from `input`. An input that ends first was cut short, which `what` names.
 fn read_full<R: Read>(input: &mut R, buf: &mut [u8], what: &str) -> Result<()> {
     let mut filled = 0;
@@ -828,6 +956,26 @@ impl<W: Write> ArchiveWriter<W> {
     /// reading only its data runs. Fails once an external file has been appended. Finding
     /// the runs moves the offset of `file`; the data is read at explicit offsets.
     pub fn append_snapshot_file(&mut self, relative: &Path, file: &File) -> Result<EntryRecord> {
+        self.append_snapshot_entry(relative, file, ZeroPages::Data)
+    }
+
+    /// [`ArchiveWriter::append_snapshot_file`] for a guest's memory image: its all-zero pages
+    /// are left out, as its holes are. Firecracker writes a hole of less than 64 KiB between
+    /// two runs of data as zeros, which makes the save faster and the file larger. A guest
+    /// whose memory comes from the archive reads a page that is not in it as zeros and holds
+    /// no memory for it, and would hold a private page for each one that is.
+    ///
+    /// The file is read twice: the runs come before the data in the archive.
+    pub fn append_memory_image(&mut self, relative: &Path, file: &File) -> Result<EntryRecord> {
+        self.append_snapshot_entry(relative, file, ZeroPages::LeftOut)
+    }
+
+    fn append_snapshot_entry(
+        &mut self,
+        relative: &Path,
+        file: &File,
+        zero_pages: ZeroPages,
+    ) -> Result<EntryRecord> {
         self.guard(|writer| {
             writer.room_for_a_file()?;
             ensure!(
@@ -842,7 +990,7 @@ impl<W: Write> ArchiveWriter<W> {
                 parse_entry_name(&name)? == EntryName::Snapshot(relative.to_path_buf()),
                 "the snapshot file name {relative:?} is not a plain relative path"
             );
-            writer.append_sparse(name, file, &mut |_, _| Ok(()))
+            writer.append_sparse(name, file, zero_pages, &mut |_, _| Ok(()))
         })
     }
 
@@ -870,7 +1018,7 @@ impl<W: Write> ArchiveWriter<W> {
                 writer.externals_expected
             );
             let name = format!("{EXTERNAL_PREFIX}{}", writer.externals_written);
-            let record = writer.append_sparse(name, file, &mut piece)?;
+            let record = writer.append_sparse(name, file, ZeroPages::Data, &mut piece)?;
             writer.externals_written += 1;
             Ok(record)
         })
@@ -978,6 +1126,7 @@ impl<W: Write> ArchiveWriter<W> {
         &mut self,
         name: String,
         file: &File,
+        zero_pages: ZeroPages,
         piece: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<EntryRecord> {
         ensure!(
@@ -990,8 +1139,25 @@ impl<W: Write> ArchiveWriter<W> {
         ensure!(meta.is_file(), "{name} is not a regular file");
         let len = meta.len();
 
-        let runs = aligned_data_runs(file, len, MAX_RUNS)
+        let mut runs = aligned_data_runs(file, len, MAX_RUNS)
             .with_context(|| format!("finding the data runs of {name}"))?;
+        if zero_pages == ZeroPages::LeftOut {
+            let in_file: u64 = runs.iter().map(|run| run.len).sum();
+            let left = without_zero_pages(file, &runs, MAX_RUNS, &mut self.data_read)
+                .with_context(|| format!("looking for zero pages in {name}"))?;
+            if let Some(left) = left {
+                let kept: u64 = left.iter().map(|run| run.len).sum();
+                info!(
+                    file = %name,
+                    data_mib = in_file >> 20,
+                    zero_mib = (in_file - kept) >> 20,
+                    runs_in_file = runs.len(),
+                    runs = left.len(),
+                    "left the zero pages of the memory image out of the archive"
+                );
+                runs = left;
+            }
+        }
         let data_len: u64 = runs.iter().map(|run| run.len).sum();
         // A file that ends in a hole gets a run of length 0 at its length.
         let ends_in_hole = runs.last().map_or(0, Run::end) < len;
@@ -2099,6 +2265,127 @@ mod tests {
     /// One entry as a reader gave it: its header and its `(offset, bytes)` pieces.
     type ReadEntry = (ArchiveEntry, Vec<(u64, Vec<u8>)>);
 
+    /// The all-zero pages of a memory image are not in the archive, wherever they lie in a
+    /// run, and every other byte is, at its place. Zeros that fill no whole page stay.
+    #[test]
+    fn a_memory_image_is_archived_without_its_zero_pages() {
+        let dir = test_dir();
+        let piece = ZERO_SCAN_PIECE;
+        let len = 2 * piece + 5 * PAGE + 700;
+        let data = |seed: u64, pages: u64| pattern(seed, (pages * PAGE) as usize);
+        let zeros = |pages: u64| vec![0u8; (pages * PAGE) as usize];
+        // A page with one byte that is not zero, the last.
+        let mut almost = zeros(1);
+        *almost.last_mut().unwrap() = 1;
+        let first = [
+            data(1, 2),
+            zeros(1),
+            data(2, 1),
+            zeros(15),
+            almost,
+            zeros(3),
+        ]
+        .concat();
+        // Data and zeros over the ends of the pieces the threads take.
+        let over_a_piece = [data(3, 2), data(4, 2)].concat();
+        let zeros_over_a_piece = [data(5, 1), zeros(4), data(6, 1)].concat();
+        // The file's end: a zero page, then 700 zero bytes, which are no whole page.
+        let end = [data(7, 1), zeros(1), vec![0u8; 700]].concat();
+        let source = sparse_file(
+            dir.path(),
+            "memory",
+            len,
+            &[
+                (0, first),
+                (piece - 2 * PAGE, over_a_piece),
+                (2 * piece - 3 * PAGE, zeros_over_a_piece),
+                (len - 700 - 2 * PAGE, end),
+            ],
+        );
+        let kept = [
+            (0, 2 * PAGE),
+            (3 * PAGE, 4 * PAGE),
+            (19 * PAGE, 20 * PAGE),
+            (piece - 2 * PAGE, piece + 2 * PAGE),
+            (2 * piece - 3 * PAGE, 2 * piece - 2 * PAGE),
+            (2 * piece + 2 * PAGE, 2 * piece + 4 * PAGE),
+            (len - 700, len),
+        ];
+
+        let archive = |zeros_left_out: bool| {
+            let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
+            let name = Path::new("memory.bin");
+            if zeros_left_out {
+                writer.append_memory_image(name, &source).unwrap();
+            } else {
+                writer.append_snapshot_file(name, &source).unwrap();
+            }
+            let (_, mut entries) = read_all(&writer.finish().unwrap()).unwrap();
+            let (entry, pieces) = entries.pop().unwrap();
+            assert_eq!(entry.len, len);
+            let mut found = vec![0u8; len as usize];
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            for (offset, bytes) in pieces {
+                let end = offset + bytes.len() as u64;
+                found[offset as usize..end as usize].copy_from_slice(&bytes);
+                match runs.last_mut() {
+                    Some(last) if last.1 == offset => last.1 = end,
+                    _ => runs.push((offset, end)),
+                }
+            }
+            let mut expected = vec![0u8; len as usize];
+            source.read_exact_at(&mut expected, 0).unwrap();
+            assert!(
+                found == expected,
+                "the archive gives other bytes than the file"
+            );
+            runs
+        };
+        assert_eq!(
+            archive(false),
+            data_runs(&source),
+            "control: a file that is no memory image keeps its zeros"
+        );
+        assert_eq!(archive(true), kept);
+    }
+
+    /// An archive holds a limited number of runs. When the zero pages would cut a memory
+    /// image into more, they stay in it as data.
+    #[test]
+    fn zero_pages_stay_when_leaving_them_out_makes_too_many_runs() {
+        let dir = test_dir();
+        let bytes = [pattern(1, PAGE as usize), vec![0; PAGE as usize]].concat();
+        let source = sparse_file(dir.path(), "memory", 6 * PAGE, &[(0, bytes.repeat(3))]);
+        let runs = aligned_data_runs(&source, 6 * PAGE, MAX_RUNS).unwrap();
+        let count = |max| {
+            let mut read = 0;
+            let left = without_zero_pages(&source, &runs, max, &mut read).unwrap();
+            assert_eq!(read, 6 * PAGE);
+            left.map(|left| left.len())
+        };
+        assert_eq!(count(3), Some(3));
+        assert_eq!(count(2), None);
+    }
+
+    /// A read that fails does not hide the reads before it: the export gives the image back to
+    /// the page cache only when it knows that it read any of it.
+    #[test]
+    fn what_was_read_before_a_failed_read_is_counted() {
+        let dir = test_dir();
+        let source = sparse_file(
+            dir.path(),
+            "memory",
+            PAGE,
+            &[(0, pattern(1, PAGE as usize))],
+        );
+        let run = |offset| Run { offset, len: PAGE };
+        let mut read = 0;
+        let error = without_zero_pages(&source, &[run(0), run(2 * PAGE)], MAX_RUNS, &mut read);
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("at offset 8192"), "{error}");
+        assert_eq!(read, PAGE);
+    }
+
     /// Read all of `stream`. `Ok` only when the reader verified it.
     fn read_all(stream: &[u8]) -> Result<(ArchiveManifest, Vec<ReadEntry>)> {
         let mut reader = ArchiveReader::new(stream)?;
@@ -2455,7 +2742,7 @@ mod tests {
     fn archive_with_entry_named(file: &File, name: &str) -> Vec<u8> {
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
         writer
-            .append_sparse(name.to_string(), file, &mut |_, _| Ok(()))
+            .append_sparse(name.to_string(), file, ZeroPages::Data, &mut |_, _| Ok(()))
             .unwrap();
         writer.finish().unwrap()
     }
@@ -3051,7 +3338,12 @@ mod tests {
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
         for n in 0..files {
             writer
-                .append_sparse(format!("snapshot/file-{n}"), empty, &mut |_, _| Ok(()))
+                .append_sparse(
+                    format!("snapshot/file-{n}"),
+                    empty,
+                    ZeroPages::Data,
+                    &mut |_, _| Ok(()),
+                )
                 .unwrap();
         }
         writer.finish().unwrap()
