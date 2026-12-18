@@ -1468,6 +1468,22 @@ impl PastaNetwork {
         Ok(kept.get_or_init(|| answer).clone())
     }
 
+    /// Whether this network namespace reaches IPv6 addresses beyond its own links: it has a
+    /// global address, or a route to one. A container on slirp4netns has only a link-local
+    /// address, and a default route over it that works.
+    fn ipv6_reaches_out(&self) -> bool {
+        self.host_ipv6().is_some() || Self::routes_global_ipv6()
+    }
+
+    /// Whether the kernel has a route to a global IPv6 address. Connecting a UDP socket looks
+    /// the route up and sends nothing.
+    fn routes_global_ipv6() -> bool {
+        let global = std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 1);
+        std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+            .and_then(|socket| socket.connect((global, 53)))
+            .is_ok()
+    }
+
     /// The first global-scope IPv6 address of this network namespace's interfaces that is
     /// not a unique local one (fd00::/8), from one netlink dump of the IPv6 addresses: no
     /// process is started. Only addresses are asked for. A dump of the links as well, which
@@ -1651,9 +1667,11 @@ impl PastaNetwork {
             push("--no-ra");
             push("--no-dhcpv6");
         } else {
-            // No host IPv6: pasta runs IPv6 in local mode, with no outbound address, so
-            // the guest reaches the gateway and nothing beyond it. The gateway is mapped
-            // to the host's ::1 explicitly: local mode maps nothing by itself, and the
+            // No global address on the host, so none is named for pasta to send from.
+            // With an IPv6 route on the host the kernel picks the address and the guest
+            // reaches what the host reaches (`ipv6_reaches_out`). Without one pasta runs
+            // IPv6 in local mode and the guest reaches the gateway alone. The gateway is
+            // mapped to the host's ::1 explicitly: local mode maps nothing by itself, and the
             // IPv4 gateway keeps its default mapping to 127.0.0.1. A host service that
             // listens on ::1 alone is then reachable (#1026).
             push("-a");
@@ -2502,14 +2520,13 @@ impl NetworkManager for PastaNetwork {
         let guest_mac = generate_mac();
 
         // The guest always gets IPv6 to its gateway, which pasta maps to the host's ::1.
-        // Beyond the gateway only when the host has a global IPv6 address; without one
-        // pasta runs IPv6 in local mode and the guest gets no default route
-        // (`build_pasta_args`).
+        // Beyond the gateway only when the host itself gets there (`ipv6_reaches_out`);
+        // the guest of a host that does not gets no default route.
         let (guest_ipv6, host_ipv6) = (
             Some(self.guest_ipv6.clone()),
             Some(GUEST_IPV6_GATEWAY.to_string()),
         );
-        let guest_ipv6_local_only = self.host_ipv6().is_none();
+        let guest_ipv6_local_only = !self.ipv6_reaches_out();
 
         // Each scheme gets its own proxy; one without a variable uses the other's, as
         // the guest's single URL did before they could differ.
@@ -5321,6 +5338,43 @@ mod tests {
                     .stdin(Stdio::null())
                     .output()
                     .unwrap_or_else(|e| panic!("running {argv:?} beside PID {}: {e}", self.pid))
+            }
+        }
+
+        /// A host whose only IPv6 address is link-local still gives its guest a default
+        /// route when it has one itself, as a container on slirp4netns does. Name servers
+        /// with IPv6 addresses are out of the guest's reach without it. The test runs
+        /// itself again inside a namespace, because the probe is about its own.
+        #[test]
+        fn a_guest_has_an_ipv6_default_route_where_its_host_has_one() {
+            const INSIDE: &str = "FCVM_TEST_PRINTS_IPV6_REACHES_OUT";
+            if std::env::var_os(INSIDE).is_some() {
+                let network = PastaNetwork::new("route".into(), "tap0".into(), vec![]);
+                println!("reaches out: {}", network.ipv6_reaches_out());
+                return;
+            }
+            let test = std::env::current_exe().expect("finding this test binary");
+            let name = std::thread::current().name().expect("test name").to_owned();
+            for (route, expected) in [
+                ("ip -6 route add default via fe80::2 dev veth0", true),
+                ("true", false),
+            ] {
+                let host = Holder::start(&[]);
+                let script = format!(
+                    "ip link add veth0 type veth peer name veth1 \
+                     && ip -6 addr add fe80::1/64 dev veth0 nodad \
+                     && ip link set veth0 up && ip link set veth1 up && {route} \
+                     && {INSIDE}=1 exec {} --exact {name} --nocapture",
+                    test.display()
+                );
+                let ran = host.run(&["sh", "-c", &script]);
+                let said = String::from_utf8_lossy(&ran.stdout);
+                assert!(
+                    said.contains(&format!("reaches out: {expected}")),
+                    "with `{route}` the host left with {}, printing {said:?} and {:?}",
+                    ran.status,
+                    String::from_utf8_lossy(&ran.stderr)
+                );
             }
         }
 
