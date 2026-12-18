@@ -197,7 +197,8 @@ pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
     let mut lines = text.lines();
     let (digest, inode, boot) = (lines.next(), lines.next(), lines.next());
     let is_the_one = inode == Some(found.ino().to_string().as_str());
-    let is_this_boot = boot == Some(crate::runtime_dir::Host::current()?.boot_id.as_str());
+    let is_this_boot =
+        crate::runtime_dir::Host::current().is_ok_and(|host| boot == Some(host.boot_id.as_str()));
     let is_unchanged = (found.ctime(), found.ctime_nsec()) < (table.mtime(), table.mtime_nsec());
     Ok(digest
         .filter(|_| is_the_one && is_this_boot && is_unchanged)

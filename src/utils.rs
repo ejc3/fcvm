@@ -3228,24 +3228,19 @@ pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
 /// A disk that arrived from an archive piece by piece is not read for this, as long as it is
 /// unchanged since: its digest is the one that the archive gave it.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
-    image_disk_digest_under(
-        path,
-        |_| String::new(),
-        |file| crate::storage::arrival::digest_of_arrived(path, file),
-        |file| Ok(file.try_clone()?),
-    )
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // Not memoised: the memo outlives the boot of the host, and this answer does not.
+    if let Some(digest) = crate::storage::arrival::digest_of_arrived(path, &file)? {
+        return Ok(digest);
+    }
+    image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
 }
 
 /// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
 /// again: the digest is memoised under the file's inode and ctime too, which such a rewrite
 /// changes and nobody can set.
 pub fn given_file_digest(path: &std::path::Path) -> anyhow::Result<String> {
-    image_disk_digest_under(
-        path,
-        given_file_key,
-        |_| Ok(None),
-        |file| Ok(file.try_clone()?),
-    )
+    image_disk_digest_under(path, given_file_key, |file| Ok(file.try_clone()?))
 }
 
 /// [`given_file_digest`] for a caller that keeps a copy of the file: when the digest is not
@@ -3256,7 +3251,7 @@ pub(crate) fn given_file_digest_by_copy(
     path: &std::path::Path,
     copy: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
-    image_disk_digest_under(path, given_file_key, |_| Ok(None), copy)
+    image_disk_digest_under(path, given_file_key, copy)
 }
 
 fn given_file_key(md: &std::fs::Metadata) -> String {
@@ -3264,12 +3259,11 @@ fn given_file_key(md: &std::fs::Metadata) -> String {
     format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
 }
 
-/// The digest of the file at `path`: what `known` says it is, or read from what `bytes_of`
-/// returns for it, the file itself or a copy of it.
+/// The digest of the file at `path`, read from what `bytes_of` returns for it: the file
+/// itself, or a copy of it.
 fn image_disk_digest_under(
     path: &std::path::Path,
     also: impl Fn(&std::fs::Metadata) -> String,
-    known: impl FnOnce(&std::fs::File) -> anyhow::Result<Option<String>>,
     bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
     let file =
@@ -3286,11 +3280,6 @@ fn image_disk_digest_under(
     })?;
     let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
-        if opened.is_some() && opened == cached_under {
-            if let Some(digest) = known(&file)? {
-                return Ok(digest);
-            }
-        }
         let digest = sha256_of_open_file(&file, path, opened, cached_under, bytes_of)?;
         anyhow::ensure!(
             also(&file.metadata()?) == also(&md),
@@ -3666,10 +3655,9 @@ mod image_disk_identity_tests {
         let boot = crate::runtime_dir::Host::current().unwrap().boot_id;
         assert!(this_boot.contains(&boot), "{this_boot}");
         std::fs::write(&record, this_boot.replace(&boot, "another boot")).unwrap();
-        set(&path, now - 4 * second);
-        set(&arrival::table_of(&path), now + second);
         verify_image_disk_identity(&path, "sha256:one").unwrap_err();
         std::fs::write(&record, this_boot).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
         let other = dir.path().join("other");
         std::fs::write(&other, "piecez").unwrap();
         set(&other, now - second);
