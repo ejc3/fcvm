@@ -484,6 +484,8 @@ veth-host ←──veth pair──→ veth-ns
 
 In rootless mode, outbound IPv4 TCP goes through a transparent egress proxy that multiplexes all connections over a single vsock. No configuration needed. In routed mode, all traffic goes native IPv6 — no proxy.
 
+fcvm dials at most 64 destinations at once, and further connections wait for their turn, so a guest that opens thousands in a second does not flood the network of a container that fcvm runs in. A dial that gets no answer for 250 ms goes on without its turn.
+
 ### Host Service Access
 
 VMs can reach host services via gateway addresses (not `127.0.0.1`, which is the VM's own loopback):

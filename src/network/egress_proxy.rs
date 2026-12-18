@@ -25,6 +25,7 @@
 //!   until the queue drains; memory stays bounded either way.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 
 use super::HostLoopbackPorts;
@@ -85,6 +86,21 @@ const AF_INET6: u8 = 0x06;
 /// the other waited 117 s with no record of where its request was.
 const STALL_REPORT_AFTER: Duration = Duration::from_secs(10);
 const STALL_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How many destinations this fcvm dials at once. A guest can ask for thousands in a second:
+/// EdenFS fetching 341,028 files from its content store opened up to 21,376 connections in
+/// 10 s, with 8,272 waiting for the answer to their SYN. When fcvm runs in a container, the
+/// container's own pasta or slirp4netns carries them all. pasta dropped 407,555 packets of
+/// that burst, and requests to the container's published port got nothing for 4 s.
+///
+/// pasta on one core of an EPYC Genoa opened 20,000 connections without a dropped packet with
+/// 64 at once, in 5.5 s. With 128 at once it dropped 5,357 packets and took 8.3 s, with 256
+/// 36,383 and 9.5 s. The others wait for their turn, and none is refused.
+const DIALS_AT_ONCE: usize = 64;
+/// A dial that takes longer than this gives its turn to the next one and goes on without it,
+/// so destinations that do not answer delay the others by this much and not by the minutes
+/// the kernel sends SYNs for. A handshake across an ocean takes less.
+const DIAL_TURN: Duration = Duration::from_millis(250);
 
 /// Milliseconds since this process first asked, the clock the stream records use.
 fn now_ms() -> u64 {
@@ -481,6 +497,37 @@ pub fn host_destination(dest: IpAddr) -> IpAddr {
     }
 }
 
+/// The dials in progress, for every guest connection of this process.
+static DIALS: Dials = Dials::new(DIALS_AT_ONCE, DIAL_TURN);
+
+struct Dials {
+    turns: Semaphore,
+    turn: Duration,
+}
+
+impl Dials {
+    const fn new(at_once: usize, turn: Duration) -> Self {
+        Self {
+            turns: Semaphore::const_new(at_once),
+            turn,
+        }
+    }
+
+    /// Runs `connect` once it is its turn, first come, first served. Dropping the future
+    /// gives up its place or its turn.
+    async fn dial<T>(&self, connect: impl Future<Output = T>) -> T {
+        let turn = self.turns.acquire().await;
+        let mut connect = std::pin::pin!(connect);
+        match tokio::time::timeout(self.turn, &mut connect).await {
+            Ok(connected) => connected,
+            Err(_) => {
+                drop(turn);
+                connect.await
+            }
+        }
+    }
+}
+
 /// Dial a guest destination from the host. The guest's IPv4 gateway is the host's
 /// loopback, 127.0.0.1 or, when 127.0.0.1 refuses, ::1
 /// ([`super::tcp_proxy::connect_host_loopback`], the fallback routed mode's relay makes):
@@ -488,7 +535,8 @@ pub fn host_destination(dest: IpAddr) -> IpAddr {
 /// guest cannot see a refusal and retry the IPv6 gateway itself, as fc-agent's
 /// `--forward-localhost` relay does under pasta. The IPv6 gateway is ::1 alone.
 ///
-/// A destination `limit` refuses is not dialed.
+/// A destination `limit` refuses is not dialed. Every dial but one to the IPv4 gateway, which does
+/// not leave this host, waits for its turn ([`DIALS_AT_ONCE`]).
 async fn connect_destination(
     dest: SocketAddr,
     limit: Option<&HostLoopbackPorts>,
@@ -502,7 +550,8 @@ async fn connect_destination(
     if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {
         return super::tcp_proxy::connect_host_loopback(dest_port).await;
     }
-    Ok(TcpStream::connect((host_destination(dest_ip), dest_port)).await?)
+    let dest = (host_destination(dest_ip), dest_port);
+    Ok(DIALS.dial(TcpStream::connect(dest)).await?)
 }
 
 /// Handle a single TCP stream: connect to destination, relay DATA frames.
@@ -753,6 +802,68 @@ mod tests {
             drop(guest);
             let _ = session.await;
         }
+    }
+
+    /// 100 dials with 10 turns: never more than 10 at once, and every one of them runs.
+    #[tokio::test]
+    async fn dials_wait_for_their_turn_and_all_of_them_run() {
+        let dials = Dials::new(10, Duration::from_secs(60));
+        let (running, most) = (AtomicU64::new(0), AtomicU64::new(0));
+        let dial = || {
+            dials.dial(async {
+                let now = running.fetch_add(1, Ordering::Relaxed) + 1;
+                most.fetch_max(now, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, Ordering::Relaxed);
+            })
+        };
+        let done = futures_util::future::join_all((0..100).map(|_| dial())).await;
+        assert_eq!((done.len(), most.into_inner()), (100, 10));
+    }
+
+    /// A destination that never answers keeps its turn for DIAL_TURN and not for good, and
+    /// the dial itself goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_without_an_answer_gives_its_turn_to_the_next() {
+        let dials = Dials::new(1, Duration::from_secs(1));
+        let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+        let slow = dials.dial(answered);
+        let next = async {
+            dials.dial(async {}).await;
+            answer.send(()).unwrap();
+        };
+        let both =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(slow, next) });
+        assert_eq!(both.await.expect("the next dial never ran").0, Ok(()));
+    }
+
+    /// A guest that opens more streams than there are turns fills them: the session's dials
+    /// go through DIALS. The listener accepts nothing, so once its queue is full each
+    /// further connect waits for an answer.
+    #[tokio::test]
+    async fn the_dials_of_a_guest_take_turns() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let full = socket.listen(1).unwrap();
+        let open = open_payload(full.local_addr().unwrap());
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default(), None));
+        for id in 0..2 * DIALS_AT_ONCE as u32 {
+            guest
+                .write_all(&frame(id, FRAME_OPEN, &open))
+                .await
+                .unwrap();
+        }
+        let filled = async {
+            while DIALS.turns.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), filled)
+            .await
+            .expect("the guest's dials do not take turns");
+        drop(guest);
+        let _ = session.await;
     }
 
     /// A request the guest sends in two DATA frames reaches the destination without waiting
