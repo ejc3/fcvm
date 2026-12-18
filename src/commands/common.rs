@@ -3141,6 +3141,10 @@ pub enum MemoryBackend {
     /// UFFDIO_CONTINUE. Lazy *and* shared — clean pages have exactly one physical copy
     /// across all clones, writes CoW into private memory.
     UffdMinor { socket_path: PathBuf },
+    /// `Uffd` with a server whose memory arrives while the VM runs (`snapshot run
+    /// --memory-from`, `crate::uffd::ArrivingMemory`): the load waits for that server
+    /// ([`load_timeout`]).
+    Arriving { socket_path: PathBuf },
     /// A hugetlbfs file that already holds the snapshot's memory
     /// (`crate::storage::hugepage_spares`), handed to Firecracker over `socket_path` and
     /// mapped shared, with no memory server. The load restores 2 MiB pages, so the DMA map of
@@ -3241,7 +3245,7 @@ fn load_huge_pages(
 ) -> Option<String> {
     let asked = match backend {
         MemoryBackend::Prefilled { .. } => "2M",
-        MemoryBackend::Uffd { .. }
+        MemoryBackend::Uffd { .. } | MemoryBackend::Arriving { .. }
             if firecracker.drive_overrides
                 && !(pages.tracked || pages.hugetlb || pages.nv2 || pages.odd_mib) =>
         {
@@ -3251,6 +3255,22 @@ fn load_huge_pages(
         _ => return None,
     };
     Some(asked.to_string())
+}
+
+/// How long a snapshot load may take before the restore gives the VMM up.
+///
+/// The load touches guest memory, so with memory that arrives it waits for the pages it touches
+/// until the sender sends them. The memory server bounds that wait: it kills the VMM and leaves
+/// the reason (no sender connected, the sender fell silent or left) once
+/// [`crate::uffd::ArrivingMemory::GIVES_UP_WITHIN`] has passed. With the client's usual 30 s
+/// the load ended first and the error named only the timeout (#2726), so that load waits the
+/// server's bound on top of the usual time.
+fn load_timeout(backend: &MemoryBackend) -> std::time::Duration {
+    let usual = crate::firecracker::api::DEFAULT_REQUEST_TIMEOUT;
+    match backend {
+        MemoryBackend::Arriving { .. } => crate::uffd::ArrivingMemory::GIVES_UP_WITHIN + usual,
+        _ => usual,
+    }
 }
 
 /// Configuration for restoring a VM from a snapshot
@@ -5340,7 +5360,7 @@ pub async fn restore_from_snapshot(
                     write_set_path: write_set.map(|p| p.display().to_string()),
                 }
             }
-            MemoryBackend::Uffd { socket_path } => {
+            MemoryBackend::Uffd { socket_path } | MemoryBackend::Arriving { socket_path } => {
                 info!(
                     uffd_socket = %socket_path.display(),
                     "loading snapshot with UFFD backend"
@@ -5409,6 +5429,7 @@ pub async fn restore_from_snapshot(
         // Timing instrumentation: measure snapshot load operation
         let load_start = std::time::Instant::now();
         client
+            .with_timeout(load_timeout(&restore_config.memory_backend))
             .load_snapshot(SnapshotLoad {
                 snapshot_path: restore_config.vmstate_path.display().to_string(),
                 mem_backend,
@@ -13484,6 +13505,51 @@ mod tests {
     /// the target is set, so the record is the device's. No fake VMM can drive the
     /// restore, so the order is pinned by its source.
     /// `test_balloon_target_honored_on_snapshot_cache_hit` is the VM test.
+    /// A load of memory that arrives waits for the pages it touches, and the memory server kills
+    /// the VMM with the reason once the sender is not there, falls silent or leaves. The load's
+    /// own timeout must not end it first, or the error is only that timeout (#2726): the
+    /// `snapshot run --memory-from` path asks for this backend, and the load is sent with its
+    /// timeout.
+    #[test]
+    fn a_load_of_arriving_memory_outwaits_its_memory_server() {
+        let server = crate::uffd::ArrivingMemory::GIVES_UP_WITHIN;
+        let socket_path = PathBuf::from("uffd.sock");
+        let arriving = load_timeout(&MemoryBackend::Arriving {
+            socket_path: socket_path.clone(),
+        });
+        assert!(
+            arriving > server,
+            "the load gives up after {arriving:?}, the memory server after {server:?}"
+        );
+        assert_eq!(
+            load_timeout(&MemoryBackend::Uffd { socket_path }),
+            crate::firecracker::api::DEFAULT_REQUEST_TIMEOUT
+        );
+
+        let source = include_str!("common.rs");
+        let start = source
+            .find("pub async fn restore_from_snapshot(")
+            .expect("no Firecracker restore");
+        let body = &source[start..];
+        let timed = body
+            .find(".with_timeout(load_timeout(&restore_config.memory_backend))")
+            .expect("the load is not sent with its timeout");
+        let load = body.find(".load_snapshot(").expect("no load");
+        assert!(timed < load, "the load is sent before its timeout is set");
+
+        let snapshot = include_str!("snapshot.rs");
+        let bound = snapshot
+            .find("crate::uffd::ArrivingMemory::bind(")
+            .expect("no server of arriving memory");
+        let backend = snapshot[bound..]
+            .find("MemoryBackend::")
+            .map(|at| &snapshot[bound + at..]);
+        assert!(
+            backend.is_some_and(|rest| rest.starts_with("MemoryBackend::Arriving {")),
+            "`snapshot run --memory-from` does not load with MemoryBackend::Arriving"
+        );
+    }
+
     #[test]
     fn the_restore_sets_the_balloon_target_between_load_and_resume() {
         let source = include_str!("common.rs");

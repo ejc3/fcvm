@@ -23,7 +23,7 @@ pub struct FirecrackerClient {
 /// Default timeout for Firecracker API requests.
 /// Firecracker API calls are local Unix socket RPCs and should complete quickly.
 /// 30s is generous — if an API call takes this long, Firecracker is stuck.
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl FirecrackerClient {
     pub fn new(socket_path: PathBuf) -> Result<Self> {

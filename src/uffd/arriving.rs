@@ -71,6 +71,20 @@ const LIMITS: Limits = Limits {
     tick: Duration::from_secs(1),
 };
 
+impl Limits {
+    /// How long after the VMM handed over its memory, or after the last fault it sent, the
+    /// server has given the VM up when the sender is not there, is silent, or does not send
+    /// that page: the longer of the two waits, and the tick that looks at them.
+    const fn give_up(&self) -> Duration {
+        let longest = if self.silence.as_nanos() > self.page.as_nanos() {
+            self.silence
+        } else {
+            self.page
+        };
+        longest.saturating_add(self.tick)
+    }
+}
+
 /// Take a lock whose holder may have panicked: that thread's end is reported by itself.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -154,6 +168,10 @@ struct Memory {
     started: Instant,
     /// When the last byte came, in milliseconds after `started`.
     heard: AtomicU64,
+    /// Bytes of frames that came on the data connections.
+    received: AtomicU64,
+    /// A connection of the sender was accepted.
+    connected: AtomicBool,
     waits: AtomicU64,
     zeros: AtomicU64,
 }
@@ -193,6 +211,8 @@ impl Memory {
             stopped: AtomicBool::new(false),
             started: Instant::now(),
             heard: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            connected: AtomicBool::new(false),
             waits: AtomicU64::new(0),
             zeros: AtomicU64::new(0),
         }
@@ -403,8 +423,11 @@ impl Memory {
         while have < buffer.len() {
             match stream.read(&mut buffer[have..]) {
                 Ok(0) if have == 0 => return Ok(false),
-                Ok(0) => bail!("a data connection closed inside a frame"),
-                Ok(count) => have += count,
+                Ok(0) => return Err(self.closed_inside_a_frame()),
+                Ok(count) => {
+                    have += count;
+                    self.received.fetch_add(count as u64, Relaxed);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error).context("a data connection broke"),
             }
@@ -414,8 +437,18 @@ impl Memory {
         Ok(true)
     }
 
+    fn closed_inside_a_frame(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "a data connection closed inside a frame, after the sender sent {} bytes",
+            self.received.load(Relaxed)
+        )
+    }
+
     fn receive_frames(&self, mut stream: UnixStream) -> Result<()> {
-        let within = |read| ensure_read(read, "a data connection closed inside a frame");
+        let within = |read: bool| {
+            read.then_some(())
+                .ok_or_else(|| self.closed_inside_a_frame())
+        };
         let (mut places, mut data) = (Vec::new(), Vec::new());
         loop {
             let mut head = [[0u8; 4]; 2];
@@ -469,7 +502,8 @@ impl Memory {
         }
         match next_line(&mut lines)? {
             None => bail!(
-                "the sender closed the connection with {} MiB missing",
+                "the sender closed the connection after it sent {} bytes, with {} MiB missing",
+                self.received.load(Relaxed),
                 self.missing_mib()
             ),
             Some(line) => match line.get("failed").and_then(serde_json::Value::as_str) {
@@ -485,6 +519,8 @@ impl Memory {
         if !self.read(&mut stream, &mut kind)? {
             return Ok(());
         }
+        // That byte says what the connection is for, and is no part of the memory.
+        self.received.fetch_sub(1, Relaxed);
         match &kind {
             b"C" => self.receive_control(stream),
             b"D" => self.receive_frames(stream),
@@ -626,13 +662,22 @@ impl Memory {
         }
         let heard = Duration::from_millis(self.heard.load(Relaxed));
         let silent = self.started.elapsed().saturating_sub(heard);
-        ensure!(
-            silent < self.limits.silence,
-            "nothing came for {} s, with {} MiB missing",
-            silent.as_secs(),
-            self.missing_mib()
-        );
-        Ok(())
+        if silent < self.limits.silence {
+            Ok(())
+        } else if self.connected.load(SeqCst) {
+            bail!(
+                "the sender sent nothing for {} s, after it sent {} bytes, with {} MiB missing",
+                silent.as_secs(),
+                self.received.load(Relaxed),
+                self.missing_mib()
+            )
+        } else {
+            bail!(
+                "no sender connected in {} s, with {} MiB missing",
+                silent.as_secs(),
+                self.missing_mib()
+            )
+        }
     }
 }
 
@@ -666,11 +711,6 @@ enum Answer {
     /// A REMOVE has to be read first.
     Again,
     Gone,
-}
-
-fn ensure_read(read: bool, otherwise: &'static str) -> Result<()> {
-    ensure!(read, otherwise);
-    Ok(())
 }
 
 /// The next line of the control connection, or none at its end.
@@ -841,6 +881,7 @@ impl Serving {
             self.connections.len() <= MAX_DATA_CONNECTIONS,
             "the sender has more than {MAX_DATA_CONNECTIONS} data connections"
         );
+        self.memory.connected.store(true, SeqCst);
         let stream = stream.into_std().context("taking a connection")?;
         stream
             .set_nonblocking(false)
@@ -896,6 +937,13 @@ pub struct ArrivingMemory {
 }
 
 impl ArrivingMemory {
+    /// How long after the VMM hands over its memory, or after a fault it sends, the server kills
+    /// it with the reason when the sender is not there, falls silent, or leaves while a page is
+    /// missing. A snapshot load touches guest memory, so it waits for pages, and it has to wait
+    /// longer than this for the reason to be the server's (`load_timeout` in
+    /// `commands/common.rs`).
+    pub const GIVES_UP_WITHIN: Duration = LIMITS.give_up();
+
     /// Bind the VMM's socket in `data_dir`. The sender's, `from`, appears when the VMM is
     /// there, and is recorded in `owners`.
     pub fn bind(data_dir: &Path, from: &Path, owners: &Path, runs: MemoryRuns) -> Result<Self> {
@@ -1317,6 +1365,9 @@ mod tests {
     /// vCPU that touched a missing page has read nothing: neither zeros nor a part of a page.
     #[tokio::test]
     async fn a_download_that_ends_early_is_a_failure_and_never_a_page() {
+        /// Reasons that name how many bytes came, all of the image but its last byte.
+        const ALL_BUT_ONE_CLOSED: &str = "closed with all but one byte";
+        const ALL_BUT_ONE_SILENT: &str = "silent after all but one byte";
         type End = fn(&mut Sender) -> Vec<UnixStream>;
         let quick_silence = Limits {
             silence: Duration::from_millis(300),
@@ -1351,19 +1402,24 @@ mod tests {
                 send(s, &whole().concat()[..3 * P]);
                 vec![]
             }),
-            ("closed inside a frame", QUICK, |s| {
+            // A sender killed while it sends.
+            (ALL_BUT_ONE_CLOSED, QUICK, |s| {
                 drop(all_but(s, 1));
                 vec![]
             }),
-            ("closed the connection with 1 MiB missing", QUICK, |s| {
+            ("closed the connection after it sent", QUICK, |s| {
                 let data = all_but(s, 1);
                 s.control.shutdown(std::net::Shutdown::Both).unwrap();
                 vec![data]
             }),
-            ("closed the connection with 1 MiB missing", QUICK, |s| {
-                s.control.shutdown(std::net::Shutdown::Both).unwrap();
-                vec![]
-            }),
+            (
+                "the sender closed the connection after it sent 0 bytes, with 1 MiB missing",
+                QUICK,
+                |s| {
+                    s.control.shutdown(std::net::Shutdown::Both).unwrap();
+                    vec![]
+                },
+            ),
             ("part 7 has another SHA-256", QUICK, |s| {
                 let data = all_but(s, 1);
                 s.control
@@ -1372,15 +1428,11 @@ mod tests {
                 vec![data]
             }),
             (
-                "nothing came for 0 s, with 1 MiB missing",
+                "the sender sent nothing for 0 s, after it sent 0 bytes, with 1 MiB missing",
                 quick_silence,
                 |_| vec![],
             ),
-            (
-                "nothing came for 0 s, with 1 MiB missing",
-                quick_silence,
-                |s| vec![all_but(s, 1)],
-            ),
+            (ALL_BUT_ONE_SILENT, quick_silence, |s| vec![all_but(s, 1)]),
             (
                 "has waited 0 s for the page at 4096",
                 quick_page,
@@ -1446,7 +1498,20 @@ mod tests {
                 send(s, &frame(&[(2 * P + 5, 10), (2 * P + 14, 1)]))
             }),
         ];
+        let all_but_one = whole().concat().len() - 1;
         for (at, (why, limits, end)) in ends.iter().enumerate() {
+            let why = match *why {
+                ALL_BUT_ONE_CLOSED => format!(
+                    "a data connection closed inside a frame, after the sender sent \
+                     {all_but_one} bytes"
+                ),
+                ALL_BUT_ONE_SILENT => format!(
+                    "the sender sent nothing for 0 s, after it sent {all_but_one} bytes, with \
+                     1 MiB missing"
+                ),
+                why => why.to_string(),
+            };
+            let why = why.as_str();
             let mut vm = Vm::start(*limits);
             // The page whose last byte is the last that `whole` sends, and one before it.
             let waiting = [vm.touch(P), vm.touch(P)];
@@ -1470,6 +1535,23 @@ mod tests {
                 thread.join().unwrap();
             }
         }
+    }
+
+    /// A VM whose sender never connects is given up with that reason, while a vCPU waits for a
+    /// page (#2726).
+    #[tokio::test]
+    async fn a_sender_that_never_connects_is_the_reason() {
+        let mut vm = Vm::start(Limits {
+            silence: Duration::from_millis(300),
+            ..QUICK
+        });
+        let waiting = vm.touch(P);
+        let gone = std::future::pending::<()>();
+        let error = format!("{:#}", vm.serving.watch(gone).await.unwrap_err());
+        assert_eq!(error, "no sender connected in 0 s, with 1 MiB missing");
+        assert_eq!(vm.done.load(SeqCst), 0, "a page was read");
+        vm.serving.stop().await;
+        waiting.join().unwrap();
     }
 
     /// A control connection that the server accepts after the last page still hears `done`.
@@ -1555,7 +1637,10 @@ mod tests {
         let error = format!("{:#}", ended.await.unwrap_err());
         drop(over);
         asked.recv().unwrap().unwrap();
-        assert!(error.contains("closed the connection with"), "{error}");
+        assert!(
+            error.contains("the sender closed the connection after it sent"),
+            "{error}"
+        );
         vm.serving.stop().await;
         waiting.join().unwrap();
     }

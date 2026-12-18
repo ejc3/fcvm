@@ -4835,7 +4835,7 @@ async fn cmd_snapshot_run_inner(
         let socket_path = server.socket_path();
         let cancel = setup.implicit_uffd_cancel.clone();
         setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
-        MemoryBackend::Uffd { socket_path }
+        MemoryBackend::Arriving { socket_path }
     } else if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
