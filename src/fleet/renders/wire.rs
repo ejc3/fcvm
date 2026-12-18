@@ -70,6 +70,13 @@ pub const NEW_PER_SECOND: f64 = 16.0;
 pub const NEW_BURST: f64 = 64.0;
 /// The sources whose rate is remembered; past it the oldest is forgotten.
 pub const RATE_SOURCES: usize = 16_384;
+/// New connections from all sources together, so that many sources (each IPv6 /64 is one)
+/// cannot each spend their own burst: a burst of [`MAX_OPEN`] (every viewer of a full socket,
+/// 256 x 7 = 1792 connections, reconnecting at once after the frame process restarts) and 256 a
+/// second after it (256 viewers reconnecting at the page's 10 s backoff cap open 179 a second).
+/// Past it a connection is closed at accept, before any TLS, as past a source's own rate.
+pub const NEW_PER_SECOND_ALL: f64 = 256.0;
+pub const NEW_BURST_ALL: f64 = MAX_OPEN as f64;
 /// The PROXY protocol v2 header the IPv4 front sends before a viewer's bytes, with the
 /// viewer's address: its signature, and the most of it this socket reads.
 pub const PROXY_SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
@@ -173,7 +180,7 @@ pub fn counted_by_source(ip: IpAddr) -> bool {
 }
 
 /// Counts of connections, in all and by source (an IPv4 address or an IPv6 /64), and the rate
-/// of new connections by source.
+/// of new connections by source and in all.
 pub struct Admission {
     total: Arc<Counts<()>>,
     per_source: Arc<Counts<Source>>,
@@ -190,9 +197,27 @@ struct Buckets {
     map: std::collections::HashMap<Source, (f64, tokio::time::Instant, u64)>,
     order: std::collections::VecDeque<(Source, u64)>,
     next: u64,
+    /// The bucket of all sources together ([`NEW_PER_SECOND_ALL`], [`NEW_BURST_ALL`]): its
+    /// tokens and when they were counted.
+    all: (f64, Option<tokio::time::Instant>),
 }
 
 impl Buckets {
+    /// A token from the bucket of all sources.
+    fn take_all(&mut self, now: tokio::time::Instant) -> bool {
+        let (tokens, at) = &mut self.all;
+        if let Some(at) = at {
+            let refill = now.saturating_duration_since(*at).as_secs_f64() * NEW_PER_SECOND_ALL;
+            *tokens = (*tokens + refill).min(NEW_BURST_ALL);
+        }
+        *at = Some(now);
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            return true;
+        }
+        false
+    }
+
     fn take(&mut self, source: Source, now: tokio::time::Instant) -> bool {
         if let Some((tokens, at, _)) = self.map.get_mut(&source) {
             let refill = now.saturating_duration_since(*at).as_secs_f64() * self.per_second;
@@ -248,6 +273,7 @@ impl Admission {
                 map: Default::default(),
                 order: Default::default(),
                 next: 0,
+                all: (NEW_BURST_ALL, None),
             }),
         })
     }
@@ -259,16 +285,22 @@ impl Admission {
 
     pub fn admit_at(&self, ip: IpAddr, now: tokio::time::Instant) -> Result<Places, Full> {
         let source = self.admit_source(ip, now)?;
-        let total = self.admit_total()?;
+        let total = self.admit_total(now)?;
         Ok(Places {
             _total: total._total,
             _source: source._source,
         })
     }
 
-    /// A place in the total alone: a connection from this host's own address, whose source is
-    /// known once its PROXY header (or its first bytes) is read.
-    pub fn admit_total(&self) -> Result<Places, Full> {
+    /// A place in the total alone, and a token of the rate across sources: a connection from
+    /// this host's own address, whose source is known once its PROXY header (or its first
+    /// bytes) is read, takes only this at accept.
+    pub fn admit_total(&self, now: tokio::time::Instant) -> Result<Places, Full> {
+        let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        if !rate.take_all(now) {
+            return Err(Full::RateAll);
+        }
+        drop(rate);
         let total = self.total.take((), self.caps.0).ok_or(Full::Total)?;
         Ok(Places {
             _total: Some(total),
@@ -307,6 +339,9 @@ pub enum Full {
     Source,
     /// The source opened connections faster than [`NEW_PER_SECOND`] past [`NEW_BURST`].
     Rate,
+    /// All sources together opened connections faster than [`NEW_PER_SECOND_ALL`] past
+    /// [`NEW_BURST_ALL`].
+    RateAll,
 }
 
 /// The PROXY protocol v2 header for a connection from `src` to `dst` (IPv4 when both are, an
@@ -762,7 +797,7 @@ pub async fn serve(
                 tracing::debug!(target: "renders", %peer, "frame socket: closed, the front's listener takes only this host's connections");
                 continue;
             }
-            admission.admit_total()
+            admission.admit_total(tokio::time::Instant::now())
         } else {
             admission.admit(peer.ip())
         };
@@ -1529,6 +1564,35 @@ mod tests {
         );
     }
 
+    /// New connections from many sources together are limited too: past a burst of 2048 at one
+    /// instant, a connection from a source never seen before is refused, whatever its own
+    /// bucket holds.
+    #[test]
+    fn new_connections_past_the_rate_across_sources_are_refused() {
+        let a = Admission::new(100_000, 64);
+        let t0 = tokio::time::Instant::now();
+        let ip = |i: u32| -> IpAddr {
+            format!("2001:db8:{:x}:{:x}::1", i >> 16, i & 0xffff)
+                .parse()
+                .unwrap()
+        };
+        let mut held = Vec::new();
+        for i in 0..2048 {
+            held.push(a.admit_at(ip(i), t0).expect("within the burst"));
+        }
+        assert_eq!((NEW_PER_SECOND_ALL, NEW_BURST_ALL), (256.0, 2048.0));
+        assert!(
+            matches!(a.admit_at(ip(2048), t0), Err(Full::RateAll)),
+            "a connection from a new source past the burst across sources was admitted"
+        );
+        // 256 a second after it: 1/256 s later one more, and not two
+        let t1 = t0 + Duration::from_micros(1_000_000 / 256 + 1);
+        held.push(a.admit_at(ip(2049), t1).expect("refilled"));
+        assert!(matches!(a.admit_at(ip(2050), t1), Err(Full::RateAll)));
+        // the proxied listener's admission at accept takes from the same bucket
+        assert!(matches!(a.admit_total(t1), Err(Full::RateAll)));
+    }
+
     /// A source opens a burst of connections and then at its rate; past it a connection is
     /// refused. A table of sources full forgets the first seen.
     #[test]
@@ -1618,7 +1682,7 @@ mod tests {
         let serve = &source[source.find("pub async fn serve(").unwrap()..];
         assert!(
             serve.find("if let Err(e) = fix_buffers(&tcp) {").unwrap()
-                < serve.find("admission.admit_total()").unwrap()
+                < serve.find("admission.admit_total(").unwrap()
         );
         // a setsockopt that fails is an error, and the accept loop closes that connection
         let (r, _w) = nix::unistd::pipe().unwrap();
