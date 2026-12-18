@@ -670,6 +670,20 @@ mount --bind /proc /newroot/proc
 mount --bind /sys /newroot/sys
 mount --bind /dev /newroot/dev
 
+# btrfs-convert keeps the ext4 filesystem it converted as a file in the subvolume
+# ext2_saved, so that the conversion can be undone. Nothing reads it. It goes before the
+# packages are installed, so that they can use the space it held. Blocks that nothing uses
+# again keep their old bytes in the image file, because setup does not trim the disk.
+if [ -d /newroot/ext2_saved ]; then
+    echo "FCVM Layer 2 Setup: Deleting the ext4 filesystem that btrfs-convert saved..."
+    if ! chroot /newroot btrfs subvolume delete --commit-after /ext2_saved || \
+        ! chroot /newroot btrfs subvolume sync /; then
+        echo "FCVM_SETUP_FAILED: ext2_saved was not deleted"
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+        echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f
+    fi
+fi
+
 # Install packages using chroot
 echo "FCVM Layer 2 Setup: Installing packages..."
 chroot /newroot /bin/bash /tmp/install-packages.sh
