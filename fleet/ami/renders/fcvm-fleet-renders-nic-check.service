@@ -1,0 +1,11 @@
+# The NIC's interrupts and steering checked against the harness's CPUs, and pinned back where they
+# moved (host-check.py nic-recheck), as root. fcvm-fleet-renders-nic.service pins them at boot;
+# this unit, started by fcvm-fleet-renders-nic-check.timer, catches a change after it.
+[Unit]
+Description=fcvm fleet: put pages mode's NIC interrupts back on the harness's CPUs
+After=fcvm-fleet-renders-nic.service
+ConditionPathExists=/etc/fcvm-fleet/renders.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py nic-recheck

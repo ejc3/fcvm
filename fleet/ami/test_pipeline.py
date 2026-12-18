@@ -2344,6 +2344,27 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertIn("fcvm-fleet-renders-nic.service", prep[prep.index("systemctl enable "):])
         self.assertIn("systemctl mask irqbalance.service", prep)
 
+    def test_a_timer_puts_the_nic_back_on_the_harness_every_minute(self):
+        timer = unit_settings(RENDERS / "fcvm-fleet-renders-nic-check.timer")
+        self.assertEqual((timer["OnActiveSec"], timer["OnUnitActiveSec"]), (["1min"], ["1min"]))
+        self.assertEqual(timer["WantedBy"], ["timers.target"])
+        unit = unit_settings(RENDERS / "fcvm-fleet-renders-nic-check.service")
+        self.assertEqual(unit["Type"], ["oneshot"])
+        # not RemainAfterExit: a oneshot that stays active is not started again by its timer
+        self.assertNotIn("RemainAfterExit", unit)
+        self.assertNotIn("User", unit)
+        self.assertEqual(unit["ExecStart"], ["/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py nic-recheck"])
+        self.assertIn("fcvm-fleet-renders-nic.service", unit["After"][0].split())
+        for settings in (timer, unit):
+            self.assertEqual(settings["ConditionPathExists"], ["/etc/fcvm-fleet/renders.conf"])
+        _, phases = renders_phases()
+        for phase in ("prep", "bake"):
+            for name in ("fcvm-fleet-renders-nic-check.service", "fcvm-fleet-renders-nic-check.timer"):
+                self.assertIn(f'"$HERE/{name}"', phases[phase])
+        prep = phases["prep"]
+        self.assertIn("fcvm-fleet-renders-nic-check.timer", prep[prep.index("systemctl enable "):])
+        self.assertIn("fcvm-fleet-renders-nic-check.timer", host_check().UNITS)
+
     def address_script(self, files, route="default via fe80::1 dev ens5 proto ra metric 1024\n"):
         with tempfile.TemporaryDirectory() as tmp:
             imds = Path(tmp, "imds")
@@ -2740,6 +2761,22 @@ class RendersHostCheckTests(unittest.TestCase):
             # one queue moved off the harness is named
             (sys_ / "class/net/ens5/queues/tx-0/xps_cpus").write_text("00000000,00000000,00000001\n")
             self.assertEqual(self.check.nic_problems(conf, proc, sys_), ["ens5 tx-0 xps_cpus is not the harness's CPUs"])
+
+    def test_a_nic_moved_off_the_harness_after_boot_is_named_and_pinned_back(self):
+        conf = self.conf()
+        with tempfile.TemporaryDirectory() as root:
+            proc, sys_ = self.nic_tree(root)
+            self.assertEqual(self.check.pin_nic(conf, proc, sys_), [])
+            self.assertEqual(self.check.recheck_nic(conf, proc, sys_), ([], []))
+            # a device reset puts the driver's affinity back on every CPU
+            (proc / "irq/24/smp_affinity_list").write_text("0-95\n")
+            (sys_ / "class/net/ens5/queues/rx-1/rps_cpus").write_text("00000000,00000000,00000000\n")
+            moved, failed = self.check.recheck_nic(conf, proc, sys_)
+            self.assertEqual(moved, ["ens5 interrupt 24 is not on the harness's CPUs",
+                                     "ens5 rx-1 rps_cpus is not the harness's CPUs"])
+            self.assertEqual(failed, [])
+            self.assertEqual(self.check.nic_problems(conf, proc, sys_), [])
+            self.assertEqual((proc / "irq/24/smp_affinity_list").read_text(), "80-95\n")
 
     def test_the_page_list_is_the_campaigns(self):
         urls = self.check.campaign_urls(HERE.parents[1] / "bench/chromium/corpus_campaign.sh")
