@@ -417,8 +417,9 @@ impl Memory {
         Ok(())
     }
 
-    /// Fill `buffer` from `stream`. False if the stream ended before its first byte.
-    fn read(&self, stream: &mut UnixStream, buffer: &mut [u8]) -> Result<bool> {
+    /// Fill `buffer` from `stream`. False if the stream ended before its first byte. `frame`:
+    /// the bytes are part of a frame, and count in `received`.
+    fn read(&self, stream: &mut UnixStream, buffer: &mut [u8], frame: bool) -> Result<bool> {
         let mut have = 0;
         while have < buffer.len() {
             match stream.read(&mut buffer[have..]) {
@@ -426,7 +427,9 @@ impl Memory {
                 Ok(0) => return Err(self.closed_inside_a_frame()),
                 Ok(count) => {
                     have += count;
-                    self.received.fetch_add(count as u64, Relaxed);
+                    if frame {
+                        self.received.fetch_add(count as u64, Relaxed);
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error).context("a data connection broke"),
@@ -452,7 +455,7 @@ impl Memory {
         let (mut places, mut data) = (Vec::new(), Vec::new());
         loop {
             let mut head = [[0u8; 4]; 2];
-            if !self.read(&mut stream, head.as_flattened_mut())? {
+            if !self.read(&mut stream, head.as_flattened_mut(), true)? {
                 return Ok(());
             }
             let [count, len] = head.map(|word| u32::from_le_bytes(word) as usize);
@@ -461,7 +464,7 @@ impl Memory {
                 "a frame of {count} runs and {len} bytes"
             );
             places.resize(count * 2, [0u8; 8]);
-            within(self.read(&mut stream, places.as_flattened_mut())?)?;
+            within(self.read(&mut stream, places.as_flattened_mut(), true)?)?;
             let place = |at: usize| u64::from_le_bytes(places[at]);
             let total = (0..count).try_fold(0u64, |sum, run| sum.checked_add(place(run * 2 + 1)));
             ensure!(
@@ -469,7 +472,7 @@ impl Memory {
                 "a frame whose runs are not as long as its {len} bytes"
             );
             data.resize(len, 0);
-            within(self.read(&mut stream, &mut data)?)?;
+            within(self.read(&mut stream, &mut data, true)?)?;
             let mut rest = &data[..];
             for run in 0..count {
                 let (bytes, after) = rest.split_at(place(run * 2 + 1) as usize);
@@ -516,11 +519,9 @@ impl Memory {
     /// A connection says with its first byte what it is for.
     fn serve_connection(&self, mut stream: UnixStream) -> Result<()> {
         let mut kind = [0u8];
-        if !self.read(&mut stream, &mut kind)? {
+        if !self.read(&mut stream, &mut kind, false)? {
             return Ok(());
         }
-        // That byte says what the connection is for, and is no part of the memory.
-        self.received.fetch_sub(1, Relaxed);
         match &kind {
             b"C" => self.receive_control(stream),
             b"D" => self.receive_frames(stream),
@@ -1552,6 +1553,21 @@ mod tests {
         assert_eq!(vm.done.load(SeqCst), 0, "a page was read");
         vm.serving.stop().await;
         waiting.join().unwrap();
+    }
+
+    /// The byte that says what a connection is for is never counted as memory that came, not
+    /// even for a moment: a control connection that closed then would report it (#2738 review).
+    #[test]
+    fn a_connections_first_byte_is_never_counted_as_memory() {
+        let source = include_str!("arriving.rs");
+        let start = source.find("fn serve_connection(").unwrap();
+        let end = start + source[start..].find("\n    }\n").unwrap();
+        let body = &source[start..end];
+        assert!(
+            body.contains("self.read(&mut stream, &mut kind, false)"),
+            "the first byte is read as part of a frame:\n{body}"
+        );
+        assert!(!body.contains("received"), "{body}");
     }
 
     /// A control connection that the server accepts after the last page still hears `done`.

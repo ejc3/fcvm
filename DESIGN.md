@@ -2087,8 +2087,11 @@ above, when nothing comes for 60 s (no sender connected, or the sender fell sile
 VM waits 60 s for one page. fcvm then kills the VM and `snapshot run` fails with `the VM's memory
 did not arrive: ` and the reason, which says how many bytes the sender sent where that matters.
 The snapshot load itself touches guest memory and waits for those pages, so it is given the
-server's bound plus Firecracker's usual 30 s, and the reason is the server's. After `done` the
-sender may close everything.
+server's 61 s bound plus Firecracker's usual 30 s, from the start of the load: a sender that is
+not there, falls silent or leaves while the load waits is reported with the server's reason. A
+load that is still waiting for pages 91 s after it began, because each came just before its own
+60 s ran out, ends at the load's timeout. A SIGTERM ends the load at once. After `done` the sender
+may close everything.
 
 `snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` refuse such a
 snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
