@@ -87,6 +87,23 @@ async fn fcvm(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The command that reads the start of `file` from the disk on `cpu`, and so through its queue.
+fn read_on(cpu: u32, file: &str) -> String {
+    format!("taskset -c {cpu} dd if={file} of=/dev/null bs=1M count=20 iflag=direct status=none")
+}
+
+#[test]
+fn a_failed_read_fails_its_command() -> Result<()> {
+    let read = |file: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", &read_on(0, file)])
+            .status()
+    };
+    let dir = tempfile::tempdir()?;
+    assert!(!read(dir.path().to_str().context("a path in UTF-8")?)?.success());
+    Ok(())
+}
+
 /// A piece that has not come stops the queue that asked for it. With one queue that is the whole
 /// drive. The VM still answers, because the queue has a thread of its own (`DriveQueue::Workers`)
 /// and vsock is on Firecracker's main thread.
@@ -144,10 +161,7 @@ async fn test_a_missing_piece_stops_only_its_own_queue() -> Result<()> {
         )
         .await?;
         common::poll_health_by_pid(pid, 180).await?;
-        let read = |cpu: &str, file: &str| {
-            format!("taskset -c {cpu} dd if=/root/{file} of=/dev/null bs=1M count=20 iflag=direct 2>&1 | tail -1")
-        };
-        let (there, missing) = (read("2", "there"), read("0", "missing"));
+        let (there, missing) = (read_on(2, "/root/there"), read_on(0, "/root/missing"));
         // The programs of these commands are in the guest's memory from here on.
         common::exec_in_vm(pid, &[&there]).await?;
         let waits = tokio::spawn(async move { common::exec_in_vm(pid, &[&missing]).await });
@@ -163,6 +177,8 @@ async fn test_a_missing_piece_stops_only_its_own_queue() -> Result<()> {
             let limit = Duration::from_secs(6);
             let done = tokio::time::timeout(limit, common::exec_in_vm(pid, &[command])).await;
             took.push((done.is_ok(), from.elapsed().as_millis()));
+            // An answer that says the command failed is no answer from the disk.
+            done.unwrap_or_else(|_| Ok(String::new()))?;
         }
         assert!(!waits.is_finished(), "the read of a missing piece ended");
         arriving.arrive()?;
