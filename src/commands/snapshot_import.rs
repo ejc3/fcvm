@@ -1298,8 +1298,7 @@ fn settle_image_disk(
     } else {
         if arrival::is_incomplete(temp.path())? {
             if let Some(sha256) = &described.sha256 {
-                arrival::declare(dest, &format!("sha256:{sha256}"))
-                    .with_context(|| format!("recording the digest of {}", dest.display()))?;
+                arrival::declare(dest, &format!("sha256:{sha256}"), &file)?;
             }
             arriving = arrival::move_table(temp.path(), dest, |from, to| std::fs::rename(from, to))
                 .with_context(|| format!("moving the table of the pieces of {}", dest.display()))?;
@@ -3946,7 +3945,8 @@ mod tests {
             let abandon = || {
                 std::fs::write(&dest, vec![0; bytes.len()]).unwrap();
                 std::fs::write(arrival::table_of(&dest), "the table of another").unwrap();
-                arrival::declare(&dest, "sha256:another").unwrap();
+                let file = File::open(&dest).unwrap();
+                arrival::declare(&dest, "sha256:another", &file).unwrap();
             };
             if !meanwhile {
                 abandon();
@@ -3986,6 +3986,48 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// A disk that arrived has the digest that its archive gave it, so the next import of the
+    /// same snapshot does not read it. Its bytes are other ones here, which shows whether they
+    /// were read. Once something writes to it, they are.
+    #[tokio::test]
+    async fn an_image_disk_that_arrived_is_not_read_by_the_next_import() {
+        let (fake, externals, archive) = exported_with_externals().await;
+        let dest = externals.image_disk.clone();
+        std::fs::remove_file(&dest).unwrap();
+        let import = |name: &'static str| {
+            let unpacked = fake.root.path().join(name);
+            crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+            let table = arrival::table_of(&unpacked.join("external/0"));
+            std::fs::write(table, [4096u32, 0].map(u32::to_ne_bytes).concat()).unwrap();
+            let input = unpacked_input(unpacked, false);
+            let host = host_of(&fake);
+            async move { super::import_snapshot(&host, input).await }
+        };
+        assert!(import("first").await.unwrap().externals[0].installed);
+        // It is filled, and its last piece counts as there after that.
+        let bytes = vec![7; std::fs::metadata(&dest).unwrap().len() as usize];
+        std::fs::write(&dest, bytes).unwrap();
+        let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
+        std::fs::write(arrival::table_of(&dest), whole).unwrap();
+
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        let again = import("again").await.unwrap();
+        assert!(!again.externals[0].installed);
+
+        let now = std::time::SystemTime::now();
+        for (path, seconds) in [(&arrival::table_of(&dest), 1), (&dest, 2)] {
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(now - Duration::from_secs(seconds))
+                .unwrap();
+        }
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        let refused = format!("{:#}", import("changed").await.unwrap_err());
+        assert!(
+            refused.contains("another build of the image disk"),
+            "{refused}"
+        );
     }
 
     /// The staged disk is private until it is linked, and the larger the disk, the longer

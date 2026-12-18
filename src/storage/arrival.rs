@@ -4,7 +4,8 @@
 //! host's byte order: the piece size in bytes, then one state per piece. Firecracker's block
 //! device waits for the pieces a request touches, so a VM can start on such a disk. The process
 //! that fills it checks each piece before it stores [`PRESENT`]. It never removes the table: by
-//! then the path can be another file's. A table in which every piece is present means nothing.
+//! then the path can be another file's. A table in which every piece is present says that the
+//! file is whole, and since when ([`digest_of_arrived`]).
 //! The table may also be a link to one that lies in memory, where no store waits for the disk.
 //! What fcvm does with the file until then:
 //!
@@ -17,6 +18,7 @@
 //!   may be gone. It is replaced under the lock of its image, and a restore holds that lock from
 //!   its check of the disk until the VMM has it open.
 
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -145,16 +147,52 @@ fn declared_at(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Record the digest that the file at `path` will have when it is whole. Nobody can compute it
-/// before then, and it means nothing afterwards.
-pub fn declare(path: &Path, digest: &str) -> std::io::Result<()> {
-    std::fs::write(declared_at(path), digest)
+/// Record the digest that `file` will have when it is whole. The caller is about to give it the
+/// name `path`, and moves its table there after this. Nobody can compute the digest before then.
+/// The file's inode is recorded too, since the record stays when another file takes the path.
+pub fn declare(path: &Path, digest: &str, file: &File) -> Result<()> {
+    let at = declared_at(path);
+    let inode = file.metadata()?.ino();
+    std::fs::write(&at, format!("{digest}\n{inode}\n"))
+        .with_context(|| format!("writing {}", at.display()))
 }
 
 /// The digest that the file at `path`, which is still arriving, will have.
 pub fn declared(path: &Path) -> Result<String> {
     let at = declared_at(path);
-    std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))
+    let text = std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))?;
+    Ok(text.lines().next().unwrap_or_default().to_string())
+}
+
+/// The digest of `file`, open from `path`, when it arrived here piece by piece and nothing has
+/// written to it since: the digest that its archive gave it. Reading a disk of tens of GiB to
+/// learn that again takes half a minute. `None` for every other file, whose bytes have to be
+/// read.
+///
+/// The process that fills a file stores the last piece's state in the table after the file's
+/// last byte, so a file whose ctime is later than its table's mtime was changed after it was
+/// whole. Its own mtime would not do, because a copy can set that to any time.
+pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
+    // The table before the record: an import that replaces the file writes its record first.
+    let Ok(table) = std::fs::metadata(table_of(path)) else {
+        return Ok(None);
+    };
+    if is_incomplete(path)? {
+        return Ok(None);
+    }
+    let Ok(text) = std::fs::read_to_string(declared_at(path)) else {
+        return Ok(None);
+    };
+    let found = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    let mut lines = text.lines();
+    let (digest, inode) = (lines.next(), lines.next());
+    let is_the_one = inode == Some(found.ino().to_string().as_str());
+    let is_unchanged = (found.ctime(), found.ctime_nsec()) <= (table.mtime(), table.mtime_nsec());
+    Ok(digest
+        .filter(|_| is_the_one && is_unchanged)
+        .map(str::to_string))
 }
 
 /// Remove the file at `path` if it lacks pieces, and its table. Whether it did. For an image

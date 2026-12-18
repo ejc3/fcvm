@@ -3224,15 +3224,28 @@ pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
 /// 8259CL, no SHA instructions): 6.6 s for the fleet's 1.38 GB driver image and 0.58 s
 /// for its 122 MB renderer storage image, page cache warm. An unwritable cache
 /// directory degrades to hashing on every launch.
+///
+/// A disk that arrived from an archive piece by piece is not read for this, as long as it is
+/// unchanged since: its digest is the one that the archive gave it.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
-    image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
+    image_disk_digest_under(
+        path,
+        |_| String::new(),
+        |file| crate::storage::arrival::digest_of_arrived(path, file),
+        |file| Ok(file.try_clone()?),
+    )
 }
 
 /// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
 /// again: the digest is memoised under the file's inode and ctime too, which such a rewrite
 /// changes and nobody can set.
 pub fn given_file_digest(path: &std::path::Path) -> anyhow::Result<String> {
-    image_disk_digest_under(path, given_file_key, |file| Ok(file.try_clone()?))
+    image_disk_digest_under(
+        path,
+        given_file_key,
+        |_| Ok(None),
+        |file| Ok(file.try_clone()?),
+    )
 }
 
 /// [`given_file_digest`] for a caller that keeps a copy of the file: when the digest is not
@@ -3243,7 +3256,7 @@ pub(crate) fn given_file_digest_by_copy(
     path: &std::path::Path,
     copy: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
-    image_disk_digest_under(path, given_file_key, copy)
+    image_disk_digest_under(path, given_file_key, |_| Ok(None), copy)
 }
 
 fn given_file_key(md: &std::fs::Metadata) -> String {
@@ -3251,11 +3264,12 @@ fn given_file_key(md: &std::fs::Metadata) -> String {
     format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
 }
 
-/// The digest of the file at `path`, read from what `bytes_of` returns for it: the file
-/// itself, or a copy of it.
+/// The digest of the file at `path`: what `known` says it is, or read from what `bytes_of`
+/// returns for it, the file itself or a copy of it.
 fn image_disk_digest_under(
     path: &std::path::Path,
     also: impl Fn(&std::fs::Metadata) -> String,
+    known: impl FnOnce(&std::fs::File) -> anyhow::Result<Option<String>>,
     bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
     let file =
@@ -3272,6 +3286,11 @@ fn image_disk_digest_under(
     })?;
     let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
+        if opened.is_some() && opened == cached_under {
+            if let Some(digest) = known(&file)? {
+                return Ok(digest);
+            }
+        }
         let digest = sha256_of_open_file(&file, path, opened, cached_under, bytes_of)?;
         anyhow::ensure!(
             also(&file.metadata()?) == also(&md),
@@ -3618,13 +3637,36 @@ mod image_disk_identity_tests {
         std::fs::write(&path, "pieces").unwrap();
         std::fs::write(arrival::table_of(&path), "table").unwrap();
         verify_image_disk_identity(&path, "sha256:one").unwrap_err();
-        arrival::declare(&path, "sha256:one").unwrap();
+        let declare = |path| {
+            let file = std::fs::File::open(path).unwrap();
+            arrival::declare(path, "sha256:one", &file).unwrap();
+        };
+        declare(&path);
         verify_image_disk_identity(&path, "sha256:one").unwrap();
         let error = verify_image_disk_identity(&path, "sha256:other").unwrap_err();
         assert!(error.to_string().contains("build changed"), "{error}");
-        // Once it is whole, its bytes say what it is.
+        // It still is once it is whole, and so is no other file that gets its name, however old.
         let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
         std::fs::write(arrival::table_of(&path), whole).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
+        let (now, second) = (
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(1),
+        );
+        let set = |path: &Path, mtime| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        let other = dir.path().join("other");
+        std::fs::write(&other, "piecez").unwrap();
+        set(&other, now - second);
+        set(&arrival::table_of(&path), now + 60 * second);
+        std::fs::rename(&other, &path).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        // A file that changed after it was whole is what its bytes say, whatever its mtime.
+        declare(&path);
+        set(&arrival::table_of(&path), now - second);
+        set(&path, now - 2 * second);
         verify_image_disk_identity(&path, "sha256:one").unwrap_err();
     }
 
