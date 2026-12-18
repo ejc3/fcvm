@@ -2056,7 +2056,8 @@ piece of its disks was used, as it refuses one whose disks are arriving.
 `snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
 --memory-from SOCK`, and the process that has the memory, the sender, sends it to SOCK while the
 VM runs. It goes straight into the guest, so the image is never a file on this host. The server is
-`src/uffd/arriving.rs`.
+`src/uffd/arriving.rs`. Stretches of the image without data go to the kernel at the start
+(`src/uffd/handover.rs`), and all of guest memory does when the last page has arrived.
 
 `memory.runs` is little-endian: the bytes `FCVMRUN1`, the image's length as a 64-bit number, then
 the offset and the length of each run of data. Runs are whole pages of 4,096 bytes, in order, and
