@@ -101,6 +101,10 @@ const DIALS_AT_ONCE: usize = 64;
 /// so destinations that do not answer delay the others by this much and not by the minutes
 /// the kernel sends SYNs for. A handshake across an ocean takes less.
 const DIAL_TURN: Duration = Duration::from_millis(250);
+/// A dial that has waited this long goes on without a turn. fc-agent closes the guest's
+/// connection when the destination has not answered 30 s after the guest asked for it, and
+/// that time includes the wait.
+const DIAL_WAIT: Duration = Duration::from_secs(10);
 
 /// Milliseconds since this process first asked, the clock the stream records use.
 fn now_ms() -> u64 {
@@ -498,25 +502,27 @@ pub fn host_destination(dest: IpAddr) -> IpAddr {
 }
 
 /// The dials in progress, for every guest connection of this process.
-static DIALS: Dials = Dials::new(DIALS_AT_ONCE, DIAL_TURN);
+static DIALS: Dials = Dials::new(DIALS_AT_ONCE, DIAL_TURN, DIAL_WAIT);
 
 struct Dials {
     turns: Semaphore,
     turn: Duration,
+    wait: Duration,
 }
 
 impl Dials {
-    const fn new(at_once: usize, turn: Duration) -> Self {
+    const fn new(at_once: usize, turn: Duration, wait: Duration) -> Self {
         Self {
             turns: Semaphore::const_new(at_once),
             turn,
+            wait,
         }
     }
 
-    /// Runs `connect` once it is its turn, first come, first served. Dropping the future
-    /// gives up its place or its turn.
+    /// Runs `connect` once it is its turn, first come, first served, or once it has waited
+    /// for `wait`. Dropping the future gives up its place or its turn.
     async fn dial<T>(&self, connect: impl Future<Output = T>) -> T {
-        let turn = self.turns.acquire().await;
+        let turn = tokio::time::timeout(self.wait, self.turns.acquire()).await;
         let mut connect = std::pin::pin!(connect);
         match tokio::time::timeout(self.turn, &mut connect).await {
             Ok(connected) => connected,
@@ -807,7 +813,7 @@ mod tests {
     /// 100 dials with 10 turns: never more than 10 at once, and every one of them runs.
     #[tokio::test]
     async fn dials_wait_for_their_turn_and_all_of_them_run() {
-        let dials = Dials::new(10, Duration::from_secs(60));
+        let dials = Dials::new(10, Duration::from_secs(60), Duration::from_secs(60));
         let (running, most) = (AtomicU64::new(0), AtomicU64::new(0));
         let dial = || {
             dials.dial(async {
@@ -825,7 +831,7 @@ mod tests {
     /// the dial itself goes on.
     #[tokio::test(start_paused = true)]
     async fn a_dial_without_an_answer_gives_its_turn_to_the_next() {
-        let dials = Dials::new(1, Duration::from_secs(1));
+        let dials = Dials::new(1, Duration::from_secs(1), Duration::from_secs(60));
         let (answer, answered) = tokio::sync::oneshot::channel::<()>();
         let slow = dials.dial(answered);
         let next = async {
@@ -835,6 +841,25 @@ mod tests {
         let both =
             tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(slow, next) });
         assert_eq!(both.await.expect("the next dial never ran").0, Ok(()));
+    }
+
+    /// fc-agent gives a destination 30 s from the moment the guest asked, so a dial does not
+    /// wait for its turn for longer than DIAL_WAIT.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_waited_long_goes_on_without_a_turn() {
+        let dials = Dials::new(1, Duration::from_secs(600), DIAL_WAIT);
+        let slow = dials.dial(std::future::pending::<()>());
+        let next = async {
+            let asked = tokio::time::Instant::now();
+            dials.dial(async {}).await;
+            asked.elapsed()
+        };
+        tokio::select! {
+            biased;
+            () = slow => unreachable!("it never ends"),
+            waited = next => assert!((DIAL_WAIT..DIAL_WAIT * 2).contains(&waited), "{waited:?}"),
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the next dial waits for more than 30 s"),
+        }
     }
 
     /// A guest that opens more streams than there are turns fills them: the session's dials
