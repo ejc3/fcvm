@@ -587,6 +587,7 @@ pub(super) fn build_firecracker_config(
     use crate::firecracker::{BootSource, Drive, FcNetworkMode, FirecrackerConfig, MachineConfig};
 
     let network_mode: FcNetworkMode = args.network.into();
+    let given_dns = boot_inputs.given_dns(network_mode);
     let boot_inputs = boot_inputs.for_launch(network_mode, volume_mappings);
 
     let port_mappings = crate::network::PortMapping::parse_all_lenient(&args.publish);
@@ -655,6 +656,7 @@ pub(super) fn build_firecracker_config(
         image_disk_identity,
         host_dns: boot_inputs.host_dns(),
         dns_search: boot_inputs.dns_search(),
+        given_dns,
         fuse_readers: boot_inputs.fuse_readers,
         fuse_trace_rate: boot_inputs.fuse_trace_rate,
         fuse_max_write: boot_inputs.fuse_max_write,

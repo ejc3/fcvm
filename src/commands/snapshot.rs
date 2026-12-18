@@ -4445,14 +4445,16 @@ async fn cmd_snapshot_run_inner(
     // the mode's resolver, and the restore document gives the guest all of them
     // (`RestoreIdentity::dns`): the snapshot's are the preparing host's, which
     // another host's network may not reach.
+    let boot_inputs = super::podman::GuestBootInputs::resolve(
+        snapshot_config.metadata.source_dns_override(),
+        &runtime_config,
+        network_mode,
+    )
+    .await;
     let resolvers = restore_resolvers(
         network_mode,
         snapshot_config.metadata.source_dns_override(),
-        super::podman::GuestBootInputs::resolve(
-            snapshot_config.metadata.source_dns_override(),
-            &runtime_config,
-        )
-        .for_launch(network_mode, &[]),
+        boot_inputs.answering().for_launch(network_mode, &[]),
     );
     if let (Some(limit), Some(dns)) = (
         &args.host_loopback_ports,
@@ -6118,6 +6120,13 @@ async fn cmd_snapshot_run_inner(
                         let reboot_plan = if !gpus.is_empty() {
                             None
                         } else {
+                            // The host's name servers of now, not of the restore.
+                            let boot_inputs = super::podman::GuestBootInputs::resolve(
+                                snapshot_config.metadata.source_dns_override(),
+                                &runtime_config,
+                                network_mode,
+                            )
+                            .await;
                             match build_clone_reboot_plan(
                                 &snapshot_config.metadata,
                                 &port_mappings,
@@ -6135,10 +6144,7 @@ async fn cmd_snapshot_run_inner(
                                 &clone_vsock_base,
                                 // The clone's own mode, which may be its run's override.
                                 vm_state.config.guest_thp.clone(),
-                                super::podman::GuestBootInputs::resolve(
-                                    snapshot_config.metadata.source_dns_override(),
-                                    &runtime_config,
-                                ),
+                                boot_inputs,
                                 args.host_loopback_ports.as_ref(),
                             )
                             .await
@@ -6749,7 +6755,7 @@ async fn build_clone_reboot_plan(
         // The servers `build_runtime_boot_args` gives the guest.
         let dns = super::podman::guest_dns(
             network_config.dns_server.as_deref(),
-            &boot_inputs.host_dns(),
+            &boot_inputs.answering().host_dns(),
             &[],
         );
         limit.check_resolvers(&dns.servers)?;
@@ -8793,6 +8799,18 @@ mod tests {
             call.contains("args.host_loopback_ports.as_ref(),"),
             "{call}"
         );
+    }
+
+    /// A clone can run for days before it reboots, and its host's name servers can change
+    /// meanwhile. The reboot reads them again instead of using those of the restore. Pinned
+    /// at the source, because the reboot path launches a VMM.
+    #[test]
+    fn a_rebooted_clone_is_given_the_name_servers_its_host_has_then() {
+        let source = include_str!("snapshot.rs");
+        let plan = source.find("let reboot_plan = if").unwrap();
+        let end = source.find("match build_clone_reboot_plan(").unwrap();
+        let before = &source[plan..end];
+        assert!(before.contains("GuestBootInputs::resolve("), "{before}");
     }
 
     /// The guest of a snapshot keeps the relays its source set up, so a list that leaves out
