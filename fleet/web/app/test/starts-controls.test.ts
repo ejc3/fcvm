@@ -25,11 +25,20 @@ describe("Starts board controls", () => {
     expect(html).not.toContain("Space pause");
   });
 
+  it("offers no sub-mode switch or sound button while no stream is published", () => {
+    const html = fleetPageWithNoStream();
+    expect(html).toContain('data-testid="starts-fleet-overlay"');
+    expect(html).not.toContain('data-testid="starts-submodes"');
+    expect(html).not.toContain('data-testid="starts-sound"');
+  });
+
   it("offers them on a page with a stream", () => {
     const html = pageWithAStream();
     expect(html).not.toContain('data-testid="starts-fleet-overlay"');
     expect(html).toContain('data-testid="starts-pause"');
     expect(html).toContain("Tap any flap to inspect its VM receipt");
     expect(html).toContain("Space pause");
+    expect(html).toContain('data-testid="starts-submodes"');
+    expect(html).toContain('data-testid="starts-sound"');
   });
 });
