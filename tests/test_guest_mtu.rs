@@ -7,6 +7,9 @@
 //! vCPU while its daemons pulled about 1 GB from host services, and its TAP dropped 75
 //! to 86 percent of the frames pasta sent, the ARP and TCP probes of fcvm's own
 //! reachability check among them (2026-11-16).
+//!
+//! Every CPU of the guest does the network stack's work for the packets eth0 receives
+//! (fc-agent's `spread_receive_work`), in a clone too, which has the setting from its source.
 
 #![cfg(feature = "integration-fast")]
 
@@ -42,26 +45,36 @@ fn spawn_bulk_server() -> Result<u16> {
     Ok(port)
 }
 
-/// eth0's MTU in the guest, and the byte count of one transfer from the bulk server.
-async fn guest_mtu_and_bulk_count(pid: u32, port: u16) -> Result<(String, String)> {
+/// eth0's MTU in the guest, the byte count of one transfer from the bulk server, and whether
+/// eth0's received packets are spread over all of the guest's CPUs.
+async fn guest_eth0(pid: u32, port: u16) -> Result<(String, String, String)> {
     let mtu = common::exec_in_vm(pid, &["cat /sys/class/net/eth0/mtu"]).await?;
     let count = common::exec_in_vm(
         pid,
         &[&format!("nc -w 30 10.0.2.2 {port} < /dev/null | wc -c")],
     )
     .await?;
-    Ok((mtu.trim().to_string(), count.trim().to_string()))
+    let spread = common::exec_in_vm(
+        pid,
+        &["echo $(nproc) CPUs, mask $((0x$(cat /sys/class/net/eth0/queues/rx-0/rps_cpus)))"],
+    )
+    .await?;
+    Ok((
+        mtu.trim().to_string(),
+        count.trim().to_string(),
+        spread.trim().to_string(),
+    ))
 }
 
 /// Boot a rootless guest and check it, set its eth0 back to 1500, snapshot it and
 /// check a clone of the snapshot: the clone must come up at the namespace MTU from the
 /// restore document, not inherit the source's 1500. Returns the booted guest's and the
-/// clone's (MTU, bytes) and the source's MTU at the snapshot. Every process it starts
+/// clone's [`guest_eth0`] and the source's MTU at the snapshot. Every process it starts
 /// goes into `procs`, which the caller stops whatever happens.
 async fn boot_then_restore(
     procs: &mut Vec<(tokio::process::Child, u32)>,
     port: u16,
-) -> Result<([(String, String); 2], String)> {
+) -> Result<([(String, String, String); 2], String)> {
     let (vm, clone, snapshot, _) = common::unique_names("guest-mtu");
     let (child, pid) = common::spawn_fcvm(&[
         "podman",
@@ -75,7 +88,7 @@ async fn boot_then_restore(
     .await?;
     procs.push((child, pid));
     common::poll_health_by_pid(pid, 180).await?;
-    let booted = guest_mtu_and_bulk_count(pid, port).await?;
+    let booted = guest_eth0(pid, port).await?;
     let at_snapshot = common::exec_in_vm(
         pid,
         &["/usr/sbin/ip link set eth0 mtu 1500 && cat /sys/class/net/eth0/mtu"],
@@ -90,7 +103,7 @@ async fn boot_then_restore(
     let (clone_child, clone_pid) = common::spawn_clone(serve_pid, &clone).await?;
     procs.push((clone_child, clone_pid));
     common::poll_health_by_pid(clone_pid, 120).await?;
-    let restored = guest_mtu_and_bulk_count(clone_pid, port).await?;
+    let restored = guest_eth0(clone_pid, port).await?;
     Ok(([booted, restored], at_snapshot))
 }
 
@@ -111,14 +124,15 @@ async fn test_rootless_guest_and_its_snapshot_clone_run_eth0_at_the_namespace_mt
     let want = (
         fcvm::network::pasta::GUEST_MTU.to_string(),
         BULK_BYTES.to_string(),
+        "2 CPUs, mask 3".to_string(),
     );
     assert_eq!(
         booted, want,
-        "(eth0 MTU, bytes received) in the booted guest"
+        "(eth0 MTU, bytes received, receive CPUs) in the booted guest"
     );
     assert_eq!(
         restored, want,
-        "(eth0 MTU, bytes received) in the restored clone"
+        "(eth0 MTU, bytes received, receive CPUs) in the restored clone"
     );
     Ok(())
 }
