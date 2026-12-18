@@ -2949,6 +2949,92 @@ fn review_gate_treats_a_review_limit_notice_with_br_lines_and_additions_as_a_cla
     }
 }
 
+/// CodeRabbit's "Review limit reached" notice as posted on #2716 (2026-12-18), which carries an
+/// Autofix box and, after its tips block, a "CodeRabbit Verify" billing block between
+/// `<!-- verify_invitation_start -->` and `<!-- verify_invitation_end -->`. It says no review
+/// ran: it needs no disposition, and it covers no head although the range it quotes ends at
+/// the head.
+///
+/// No region accounted for the Verify block, so the gate counted this notice as an
+/// unanswered finding (#2719).
+#[test]
+fn review_gate_reads_a_coderabbit_review_limit_notice_with_a_verify_block() {
+    require_jq();
+    let (code, out) = run_gate_on_comment(
+        "cr-limit-notice-verify",
+        "coderabbitai",
+        "Bot",
+        &review_gate_fixture("cr-review-limit-notice-verify.md"),
+        LIMIT_NOTICE_HEAD,
+    );
+    assert!(
+        !out.contains("carry no disposition") && !out.contains("UNANSWERED"),
+        "a notice saying no review ran is not a finding.\n{out}"
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("UNREVIEWED HEAD") && !out.contains("HEAD COVERED"),
+        "a notice saying no review ran covers no head.\n{out}"
+    );
+}
+
+/// The same notice with text added inside its Verify or Autofix block, between its blocks or
+/// after them, is a claim: only the two delimited regions are read past, line by line.
+#[test]
+fn review_gate_treats_a_review_limit_notice_with_a_verify_block_and_additions_as_a_claim() {
+    require_jq();
+    let text = std::fs::read_to_string(
+        repo_root().join("tests/fixtures/review-gate/cr-review-limit-notice-verify.md"),
+    )
+    .unwrap();
+    let finding = "P1: this drops the last row";
+    let cases = [
+        (
+            "a finding inside the Verify block",
+            text.replacen(
+                "### CodeRabbit Verify",
+                &format!("### CodeRabbit Verify\n{finding}"),
+                1,
+            ),
+        ),
+        (
+            "a finding inside the Autofix block",
+            text.replacen(
+                "<!-- autopilot:end -->",
+                &format!("{finding}\n<!-- autopilot:end -->"),
+                1,
+            ),
+        ),
+        (
+            "a finding between the tips and Verify blocks",
+            text.replacen(
+                "<!-- verify_invitation_start -->",
+                &format!("{finding}\n\n<!-- verify_invitation_start -->"),
+                1,
+            ),
+        ),
+        (
+            "a finding appended after the Verify block",
+            format!("{text}\n{finding}\n"),
+        ),
+    ];
+    for (case, body) in cases {
+        assert_ne!(body, text, "{case}: the fixture edit did not apply");
+        let (code, out) = run_gate_on_comment(
+            "cr-limit-notice-verify-claim",
+            "coderabbitai",
+            "Bot",
+            &serde_json::to_string(&body).unwrap(),
+            LIMIT_NOTICE_HEAD,
+        );
+        assert_eq!(code, Some(1), "{case}\n{out}");
+        assert!(
+            out.contains("carry no disposition"),
+            "the notice with {case} is a claim.\n{out}"
+        );
+    }
+}
+
 /// CodeRabbit's "Review skipped" notice as posted on #1741 (2026-11-07), whose retry box
 /// reads "Trigger review" with no icon in front. It says no review ran: it needs no
 /// disposition and covers no head. With a finding where the box's label was, it is a claim.

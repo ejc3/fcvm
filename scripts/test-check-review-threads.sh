@@ -2455,5 +2455,29 @@ run_case "the unit-tests walkthrough from a human is claimable, not coverage" \
   "$(wrap7 "[$(cmt helpful-human User 2026-01-01T00:00:00Z "$CR_UT" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
 
 echo
+echo "== finding 56: CodeRabbit's review-limit notice with an Autofix box and a Verify block =="
+# The notice CodeRabbit posted on #2716 (2026-12-18), read from tests/fixtures/review-gate with
+# its ids replaced. After the tips block it carries a "CodeRabbit Verify" billing notice between
+# <!-- verify_invitation_start --> and <!-- verify_invitation_end -->, which no region
+# accounted for, so a notice saying no review ran read as an unanswered finding (#2719). The
+# range the notice quotes ends at LIMIT_HEAD.
+CR_VERIFY=$(jq -Rs --arg from "$LIMIT_HEAD" --arg to "$HEAD40" 'gsub($from; $to)' < "$FIXDIR/cr-review-limit-notice-verify.md")
+verify_edit() { jq -c "$1" <<<"$CR_VERIFY"; }
+run_case "the review-limit notice with a Verify block needs no disposition" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_VERIFY" 2026-01-02T01:00:00Z)")" 0 "CLEAR"
+run_case "the review-limit notice with a Verify block, quoting the head's range, covers no head" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$CR_VERIFY" 2026-01-02T01:00:00Z)]")" 1 "UNREVIEWED HEAD" "" "carry no disposition"
+run_case "the review-limit notice with a finding inside its Verify block is claimable" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(verify_edit 'sub("### CodeRabbit Verify"; "### CodeRabbit Verify\nP1: this drops the last row")')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+run_case "the review-limit notice with a finding inside its Autofix block is claimable" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(verify_edit 'sub("<!-- autopilot:end -->"; "P1: this drops the last row\n<!-- autopilot:end -->")')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+run_case "the review-limit notice with a finding between its Verify and tips blocks is claimable" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(verify_edit 'sub("<!-- verify_invitation_start -->"; "P1: this drops the last row\n\n<!-- verify_invitation_start -->")')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+run_case "the review-limit notice with a finding appended after its Verify block is claimable" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(verify_edit '. + "\nP1: this drops the last row\n"')" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+run_case "the review-limit notice with a Verify block from a human is claimable" \
+  "$(wrap9 "$(cmt helpful-human User 2026-01-01T00:00:00Z "$CR_VERIFY" 2026-01-02T01:00:00Z)")" 1 "carry no disposition"
+
+echo
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]
