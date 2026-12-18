@@ -548,16 +548,30 @@ async fn connect_destination(
     limit: Option<&HostLoopbackPorts>,
 ) -> Result<TcpStream> {
     let (dest_ip, dest_port) = (dest.ip(), dest.port());
-    if let Some(limit) = limit {
-        if let Err(why) = limit.check(dest_ip, Some(dest_port)) {
-            anyhow::bail!("refused by --host-loopback-ports: {why}");
-        }
-    }
+    let allowed = || match limit.map(|limit| limit.check(dest_ip, Some(dest_port))) {
+        Some(Err(why)) => anyhow::bail!("refused by --host-loopback-ports: {why}"),
+        _ => Ok(()),
+    };
     if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {
+        allowed()?;
         return super::tcp_proxy::connect_host_loopback(dest_port).await;
     }
-    let dest = (host_destination(dest_ip), dest_port);
-    Ok(DIALS.dial(TcpStream::connect(dest)).await?)
+    let dest = SocketAddr::new(host_destination(dest_ip), dest_port);
+    connect_in_turn(&DIALS, dest, allowed).await
+}
+
+/// Connects to `dest` once it is its turn, when `allowed` agrees at that moment: an address
+/// can become this host's own while its dial waits.
+async fn connect_in_turn(
+    dials: &Dials,
+    dest: SocketAddr,
+    allowed: impl Fn() -> Result<()>,
+) -> Result<TcpStream> {
+    let connect = async {
+        allowed()?;
+        Ok(TcpStream::connect(dest).await?)
+    };
+    dials.dial(connect).await
 }
 
 /// Handle a single TCP stream: connect to destination, relay DATA frames.
@@ -860,6 +874,28 @@ mod tests {
             waited = next => assert!((DIAL_WAIT..DIAL_WAIT * 2).contains(&waited), "{waited:?}"),
             () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the next dial waits for more than 30 s"),
         }
+    }
+
+    /// Whether a destination may be dialed is asked when its socket opens, not when the guest
+    /// asked for it.
+    #[tokio::test]
+    async fn a_dial_that_is_not_allowed_any_more_when_its_turn_comes_is_refused() {
+        let dials = Dials::new(1, Duration::from_secs(60), Duration::from_secs(60));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = listener.local_addr().unwrap();
+        let is_allowed = AtomicBool::new(true);
+        let turn = dials.turns.acquire().await.unwrap();
+        let waiting = connect_in_turn(&dials, dest, || {
+            anyhow::ensure!(is_allowed.load(Ordering::Relaxed), "not allowed any more");
+            Ok(())
+        });
+        // join! polls in this order, so the dial waits before its destination is refused.
+        let (connected, ()) = tokio::join!(biased; waiting, async {
+            is_allowed.store(false, Ordering::Relaxed);
+            drop(turn);
+        });
+        let refused = connected.expect_err("the dial went on").to_string();
+        assert_eq!(refused, "not allowed any more");
     }
 
     /// A guest that opens more streams than there are turns fills them: the session's dials
