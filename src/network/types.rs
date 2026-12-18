@@ -34,8 +34,8 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub host_ipv6: Option<String>,
     /// The guest's IPv6 reaches its gateway and nothing beyond: no default route. A
-    /// rootless guest on a host without an IPv6 route gets IPv6 for the gateway
-    /// alone, which pasta maps to the host's ::1, so a host service listening on ::1
+    /// rootless guest on a host that reaches no IPv6 address outside gets IPv6 for the
+    /// gateway alone, which pasta maps to the host's ::1, so a host service listening on ::1
     /// only is reachable (`--forward-localhost`, a proxy on [::1]).
     #[serde(default)]
     pub guest_ipv6_local_only: bool,
