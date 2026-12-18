@@ -211,13 +211,23 @@ archives = [
 #   GICD_ISPENDR returns the latch alone, so without it a level-triggered interrupt
 #   asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
 #   No device of fcvm's guests raises a level-triggered interrupt today.
+# - /machine-config takes prefault_memory: one thread per vCPU allocates all guest
+#   memory (MADV_POPULATE_WRITE) and maps it (KVM_PRE_FAULT_MEMORY, x86_64) before
+#   the vCPUs start.
+# - a drive may name the arrival file of a disk that is still being written
+#   (disk-arrival): a request waits for the pieces it needs.
+# - a drive takes up to 254 pieces of guest memory per request
+#   (VIRTIO_BLK_F_SEG_MAX, upstream issue firecracker#6441). Without it the guest
+#   sends one request for each contiguous piece, 32 for a 128 KiB read into
+#   scattered pages. A VM keeps what it was booted with: one restored from a
+#   snapshot of layout 6 goes on sending one piece per request.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
-# with a mark of its own layout (6 at this commit), checked before anything is
-# decoded. A file
+# with a mark of its own layout (106 at this commit, which also reads 6), checked
+# before anything is decoded. A file
 # without the mark, which is every file an earlier build wrote (formats 10, 12
 # and the nested builds' 13), and a file of another layout are refused with
 # "Invalid data version". A restore uses the binary the snapshot recorded
@@ -238,8 +248,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/save-from-base-9b58cc99-level-info"
-commit = "68ca6aa159456987d94c4880519c724f3c7088d9"
+branch = "fcvm/one-9b58cc99-level-info"
+commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
