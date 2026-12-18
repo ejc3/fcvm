@@ -2021,7 +2021,8 @@ wrote, and the VM reads no byte that was not checked. A piece that failed, or do
 process never removes a table, because by then its path can belong to another file. A table in which
 every piece is present says that the disk is whole. An image disk that did not change after that
 still has the digest its archive names, so the next import or restore does not read it to compare
-builds. Until the disk is whole:
+builds. After a restart of the host it does, since nothing synced the disk. Until the disk is
+whole:
 
 - the first clone takes the disk itself, with its table, because a copy would lack what comes
   later. The snapshot has no disk for a second clone.
@@ -2031,8 +2032,8 @@ builds. Until the disk is whole:
   a memory image.
 - nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
   crash of the host. The image disk's build is the one its archive names
-  (`<disk>.arriving.sha256`, with the file's inode), and a snapshot that recorded another build
-  does not take it.
+  (`<disk>.arriving.sha256`, with the file's inode and the host's boot id), and a snapshot that
+  recorded another build does not take it.
 - the image disk, which lies in the host's image cache, counts as one that this host does not
   have, because whoever fills it may be gone. The next import, or a launch that needs the disk,
   replaces it. It does so under the lock of the image. A restore holds that lock until

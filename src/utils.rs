@@ -3659,6 +3659,17 @@ mod image_disk_identity_tests {
         };
         set(&arrival::table_of(&path), now + second);
         verify_image_disk_identity(&path, "sha256:one").unwrap();
+        // After a restart of the host its bytes are read: they may not have reached the disk.
+        let record =
+            std::path::PathBuf::from(format!("{}.sha256", arrival::table_of(&path).display()));
+        let this_boot = std::fs::read_to_string(&record).unwrap();
+        let boot = crate::runtime_dir::Host::current().unwrap().boot_id;
+        assert!(this_boot.contains(&boot), "{this_boot}");
+        std::fs::write(&record, this_boot.replace(&boot, "another boot")).unwrap();
+        set(&path, now - 4 * second);
+        set(&arrival::table_of(&path), now + second);
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        std::fs::write(&record, this_boot).unwrap();
         let other = dir.path().join("other");
         std::fs::write(&other, "piecez").unwrap();
         set(&other, now - second);

@@ -149,11 +149,13 @@ fn declared_at(path: &Path) -> PathBuf {
 
 /// Record the digest that `file` will have when it is whole. The caller is about to give it the
 /// name `path`, and moves its table there after this. Nobody can compute the digest before then.
-/// The file's inode is recorded too, since the record stays when another file takes the path.
+/// The file's inode is recorded too, since the record stays when another file takes the path, and
+/// so is the boot of the host ([`digest_of_arrived`]).
 pub fn declare(path: &Path, digest: &str, file: &File) -> Result<()> {
     let at = declared_at(path);
     let inode = file.metadata()?.ino();
-    std::fs::write(&at, format!("{digest}\n{inode}\n"))
+    let boot = crate::runtime_dir::Host::current()?.boot_id;
+    std::fs::write(&at, format!("{digest}\n{inode}\n{boot}\n"))
         .with_context(|| format!("writing {}", at.display()))
 }
 
@@ -173,7 +175,11 @@ pub fn declared(path: &Path) -> Result<String> {
 /// last byte, so only a file whose ctime is earlier than its table's mtime is surely unchanged
 /// since. With the same time on both, a write may have come after that store within one tick of
 /// the filesystem's clock. The file's own mtime would not do, because a copy can set that to any
-/// time.
+/// time. The two times do not show a write that comes after the host's clock was set back; nothing
+/// writes to an image disk once it is whole.
+///
+/// It holds until the host starts again. Nothing syncs the file, so after a crash of the host the
+/// table can say that it is whole while the file lacks bytes.
 pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
     // The table before the record: an import that replaces the file writes its record first.
     let Ok(table) = std::fs::metadata(table_of(path)) else {
@@ -189,11 +195,12 @@ pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
         .metadata()
         .with_context(|| format!("stat {}", path.display()))?;
     let mut lines = text.lines();
-    let (digest, inode) = (lines.next(), lines.next());
+    let (digest, inode, boot) = (lines.next(), lines.next(), lines.next());
     let is_the_one = inode == Some(found.ino().to_string().as_str());
+    let is_this_boot = boot == Some(crate::runtime_dir::Host::current()?.boot_id.as_str());
     let is_unchanged = (found.ctime(), found.ctime_nsec()) < (table.mtime(), table.mtime_nsec());
     Ok(digest
-        .filter(|_| is_the_one && is_unchanged)
+        .filter(|_| is_the_one && is_this_boot && is_unchanged)
         .map(str::to_string))
 }
 
