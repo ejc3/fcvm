@@ -206,10 +206,13 @@ async fn check(snapshot_first: bool) -> Result<()> {
         // Written after that snapshot, so only the prepare's own holds it.
         common::exec_in_vm(pid, &["cp /dev/shm/kept /dev/shm/copy"]).await?;
     }
-    common::exec_in_container(pid, &["touch /usr/share/nginx/html/ready"]).await?;
+    // The file makes the VM healthy, and the prepare then pauses it, perhaps before this exec has
+    // its exit status, which ends the exec with an error. The prepare ends only for a healthy VM,
+    // so its own end shows that the file was made.
+    let made = common::exec_in_container(pid, &["touch /usr/share/nginx/html/ready"]).await;
     let status = tokio::time::timeout(Duration::from_secs(600), prepare.wait())
         .await
-        .context("the prepare did not end within 600 s")??;
+        .with_context(|| format!("the prepare did not end within 600 s, the exec: {made:?}"))??;
     assert!(status.success(), "{status}, log {}", log.display());
 
     let memory = fcvm::paths::snapshot_dir().join(&tag).join("memory.bin");
