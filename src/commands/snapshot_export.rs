@@ -952,8 +952,8 @@ fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
                 || is_keyed_working_set(&entry.file_name())
                 // The disks are whole ([`write_archive`]), and then a table says nothing.
                 || (relative_dir == disks && crate::storage::arrival::is_table(&relative))
-                // Host-local: it names the disk path of the clone that took the root disk.
-                || relative == crate::storage::disk::taken_marker_of(&disks.join(SNAPSHOT_DISK_FILE))
+                // Host-local: it names the disk path of the clone that took a disk.
+                || (relative_dir == disks && crate::storage::disk::is_taken_marker(&relative))
                 || relative == Path::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
             {
                 continue;
@@ -2554,19 +2554,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// A clone killed while it was taking an arriving disk leaves the marker it wrote, naming
-    /// its own disk on this host. Once the disk has arrived the snapshot exports without it.
+    /// A clone killed while it was taking an arriving disk (the root disk or an extra one)
+    /// leaves the marker it wrote, naming its own disk on this host. Once the disk has
+    /// arrived the snapshot exports without it.
     #[tokio::test]
     async fn a_taken_disk_marker_is_not_exported() {
         let (fake, _externals) = fake_snapshot_with_externals();
-        let root = fake.dir().join("disk").join(SNAPSHOT_DISK_FILE);
-        let marker = crate::storage::disk::taken_marker_of(&root);
-        std::fs::write(&marker, "/example/vm/rootfs.raw").unwrap();
+        std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
+        fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
+        for disk in [SNAPSHOT_DISK_FILE, "disk-dir-0.raw"] {
+            let marker = crate::storage::disk::taken_marker_of(&fake.dir().join("disk").join(disk));
+            std::fs::write(&marker, "/example/vm/disk.raw").unwrap();
+        }
 
         let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
         let (_, files) = read_archive(&archive).unwrap();
 
-        let marker_name = marker.file_name().unwrap().to_string_lossy().into_owned();
         let names: Vec<_> = files
             .iter()
             .map(|file| file.name.to_string_lossy().into_owned())
@@ -2576,7 +2579,7 @@ pub(crate) mod tests {
             "{names:?}"
         );
         assert!(
-            !names.iter().any(|name| name.ends_with(&marker_name)),
+            !names.iter().any(|name| name.ends_with(".taken")),
             "{names:?}"
         );
     }
