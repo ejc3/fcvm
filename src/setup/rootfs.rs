@@ -1723,7 +1723,10 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
             rootfs_type != Some("btrfs"),
             "[guest] rootfs is an ext4 disk, and this kernel profile boots a btrfs one"
         );
-        return super::guest_files::in_store(given, paths::rootfs_dir(), "given-", ".raw").await;
+        let stored =
+            super::guest_files::in_store(given, paths::rootfs_dir(), "given-", ".raw").await?;
+        super::guest_files::ensure_runtime(&stored, given)?;
+        return Ok(stored);
     }
 
     // Generate all scripts and compute hash of the complete init script

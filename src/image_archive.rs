@@ -99,14 +99,14 @@ struct StoredImage {
     names: Option<Vec<String>>,
 }
 
-/// Run one debugfs request on the ext4 image at `store`, which needs no mount and no root.
+/// Run one debugfs request on the ext4 image at `disk`, which needs no mount and no root.
 /// debugfs exits 0 for a file that is not there and says so only on stderr.
-fn debugfs(store: &Path, request: &str) -> Result<std::process::Output> {
+pub(crate) fn debugfs(disk: &Path, request: &str) -> Result<std::process::Output> {
     crate::utils::sbin_command("debugfs")
         .args(["-R", request])
-        .arg(store)
+        .arg(disk)
         .output()
-        .context("running debugfs to read the image store")
+        .with_context(|| format!("running debugfs to read {}", disk.display()))
 }
 
 /// The name of the image in the store at `store`, an ext4 image. A store whose files do not

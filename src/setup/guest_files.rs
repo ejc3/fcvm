@@ -22,7 +22,7 @@ pub struct GuestFiles {
     /// The kernel the default profile boots, in place of the released one.
     pub kernel: Option<PathBuf>,
     /// The root disk, in place of the one `fcvm setup` makes: one ext4 filesystem with no
-    /// partition table, holding systemd, podman and what fc-agent runs.
+    /// partition table, holding systemd, podman 6 or later and what fc-agent runs.
     pub rootfs: Option<PathBuf>,
 }
 
@@ -41,6 +41,27 @@ pub(super) async fn in_store(
     })
     .await
     .context("copying a guest file into the store")?
+}
+
+/// Where podman 6 looks for its only network backend, whenever it starts a container.
+const NETAVARK: &str = "/usr/libexec/podman/netavark";
+
+/// Fails unless the root disk `stored`, the store's copy of `given`, has the container runtime
+/// that fc-agent is written for. With an older podman the VM boots, and its container ends with
+/// a message of podman's own about its storage or its network.
+pub(super) fn ensure_runtime(stored: &Path, given: &Path) -> Result<()> {
+    crate::version_cache::derived(stored, "guest-rootfs-has-netavark", || {
+        let found = crate::image_archive::debugfs(stored, &format!("stat {NETAVARK}"))?;
+        anyhow::ensure!(
+            String::from_utf8_lossy(&found.stdout).contains("Inode:"),
+            "[guest] {} in rootfs-config.toml has no {NETAVARK}: {}. The guest needs podman 6 or \
+             later with its netavark, as scripts/container-runtime-build.sh builds them",
+            given.display(),
+            String::from_utf8_lossy(&found.stderr).trim()
+        );
+        Ok("yes".to_string())
+    })
+    .map(drop)
 }
 
 /// A copy of `given` in `dir`, named by `name` after the SHA-256 of its bytes, in hex. One that
@@ -132,6 +153,35 @@ mod tests {
         let copied = &source[source.find("copy_image(&from").unwrap()..];
         let published = copied.find("temp.rename_into(").unwrap();
         assert!(copied[..published].contains("given_file_digest(temp.path())"));
+    }
+
+    /// A disk with a distribution's older podman boots, and only its container fails.
+    #[test]
+    fn a_root_disk_without_netavark_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let podman = tree.join("usr/libexec/podman");
+        std::fs::create_dir_all(&podman).unwrap();
+        let checked = |name: &str| {
+            let disk = dir.path().join(name);
+            std::fs::File::create(&disk)
+                .unwrap()
+                .set_len(4 << 20)
+                .unwrap();
+            let made = crate::utils::sbin_command("mkfs.ext4")
+                .args(["-q", "-F", "-d"])
+                .args([&tree, &disk])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            ensure_runtime(&disk, Path::new("/opt/given.ext4"))
+        };
+        let refused = format!("{:#}", checked("old.ext4").unwrap_err());
+        for part in ["/opt/given.ext4", NETAVARK, "podman 6"] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        std::fs::write(podman.join("netavark"), "").unwrap();
+        checked("new.ext4").unwrap();
     }
 
     #[tokio::test]
