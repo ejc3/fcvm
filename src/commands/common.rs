@@ -2203,20 +2203,14 @@ pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
 
 /// Take the snapshot's disk at `source` for the clone, to `dest`, if it is still arriving, as
 /// `create_cow_disk` takes the root disk. Whether it did. What is at `dest` then is a copy that
-/// a btrfs snapshot of the disks' directory made, and nobody fills it.
+/// a btrfs snapshot of the disks' directory made, and nobody fills it. Fails, naming the clone
+/// that took it, when an earlier clone took the disk while it was arriving.
 fn take_arriving_disk(source: &Path, dest: &Path) -> Result<bool> {
     use crate::storage::arrival;
-    if !arrival::is_incomplete(source)? {
-        return Ok(false);
+    if arrival::is_incomplete(source)? {
+        arrival::discard_incomplete(dest)?;
     }
-    arrival::discard_incomplete(dest)?;
-    arrival::take(source, dest, |from, to| std::fs::rename(from, to)).with_context(|| {
-        format!(
-            "taking the arriving disk {} (another clone may have taken it)",
-            source.display()
-        )
-    })?;
-    Ok(true)
+    crate::storage::disk::take_if_arriving(source, dest)
 }
 
 /// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
@@ -6238,6 +6232,16 @@ pub(crate) async fn reflink_copy(source: &Path, dest: &Path) -> Result<()> {
         .with_context(|| format!("reflink copy {} -> {}", source.display(), dest.display()))?;
 
     if !result.success() {
+        // cp fails the same way for a missing source as for a filesystem that cannot clone.
+        if let Err(error) = std::fs::symlink_metadata(source) {
+            return Err(error).with_context(|| {
+                format!(
+                    "Reflink copy failed ({} -> {}): reading its source",
+                    source.display(),
+                    dest.display()
+                )
+            });
+        }
         anyhow::bail!(
             "Reflink copy failed ({} -> {}) - btrfs filesystem required",
             source.display(),
@@ -16962,6 +16966,48 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             assert_eq!((inode(&dest), inode(&table_of(&dest))), filled);
             assert!(!source.exists() && !table_of(&source).exists());
         }
+    }
+
+    /// A second clone of a snapshot whose arriving extra disk the first took is told so, with
+    /// the first clone's disk, not sent to copy a disk that is not there.
+    #[test]
+    fn a_second_clone_of_a_taken_arriving_extra_disk_is_told_it_was_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("disk-dir-0.raw");
+        let (first, second) = (
+            dir.path().join("one/disk-dir-0.raw"),
+            dir.path().join("two/disk-dir-0.raw"),
+        );
+        std::fs::write(&source, "disk").unwrap();
+        std::fs::write(
+            crate::storage::arrival::table_of(&source),
+            [4u32 << 20, 0].map(u32::to_ne_bytes).concat(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        assert!(take_arriving_disk(&source, &first).unwrap());
+        let error = format!("{:#}", take_arriving_disk(&source, &second).unwrap_err());
+        assert!(error.contains("an earlier clone took it"), "{error}");
+        assert!(error.contains(&first.display().to_string()), "{error}");
+        assert!(!second.exists());
+    }
+
+    /// cp fails for a missing source as it does on a filesystem that cannot clone; the error
+    /// names the missing source and does not blame the filesystem.
+    #[tokio::test]
+    async fn a_reflink_copy_of_a_missing_source_does_not_blame_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("gone.raw");
+        let error = format!(
+            "{:#}",
+            reflink_copy(&source, &dir.path().join("copy.raw"))
+                .await
+                .unwrap_err()
+        );
+        assert!(!error.contains("btrfs"), "{error}");
+        assert!(error.contains("No such file or directory"), "{error}");
+        assert!(error.contains(&source.display().to_string()), "{error}");
     }
 
     /// A VM is snapshotted once all of its disks are whole, not its root disk alone.

@@ -3253,30 +3253,35 @@ mod tests {
         );
     }
 
-    /// A clone that takes the snapshot's disk while it is still arriving locks and writes a
-    /// marker beside it. An extra disk at the marker's name would be truncated by that clone,
-    /// so the name is refused before anything is written.
+    /// A clone that takes one of the snapshot's disks while it is still arriving locks and
+    /// writes a marker beside it. An extra disk at a marker's name would be truncated by that
+    /// clone, so the name is refused before anything is written.
     #[tokio::test]
     async fn a_snapshot_whose_extra_disk_has_the_taken_disk_markers_name_is_refused() {
         let (fake, archive) = exported().await;
-        let marker = crate::storage::disk::taken_marker_of(Path::new(SNAPSHOT_DISK_FILE));
-        let name = marker.to_str().unwrap().to_string();
-        let mut unpacked = Unpacked::of(&archive);
-        unpacked.edit_config(|config| {
-            config.metadata.extra_disks = vec![extra_disk(&name)];
-        });
-        unpacked
-            .files
-            .push((Path::new("disk").join(&name), b"an extra disk".to_vec()));
+        // The root disk's marker, and the marker of another extra disk.
+        for disk in [SNAPSHOT_DISK_FILE, "extra.raw"] {
+            let marker = crate::storage::disk::taken_marker_of(Path::new(disk));
+            let name = marker.to_str().unwrap().to_string();
+            let mut unpacked = Unpacked::of(&archive);
+            unpacked.edit_config(|config| {
+                config.metadata.extra_disks = vec![extra_disk("extra.raw"), extra_disk(&name)];
+            });
+            for file in ["extra.raw", name.as_str()] {
+                unpacked
+                    .files
+                    .push((Path::new("disk").join(file), b"an extra disk".to_vec()));
+            }
 
-        let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
+            let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
 
-        assert!(
-            message.contains(&format!(
-                "the archived snapshot extra disk disk0 is named {name}"
-            )),
-            "{message}"
-        );
+            assert!(
+                message.contains(&format!(
+                    "the archived snapshot extra disk disk0 is named {name}"
+                )),
+                "{message}"
+            );
+        }
     }
 
     /// A fake snapshot with an image disk and a pmem entry, exported, and its directory
