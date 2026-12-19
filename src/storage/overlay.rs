@@ -1,36 +1,94 @@
-//! What a snapshot changed in the files of the snapshot it was made from: its overlay.
+//! What a snapshot changed in the files of the snapshot it was made from, its base: its overlay.
 //!
-//! An overlay is a directory with three files for each file it changes, named after that file.
-//! `NAME.runs` says where the changed pages are and `NAME.data` has their bytes, in the same
-//! order. `NAME.zero` says which pages became zeros. A page that neither list names is as it is
-//! in the base. The memory is `memory` ([`crate::uffd::MemoryBase`] puts it into a VM), and a
-//! disk has its file's name without the ending (`disk`, `disk-dir-0`).
+//! `snapshot create --overlay` writes one, and `snapshot run --memory-base` starts a VM from it
+//! and its base. For each file that it covers, a snapshot's directory has three files, named after
+//! that file. `NAME.runs` says where the changed pages are, `NAME.pack` has their bytes in the
+//! same order, and `NAME.zero` says which pages became zeros. A page that neither list names is as
+//! it is in the base. The memory is `memory` ([`crate::uffd::MemoryBase`] puts it into a VM), and
+//! a disk has its file's name without the ending (`disk`, `disk-dir-0`).
 //!
 //! An overlay names every disk of its snapshot, with empty lists for one that did not change. So
 //! a disk whose lists were lost is an error, and not a disk like the base's.
+//!
+//! A pack begins with `FCVMOVP2`, the [`BaseId`], and four little-endian 64-bit numbers: the
+//! file's length, the bytes that the pack unpacks to, the length of a chunk, and how many chunks
+//! there are. A table follows with 40 bytes for each chunk: its packed length and a zero, 32 bits
+//! each, and the SHA-256 of its unpacked bytes. Then the chunks follow, each a zstd frame. The
+//! prefix of a frame is what the base has at the places of the same bytes, so a chunk unpacks on
+//! its own, and only against its base.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::sync_channel;
+use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use zstd_safe::{CCtx, CParameter, DCtx, DParameter, ResetDirective};
 
-use super::arrival::ensure_whole;
+use super::arrival::{ensure_whole, Pieces};
 use super::extents::{for_each_extent, Extent};
+use super::guest_memory::GuestMemory;
 use super::memory_runs::{overlay_list_of, MemoryRuns, PAGE};
 
-/// How much of a disk is read or written at a time.
+/// The name of the memory in an overlay.
+pub const MEMORY_NAME: &str = "memory";
+/// The endings of an overlay's files.
+pub const PARTS: [&str; 3] = ["runs", "zero", "pack"];
+
+const PACK_MAGIC: &[u8; 8] = b"FCVMOVP2";
+/// The header of a pack, and what its table has for each chunk.
+const HEADER: usize = PACK_MAGIC.len() + size_of::<BaseId>() + 4 * size_of::<u64>();
+const ENTRY: usize = 2 * size_of::<u32>() + size_of::<[u8; 32]>();
+/// How many bytes one frame unpacks to.
+const CHUNK: u64 = 2 << 20;
+/// A frame reaches back over its own chunk to the same place in the base's bytes.
+const WINDOW_LOG: u32 = 22;
+const WINDOW_LOG_MAX: u32 = 23;
+const LEVEL: i32 = 3;
+/// How much of a file is read or written at a time.
 const PIECE: u64 = 1 << 20;
+/// How many runs one thread compares at a time.
+const RUNS_AT_ONCE: usize = 256;
+const THREADS: usize = 32;
+/// How much of a file one thread digests at a time.
+const DIGESTED: usize = 4 << 20;
+
+/// Which snapshot an overlay was made on: the SHA-256 of that snapshot's `vmstate.bin`. No two
+/// saves have the same one, and an import keeps the file as it is, while it gives the snapshot a
+/// new generation.
+pub type BaseId = [u8; 32];
+
+/// What a file or a VM's memory holds now, by the place in the image.
+pub trait Bytes: Sync {
+    fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()>;
+}
+
+impl Bytes for File {
+    fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        self.read_exact_at(into, at)
+    }
+}
+
+/// The [`BaseId`] of the snapshot whose VM state file is at `vmstate`.
+pub fn base_id(vmstate: &Path) -> Result<BaseId> {
+    let bytes = std::fs::read(vmstate).with_context(|| format!("reading {}", vmstate.display()))?;
+    Ok(Sha256::digest(bytes).into())
+}
 
 /// The pages in which one file differs from the base's.
 #[derive(Debug)]
 pub struct Overlay {
     pub runs: MemoryRuns,
-    /// The bytes of `runs`. None where that has no run, since nothing maps no bytes.
-    pub data: Option<memmap2::Mmap>,
     pub zeros: MemoryRuns,
+    pub base: BaseId,
+    pack: memmap2::Mmap,
+    chunks: Vec<Chunk>,
+    places: Places,
 }
 
 /// How many bytes an overlay has for one file.
@@ -40,8 +98,166 @@ pub struct Changed {
     pub zeros: u64,
 }
 
-fn part(dir: &Path, name: &str, part: &str) -> PathBuf {
+/// One frame of a pack: where it is there, and the digest of what it unpacks to.
+#[derive(Debug)]
+struct Chunk {
+    at: usize,
+    len: usize,
+    sha256: [u8; 32],
+}
+
+pub fn part(dir: &Path, name: &str, part: &str) -> PathBuf {
     dir.join(format!("{name}.{part}"))
+}
+
+/// The runs of a file one after the other, cut into chunks.
+#[derive(Debug)]
+struct Places {
+    runs: Vec<(u64, u64)>,
+    /// How many bytes the runs before each one have.
+    before: Vec<u64>,
+    len: u64,
+}
+
+impl Places {
+    fn new(runs: &[(u64, u64)]) -> Self {
+        let mut len = 0;
+        let before = runs
+            .iter()
+            .map(|(_, run)| {
+                len += run;
+                len - run
+            })
+            .collect();
+        Self {
+            runs: runs.to_vec(),
+            before,
+            len,
+        }
+    }
+
+    fn chunks(&self) -> usize {
+        self.len.div_ceil(CHUNK) as usize
+    }
+
+    fn len_of(&self, chunk: usize) -> usize {
+        (self.len - chunk as u64 * CHUNK).min(CHUNK) as usize
+    }
+
+    /// Where in the file the bytes of a chunk are, in order: an offset and a length each.
+    fn of(&self, chunk: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let start = chunk as u64 * CHUNK;
+        let end = start + self.len_of(chunk) as u64;
+        let first = self.before.partition_point(|before| *before <= start) - 1;
+        let runs = self.runs[first..].iter().zip(&self.before[first..]);
+        runs.take_while(move |(_, before)| **before < end)
+            .map(move |((at, len), before)| {
+                let from = start.max(*before);
+                let to = end.min(before + len);
+                (at + (from - before), (to - from) as usize)
+            })
+    }
+
+    /// Read into `into` what `from` has at the places of a chunk.
+    fn read(&self, chunk: usize, from: &dyn Bytes, into: &mut [u8]) -> Result<()> {
+        let mut rest = into;
+        for (at, len) in self.of(chunk) {
+            let (piece, behind) = rest.split_at_mut(len);
+            from.read_at(piece, at)
+                .with_context(|| format!("reading {len} bytes at {at}"))?;
+            rest = behind;
+        }
+        Ok(())
+    }
+}
+
+/// Do `work` for each of `jobs`, on as many threads as there are processors, each with a `state`
+/// of its own. Returns the first error, after which no thread begins another job.
+pub(crate) fn on_threads<S>(
+    jobs: usize,
+    state: impl Fn() -> Result<S> + Sync,
+    work: impl Fn(&mut S, usize) -> Result<()> + Sync,
+) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads_for(jobs))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut state = state()?;
+                    loop {
+                        let job = next.fetch_add(1, Relaxed);
+                        if job >= jobs {
+                            return Ok(());
+                        }
+                        work(&mut state, job).inspect_err(|_| next.store(jobs, Relaxed))?;
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().try_for_each(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("a thread panicked")))
+        })
+    })
+}
+
+/// The digest by which an overlay's `config.json` names one of its files: the SHA-256 of the
+/// SHA-256s of every 4 MiB of it. A gigabyte of pages is digested on all processors.
+pub fn digest(bytes: &[u8]) -> Result<String> {
+    let pieces: Vec<_> = bytes.chunks(DIGESTED).collect();
+    let digests = Mutex::new(vec![[0; 32]; pieces.len()]);
+    on_threads(
+        pieces.len(),
+        || Ok(()),
+        |(), number| {
+            let digest = Sha256::digest(pieces[number]).into();
+            digests.lock().expect("no thread panicked with the list")[number] = digest;
+            Ok(())
+        },
+    )?;
+    let digests = digests
+        .into_inner()
+        .expect("no thread panicked with the list");
+    Ok(hex::encode(Sha256::digest(digests.concat())))
+}
+
+/// [`digest`] of the file at `path`.
+pub fn digest_of(path: &Path) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: the file is the caller's to keep as it is, like every file of a snapshot.
+    let bytes = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("mapping {}", path.display()))?;
+    digest(&bytes)
+}
+
+fn threads_for(jobs: usize) -> usize {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    processors.min(THREADS).min(jobs)
+}
+
+fn zstd_error(code: zstd_safe::ErrorCode) -> anyhow::Error {
+    anyhow::anyhow!("zstd: {}", zstd_safe::get_error_name(code))
+}
+
+/// What a thread needs to unpack chunks.
+struct Unpacker {
+    zstd: DCtx<'static>,
+    was: Vec<u8>,
+    is: Vec<u8>,
+}
+
+impl Unpacker {
+    fn new() -> Result<Self> {
+        let mut zstd = DCtx::try_create().context("no memory for zstd")?;
+        zstd.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))
+            .map_err(zstd_error)?;
+        Ok(Self {
+            zstd,
+            was: vec![0; CHUNK as usize],
+            is: vec![0; CHUNK as usize],
+        })
+    }
 }
 
 impl Overlay {
@@ -61,21 +277,22 @@ impl Overlay {
         if let Some(two) = all.windows(2).find(|two| two[0].0 + two[0].1 > two[1].0) {
             bail!("the overlay has the page at {} of {name} twice", two[1].0);
         }
-        let path = part(dir, name, "data");
+        let path = part(dir, name, "pack");
         let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        let len = file.metadata().context("reading its size")?.len();
-        ensure!(
-            len == runs.data_len(),
-            "{} has {len} bytes, and its list of runs has {}",
-            path.display(),
-            runs.data_len()
-        );
-        let data = (len > 0)
-            // SAFETY: the file is the caller's to keep as it is, like every file of a snapshot.
-            .then(|| unsafe { memmap2::Mmap::map(&file) })
-            .transpose()
+        // SAFETY: the file is the caller's to keep as it is, like every file of a snapshot.
+        let pack = unsafe { memmap2::Mmap::map(&file) }
             .with_context(|| format!("mapping {}", path.display()))?;
-        Ok(Self { runs, data, zeros })
+        let places = Places::new(runs.runs());
+        let (base, chunks) = read_table(&pack, runs.image_len(), &places)
+            .with_context(|| format!("{} does not fit its list of runs", path.display()))?;
+        Ok(Self {
+            runs,
+            zeros,
+            base,
+            pack,
+            chunks,
+            places,
+        })
     }
 
     pub fn image_len(&self) -> u64 {
@@ -88,15 +305,98 @@ impl Overlay {
             zeros: self.zeros.data_len(),
         }
     }
+
+    /// Unpack every changed page against `base`, the base's file or a copy of it that has no
+    /// changed page yet. `put` gets the bytes with their place in the file, a chunk's only after
+    /// all of them have the right digest. It is called on several threads, in no order.
+    pub fn unpack(&self, base: &File, put: impl Fn(u64, &[u8]) -> Result<()> + Sync) -> Result<()> {
+        on_threads(self.chunks.len(), Unpacker::new, |unpacker, number| {
+            let chunk = &self.chunks[number];
+            let len = self.places.len_of(number);
+            let was = &mut unpacker.was[..len];
+            self.places
+                .read(number, base, was)
+                .context("reading the base")?;
+            // A frame drops the prefix, and a failed one leaves the context in the middle.
+            unpacker
+                .zstd
+                .reset(ResetDirective::SessionOnly)
+                .map_err(zstd_error)?;
+            // SAFETY: zstd reads the prefix in the call after the next one only, and `was` is
+            // neither changed nor dropped before that returns.
+            let prefix: &'static [u8] =
+                unsafe { std::slice::from_raw_parts(was.as_ptr(), was.len()) };
+            unpacker.zstd.ref_prefix(prefix).map_err(zstd_error)?;
+            let is = &mut unpacker.is[..len];
+            let frame = &self.pack[chunk.at..chunk.at + chunk.len];
+            let unpacked = unpacker.zstd.decompress(is, frame).map_err(zstd_error);
+            ensure!(
+                unpacked.is_ok_and(|unpacked| unpacked == len)
+                    && Sha256::digest(&*is).as_slice() == chunk.sha256,
+                "chunk {number} of the overlay does not unpack to the bytes that were packed: it is \
+                 damaged, or this is not the snapshot that it was made on"
+            );
+            let mut rest = &*is;
+            for (at, len) in self.places.of(number) {
+                let (piece, behind) = rest.split_at(len);
+                put(at, piece)?;
+                rest = behind;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The base and the chunks of a pack of a file of `image_len` bytes, whose changed bytes are at
+/// `places`.
+fn read_table(pack: &[u8], image_len: u64, places: &Places) -> Result<(BaseId, Vec<Chunk>)> {
+    let rest = pack
+        .strip_prefix(PACK_MAGIC)
+        .context("it has another header")?;
+    let (base, rest) = rest
+        .split_first_chunk::<{ size_of::<BaseId>() }>()
+        .context("it ends in its header")?;
+    let (numbers, mut table) = rest
+        .split_at_checked(4 * size_of::<u64>())
+        .context("it ends in its header")?;
+    let (numbers, _) = numbers.as_chunks();
+    let numbers: Vec<_> = numbers
+        .iter()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .collect();
+    let expected = [image_len, places.len, CHUNK, places.chunks() as u64];
+    ensure!(
+        numbers == expected,
+        "its numbers are {numbers:?} and not {expected:?}"
+    );
+    let mut at = HEADER + places.chunks() * ENTRY;
+    let mut chunks = Vec::with_capacity(places.chunks());
+    for _ in 0..places.chunks() {
+        let (entry, behind) = table
+            .split_first_chunk::<ENTRY>()
+            .context("it ends in its table")?;
+        table = behind;
+        let len = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes")) as usize;
+        let sha256 = entry[8..].try_into().expect("32 bytes");
+        chunks.push(Chunk { at, len, sha256 });
+        at += len;
+    }
+    ensure!(
+        at == pack.len(),
+        "it has {} bytes, and its table says {at}",
+        pack.len()
+    );
+    Ok((*base, chunks))
 }
 
 /// Write into the VM's own disk at `disk`, a copy of the base's, what the overlay in `dir` has
-/// for the disk `name`. No VMM may have the disk open yet. It is refused while the disk lacks
-/// pieces: a piece that arrives after the overlay's pages would put the base's back.
+/// for the disk `name`. No VMM may have the disk open yet. Of a disk that is still arriving, the
+/// pieces that the overlay writes into are waited for: one that came later would put the base's
+/// pages back.
 pub fn put_disk(disk: &Path, dir: &Path, name: &str) -> Result<Changed> {
     let overlay = Overlay::open(dir, name)?;
-    ensure_whole(disk, "put the overlay on it")?;
     let file = File::options()
+        .read(true)
         .write(true)
         .open(disk)
         .with_context(|| format!("opening {}", disk.display()))?;
@@ -107,7 +407,13 @@ pub fn put_disk(disk: &Path, dir: &Path, name: &str) -> Result<Changed> {
         overlay.image_len(),
         disk.display()
     );
-    let write = |bytes: &[u8], at| {
+    if let Some(pieces) = Pieces::of(disk)? {
+        let runs = overlay.runs.runs().iter().chain(overlay.zeros.runs());
+        pieces
+            .wait_for(runs.copied())
+            .with_context(|| format!("waiting for pieces of {}", disk.display()))?;
+    }
+    let write = |at, bytes: &[u8]| {
         file.write_all_at(bytes, at).with_context(|| {
             format!(
                 "writing {} bytes at {at} of {}",
@@ -116,30 +422,28 @@ pub fn put_disk(disk: &Path, dir: &Path, name: &str) -> Result<Changed> {
             )
         })
     };
-    let mut data = overlay.data.as_deref().unwrap_or_default();
-    for (at, len) in overlay.runs.runs() {
-        let (run, rest) = data
-            .split_at_checked(*len as usize)
-            .context("the overlay's data ends early")?;
-        write(run, *at)?;
-        data = rest;
-    }
+    overlay.unpack(&file, write)?;
     let nothing = vec![0; PIECE as usize];
     for (at, len) in overlay.zeros.runs() {
         for done in (0..*len).step_by(PIECE as usize) {
-            write(&nothing[..(len - done).min(PIECE) as usize], at + done)?;
+            write(at + done, &nothing[..(len - done).min(PIECE) as usize])?;
         }
     }
     Ok(overlay.changed())
 }
 
 /// Write to `dir` how the disk at `disk` differs from the disk `base` that it was made from as a
-/// copy that shares its blocks.
+/// copy that shares its blocks. `id` is of the base's snapshot.
 ///
 /// Only the pages whose blocks the two no longer share are read. Those that hold the same bytes
-/// again are left out. Two disks that share nothing are an error: `disk` was not made from
-/// `base`, and reading both whole is not what the caller meant to ask for.
-pub fn write_disk(base: &Path, disk: &Path, dir: &Path, name: &str) -> Result<Changed> {
+/// again are left out.
+pub fn write_disk(
+    base: &Path,
+    disk: &Path,
+    id: &BaseId,
+    dir: &Path,
+    name: &str,
+) -> Result<Changed> {
     let open = |path: &Path| -> Result<(File, u64)> {
         ensure_whole(path, "compare it")?;
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -164,48 +468,46 @@ pub fn write_disk(base: &Path, disk: &Path, dir: &Path, name: &str) -> Result<Ch
     };
     let (of_base, of_disk) = (extents(&base_file, base)?, extents(&disk_file, disk)?);
     let apart = not_shared(&of_base, &of_disk, len);
-    ensure!(
-        of_base.is_empty() || apart.shared,
-        "{} shares no block with {}, so it was not made from it",
-        disk.display(),
-        base.display()
-    );
+    let ranges: Vec<_> = apart.iter().map(|(a, b)| (*a, b - a)).collect();
+    write(&base_file, &disk_file, len, &ranges, id, dir, name)
+}
 
+/// Write to `dir` how the memory of a paused VM differs from `base`, the memory image that the VM
+/// was restored from. `id` is of the base's snapshot.
+pub fn write_memory(base: &File, memory: &GuestMemory, id: &BaseId, dir: &Path) -> Result<Changed> {
+    let base_len = base.metadata().context("reading the base's size")?.len();
+    ensure!(
+        memory.len() == base_len,
+        "the VM has {} bytes of memory and the snapshot it was made from {base_len}",
+        memory.len()
+    );
+    let present = memory.present()?;
+    write(base, memory, base_len, &present, id, dir, MEMORY_NAME)
+}
+
+/// Write the overlay `name` of a file of `len` bytes: the pages of `ranges`, which are whole pages
+/// in order, in which `changed` differs from `base`.
+pub(crate) fn write(
+    base: &File,
+    changed: &dyn Bytes,
+    len: u64,
+    ranges: &[(u64, u64)],
+    id: &BaseId,
+    dir: &Path,
+    name: &str,
+) -> Result<Changed> {
+    let (runs, zeros) = differences(base, changed, ranges)?;
     let new = |of: &str| {
         let path = part(dir, name, of);
         File::create_new(&path).with_context(|| format!("making {}", path.display()))
     };
-    let mut data = BufWriter::with_capacity(PIECE as usize, new("data")?);
-    let (mut runs, mut zeros) = (Vec::new(), Vec::new());
-    let (mut before, mut now) = (vec![0; PIECE as usize], vec![0; PIECE as usize]);
-    for (start, end) in apart.ranges {
-        for at in (start..end).step_by(PIECE as usize) {
-            let len = (end - at).min(PIECE) as usize;
-            base_file.read_exact_at(&mut before[..len], at)?;
-            disk_file.read_exact_at(&mut now[..len], at)?;
-            // The last page of a disk can be short.
-            let pages = before[..len].chunks(PAGE as usize);
-            let pages = pages.zip(now[..len].chunks(PAGE as usize));
-            for (number, (was, is)) in pages.enumerate() {
-                let at = at + number as u64 * PAGE;
-                if was == is {
-                    continue;
-                }
-                if is.iter().all(|byte| *byte == 0) {
-                    add(&mut zeros, at, is.len() as u64);
-                } else {
-                    add(&mut runs, at, is.len() as u64);
-                    data.write_all(is).context("writing the overlay's data")?;
-                }
-            }
-        }
-    }
-    data.flush().context("writing the overlay's data")?;
     for (of, list) in [("runs", &runs), ("zero", &zeros)] {
         new(of)?
             .write_all(&overlay_list_of(len, list))
             .with_context(|| format!("writing the overlay's {name}.{of}"))?;
     }
+    write_pack(new("pack")?, base, changed, &Places::new(&runs), len, id)
+        .with_context(|| format!("writing the overlay's {name}.pack"))?;
     let bytes = |list: &[(u64, u64)]| list.iter().map(|(_, len)| len).sum();
     Ok(Changed {
         data: bytes(&runs),
@@ -213,8 +515,161 @@ pub fn write_disk(base: &Path, disk: &Path, dir: &Path, name: &str) -> Result<Ch
     })
 }
 
+type Runs = Vec<(u64, u64)>;
+
+/// The pages of `ranges` in which `changed` differs from `base`: those with data, and those that
+/// are zeros now.
+fn differences(base: &File, changed: &dyn Bytes, ranges: &[(u64, u64)]) -> Result<(Runs, Runs)> {
+    let jobs: Vec<_> = ranges.chunks(RUNS_AT_ONCE).collect();
+    let found = Mutex::new(Vec::with_capacity(jobs.len()));
+    let buffers = || Ok((vec![0; PIECE as usize], vec![0; PIECE as usize]));
+    on_threads(jobs.len(), buffers, |(before, now), job| {
+        let (mut runs, mut zeros) = (Runs::new(), Runs::new());
+        for (start, len) in jobs[job] {
+            for at in (*start..start + len).step_by(PIECE as usize) {
+                let have = (start + len - at).min(PIECE) as usize;
+                base.read_exact_at(&mut before[..have], at)
+                    .context("reading the base")?;
+                changed
+                    .read_at(&mut now[..have], at)
+                    .context("reading what changed")?;
+                // The last page of a disk can be short.
+                let pages = before[..have].chunks(PAGE as usize);
+                let pages = pages.zip(now[..have].chunks(PAGE as usize));
+                for (number, (was, is)) in pages.enumerate() {
+                    if was == is {
+                        continue;
+                    }
+                    let zero = is.iter().all(|byte| *byte == 0);
+                    let list = if zero { &mut zeros } else { &mut runs };
+                    add(list, at + number as u64 * PAGE, is.len() as u64);
+                }
+            }
+        }
+        let mut found = found.lock().expect("no thread panicked with the list");
+        found.push((job, runs, zeros));
+        Ok(())
+    })?;
+    let mut found = found
+        .into_inner()
+        .expect("no thread panicked with the list");
+    found.sort_unstable_by_key(|(job, ..)| *job);
+    let (mut runs, mut zeros) = (Runs::new(), Runs::new());
+    for (_, some_runs, some_zeros) in found {
+        for (all, some) in [(&mut runs, some_runs), (&mut zeros, some_zeros)] {
+            some.into_iter().for_each(|(at, len)| add(all, at, len));
+        }
+    }
+    Ok((runs, zeros))
+}
+
+/// Pack what `changed` has at `places` into `out`. Threads pack the chunks by turns, and this one
+/// writes them in order.
+fn write_pack(
+    mut out: File,
+    base: &File,
+    changed: &dyn Bytes,
+    places: &Places,
+    image_len: u64,
+    id: &BaseId,
+) -> Result<()> {
+    let count = places.chunks();
+    let mut head = Vec::with_capacity(HEADER + count * ENTRY);
+    head.extend(PACK_MAGIC);
+    head.extend(id);
+    for number in [image_len, places.len, CHUNK, count as u64] {
+        head.extend(number.to_le_bytes());
+    }
+    out.seek(SeekFrom::Start((HEADER + count * ENTRY) as u64))?;
+    std::thread::scope(|scope| {
+        let threads = threads_for(count);
+        let packed: Vec<_> = (0..threads)
+            .map(|first| {
+                let (done, ready) = sync_channel(2);
+                scope.spawn(move || {
+                    let mut packer = Packer::new(base, changed, places);
+                    for chunk in (first..count).step_by(threads) {
+                        let frame = match &mut packer {
+                            Ok(packer) => packer.pack(chunk),
+                            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                        };
+                        // Nobody waits for more after an error.
+                        let failed = frame.is_err();
+                        if done.send(frame).is_err() || failed {
+                            return;
+                        }
+                    }
+                });
+                ready
+            })
+            .collect();
+        for chunk in 0..count {
+            let frame = packed[chunk % threads].recv();
+            let (frame, sha256) = frame.context("a thread ended early")??;
+            let len = u32::try_from(frame.len()).context("a chunk that did not get smaller")?;
+            out.write_all(&frame)?;
+            head.extend(u64::from(len).to_le_bytes());
+            head.extend(sha256);
+        }
+        anyhow::Ok(())
+    })?;
+    out.write_all_at(&head, 0)?;
+    Ok(())
+}
+
+/// What a thread needs to pack chunks.
+struct Packer<'a> {
+    base: &'a File,
+    changed: &'a dyn Bytes,
+    places: &'a Places,
+    zstd: CCtx<'static>,
+    was: Vec<u8>,
+    is: Vec<u8>,
+}
+
+impl<'a> Packer<'a> {
+    fn new(base: &'a File, changed: &'a dyn Bytes, places: &'a Places) -> Result<Self> {
+        let mut zstd = CCtx::try_create().context("no memory for zstd")?;
+        for parameter in [
+            CParameter::CompressionLevel(LEVEL),
+            CParameter::WindowLog(WINDOW_LOG),
+            // Finds the page's old bytes a whole chunk back, where the level's own search does not.
+            CParameter::EnableLongDistanceMatching(true),
+        ] {
+            zstd.set_parameter(parameter).map_err(zstd_error)?;
+        }
+        Ok(Self {
+            base,
+            changed,
+            places,
+            zstd,
+            was: vec![0; CHUNK as usize],
+            is: vec![0; CHUNK as usize],
+        })
+    }
+
+    /// The frame of a chunk, and the digest of what it unpacks to.
+    fn pack(&mut self, chunk: usize) -> Result<(Vec<u8>, [u8; 32])> {
+        let len = self.places.len_of(chunk);
+        let (was, is) = (&mut self.was[..len], &mut self.is[..len]);
+        self.places
+            .read(chunk, self.base, was)
+            .context("reading the base")?;
+        self.places
+            .read(chunk, self.changed, is)
+            .context("reading what changed")?;
+        // SAFETY: zstd reads the prefix in the next call only, and `was` is neither changed nor
+        // dropped before that returns.
+        let prefix: &'static [u8] = unsafe { std::slice::from_raw_parts(was.as_ptr(), was.len()) };
+        self.zstd.ref_prefix(prefix).map_err(zstd_error)?;
+        let mut frame = Vec::with_capacity(zstd_safe::compress_bound(len));
+        self.zstd.compress2(&mut frame, is).map_err(zstd_error)?;
+        Ok((frame, Sha256::digest(&*is).into()))
+    }
+}
+
 /// Add the page of `more` bytes at `at` to a list of runs, which are in order and do not touch.
-fn add(runs: &mut Vec<(u64, u64)>, at: u64, more: u64) {
+fn add(runs: &mut Runs, at: u64, more: u64) {
     match runs.last_mut() {
         Some((start, len)) if *start + *len == at => *len += more,
         _ => runs.push((at, more)),
@@ -248,15 +703,9 @@ fn with_known_places(extents: &[Extent]) -> Vec<Extent> {
     known
 }
 
-struct Apart {
-    /// Start and end of each range that the two do not share, in order.
-    ranges: Vec<(u64, u64)>,
-    /// Whether they share anything.
-    shared: bool,
-}
-
-/// The ranges of two files of `len` bytes that do not lie in the same blocks.
-fn not_shared(base: &[Extent], disk: &[Extent], len: u64) -> Apart {
+/// Start and end of each range of two files of `len` bytes that does not lie in the same blocks, in
+/// order.
+fn not_shared(base: &[Extent], disk: &[Extent], len: u64) -> Vec<(u64, u64)> {
     /// The first of `extents` that ends behind `at`, if `at` is in it, and up to where that holds.
     fn here<'a>(extents: &mut &'a [Extent], at: u64) -> (Option<&'a Extent>, u64) {
         while let [first, rest @ ..] = *extents {
@@ -273,10 +722,7 @@ fn not_shared(base: &[Extent], disk: &[Extent], len: u64) -> Apart {
     }
     let (base, disk) = (with_known_places(base), with_known_places(disk));
     let (mut base, mut disk) = (&base[..], &disk[..]);
-    let mut apart = Apart {
-        ranges: Vec::new(),
-        shared: false,
-    };
+    let mut apart = Vec::new();
     let mut at = 0;
     while at < len {
         let (was, was_to) = here(&mut base, at);
@@ -284,17 +730,13 @@ fn not_shared(base: &[Extent], disk: &[Extent], len: u64) -> Apart {
         let end = was_to.min(is_to).min(len);
         let same = match (was, is) {
             (None, None) => true,
-            (Some(was), Some(is)) => {
-                let same = place(was, at).is_some_and(|was| Some(was) == place(is, at));
-                apart.shared |= same;
-                same
-            }
+            (Some(was), Some(is)) => place(was, at).is_some_and(|was| Some(was) == place(is, at)),
             _ => false,
         };
         if !same {
-            match apart.ranges.last_mut() {
+            match apart.last_mut() {
                 Some((_, last)) if *last == at => *last = end,
-                _ => apart.ranges.push((at, end)),
+                _ => apart.push((at, end)),
             }
         }
         at = end;
@@ -304,11 +746,13 @@ fn not_shared(base: &[Extent], disk: &[Extent], len: u64) -> Apart {
 
 #[cfg(test)]
 mod tests {
+    use super::super::arrival::{table_of, PRESENT, WANTED};
     use super::super::disk::btrfs_tempdir;
     use super::*;
     use std::process::Command;
 
     const P: u64 = PAGE;
+    const ID: BaseId = [7; 32];
 
     fn extent(start: u64, physical: u64, len: u64, encoded: bool) -> Extent {
         Extent {
@@ -322,16 +766,15 @@ mod tests {
 
     #[test]
     fn what_two_files_do_not_share_is_found_in_their_extents() {
-        let pages = |base: &[Extent], disk: &[Extent]| {
+        let pages = |base: &[Extent], disk: &[Extent]| -> Vec<_> {
             let apart = not_shared(base, disk, 16 * P);
-            let ranges: Vec<_> = apart.ranges.iter().map(|(a, b)| (a / P, b / P)).collect();
-            (ranges, apart.shared)
+            apart.iter().map(|(a, b)| (a / P, b / P)).collect()
         };
         let base = [extent(0, 100, 8, false), extent(10, 200, 4, false)];
-        assert_eq!(pages(&base, &base), (vec![], true));
+        assert_eq!(pages(&base, &base), []);
         // Cut in two at another place, it is still the same data.
         let cut = [extent(0, 100, 3, false), extent(3, 103, 5, false), base[1]];
-        assert_eq!(pages(&base, &cut), (vec![], true));
+        assert_eq!(pages(&base, &cut), []);
         // Pages 2 and 3 are new, page 9 has data now, and pages 12 and 13 have none any more.
         let new = [
             extent(0, 100, 2, false),
@@ -340,7 +783,7 @@ mod tests {
             extent(9, 300, 1, false),
             extent(10, 200, 2, false),
         ];
-        assert_eq!(pages(&base, &new), (vec![(2, 4), (9, 10), (12, 14)], true));
+        assert_eq!(pages(&base, &new), [(2, 4), (9, 10), (12, 14)]);
         // Of a compressed extent every part has the start of the whole.
         let packed = [extent(0, 100, 8, true)];
         let around = [
@@ -348,11 +791,8 @@ mod tests {
             extent(2, 500, 1, true),
             extent(3, 100, 5, true),
         ];
-        assert_eq!(pages(&packed, &around), (vec![(2, 3)], true));
-        assert_eq!(
-            pages(&packed, &[extent(0, 100, 8, false)]),
-            (vec![(0, 8)], false)
-        );
+        assert_eq!(pages(&packed, &around), [(2, 3)]);
+        assert_eq!(pages(&packed, &[extent(0, 100, 8, false)]), [(0, 8)]);
         // A deduplicator gave page 2 the place of page 6 in the same extent, whose start is all
         // that is known of either. Neither it nor its neighbours are taken for the base's.
         let deduplicated = [
@@ -360,10 +800,10 @@ mod tests {
             extent(2, 100, 1, true),
             extent(3, 100, 5, true),
         ];
-        assert_eq!(pages(&packed, &deduplicated).0, [(0, 8)]);
+        assert_eq!(pages(&packed, &deduplicated), [(0, 8)]);
         // A place that the filesystem does not know is no place two files share.
         let unknown = [extent(0, 0, 8, false)];
-        assert_eq!(pages(&unknown, &unknown), (vec![(0, 8)], false));
+        assert_eq!(pages(&unknown, &unknown), [(0, 8)]);
     }
 
     /// A base disk of 64 pages with a hole in the middle, and a copy of it that shares its blocks.
@@ -377,6 +817,13 @@ mod tests {
         }
         copy(&base, &disk);
         (base, disk)
+    }
+
+    /// Bytes that zstd cannot shorten.
+    fn noise(seed: u64, pages: u64) -> Vec<u8> {
+        let blocks = 0..pages * P / 32;
+        let digest = |block| Sha256::digest([seed, block].map(u64::to_le_bytes).concat());
+        blocks.flat_map(digest).collect()
     }
 
     fn copy(from: &Path, to: &Path) {
@@ -403,7 +850,7 @@ mod tests {
         assert!(status.success());
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
-        let changed = write_disk(&base, &disk, &out, "disk").unwrap();
+        let changed = write_disk(&base, &disk, &ID, &out, "disk").unwrap();
         // Page 60 was written again with the same bytes.
         let expected = Changed {
             data: 3 * P,
@@ -414,7 +861,7 @@ mod tests {
         assert_eq!(std::fs::read(&mine).unwrap(), std::fs::read(&disk).unwrap());
         assert_ne!(std::fs::read(&base).unwrap(), std::fs::read(&disk).unwrap());
         // Nothing is written over an overlay that is there.
-        write_disk(&base, &disk, &out, "disk").unwrap_err();
+        write_disk(&base, &disk, &ID, &out, "disk").unwrap_err();
     }
 
     /// The image of a directory is as long as its file system, and so its last page can be short.
@@ -445,7 +892,7 @@ mod tests {
                     file.write_all_at(&vec![is; len as usize], at).unwrap();
                 }
             }
-            let changed = write_disk(&base, &disk, dir.path(), "disk").unwrap();
+            let changed = write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap();
             assert_eq!((changed.data, changed.zeros), expected);
             assert_eq!(put_disk(&mine, dir.path(), "disk").unwrap(), changed);
             let mine = File::open(&mine).unwrap();
@@ -459,50 +906,165 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_that_was_not_made_from_the_base_is_refused() {
+    fn a_disk_of_another_length_is_refused() {
         let dir = btrfs_tempdir();
         let (base, disk) = disks(dir.path());
-        let other = dir.path().join("other.raw");
-        std::fs::write(&other, std::fs::read(&disk).unwrap()).unwrap();
-        let error = write_disk(&base, &other, dir.path(), "disk").unwrap_err();
-        assert!(error.to_string().contains("shares no block"), "{error}");
         File::options()
             .write(true)
             .open(&disk)
             .unwrap()
             .set_len(65 * P)
             .unwrap();
-        let error = write_disk(&base, &disk, dir.path(), "disk").unwrap_err();
+        let error = write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap_err();
         assert!(error.to_string().contains("bytes and"), "{error}");
+    }
+
+    /// A publication may write a small disk of the base anew, and then it shares nothing with that
+    /// of a VM that still runs.
+    #[test]
+    fn a_disk_that_shares_no_block_with_the_bases_is_compared_whole() {
+        let dir = btrfs_tempdir();
+        let (base, disk) = disks(dir.path());
+        let apart = dir.path().join("apart.raw");
+        let mut bytes = std::fs::read(&disk).unwrap();
+        bytes[5 * P as usize..6 * P as usize].fill(200);
+        std::fs::write(&apart, bytes).unwrap();
+        let changed = write_disk(&base, &apart, &ID, dir.path(), "disk").unwrap();
+        assert_eq!((changed.data, changed.zeros), (P, 0));
+    }
+
+    #[test]
+    fn a_digest_covers_every_byte_and_the_length() {
+        let mut bytes = vec![0; 2 * DIGESTED + 1];
+        let whole = digest(&bytes).unwrap();
+        assert_ne!(digest(&bytes[1..]).unwrap(), whole);
+        for at in [0, DIGESTED, 2 * DIGESTED] {
+            bytes[at] = 1;
+            assert_ne!(digest(&bytes).unwrap(), whole, "at {at}");
+            bytes[at] = 0;
+        }
+        assert_eq!(digest(&bytes).unwrap(), whole);
     }
 
     /// A piece of the base's disk that arrives after the overlay was written would undo it.
     #[test]
-    fn an_overlay_is_not_put_on_a_disk_that_still_arrives() {
+    fn an_overlay_waits_for_the_pieces_of_a_disk_that_it_writes_into() {
         let dir = btrfs_tempdir();
         let (base, disk) = disks(dir.path());
         let changed = File::options().write(true).open(&disk).unwrap();
-        changed.write_all_at(&[200; P as usize], 0).unwrap();
-        write_disk(&base, &disk, dir.path(), "disk").unwrap();
+        changed.write_all_at(&[200; P as usize], 5 * P).unwrap();
+        write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap();
+        // The overlay's page is in the second of four pieces, which is not there yet.
         let mine = dir.path().join("mine.raw");
         copy(&base, &mine);
-        let table = crate::storage::arrival::table_of(&mine);
-        // One word of header, a piece that is here, and one that is missing.
-        let words = [4u32 << 20, crate::storage::arrival::PRESENT, 0];
-        std::fs::write(&table, words.map(u32::to_ne_bytes).concat()).unwrap();
-        let error = put_disk(&mine, dir.path(), "disk").unwrap_err();
-        assert!(error.to_string().contains("still arriving"), "{error}");
-        assert_eq!(std::fs::read(&mine).unwrap(), std::fs::read(&base).unwrap());
-        std::fs::remove_file(&table).unwrap();
-        put_disk(&mine, dir.path(), "disk").unwrap();
+        let file = File::options().write(true).open(&mine).unwrap();
+        file.write_all_at(&vec![0; 4 * P as usize], 4 * P).unwrap();
+        let words = [4 * P as u32, PRESENT, 0, 0, 0].map(u32::to_ne_bytes);
+        let table = table_of(&mine);
+        std::fs::write(&table, words.concat()).unwrap();
+        let state = |piece: usize| std::fs::read(&table).unwrap()[4 * (piece + 1)];
+        std::thread::scope(|scope| {
+            let put = scope.spawn(|| put_disk(&mine, dir.path(), "disk"));
+            while u32::from(state(1)) != WANTED {
+                assert!(!put.is_finished(), "it did not wait");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut piece = vec![0; 4 * P as usize];
+            File::open(&base)
+                .unwrap()
+                .read_exact_at(&mut piece, 4 * P)
+                .unwrap();
+            file.write_all_at(&piece, 4 * P).unwrap();
+            let table = File::options().write(true).open(&table).unwrap();
+            table.write_all_at(&PRESENT.to_ne_bytes(), 8).unwrap();
+            put.join().unwrap().unwrap();
+        });
+        assert_eq!([state(2), state(3)], [0, 0], "nobody asked for these");
         assert_eq!(std::fs::read(&mine).unwrap(), std::fs::read(&disk).unwrap());
+    }
+
+    /// A pack says which snapshot it was made on, and a chunk that does not come out as it went
+    /// in is an error before anything of it is put anywhere.
+    #[test]
+    fn a_damaged_pack_and_another_base_are_refused() {
+        let dir = btrfs_tempdir();
+        let [base, disk] = ["base", "disk"].map(|name| dir.path().join(name));
+        let was = noise(1, 64);
+        std::fs::write(&base, &was).unwrap();
+        copy(&base, &disk);
+        let changed = File::options().write(true).open(&disk).unwrap();
+        // It packs well only because the base has a page like it.
+        let mut page = was[3 * P as usize..][..P as usize].to_vec();
+        page[100] ^= 9;
+        changed.write_all_at(&page, 3 * P).unwrap();
+        write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap();
+        let overlay = Overlay::open(dir.path(), "disk").unwrap();
+        assert_eq!(overlay.base, ID);
+        let unpack = |overlay: &Overlay, base: &Path| {
+            let got = Mutex::new(Vec::new());
+            let base = File::open(base).unwrap();
+            let done = overlay.unpack(&base, |at, bytes| {
+                got.lock().unwrap().push((at, bytes.to_vec()));
+                Ok(())
+            });
+            done.map(|()| got.into_inner().unwrap())
+        };
+        assert_eq!(unpack(&overlay, &base).unwrap(), [(3 * P, page)]);
+        let other = dir.path().join("other.raw");
+        std::fs::write(&other, vec![1; 64 * P as usize]).unwrap();
+        let refused = unpack(&overlay, &other).unwrap_err().to_string();
+        assert!(
+            refused.contains("the snapshot that it was made on"),
+            "{refused}"
+        );
+        let path = part(dir.path(), "disk", "pack");
+        let pack = std::fs::read(&path).unwrap();
+        assert!(pack.len() < 300, "the pack has {} bytes", pack.len());
+        // The packed bytes, the digest in the table, and the number of chunks.
+        for (at, opens) in [
+            (pack.len() - 1, true),
+            (HEADER + 20, true),
+            (HEADER - 8, false),
+        ] {
+            let mut bad = pack.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            let opened = Overlay::open(dir.path(), "disk");
+            assert_eq!(opened.is_ok(), opens, "byte {at}");
+            if let Ok(overlay) = opened {
+                unpack(&overlay, &base).unwrap_err();
+            }
+        }
+        std::fs::write(&path, &pack[..pack.len() - 1]).unwrap();
+        Overlay::open(dir.path(), "disk").unwrap_err();
+    }
+
+    /// Runs that lie across chunks, and more chunks than one thread takes.
+    #[test]
+    fn many_chunks_unpack_to_what_was_packed() {
+        const PAGES: u64 = 8 * CHUNK / P;
+        let dir = btrfs_tempdir();
+        let [base, disk, mine] = ["base", "disk", "mine"].map(|name| dir.path().join(name));
+        std::fs::write(&base, noise(1, PAGES)).unwrap();
+        copy(&base, &disk);
+        copy(&base, &mine);
+        let changed = noise(2, PAGES);
+        let file = File::options().write(true).open(&disk).unwrap();
+        for page in (0..PAGES).filter(|page| page % 7 != 0) {
+            let bytes = &changed[(page * P) as usize..][..P as usize];
+            file.write_all_at(bytes, page * P).unwrap();
+        }
+        let wrote = write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap();
+        assert!(wrote.data > 6 * CHUNK, "{wrote:?}");
+        put_disk(&mine, dir.path(), "disk").unwrap();
+        assert!(std::fs::read(&mine).unwrap() == std::fs::read(&disk).unwrap());
     }
 
     #[test]
     fn an_overlay_of_another_disk_is_refused() {
         let dir = btrfs_tempdir();
         let (base, disk) = disks(dir.path());
-        write_disk(&base, &disk, dir.path(), "disk").unwrap();
+        write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap();
         File::options()
             .write(true)
             .open(&disk)

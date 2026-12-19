@@ -448,7 +448,7 @@ pub async fn create_podman_snapshot(
         .await
         .context("clearing the VM's diff parent before the snapshot")?;
     let published_memory = match client {
-        Some(client) => Some(
+        Some(client) => {
             crate::commands::common::create_snapshot_core(
                 client,
                 snapshot_config,
@@ -465,8 +465,8 @@ pub async fn create_podman_snapshot(
                 &_vm_lock,
                 None,
             )
-            .await?,
-        ),
+            .await?
+        }
         None => {
             // Cloud Hypervisor: always a full snapshot, and the source resumes.
             let ch_client = crate::hypervisor::cloud_hypervisor::api::ChClient::new(

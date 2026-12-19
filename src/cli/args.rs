@@ -2095,8 +2095,6 @@ pub enum SnapshotCommands {
     Run(Box<SnapshotRunArgs>),
     /// Keep the memory of a snapshot on this host, for `snapshot run --memory-base`
     Hold(SnapshotHoldArgs),
-    /// Write what a snapshot changed in the disks of the snapshot its VM was started from
-    Overlay(SnapshotOverlayArgs),
     /// List running snapshot servers
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
@@ -2217,6 +2215,26 @@ pub struct SnapshotImportArgs {
     /// such a snapshot, and whoever unpacked the archive sends the memory while the VM starts.
     #[arg(long, requires = "input_dir")]
     pub memory_arrives: bool,
+
+    /// Install the overlay in DIR, the files of a snapshot that `snapshot create --overlay` made,
+    /// on the snapshot that --on names. No disk is read or copied: its VMs get that snapshot's
+    /// disks, so it runs only while that one is there. An overlay that was made on
+    /// another snapshot is refused. DIR may have other files too, and is left as it is.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires_all = ["on", "tag"],
+        conflicts_with_all = ["input", "input_socket", "input_dir"]
+    )]
+    pub overlay: Option<std::path::PathBuf>,
+
+    /// The snapshot on this host that the overlay was made on
+    #[arg(long, value_name = "SNAPSHOT", requires = "overlay")]
+    pub on: Option<String>,
+
+    /// The name to install the overlay under
+    #[arg(long, requires = "overlay")]
+    pub tag: Option<String>,
 }
 
 /// Take the memory of a snapshot that was imported with --memory-arrives and keep it until this
@@ -2231,23 +2249,6 @@ pub struct SnapshotHoldArgs {
     /// before. The sender does what it does for `snapshot run --memory-from`.
     #[arg(long, value_name = "SOCK")]
     pub memory_from: std::path::PathBuf,
-}
-
-/// Write how the disks of the snapshot CHANGED differ from those of BASE into a new directory,
-/// for `snapshot run --memory-overlay` on a host that has BASE. CHANGED was made from a VM that
-/// started from BASE, on this host. Only the blocks that the two no longer share are read. One
-/// line of JSON on stdout says how many bytes each disk has there.
-#[derive(Args, Debug)]
-pub struct SnapshotOverlayArgs {
-    /// The snapshot that the other host has
-    pub base: String,
-
-    /// The snapshot that was made from it
-    pub changed: String,
-
-    /// The directory to make
-    #[arg(long, value_name = "DIR")]
-    pub output: std::path::PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -2318,6 +2319,18 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with = "disk_only")]
     pub full: bool,
 
+    /// Save only what the VM changed in the snapshot it was made from, packed against it: its
+    /// memory and its disks. No memory file is written, not even for a moment.
+    ///
+    /// The VM is paused until the pages that it has in memory are compared with that snapshot's
+    /// memory file, and those that differ are packed. The new snapshot's directory has all that
+    /// another host needs which has that snapshot (`snapshot import --overlay`). It is started on
+    /// that snapshot's held memory only (`snapshot run --memory-base`), and nothing can be made
+    /// from it. A VM with a balloon or on huge pages is refused, and so is one whose Firecracker
+    /// does not say `mem-map` in its version. Firecracker VMs only.
+    #[arg(long, conflicts_with_all = ["disk_only", "full", "gpu_warm", "inherit_working_set", "memory_dir", "consume_parent"])]
+    pub overlay: bool,
+
     /// Snapshot a VM that has GPUs attached, with its CUDA processes' GPU memory in the
     /// snapshot (a "warm GPU snapshot").
     ///
@@ -2337,8 +2350,8 @@ pub struct SnapshotCreateArgs {
     /// command returns once that process has exited. A VM put to sleep this way does nothing
     /// after its snapshot, so nothing it does is lost when it is restored. The VM is stopped
     /// also when the snapshot fails, since a failed snapshot can leave it paused. A clone
-    /// refused because its restore is not acknowledged (see `--await-restore`) was not
-    /// touched and is left running. Firecracker VMs only.
+    /// refused because its restore is not acknowledged (see `--await-restore`), or a VM that
+    /// `--overlay` cannot save, was not touched and is left running. Firecracker VMs only.
     #[arg(long, conflicts_with_all = ["disk_only", "gpu_warm"])]
     pub stop: bool,
 
@@ -2565,7 +2578,7 @@ pub struct SnapshotRunArgs {
     /// another user owns the disk, or where the store cannot exchange the two files (btrfs
     /// with the snapshot in a subvolume of its own, where fcvm puts it when it can; overlayfs
     /// has none).
-    #[arg(long, conflicts_with_all = ["pid", "memory_overlay"])]
+    #[arg(long, conflicts_with = "pid")]
     pub take_cached_disk: bool,
 
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
@@ -2665,9 +2678,10 @@ pub struct SnapshotRunArgs {
     pub memory_from: Option<std::path::PathBuf>,
 
     /// Run on memory that `snapshot hold` keeps on this host: FILE is what it printed. The VM
-    /// maps it privately, so VMs share the pages none of them writes. The snapshot was imported
-    /// with --memory-arrives. It is the held one, or one that was made from it and brings an
-    /// overlay. --no-swap would not cover the held memory, which is not this VM's alone.
+    /// maps it privately, so VMs share the pages none of them writes. The snapshot is the held
+    /// one, imported with --memory-arrives, or an overlay on it (`snapshot create --overlay`,
+    /// `snapshot import --overlay`). --no-swap would not cover the held memory, which is not
+    /// this VM's alone.
     #[arg(
         long,
         value_name = "FILE",
@@ -2675,14 +2689,6 @@ pub struct SnapshotRunArgs {
         conflicts_with_all = ["memory_from", "no_swap"]
     )]
     pub memory_base: Option<std::path::PathBuf>,
-
-    /// What the snapshot changed in the held one. For the memory and each disk NAME, DIR has
-    /// NAME.runs, the places of the changed pages, NAME.data, their bytes in the same order, and
-    /// NAME.zero, the pages that are zeros now (`snapshot overlay` writes the disks'). The
-    /// snapshot was imported with the disks of the held one, which must be whole, and with DIR's
-    /// memory.runs. It runs with this overlay only.
-    #[arg(long, value_name = "DIR", requires = "memory_base")]
-    pub memory_overlay: Option<std::path::PathBuf>,
 
     /// Write to the new file FILE which 4 MiB pieces of its disks the VM uses, one line of JSON
     /// for each piece at its first use: the disk as an archive of the snapshot names it, the
@@ -3242,18 +3248,38 @@ mod tests {
         args
     }
 
-    /// The snapshot's own disk is the other snapshot's, and only the VM's copy has the overlay.
+    /// An overlay is a save of its own kind, and an import of its own kind.
     #[test]
-    fn an_overlay_is_not_run_on_the_snapshots_own_disk() {
-        let run = ["fcvm", "snapshot", "run", "--snapshot", "s"];
-        let overlay = ["--memory-base", "/m", "--memory-overlay", "/d"];
-        let args = [&run[..], &overlay].concat();
-        Cli::try_parse_from(&args).unwrap();
-        let refused = Cli::try_parse_from([&args[..], &["--take-cached-disk"]].concat());
-        assert_eq!(
-            refused.unwrap_err().kind(),
-            clap::error::ErrorKind::ArgumentConflict
+    fn overlay_flags_go_with_what_they_need_only() {
+        let accepts =
+            |args: &[&str]| Cli::try_parse_from([&["fcvm", "snapshot"], args].concat()).is_ok();
+        assert!(accepts(&["create", "vm", "--overlay"]));
+        assert!(accepts(&["create", "vm", "--overlay", "--stop"]));
+        for other in [
+            "--disk-only",
+            "--full",
+            "--gpu-warm",
+            "--inherit-working-set",
+        ] {
+            assert!(!accepts(&["create", "vm", "--overlay", other]), "{other}");
+        }
+        assert!(!accepts(&[
+            "create",
+            "vm",
+            "--overlay",
+            "--memory-dir",
+            "/dev/shm"
+        ]));
+        let import = ["import", "--overlay", "/d", "--on", "base", "--tag", "t"];
+        assert!(accepts(&import));
+        assert!(!accepts(&import[..5]), "without a tag");
+        assert!(
+            !accepts(&[&import[..3], &import[5..]].concat()),
+            "without a base"
         );
+        assert!(!accepts(&["import", "--tag", "t"]));
+        assert!(!accepts(&[&import[..], &["--input", "/f"]].concat()));
+        assert!(!accepts(&[&import[..], &["--input-dir", "/f"]].concat()));
     }
 
     /// `--health-check https://...` is refused when the command is parsed: the probe is plain

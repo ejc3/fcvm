@@ -7091,13 +7091,13 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
 ///
 /// The `page_size` field is required — our Firecracker fork always sends it.
 #[derive(Debug, serde::Deserialize)]
-pub(super) struct GuestRegionUffdMapping {
-    pub(super) base_host_virt_addr: u64,
-    pub(super) size: usize,
-    pub(super) offset: u64,
+pub(crate) struct GuestRegionUffdMapping {
+    pub(crate) base_host_virt_addr: u64,
+    pub(crate) size: usize,
+    pub(crate) offset: u64,
     /// Page size for this region (from Firecracker handshake).
     /// Standard: 4096, hugepages: 2097152.
-    pub(super) page_size: usize,
+    pub(crate) page_size: usize,
 }
 
 impl GuestRegionUffdMapping {

@@ -229,10 +229,13 @@ archives = [
 #   6.16 refuses. A load leaves out an MSR that was 0 and that KVM on the host does
 #   not list, and an MSR that KVM refuses is named in the error. An AMD guest boots
 #   without the instructions that Zen 5 added, so its snapshot also starts on Zen 4.
+# - a snapshot create takes mem_map_path in place of mem_file_path: it saves the VM's
+#   state alone and writes where guest memory is in the process, for a caller that
+#   reads the memory itself (`snapshot create --overlay`).
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (106 at this commit, which also reads 6), checked
 # before anything is decoded. A file
@@ -256,8 +259,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/one-9b58cc99-older-kvm"
-commit = "8811d4cc2cea24bdd9956c9338edb3d1105e7008"
+branch = "state-and-memory-map"
+commit = "b79c86e5b3065ff542a94f48702d80178dd6bb5c"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at

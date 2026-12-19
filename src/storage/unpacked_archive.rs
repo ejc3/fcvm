@@ -55,7 +55,7 @@ impl UnpackedArchive {
                 let relative = PathBuf::from(MEMORY_RUNS_FILE);
                 record.name = format!("snapshot/{MEMORY_RUNS_FILE}");
                 let path = dir.join(&record.name);
-                let (runs, _) = MemoryRuns::read_of_snapshot(&path)?;
+                let runs = MemoryRuns::read(&path)?;
                 ensure!(
                     runs.image_len() == record.len,
                     "{} is of a memory image of {} bytes, and the archive's has {}",

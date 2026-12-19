@@ -2019,7 +2019,8 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         let is_fcvm = build.next() == Some("fcvm");
         let (mut drive_overrides, mut numa_window, mut write_set, mut tap_fd, mut block_queues) =
             (false, false, false, false, false);
-        let (mut disk_arrival, mut save_base, mut prefault) = (false, false, false);
+        let (mut disk_arrival, mut save_base, mut prefault, mut mem_map) =
+            (false, false, false, false);
         if is_fcvm {
             for tag in build {
                 match tag {
@@ -2031,6 +2032,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
                     "disk-arrival" => disk_arrival = true,
                     "save-base" => save_base = true,
                     "prefault" => prefault = true,
+                    "mem-map" => mem_map = true,
                     _ => {}
                 }
             }
@@ -2046,6 +2048,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             disk_arrival,
             save_base,
             prefault,
+            mem_map,
         });
     }
 
@@ -2082,6 +2085,8 @@ pub(crate) struct FirecrackerVersion {
     pub save_base: bool,
     /// Whether the machine config takes `prefault_memory` (`prefault` after `+fcvm.`).
     pub prefault: bool,
+    /// Whether a snapshot create takes `mem_map_path` (`mem-map` after `+fcvm.`).
+    pub mem_map: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -5055,7 +5060,7 @@ pub(crate) fn overlay_disks(
     let named = extra.into_iter().map(|path| {
         let stem = path.file_stem().and_then(std::ffi::OsStr::to_str);
         let name = stem
-            .filter(|name| !["disk", crate::uffd::MEMORY_NAME].contains(name))
+            .filter(|name| !["disk", crate::storage::overlay::MEMORY_NAME].contains(name))
             .with_context(|| format!("{} has no name for an overlay", path.display()))?;
         Ok((name.to_string(), path))
     });
@@ -6580,6 +6585,7 @@ pub fn build_snapshot_config(
         original_vsock_vm_id: Some(original_vsock_vm_id),
         source_vsock_socket_path,
         parent_snapshot: None, // Set by create_snapshot_core after determining diff base
+        overlay_of: None,
         // Set by create_podman_snapshot, the only caller whose snapshot holds the
         // content of a cache key. `snapshot create` captures a live VM, not a config.
         content_key: None,
@@ -7027,18 +7033,6 @@ pub async fn acquire_snapshot_dir_lock(
 /// file each time.
 fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
     crate::utils::open_shared_lock_file(lock_path)
-}
-
-/// Take the directory locks of several snapshots shared, to read them together, in the order
-/// of [`acquire_snapshot_create_generation_locks`].
-pub async fn acquire_snapshot_dirs_shared(dirs: &[PathBuf]) -> Result<Vec<std::fs::File>> {
-    let mut dirs: Vec<_> = dirs.iter().collect();
-    dirs.sort();
-    let mut locks = Vec::new();
-    for dir in dirs {
-        locks.push(acquire_snapshot_dir_lock(dir, false).await?);
-    }
-    Ok(locks)
 }
 
 /// Take an flock on `lock_path`, created if missing, waiting for it.
@@ -8907,7 +8901,7 @@ impl PublishedMemoryFile {
 /// before calling this function.
 ///
 /// # Returns
-/// The published memory file on success, for the caller to measure once it has given
+/// The published memory file on success (none for an overlay), for the caller to measure once it has given
 /// back its locks, and Err on failure. A normal source is resumed regardless of
 /// success/failure after a successful pause. A disposable source remains paused on every
 /// post-pause return so it cannot mutate after its prepared startup point.
@@ -8985,6 +8979,10 @@ pub enum ParentMemory<'a> {
     /// `Source`, and give it back to the store behind the save (`storage::consume`). The caller
     /// holds the parent's generation lock exclusively and a `SoleReader` of its memory file.
     Consumed(&'a Path),
+    /// Write no memory file, only what the VM changed in it (`--overlay`,
+    /// `super::snapshot_overlay`). The save leaves the VM's record of what it changed since its
+    /// last snapshot as it is, so its diff parent stays the same.
+    Overlay(&'a Path),
 }
 
 /// The parent's memory file, when the snapshot is a whole new file that Firecracker completes
@@ -9022,7 +9020,7 @@ async fn whole_file_from_parent(
     why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
 ) -> Result<PathBuf, Option<String>> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused => return Err(None),
+        ParentMemory::Unused | ParentMemory::Overlay(_) => return Err(None),
         ParentMemory::DiffBase(dir) => (dir, false),
         ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
     };
@@ -9203,7 +9201,7 @@ pub async fn create_snapshot_core(
     memory_dir: Option<&Path>,
     vm_lock: &std::fs::File,
     lent_guard: Option<super::snapshot_guard::SourceGuard>,
-) -> Result<PublishedMemoryFile> {
+) -> Result<Option<PublishedMemoryFile>> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
     // First, before the permit and before anything is staged: a source an earlier
@@ -9251,7 +9249,9 @@ pub async fn create_snapshot_core(
     let snapshot_dir = snapshot_config
         .memory_path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?;
+        .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?
+        .to_path_buf();
+    let snapshot_dir = snapshot_dir.as_path();
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
     let _create_in_flight = mark_create_in_flight(snapshot_dir);
     // --memory-dir is made ready (created, and checked private and outside the snapshots)
@@ -9366,7 +9366,11 @@ pub async fn create_snapshot_core(
                 .await
                 .context("reading the extents of the parent's memory file")?
             }
-            _ => snapshot_space_required(snapshot_config.metadata.memory_mib, has_base),
+            // An overlay is no longer than a diff.
+            _ => snapshot_space_required(
+                snapshot_config.metadata.memory_mib,
+                has_base || matches!(parent_memory, ParentMemory::Overlay(_)),
+            ),
         };
         if let Some(available_bytes) = snapshot_space_available(space_dir, required_bytes).await {
             if available_bytes < required_bytes {
@@ -9486,7 +9490,26 @@ pub async fn create_snapshot_core(
     let temp_vmstate_path = temp_snapshot_dir.join("vmstate.bin");
     // The reclaim record of a memory file in --memory-dir, discarded just before publication.
     let mut memory_file_owner: Option<(crate::reclaim::Owner, PathBuf)> = None;
-    if !has_base {
+    let mut overlay_save = match parent_memory {
+        ParentMemory::Overlay(base) => {
+            let prepared = super::snapshot_overlay::OverlaySave::prepare(
+                client,
+                base,
+                &snapshot_config,
+                &temp_snapshot_dir,
+            );
+            match prepared.await {
+                Ok(save) => Some(save),
+                Err(error) => {
+                    let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                    return Err(error.context(super::snapshot_overlay::Untouched));
+                }
+            }
+        }
+        _ => None,
+    };
+    let mut overlay_disks = None;
+    if !has_base && overlay_save.is_none() {
         let created = match memory_dir {
             Some(dir) => {
                 // Recorded before it exists: a create killed before it publishes leaves the
@@ -9654,11 +9677,17 @@ pub async fn create_snapshot_core(
             // failpoint: hold between the read of the balloon and the save, where a
             // target set by `fcvm balloon` must not land.
             failpoint::hit_async("snapshot.post_balloon_read_pre_save").await;
+            let map = overlay_save
+                .as_ref()
+                .map(|it| it.map().display().to_string());
             let save = |base: Option<&PathBuf>| {
                 snapshot_client.create_snapshot(SnapshotCreate {
                     snapshot_type: Some(snapshot_type.to_string()),
                     snapshot_path: temp_vmstate_path.display().to_string(),
-                    mem_file_path: temp_memory_path.display().to_string(),
+                    mem_file_path: map
+                        .is_none()
+                        .then(|| temp_memory_path.display().to_string()),
+                    mem_map_path: map.clone(),
                     base_mem_file_path: base.map(|base| base.display().to_string()),
                 })
             };
@@ -9702,6 +9731,14 @@ pub async fn create_snapshot_core(
         }
         Err(error) => Err(error),
     };
+
+    if let (true, Some(save)) = (snapshot_result.is_ok(), overlay_save.take()) {
+        // Now, because the memory is read from the paused VM.
+        snapshot_result = save
+            .memory(&temp_snapshot_dir)
+            .await
+            .map(|disks| overlay_disks = Some(disks));
+    }
 
     // Validate diff snapshot: detect KVM dirty page tracking failure.
     //
@@ -9767,7 +9804,8 @@ pub async fn create_snapshot_core(
                             .create_snapshot(SnapshotCreate {
                                 snapshot_type: Some("Full".to_string()),
                                 snapshot_path: temp_vmstate_path.display().to_string(),
-                                mem_file_path: full_memory_path.display().to_string(),
+                                mem_file_path: Some(full_memory_path.display().to_string()),
+                                mem_map_path: None,
                                 base_mem_file_path: None,
                             })
                             .await
@@ -10065,6 +10103,14 @@ pub async fn create_snapshot_core(
     // Full snapshots: parent = None (self-contained).
     // Diff snapshots: parent = name of snapshot whose memory.bin the diff was written over.
     snapshot_config.parent_snapshot = if use_diff { diff_parent_name } else { None };
+    let is_overlay = overlay_disks.is_some();
+    if let Some(disks) = overlay_disks {
+        let finished = disks.finish(&temp_snapshot_dir, &mut snapshot_config, &extra_files);
+        if let Err(error) = finished.await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
 
     // The reads stop here: publication can remove the parent's generation.
     if let Some(inheritance) = inheritance.take() {
@@ -10094,7 +10140,11 @@ pub async fn create_snapshot_core(
     // stage_ms: the new generation's directory and its memory file, before the pause;
     // publish_ms: the atomic replace, the old generation's removal included
     let tenth = |ms: f64| (ms * 10.0).round() / 10.0;
-    let actual_type = if use_diff { "Diff" } else { "Full" };
+    let actual_type = match (is_overlay, use_diff) {
+        (true, _) => "Overlay",
+        (false, true) => "Diff",
+        (false, false) => "Full",
+    };
     info!(
         snapshot = %snapshot_config.name,
         snapshot_type = actual_type,
@@ -10106,10 +10156,9 @@ pub async fn create_snapshot_core(
 
     // Measured by the caller, after this function gives back the snapshot permit and
     // the caller gives back its locks.
-    Ok(PublishedMemoryFile::open(
-        &snapshot_config.name,
-        &snapshot_dir.join("memory.bin"),
-    ))
+    Ok((!is_overlay).then(|| {
+        PublishedMemoryFile::open(&snapshot_config.name, &snapshot_dir.join("memory.bin"))
+    }))
 }
 
 /// Subdirectory inside a snapshot directory holding Cloud Hypervisor's own snapshot files
@@ -12342,24 +12391,6 @@ mod tests {
             original_vsock.unwrap_or(vm_id)
         )));
         state
-    }
-
-    /// While one of the two is held elsewhere, the other is not kept from a create that wants
-    /// both in the order of their paths.
-    #[tokio::test]
-    async fn two_snapshots_that_are_read_together_are_locked_in_path_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
-        let held = acquire_snapshot_dir_lock(&a, true).await.unwrap();
-        let both = tokio::spawn({
-            let dirs = [b.clone(), a.clone()];
-            async move { acquire_snapshot_dirs_shared(&dirs).await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let other = open_lock_file(&snapshot_sibling(&b, "lock")).unwrap();
-        other.try_lock().expect("b is held while a is waited for");
-        drop((held, other));
-        assert_eq!(both.await.unwrap().unwrap().len(), 2);
     }
 
     #[test]
@@ -17112,6 +17143,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 disk_arrival: build.first() == Some(&"fcvm") && build.contains(&"disk-arrival"),
                 save_base: build.first() == Some(&"fcvm") && build.contains(&"save-base"),
                 prefault: build.first() == Some(&"fcvm") && build.contains(&"prefault"),
+                mem_map: build.first() == Some(&"fcvm") && build.contains(&"mem-map"),
             })
         };
 
@@ -17627,6 +17659,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             disk_arrival: false,
             save_base: false,
             prefault: false,
+            mem_map: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
