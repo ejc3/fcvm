@@ -199,6 +199,7 @@ pub async fn run() -> Result<()> {
 
     // Before the first connection, so that none meets a full table.
     network::widen_connection_table();
+    network::spread_receive_work();
 
     // The kernel's own mode first, so a later restore can ask for it back.
     thp::record_boot_default();
