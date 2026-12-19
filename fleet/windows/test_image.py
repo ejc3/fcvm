@@ -3,9 +3,16 @@
 
     python3 -B fleet/windows/test_image.py
 """
+import hashlib
+import http.server
 import os
+import pathlib
 import re
+import socket
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -92,6 +99,70 @@ class Build(unittest.TestCase):
         self.assertNotIn("umask 022", s)
         self.assertIn('f=$SRC/$2-$3', s)
         self.assertIn('OUT_ROOT=$(realpath -m', s)
+
+
+class Download(unittest.TestCase):
+    """The build's fetch, run against a server that resets connections part of the way through."""
+    DATA = bytes(range(256)) * 4096
+
+    def fetch(self, resets, checksum=None):
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                start = int((self.headers.get("Range") or "bytes=0-")[6:].rstrip("-"))
+                asked.append(start)
+                body = Download.DATA[start:]
+                self.send_response(206 if start else 200)
+                self.send_header("Content-Length", str(len(body)))
+                if start:
+                    self.send_header("Content-Range", f"bytes {start}-{len(Download.DATA) - 1}/{len(Download.DATA)}")
+                self.end_headers()
+                if len(asked) > resets:
+                    self.wfile.write(body)
+                    return
+                self.wfile.write(body[:100000])
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                self.close_connection = True
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        source = read(HERE, "build-image.sh")
+        helpers = "".join(re.search(rf"(?m)^{name}\(\) \{{.*\n", source).group(0) for name in ("say", "die"))
+        function = re.search(r"(?ms)^fetch\(\) \{.*?^\}\n", source).group(0)
+        with tempfile.TemporaryDirectory() as root:
+            script = "set -euo pipefail\nSRC=" + root + "\n" + helpers + function + 'F=$(fetch "$1" "$2" media.iso)\necho "$F"\n'
+            ran = subprocess.run(["bash", "-c", script, "fetch", f"http://127.0.0.1:{server.server_port}/media.iso",
+                                  checksum or hashlib.sha256(self.DATA).hexdigest()],
+                                 env={**{k: v for k, v in os.environ.items() if "proxy" not in k.lower()}, "FETCH_RETRY_SECS": "0"},
+                                 capture_output=True, text=True, timeout=60)
+            path = ran.stdout.strip()
+            data = pathlib.Path(path).read_bytes() if path else None
+            return ran, data, asked, os.listdir(root)
+
+    def test_a_reset_download_goes_on_where_it_stopped(self):
+        ran, data, asked, _ = self.fetch(resets=2)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(data, self.DATA)
+        self.assertEqual(asked, [0, 100000, 200000])
+
+    def test_a_download_that_never_ends_is_not_called_a_checksum_mismatch(self):
+        ran, data, asked, left = self.fetch(resets=99)
+        self.assertEqual((ran.returncode, data, left), (1, None, []))
+        self.assertIn("media.iso: the download failed (curl exit ", ran.stderr)
+        self.assertNotIn("mismatch", ran.stderr)
+        self.assertEqual(len(asked), 5)
+
+    def test_another_file_is_still_refused(self):
+        ran, data, _, left = self.fetch(resets=0, checksum="0" * 64)
+        self.assertEqual((ran.returncode, data, left), (1, None, []))
+        self.assertIn("media.iso: SHA-256 mismatch", ran.stderr)
 
 
 class Quiet(unittest.TestCase):
