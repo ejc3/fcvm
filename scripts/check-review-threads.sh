@@ -705,7 +705,8 @@ TRIGGER_RE='\A[[:space:]]*@(codex[[:space:]]+(security[[:space:]]+)?review|coder
 #     notice between its "rate limited", "skip review" or "review paused" markers, its
 #     payload blockquoted under a "Review limit reached", "Review skipped" or "Reviews
 #     paused" heading, the tips block, the Autofix checkbox block (cr_autopilot, since
-#     2026-10-01), and nothing else (#874, #843, #789, #832, #1036, #1199). The payload is parsed line by line against the shapes CodeRabbit posts
+#     2026-10-01), the "CodeRabbit Verify" billing block (cr_verify, since 2026-12-18), and
+#     nothing else (#874, #843, #789, #832, #1036, #1199, #2716). The payload is parsed line by line against the shapes CodeRabbit posts
 #     (cr_notice_payload_res), not skimmed for a leading ">": accepting any quoted line
 #     made "> P1: this drops the last row" part of the notice, and a notice needs no
 #     disposition. The range
@@ -735,6 +736,7 @@ TRIGGER_RE='\A[[:space:]]*@(codex[[:space:]]+(security[[:space:]]+)?review|coder
 #   cr_tips       <!-- tips_start --> .. <!-- tips_end -->        rendered, shape-checked
 #   cr_autopilot  <!-- autopilot:start --> .. <!-- autopilot:end -->
 #                                                                 rendered, shape-checked
+#   cr_verify     <!-- verify_invitation_start --> .. _end        rendered, shape-checked
 #   codex_about   <details> <summary>ℹ️ About Codex ..</details>  rendered, shape-checked
 #   cr_stack      <!-- review_stack_entry_start --> .. _end       rendered, shape-checked
 #   cr_status     <!-- recent_review_status_start --> .. _end      rendered, shape-checked
@@ -768,7 +770,8 @@ TRIGGER_RE='\A[[:space:]]*@(codex[[:space:]]+(security[[:space:]]+)?review|coder
 # along. An unlisted line costs one disposition; accepting one costs a finding nobody has
 # to answer. On 2026-10-23 CodeRabbit's tips block had gained <dl>/<dd> wrappers and a
 # <strong> summary, and the cr_autopilot shapes (an Autofix or Autopilot checkbox, and a
-# preview line under the older one) were read off the 19 notices from 2026-10-01 on.
+# preview line under the older one) were read off the 19 notices from 2026-10-01 on. The
+# cr_verify shapes were read off the notice on #2716 (2026-12-18).
 #
 # html_comment carries no shapes because it is justified by INVISIBILITY instead, and that
 # justification is checked per occurrence by strip_hidden_comments. "GitHub renders none of
@@ -819,6 +822,14 @@ def codex_about_res:
 def cr_autopilot_res:
   [ "^- \\[ \\] <!-- \\{\"checkboxId\": ?\"[0-9a-f-]+\"\\} --> <strong title=\"Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\">(Autofix|Autopilot)</strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts$"
   , "^> Autopilot is currently an internal CodeRabbit preview\\.$"
+  ];
+# The "CodeRabbit Verify" billing block CodeRabbit appends to its notice from 2026-12-18
+# (#2716). Its marker comments sit inside the region, so they are listed as shapes too.
+def cr_verify_res:
+  [ "^### CodeRabbit Verify$"
+  , "^<!-- verify-organization-approval -->$"
+  , "^<!-- verify-funding-notice:(start|end) -->$"
+  , "^Verify needs a billing update\\. Ask a billing admin to review Agent access\\. \\[Open billing\\]\\(<https://app\\.coderabbit\\.ai/settings/billing\\?orgId=[0-9a-f-]+&orgProvider=github>\\)$"
   ];
 def cr_icon_summary_re($icon; $name):
   "^<summary><strong><picture><source media=\"\\(prefers-color-scheme: dark\\)\" srcset=\"https://storage\\.googleapis\\.com/coderabbit_public_assets/review-comment-icons-v1/\($icon)-dark\\.svg\"><img src=\"https://storage\\.googleapis\\.com/coderabbit_public_assets/review-comment-icons-v1/\($icon)\\.svg\" width=\"16\" height=\"16\" align=\"absmiddle\" alt=\"\"></picture> \($name)</strong></summary>$";
@@ -876,6 +887,8 @@ def accounted_regions:
       re: "<!-- tips_start -->(?<inner>(.|\n)*?)<!-- tips_end -->" }
   , { name: "cr_autopilot", rendered: true, lines: cr_autopilot_res,
       re: "<!-- autopilot:start -->(?<inner>(.|\n)*?)<!-- autopilot:end -->" }
+  , { name: "cr_verify", rendered: true, lines: cr_verify_res,
+      re: "<!-- verify_invitation_start -->(?<inner>(.|\n)*?)<!-- verify_invitation_end -->" }
   , { name: "codex_about", rendered: true, lines: codex_about_res,
       re: "<details> <summary>ℹ️ About Codex in GitHub</summary>(?<inner>(.|\n)*?)</details>" }
   , { name: "cr_stack", rendered: true, lines: cr_stack_res,
@@ -1162,7 +1175,7 @@ def is_cr_summary_notice:
                 | ($q | length) == 2
                   and (($q[0] | split("\n") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0)))
                        | cr_notice_payload_ok)
-                  and ((($p[0] + $q[1]) | strip_accounted(["cr_tips", "cr_autopilot", "html_comment"])) as $rest
+                  and ((($p[0] + $q[1]) | strip_accounted(["cr_tips", "cr_autopilot", "cr_verify", "html_comment"])) as $rest
                        | $rest != null and ($rest | test("[^[:space:]]") | not))));
 def is_cr_notice: is_cr_reply_notice or is_cr_summary_notice;
 # The CodeRabbit summary comment once its review has finished with nothing to report: the

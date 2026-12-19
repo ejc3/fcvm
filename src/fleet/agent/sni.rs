@@ -270,6 +270,8 @@ pub struct Front {
     relayed_to_place: Arc<Counts<(Source, String)>>,
     /// Connections relayed to a renders host's frame socket, from all sources.
     renders_relays: Arc<Semaphore>,
+    /// The secret every PROXY header to the frame socket carries ([`Front::frame_token`]).
+    frame_token: crate::fleet::renders::wire::FrontToken,
 }
 
 impl Front {
@@ -312,6 +314,7 @@ impl Front {
             relayed: Counts::new(),
             relayed_to_place: Counts::new(),
             renders_relays: Arc::new(Semaphore::new(limits.renders_relayed)),
+            frame_token: crate::fleet::renders::wire::FrontToken::random(),
         });
         tokio::spawn(front.clone().accept(listener));
         tracing::info!(listen = %front.listen, public_port, "IPv4 front listening");
@@ -321,6 +324,13 @@ impl Front {
     /// The address it listens on.
     pub fn local_addr(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// The token the frame socket's proxied listener must be given: the front puts it in every
+    /// PROXY header, and the socket refuses a header without it. Any process on this host can
+    /// connect from the host's own address; only the front knows the token.
+    pub fn frame_token(&self) -> crate::fleet::renders::wire::FrontToken {
+        self.frame_token
     }
 
     /// Record that `id`'s listener is on `port`, taking the port from any other id.
@@ -565,7 +575,7 @@ impl Front {
         // The frame socket sees every IPv4 viewer come from this host: it is told the viewer's
         // address in a PROXY protocol v2 header and applies its per-source limits to that.
         let viewer = client.peer_addr()?;
-        let mut first = proxy_header(viewer, local);
+        let mut first = proxy_header(viewer, local, &self.frame_token);
         first.extend_from_slice(&hello);
         drop(hello);
         let deadline = self.limits.renders_write_deadline;
@@ -1073,8 +1083,10 @@ mod tests {
     }
 
     /// A frame socket's listener: like [`holding_place`], after the PROXY header the front
-    /// sends first, whose sources it records.
-    async fn proxied_place() -> (
+    /// sends first, whose sources it records (none for a header without `token`).
+    async fn proxied_place(
+        token: crate::fleet::renders::wire::FrontToken,
+    ) -> (
         u16,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<Mutex<Vec<Option<SocketAddr>>>>,
@@ -1095,10 +1107,11 @@ mod tests {
                     let mut chunk = [0u8; 4096];
                     loop {
                         match parse_proxy(&buf) {
-                            Proxy::Header { len, src }
+                            Proxy::Header { len, src, token: t }
                                 if matches!(parse_hello(&buf[len..]), Hello::Name(_)) =>
                             {
-                                seen.lock().unwrap().push(src);
+                                let carries = t.is_some_and(|t| token.matches(&t));
+                                seen.lock().unwrap().push(src.filter(|_| carries));
                                 break;
                             }
                             Proxy::Header { .. } | Proxy::Need(_) => {}
@@ -1226,7 +1239,7 @@ mod tests {
         let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, None, LIMITS)
             .await
             .unwrap();
-        let (port, accepted, sources) = proxied_place().await;
+        let (port, accepted, sources) = proxied_place(front.frame_token()).await;
         let hello = |ipv4: Option<&str>| AgentMsg::Hello {
             host: "renders-host-1".into(),
             arch: "aarch64".into(),
@@ -1446,7 +1459,7 @@ mod tests {
             .unwrap();
         let (slot_port, _) = holding_place().await;
         front.publish(report("slot-1", Some(slot_port)));
-        let (renders_port, _, _) = proxied_place().await;
+        let (renders_port, _, _) = proxied_place(front.frame_token()).await;
         front.route(RENDERS, renders_port);
         let (relayed, slot) = ask(&front, "127.0.0.1", "slot-1").await;
         assert!(relayed);
@@ -1643,7 +1656,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (port, accepted, _) = proxied_place().await;
+        let (port, accepted, _) = proxied_place(front.frame_token()).await;
         front.route(RENDERS, port);
         let (a, held_a) = ask(&front, "127.0.0.1", RENDERS).await;
         let (b, held_b) = ask(&front, "127.0.0.2", RENDERS).await;

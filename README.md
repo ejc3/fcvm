@@ -261,6 +261,22 @@ This is also the stop→start lifecycle: capture, shut the VM down, start again 
 from the captured disk. The sequence behaves identically to an in-place reboot —
 same guest path (preserve storage, restart container, regenerate identity).
 
+### Giving the Parent's Memory Back (`--consume-parent`)
+
+`snapshot create --full --stop --consume-parent` gives the parent snapshot's memory file
+back to the store while the new one is written, for a store without room for two memory
+files of a large VM. It works only for a VM restored through fcvm's own memory server in
+copy mode:
+
+```bash
+FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy ./fcvm snapshot run --snapshot big --name big1
+./fcvm snapshot create --pid <big1 pid> --tag big2 --full --stop --consume-parent
+```
+
+A clone restored the default way (`snapshot run --snapshot TAG`, whose memory maps the
+snapshot's file) and a clone of a separate `snapshot serve` are refused, with the reason,
+before anything is saved, and the VM is left running.
+
 ### In-Place Reboot
 
 A guest `reboot` does not terminate the VM. The host relaunches the configured hypervisor backend
@@ -599,7 +615,9 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
 | `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that) |
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
-| `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs, `--record-disk-reads <FILE>` lists which parts of its disks the VM uses) |
+| `fcvm snapshot overlay` | Write what a snapshot changed in the disks of the snapshot it was made from, for `snapshot run --memory-overlay` on a host that has that one |
+| `fcvm snapshot hold` | Keep the memory of an imported snapshot on this host, with no VM running, for `snapshot run --memory-base` |
+| `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs, `--memory-base <FILE>` runs on memory that `snapshot hold` keeps, `--record-disk-reads <FILE>` lists which parts of its disks the VM uses) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
 | `fcvm snapshot check` | Say whether this fcvm can restore a snapshot, from its `config.json` alone (`--config <FILE>`, or `-` for stdin), before anything else of it is fetched |
 | `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>`, whose memory can follow later (`--memory-arrives`) |
@@ -764,7 +782,7 @@ calling thread and leaves the process. That is the same under Firecracker's own 
 
 ### A VM's own cgroup
 
-Run as root, `podman run`, `podman prepare`, `snapshot run` and `snapshot serve` move the
+Run as root, `podman run`, `podman prepare`, `snapshot run`, `snapshot serve` and `snapshot hold` move the
 fcvm process into `/sys/fs/cgroup/fcvm.slice/fcvm-<pid>-<starttime>.scope` before they
 start anything. Firecracker, the namespace holder, pasta, the memory server and the FUSE
 servers start inside it, so guest memory and the memory server's page cache are charged to

@@ -2,8 +2,8 @@
 //!
 //! cgroup v2 charges a page to the cgroup of the process that instantiated it, and moving
 //! a process later does not move what it was charged. So the fcvm process enters its scope
-//! first thing in `podman run`, `podman prepare`, `snapshot run` and `snapshot serve`,
-//! before anything is spawned or mapped. The VMM, the holder, pasta, the UFFD server and
+//! first thing in `podman run`, `podman prepare`, `snapshot run`, `snapshot serve` and
+//! `snapshot hold`, before anything is spawned or mapped. The VMM, the holder, pasta, the UFFD server and
 //! the FUSE servers then start inside it, and guest memory and the memory server's page
 //! cache are charged to the scope, not to the session that launched fcvm.
 //!
@@ -771,8 +771,8 @@ pub fn enter(
 }
 
 /// Whether `cmd` runs in a VM scope, and with what `--no-swap`: `podman run`, `podman
-/// prepare`, `snapshot run` and `snapshot serve`, the commands that start a VMM or a memory
-/// server. Other commands stay where they are.
+/// prepare`, `snapshot run`, `snapshot serve` and `snapshot hold`, the commands that start a
+/// VMM or keep a guest's memory. Other commands stay where they are.
 pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
     use crate::cli::{Commands, PodmanCommands, SnapshotCommands, VmCommands};
     match cmd {
@@ -783,7 +783,9 @@ pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
         Commands::Snapshot(args) => match &args.cmd {
             SnapshotCommands::Serve(serve) => Some(serve.no_swap),
             SnapshotCommands::Run(run) => Some(run.no_swap),
+            SnapshotCommands::Hold(_) => Some(false),
             SnapshotCommands::Create(_)
+            | SnapshotCommands::Overlay(_)
             | SnapshotCommands::Ls
             | SnapshotCommands::Export(_)
             | SnapshotCommands::Import(_)
@@ -1856,6 +1858,10 @@ mod tests {
         assert_eq!(
             request(&["snapshot", "run", "--snapshot", "s", "--no-swap"]),
             Some(true)
+        );
+        assert_eq!(
+            request(&["snapshot", "hold", "s", "--memory-from", "/run/a"]),
+            Some(false)
         );
         assert_eq!(request(&["snapshot", "create", "--pid", "1"]), None);
         assert_eq!(request(&["ls"]), None);

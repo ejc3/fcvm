@@ -4,7 +4,8 @@
 //! host's byte order: the piece size in bytes, then one state per piece. Firecracker's block
 //! device waits for the pieces a request touches, so a VM can start on such a disk. The process
 //! that fills it checks each piece before it stores [`PRESENT`]. It never removes the table: by
-//! then the path can be another file's. A table in which every piece is present means nothing.
+//! then the path can be another file's. A table in which every piece is present says that the
+//! file is whole, and since when ([`digest_of_arrived`]).
 //! The table may also be a link to one that lies in memory, where no store waits for the disk.
 //! What fcvm does with the file until then:
 //!
@@ -17,6 +18,7 @@
 //!   may be gone. It is replaced under the lock of its image, and a restore holds that lock from
 //!   its check of the disk until the VMM has it open.
 
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +31,15 @@ pub const PRESENT: u32 = 1;
 pub fn table_of(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".arriving");
+    PathBuf::from(name)
+}
+
+/// The mark beside a disk whose reads are recorded ([`super::disk_reads`]). Its table says
+/// that every piece is missing although the disk has them all, until the guest uses each one,
+/// so what [`ensure_whole`] refuses is a recording, not an arrival.
+pub fn recording_mark_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".recorded");
     PathBuf::from(name)
 }
 
@@ -78,6 +89,14 @@ pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
         return Ok(());
     }
     std::fs::metadata(path).with_context(|| format!("looking for the disk {}", path.display()))?;
+    if std::fs::symlink_metadata(recording_mark_of(path)).is_ok() {
+        anyhow::bail!(
+            "the reads of the disk {} are being recorded (--record-disk-reads), so it counts as \
+             incomplete until the guest has used every piece of it; {act} once the guest has \
+             used every piece of its disks, or use a clone started without --record-disk-reads",
+            path.display()
+        )
+    }
     anyhow::bail!(
         "the disk {} is still arriving from the archive its snapshot came in; {act} once it is \
          whole",
@@ -128,16 +147,62 @@ fn declared_at(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Record the digest that the file at `path` will have when it is whole. Nobody can compute it
-/// before then, and it means nothing afterwards.
-pub fn declare(path: &Path, digest: &str) -> std::io::Result<()> {
-    std::fs::write(declared_at(path), digest)
+/// Record the digest that `file` will have when it is whole. The caller is about to give it the
+/// name `path`, and moves its table there after this. Nobody can compute the digest before then.
+/// The file's inode is recorded too, since the record stays when another file takes the path, and
+/// so is the boot of the host ([`digest_of_arrived`]).
+pub fn declare(path: &Path, digest: &str, file: &File) -> Result<()> {
+    let at = declared_at(path);
+    let inode = file.metadata()?.ino();
+    let boot = crate::runtime_dir::Host::current()?.boot_id;
+    std::fs::write(&at, format!("{digest}\n{inode}\n{boot}\n"))
+        .with_context(|| format!("writing {}", at.display()))
 }
 
 /// The digest that the file at `path`, which is still arriving, will have.
 pub fn declared(path: &Path) -> Result<String> {
     let at = declared_at(path);
-    std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))
+    let text = std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))?;
+    Ok(text.lines().next().unwrap_or_default().to_string())
+}
+
+/// The digest of `file`, open from `path`, when it arrived here piece by piece and nothing has
+/// written to it since: the digest that its archive gave it. Reading a disk of tens of GiB to
+/// learn that again takes half a minute. `None` for every other file, whose bytes have to be
+/// read.
+///
+/// The process that fills a file stores the last piece's state in the table after the file's
+/// last byte, so only a file whose ctime is earlier than its table's mtime is surely unchanged
+/// since. With the same time on both, a write may have come after that store within one tick of
+/// the filesystem's clock. The file's own mtime would not do, because a copy can set that to any
+/// time. The two times do not show a write that comes after the host's clock was set back; nothing
+/// writes to an image disk once it is whole.
+///
+/// It holds until the host starts again. Nothing syncs the file, so after a crash of the host the
+/// table can say that it is whole while the file lacks bytes.
+pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
+    // The table before the record: an import that replaces the file writes its record first.
+    let Ok(table) = std::fs::metadata(table_of(path)) else {
+        return Ok(None);
+    };
+    if is_incomplete(path)? {
+        return Ok(None);
+    }
+    let Ok(text) = std::fs::read_to_string(declared_at(path)) else {
+        return Ok(None);
+    };
+    let found = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    let mut lines = text.lines();
+    let (digest, inode, boot) = (lines.next(), lines.next(), lines.next());
+    let is_the_one = inode == Some(found.ino().to_string().as_str());
+    let is_this_boot =
+        crate::runtime_dir::Host::current().is_ok_and(|host| boot == Some(host.boot_id.as_str()));
+    let is_unchanged = (found.ctime(), found.ctime_nsec()) < (table.mtime(), table.mtime_nsec());
+    Ok(digest
+        .filter(|_| is_the_one && is_this_boot && is_unchanged)
+        .map(str::to_string))
 }
 
 /// Remove the file at `path` if it lacks pieces, and its table. Whether it did. For an image

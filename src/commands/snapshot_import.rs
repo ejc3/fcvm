@@ -1298,8 +1298,7 @@ fn settle_image_disk(
     } else {
         if arrival::is_incomplete(temp.path())? {
             if let Some(sha256) = &described.sha256 {
-                arrival::declare(dest, &format!("sha256:{sha256}"))
-                    .with_context(|| format!("recording the digest of {}", dest.display()))?;
+                arrival::declare(dest, &format!("sha256:{sha256}"), &file)?;
             }
             arriving = arrival::move_table(temp.path(), dest, |from, to| std::fs::rename(from, to))
                 .with_context(|| format!("moving the table of the pieces of {}", dest.display()))?;
@@ -3253,30 +3252,35 @@ mod tests {
         );
     }
 
-    /// A clone that takes the snapshot's disk while it is still arriving locks and writes a
-    /// marker beside it. An extra disk at the marker's name would be truncated by that clone,
-    /// so the name is refused before anything is written.
+    /// A clone that takes one of the snapshot's disks while it is still arriving locks and
+    /// writes a marker beside it. An extra disk at a marker's name would be truncated by that
+    /// clone, so the name is refused before anything is written.
     #[tokio::test]
     async fn a_snapshot_whose_extra_disk_has_the_taken_disk_markers_name_is_refused() {
         let (fake, archive) = exported().await;
-        let marker = crate::storage::disk::taken_marker_of(Path::new(SNAPSHOT_DISK_FILE));
-        let name = marker.to_str().unwrap().to_string();
-        let mut unpacked = Unpacked::of(&archive);
-        unpacked.edit_config(|config| {
-            config.metadata.extra_disks = vec![extra_disk(&name)];
-        });
-        unpacked
-            .files
-            .push((Path::new("disk").join(&name), b"an extra disk".to_vec()));
+        // The root disk's marker, and the marker of another extra disk.
+        for disk in [SNAPSHOT_DISK_FILE, "extra.raw"] {
+            let marker = crate::storage::disk::taken_marker_of(Path::new(disk));
+            let name = marker.to_str().unwrap().to_string();
+            let mut unpacked = Unpacked::of(&archive);
+            unpacked.edit_config(|config| {
+                config.metadata.extra_disks = vec![extra_disk("extra.raw"), extra_disk(&name)];
+            });
+            for file in ["extra.raw", name.as_str()] {
+                unpacked
+                    .files
+                    .push((Path::new("disk").join(file), b"an extra disk".to_vec()));
+            }
 
-        let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
+            let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
 
-        assert!(
-            message.contains(&format!(
-                "the archived snapshot extra disk disk0 is named {name}"
-            )),
-            "{message}"
-        );
+            assert!(
+                message.contains(&format!(
+                    "the archived snapshot extra disk disk0 is named {name}"
+                )),
+                "{message}"
+            );
+        }
     }
 
     /// A fake snapshot with an image disk and a pmem entry, exported, and its directory
@@ -3941,7 +3945,8 @@ mod tests {
             let abandon = || {
                 std::fs::write(&dest, vec![0; bytes.len()]).unwrap();
                 std::fs::write(arrival::table_of(&dest), "the table of another").unwrap();
-                arrival::declare(&dest, "sha256:another").unwrap();
+                let file = File::open(&dest).unwrap();
+                arrival::declare(&dest, "sha256:another", &file).unwrap();
             };
             if !meanwhile {
                 abandon();
@@ -3981,6 +3986,50 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// A disk that arrived has the digest that its archive gave it, so the next import of the
+    /// same snapshot does not read it. Its bytes are other ones here, which shows whether they
+    /// were read. Once something writes to it, they are.
+    #[tokio::test]
+    async fn an_image_disk_that_arrived_is_not_read_by_the_next_import() {
+        let (fake, externals, archive) = exported_with_externals().await;
+        let dest = externals.image_disk.clone();
+        std::fs::remove_file(&dest).unwrap();
+        let import = |name: &'static str| {
+            let unpacked = fake.root.path().join(name);
+            crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+            let table = arrival::table_of(&unpacked.join("external/0"));
+            std::fs::write(table, [4096u32, 0].map(u32::to_ne_bytes).concat()).unwrap();
+            let input = unpacked_input(unpacked, false);
+            let host = host_of(&fake);
+            async move { super::import_snapshot(&host, input).await }
+        };
+        assert!(import("first").await.unwrap().externals[0].installed);
+        // It is filled, and its last piece counts as there after that.
+        let bytes = vec![7; std::fs::metadata(&dest).unwrap().len() as usize];
+        std::fs::write(&dest, bytes).unwrap();
+        let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
+        std::fs::write(arrival::table_of(&dest), whole).unwrap();
+        let now = std::time::SystemTime::now();
+        let set = |path: &Path, mtime| {
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        set(&arrival::table_of(&dest), now + Duration::from_secs(1));
+
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        let again = import("again").await.unwrap();
+        assert!(!again.externals[0].installed);
+
+        set(&arrival::table_of(&dest), now - Duration::from_secs(1));
+        set(&dest, now - Duration::from_secs(2));
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        let refused = format!("{:#}", import("changed").await.unwrap_err());
+        assert!(
+            refused.contains("another build of the image disk"),
+            "{refused}"
+        );
     }
 
     /// The staged disk is private until it is linked, and the larger the disk, the longer

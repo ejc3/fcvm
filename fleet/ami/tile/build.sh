@@ -23,9 +23,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 S=/var/lib/fleet-ami; L=/var/log/fleet-ami; mkdir -p "$S" "$L"
 [ -f "$S/env" ] && . "$S/env"
 exec > >(tee -a "$L/$PHASE.log") 2>&1
+# shellcheck source=../common/steps.sh
+. "$HERE/../common/steps.sh"
+steps_start
+# The line of this script that runs, which names the failed step in the phase's last word
+# (host/build.sh has the reason).
+PHASE_LINE=0
+trap '[ "$LINENO" = 1 ] || PHASE_LINE=$LINENO' DEBUG
 # EXIT, not ERR: an ERR trap does not fire for a failure inside a function under set -e.
 # shellcheck disable=SC2154 # rc is assigned inside the trap string
-trap 'rc=$?; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc)"; touch "$S/$PHASE.failed"; }' EXIT
+trap 'rc=$?; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }; steps_end $rc || true' EXIT
 rm -f "$S/$PHASE.done" "$S/$PHASE.failed"
 echo "== $PHASE start $(date -u +%FT%TZ)"
 export DEBIAN_FRONTEND=noninteractive
@@ -61,6 +68,7 @@ install_units() {
 
 case "$PHASE" in
 prep)
+  step packages
   systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
   $APT update
   $APT install -y build-essential "linux-headers-$(uname -r)" pkg-config podman zstd curl jq nginx python3-boto3
@@ -73,6 +81,7 @@ prep)
   bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"
   update-initramfs -u
   rmmod nouveau 2>/dev/null || true
+  step driver
   d=$(mktemp -d)
   curl -fsSL -o "$d/driver.run" "$DRIVER_URL"
   echo "$DRIVER_SHA256  $d/driver.run" | sha256sum -c -
@@ -83,6 +92,7 @@ prep)
   mapfile -t debs < <(find "$d" -name '*.deb' ! -name '*dbg*' | sort)
   $APT install -y "${debs[@]}"
   rm -rf "$d"
+  step cdi
   modprobe nvidia
   # nvidia-persistenced.service is one of this directory's units (install_units).
   # Seed the current CDI spec: devices by index, and without
@@ -105,16 +115,19 @@ prep)
   # The driver's modules load in sysinit, so nvidia-persistenced (DefaultDependencies=no)
   # initialises the GPU while cloud-init and the network come up.
   printf 'nvidia\nnvidia_uvm\n' > /etc/modules-load.d/nvidia.conf
+  step units
   install_units
   systemctl start nvidia-persistenced.service
   nvidia-smi -L
   ;;
 image)
+  step load
   curl -fsS "$RENDERER_URL" | zstd -d -c > /var/tmp/renderer.oci.tar
   podman load -i /var/tmp/renderer.oci.tar
   rm -f /var/tmp/renderer.oci.tar
   podman tag "$(podman images --format '{{.Id}}' | head -1)" "$IMG" 2>/dev/null || true
   podman image inspect "$IMG" --format '{{.Id}}' | tee "$S/renderer.id"
+  step first-frame
   # One start, renderer only (TLS needs the certificate, which a boot fetches).
   systemctl start fcvm-fleet-renderer.service
   for _ in $(seq 1 300); do
@@ -127,11 +140,13 @@ image)
   systemctl stop fcvm-fleet-renderer.service
   ;;
 units)
+  step units
   # Revise the units of a tile AMI built earlier (build-ami.sh launch with BASE_AMI, then
   # this phase and bake).
   install_units
   ;;
 trace)
+  step trace
   # The page cache of an instance that has served its first frame holds what its boot read
   # from the root volume. A boot that prefetched holds the old list's pieces as well, which
   # would keep every piece on the list whether or not a boot still reads it.
@@ -144,6 +159,7 @@ trace)
   sed -n '1,3p;$p' /etc/fcvm-fleet/prefetch.list | cut -c1-200
   ;;
 bake)
+  step clean
   if [ ! -s /etc/fcvm-fleet/prefetch.list ] && [ "${NO_PREFETCH_LIST:-}" != 1 ]; then
     echo "no /etc/fcvm-fleet/prefetch.list: run the trace phase on a tile launched from this lineage's image, or set NO_PREFETCH_LIST=1 for its first image"
     exit 1

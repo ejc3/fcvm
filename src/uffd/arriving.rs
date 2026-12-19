@@ -54,7 +54,7 @@ const AGAIN: Duration = Duration::from_micros(200);
 
 /// How long the server waits for the sender before it gives the VM up.
 #[derive(Debug, Clone, Copy)]
-struct Limits {
+pub(super) struct Limits {
     /// Without one byte, while pages are missing.
     silence: Duration,
     /// For one page that the VM waits for.
@@ -64,7 +64,7 @@ struct Limits {
     tick: Duration,
 }
 
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     silence: Duration::from_secs(60),
     page: Duration::from_secs(60),
     control: Duration::from_secs(10),
@@ -139,7 +139,7 @@ struct Control {
     queued: Vec<u64>,
 }
 
-struct Memory {
+pub(super) struct Memory {
     uffd: Uffd,
     regions: Vec<GuestRegionUffdMapping>,
     runs: MemoryRuns,
@@ -183,7 +183,7 @@ fn vmm_is_gone(error: &Error) -> bool {
 }
 
 impl Memory {
-    fn new(
+    pub(super) fn new(
         uffd: Uffd,
         regions: Vec<GuestRegionUffdMapping>,
         runs: MemoryRuns,
@@ -796,7 +796,7 @@ impl Drop for SenderSocket {
 }
 
 /// The threads that serve one VM, and what ends them.
-struct Serving {
+pub(super) struct Serving {
     memory: Arc<Memory>,
     socket: SenderSocket,
     failures: mpsc::UnboundedReceiver<anyhow::Error>,
@@ -810,7 +810,7 @@ struct Serving {
 }
 
 impl Serving {
-    fn start(memory: Memory, from: &Path, owners: &Path) -> Result<Self> {
+    pub(super) fn start(memory: Memory, from: &Path, owners: &Path) -> Result<Self> {
         let memory = Arc::new(memory);
         let socket = SenderSocket::listen(from, owners)?;
         let (failed, failures) = mpsc::unbounded_channel();
@@ -876,6 +876,38 @@ impl Serving {
         }
     }
 
+    /// Serve until every page has arrived and the sender was told so, or until `stopped`. Says
+    /// which it was. For memory that no VMM has yet.
+    pub(super) async fn watch_until_done(
+        &mut self,
+        stopped: impl std::future::Future<Output = ()>,
+    ) -> Result<bool> {
+        let memory = Arc::clone(&self.memory);
+        let done = async move {
+            let until = async |flag: &AtomicBool| {
+                while !flag.load(SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            until(&memory.complete).await;
+            // The sender opens its control connection first, so it is there by now, or late.
+            tokio::time::timeout(memory.limits.control, until(&memory.said_done))
+                .await
+                .context("every page is here, and the sender has no control connection")
+        };
+        tokio::pin!(done, stopped);
+        let mut ended = Ok(());
+        self.watch(async {
+            tokio::select! {
+                done = &mut done => ended = done,
+                () = &mut stopped => {}
+            }
+        })
+        .await?;
+        ended?;
+        Ok(self.memory.said_done.load(SeqCst))
+    }
+
     fn connect(&mut self, stream: tokio::net::UnixStream) -> Result<()> {
         self.connections.retain(|(_, thread)| !thread.is_finished());
         ensure!(
@@ -904,7 +936,7 @@ impl Serving {
     }
 
     /// Close every connection and end every thread. The VMM is gone, or its faults wait.
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.memory.stopped.store(true, Relaxed);
         drop(self.stop_faults);
         drop(self.socket);
@@ -1267,6 +1299,30 @@ mod tests {
         .unwrap();
         vm.serving.stop().await;
         assert!(!vm.from.exists(), "the socket was left behind");
+    }
+
+    /// Memory that nobody runs on yet has no VM whose end would show that the sender is wrong.
+    #[tokio::test]
+    async fn a_sender_that_opens_no_control_connection_is_an_error() {
+        let mut vm = Vm::start(Limits {
+            control: Duration::from_millis(200),
+            ..QUICK
+        });
+        let from = vm.from.clone();
+        let sent = std::thread::spawn(move || {
+            let mut data = UnixStream::connect(from).unwrap();
+            data.write_all(b"D").unwrap();
+            for frame in whole() {
+                data.write_all(&frame).unwrap();
+            }
+            data
+        });
+        let came = vm.serving.watch_until_done(std::future::pending());
+        let came = tokio::time::timeout(Duration::from_secs(10), came).await;
+        let said = format!("{:#}", came.expect("it still waits").unwrap_err());
+        assert!(said.contains("no control connection"), "{said}");
+        vm.serving.stop().await;
+        drop(sent.join().unwrap());
     }
 
     /// Once every page has arrived the kernel answers the VM, a page that was given back

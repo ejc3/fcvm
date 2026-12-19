@@ -76,6 +76,13 @@ impl Table {
             .with_context(context)?;
         file.write_all(&PIECE.to_ne_bytes()).with_context(context)?;
         file.set_len(4 * (pieces + 1)).with_context(context)?;
+        // The mark says whose table this is, so that a refusal names the recording and not an
+        // archive. The table, made first, says that the disk is this clone's to record.
+        let mark = super::arrival::recording_mark_of(&disk.path);
+        if let Err(error) = File::create(&mark) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error).with_context(|| format!("making the mark {}", mark.display()));
+        }
         let words = memmap2::MmapRaw::map_raw(&file).with_context(context)?;
         Ok(Self {
             name: disk.name.clone(),
@@ -200,6 +207,48 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "piece {piece}");
             std::thread::sleep(EVERY);
         }
+    }
+
+    /// `snapshot create` of a recorded clone names the recording, not an archive (#2717), and
+    /// a disk arriving from an archive is still named as one.
+    #[test]
+    fn the_refusal_says_which_kind_of_table_the_disk_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recorded, arriving) = (dir.path().join("recorded"), dir.path().join("arriving"));
+        for disk in [&recorded, &arriving] {
+            File::create(disk)
+                .unwrap()
+                .set_len(2 * u64::from(PIECE))
+                .unwrap();
+        }
+        let table = [PIECE, PRESENT, 0].map(u32::to_ne_bytes).concat();
+        std::fs::write(table_of(&arriving), table).unwrap();
+        let reads = DiskReads::start(
+            &dir.path().join("list"),
+            &[RecordedDisk {
+                name: "snapshot/disk/disk.raw".to_string(),
+                path: recorded.clone(),
+            }],
+        )
+        .unwrap();
+        let refusal = |disk: &Path| {
+            crate::storage::arrival::ensure_whole(disk, "snapshot its VM")
+                .unwrap_err()
+                .to_string()
+        };
+        let said = refusal(&recorded);
+        assert!(
+            said.contains("--record-disk-reads")
+                && said.contains("every piece")
+                && !said.contains("archive"),
+            "{said}"
+        );
+        let said = refusal(&arriving);
+        assert!(
+            said.contains("arriving from the archive") && !said.contains("--record-disk-reads"),
+            "{said}"
+        );
+        drop(reads);
     }
 
     /// As Firecracker does it: open the table beside the disk, ask, and wait.

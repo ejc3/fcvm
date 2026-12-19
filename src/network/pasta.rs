@@ -1468,6 +1468,20 @@ impl PastaNetwork {
         Ok(kept.get_or_init(|| answer).clone())
     }
 
+    /// Whether this host reaches IPv6 addresses beyond its own links. A global address says
+    /// so. Without one, the route table does not: a container on slirp4netns and a host
+    /// that was given a prefix and no address both have a link-local address and a default
+    /// route over it, and only the container's leads anywhere. So a name server of the host
+    /// with a global IPv6 address is asked, and its answer is the evidence.
+    fn ipv6_reaches_out(host_ipv6: Option<&str>, name_servers: &[String]) -> bool {
+        host_ipv6.is_some() || {
+            let global = name_servers.iter().filter_map(|server| {
+                Self::first_global_ipv6(server.parse::<std::net::Ipv6Addr>().ok())
+            });
+            super::silent_nameservers::one_answers(global.map(std::net::IpAddr::V6))
+        }
+    }
+
     /// The first global-scope IPv6 address of this network namespace's interfaces that is
     /// not a unique local one (fd00::/8), from one netlink dump of the IPv6 addresses: no
     /// process is started. Only addresses are asked for. A dump of the links as well, which
@@ -1651,9 +1665,11 @@ impl PastaNetwork {
             push("--no-ra");
             push("--no-dhcpv6");
         } else {
-            // No host IPv6: pasta runs IPv6 in local mode, with no outbound address, so
-            // the guest reaches the gateway and nothing beyond it. The gateway is mapped
-            // to the host's ::1 explicitly: local mode maps nothing by itself, and the
+            // No global address on the host, so none is named for pasta to send from.
+            // On a host with an IPv6 route the kernel picks the address, and a guest that
+            // is given a default route (`ipv6_reaches_out`) uses it. Without one pasta runs
+            // IPv6 in local mode and the guest reaches the gateway alone. The gateway is
+            // mapped to the host's ::1 explicitly: local mode maps nothing by itself, and the
             // IPv4 gateway keeps its default mapping to 127.0.0.1. A host service that
             // listens on ::1 alone is then reachable (#1026).
             push("-a");
@@ -2502,14 +2518,20 @@ impl NetworkManager for PastaNetwork {
         let guest_mac = generate_mac();
 
         // The guest always gets IPv6 to its gateway, which pasta maps to the host's ::1.
-        // Beyond the gateway only when the host has a global IPv6 address; without one
-        // pasta runs IPv6 in local mode and the guest gets no default route
-        // (`build_pasta_args`).
+        // Beyond the gateway only when the host itself gets there (`ipv6_reaches_out`);
+        // the guest of a host that does not gets no default route.
         let (guest_ipv6, host_ipv6) = (
             Some(self.guest_ipv6.clone()),
             Some(GUEST_IPV6_GATEWAY.to_string()),
         );
-        let guest_ipv6_local_only = self.host_ipv6().is_none();
+        let found = self.host_ipv6();
+        // Off the runtime's thread: it can wait for a name server's answer.
+        let guest_ipv6_local_only = !tokio::task::spawn_blocking(move || {
+            let servers = super::host_name_servers();
+            Self::ipv6_reaches_out(found.as_deref(), &servers)
+        })
+        .await
+        .context("asking whether the host reaches IPv6 addresses")?;
 
         // Each scheme gets its own proxy; one without a variable uses the other's, as
         // the guest's single URL did before they could differ.
@@ -5324,6 +5346,107 @@ mod tests {
             }
         }
 
+        /// Two hosts have the same link-local address and the same default route over it.
+        /// Behind the first one's route a name server answers, as in a container on
+        /// slirp4netns: its guest gets a default route, without which it reaches no name
+        /// server. Behind the second one's nothing does, as on a host that was given an IPv6
+        /// prefix and no address: its guest gets none, and a connection fails at once.
+        #[test]
+        fn a_link_local_host_reaches_out_only_when_a_server_beyond_the_link_answers() {
+            const PART: &str = "FCVM_TEST_LINK_LOCAL_HOST";
+            const SERVER: &str = "2001:db8::53";
+            match std::env::var(PART).as_deref() {
+                Ok("host") => {
+                    let reaches = PastaNetwork::ipv6_reaches_out(None, &[SERVER.to_string()]);
+                    println!("reaches out: {reaches}");
+                    return;
+                }
+                Ok("server") => {
+                    let socket = std::net::UdpSocket::bind((SERVER, 53)).unwrap();
+                    println!("the server listens");
+                    let mut question = [0; 512];
+                    while let Ok((length, from)) = socket.recv_from(&mut question) {
+                        question[2] |= 0x80;
+                        let _ = socket.send_to(&question[..length], from);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let test = std::env::current_exe().expect("finding this test binary");
+            let test = test.to_str().expect("the test binary's path is UTF-8");
+            let name = std::thread::current().name().expect("test name").to_owned();
+            // This test again, as `part`, inside `namespaces`.
+            let again = |namespaces: &Holder, part: &str| {
+                let mut command = Command::new(&namespaces.enter[0]);
+                command
+                    .args(&namespaces.enter[1..])
+                    .args([test, "--exact", &name, "--nocapture"])
+                    .env(PART, part)
+                    .stdin(Stdio::null());
+                command
+            };
+            for answered in [true, false] {
+                let host = Holder::start(&[]);
+                let beyond = Holder::start(&host.enter);
+                let run = |namespaces: &Holder, script: &str| {
+                    let ran = namespaces.run(&["sh", "-c", script]);
+                    assert!(
+                        ran.status.success(),
+                        "`{script}`: {}",
+                        String::from_utf8_lossy(&ran.stderr)
+                    );
+                };
+                run(
+                    &host,
+                    &format!(
+                        "ip link add up0 type veth peer name down0 netns {} \
+                         && ip -6 addr add fe80::1/64 dev up0 nodad && ip link set up0 up",
+                        beyond.pid
+                    ),
+                );
+                run(
+                    &beyond,
+                    &format!(
+                        "ip -6 addr add fe80::2/64 dev down0 nodad && ip link set down0 up \
+                         && ip link set lo up && ip -6 addr add {SERVER}/128 dev lo nodad"
+                    ),
+                );
+                run(&host, "ip -6 route add default via fe80::2 dev up0");
+                // Each end of a new link drops what it sends until the kernel has marked it
+                // up, which takes up to a second. The question waits for 300 ms only.
+                for (namespaces, link) in [(&host, "up0"), (&beyond, "down0")] {
+                    run(
+                        namespaces,
+                        &format!(
+                            "for i in $(seq 1 500); do ip link show {link} \
+                             | grep -q 'state UP' && exit 0; sleep 0.02; done; exit 1"
+                        ),
+                    );
+                }
+                let _server = answered.then(|| {
+                    let mut server = spawn(again(&beyond, "server").stdout(Stdio::piped()));
+                    let said = std::io::BufReader::new(server.stdout.take().unwrap());
+                    let listens = |line: std::io::Result<String>| {
+                        line.is_ok_and(|line| line.contains("the server listens"))
+                    };
+                    assert!(said.lines().any(listens), "the server did not start");
+                    server
+                });
+                let ran = again(&host, "host")
+                    .output()
+                    .expect("running the host's part");
+                let said = String::from_utf8_lossy(&ran.stdout);
+                assert!(
+                    said.contains(&format!("reaches out: {answered}")),
+                    "with a server that {} the host left with {}, printing {said:?} and {:?}",
+                    if answered { "answers" } else { "is not there" },
+                    ran.status,
+                    String::from_utf8_lossy(&ran.stderr)
+                );
+            }
+        }
+
         /// What the neighbour table holds for `ip`: `None` without an entry,
         /// `Some(None)` for an entry nobody has answered for, and otherwise the
         /// link-layer address that answered.
@@ -5813,13 +5936,8 @@ mod tests {
             );
         }
 
-        /// With `-t none -u none -T none -U none`, an idle pasta must not spawn periodic
-        /// `NS_CALL` children every second (`fwd_scan_ports_timer` -> `fwd_listen_sync`).
-        /// Without `scripts/passt-skip-empty-fwd-sync.patch`, every pooled pasta called
-        /// `clone(CLONE_VFORK)` + `waitid()` every second (26.1 CPU-ms/start at 700/s on
-        /// 192 cores).
-        #[test]
-        fn pasta_with_no_forwarding_rules_spawns_no_periodic_children() {
+        /// The pasta `fcvm setup` built for this tree: the binary a rootless launch runs.
+        fn this_trees_pasta() -> std::path::PathBuf {
             let (config, _, _) =
                 crate::setup::rootfs::load_config(None).expect("loading the fcvm config");
             let tree: toml::Value = toml::from_str(include_str!("../../rootfs-config.toml"))
@@ -5834,13 +5952,212 @@ mod tests {
                 Some((pinned("repo"), pinned("commit"), pinned("archive_sha256"))),
                 "BLOCKED: active fcvm config does not carry this tree's pasta archive pin"
             );
-            let pasta_bin = crate::setup::get_pasta_for_config(config.pasta.as_ref())
-                .expect("resolving the pasta binary");
+            crate::setup::get_pasta_for_config(config.pasta.as_ref())
+                .expect("resolving the pasta binary")
+        }
+
+        /// With `-t none -u none -T none -U none`, an idle pasta must not spawn periodic
+        /// `NS_CALL` children every second (`fwd_scan_ports_timer` -> `fwd_listen_sync`).
+        /// Without `scripts/passt-skip-empty-fwd-sync.patch`, every pooled pasta called
+        /// `clone(CLONE_VFORK)` + `waitid()` every second (26.1 CPU-ms/start at 700/s on
+        /// 192 cores).
+        #[test]
+        fn pasta_with_no_forwarding_rules_spawns_no_periodic_children() {
+            let pasta_bin = this_trees_pasta();
             let clones = count_periodic_pasta_clones(&pasta_bin, Duration::from_millis(2600));
             assert_eq!(
                 clones, 0,
                 "idle pasta with -t none -u none -T none -U none spawned {clones} periodic child(ren)"
             );
+        }
+
+        /// The inode of the TCP socket of this network namespace with local address `addr`.
+        /// `None` when no process holds one: its row is gone, or in TIME_WAIT.
+        fn held_socket(addr: std::net::SocketAddr) -> Option<u64> {
+            let table = std::fs::read_to_string("/proc/net/tcp").expect("reading /proc/net/tcp");
+            table.lines().skip(1).find_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let local = super::super::parse_proc_net_socket(fields[1])?;
+                let inode: u64 = fields[9].parse().expect("an inode number");
+                (local == addr && inode != 0).then_some(inode)
+            })
+        }
+
+        /// pasta went through its whole table of connections after every eight events. With
+        /// thousands of connections that took most of its one thread, and it dropped packets
+        /// (scripts/passt-flow-table-walks.patch). It has to go through the table only for its
+        /// timed tasks, once a second, and to free connections that closed, which must not
+        /// wait for those tasks.
+        ///
+        /// First, one of 50 connections exchanges messages for a few seconds and nothing closes.
+        /// Then 20 connections over the TAP and 20 spliced ones open and close, one at a time,
+        /// each after pasta closed its socket for the one before. With the timed tasks alone
+        /// that takes a second for each. The guest leaves the answer unread, so its kernel
+        /// resets the connection. pasta's socket then stays established until pasta closes it,
+        /// where one that ended with FINs is gone from /proc/net/tcp while pasta still has it.
+        ///
+        /// RED without the condition in flow_defer_handler(): "went through its table 284917
+        /// times for 285014 events in less than 5 s". RED without flow_defer_mark(): "the
+        /// sockets of 20 connections to 10.0.2.2 were freed after 31.0s" (0.5 s with it).
+        #[test]
+        fn pasta_goes_through_its_connections_only_to_free_closed_ones() {
+            use std::io::{Read, Write};
+
+            let pasta_bin = this_trees_pasta();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listening");
+            let port = listener.local_addr().unwrap().port();
+            let (accepted, peers) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Ok((mut stream, peer)) = listener.accept() {
+                    let _ = accepted.send(peer);
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 64];
+                        while let Ok(n @ 1..) = stream.read(&mut buf) {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let namespace = Holder::start(&[]);
+            let dir = tempfile::tempdir().expect("creating tempdir");
+            let pid_file = dir.path().join("pasta.pid");
+            let stderr_path = dir.path().join("pasta.stderr");
+            let network = PastaNetwork::new("walks".into(), "tap0".into(), vec![]);
+            let mut args = network.build_pasta_args(
+                &pid_file,
+                namespace.pid,
+                None,
+                nix::unistd::geteuid().is_root(),
+            );
+            // Splice what the namespace sends to its own loopback address at this port.
+            let from_namespace = args.iter().position(|arg| arg == "-T").expect("-T") + 1;
+            args[from_namespace] = port.to_string().into();
+            // pasta takes this option only after --foreground.
+            assert_eq!(args[0], "--foreground");
+            args.splice(1..1, ["--stats".into(), "1".into()]);
+            let mut command = Command::new(&pasta_bin);
+            command
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&stderr_path).expect("creating pasta's stderr"));
+            let mut pasta = spawn(&mut command);
+            let printed = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !std::fs::metadata(&pid_file).is_ok_and(|file| file.len() > 0) {
+                assert!(
+                    pasta.try_wait().expect("polling pasta").is_none() && Instant::now() < deadline,
+                    "pasta did not start: {}",
+                    printed()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            let mut command = Command::new(&namespace.enter[0]);
+            command
+                .args(&namespace.enter[1..])
+                .args(["bash", "-ec"])
+                .arg(format!(
+                    "ip link set lo up; ip link set {PASTA_DEVICE_NAME} up
+                     ip addr add {GUEST_IP}/24 dev {PASTA_DEVICE_NAME}
+                     for i in {{1..50}}; do exec {{fd}}<>/dev/tcp/{GUEST_GATEWAY}/{port}; done
+                     echo open
+                     until read -r -t 0; do echo x >&$fd; read -r <&$fd; done
+                     read -r
+                     while read -r to; do
+                         exec 9<>/dev/tcp/$to/{port}; echo x >&9
+                         until read -r -t 0 <&9; do :; done
+                         exec 9>&-
+                         echo closed
+                     done"
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut guest = spawn(&mut command);
+            let mut to_guest = guest.stdin.take().expect("guest stdin");
+            let mut from_guest =
+                std::io::BufReader::new(guest.stdout.take().expect("guest stdout"));
+            let mut expect = |word: &str| {
+                let mut line = String::new();
+                from_guest.read_line(&mut line).expect("the guest's output");
+                assert_eq!(line.trim(), word, "pasta printed {}", printed());
+            };
+
+            // The events and the walks through the table so far, as of each line of statistics.
+            // pasta prints one with an event, a second or more after the one before.
+            let statistics = || -> Vec<(u64, u64)> {
+                let printed = printed();
+                assert!(
+                    printed.contains("walks through the flow table"),
+                    "this pasta does not count its walks: {printed}"
+                );
+                // pasta may be in the middle of the last line.
+                let whole = printed.rfind('\n').map_or("", |end| &printed[..end]);
+                whole
+                    .lines()
+                    .filter_map(|line| {
+                        let row: Result<Vec<u64>, _> =
+                            line.split_whitespace().map(str::parse).collect();
+                        let row = row.ok()?;
+                        let (walks, events) = row.split_last()?;
+                        Some((events.iter().sum(), *walks))
+                    })
+                    .collect()
+            };
+            expect("open");
+            let started = Instant::now();
+            let before = statistics().len();
+            let lines = loop {
+                let lines = statistics();
+                if lines.len() >= before + 4 {
+                    break lines;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "pasta printed no statistics: {}",
+                    printed()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let seconds = started.elapsed().as_secs() + 1;
+            to_guest.write_all(b"\n").expect("ending the exchange");
+            let (first, last) = (lines[before], lines[before + 3]);
+            let (events, walks) = (last.0 - first.0, last.1 - first.1);
+            println!("{walks} walks for {events} events in less than {seconds} s, nothing closed");
+            assert!(
+                events > 100 * seconds && walks <= seconds,
+                "with nothing to free, pasta went through its table {walks} times for {events} \
+                 events in less than {seconds} s"
+            );
+
+            for _ in peers.try_iter() {}
+            for to in [GUEST_GATEWAY, "127.0.0.1"] {
+                let started = Instant::now();
+                for _ in 0..20 {
+                    writeln!(to_guest, "{to}").expect("asking for a connection");
+                    let peer = peers
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("a connection from pasta");
+                    expect("closed");
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while let Some(inode) = held_socket(peer) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "pasta kept socket {inode} of a closed connection to {to} for 30 s"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                let took = started.elapsed();
+                println!("20 connections to {to} opened, closed and freed in {took:.1?}");
+                assert!(
+                    took < Duration::from_secs(10),
+                    "the sockets of 20 connections to {to} were freed after {took:.1?}"
+                );
+            }
         }
 
         /// A loopback address and a port on it, TCP and UDP, that only pasta can bind while

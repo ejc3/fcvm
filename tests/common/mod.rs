@@ -3,7 +3,7 @@
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Default test image - use AWS ECR to avoid Docker Hub rate limits
@@ -399,6 +399,9 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
 
 /// One budget for a test's waits, under the test runner's own kill.
 pub mod hang_guard;
+
+/// The list of fcvm commands that a service which bakes VM images runs.
+pub mod image_bake;
 
 /// The guard for a helper process that a test starts for itself (a `sleep`, never fcvm):
 /// `test_child::spawn_sleep`, `test_child::spawn_sleep_std`, and
@@ -2152,12 +2155,15 @@ pub async fn ensure_nested_image() -> anyhow::Result<()> {
 /// same overlay storage. Concurrent builds race on shared layer cleanup, causing
 /// "error unmounting container: directory not empty" on x64.
 pub fn podman_build_lock() -> anyhow::Result<std::fs::File> {
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open("/tmp/fcvm-podman-build.lock")
-        .context("creating build lock file")?;
+    // Not the name it had while its maker's umask set its mode: such files are still on the CI
+    // machines, and only their owner can write to them.
+    podman_build_lock_at(Path::new("/tmp/fcvm-image-build.lock"))
+}
+
+/// Root's tests and another user's take the lock on one CI machine, in either order.
+pub fn podman_build_lock_at(path: &Path) -> anyhow::Result<std::fs::File> {
+    let lock_file =
+        fcvm::utils::open_lock_file_for_all_users(path).context("opening the build lock file")?;
     lock_file.lock().context("acquiring build lock")?;
     Ok(lock_file)
 }

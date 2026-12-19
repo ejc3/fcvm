@@ -36,6 +36,16 @@ ROOT = Path(__file__).resolve().parents[2]
 REMOTE = "/opt/fcvm-image-source"
 GUEST = REMOTE + "/fleet/ami/pipeline_guest.py"
 GUEST_PYTHON = "/opt/fcvm-image-sdk/bin/python"
+# The steps outside a build script's phases that a failure is named by, with the phases: the factory's
+# report takes these words and no others (ejc3/aws fcvm-fleet-ami-pipeline/dispatch.py EXECUTOR_STEPS).
+GUEST_STEPS = {"export-renderer": "export-renderer", "seal": "seal", "verify": "verify", "verify-renders": "verify"}
+# The largest phase log and step times file the builder archives (pipeline_guest.py DIAGNOSTIC_LIMIT,
+# STEPS_LIMIT).
+LOG_LIMIT = 1024**3
+STEPS_LIMIT = 64 * 1024
+# How long archiving one phase's log or step times may take. A hung archive gives up after this, so it
+# cannot spend the build's own time; a successful phase with less time than this left archives nothing.
+ARCHIVE_SECONDS = 300
 
 
 def viewer_summary(failures):
@@ -159,6 +169,20 @@ class Pipeline:
         # validators through the complete invocation, including its response body.
         self.call_lock = threading.Lock()
         self.cancelled = threading.Event()
+        self.steps = {}         # each slot's current step
+        self.report_lock = threading.Lock()
+        self.reported = False   # one failure is reported: the first, which the others follow from
+
+    def report_failure(self, slot):
+        """Name the step a slot failed at, in fixed words, for the factory's failure report. The log
+        text stays private; the failing phase's own line is in its archived log. The other side is
+        stopped before the line is printed, since it may be about to launch, and after this failure
+        is known to be the first, since the stop makes it fail too."""
+        with self.report_lock:
+            first, self.reported = not self.reported, True
+        self.cancelled.set()
+        if first:
+            print(json.dumps({"factoryStepFailed": {"slot": slot, "step": self.steps.get(slot, "launch")}}), flush=True)
 
     def remaining(self, *, cleanup=False):
         require(cleanup or not self.cancelled.is_set(), "a parallel build or validation failed")
@@ -202,18 +226,25 @@ class Pipeline:
                         raise
                     self.sleep(min(0.5, retry_until - self.clock()))
 
-    def wait(self, predicate, *, cleanup=False):
+    def wait(self, predicate, *, cleanup=False, until=None):
         while True:
             self.remaining(cleanup=cleanup)
             value = predicate()
             if value:
                 return value
-            self.sleep(min(10, self.remaining(cleanup=cleanup)))
+            left = self.remaining(cleanup=cleanup)
+            if until is not None:
+                left = min(left, int(until - self.clock()))
+                if left <= 0:
+                    raise TimeoutError("the builder command did not finish within its own limit")
+            self.sleep(min(10, left))
 
-    def shell(self, slot, command, *, json_result=False):
-        """Submit once. An uncertain send never replays a phase or launches a replacement."""
+    def shell(self, slot, command, *, json_result=False, limit=None):
+        """Submit once. An uncertain send never replays a phase or launches a replacement. With a limit, the
+        command runs and is waited for at most that many seconds, not the rest of the build's time."""
         require(slot in self.instances, "the broker has not assigned this slot")
-        seconds = min(9000, self.remaining())
+        seconds = min(9000, self.remaining(), limit or 9000)
+        until = self.clock() + seconds if limit else None
         ssm = self.worker.client("ssm")
         result = ssm.send_command(InstanceIds=[self.instances[slot]],
             DocumentName=self.config["document"], TimeoutSeconds=min(600, seconds),
@@ -233,13 +264,16 @@ class Pipeline:
             require(len(output.encode()) <= 24000, "builder receipt is too large")
             return {"output": output}
 
-        output = self.wait(complete)["output"]
+        output = self.wait(complete, until=until)["output"]
         return json.loads(output) if json_result else None
 
-    def guest(self, slot, action, *arguments):
-        return self.shell(slot, shlex.join([GUEST_PYTHON, GUEST, action, *arguments]), json_result=True)
+    def guest(self, slot, action, *arguments, limit=None):
+        if action in GUEST_STEPS:
+            self.steps[slot] = GUEST_STEPS[action]
+        return self.shell(slot, shlex.join([GUEST_PYTHON, GUEST, action, *arguments]), json_result=True, limit=limit)
 
     def install(self, slot):
+        self.steps[slot] = "install"
         key = self.prefix + "source.tar"
         url = self.worker.client("s3", self.config["asset_region"]).generate_presigned_url("get_object",
             Params={"Bucket": self.config["bucket"], "Key": key}, ExpiresIn=min(3600, self.remaining()))
@@ -289,6 +323,7 @@ class Pipeline:
             + lines + "FLEET_BUILD_ENV\n")
 
     def launch(self, slot):
+        self.steps[slot] = "launch"
         value = self.call("launch", slot)
         instance = value.get("instance_id", "")
         require(re.fullmatch(r"i-[0-9a-f]{17}", instance), "broker returned an invalid instance")
@@ -311,27 +346,46 @@ class Pipeline:
         return len(values) == 1 and values[0].get("PingStatus") == "Online"
 
     def phase(self, slot, kind, phase):
+        self.steps[slot] = phase
         path = f"{REMOTE}/fleet/ami/{kind}/build.sh"
-        # Raw logs stay private. Archive a bounded tail before cleanup deletes the root.
+        # Raw logs stay private: the whole log, and the step times, go to the builder's private prefix
+        # after every phase whose end is known. A builder from a base image keeps that image's step
+        # file, which must not stand for this phase's should the phase end before writing its own.
         try:
-            self.shell(slot, "bash " + shlex.join([path, phase]) + " > /var/log/fleet-image-phase.log 2>&1")
+            # One redirect over both: the log is emptied before anything runs, so a failed removal is this
+            # phase's evidence too, and the previous phase's log can never be archived under this phase.
+            self.shell(slot, "{ rm -f " + shlex.quote(f"/var/lib/fleet-ami/{phase}.steps") + "\n"
+                       + "bash " + shlex.join([path, phase]) + "; } > /var/log/fleet-image-phase.log 2>&1")
         except BuilderCommandFailed:
+            self.archive_phase(slot, kind, phase, failed=True)
+            raise
+        self.archive_phase(slot, kind, phase, failed=False)
+
+    def archive_phase(self, slot, kind, phase, *, failed):
+        """Archive the phase's log and step times; print only their receipts. Observability only: a
+        failed archive is printed as such and never raised, so it neither fails a build nor replaces
+        a failed phase's own error. A failed phase's log receipt is `phaseDiagnostics`, the line the
+        factory's failure report reads (ejc3/aws dispatch.py); a successful one's is `phaseLog`."""
+        for action, row, limit in (("export-diagnostics", "phaseDiagnostics" if failed else "phaseLog", LOG_LIMIT),
+                                   ("export-steps", "phaseSteps", STEPS_LIMIT)):
             try:
-                receipt = self.guest(slot, "export-diagnostics", self.config["bucket"], self.builder_prefixes[slot],
-                                     self.config["asset_region"], kind, phase)
+                # A successful phase leaves the rest of the build its time: no archive without room for it.
+                require(failed or self.remaining() > ARCHIVE_SECONDS, "no time left to archive the phase")
+                receipt = self.guest(slot, action, self.config["bucket"], self.builder_prefixes[slot],
+                                     self.config["asset_region"], kind, phase, limit=ARCHIVE_SECONDS)
                 require(re.fullmatch(r"[0-9a-f]{64}", receipt.get("sha256", ""))
-                        and type(receipt.get("size")) is int and 0 < receipt["size"] <= 1024 * 1024
+                        and type(receipt.get("size")) is int and 0 < receipt["size"] <= limit
                         and isinstance(receipt.get("version_id"), str) and 0 < len(receipt["version_id"]) <= 1024
                         and receipt["version_id"] != "null", "invalid private diagnostics receipt")
-                print(json.dumps({"phaseDiagnostics": {"kind": kind, "phase": phase,
+                print(json.dumps({row: {"kind": kind, "phase": phase,
                     **{key: receipt[key] for key in ("sha256", "size", "version_id")}}}), flush=True)
             except Exception:
-                print(json.dumps({"phaseDiagnostics": {"kind": kind, "phase": phase, "archived": False}}), flush=True)
-            raise
+                print(json.dumps({row: {"kind": kind, "phase": phase, "archived": False}}), flush=True)
 
     def security_update(self, slot):
         # Only disposable factory instances. Upgrade before the NVIDIA module is
         # built, then boot the installed kernel before either image recipe runs.
+        self.steps[slot] = "security-update"
         self.shell(slot, "\n".join([
             "export DEBIAN_FRONTEND=noninteractive",
             "systemctl stop apt-daily.timer apt-daily-upgrade.timer",
@@ -341,6 +395,7 @@ class Pipeline:
         self.reboot(slot)
 
     def reboot(self, slot, *, stop_start=False):
+        self.steps[slot] = "reboot"
         old = self.guest(slot, "boot")["boot_id"]
         if stop_start:
             self.call("stop", slot)
@@ -388,6 +443,7 @@ class Pipeline:
         return "factory/" + self.input_sha + ("/renders/store/" if kind == "renders" else "/store/")
 
     def export_store(self, slot, kind):
+        self.steps[slot] = "export-store"
         exported = self.guest(slot, "export-store", self.config["bucket"], self.builder_prefixes[slot], self.config["asset_region"])
         expected = {f"part-{index:02d}.tar.zst" for index in range(16)} | {"dirs.tar.zst", "parts", "sha256.json"}
         require(set(exported.get("objects", {})) == expected, "factory store export is incomplete")
@@ -459,11 +515,16 @@ class Pipeline:
         return result
 
     def run_renders(self):
-        record, image = self.build_renders()
+        try:
+            record, image = self.build_renders()
+        except BaseException:
+            self.report_failure("renders-build")
+            raise
         self.cleanup()
         try:
             validation = self.verify_renders(record)
         except BaseException:
+            self.report_failure("renders-verify")
             self.cancelled.set()
             self.cleanup()
             raise
@@ -491,16 +552,17 @@ class Pipeline:
         renderer_ready = concurrent.futures.Future()
         first = []   # the first failure; the other side then fails on the cancellation it caused
         lock = threading.Lock()
-        def failed(error):
+        def failed(error, slot):
             with lock:
                 if not first:
                     first.append(error)
-            self.cancelled.set()
+                    # under the lock: the side whose error is raised is the side that is reported
+                    self.report_failure(slot)
         def host():
             try:
                 return self.build_host(renderer_ready)
             except BaseException as error:
-                failed(error)
+                failed(error, "host-build")
                 if not renderer_ready.done():
                     renderer_ready.set_exception(error)
                 raise
@@ -511,7 +573,7 @@ class Pipeline:
                 renderer = renderer_ready.result(timeout=self.remaining())
                 return self.build_tile_finish(renderer)
             except BaseException as error:
-                failed(error)
+                failed(error, "tile-build")
                 raise
         # Daemon threads, not an executor: a side stalled in a call past the deadline must not
         # hold run() from its cleanup, at its end or at the interpreter's exit.
@@ -718,7 +780,7 @@ class Pipeline:
                 try:
                     return self.verify(kind, renderer)
                 except BaseException:
-                    self.cancelled.set()
+                    self.report_failure(kind + "-verify")
                     raise
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 results = {executor.submit(validate, kind): kind for kind in ("host", "tile")}

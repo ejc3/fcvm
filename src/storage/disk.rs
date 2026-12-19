@@ -170,6 +170,23 @@ const BTRFS_DEFRAG_RANGE_NOCOMPRESS: u64 = 8;
 
 /// The extents of `file`, as `FS_IOC_FIEMAP` counts them after a sync.
 pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
+    fiemap_after_sync(file, 0)
+}
+
+/// Write the dirty pages of `file` to its disk with `FS_IOC_FIEMAP`, which waits for them when it
+/// is asked for the extents of the file as they are on disk. It asks for one extent, so the
+/// call takes no longer for a file that has many. A filesystem that has no extents to report,
+/// such as tmpfs or FUSE, refuses with `EOPNOTSUPP`.
+///
+/// It is not for data that has to survive a crash: no filesystem has to commit its metadata
+/// for it.
+pub(crate) fn write_back_dirty_pages(file: &std::fs::File) -> std::io::Result<()> {
+    fiemap_after_sync(file, 1).map(drop)
+}
+
+/// `FS_IOC_FIEMAP` over the whole of `file`, after a sync, with room for `room` extents (0 or 1).
+/// Returns how many it reported, and with no room how many there are.
+fn fiemap_after_sync(file: &std::fs::File, room: u32) -> std::io::Result<u32> {
     use std::os::fd::AsRawFd;
     #[repr(C)]
     struct Fiemap {
@@ -179,19 +196,24 @@ pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
         mapped_extents: u32,
         extent_count: u32,
         reserved: u32,
+        /// A struct fiemap_extent.
+        extent: [u64; 7],
     }
     // _IOWR('f', 11, struct fiemap)
     const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
     const FIEMAP_FLAG_SYNC: u32 = 1;
+    assert!(room <= 1, "there is room for one extent");
     let mut map = Fiemap {
         start: 0,
         length: u64::MAX,
         flags: FIEMAP_FLAG_SYNC,
         mapped_extents: 0,
-        extent_count: 0,
+        extent_count: room,
         reserved: 0,
+        extent: [0; 7],
     };
-    // SAFETY: `map` is a struct fiemap with no extent array, which asks for the count.
+    // SAFETY: `map` is a struct fiemap with an array of at least `extent_count` extents, and
+    // the kernel writes no more of them than that.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut map) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -1513,50 +1535,8 @@ impl DiskManager {
 
         // A copy of a disk that is still arriving would lack what arrives later, so the first
         // clone takes the disk itself, and the snapshot has none for a second one.
-        let taken_marker = taken_marker_of(&self.base_rootfs);
-        if super::arrival::is_incomplete(&self.base_rootfs)? {
-            crate::paths::ensure_dir(&self.vm_dir).context("creating VM directory")?;
-            // The marker is locked from before the disk moves until it has: only one clone
-            // can hold the lock, and the kernel drops it if that clone is killed, so a marker
-            // whose lock is free and whose disk is still here is a dead taker's, not a taker.
-            let mut marker = lock_taken_marker(&taken_marker, &self.base_rootfs)?;
-            if !super::arrival::is_incomplete(&self.base_rootfs)? {
-                // Between our look and our lock the disk was taken (it is gone) or finished
-                // arriving (it is whole, and nobody took it).
-                if !self.base_rootfs.exists() {
-                    anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
-                }
-                let _ = std::fs::remove_file(&taken_marker);
-            } else if !self.base_rootfs.exists() {
-                // A clone killed after it moved the disk and before it moved the table left
-                // the table here, and the marker still names that clone.
-                anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
-            } else {
-                {
-                    use std::io::Write;
-                    marker.set_len(0).ok();
-                    let _ = write!(marker, "{}", disk_path.display());
-                }
-                let taken = super::arrival::take(&self.base_rootfs, &disk_path, |from, to| {
-                    std::fs::rename(from, to)
-                });
-                if let Err(error) = taken {
-                    // A failed first rename took nothing, so the snapshot has no taker.
-                    if self.base_rootfs.exists() {
-                        let _ = std::fs::remove_file(&taken_marker);
-                    }
-                    drop(marker);
-                    return Err(error).with_context(|| {
-                        format!("taking the arriving disk {}", self.base_rootfs.display())
-                    });
-                }
-                info!(disk = %disk_path.display(), "took the snapshot's disk, which is still arriving");
-                return Ok((disk_path, Made::Reflink));
-            }
-        }
-
-        if !self.base_rootfs.exists() && taken_marker.exists() {
-            anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
+        if take_if_arriving(&self.base_rootfs, &disk_path)? {
+            return Ok((disk_path, Made::Reflink));
         }
 
         // A base in a snapshot's disk directory (a btrfs subvolume holding the
@@ -2338,6 +2318,58 @@ pub fn parse_size(s: &str) -> Result<u64> {
         .with_context(|| format!("size overflow: {} * {}", num, multiplier))
 }
 
+/// Take the snapshot's disk at `base` for a clone, to `dest`, if it is still arriving: a copy
+/// would lack what arrives later, so the first clone takes the disk itself, and the snapshot
+/// has none for a second one. Whether it took it. Fails, naming the clone that took it, when
+/// an earlier clone did. The root disk (`create_cow_disk`) and the extra disks of a restore
+/// are taken here.
+pub(crate) fn take_if_arriving(base: &Path, dest: &Path) -> Result<bool> {
+    let taken_marker = taken_marker_of(base);
+    if super::arrival::is_incomplete(base)? {
+        if let Some(dir) = dest.parent() {
+            crate::paths::ensure_dir(dir).context("creating VM directory")?;
+        }
+        // The marker is locked from before the disk moves until it has: only one clone
+        // can hold the lock, and the kernel drops it if that clone is killed, so a marker
+        // whose lock is free and whose disk is still here is a dead taker's, not a taker.
+        let mut marker = lock_taken_marker(&taken_marker, base)?;
+        if !super::arrival::is_incomplete(base)? {
+            // Between our look and our lock the disk was taken (it is gone) or finished
+            // arriving (it is whole, and nobody took it).
+            if !base.exists() {
+                anyhow::bail!(taken_disk_message(base, &taken_marker));
+            }
+            let _ = std::fs::remove_file(&taken_marker);
+        } else if !base.exists() {
+            // A clone killed after it moved the disk and before it moved the table left
+            // the table here, and the marker still names that clone.
+            anyhow::bail!(taken_disk_message(base, &taken_marker));
+        } else {
+            {
+                use std::io::Write;
+                marker.set_len(0).ok();
+                let _ = write!(marker, "{}", dest.display());
+            }
+            let taken = super::arrival::take(base, dest, |from, to| std::fs::rename(from, to));
+            if let Err(error) = taken {
+                // A failed first rename took nothing, so the snapshot has no taker.
+                if base.exists() {
+                    let _ = std::fs::remove_file(&taken_marker);
+                }
+                drop(marker);
+                return Err(error)
+                    .with_context(|| format!("taking the arriving disk {}", base.display()));
+            }
+            info!(disk = %dest.display(), "took the snapshot's disk, which is still arriving");
+            return Ok(true);
+        }
+    }
+    if !base.exists() && taken_marker.exists() {
+        anyhow::bail!(taken_disk_message(base, &taken_marker));
+    }
+    Ok(false)
+}
+
 /// Open `marker` and take its exclusive lock without waiting. A lock held means another clone
 /// is taking the disk now. The file's identity is checked after the lock, since a taker that
 /// failed removes it.
@@ -2381,6 +2413,12 @@ pub(crate) fn taken_marker_of(base: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Whether `path` is where the taken marker of a disk belongs ([`taken_marker_of`]).
+pub(crate) fn is_taken_marker(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "taken")
+}
+
 fn taken_disk_message(base: &Path, marker: &Path) -> String {
     let by = std::fs::read_to_string(marker).unwrap_or_default();
     format!(
@@ -2394,6 +2432,23 @@ fn taken_disk_message(base: &Path, marker: &Path) -> String {
             by.as_str()
         }
     )
+}
+
+/// A temporary directory on the btrfs store, which every host that runs these tests has.
+#[cfg(test)]
+pub(crate) fn btrfs_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
+    assert_eq!(
+        nix::sys::statfs::statfs(dir.path())
+            .unwrap()
+            .filesystem_type(),
+        nix::sys::statfs::BTRFS_SUPER_MAGIC,
+        "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
+    );
+    // The create mark and the reflink slots are per filesystem, which every test here
+    // shares: each test process keeps its own.
+    crate::storage::creates_in_flight::use_private_marks();
+    dir
 }
 
 #[cfg(test)]
@@ -2514,13 +2569,10 @@ mod snapshot_dir_tests {
     #[test]
     fn a_disk_that_finished_arriving_meanwhile_is_not_reported_taken() {
         let source = include_str!("disk.rs");
-        let create = &source[source.find("async fn create_cow_disk(").unwrap()..];
-        let recheck = &create[create.find("Between our look and our lock").unwrap()..];
-        let recheck = &recheck[..recheck.find("} else {").unwrap()];
-        assert!(
-            recheck.contains("if !self.base_rootfs.exists()"),
-            "{recheck}"
-        );
+        let take = &source[source.find("pub(crate) fn take_if_arriving(").unwrap()..];
+        let recheck = &take[take.find("Between our look and our lock").unwrap()..];
+        let recheck = &recheck[..recheck.find("} else ").unwrap()];
+        assert!(recheck.contains("if !base.exists()"), "{recheck}");
         assert!(recheck.contains("remove_file(&taken_marker)"), "{recheck}");
     }
 
@@ -2896,22 +2948,6 @@ mod snapshot_dir_tests {
         // The encoding against a request whose number is known: FICLONE is
         // _IOW(0x94, 9, int).
         assert_eq!(ioc_write(0x94, 9, size_of::<libc::c_int>()), FICLONE);
-    }
-
-    /// A temporary directory on the btrfs store, which every host that runs these tests has.
-    fn btrfs_tempdir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
-        assert_eq!(
-            nix::sys::statfs::statfs(dir.path())
-                .unwrap()
-                .filesystem_type(),
-            nix::sys::statfs::BTRFS_SUPER_MAGIC,
-            "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
-        );
-        // The create mark and the reflink slots are per filesystem, which every test here
-        // shares: each test process keeps its own.
-        crate::storage::creates_in_flight::use_private_marks();
-        dir
     }
 
     /// A rewrite the filesystem stops part way still syncs the file before it reports the

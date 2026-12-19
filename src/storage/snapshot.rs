@@ -849,17 +849,16 @@ pub(crate) async fn check_generation_files(
 }
 
 /// Fail unless every extra disk of `config` is named by one path component, so that joined
-/// to a snapshot's disk directory it cannot name a file outside it, and by a name other than
-/// the root disk's taken marker ([`super::disk::taken_marker_of`]). `what` names the
+/// to a snapshot's disk directory it cannot name a file outside it, and by a name that is not
+/// a disk's taken marker ([`super::disk::is_taken_marker`]). `what` names the
 /// snapshot in the messages.
 pub(crate) fn check_extra_disk_names(config: &SnapshotConfig, what: &str) -> Result<()> {
-    // A clone that takes the disk while it is still arriving locks and rewrites this file.
-    let taken_marker = super::disk::taken_marker_of(Path::new(SNAPSHOT_DISK_FILE));
     for disk in &config.metadata.extra_disks {
+        // A clone that takes a disk while it is still arriving locks and rewrites its marker.
         anyhow::ensure!(
-            Path::new(&disk.filename) != taken_marker,
-            "{what} extra disk {} is named {}, the name of the marker a clone writes when it \
-             takes the snapshot's disk while that disk is still arriving",
+            !super::disk::is_taken_marker(Path::new(&disk.filename)),
+            "{what} extra disk {} is named {}, a name of the marker a clone writes when it \
+             takes one of the snapshot's disks while that disk is still arriving",
             disk.drive_id,
             disk.filename
         );

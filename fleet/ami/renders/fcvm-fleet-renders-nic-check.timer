@@ -1,0 +1,14 @@
+# Runs fcvm-fleet-renders-nic-check.service once a minute: a device reset that restores the
+# driver's interrupt affinity, or anything else that moves the NIC's interrupts or steering off
+# the harness's CPUs after boot, is named in the journal and pinned back within a minute.
+[Unit]
+Description=fcvm fleet: re-check pages mode's NIC interrupts once a minute
+ConditionPathExists=/etc/fcvm-fleet/renders.conf
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

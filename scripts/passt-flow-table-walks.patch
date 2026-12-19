@@ -1,0 +1,422 @@
+From e3c6292bf9e0d9fdb70bfdfaa18c3962c1ff5f16 Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 02:45:39 -0800
+Subject: [PATCH] flow: Walk the flow table only for timed tasks and to free
+ closed flows
+
+flow_defer_handler() goes through the whole flow table, twice, after each
+epoll_wait(), that is, after at most eight events. The time this takes grows
+with the number of flows. If 20,000 connections are opened in 1.5 seconds, perf
+shows us there for 31% of the time at first and 62% later, we don't keep up
+with the tap device, and its queue drops packets.
+
+Most of those walks find nothing to do. Add flow_defer_mark(), which a flow's
+protocol handler calls as it closes the flow, and go through the table only
+if there's such a flow, or if the timed tasks are due, once a second. As
+closing many flows in a row would still cause a walk for every cycle, leave
+at least 10ms between walks, and don't sleep longer than that in epoll_wait()
+while there are flows to free.
+
+Three things can't wait for the next walk:
+
+- if the socket of a new UDP flow might have datagrams for other flows, they
+  have to be flushed before the next epoll cycle. Keep a list of those flows,
+  instead of looking for them in the table
+
+- flow_reset() has to be done before tap_defer_handler() and
+  conf_defer_handler() run
+
+- migrate_handler() must not find closed flows. Don't skip any walk if we have
+  a migration file descriptor
+
+A closed TCP connection now stays in the table for some epoll cycles, with its
+timer possibly armed. Ignore the timer, and don't send keep-alives: without
+ESTABLISHED, tcp_timer_handler() would take it for a pending handshake and
+send another SYN.
+
+Print the number of walks with --stats.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ flow.c       | 89 ++++++++++++++++++++++++++++++++++++++++++++--------
+ flow.h       |  4 +++
+ passt.c      |  7 +++--
+ tcp.c        | 10 +++++-
+ tcp_splice.c |  1 +
+ udp_flow.c   | 46 ++++++++++++++++++++-------
+ udp_flow.h   |  6 ++--
+ 7 files changed, 134 insertions(+), 29 deletions(-)
+
+diff --git a/flow.c b/flow.c
+index 3578f94..214f3f3 100644
+--- a/flow.c
++++ b/flow.c
+@@ -148,6 +148,12 @@ static struct timespec flow_timer_run;
+ /* Set by flow_reset(): the next flow_defer_handler() closes every flow */
+ static bool flow_reset_pending;
+ 
++/* Set by flow_defer_mark(): the table has closed flows we didn't free yet */
++static bool flow_defer_pending;
++
++/* Times flow_defer_handler() went through the table, for --stats */
++unsigned long flow_defer_walks;
++
+ /** flowside_from_af() - Initialise flowside from addresses
+  * @side:	flowside to initialise
+  * @af:		Address family (AF_INET or AF_INET6)
+@@ -934,8 +940,7 @@ static bool flow_reset_one(const struct ctx *c, union flow *flow,
+ 		return true;
+ 	case FLOW_UDP:
+ 		udp_flow_close(c, &flow->udp);
+-		/* Nothing left to flush: the sockets are gone */
+-		flow->udp.flush0 = flow->udp.flush1 = false;
++		/* udp_flow_flush_new() skips it: the sockets are gone */
+ 		return false;
+ 	default:
+ 		return false;
+@@ -943,25 +948,41 @@ static bool flow_reset_one(const struct ctx *c, union flow *flow,
+ }
+ 
+ /**
+- * flow_defer_handler() - Handler for per-flow deferred and timed tasks
++ * flow_defer_mark() - Note that a flow was closed and needs to be freed
++ *
++ * Whatever makes a per-type deferred handler return true, or do anything at
++ * all, needs to call this. Otherwise, the flow stays until the next timed walk.
++ */
++void flow_defer_mark(void)
++{
++	flow_defer_pending = true;
++}
++
++/**
++ * flow_defer_timeout() - Limit epoll_wait() timeout if there are flows to free
++ * @timeout:	Timeout without any flow to free, milliseconds
++ *
++ * Return: timeout for epoll_wait(), milliseconds
++ */
++int flow_defer_timeout(int timeout)
++{
++	return flow_defer_pending ? MIN(timeout, FLOW_DEFER_INTERVAL) : timeout;
++}
++
++/**
++ * flow_defer_walk() - Run deferred tasks for all flows, free the closed ones
+  * @c:		Execution context
++ * @timer:	Run timed tasks, too
+  * @now:	Current timestamp
+  */
+-void flow_defer_handler(const struct ctx *c, const struct timespec *now)
++static void flow_defer_walk(const struct ctx *c, bool timer,
++			    const struct timespec *now)
+ {
+ 	struct flow_free_cluster *free_head = NULL;
+ 	unsigned *last_next = &flow_first_free;
+ 	bool to_free[FLOW_MAX] = { 0 };
+-	bool timer = false;
+ 	union flow *flow;
+ 
+-	if (timespec_diff_ms(now, &flow_timer_run) >= FLOW_TIMER_INTERVAL) {
+-		timer = true;
+-		flow_timer_run = *now;
+-	}
+-
+-	assert(!flow_new_entry); /* Incomplete flow at end of cycle */
+-
+ 	/* Check which flows we might need to close first, but don't free them
+ 	 * yet as it's not safe to do that in the middle of flow_foreach().
+ 	 */
+@@ -991,7 +1012,7 @@ void flow_defer_handler(const struct ctx *c, const struct timespec *now)
+ 				closed = icmp_ping_timer(c, &flow->ping, now);
+ 			break;
+ 		case FLOW_UDP:
+-			closed = udp_flow_defer(c, &flow->udp, now);
++			closed = udp_flow_defer(&flow->udp);
+ 			if (!closed && timer)
+ 				closed = udp_flow_timer(c, &flow->udp, now);
+ 			break;
+@@ -1002,7 +1023,10 @@ void flow_defer_handler(const struct ctx *c, const struct timespec *now)
+ 
+ 		to_free[FLOW_IDX(flow)] = closed;
+ 	}
++	if (flow_reset_pending) /* All closed now: this just empties the list */
++		udp_flow_flush_new(c, now);
+ 	flow_reset_pending = false;
++	flow_defer_pending = false;
+ 
+ 	/* Second step: actually free the flows */
+ 	flow_foreach_slot(flow) {
+@@ -1068,6 +1092,45 @@ void flow_defer_handler(const struct ctx *c, const struct timespec *now)
+ 	*last_next = FLOW_MAX;
+ }
+ 
++/**
++ * flow_defer_handler() - Handler for per-flow deferred and timed tasks
++ * @c:		Execution context
++ * @now:	Current timestamp
++ *
++ * Going through a table with thousands of flows after every epoll cycle takes
++ * most of our time. Do that only if timed tasks are due, or if a flow was
++ * closed, and then at most once every FLOW_DEFER_INTERVAL. These can't wait:
++ *
++ * - datagrams for other flows on the socket of a new UDP flow must be flushed
++ *   before the next epoll cycle, see udp_flow_sock()
++ * - tap_defer_handler() and conf_defer_handler() need flow_reset() to be done
++ * - migrate_handler() must not find closed flows
++ */
++void flow_defer_handler(const struct ctx *c, const struct timespec *now)
++{
++	static struct timespec last_walk;
++	bool timer = false;
++
++	assert(!flow_new_entry); /* Incomplete flow at end of cycle */
++
++	if (!flow_reset_pending)
++		udp_flow_flush_new(c, now);
++
++	if (timespec_diff_ms(now, &flow_timer_run) >= FLOW_TIMER_INTERVAL) {
++		timer = true;
++		flow_timer_run = *now;
++	}
++
++	if (!timer && !flow_reset_pending && c->device_state_fd < 0 &&
++	    (!flow_defer_pending ||
++	     timespec_diff_ms(now, &last_walk) < FLOW_DEFER_INTERVAL))
++		return;
++
++	last_walk = *now;
++	flow_defer_walks++;
++	flow_defer_walk(c, timer, now);
++}
++
+ /**
+  * flow_migrate_source_rollback() - Disable repair mode, return failure
+  * @c:		Execution context
+diff --git a/flow.h b/flow.h
+index 70746d0..aa07c37 100644
+--- a/flow.h
++++ b/flow.h
+@@ -14,6 +14,7 @@
+ #include "util.h"
+ 
+ #define FLOW_TIMER_INTERVAL		1000	/* ms */
++#define FLOW_DEFER_INTERVAL		10	/* ms */
+ 
+ /**
+  * enum flow_state - States of a flow table entry
+@@ -271,7 +272,10 @@ int flow_epoll_set(const struct flow_common *f, int command, uint32_t events,
+ 		   int fd, unsigned int sidei);
+ void flow_epollid_register(int epollid, int epollfd);
+ void flow_reset(void);
++void flow_defer_mark(void);
++int flow_defer_timeout(int timeout);
+ void flow_defer_handler(const struct ctx *c, const struct timespec *now);
++extern unsigned long flow_defer_walks;
+ int flow_migrate_source_early(struct ctx *c, const struct migrate_stage *stage,
+ 			      int fd);
+ int flow_migrate_source_pre(struct ctx *c, const struct migrate_stage *stage,
+diff --git a/passt.c b/passt.c
+index c28b99e..3a75ee4 100644
+--- a/passt.c
++++ b/passt.c
+@@ -215,12 +215,14 @@ static void print_stats(const struct ctx *c, const struct passt_stats *stats,
+ 			}
+ 			FPRINTF(stderr, "%s\n", epoll_type_str[i]);
+ 		}
++		FPRINTF(stderr, "%*s%s\n", EPOLL_NUM_TYPES * (6 + 1), "",
++			"walks through the flow table");
+ 	}
+ 
+ 	FPRINTF(stderr, " ");
+ 	for (i = 1; i < EPOLL_NUM_TYPES; i++)
+ 		FPRINTF(stderr, " %6lu", stats->events[i]);
+-	FPRINTF(stderr, "\n");
++	FPRINTF(stderr, " %6lu\n", flow_defer_walks);
+ 	lines_printed++;
+ }
+ 
+@@ -462,7 +464,8 @@ int main(int argc, char **argv)
+ loop:
+ 	/* NOLINTBEGIN(bugprone-branch-clone): intervals can be the same */
+ 	/* cppcheck-suppress [duplicateValueTernary, unmatchedSuppression] */
+-	nfds = epoll_wait(c->epollfd, events, NUM_EPOLL_EVENTS, TIMER_INTERVAL);
++	nfds = epoll_wait(c->epollfd, events, NUM_EPOLL_EVENTS,
++			  flow_defer_timeout(TIMER_INTERVAL));
+ 	/* NOLINTEND(bugprone-branch-clone) */
+ 	if (nfds == -1 && errno != EINTR)
+ 		die_perror("epoll_wait() failed in main loop");
+diff --git a/tcp.c b/tcp.c
+index 7586817..c2bedca 100644
+--- a/tcp.c
++++ b/tcp.c
+@@ -722,8 +722,10 @@ void conn_event_do(const struct ctx *c, struct tcp_tap_conn *conn,
+ 	if ((event == TAP_FIN_RCVD) && !(conn->events & SOCK_FIN_RCVD)) {
+ 		conn_flag(c, conn, ACTIVE_CLOSE, now);
+ 	} else {
+-		if (event == CLOSED)
++		if (event == CLOSED) {
+ 			flow_hash_remove(c, TAP_SIDX(conn));
++			flow_defer_mark();
++		}
+ 		tcp_epoll_ctl(conn);
+ 	}
+ }
+@@ -2725,6 +2727,9 @@ void tcp_timer_handler(const struct ctx *c, union epoll_ref ref,
+ 	assert(!c->no_tcp);
+ 	assert(conn->f.type == FLOW_TCP);
+ 
++	if (conn->events == CLOSED)	/* Not freed yet */
++		return;
++
+ 	/* We don't reset timers on ~ACK_FROM_TAP_DUE, ~ACK_TO_TAP_DUE. If the
+ 	 * timer is currently armed, this event came from a previous setting,
+ 	 * and we just set the timer to a new point in the future: discard it.
+@@ -3036,6 +3041,9 @@ static void tcp_keepalive(struct ctx *c, const struct timespec *now)
+ 	flow_foreach_of_type(flow, FLOW_TCP) {
+ 		struct tcp_tap_conn *conn = &flow->tcp;
+ 
++		if (conn->events == CLOSED)	/* Not freed yet */
++			continue;
++
+ 		if (conn->tap_inactive) {
+ 			flow_dbg(conn, "No tap activity for least %us, send keepalive",
+ 				 KEEPALIVE_INTERVAL);
+diff --git a/tcp_splice.c b/tcp_splice.c
+index c98f902..6e2fe6e 100644
+--- a/tcp_splice.c
++++ b/tcp_splice.c
+@@ -188,6 +188,7 @@ static void conn_flag_do(struct tcp_splice_conn *conn,
+ 	}
+ 
+ 	if (flag == CLOSING) {
++		flow_defer_mark();
+ 		epoll_del(flow_epollfd(&conn->f), conn->s[0]);
+ 		epoll_del(flow_epollfd(&conn->f), conn->s[1]);
+ 	}
+diff --git a/udp_flow.c b/udp_flow.c
+index 0e78fa6..70b981d 100644
+--- a/udp_flow.c
++++ b/udp_flow.c
+@@ -17,6 +17,9 @@
+ #include "udp_internal.h"
+ #include "epoll_ctl.h"
+ 
++/* New flows with datagrams to flush before the next epoll cycle */
++static struct udp_flow *udp_flows_new;
++
+ /**
+  * udp_at_sidx() - Get UDP specific flow at given sidx
+  * @sidx:    Flow and side to retrieve
+@@ -57,6 +60,7 @@ void udp_flow_close(const struct ctx *c, struct udp_flow *uflow)
+ 	}
+ 
+ 	uflow->closed = true;
++	flow_defer_mark();
+ }
+ 
+ /**
+@@ -176,7 +180,7 @@ static int udp_flow_sock(const struct ctx *c,
+ 	 *
+ 	 * So, we flag that the new socket is in a transient state where it
+ 	 * might have datagrams for a different flow queued.  Before the next
+-	 * epoll cycle, udp_flow_defer() will flush out any such datagrams, and
++	 * epoll cycle, udp_flow_flush_new() will flush any such datagrams, and
+ 	 * thereafter everything on the new socket should be strictly for this
+ 	 * flow.
+ 	 */
+@@ -260,6 +264,11 @@ static flow_sidx_t udp_flow_new(const struct ctx *c, union flow *flow,
+ 
+ 	FLOW_ACTIVATE(uflow);
+ 
++	if (uflow->flush0 || uflow->flush1) {
++		uflow->next_new = udp_flows_new;
++		udp_flows_new = uflow;
++	}
++
+ 	return FLOW_SIDX(uflow, TGTSIDE);
+ 
+ cancel:
+@@ -398,24 +407,39 @@ static void udp_flush_flow(const struct ctx *c,
+ }
+ 
+ /**
+- * udp_flow_defer() - Deferred per-flow handling (clean up aborted flows)
++ * udp_flow_flush_new() - Flush stray datagrams from sockets of new flows
+  * @c:		Execution context
+- * @uflow:	Flow to handle
+  * @now:	Current timestamp
+  *
+- * Return: true if the connection is ready to free, false otherwise
++ * Must run before the next epoll cycle, see udp_flow_sock(). Flushing might
++ * create further flows, which we'll find at the head of the list.
+  */
+-bool udp_flow_defer(const struct ctx *c, struct udp_flow *uflow,
+-		    const struct timespec *now)
++void udp_flow_flush_new(const struct ctx *c, const struct timespec *now)
+ {
+-	if (uflow->flush0) {
+-		udp_flush_flow(c, uflow, INISIDE, now);
++	struct udp_flow *uflow;
++
++	while ((uflow = udp_flows_new)) {
++		udp_flows_new = uflow->next_new;
++		uflow->next_new = NULL;
++
++		if (uflow->flush0 && !uflow->closed)
++			udp_flush_flow(c, uflow, INISIDE, now);
+ 		uflow->flush0 = false;
+-	}
+-	if (uflow->flush1) {
+-		udp_flush_flow(c, uflow, TGTSIDE, now);
++
++		if (uflow->flush1 && !uflow->closed)
++			udp_flush_flow(c, uflow, TGTSIDE, now);
+ 		uflow->flush1 = false;
+ 	}
++}
++
++/**
++ * udp_flow_defer() - Deferred per-flow handling (clean up aborted flows)
++ * @uflow:	Flow to handle
++ *
++ * Return: true if the connection is ready to free, false otherwise
++ */
++bool udp_flow_defer(const struct udp_flow *uflow)
++{
+ 	return uflow->closed;
+ }
+ 
+diff --git a/udp_flow.h b/udp_flow.h
+index 62cc9b3..df7ec88 100644
+--- a/udp_flow.h
++++ b/udp_flow.h
+@@ -23,6 +23,7 @@
+  * @ts:		Activity timestamp
+  * @s:		Socket fd (or -1) for each side of the flow
+  * @activity:	Packets seen from each side of the flow, up to UINT8_MAX
++ * @next_new:	Next flow in the list of new flows to flush, NULL for the last
+  */
+ struct udp_flow {
+ 	/* Must be first element */
+@@ -37,6 +38,7 @@ struct udp_flow {
+ 	time_t ts;
+ 	int s[SIDES];
+ 	uint8_t activity[SIDES];
++	struct udp_flow *next_new;
+ };
+ 
+ struct udp_flow *udp_at_sidx(flow_sidx_t sidx);
+@@ -50,8 +52,8 @@ flow_sidx_t udp_flow_from_tap(const struct ctx *c,
+ 			      in_port_t srcport, in_port_t dstport,
+ 			      const struct timespec *now);
+ void udp_flow_close(const struct ctx *c, struct udp_flow *uflow);
+-bool udp_flow_defer(const struct ctx *c, struct udp_flow *uflow,
+-		    const struct timespec *now);
++void udp_flow_flush_new(const struct ctx *c, const struct timespec *now);
++bool udp_flow_defer(const struct udp_flow *uflow);
+ bool udp_flow_timer(const struct ctx *c, struct udp_flow *uflow,
+ 		    const struct timespec *now);
+ void udp_flow_activity(struct udp_flow *uflow, unsigned int sidei,
+-- 
+2.53.1-Meta
+

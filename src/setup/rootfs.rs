@@ -2200,88 +2200,32 @@ pub async fn ensure_fc_agent_initrd(allow_create: bool) -> Result<PathBuf> {
         "creating fc-agent initrd"
     );
 
-    // Directory for the initrd contents, unique to this builder and removed when
-    // `build_dir` drops.
-    let build_dir =
-        super::StoreTemp::new(&initrd_dir.join(format!(".initrd-build-{}", initrd_sha_short)))?;
-    let temp_dir = build_dir.path();
-    crate::paths::ensure_dir_async(temp_dir).await?;
-    // A killed root run leaves this directory behind; hand it to the invoker so a
-    // rootless operator can remove it.
-    super::give_store_entry_to_invoker(temp_dir);
-
-    // Create directory structure
-    for dir in &["bin", "sbin", "dev", "proc", "sys", "newroot"] {
-        crate::paths::ensure_dir_async(temp_dir.join(dir)).await?;
-    }
-
-    // Find busybox (prefer static version)
-    let busybox_path = find_busybox()?;
-
-    // Copy busybox
-    tokio::fs::copy(&busybox_path, temp_dir.join("bin/busybox")).await?;
-
-    // Make busybox executable
-    build_dir
-        .command("chmod")?
-        .args(["755", temp_dir.join("bin/busybox").to_str().unwrap()])
-        .output()
-        .await?;
-
-    // Write init script
-    tokio::fs::write(temp_dir.join("init"), INITRD_INIT_SCRIPT).await?;
-    build_dir
-        .command("chmod")?
-        .args(["755", temp_dir.join("init").to_str().unwrap()])
-        .output()
-        .await?;
-
-    // Copy fc-agent binary
-    tokio::fs::copy(&fc_agent_path, temp_dir.join("fc-agent")).await?;
-    build_dir
-        .command("chmod")?
-        .args(["755", temp_dir.join("fc-agent").to_str().unwrap()])
-        .output()
-        .await?;
-
-    // Write service files (normal and strace version)
-    tokio::fs::write(temp_dir.join("fc-agent.service"), FC_AGENT_SERVICE).await?;
-    tokio::fs::write(
-        temp_dir.join("fc-agent.service.strace"),
-        FC_AGENT_SERVICE_STRACE,
-    )
-    .await?;
-
-    // Create cpio archive (initrd format)
-    // Use bash with pipefail so cpio errors aren't masked by gzip success (v3)
+    let busybox = std::fs::read(find_busybox()?).context("reading busybox")?;
+    let fc_agent = std::fs::read(&fc_agent_path).context("reading fc-agent")?;
+    use super::cpio::Entry;
+    let archive = super::cpio::newc(&[
+        ("bin", Entry::Dir),
+        ("sbin", Entry::Dir),
+        ("dev", Entry::Dir),
+        ("proc", Entry::Dir),
+        ("sys", Entry::Dir),
+        ("newroot", Entry::Dir),
+        ("bin/busybox", Entry::Program(&busybox)),
+        ("init", Entry::Program(INITRD_INIT_SCRIPT.as_bytes())),
+        ("fc-agent", Entry::Program(&fc_agent)),
+        ("fc-agent.service", Entry::File(FC_AGENT_SERVICE.as_bytes())),
+        (
+            "fc-agent.service.strace",
+            Entry::File(FC_AGENT_SERVICE_STRACE.as_bytes()),
+        ),
+    ]);
     let temp_initrd = super::StoreTemp::new(&initrd_path)?;
-    let output = temp_initrd
-        .command("bash")?
-        .args([
-            "-c",
-            &format!(
-                "set -o pipefail && cd {} && find . | cpio -o -H newc | gzip > {}",
-                temp_dir.display(),
-                temp_initrd.path().display()
-            ),
-        ])
-        .output()
+    tokio::fs::write(temp_initrd.path(), &archive)
         .await
-        .context("creating initrd cpio archive")?;
-
-    if !output.status.success() {
-        // Release lock before bailing
-        let _ = flock.unlock();
-        bail!(
-            "Failed to create initrd: stdout={}, stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+        .context("writing the initrd")?;
 
     // Rename to final path (atomic)
     temp_initrd.publish(&initrd_path, "initrd").await?;
-    drop(build_dir);
 
     info!(
         path = %initrd_path.display(),
@@ -2300,30 +2244,15 @@ pub async fn ensure_fc_agent_initrd(allow_create: bool) -> Result<PathBuf> {
 
 /// Find busybox binary (prefer static version)
 fn find_busybox() -> Result<PathBuf> {
-    // Check for busybox-static first
-    for path in &[
-        "/bin/busybox-static",
-        "/usr/bin/busybox-static",
-        "/bin/busybox",
-        "/usr/bin/busybox",
-    ] {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
+    find_busybox_on(std::env::var_os("PATH").as_deref())
+}
 
-    // Try which
-    if let Ok(output) = std::process::Command::new("which").arg("busybox").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(PathBuf::from(path));
-            }
-        }
-    }
-
-    bail!("busybox not found. Install with: apt-get install busybox-static")
+/// The busybox in the folders of `path`, the static one first.
+fn find_busybox_on(path: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
+    ["busybox-static", "busybox"]
+        .iter()
+        .find_map(|name| which::which_in_global(name, path).ok()?.next())
+        .context("busybox not found. Install with: apt-get install busybox-static")
 }
 
 // ============================================================================
@@ -3587,6 +3516,20 @@ fn layer2_setup_confinement_request() -> crate::confine::Request<'static> {
 
 #[cfg(test)]
 mod tests {
+    /// A container can have busybox on PATH and no `which` program to look it up with.
+    #[test]
+    fn busybox_is_found_on_path_with_nothing_else_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = Some(dir.path().as_os_str());
+        assert!(super::find_busybox_on(path).is_err());
+        for name in ["busybox", "busybox-static"] {
+            let program = dir.path().join(name);
+            std::fs::write(&program, "").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(super::find_busybox_on(path).unwrap(), program);
+        }
+    }
 
     /// Regenerating the config (`make build` runs `fcvm setup --generate-config --force`)
     /// keeps a host's required confinement and otherwise writes the embedded config.
@@ -4508,7 +4451,7 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
+        "8811d4cc2cea24bdd9956c9338edb3d1105e7008",
         // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
@@ -4522,7 +4465,7 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
+        "8811d4cc2cea24bdd9956c9338edb3d1105e7008",
         // gpu.arm64: the [firecracker] chain with the gpu commits on top.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];
@@ -4533,7 +4476,7 @@ branch = "agent/nv2"
     /// asserted and not yet acknowledged at the pause is not pending in the clone (#2173).
     const SAVES_SPI_LINES_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs and nested profiles.
-        "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0",
+        "8811d4cc2cea24bdd9956c9338edb3d1105e7008",
         // gpu.arm64: the same commit cherry-picked onto the gpu chain.
         "2a793a34dddf90a2eb5997b37813582ab7a9e7a8",
     ];

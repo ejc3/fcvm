@@ -183,6 +183,53 @@ fn set_interface_mtu(interface: &str, mtu: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Have every CPU do the network stack's work for the packets eth0 receives.
+///
+/// The network device has one queue, and its interrupt goes to one CPU, which does all of that
+/// work unless the kernel is told to spread it (receive packet steering). With 20,000
+/// connections to a published port in 1.5 s, that CPU was busy to the end of its capacity, the
+/// VMM waited for it with the packets, and the VM's TAP dropped 67,399 of them. Packets of one
+/// connection stay on one CPU, so their order stays too.
+pub fn spread_receive_work() {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    spread_receive_work_in(std::path::Path::new("/sys/class/net/eth0/queues"), cpus);
+}
+
+fn spread_receive_work_in(queues: &std::path::Path, cpus: usize) {
+    if cpus < 2 {
+        return;
+    }
+    let mask = cpu_mask(cpus);
+    let set = || -> std::io::Result<()> {
+        for queue in std::fs::read_dir(queues)? {
+            let queue = queue?;
+            if queue.file_name().as_encoded_bytes().starts_with(b"rx-") {
+                std::fs::write(queue.path().join("rps_cpus"), &mask)?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = set() {
+        eprintln!(
+            "[fc-agent] WARNING: one CPU does the work for all received packets: {}: {error}",
+            queues.display()
+        );
+    }
+}
+
+/// The first `cpus` CPUs as the kernel reads a CPU mask: groups of 32 bits in hexadecimal, the
+/// highest first, with commas between them.
+fn cpu_mask(cpus: usize) -> String {
+    let groups: Vec<String> = (0..cpus.div_ceil(32))
+        .rev()
+        .map(|group| {
+            let bits = (cpus - 32 * group).min(32);
+            format!("{:x}", u32::MAX >> (32 - bits))
+        })
+        .collect();
+    groups.join(",")
+}
+
 /// The connections the guest's netfilter tracks at once, at least.
 const TRACKED_CONNECTIONS: u32 = 65536;
 
@@ -4316,6 +4363,44 @@ mod connection_table_tests {
             assert_eq!(std::fs::read_to_string(&buckets).unwrap(), after.0);
             assert_eq!(std::fs::read_to_string(&max).unwrap(), after.1);
         }
+    }
+}
+
+#[cfg(test)]
+mod receive_work_tests {
+    use super::{cpu_mask, spread_receive_work_in};
+
+    #[test]
+    fn a_cpu_mask_has_groups_of_32_bits() {
+        for (cpus, mask) in [
+            (1, "1"),
+            (2, "3"),
+            (8, "ff"),
+            (32, "ffffffff"),
+            (33, "1,ffffffff"),
+            (96, "ffffffff,ffffffff,ffffffff"),
+        ] {
+            assert_eq!(cpu_mask(cpus), mask);
+        }
+    }
+
+    /// Every receive queue is spread, a transmit queue has no such file, and one CPU has
+    /// nobody to share with.
+    #[test]
+    fn every_receive_queue_is_spread_over_the_cpus() {
+        let dir = tempfile::tempdir().unwrap();
+        for queue in ["rx-0", "rx-1", "tx-0"] {
+            std::fs::create_dir(dir.path().join(queue)).unwrap();
+        }
+        let mask = |queue: &str| std::fs::read_to_string(dir.path().join(queue).join("rps_cpus"));
+        spread_receive_work_in(dir.path(), 1);
+        assert!(mask("rx-0").is_err());
+        spread_receive_work_in(dir.path(), 8);
+        assert_eq!(
+            (mask("rx-0").unwrap(), mask("rx-1").unwrap()),
+            ("ff".into(), "ff".into())
+        );
+        assert!(mask("tx-0").is_err());
     }
 }
 

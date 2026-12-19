@@ -190,3 +190,37 @@ jobs:
           # release, which would start with that generation's spent two hours.
           SINCE: ${{ inputs.generation == needs.status.outputs.generation && inputs.since || '' }}
         run: python3 -B fleet/ami/release_gate.py again --generation "$GENERATION" --since "$SINCE"
+
+  # A failed image build left no public trace: the previous image stays live and the gate has nothing
+  # to do. This says how old the newest request is and what became of it (fleet/ami/request.py state),
+  # and opens or comments on one issue when a build failed.
+  image-request:
+    name: Newest image request
+    if: >-
+      github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    # The environment whose role may ask the factory (fleet-ami-pipeline.yml requests with it).
+    environment: fleet-ami-publish
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # the request workflow's runs and their logs, which name each request
+      actions: read
+      id-token: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: fleet/ami/request.py
+          sparse-checkout-cone-mode: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-1
+          mask-aws-account-id: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AMI_PIPELINE_DISPATCH: ${{ secrets.AMI_PIPELINE_DISPATCH }}
+        run: python3 -B fleet/ami/request.py --state

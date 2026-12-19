@@ -28,6 +28,9 @@ install -d -o root -g "$U" -m 0710 "$L"
 # shellcheck source=renders.conf
 . "$HERE/renders.conf"
 exec > >(tee -a "$L/$PHASE.log") 2>&1
+# shellcheck source=../common/steps.sh
+. "$HERE/../common/steps.sh"
+steps_start
 # Kitesurf's build runs as a transient systemd unit of a fixed name (bg_start), beside fcvm's own
 # build: stopping it stops its whole cgroup (sudo, pnpm, Bazel's server), and every way out of a
 # phase stops it, so a failed phase leaves nothing writing to the store while it is retried.
@@ -51,8 +54,12 @@ bg_wait() {
     tail -n 40 "$2"; echo "$1 failed"; return 1
   fi
 }
+# The line of this script that runs, which names the failed step in the phase's last word
+# (host/build.sh has the reason).
+PHASE_LINE=0
+trap '[ "$LINENO" = 1 ] || PHASE_LINE=$LINENO' DEBUG
 # shellcheck disable=SC2154 # rc is assigned inside the trap string
-trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc)"; touch "$S/$PHASE.failed"; }' EXIT
+trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }; steps_end $rc || true' EXIT
 bg_stop
 rm -f "$S/$PHASE.done" "$S/$PHASE.failed"
 echo "== $PHASE start $(date -u +%FT%TZ)"
@@ -91,6 +98,7 @@ as_user() {
 
 case "$PHASE" in
 prep)
+  step packages
   bash "$HERE/../common/install-ip-options.sh"
   # The image's kernel must not move under the store: no unattended upgrades.
   systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
@@ -98,6 +106,7 @@ prep)
   $APT install -y build-essential git jq qemu-utils busybox-static pkg-config libssl-dev clang make \
     podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs bc bison flex libelf-dev libseccomp-dev \
     curl zstd xz-utils python3 python3-boto3 rsync sysstat iproute2 util-linux
+  step settings
   # The agent's unit names the user by uid (its runtime directory) and runs as it.
   [ "$(id -u "$U")" = "$RENDERS_UID" ] || { echo "$U's uid is $(id -u "$U"), not $RENDERS_UID (renders.conf)"; exit 1; }
   usermod -aG kvm "$U"
@@ -138,17 +147,20 @@ X
   echo ena > /etc/modules-load.d/fcvm-fleet-nic.conf
   install -d /etc/systemd/system/cloud-init-local.service.d
   printf '[Unit]\nAfter=systemd-modules-load.service\n' > /etc/systemd/system/cloud-init-local.service.d/10-fcvm-fleet-nic.conf
+  step units
   install -d /usr/local/lib/fcvm-fleet /var/lib/fcvm-fleet /etc/fcvm-fleet
   install -m 0644 "$HERE/renders.conf" /etc/fcvm-fleet/renders.conf
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
     "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
-    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-nic.service" "$HERE/fcvm-fleet-renders-nic-check.service" \
+    "$HERE/fcvm-fleet-renders-nic-check.timer" /etc/systemd/system/
   systemctl daemon-reload
   # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
   # agent.env.
   systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service \
-    fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
+    fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service \
+    fcvm-fleet-renders-nic-check.timer
   # reenable: the store wants the agent, and a builder from a base image still holds the
   # multi-user.target symlink an older image enabled.
   systemctl reenable fcvm-fleet-renders-agent.service
@@ -173,12 +185,14 @@ X
   # fcvm's host kernel ([kernel_profiles.nested.arm64.host_kernel]), installed as GRUB's default,
   # booted with renders.conf's RENDERS_BOOT_PARAMS, the recorded campaign's line, in place of the
   # host kernel's own boot_args. Built on the instance store, booted by the reboot after prep.
+  step checkout
   $APT install -y libdw-dev debhelper kmod cpio patch
   store_settled
   [ -x "$UH/.cargo/bin/cargo" ] || as_user 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
   [ -d "$SRC/.git" ] || as_user "git clone -q https://github.com/ejc3/fcvm.git $SRC"
   as_user "cd $SRC && git fetch -q origin && git checkout -q -f --detach $FCVM_COMMIT && git clean -q -fd && git log --oneline -1"
   as_user "cd $SRC && make setup-btrfs"
+  step host-kernel
   as_user "cd $SRC && make install-host-kernel"
   printf '# fcvm renders host: the recorded campaign'"'"'s boot line (renders.conf)\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' \
     "$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg
@@ -190,6 +204,7 @@ X
   echo "next boot: $release"
   ;;
 build)
+  step store
   # prep installed fcvm's host kernel with the reference's boot line; on anything else the build
   # stops here, before it makes the snapshot the image carries.
   python3 "$HERE/host-check.py" boot
@@ -199,6 +214,7 @@ build)
   # A builder from a base image carries that image's packed store on its root; the boot restore
   # has unpacked it and bake rewrites it.
   if [ -d /var/lib/fcvm-fleet/store ]; then find /var/lib/fcvm-fleet/store -maxdepth 1 -name '*.tar.zst' -delete; fi
+  step checkout
   [ -x "$UH/.cargo/bin/cargo" ] || as_user 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
   [ -d "$SRC/.git" ] || as_user "git clone -q https://github.com/ejc3/fcvm.git $SRC"
   as_user "cd $SRC && git fetch -q origin && git checkout -q -f --detach $FCVM_COMMIT && git clean -q -fd && git log --oneline -1"
@@ -211,18 +227,24 @@ build)
   install -d -o "$U" -g "$U" /mnt/fcvm-btrfs/kitesurf
   bg_start fleet-ami-kitesurf "$L/kitesurf.log" -- sudo -u "$U" -H env PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     bash "$HERE/kitesurf-dist.sh" "$SRC" "$RENDERS_KITESURF" "$RENDERS_DIST" "$RENDERS_KITESURF_REV"
+  step compile
   as_user "cd $SRC && make build"
+  step setup-default
   as_user "cd $SRC && make setup-default"
+  step bench-image
   # The module's snapshot is made from this image (`fcvm podman prepare` of localhost/chromium-bench-req).
   as_user "cd $SRC && make bench-chromium-request-build"
   # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
   # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
   bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
+  step kitesurf
   bg_wait fleet-ami-kitesurf "$L/kitesurf.log"
+  step agent-env
   # What the build made (renders-build.json), then the agent's environment from it and renders.conf.
   python3 "$HERE/host-check.py" record
   python3 "$HERE/host-check.py" agent-env > /etc/fcvm-fleet/renders.env
   cat /etc/fcvm-fleet/renders.env
+  step agent-check
   # The agent check's running case (make test-fleet-renders-agent): the agent with --renders, a
   # hello, renders on both sides, an overlay and a stop with nothing left. Its module makes the
   # snapshot the image carries, as a host's first module would. The validation runs every case.
@@ -232,6 +254,7 @@ build)
   python3 "$HERE/host-check.py" host
   ;;
 bake)
+  step units
   bash "$HERE/../common/install-ip-options.sh"
   systemctl stop fcvm-renders.service 2>/dev/null || true
   pkill -TERM -x fcvm || true; sleep 2
@@ -239,10 +262,12 @@ bake)
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
     "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
-    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-nic.service" "$HERE/fcvm-fleet-renders-nic-check.service" \
+    "$HERE/fcvm-fleet-renders-nic-check.timer" /etc/systemd/system/
   systemctl daemon-reload
   [ -s /etc/fcvm-fleet/renders.env ] || { echo "no /etc/fcvm-fleet/renders.env: run the build phase"; exit 1; }
   [ -s /etc/fcvm-fleet/renders-build.json ] || { echo "no /etc/fcvm-fleet/renders-build.json: run the build phase"; exit 1; }
+  step prune
   # Where the store's parts are fetched at boot; they are copied there when the image is published.
   if [ -n "${STORE_S3_PREFIX:-}" ]; then
     printf 'STORE_S3_REGION=%s\nSTORE_S3_BUCKET=%s\nSTORE_S3_PREFIX=%s\n' "$STORE_S3_REGION" "$STORE_S3_BUCKET" "$STORE_S3_PREFIX" > /etc/fcvm-fleet/store.env
@@ -255,19 +280,21 @@ bake)
   as_user "podman image prune -f >/dev/null"
   rm -rf "$UH/.cache/sccache"
   df -h / | tee "$S/root-before-pack.txt"
+  step pack
   rm -rf /var/lib/fcvm-fleet/store
   # Kitesurf's tarballs, npm and pnpm caches, Bazel's download cache and Bazelisk are the build's
   # alone; the engines run from src (its node_modules hold their own files) and the bundle from
   # Bazel's output root, which stays whole.
   python3 "$HERE/../host/store-pack.py" /mnt/fcvm-btrfs /var/lib/fcvm-fleet/store "${STORE_PARTS:-16}" \
       --exclude=./vm-disks --exclude=./state --exclude=./cache --exclude='./cargo-target*' \
-      --exclude='./*.lock' --exclude=./renders \
+      --exclude='./*.lock' --exclude=./renders --exclude='./snapshots/*/disk-shards' \
       --exclude=./kitesurf/downloads --exclude=./kitesurf/npm-cache --exclude=./kitesurf/pnpm-store \
       --exclude=./kitesurf/cache --exclude=./kitesurf/bazelisk
   ls -la /var/lib/fcvm-fleet/store
   for f in /var/lib/fcvm-fleet/store/*.tar.zst; do
     [ "$(stat -c %s "$f")" -lt $((5 * 1024 * 1024 * 1024)) ] || { echo "$f is 5 GiB or more: one PUT cannot upload it"; exit 1; }
   done
+  step clean
   # The image's pieces are all still in place once the build-only state is gone.
   rm -rf "$UH/.cargo" "$UH/.rustup"
   rm -f "$SRC/target"

@@ -1868,11 +1868,293 @@ class SmokeHoldTests(unittest.TestCase):
             got = subprocess.run(["bash", "-c", 'echo "$((10#$HOLD_MINUTES * 60))"'], env={"HOLD_MINUTES": given},
                                  capture_output=True, text=True, check=True).stdout.strip()
             self.assertEqual(got, seconds, given)
-        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 130 || 60 }}", wf)
-        # The run's deadline with a held seat: two viewer paths, each with its quota hold.
-        held = (720 + 2 * (900 + smoke.QUOTA_HOLD_SECONDS) + smoke.HOLD_SECONDS) / 60
-        self.assertGreaterEqual(130, held + 5)
+        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 155 || 60 }}", wf)
+        # The run's deadline with a held seat and a soak: two viewer paths, each with its quota
+        # hold, and the soak's settle wait.
+        held = (720 + 2 * (900 + smoke.QUOTA_HOLD_SECONDS) + smoke.HOLD_SECONDS + smoke.SETTLE_SECONDS + 900) / 60
+        self.assertGreaterEqual(155, held + 5)
         self.assertNotIn("${{ inputs.hold_minutes }}\n", wf.split("run: |", 1)[1].split("\n\n", 1)[0])
+
+
+def status_rows(servers, tps=200, phase=3, age=100):
+    """`servers` status rows as an agent sends them (fleet/core/src/minecraft.rs, `status_row`)."""
+    return b"".join(struct.pack("<BBBBHH", phase, tps, 3, 0, age, 900) for _ in range(servers))
+
+
+class SoakTests(unittest.TestCase):
+    """The soak judges every server of every host from the status rows, not the 16 the state
+    lists, and says which limit a run broke."""
+
+    HOSTS = ("aaaaaaaaaaaa", "bbbbbbbbbbbb")
+
+    def message(self, key, rows, busy=20.0, used=100 * 1024):
+        return {"type": "minecraft_status", "host": key, "t": 1, "rows": base64.b64encode(rows).decode(),
+                "cpus": 96, "busy": busy, "mem_total_mib": 377 * 1024, "mem_used_mib": used}
+
+    def state(self, servers=64, fps=30.0):
+        first = 1
+        hosts = []
+        for key in self.HOSTS:
+            numbers = list(range(first, first + servers))
+            first += servers
+            hosts.append({"key": key, "servers": numbers,
+                          "frames": {"prefix": "wss://mc-", "suffix": ".tiles.fcvm.dev/view", "names": [f"{n}-abcdefgh" for n in numbers]},
+                          "frames_v4": {"prefix": "wss://mc-", "suffix": "-v4.tiles.fcvm.dev/view", "names": [f"{n}-abcdefgh" for n in numbers]}})
+        return {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "running", "fps": fps},
+                          {"id": "ec2:1", "half": "ec2", "phase": "running", "fps": 3.0}],
+                "minecraft": {"tiles": [{"id": f"mc:{n}", "slot": f"mc-{n}", "phase": "running"} for n in range(1, 17)],
+                              "field": {"servers": servers * 2, "hosts": hosts}}}
+
+    def soak(self, seconds=600, change=None, state=None, **limits):
+        """A run of `seconds`: each host a report a second; `change(t, key)` gives that second's
+        message in place of a healthy one, or False for none."""
+        soak = smoke.Soak(64, **limits)
+        soak.start(1000.0)
+        for t in range(seconds):
+            soak.see(state or self.state(), 1000.0 + t)
+            for key in self.HOSTS:
+                m = change(t, key) if change else None
+                if m is not False:
+                    soak.status(m or self.message(key, status_rows(64)), 1000.0 + t)
+        return soak, soak.report(1000.0 + seconds)
+
+    def test_a_healthy_run_passes_with_every_server_counted(self):
+        soak, line = self.soak()
+        self.assertTrue(line["ok"], line)
+        self.assertTrue(soak.all_well())
+        self.assertEqual((line["servers"], [h["servers"] for h in line["hosts"]]), (128, [64, 64]))
+        self.assertEqual(line["hosts"][0]["readings"], 64 * 600)
+        self.assertEqual((line["hosts"][0]["lowestTps"], line["wall"]["fpsMedian"], line["hosts"][0]["memoryMaxGiB"]), (20.0, 30.0, 100.0))
+        for key in self.HOSTS:
+            self.assertNotIn(key, json.dumps(line))
+
+    def test_one_server_past_the_listed_ones_that_stays_slow_down_or_silent_fails(self):
+        # Server 40 of the second host: `tiles` does not list it.
+        for bad in (status_rows(1, tps=194), status_rows(1, tps=255), status_rows(1, phase=1), status_rows(1, phase=4)):
+            def change(t, key):
+                if key == self.HOSTS[1] and t >= 300:
+                    return self.message(key, status_rows(39) + bad + status_rows(24))
+            with self.subTest(bad=bad):
+                soak, line = self.soak(change=change)
+                self.assertFalse(line["ok"])
+                self.assertFalse(soak.all_well())
+                self.assertIn("for too long", line["error"])
+                self.assertTrue(line["hosts"][0]["longestNotWellS"] < 120 <= line["hosts"][1]["longestNotWellS"])
+
+    def test_a_scheduled_reset_is_counted_and_is_no_failure(self):
+        # The coordinator resets each server 30 minutes after its launch: ten seconds down here.
+        def change(t, key):
+            if 300 <= t < 310:
+                return self.message(key, status_rows(64, phase=1, tps=255, age=65535))
+            if t >= 310:
+                return self.message(key, status_rows(64, age=t - 310))
+        _, line = self.soak(change=change)
+        self.assertTrue(line["ok"], line)
+        self.assertEqual((line["hosts"][0]["restarts"], line["hosts"][0]["fewestRunning"]), (64, 0))
+        self.assertEqual(line["hosts"][0]["longestNotWellS"], 10)
+
+    def test_scattered_low_readings_fail_by_their_share(self):
+        def every(n):
+            return lambda t, key: self.message(key, status_rows(64, tps=180)) if t % n == 0 else None
+        self.assertTrue(self.soak(change=every(200))[1]["ok"])
+        self.assertEqual(self.soak(change=every(20))[1]["error"], "too many tick readings low or unanswered")
+
+    def test_each_limit_names_itself(self):
+        full = lambda **kw: lambda t, key: self.message(key, status_rows(64), **kw)
+        no_reading = self.message(self.HOSTS[0], status_rows(64))
+        for k in ("busy", "mem_used_mib"):
+            no_reading.pop(k)
+        for change, state, want in (
+                (full(busy=71.0), None, "a host's CPUs were busier than the limit"),
+                (full(used=302 * 1024), None, "a host used more memory than the limit"),
+                (None, self.state(fps=24.0), "the wall's frame rate fell below the limit"),
+                (None, dict(self.state(), tiles=[]), "no wall tile reported a frame rate"),
+                (lambda t, key: self.message(key, status_rows(4)), None, "a host does not run the expected number of servers"),
+                (lambda t, key: False, None, "a host sent no status rows for too long"),
+                (lambda t, key: False if key == self.HOSTS[0] and t > 400 else None, None, "a host sent no status rows for too long"),
+                (lambda t, key: dict(no_reading, host=key), None, "a host reported no CPU reading; a host reported no memory reading")):
+            with self.subTest(want=want):
+                line = self.soak(change=change, state=state)[1]
+                self.assertFalse(line["ok"])
+                self.assertIn(want, line["error"])
+
+    def test_what_goes_missing_from_the_state_counts_against_the_run(self):
+        # Twelve wall tiles: one tile's outage is under 5 percent of the readings, so the frame
+        # rate's percentile alone would not show it.
+        wall = lambda **last: [{"id": f"fcvm:{n}", "half": "fcvm", "phase": "running", "fps": 30.0} for n in range(1, 12)] + (
+            [{"id": "fcvm:12", "half": "fcvm", "phase": "running", "fps": 30.0, **last}] if last.get("phase") != "gone" else [])
+        def run(at):
+            soak = smoke.Soak(64)
+            soak.start(1000.0)
+            for t in range(600):
+                state = at(t)
+                if state is not None:
+                    soak.see(dict(self.state(), tiles=state), 1000.0 + t)
+                for key in self.HOSTS:
+                    soak.status(self.message(key, status_rows(64)), 1000.0 + t)
+            return soak.report(1600.0)
+        for last in ({"phase": "failed", "fps": 0}, {"phase": "gone"}, {"fps": None}, {"fps": 0}):
+            with self.subTest(last=last):
+                line = run(lambda t: wall(**(last if 100 <= t < 400 else {})))
+                self.assertEqual(line.get("error"), "a wall tile was down for too long")
+                self.assertGreaterEqual(line["wall"]["longestDownS"], 299)
+        self.assertEqual(run(lambda t: wall() if t < 400 else None).get("error"), "the coordinator sent no state for too long")
+        # A relaunch, and a tile lent to a viewer that reports no rate, are no outage.
+        self.assertTrue(run(lambda t: wall(**({"phase": "restoring", "fps": None} if 100 <= t < 110 else {})))["ok"])
+        self.assertTrue(run(lambda t: wall(phase="borrowed", fps=None))["ok"])
+
+    def test_a_fleet_that_lists_every_server_and_no_host_is_judged_too(self):
+        tiles = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "running", "fps": 30.0}],
+                 "minecraft": {"tiles": [{"slot": f"mc-{n}"} for n in range(1, 9)]}}
+        soak = smoke.Soak(4)
+        soak.see(tiles, 1.0)
+        self.assertFalse(soak.all_well())
+        self.assertIn("no host sent a status row", soak.report(2.0)["error"])
+        soak.status(self.message(self.HOSTS[0], status_rows(4)), 2.0)
+        self.assertFalse(soak.all_well(), "the second host has not reported")
+        soak.see(tiles, 2.0)
+        self.assertEqual(soak.report(3.0)["error"], "the hosts' rows do not cover every server the coordinator names")
+        soak.status(self.message(self.HOSTS[1], status_rows(4)), 2.0)
+        self.assertTrue(soak.all_well())
+        self.assertTrue(soak.report(3.0)["ok"])
+
+    def test_the_servers_the_state_does_not_list_are_swept_over_the_family(self):
+        state = self.state()
+        state["minecraft"]["field"]["hosts"][1]["frames_v4"]["names"][0] = None
+        tiles = smoke.unlisted_servers(state)
+        self.assertEqual([t["id"] for t in tiles], [f"mc-{n}" for n in range(17, 129)])
+        self.assertEqual((tiles[0]["frame_url"], tiles[0]["frame_url_v4"]),
+                         ("wss://mc-17-abcdefgh.tiles.fcvm.dev/view", "wss://mc-17-abcdefgh-v4.tiles.fcvm.dev/view"))
+        self.assertIsNone(tiles[48]["frame_url_v4"])
+        for heals in (True, False):
+            asked, waits = [], []
+            def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+                p = smoke.Probe(mode, t["id"], family)
+                p.ok = t["id"] != "mc-90" or (heals and "mc-90" in asked)
+                p.error = ("AssertionError", "timed out")
+                asked.append(t["id"])
+                return p
+            out = io.StringIO()
+            with patch.object(smoke, "probe_tile", probe), contextlib.redirect_stdout(out):
+                failed = smoke.sweep_unlisted("v4", [], lambda p, by: waits.append(by), lambda: (state, {}, "v-1"))
+            self.assertEqual((failed, len(asked), asked.count("mc-90")), (0 if heals else 1, 113, 2))
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1]), {"unlistedServers": 112, "family": "v4", "failed": failed})
+
+    def test_a_failed_server_a_viewer_borrows_before_the_retry_is_probed_again(self):
+        # mc-90 fails the sweep; before the retry a viewer borrows it, so the state lists it.
+        for heals in (True, False):
+            state, asked = self.state(), []
+            def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+                p = smoke.Probe(mode, t["id"], family)
+                p.ok = t["id"] != "mc-90" or (heals and "mc-90" in asked)
+                p.error = ("AssertionError", "timed out")
+                asked.append(t["id"])
+                return p
+            def wait(predicate, by):
+                if "mc-90" in asked:
+                    state["minecraft"]["tiles"].append({"id": "mc:90", "slot": "mc-90", "phase": "borrowed"})
+            with self.subTest(heals=heals), patch.object(smoke, "probe_tile", probe), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                failed = smoke.sweep_unlisted("v4", [], wait, lambda: (state, {}, "v-1"))
+                self.assertEqual((failed, asked.count("mc-90")), (0 if heals else 1, 2))
+
+    def test_a_server_gone_from_the_field_before_the_retry_keeps_its_failure(self):
+        state, asked = self.state(), []
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+            p = smoke.Probe(mode, t["id"], family)
+            p.ok = t["id"] != "mc-90"
+            p.error = ("AssertionError", "timed out")
+            asked.append(t["id"])
+            return p
+        def wait(predicate, by):
+            if "mc-90" in asked:
+                state["minecraft"]["field"]["hosts"][1]["servers"] = [n for n in range(65, 129) if n != 90]
+        with patch.object(smoke, "probe_tile", probe), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(smoke.sweep_unlisted("v4", [], wait, lambda: (state, {}, "v-1")), 1)
+
+    def test_an_outage_that_ends_after_a_silence_still_counts_its_whole_length(self):
+        # Down from t=100; the last bad row and state arrive at t=219, nothing until t=230,
+        # when the server and the wall tile are back: a 130 s outage behind an 11 s silence.
+        def change(t, key):
+            if 100 <= t < 220:
+                return self.message(key, status_rows(64, tps=150))
+            if 220 <= t < 230:
+                return False
+        soak = smoke.Soak(64)
+        soak.start(1000.0)
+        down = self.state(fps=0.0)
+        for t in range(600):
+            if not 220 <= t < 230:
+                soak.see(down if 100 <= t < 220 else self.state(), 1000.0 + t)
+            for key in self.HOSTS:
+                m = change(t, key)
+                if m is not False:
+                    soak.status(m or self.message(key, status_rows(64)), 1000.0 + t)
+        line = soak.report(1600.0)
+        self.assertFalse(line["ok"], line)
+        self.assertIn("a server was down, unanswered or under its tick rate for too long", line["error"])
+        self.assertIn("a wall tile was down for too long", line["error"])
+        self.assertEqual((line["hosts"][0]["longestNotWellS"], line["wall"]["longestDownS"]), (130, 130))
+
+    def test_main_soaks_through_the_hold_and_asks_again_after_a_reconnect(self):
+        clock, opened = [100.0], []
+        case = self
+        for tps, want in ((200, 0), (150, 1)):
+            clock[0], opened[:] = 100.0, []
+            class Live:
+                def __init__(self, *a, **k):
+                    opened.append(self)
+                    self.sent, self.n = [], 0
+                    self.queue = [{"type": "hello", "viewer": "v-1"}, {"type": "admission", "capacity": 5}]
+                def send(self, m): self.sent.append(m)
+                def message(self, deadline):
+                    clock[0] += 0.5
+                    if clock[0] >= deadline:
+                        raise TimeoutError()
+                    if len(opened) == 1 and clock[0] > 500:
+                        raise smoke.WebSocketClosed("WebSocket closed")
+                    if self.queue:
+                        return 1, json.dumps(self.queue.pop(0)).encode()
+                    self.n += 1
+                    if self.n % 3 == 0:
+                        return 1, json.dumps({"type": "snapshot", "state": case.state()}).encode()
+                    slow = tps if clock[0] > 400 else 200
+                    return 1, json.dumps(case.message(case.HOSTS[self.n % 3 - 1], status_rows(64, tps=slow))).encode()
+                def close(self): pass
+            env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
+                   "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
+            def get(url, headers=None):
+                return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
+                    302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
+            out = io.StringIO()
+            with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
+                    patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "viewer_path", lambda *a, **k: 0), \
+                    patch.object(smoke, "sweep_unlisted", lambda *a: 0), \
+                    patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
+                args = smoke.arguments(["--modes", "wall,minecraft", "--hold-seconds", "900", "--soak-servers", "64"])
+                failed = smoke.main(**args)
+            lines = [json.loads(l) for l in out.getvalue().splitlines()]
+            soak = [l for l in lines if l.get("tile") == "soak"]
+            with self.subTest(tps=tps):
+                self.assertEqual((failed, len(soak), soak[0]["ok"], soak[0]["seconds"]), (want, 1, not want, 900))
+                self.assertIn({"allServersWell": True, "waitedS": 2}, lines)
+                self.assertEqual(len(opened), 2)
+                for live in opened:
+                    self.assertEqual(live.sent[1], {"type": "visibility", "visible": True, "minecraft": True})
+
+    def test_the_soak_needs_a_hold_and_both_modes_and_its_workflows_pass_it(self):
+        self.assertIsNone(smoke.arguments(["--modes", "wall,minecraft", "--hold-seconds", "60"])["soak"])
+        for argv in (["--modes", "wall,minecraft", "--soak-servers", "64"], ["--modes", "wall", "--hold-seconds", "60", "--soak-servers", "64"],
+                     ["--modes", "wall,minecraft", "--hold-seconds", "60", "--soak-servers", "-1"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                smoke.arguments(argv)
+        for name in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            wf = (HERE.parent.parent / ".github/workflows" / name).read_text()
+            with self.subTest(name=name):
+                self.assertIn('--hold-seconds "$((10#$HOLD_MINUTES * 60))" --soak-servers "$((10#$SOAK_SERVERS))"', wf)
+                self.assertIn("HOLD_MINUTES: ${{ inputs.hold_minutes || '0' }}", wf)
+                self.assertIn("SOAK_SERVERS: ${{ inputs.soak_servers || '0' }}", wf)
+                self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 155 || 60 }}", wf)
 
 
 class SmokeWorkflowTests(unittest.TestCase):

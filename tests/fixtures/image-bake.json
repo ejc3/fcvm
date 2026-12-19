@@ -1,5 +1,5 @@
 {
-  "about": "The fcvm commands of a service that bakes VM images from podman stores, in the order it runs them, option by option. tests/test_image_bake.rs runs each one with a value for every {WORD}. The service's own tests compare its command lines with this list, so an option it needs is one that this repository tests. Add an option here before the service passes it, and remove it here after.",
+  "about": "The fcvm commands of a service that bakes VM images from podman stores, in the order it runs them, option by option. tests/test_image_bake.rs runs each one with a value for every {WORD}. The service's own tests compare its command lines with this list, so an option it needs is one that this repository tests. Add an option here before the service passes it, and remove it here after. A command with \"test\" is run by that test.",
   "env": {
     "FCVM_CONFIG_DIR": "{WORK}/config",
     "FCVM_DATA_DIR": "{DATA}",
@@ -51,11 +51,52 @@
         "podman-store:{STORE}"
       ]
     },
+    "exec_with_stdin": {
+      "args": ["exec", "-i", "--name", "{NAME}", "--container", "--", "/bin/busybox", "cat"]
+    },
+    "exec_in_guest_with_stdin": {
+      "args": ["exec", "-i", "--name", "{NAME}", "--vm", "--", "bash", "-s", "{WORD}"]
+    },
+    "exec_in_guest": {
+      "args": ["exec", "--name", "{NAME}", "--vm", "--", "sh", "-c", "{SCRIPT}", "sh", "{WORD}"]
+    },
+    "list_vms": {
+      "args": ["ls", "--json"]
+    },
+    "list_snapshots": {
+      "args": ["snapshots", "ls", "--json"]
+    },
+    "delete": {
+      "args": ["snapshots", "delete", "{TAG}", "--force"]
+    },
     "export": {
       "args": ["snapshot", "export", "{TAG}", "--output", "{ARCHIVE}"]
     },
+    "export_to_stdout": {
+      "args": ["snapshot", "export", "{TAG}"]
+    },
     "import": {
       "args": ["snapshot", "import", "--input", "{ARCHIVE}"]
+    },
+    "import_from_socket": {
+      "args": ["snapshot", "import", "--input-socket", "{SOCKET}"]
+    },
+    "import_before_memory": {
+      "test": "test_memory_from",
+      "args": ["snapshot", "import", "--input-dir", "{DIR}", "--memory-arrives"]
+    },
+    "restore_before_memory": {
+      "test": "test_memory_from",
+      "args": [
+        "snapshot", "run",
+        "--snapshot", "{TAG}",
+        "--no-dirty-tracking",
+        "--memory-from", "{SOCKET}",
+        "--name", "{NAME}",
+        "--publish", "{PORT}:8080",
+        "--host-ipv6", "{HOST_IPV6}",
+        "--on-restore", "{HOOK}"
+      ]
     },
     "prepare": {
       "env": {
@@ -93,7 +134,7 @@
         "--env", "HTTP_PROXY=",
         "--env", "http_proxy=",
         "--env", "https_proxy=",
-        "--health-check", "http://bake.example.com:8099/ready",
+        "--health-check", "{HEALTH_CHECK}",
         "--image-mode", "overlay",
         "podman-store:{STORE}"
       ]
@@ -112,6 +153,29 @@
         "--on-restore", "{HOOK}"
       ]
     },
+    "restore_untracked": {
+      "args": [
+        "snapshot", "run",
+        "--snapshot", "{TAG}",
+        "--no-dirty-tracking",
+        "--name", "{NAME}",
+        "--publish", "{PORT}:8080",
+        "--host-ipv6", "{HOST_IPV6}",
+        "--on-restore", "{HOOK}"
+      ]
+    },
+    "restore_and_record": {
+      "args": [
+        "snapshot", "run",
+        "--snapshot", "{TAG}",
+        "--no-dirty-tracking",
+        "--record-disk-reads", "{DISK_READS}",
+        "--name", "{NAME}",
+        "--publish", "{PORT}:8080",
+        "--host-ipv6", "{HOST_IPV6}",
+        "--on-restore", "{HOOK}"
+      ]
+    },
     "save": {
       "args": [
         "snapshot", "create",
@@ -121,6 +185,18 @@
         "--full",
         "--no-probe",
         "--stop"
+      ]
+    },
+    "save_and_consume_parent": {
+      "args": [
+        "snapshot", "create",
+        "--pid", "{PID}",
+        "--tag", "{TAG}",
+        "--inherit-working-set",
+        "--full",
+        "--no-probe",
+        "--stop",
+        "--consume-parent"
       ]
     }
   }

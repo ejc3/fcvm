@@ -664,6 +664,10 @@ const NTP_SERVER_LIMIT: usize = 4;
 /// answer for [`DEFAULT_NTP_POOL`] it took 30 s, all of it on the launch path.
 const NTP_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long before the launch's limit the direct lookup of an NTP name gives up, with what it
+/// has: its threads start after the launch's deadline was set.
+const NTP_DIRECT_MARGIN: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Extract the `server`/`pool` hostnames from a chrony configuration.
 ///
 /// Both directives are collected: some distributions (Ubuntu included) ship only
@@ -755,7 +759,9 @@ fn pick_ntp_addresses(resolved: impl IntoIterator<Item = std::net::IpAddr>) -> V
 /// with the launch path's existing millisecond-scale steps. Every configured name is
 /// resolved (Ubuntu's config names one pool), so that both families are known before
 /// `pick_ntp_addresses` chooses. A name with no answer within [`NTP_LOOKUP_LIMIT`] is left
-/// out: a guest without NTP servers still gets the host's time.
+/// out: a guest without NTP servers still gets the host's time. Each name is also asked of
+/// every name server of the host at once ([`resolve_ntp_names`]), so a silent first server,
+/// on which the system resolver waits 5 s, does not cost the lookup (#2718).
 fn host_ntp_servers() -> Vec<String> {
     let names = HOST_CHRONY_CONFS
         .iter()
@@ -767,14 +773,67 @@ fn host_ntp_servers() -> Vec<String> {
             vec![DEFAULT_NTP_POOL.to_string()]
         });
 
-    let addrs = pick_ntp_addresses(resolve_within(NTP_LOOKUP_LIMIT, names, |name| {
-        let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(name, 123u16))?;
-        Ok(addrs.map(|a| a.ip()).collect())
-    }));
+    let addrs = pick_ntp_addresses(resolve_ntp_names(
+        names,
+        crate::network::host_name_servers(),
+        crate::network::DNS_PORT,
+        NTP_LOOKUP_LIMIT,
+        |name| {
+            let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(name, 123u16))?;
+            Ok(addrs.map(|a| a.ip()).collect())
+        },
+    ));
     if addrs.is_empty() {
         warn!("no host NTP servers resolved; guest clock will rely on host-time sync only");
     }
     addrs
+}
+
+/// The addresses of `names` within `limit` ([`resolve_within`]). Each name is asked of the
+/// system resolver (`system`, which also knows the hosts file and the search domains) and of
+/// every one of `servers` on `port` at the same time, and the first of the two that has
+/// addresses for it answers. The direct lookup ends [`NTP_DIRECT_MARGIN`] before `limit`, so
+/// what it has by then reaches the caller before the caller stops listening.
+fn resolve_ntp_names(
+    names: Vec<String>,
+    servers: Vec<String>,
+    port: u16,
+    limit: std::time::Duration,
+    system: impl Fn(&str) -> std::io::Result<Vec<std::net::IpAddr>> + Clone + Send + 'static,
+) -> Vec<std::net::IpAddr> {
+    resolve_within(limit, names, move |name| {
+        if let Ok(address) = name.parse::<std::net::IpAddr>() {
+            return Ok(vec![address]);
+        }
+        let (say, said) = std::sync::mpsc::channel();
+        let (asked, ask) = (name.to_string(), system.clone());
+        let to_system = say.clone();
+        std::thread::Builder::new()
+            .name("fcvm-ntp-lookup".to_string())
+            .spawn(move || {
+                let _ = to_system.send(ask(&asked));
+            })?;
+        let (asked, servers) = (name.to_string(), servers.clone());
+        std::thread::Builder::new()
+            .name("fcvm-ntp-lookup".to_string())
+            .spawn(move || {
+                let _ = say.send(crate::network::lookup_everywhere(
+                    &asked,
+                    &servers,
+                    port,
+                    limit.saturating_sub(NTP_DIRECT_MARGIN),
+                ));
+            })?;
+        let mut failed = None;
+        for answer in said {
+            match answer {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                Ok(_) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        Err(failed.unwrap_or_else(|| std::io::Error::other(format!("no address for {name}"))))
+    })
 }
 
 /// The addresses of `names`, in their order, that `resolve` has within `limit` for all of
@@ -3348,6 +3407,106 @@ driftfile /var/lib/chrony/drift
             resolve_within(long, names(&["10.0.0.2", "fd00::1"]), resolve),
             ["10.0.0.2", "fd00::1"].map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
         );
+    }
+
+    /// A name server on a loopback address and a port of the kernel's choice that answers
+    /// every A question for `name` with `address` and every other question with no address,
+    /// or says nothing when `address` is `None`.
+    fn fake_name_server(at: &str, port: u16, name: &str, address: Option<[u8; 4]>) -> u16 {
+        fake_name_server_of(at, port, name, address, true)
+    }
+
+    /// [`fake_name_server`] that says nothing to a question other than A when `others` is false.
+    fn fake_name_server_of(
+        at: &str,
+        port: u16,
+        name: &str,
+        address: Option<[u8; 4]>,
+        others: bool,
+    ) -> u16 {
+        let socket = std::net::UdpSocket::bind((at, port)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let wanted: Vec<u8> = name
+            .split('.')
+            .flat_map(|label| std::iter::once(label.len() as u8).chain(label.bytes()))
+            .chain([0])
+            .collect();
+        std::thread::spawn(move || {
+            let mut question = [0; 512];
+            while let Ok((length, from)) = socket.recv_from(&mut question) {
+                let Some(address) = address else { continue };
+                let mut reply = question[..length].to_vec();
+                reply[2] |= 0x80;
+                let asked = &question[12..length - 4];
+                let qtype = &question[length - 4..length - 2];
+                if qtype != [0, 1] && !others {
+                    continue;
+                }
+                if asked == wanted.as_slice() && qtype == [0, 1] {
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                    reply.extend_from_slice(&address);
+                }
+                socket.send_to(&reply, from).unwrap();
+            }
+        });
+        port
+    }
+
+    /// A host whose first name server says nothing still gives its guest NTP servers, within
+    /// the launch's bound: the system resolver waits 5 s on that server (#2718).
+    #[test]
+    fn ntp_names_resolve_within_the_bound_when_the_first_name_server_is_silent() {
+        let name = "ntp.fcvm-test.invalid";
+        let port = fake_name_server("127.0.12.1", 0, name, None);
+        fake_name_server("127.0.12.2", port, name, Some([192, 0, 2, 10]));
+        // The system resolver, waiting on the silent first server.
+        let system = |_: &str| -> std::io::Result<Vec<std::net::IpAddr>> {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Err(std::io::Error::other("timed out"))
+        };
+        let started = std::time::Instant::now();
+        let resolved = resolve_ntp_names(
+            vec![name.to_string()],
+            vec!["127.0.12.1".to_string(), "127.0.12.2".to_string()],
+            port,
+            NTP_LOOKUP_LIMIT,
+            system,
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            resolved,
+            ["192.0.2.10".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(took < NTP_LOOKUP_LIMIT, "took {took:?}");
+    }
+
+    /// A server that answers A and never AAAA still gives its addresses within the bound,
+    /// with the system resolver stalled: the direct lookup does not wait out the launch's
+    /// whole limit for the question nobody answers.
+    #[test]
+    fn ntp_names_resolve_within_the_bound_when_one_family_is_never_answered() {
+        let name = "ntp.fcvm-test.invalid";
+        let port = fake_name_server_of("127.0.12.3", 0, name, Some([192, 0, 2, 11]), false);
+        let system = |_: &str| -> std::io::Result<Vec<std::net::IpAddr>> {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Err(std::io::Error::other("timed out"))
+        };
+        let started = std::time::Instant::now();
+        let resolved = resolve_ntp_names(
+            vec![name.to_string()],
+            vec!["127.0.12.3".to_string()],
+            port,
+            NTP_LOOKUP_LIMIT,
+            system,
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            resolved,
+            ["192.0.2.11".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // The unanswered question has 100 ms after the answered one, not the whole limit.
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
     }
 
     /// A guest with no NTP source silently drifts, so the plan must never be empty

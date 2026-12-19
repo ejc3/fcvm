@@ -280,12 +280,12 @@ impl Frames {
     }
 
     /// Serve on `listener` (with TLS when `tls` is given) until the task is dropped; a
-    /// `proxied` listener is the IPv4 front's ([`wire::serve`]).
+    /// `proxied` listener is the IPv4 front's, given its token ([`wire::serve`]).
     pub async fn serve(
         self: &Arc<Self>,
         listener: tokio::net::TcpListener,
         tls: Option<Arc<crate::fleet::aggregate::tls::CertFile>>,
-        proxied: bool,
+        proxied: Option<wire::FrontToken>,
     ) {
         wire::serve(
             listener,
@@ -625,13 +625,23 @@ pub async fn run<R: AsyncBufRead + Unpin>(
         (None, true) => bail!("--tls-listen and --proxied-listen need --tls-file"),
         _ => None,
     };
+    // The IPv4 front's token, which every header on its listener must carry.
+    let token = if args.proxied_listen.is_empty() {
+        None
+    } else {
+        Some(wire::FrontToken::from_env()?)
+    };
     let mut listeners = Vec::new();
     for (addr, tls, proxied) in args
         .listen
         .iter()
-        .map(|a| (a, None, false))
-        .chain(args.tls_listen.iter().map(|a| (a, certs.clone(), false)))
-        .chain(args.proxied_listen.iter().map(|a| (a, certs.clone(), true)))
+        .map(|a| (a, None, None))
+        .chain(args.tls_listen.iter().map(|a| (a, certs.clone(), None)))
+        .chain(
+            args.proxied_listen
+                .iter()
+                .map(|a| (a, certs.clone(), token)),
+        )
     {
         let l = tokio::net::TcpListener::bind(addr)
             .await
@@ -754,7 +764,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let frames = frames.clone();
-        tokio::spawn(async move { frames.serve(listener, None, false).await });
+        tokio::spawn(async move { frames.serve(listener, None, None).await });
         addr
     }
 
@@ -763,7 +773,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let frames = frames.clone();
-        tokio::spawn(async move { frames.serve(listener, None, true).await });
+        tokio::spawn(async move { frames.serve(listener, None, Some(wire::TEST_TOKEN)).await });
         addr
     }
 

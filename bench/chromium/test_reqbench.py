@@ -5837,8 +5837,11 @@ class ServeAcknowledgementSourcePin(unittest.TestCase):
         # server's task returns. A `snapshot serve` starts none.
         arriving = {"fcvm-mem-fault", "fcvm-mem-copy"}
         # fcvm-hand-over is joined when its clone's state is dropped, as the fault workers are.
+        # fcvm-stalls lives as long as the serve and does no clone's work: it reads what the
+        # other threads are in.
         self.assertEqual(set(names),
-                         reqbench.SERVE_DETACHED_THREADS | {"fcvm-ws-write", "fcvm-hand-over"} | arriving)
+                         reqbench.SERVE_DETACHED_THREADS
+                         | {"fcvm-ws-write", "fcvm-hand-over", "fcvm-stalls"} | arriving)
         for name in names:
             self.assertLessEqual(len(name), 15, f"/proc comm truncates {name!r}")
         ready = self.source("src/commands/snapshot.rs").split("fn serve_ready_record(", 1)[1]

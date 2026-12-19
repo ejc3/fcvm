@@ -1666,9 +1666,10 @@ fn merge_with(
         size
     );
 
-    // Both passes find the diff's data with SEEK_DATA and SEEK_HOLE in a loop of their own, a window at a time. A
-    // diff on FUSE is flushed here, once, before the first of those seeks: until then a page still dirty in the
-    // page cache reads as a hole there, and the merge would leave it out of the base.
+    // Both passes find the diff's data with SEEK_DATA and SEEK_HOLE in a loop of their own, a window at a time. The
+    // diff is flushed here, once, before the first of those seeks: until then a page still dirty in the page cache
+    // reads as a hole on FUSE, and the merge would leave it out of the base, and many of them make each seek slow on
+    // btrfs. A diff that its VMM synced costs nothing here.
     let diff = std::fs::File::open(diff_path)
         .with_context(|| format!("opening diff snapshot: {}", diff_path.display()))?;
     crate::uffd::flush_for_hole_walk(&diff)
@@ -2203,20 +2204,14 @@ pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
 
 /// Take the snapshot's disk at `source` for the clone, to `dest`, if it is still arriving, as
 /// `create_cow_disk` takes the root disk. Whether it did. What is at `dest` then is a copy that
-/// a btrfs snapshot of the disks' directory made, and nobody fills it.
+/// a btrfs snapshot of the disks' directory made, and nobody fills it. Fails, naming the clone
+/// that took it, when an earlier clone took the disk while it was arriving.
 fn take_arriving_disk(source: &Path, dest: &Path) -> Result<bool> {
     use crate::storage::arrival;
-    if !arrival::is_incomplete(source)? {
-        return Ok(false);
+    if arrival::is_incomplete(source)? {
+        arrival::discard_incomplete(dest)?;
     }
-    arrival::discard_incomplete(dest)?;
-    arrival::take(source, dest, |from, to| std::fs::rename(from, to)).with_context(|| {
-        format!(
-            "taking the arriving disk {} (another clone may have taken it)",
-            source.display()
-        )
-    })?;
-    Ok(true)
+    crate::storage::disk::take_if_arriving(source, dest)
 }
 
 /// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
@@ -3332,6 +3327,9 @@ pub struct SnapshotRestoreConfig {
     pub snapshot_dir: Option<PathBuf>,
     /// Run the VM on the snapshot's own disk file (`--take-cached-disk`).
     pub cached_disk: Option<Arc<crate::storage::cached_disk::CachedDisk>>,
+    /// The overlay whose pages go into the VM's disks (`crate::storage::overlay`), when the
+    /// snapshot's own disks are the ones of the snapshot it was made from.
+    pub overlay: Option<PathBuf>,
     /// The Cloud Hypervisor build that wrote the snapshot, as its metadata records it
     /// (`SnapshotMetadata::cloud_hypervisor_version`). A Cloud Hypervisor restore refuses a
     /// snapshot another build wrote; a Firecracker restore does not read it.
@@ -5006,6 +5004,32 @@ async fn prepare_clone_substrate(
         cleanup_failed_clone_holder(&mut holder_child, "copying clone extra disks").await;
         return Err(error);
     }
+    if let Some(overlay) = &restore_config.overlay {
+        // Before the VMM opens the disks, so the guest never reads the base's page.
+        let (overlay, rootfs, vm_dir) = (overlay.clone(), rootfs_path.clone(), vm_dir.to_owned());
+        let extra: Vec<_> = restore_config
+            .extra_disks
+            .iter()
+            .map(|disk| disk.filename.clone())
+            .collect();
+        let put = tokio::task::spawn_blocking(move || {
+            let extra = extra.iter().map(|name| vm_dir.join(name));
+            for (name, disk) in overlay_disks(rootfs, extra)? {
+                let changed = crate::storage::overlay::put_disk(&disk, &overlay, &name)
+                    .with_context(|| format!("putting the overlay on the disk {name}"))?;
+                info!(disk = %name, ?changed, "the overlay is on the VM's disk");
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the thread that puts the overlay on the disks ended")
+        .and_then(|put| put);
+        if let Err(error) = put {
+            cleanup_failed_clone_holder(&mut holder_child, "putting the overlay on the disks")
+                .await;
+            return Err(error);
+        }
+    }
     if let Some(cached_disk) = &restore_config.cached_disk {
         let (cached_disk, base) = (
             Arc::clone(cached_disk),
@@ -5028,6 +5052,24 @@ async fn prepare_clone_substrate(
         holder_pid_for_post_start,
         namespace,
     })
+}
+
+/// The disks of a snapshot or of a VM, each with its name in an overlay: the root disk is `disk`,
+/// and an extra disk has its file's name without the ending.
+pub(crate) fn overlay_disks(
+    root: PathBuf,
+    extra: impl IntoIterator<Item = PathBuf>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let named = extra.into_iter().map(|path| {
+        let stem = path.file_stem().and_then(std::ffi::OsStr::to_str);
+        let name = stem
+            .filter(|name| !["disk", crate::uffd::MEMORY_NAME].contains(name))
+            .with_context(|| format!("{} has no name for an overlay", path.display()))?;
+        Ok((name.to_string(), path))
+    });
+    std::iter::once(Ok(("disk".to_string(), root)))
+        .chain(named)
+        .collect()
 }
 
 /// The store of VM disks that `disk_dir` is VM `vm_id`'s directory in, opened for this
@@ -6279,6 +6321,16 @@ pub(crate) async fn reflink_copy(source: &Path, dest: &Path) -> Result<()> {
         .with_context(|| format!("reflink copy {} -> {}", source.display(), dest.display()))?;
 
     if !result.success() {
+        // cp fails the same way for a missing source as for a filesystem that cannot clone.
+        if let Err(error) = std::fs::symlink_metadata(source) {
+            return Err(error).with_context(|| {
+                format!(
+                    "Reflink copy failed ({} -> {}): reading its source",
+                    source.display(),
+                    dest.display()
+                )
+            });
+        }
         anyhow::bail!(
             "Reflink copy failed ({} -> {}) - btrfs filesystem required",
             source.display(),
@@ -6983,6 +7035,18 @@ pub async fn acquire_snapshot_dir_lock(
 /// file each time.
 fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
     crate::utils::open_shared_lock_file(lock_path)
+}
+
+/// Take the directory locks of several snapshots shared, to read them together, in the order
+/// of [`acquire_snapshot_create_generation_locks`].
+pub async fn acquire_snapshot_dirs_shared(dirs: &[PathBuf]) -> Result<Vec<std::fs::File>> {
+    let mut dirs: Vec<_> = dirs.iter().collect();
+    dirs.sort();
+    let mut locks = Vec::new();
+    for dir in dirs {
+        locks.push(acquire_snapshot_dir_lock(dir, false).await?);
+    }
+    Ok(locks)
 }
 
 /// Take an flock on `lock_path`, created if missing, waiting for it.
@@ -8955,15 +9019,18 @@ pub enum ParentMemory<'a> {
 ///
 /// `why_a_difference` is asked when nobody asked for a whole file: a reason to save the VM as a
 /// difference although a whole file can be written ([`why_a_difference_is_better`]).
+///
+/// `Err` carries the reason, or `None` where there is nothing to say (no parent, or a VM that
+/// tracks its writes and was not asked for a whole file).
 async fn whole_file_from_parent(
     client: &crate::firecracker::FirecrackerClient,
     parent: ParentMemory<'_>,
     confined: bool,
     memory_bytes: u64,
     why_a_difference: impl std::future::Future<Output = Option<&'static str>>,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, Option<String>> {
     let (dir, asked) = match parent {
-        ParentMemory::Unused => return None,
+        ParentMemory::Unused => return Err(None),
         ParentMemory::DiffBase(dir) => (dir, false),
         ParentMemory::Source(dir) | ParentMemory::Consumed(dir) => (dir, true),
     };
@@ -8977,7 +9044,7 @@ async fn whole_file_from_parent(
     };
     let as_before = match facts.await {
         Err(error) => format!("its Firecracker did not say what it can do: {error:#}"),
-        Ok((_, facts)) if facts.tracks_dirty_pages && !asked => return None,
+        Ok((_, facts)) if facts.tracks_dirty_pages && !asked => return Err(None),
         Ok((false, _)) => "its Firecracker cannot do it".to_string(),
         Ok(_) if confined => "it is confined".to_string(),
         Ok((_, facts)) if facts.balloon => "it has a balloon".to_string(),
@@ -8985,9 +9052,9 @@ async fn whole_file_from_parent(
         Ok(_) if !fits => {
             "the parent has no memory file of its own with the VM's memory size".to_string()
         }
-        Ok(_) if asked => return Some(memory),
+        Ok(_) if asked => return Ok(memory),
         Ok(_) => match why_a_difference.await {
-            None => return Some(memory),
+            None => return Ok(memory),
             Some(reason) => reason.to_string(),
         },
     };
@@ -8996,7 +9063,41 @@ async fn whole_file_from_parent(
         reason = %as_before,
         "not completing the VM's memory file from its parent's; saving it as before"
     );
-    None
+    Err(Some(as_before))
+}
+
+/// What a `--consume-parent` refusal says after its reason: the one restore whose VM can be
+/// consumed.
+pub(crate) const CONSUMABLE_RESTORE: &str =
+    "only a VM restored through fcvm's own memory server in copy mode can be consumed \
+     (`FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy fcvm snapshot run --snapshot TAG`)";
+
+/// Refuses `--consume-parent` for a Firecracker VM whose memory file cannot be completed from
+/// its parent's `dir`, with the reason. It asks the VMM what it can do and changes nothing, so
+/// `snapshot create --stop` asks it before it arms the guard that stops the VM (#2722); the
+/// create asks again once it holds the parent's generation lock.
+pub(crate) async fn ensure_parent_can_be_consumed(
+    client: &crate::firecracker::FirecrackerClient,
+    dir: &Path,
+    confined: bool,
+    memory_bytes: u64,
+) -> Result<()> {
+    match whole_file_from_parent(
+        client,
+        ParentMemory::Consumed(dir),
+        confined,
+        memory_bytes,
+        std::future::ready(None),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(reason) => anyhow::bail!(
+            "--consume-parent: the VM's memory file cannot be completed from its parent's: {}; \
+             nothing was given back and the VM was not stopped. {CONSUMABLE_RESTORE}",
+            reason.as_deref().unwrap_or("no reason given")
+        ),
+    }
 }
 
 /// Why a VM that cannot say what it changed is better saved as a difference, or `None` for a
@@ -9191,20 +9292,24 @@ pub async fn create_snapshot_core(
             whole_bytes,
         )
     };
-    let whole_file_base = whole_file_from_parent(
+    let whole_file_base = match whole_file_from_parent(
         client,
         parent_memory,
         confined,
         memory_bytes,
         why_a_difference,
     )
-    .await;
+    .await
+    {
+        Ok(base) => Some(base),
+        Err(reason) if matches!(parent_memory, ParentMemory::Consumed(_)) => anyhow::bail!(
+            "--consume-parent: the VM's memory file cannot be completed from its parent's: {}; \
+             nothing was given back. {CONSUMABLE_RESTORE}",
+            reason.as_deref().unwrap_or("no reason given")
+        ),
+        Err(_) => None,
+    };
     let consumes_parent = matches!(parent_memory, ParentMemory::Consumed(_));
-    anyhow::ensure!(
-        whole_file_base.is_some() || !consumes_parent,
-        "--consume-parent: the VM's memory file cannot be completed from its parent's (the log \
-         says why); nothing was given back"
-    );
     if let Some(base) = &whole_file_base {
         info!(
             snapshot = %snapshot_config.name,
@@ -12245,6 +12350,24 @@ mod tests {
             original_vsock.unwrap_or(vm_id)
         )));
         state
+    }
+
+    /// While one of the two is held elsewhere, the other is not kept from a create that wants
+    /// both in the order of their paths.
+    #[tokio::test]
+    async fn two_snapshots_that_are_read_together_are_locked_in_path_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+        let held = acquire_snapshot_dir_lock(&a, true).await.unwrap();
+        let both = tokio::spawn({
+            let dirs = [b.clone(), a.clone()];
+            async move { acquire_snapshot_dirs_shared(&dirs).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let other = open_lock_file(&snapshot_sibling(&b, "lock")).unwrap();
+        other.try_lock().expect("b is held while a is waited for");
+        drop((held, other));
+        assert_eq!(both.await.unwrap().unwrap().len(), 2);
     }
 
     #[test]
@@ -16134,13 +16257,53 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
             let from =
                 whole_file_from_parent(&client, parent, false, bytes, std::future::ready(reason))
-                    .await;
+                    .await
+                    .ok();
             let confined =
                 whole_file_from_parent(&client, parent, true, bytes, std::future::ready(reason))
-                    .await;
+                    .await
+                    .ok();
             server.abort();
             assert_eq!(from, whole.then(|| memory.clone()), "row {row}");
             assert_eq!(confined, None, "row {row}, confined");
+        }
+    }
+
+    /// `--consume-parent` of a VM whose memory maps a file (a restore from the file) is refused
+    /// with the reason and the restore that can be consumed, and one served by fcvm's memory
+    /// server in copy mode is not refused (#2722).
+    #[tokio::test]
+    async fn a_parent_that_cannot_be_consumed_is_refused_with_the_reason() {
+        const FILE: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/m","backend_type":"File"}}}"#;
+        const SERVED: &str = r#"{"balloon":null,"machine-config":{"track_dirty_pages":false,"mem_backend":{"backend_path":"/s","backend_type":"Uffd"}}}"#;
+        const NEW: &str = r#"{"firecracker_version":"1.17.0-dev+fcvm.drive-overrides.save-base"}"#;
+        const BYTES: u64 = 8192;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("memory.bin"), vec![1u8; BYTES as usize]).unwrap();
+        for (row, config) in [FILE, SERVED].into_iter().enumerate() {
+            let socket = dir.path().join(format!("api-{row}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let app = axum::Router::new()
+                .route("/version", axum::routing::get(|| async { NEW }))
+                .route(
+                    "/vm/config",
+                    axum::routing::get(move || async move { config }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = crate::firecracker::FirecrackerClient::new(socket).unwrap();
+            let asked = ensure_parent_can_be_consumed(&client, &parent, false, BYTES).await;
+            server.abort();
+            if config == FILE {
+                let error = format!("{:#}", asked.unwrap_err());
+                assert!(error.contains("its memory maps a file"), "{error}");
+                assert!(error.contains("FCVM_UFFD_MODE=copy"), "{error}");
+                assert!(!error.contains("the log says why"), "{error}");
+            } else {
+                asked.unwrap();
+            }
         }
     }
 
@@ -17074,6 +17237,48 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             assert_eq!((inode(&dest), inode(&table_of(&dest))), filled);
             assert!(!source.exists() && !table_of(&source).exists());
         }
+    }
+
+    /// A second clone of a snapshot whose arriving extra disk the first took is told so, with
+    /// the first clone's disk, not sent to copy a disk that is not there.
+    #[test]
+    fn a_second_clone_of_a_taken_arriving_extra_disk_is_told_it_was_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("disk-dir-0.raw");
+        let (first, second) = (
+            dir.path().join("one/disk-dir-0.raw"),
+            dir.path().join("two/disk-dir-0.raw"),
+        );
+        std::fs::write(&source, "disk").unwrap();
+        std::fs::write(
+            crate::storage::arrival::table_of(&source),
+            [4u32 << 20, 0].map(u32::to_ne_bytes).concat(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        assert!(take_arriving_disk(&source, &first).unwrap());
+        let error = format!("{:#}", take_arriving_disk(&source, &second).unwrap_err());
+        assert!(error.contains("an earlier clone took it"), "{error}");
+        assert!(error.contains(&first.display().to_string()), "{error}");
+        assert!(!second.exists());
+    }
+
+    /// cp fails for a missing source as it does on a filesystem that cannot clone; the error
+    /// names the missing source and does not blame the filesystem.
+    #[tokio::test]
+    async fn a_reflink_copy_of_a_missing_source_does_not_blame_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("gone.raw");
+        let error = format!(
+            "{:#}",
+            reflink_copy(&source, &dir.path().join("copy.raw"))
+                .await
+                .unwrap_err()
+        );
+        assert!(!error.contains("btrfs"), "{error}");
+        assert!(error.contains("No such file or directory"), "{error}");
+        assert!(error.contains(&source.display().to_string()), "{error}");
     }
 
     /// A VM is snapshotted once all of its disks are whole, not its root disk alone.
@@ -18909,10 +19114,10 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     }
 
     /// A merge seeks for the diff's data in loops of its own (`window_writes`, `diff_has_data_at`), not through
-    /// `uffd::for_each_data_run`, so it gives the diff the flush a file on FUSE needs itself, before either pass
+    /// `uffd::for_each_data_run`, so it gives the diff the flush a walk needs itself, before either pass
     /// starts. No fake filesystem misreports dirty pages to SEEK_HOLE, so the order is pinned by the source.
     #[test]
-    fn a_merge_flushes_a_diff_on_fuse_before_it_seeks_for_its_data() {
+    fn a_merge_flushes_its_diff_before_it_seeks_for_its_data() {
         let source = include_str!("common.rs");
         let start = source
             .find("\nfn merge_with(")

@@ -11,26 +11,13 @@
 mod common;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use common::image_bake::List;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-
-#[derive(Deserialize)]
-struct List {
-    env: BTreeMap<String, String>,
-    commands: BTreeMap<String, Listed>,
-}
-
-#[derive(Deserialize)]
-struct Listed {
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    args: Vec<String>,
-}
 
 /// The service's host, and a value for every word of the list that one step does not set itself.
 struct Host {
@@ -46,17 +33,11 @@ type Words<'a> = &'a [(&'static str, &'a str)];
 impl Host {
     /// The listed command `step`. A word of `words` stands before one of the host's.
     fn command(&self, step: &str, words: Words) -> Result<tokio::process::Command> {
-        let listed = self.list.commands.get(step).context("not in the list")?;
-        let fill = |text: &String| -> Result<String> {
-            let mut text = text.clone();
-            for (word, value) in words {
-                text = text.replace(&format!("{{{word}}}"), value);
-            }
-            for (word, value) in &self.words {
-                text = text.replace(&format!("{{{word}}}"), value);
-            }
-            anyhow::ensure!(!text.contains('{'), "{step}: no value for {text}");
-            Ok(text)
+        let listed = self.list.command(step)?;
+        let fill = |text: &String| {
+            let own = self.words.iter().map(|(word, value)| (*word, &**value));
+            common::image_bake::fill(text, words.iter().copied().chain(own))
+                .with_context(|| step.to_string())
         };
         let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
         for arg in &listed.args {
@@ -80,11 +61,26 @@ impl Host {
         Ok(command)
     }
 
+    /// The JSON list that `step` prints.
+    async fn json(&self, step: &str) -> Result<Vec<serde_json::Value>> {
+        serde_json::from_str(&self.run(step, &[]).await?).with_context(|| step.to_string())
+    }
+
     /// Run `step` to its end and give what it printed.
     async fn run(&self, step: &str, words: Words<'_>) -> Result<String> {
+        self.run_with_input(step, words, "").await
+    }
+
+    async fn run_with_input(&self, step: &str, words: Words<'_>, input: &str) -> Result<String> {
         let started = Instant::now();
-        let run = self.command(step, words)?.output();
-        let out = tokio::time::timeout(Duration::from_secs(300), run)
+        let mut command = self.command(step, words)?;
+        if !input.is_empty() {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(input.as_bytes())?;
+            file.rewind()?;
+            command.stdin(file);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(300), command.output())
             .await
             .with_context(|| format!("{step} did not end"))??;
         anyhow::ensure!(
@@ -294,6 +290,17 @@ fn programs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether this user may copy a file descriptor of another of its processes (pidfd_getfd).
+fn may_take_a_lock_over() -> Result<bool> {
+    let scope = match std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
+        Ok(scope) => scope,
+        // A kernel without Yama restricts nothing here.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(nix::unistd::geteuid().is_root() || scope.trim() == "0")
+}
+
 /// The tables of `config` but for `without`.
 fn tables(config: &str, without: &[&str]) -> String {
     let mut left_out = false;
@@ -328,12 +335,66 @@ fn serve(body: &'static str) -> Result<u16> {
     Ok(port)
 }
 
+/// A server for `import_from_socket`: the bytes of `archive` from the offset that a request
+/// names, one request a connection.
+fn serve_archive(archive: &Path, socket: &Path) -> Result<()> {
+    let listener = std::os::unix::net::UnixListener::bind(socket)?;
+    let archive = archive.to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (Ok(mut stream), archive) = (stream, archive.clone()) else {
+                return;
+            };
+            std::thread::spawn(move || -> Result<()> {
+                let mut request = String::new();
+                let mut lines = BufReader::new(stream.try_clone()?);
+                while !request.ends_with("\r\n\r\n") {
+                    anyhow::ensure!(lines.read_line(&mut request)? > 0, "no whole request");
+                }
+                let from = request.split("bytes=").nth(1).context("no range")?;
+                let from = from.split('-').next().unwrap_or_default().parse()?;
+                let mut file = std::fs::File::open(archive)?;
+                let whole = file.metadata()?.len();
+                file.seek(SeekFrom::Start(from))?;
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{whole}\r\n\
+                     Content-Length: {}\r\n\r\n",
+                    whole - 1,
+                    whole - from
+                )?;
+                // The import leaves once it has what it needs.
+                let _ = std::io::copy(&mut file, &mut stream);
+                Ok(())
+            });
+        }
+    });
+    Ok(())
+}
+
+/// A user's run on a CI machine left the lock in /tmp, and every image build of root's run after it
+/// failed: with fs.protected_regular the kernel refuses root an open with O_CREAT of another
+/// user's file there.
+#[test]
+fn the_image_build_lock_opens_for_root_and_for_other_users() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    // As /tmp.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777))?;
+    let lock = dir.path().join("build.lock");
+    drop(common::podman_build_lock_at(&lock)?);
+    let mode = lock.metadata()?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o666, "another user cannot open it: {mode:o}");
+    if nix::unistd::geteuid().is_root() {
+        std::os::unix::fs::chown(&lock, Some(65534), None)?;
+        common::podman_build_lock_at(&lock).context("with another user's lock file")?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Result<()> {
     fcvm::utils::ensure_sbin_on_path();
-    let list = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/image-bake.json"),
-    )?;
     // The store's filesystem, where a disk is a reflink.
     let work = tempfile::Builder::new()
         .prefix("image-bake-")
@@ -353,7 +414,7 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     let ports = [serve("from the host\n")?, serve("from its second port\n")?];
 
     let host = Host {
-        list: serde_json::from_str(&list)?,
+        list: List::read()?,
         words: BTreeMap::from([
             ("WORK", work.path().display().to_string()),
             ("DATA", at("data")),
@@ -363,10 +424,16 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
             ("MAP_DIR", at("map")),
             ("DISK_DIR", at("disk")),
             ("ARCHIVE", at("archive")),
+            ("SOCKET", at("archive.sock")),
+            ("DISK_READS", at("disk-reads")),
             ("HOOK", HOOK.to_string()),
             ("MEM", "4096".to_string()),
             ("ROOTFS_SIZE", "20G".to_string()),
             ("READY_TIMEOUT", "240".to_string()),
+            (
+                "HEALTH_CHECK",
+                "http://bake.example.com:8099/ready".to_string(),
+            ),
             ("HOST_PORTS", format!("{},{}", ports[0], ports[1])),
             ("PORT", "10080".to_string()),
             ("HEALTH_PORT", "10099".to_string()),
@@ -397,6 +464,24 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     host.run("small_prepare", &small).await?;
     let vm = host.start("small_restore", &small).await?;
     assert_eq!(host.run("exec", &small).await?.trim(), "restored");
+    let in_guest = [
+        ("NAME", "small"),
+        ("SCRIPT", "command -v podman && echo \"$1\""),
+        ("WORD", "from the guest"),
+    ];
+    let said = host.run("exec_in_guest", &in_guest).await?;
+    assert_eq!(said.trim(), "/usr/bin/podman\nfrom the guest");
+    let given = |step, words, input| host.run_with_input(step, words, input);
+    let said = given("exec_with_stdin", &small[..], "from stdin").await?;
+    assert_eq!(said, "from stdin");
+    let said = given("exec_in_guest_with_stdin", &in_guest, "echo script $1").await?;
+    assert_eq!(said.trim(), "script from the guest");
+    let vms = host.json("list_vms").await?;
+    assert_eq!(vms.len(), 1, "{vms:?}");
+    assert_eq!(
+        (&vms[0]["name"], &vms[0]["pid"]),
+        (&"small".into(), &vm.pid.into())
+    );
     vm.stop().await;
 
     let user = [("NAME", "user")];
@@ -412,6 +497,30 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     std::fs::rename(at("data"), at("data-of-the-first-host"))?;
     std::fs::create_dir(at("data"))?;
     host.run("import", &small).await?;
+    let vm = host.start("small_restore", &small).await?;
+    assert_eq!(host.run("exec", &small).await?.trim(), "restored");
+    vm.stop().await;
+
+    // The same snapshot over a pipe and from a server of the archive.
+    let piped = std::fs::File::create(at("piped"))?;
+    let mut export = host.command("export_to_stdout", &small)?;
+    export.stdout(piped).stderr(Stdio::piped());
+    let out = export.spawn()?.wait_with_output().await?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(out.status.success(), "export_to_stdout: {said}");
+    host.run("delete", &small).await?;
+    assert_eq!(
+        host.json("list_snapshots").await?,
+        Vec::<serde_json::Value>::new()
+    );
+    serve_archive(
+        &work.path().join("piped"),
+        &work.path().join("archive.sock"),
+    )?;
+    host.run("import_from_socket", &small).await?;
+    let snapshots = host.json("list_snapshots").await?;
+    assert_eq!(snapshots.len(), 1, "{snapshots:?}");
+    assert_eq!(snapshots[0]["name"], "small");
     let vm = host.start("small_restore", &small).await?;
     assert_eq!(host.run("exec", &small).await?.trim(), "restored");
     vm.stop().await;
@@ -449,7 +558,7 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
         ("NAME", "again"),
         ("HOST_IPV6", "2001:db8::3"),
     ];
-    let vm = host.start("restore", &again).await?;
+    let vm = host.start("restore_and_record", &again).await?;
     assert_eq!(vm.get("10080", "hook")?, "2001:db8::3");
     let read = host
         .in_container("again", "sha256sum /tmp/www/own && cat /map/a/note")
@@ -457,8 +566,50 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     assert_eq!(read, format!("{written}\nfrom the map"));
     vm.stop().await;
 
-    let ran = host.ran.take();
-    let listed: BTreeSet<String> = host.list.commands.keys().cloned().collect();
-    assert_eq!(ran, listed, "a listed command that this test does not run");
+    // The next save of the chain gives its parent's memory back while it writes. The snapshot
+    // needs nothing of the parent after that. For it fcvm takes over the lock that the VM's
+    // fcvm holds. A user whom the kernel does not let do that gets a refusal that leaves the VM
+    // running, and saves as before.
+    let mut vm = host.start("restore", &again).await?;
+    let more = "echo more >> /tmp/www/own && sha256sum /tmp/www/own";
+    let written = host.in_container("again", more).await?;
+    let pid = vm.pid.to_string();
+    let last = [("PID", &*pid), ("TAG", "last"), ("NAME", "last")];
+    let saved = host.run("save_and_consume_parent", &last).await;
+    if may_take_a_lock_over()? {
+        saved?;
+    } else {
+        let refused = format!("{:#}", saved.unwrap_err());
+        assert!(refused.contains("--consume-parent: "), "{refused}");
+        assert!(refused.contains(" is kept"), "{refused}");
+        assert!(refused.contains("pidfd_getfd needs"), "{refused}");
+        host.in_container("again", "true").await?;
+        host.run("save", &last).await?;
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(60), vm.child.wait()).await;
+    ended.context("--stop left the VM running")??;
+    host.run("delete", &[("TAG", "round")]).await?;
+    let last = [
+        ("TAG", "last"),
+        ("NAME", "last"),
+        ("HOST_IPV6", "2001:db8::4"),
+    ];
+    // Nobody saves this one, so it runs without the record of the pages it writes.
+    let vm = host.start("restore_untracked", &last).await?;
+    let read = host.in_container("last", "sha256sum /tmp/www/own").await?;
+    assert_eq!(read, written);
+    vm.stop().await;
+
+    let reads = std::fs::read_to_string(at("disk-reads"))?;
+    let first = reads.lines().next().context("no disk read is recorded")?;
+    let first: serde_json::Value = serde_json::from_str(first)?;
+    assert!(first["disk"].is_string(), "{first}");
+
+    let listed = host.list.run_by(None);
+    assert_eq!(
+        host.ran.take(),
+        listed,
+        "the commands that ran, and the listed ones"
+    );
     Ok(())
 }

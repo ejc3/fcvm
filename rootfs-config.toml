@@ -56,11 +56,12 @@ allow_seccomp_log = false
 # And it contains e055de0, which keeps flow_log_() from reading the state of a
 # NULL flow, so a published UDP port's listening socket cannot crash pasta on a
 # socket error. fcvm carried that fix as a patch until upstream merged it.
-# fcvm carries seven patches on top of it (scripts/passt-*.patch). Six are for the
+# fcvm carries eight patches on top of it (scripts/passt-*.patch). Six are for the
 # pastas of a namespace pool: `--no-neigh-notify`, a four-patch series that gives
 # the control socket a reset request answered with a status, and one that skips
 # idle port scans. The seventh keeps pasta from sending the guest's traffic to the
-# bridge after the bridge sent a frame of its own.
+# bridge after the bridge sent a frame of its own. The eighth keeps it from going
+# through its whole table of connections after every few events.
 # `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
 # that binary while this section is present.
 #
@@ -74,9 +75,9 @@ allow_seccomp_log = false
 [pasta]
 repo = "https://passt.top/passt"
 commit = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
-archive_sha256 = "01753484fcd10ffd97c90873b361a22dbf39e43dd363bb153e85d93507de22d5"
+archive_sha256 = "7b9825379cc221ec7175a603ade128c1b12c1b2819da3abcf1cd7259f9003976"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-d3caa36f3462.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-836e6fafb36e.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.
@@ -222,6 +223,12 @@ archives = [
 #   sends one request for each contiguous piece, 32 for a 128 KiB read into
 #   scattered pages. A VM keeps what it was booted with: one restored from a
 #   snapshot of layout 6 goes on sending one piece per request.
+# - on x86_64 a guest boots with the CPU features that KVM of Linux 6.16 offers and
+#   none that a later KVM adds, so a snapshot starts on a host with either kernel. A
+#   guest that booted on Linux 7.1 saw shadow stacks and set IA32_XSS, which KVM of
+#   6.16 refuses. A load leaves out an MSR that was 0 and that KVM on the host does
+#   not list, and an MSR that KVM refuses is named in the error. An AMD guest boots
+#   without the instructions that Zen 5 added, so its snapshot also starts on Zen 4.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
@@ -249,8 +256,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/one-9b58cc99-level-info"
-commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
+branch = "fcvm/one-9b58cc99-older-kvm"
+commit = "8811d4cc2cea24bdd9956c9338edb3d1105e7008"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at

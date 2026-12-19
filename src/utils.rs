@@ -1384,6 +1384,17 @@ pub fn own_process_group(cmd: &mut tokio::process::Command) {
     cmd.process_group(0);
 }
 
+/// The most files a VMM may have open.
+///
+/// Firecracker makes its table of open files as large as this limit when it starts, so that it
+/// never grows one while a VM runs. fcvm raises its own limit to the hard one, which systemd sets
+/// to 524,288, and a table of that size is 4 MiB. The kernel takes it in pages of 2 MiB. On a host
+/// with none free it first moves other processes' memory to make some, and Firecracker is not
+/// there until it has: of 100 clones started at once on such a host, up to 20 passed the 5 s that
+/// fcvm waits for Firecracker's socket. With this limit the table is 512 KiB and needs no large
+/// page.
+const VMM_OPEN_FILES: libc::rlim_t = 65536;
+
 /// Install `pre_exec` hooks on a VMM command that (1) enter the configured user/mount/network
 /// namespaces and apply the clone mount redirects, and (2) set `PR_SET_PDEATHSIG=SIGKILL` so
 /// the VMM dies with fcvm. Shared by the Firecracker and Cloud Hypervisor backends so both
@@ -1418,6 +1429,25 @@ pub fn install_namespace_pre_exec(
     } else {
         None
     };
+
+    // SAFETY: getrlimit and setrlimit are async-signal-safe and touch only this struct. Lowering
+    // a soft limit needs no privilege.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut files = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            files.rlim_cur = files.rlim_cur.min(VMM_OPEN_FILES);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &files) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     if !ns.keep_fds.is_empty() {
         let keep_fds = ns.keep_fds.clone();
@@ -2012,6 +2042,39 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// fcvm's own limit is the hard one, and Firecracker's table of open files is as large as
+    /// the limit it gets ([`VMM_OPEN_FILES`]).
+    #[tokio::test]
+    async fn a_vmm_gets_a_limit_of_open_files_that_needs_no_large_page() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "ulimit -Sn; ulimit -Hn"]);
+        // As fcvm does at its start.
+        // SAFETY: getrlimit and setrlimit are async-signal-safe and touch only this struct.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut files: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut files);
+                files.rlim_cur = files.rlim_max;
+                match libc::setrlimit(libc::RLIMIT_NOFILE, &files) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let decision = crate::confine::Decision::for_test(None);
+        install_namespace_pre_exec(&mut cmd, &NamespaceParams::new("vm-test", decision)).unwrap();
+        let out = cmd.output().await.unwrap();
+        let limits: Vec<u64> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|limit| limit.parse().unwrap())
+            .collect();
+        let [soft, hard] = limits[..] else {
+            panic!("{limits:?}")
+        };
+        assert_eq!(soft, hard.min(65536), "the hard limit is {hard}");
     }
 
     #[test]
@@ -3224,7 +3287,15 @@ pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
 /// 8259CL, no SHA instructions): 6.6 s for the fleet's 1.38 GB driver image and 0.58 s
 /// for its 122 MB renderer storage image, page cache warm. An unwritable cache
 /// directory degrades to hashing on every launch.
+///
+/// A disk that arrived from an archive piece by piece is not read for this, as long as it is
+/// unchanged since: its digest is the one that the archive gave it.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // Not memoised: the memo outlives the boot of the host, and this answer does not.
+    if let Some(digest) = crate::storage::arrival::digest_of_arrived(path, &file)? {
+        return Ok(digest);
+    }
     image_disk_digest_under(path, |_| String::new(), |file| Ok(file.try_clone()?))
 }
 
@@ -3613,18 +3684,63 @@ mod image_disk_identity_tests {
     #[test]
     fn an_arriving_image_disk_is_the_build_its_archive_declares() {
         use crate::storage::arrival;
+        use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("abc.storage-v2.img");
         std::fs::write(&path, "pieces").unwrap();
         std::fs::write(arrival::table_of(&path), "table").unwrap();
         verify_image_disk_identity(&path, "sha256:one").unwrap_err();
-        arrival::declare(&path, "sha256:one").unwrap();
+        let declare = |path| {
+            let file = std::fs::File::open(path).unwrap();
+            arrival::declare(path, "sha256:one", &file).unwrap();
+        };
+        declare(&path);
         verify_image_disk_identity(&path, "sha256:one").unwrap();
         let error = verify_image_disk_identity(&path, "sha256:other").unwrap_err();
         assert!(error.to_string().contains("build changed"), "{error}");
-        // Once it is whole, its bytes say what it is.
+        // It still is once it is whole, and so is no other file that gets its name, however old.
         let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
         std::fs::write(arrival::table_of(&path), whole).unwrap();
+        let (now, second) = (
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(1),
+        );
+        let set = |path: &Path, mtime| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        set(&arrival::table_of(&path), now + second);
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
+        // After a restart of the host its bytes are read: they may not have reached the disk.
+        let record =
+            std::path::PathBuf::from(format!("{}.sha256", arrival::table_of(&path).display()));
+        let this_boot = std::fs::read_to_string(&record).unwrap();
+        let boot = crate::runtime_dir::Host::current().unwrap().boot_id;
+        assert!(this_boot.contains(&boot), "{this_boot}");
+        std::fs::write(&record, this_boot.replace(&boot, "another boot")).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        std::fs::write(&record, this_boot).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "piecez").unwrap();
+        set(&other, now - second);
+        set(&arrival::table_of(&path), now + 60 * second);
+        std::fs::rename(&other, &path).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        // A file that changed after it was whole is what its bytes say, whatever its mtime.
+        declare(&path);
+        set(&arrival::table_of(&path), now - second);
+        set(&path, now - 2 * second);
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        // One write to the file and the table's last store in the same tick of the clock: the
+        // write may be the later one.
+        set(&path, now - 3 * second);
+        let changed = std::fs::metadata(&path).unwrap();
+        let tick = std::time::Duration::new(
+            u64::try_from(changed.ctime()).unwrap(),
+            u32::try_from(changed.ctime_nsec()).unwrap(),
+        );
+        set(&arrival::table_of(&path), std::time::UNIX_EPOCH + tick);
         verify_image_disk_identity(&path, "sha256:one").unwrap_err();
     }
 

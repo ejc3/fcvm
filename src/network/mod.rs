@@ -25,7 +25,7 @@ pub use bridged::BridgedNetwork;
 pub use host_access::HostLoopbackPorts;
 pub use pasta::PastaNetwork;
 pub use routed::{require_routed_for_address, RoutedNetwork};
-pub use silent_nameservers::silent_nameservers;
+pub use silent_nameservers::{lookup_everywhere, silent_nameservers, DNS_PORT};
 pub use types::*;
 
 use anyhow::{Context, Result};
@@ -232,6 +232,21 @@ pub const RESOLV_CONF_SOURCES: [&str; 2] = ["/run/systemd/resolve/resolv.conf", 
 /// inspects a guest's resolv.conf is not choosing the host's resolvers, but it
 /// writes the same path, and a scan cannot tell the two apart.
 pub const ETC_RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// Every name server the host's resolv.conf sources name, as an IP address, in their order
+/// and without repeats. A loopback stub is kept: this is whom the host itself asks.
+pub fn host_name_servers() -> Vec<String> {
+    let mut servers: Vec<String> = Vec::new();
+    for path in RESOLV_CONF_SOURCES {
+        let source = ResolvSource::read(path);
+        for server in source.nameservers() {
+            if server.parse::<std::net::IpAddr>().is_ok() && !servers.iter().any(|s| s == server) {
+                servers.push(server.to_string());
+            }
+        }
+    }
+    servers
+}
 
 /// One resolv.conf source and what reading it produced.
 #[derive(Debug, Clone)]
