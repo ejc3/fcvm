@@ -388,6 +388,9 @@ where
         .load_snapshot_with_generation(tag)
         .await
         .context("loading snapshot configuration")?;
+    // The walk of the directory leaves out a disk's taken marker, so an extra disk at such a
+    // name would be missing from an archive whose config names it (#2725).
+    crate::storage::snapshot::check_extra_disk_names(&config, &format!("snapshot '{tag}'"))?;
     ensure!(
         config.metadata.hypervisor == Backend::Firecracker,
         "snapshot '{tag}' was taken with Cloud Hypervisor; snapshot export carries Firecracker \
@@ -2806,6 +2809,24 @@ pub(crate) mod tests {
         );
     }
 
+    /// A config whose extra disk has a disk's taken-marker name is refused: the walk of the
+    /// directory leaves such a file out, so the archive would lack a disk its config names
+    /// (#2725).
+    #[tokio::test]
+    async fn an_extra_disk_named_as_a_taken_marker_is_not_exported() {
+        let (fake, _externals) = fake_snapshot_with_externals();
+        std::fs::write(fake.dir().join("disk/disk.raw.taken"), "a small disk").unwrap();
+        fake.edit_config(|config| {
+            let mut disk = small_disk();
+            disk.filename = "disk.raw.taken".to_string();
+            config.metadata.extra_disks = vec![disk];
+        });
+        let out = SharedBuf::default();
+        let message = export_failure(&fake, out.clone()).await;
+        assert!(message.contains("taken"), "{message}");
+        assert!(out.bytes().is_empty());
+    }
+
     /// A clone takes a disk that is still arriving out of the snapshot, table and all.
     #[tokio::test]
     async fn a_snapshot_whose_disk_a_clone_took_is_not_exported() {
@@ -2818,6 +2839,34 @@ pub(crate) mod tests {
             let message = export_failure(&fake, out.clone()).await;
             assert!(message.contains("looking for the disk"), "{message}");
             assert!(message.contains(name), "{message}");
+            assert!(out.bytes().is_empty());
+        }
+    }
+
+    /// A clone that took a disk while it was still arriving left its marker, naming the disk it
+    /// took the disk as. The export says so, as a second clone is told, and not only that the
+    /// file is missing (#2775).
+    #[tokio::test]
+    async fn an_export_says_a_clone_took_the_disk() {
+        for name in ["disk.raw", "disk-dir-0.raw"] {
+            let (fake, _externals) = fake_snapshot_with_externals();
+            std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
+            fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
+            let disk = fake.dir().join("disk").join(name);
+            std::fs::remove_file(&disk).unwrap();
+            let marker = crate::storage::disk::taken_marker_of(&disk);
+            std::fs::write(&marker, "/example/vm/rootfs.raw").unwrap();
+            let out = SharedBuf::default();
+            let message = export_failure(&fake, out.clone()).await;
+            assert!(
+                message.contains(&format!(
+                    "the disk {} of this snapshot was still arriving when an earlier clone took \
+                     it (as /example/vm/rootfs.raw), so the snapshot has no disk, and cannot \
+                     export the snapshot",
+                    disk.display()
+                )),
+                "{message}"
+            );
             assert!(out.bytes().is_empty());
         }
     }

@@ -707,6 +707,32 @@ mod tests {
         assert!(!root.path().join("old").exists());
     }
 
+    /// A restore refuses a snapshot whose extra disk has a disk's taken-marker name, before a
+    /// clone that takes the root disk while it arrives writes that marker over it (#2725).
+    /// Listing and deleting still load it.
+    #[tokio::test]
+    async fn a_restore_refuses_an_extra_disk_named_as_a_taken_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(root.path().to_path_buf());
+        let mut snapshot = cache_snapshot("taken", "vm-taken");
+        snapshot.metadata.extra_disks = vec![serde_json::from_value(serde_json::json!({
+            "filename": "disk.raw.taken", "mount_path": "/small", "read_only": true,
+            "drive_id": "disk0",
+        }))
+        .unwrap()];
+        manager.save_snapshot(snapshot).await.unwrap();
+
+        let refusal = manager
+            .load_snapshot_for_restore("taken")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("is named disk.raw.taken"),
+            "{refusal:#}"
+        );
+        manager.load_snapshot("taken").await.unwrap();
+    }
+
     /// A snapshot taken of a clone copies the versions from the clone's state, so the state must
     /// hold those of the agent in the clone, not this fcvm's.
     #[test]
