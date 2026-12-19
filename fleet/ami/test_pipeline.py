@@ -1155,6 +1155,46 @@ print("warm-log-permissions-pass")
                 self.assertGreater(len(calls), 1)
                 self.assertLessEqual(self.now, deadline or 160)
 
+    def test_a_lost_connection_on_a_status_read_is_asked_again(self):
+        # botocore's ConnectionClosedError carries response=None, not a missing attribute: the
+        # 2026-12-18 and 12-19 builds died polling the seal command on exactly that.
+        class ConnectionClosed(Exception):
+            response = None
+        for action, arguments in (("status", ()), ("command_status", ("host-build", "0" * 8 + "-0000-0000-0000-" + "0" * 12))):
+            with self.subTest(action=action):
+                self.setUp()
+                calls = []
+                def invoke(**arguments):
+                    calls.append(arguments)
+                    if len(calls) <= 2:
+                        raise ConnectionClosed("Connection was closed before we received a valid response")
+                    return {"Payload": io.BytesIO(b'{"ok":true}')}
+                self.driver.broker = SimpleNamespace(invoke=invoke)
+                self.assertEqual(self.driver.call(action, *arguments), {"ok": True})
+                self.assertEqual(len(calls), 3)
+
+    def test_a_status_read_the_broker_answered_is_not_asked_again(self):
+        calls = []
+        def invoke(**arguments):
+            calls.append(arguments)
+            return {"FunctionError": "Unhandled", "Payload": io.BytesIO(b'{}')}
+        self.driver.broker = SimpleNamespace(invoke=invoke)
+        with self.assertRaises(RuntimeError):
+            self.driver.call("status")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_lost_connection_on_an_action_raises_itself_once(self):
+        class ConnectionClosed(Exception):
+            response = None
+        calls = []
+        def invoke(**arguments):
+            calls.append(arguments)
+            raise ConnectionClosed("Connection was closed before we received a valid response")
+        self.driver.broker = SimpleNamespace(invoke=invoke)
+        with self.assertRaises(ConnectionClosed):
+            self.driver.call("seal", "host-build")
+        self.assertEqual(len(calls), 1)
+
     def test_unknown_transport_and_executed_function_errors_are_never_replayed(self):
         for failure in ("transport", "function", "payload"):
             with self.subTest(failure=failure):

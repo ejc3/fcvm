@@ -219,10 +219,14 @@ class Pipeline:
                             "image broker request failed")
                     return value
                 except Exception as error:
-                    code = getattr(error, "response", {}).get("Error", {}).get("Code")
-                    # Lambda rejected a throttled invocation before execution.
-                    # Network ambiguity, FunctionError and payload failures never replay.
-                    if code != "TooManyRequestsException" or self.clock() >= retry_until:
+                    # botocore's connection errors carry response=None.
+                    code = (getattr(error, "response", None) or {}).get("Error", {}).get("Code")
+                    # Lambda rejected a throttled invocation before execution. A status read
+                    # changes nothing, so a lost connection is asked again; any other action
+                    # may have run, and network ambiguity never replays it. An answer from the
+                    # broker (FunctionError, a refusal) is never asked again.
+                    lost = action in {"status", "command_status"} and not isinstance(error, RuntimeError)
+                    if not (code == "TooManyRequestsException" or lost) or self.clock() >= retry_until:
                         raise
                     self.sleep(min(0.5, retry_until - self.clock()))
 
