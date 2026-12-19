@@ -1849,8 +1849,8 @@ class PartialFrameTests(unittest.TestCase):
 
 
 class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
-    """main posts to /explained on staging, after the Access check, and never on prod, whose page
-    is public: the Access id and secret go only to the staging origin."""
+    """main posts to /explained on staging and never on prod, whose page is public: the Access id
+    and secret go only to the staging origin."""
 
     class Stop(Exception):
         pass
