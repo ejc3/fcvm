@@ -31,7 +31,9 @@ static void usage() {
           "       fleet-renderer startup [H]                    ms from process start to GPU ready, first frame, first encode\n"
           "       fleet-renderer sleep                          wait forever without using the GPU\n"
           "env: PORT, FPS (30), BUDGET pixel-samples per frame (250000), ADAPT (1), MARGIN (16), ACCUMULATE (1),\n"
-          "     TLS_CERT_FILE (JSON {cert, key}; enables HTTPS/WSS), TLS_PORT (443)\n");
+          "     FIT_SCALE (1.0), ENC_BPP bits per pixel of a std stream (0.8),\n"
+          "     TLS_CERT_FILE (JSON {cert, key}; enables HTTPS/WSS), TLS_PORT (443),\n"
+          "     SCENE_TOKEN_FILE (the scene token; with it or TLS_CERT_FILE set, fleet mode)\n");
 }
 
 static double envd(const char* k, double d) {

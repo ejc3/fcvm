@@ -43,6 +43,15 @@ Preview locally:
 The Claude artifacts that carried earlier revisions are not maintained; this
 page is the publication.
 
+## Where the records are
+
+A run directory named below as `results/<run>` keeps its small records in this tree
+(DNS evidence, diag summary, `external-logs.json`, and a scale run's `analysis.json`).
+Its large records (a request run's `analysis.json`,
+`reqbench.jsonl`, `restore-ack.jsonl`, `logs/serve.log`, memory samples, the replay
+logs) are in `ejc3/fcvm-bench-records` at the same path, each listed with its size and
+sha256 in `results/records-<campaign>.json`; `../records.py verify` checks them.
+
 ## Publication rule: corpus only
 
 **Published numbers come from the Cloudflare 14-URL corpus mix, and nothing
@@ -57,7 +66,13 @@ The 348.7 ms direct-CDP figure and the fixture latency/decomposition tables
 remain optimisation evidence only. They do not appear as corpus headlines or
 support CPU, memory or network-mode comparisons against Cloudflare.
 
-That leaves the corpus mix as the publishable headline. The page quotes the campaign f3324aa0 alone: its headline is the 8 vCPU rung, the median of three runs' request medians, each run on its own golden, indexed by `results/campaign-f3324aa0-summary.json`. The campaign 40657613 and the runs of 2026-08-30, 2026-09-02, 2026-10-22 and 2026-11-04 remain records of earlier builds and are not quoted. The page's live-site section cites one record outside the campaign, `results/live-w3`, and says so.
+That leaves the corpus mix as the publishable headline. The page quotes the campaign
+f3324aa0 alone: its headline is the 8 vCPU rung, the median of three runs' request
+medians, each run on its own golden, indexed by
+`results/campaign-f3324aa0-summary.json`. The campaign 40657613 and the runs of
+2026-08-30, 2026-09-02, 2026-10-22 and 2026-11-04 remain records of earlier builds and
+are not quoted. The page's live-site section cites one record outside the campaign,
+`results/live-w3`, and says so.
 
 Regeneration follows the same rule: anything intended for publication is a
 corpus run, not a fixture run.
@@ -148,8 +163,8 @@ hosts). Each host ran on one boot. The serial runs went in three rounds, one per
 host, each running every configuration once in a seeded order; each A/B/A sequence ran on one
 host and one golden; `results/campaign-40657613-plan.tsv` lists every step with its host.
 Every serial run is DNS-verified clean, with 0 failures in 230 attempts per arm (430 in bridged
-and routed runs). One step, r2-c2, was refused at its preflight by the 1-minute load gate
-(13.97, sampled right after make's build and setup steps) before any golden or measurement; it ran again as
+and routed runs). One step, r2-c2, was refused at its preflight by the 1-minute load gate,
+sampled right after make's build and setup steps, before any golden or measurement; it ran again as
 `r2-c2-t2`, imported as `reqbench-40657613-r2-c2`. At 8 vCPUs and 4.2 req/s per path the
 throughput run had one failed request, a fast-teardown reap that stopped with "Cannot call
 rmtree on a symbolic link", so that rate is reported failed. The replay logs are in
@@ -203,7 +218,19 @@ rmtree on a symbolic link", so that rate is reported failed. The replay logs are
 
 ## The 2026-11-04 runs (history, not quoted)
 
-Four serial corpus runs of `make bench-chromium-corpus` on an AWS c8g.metal-48xl, on fcvm `0142e05e` (main after #1499, #1501 and #1503), with `ARMS=cdp,cdp-fast,html-fast,noop,noop-fast` and the default 5 ms target polling (#1495). fc-agent's restore work in them is 12.7 to 18.9 ms, against 203 to 374 ms on 2026-10-22. They also differ from the 2026-10-22 runs in Chromium (156.0.8078.79), Firecracker (`3057dcb7`) and the poll interval, so their request medians do not isolate what the restore changes did to the request. c8 ran on a second boot of the instance type with its own image build: the first box was terminated by a spot reclaim during c8 (EC2's state reason, not in the run records), and that partial c8 is not kept. Each run is DNS-verified clean, with 0 failures in 230 attempts per arm. The replay logs are in `ejc3/fcvm-bench-records` at the same paths (`external-logs.json`). Index: `results/campaign-20261104-summary.json`.
+Four serial corpus runs of `make bench-chromium-corpus` on an AWS c8g.metal-48xl, on
+fcvm `0142e05e` (main after #1499, #1501 and #1503), with
+`ARMS=cdp,cdp-fast,html-fast,noop,noop-fast` and the default 5 ms target polling
+(#1495). fc-agent's restore work in them (the cdp arm's median `guest_phases.total_ms`
+in `restore-ack.jsonl`, over all 230 cdp rows of a run, warm-ups included) is 12.7 to
+18.8 ms per run, against 203.7 to 374.8 ms on 2026-10-22. They also differ from the
+2026-10-22 runs in Chromium (156.0.8078.79), Firecracker (`3057dcb7`) and the poll
+interval, so their request medians do not isolate what the restore changes did to the
+request. c8 ran on a second boot of the instance type with its own image build: the
+first box was terminated by a spot reclaim during c8 (EC2's state reason, not in the run
+records), and that partial c8 is not kept. Each run is DNS-verified clean, with 0
+failures in 230 attempts per arm. The replay logs are in `ejc3/fcvm-bench-records` at
+the same paths (`external-logs.json`). Index: `results/campaign-20261104-summary.json`.
 
 | run | configuration | fcvm source | record |
 |---|---|---|---|
@@ -272,28 +299,27 @@ current latency report; those measurements are follow-up research.
 
 ## The 2026-09-02 ladder and the 2026-08-16 withdrawal (history)
 
-A DNS-verified 2/4/8 vCPU ladder exists, measured 2026-09-02; it is below,
-under "The verified ladder". The 2026-08-16 ladder that used to stand here is
-withdrawn and stays withdrawn. Every run in that series (the ten gated
-campaign runs `results/reqbench-20260816-*-corpus`, the 2 vCPU rerun
-`results/reqbench-20260816-134130-corpus`, the three cpuprobe source runs, and
-the earlier `results/reqbench-20260814-042319-uffd`) has a source_revision that
-does not contain fcvm `90733b854e`. Before that commit pasta claimed the guest's
-port 53 and redirected it to the host's own resolver, so the guest resolved the
-corpus hostnames on the live internet instead of at the replay server;
-`scripts/probe-pasta-dns-gateway.sh` reproduces the redirect with the pinned
-pasta binary and no VM. Each directory carries a `WITHDRAWN` marker with the
-per-run evidence; `campaign_summary.py` refuses a marked run, and refuses the
-shape itself (hostname URLs with no recorded resolver) whether or not a marker
-is present. The raw records survive in
-`/home/ubuntu/src/fcvm-main/bench/chromium/results/`, the worktree the runs
-executed in, byte-identical to the sha256 each analysis.json records under
-`analysis_identity.inputs`, so the series can be re-analyzed without re-running.
-Re-analysis does not rehabilitate it: the current reqanalyze exits 5 on every
-record because the meta assigns no complete cell and the record names no
-resolver; on the 2026-08-16 runs the 15 s stall gate also fails, on 16 to 22
-elmundo load events per run, while the 2026-08-14 run has none over 15 s and
-passes it.
+A DNS-verified 2/4/8 vCPU ladder exists, measured 2026-09-02; it is below, under "The
+verified ladder". The 2026-08-16 ladder that used to stand here is withdrawn and stays
+withdrawn. Every run in that series (the ten gated campaign runs
+`results/reqbench-20260816-*-corpus`, the 2 vCPU rerun
+`results/reqbench-20260816-134130-corpus`, the three cpuprobe source runs, and the
+earlier `results/reqbench-20260814-042319-uffd`) has a source_revision that does not
+contain fcvm `90733b854e`. Before that commit pasta claimed the guest's port 53 and
+redirected it to the host's own resolver, so the guest resolved the corpus hostnames on
+the live internet instead of at the replay server; `scripts/probe-pasta-dns-gateway.sh`
+reproduces the redirect with the pinned pasta binary and no VM. Each directory carries a
+`WITHDRAWN` marker with the per-run evidence; `campaign_summary.py` refuses a marked
+run, and refuses the shape itself (hostname URLs with no recorded resolver) whether or
+not a marker is present. Each run's `analysis.json` is in `ejc3/fcvm-bench-records`
+(listed in `results/records-20260816.json`, and for `reqbench-20260814-042319-uffd` in
+`results/records-20260814.json`) and names the sha256 of its inputs under
+`analysis_identity.inputs`. The runs' `reqbench.jsonl` files are in neither repository,
+so the per-record figures in the list below cannot be rechecked from committed records.
+Re-analysis does not rehabilitate the series: the current reqanalyze exits 5 on every
+record because the meta assigns no complete cell and the record names no resolver; on
+the 2026-08-16 runs the 15 s stall gate also fails, on 16 to 22 elmundo load events per
+run, while the 2026-08-14 run has none over 15 s and passes it.
 
 What the records show, read from the same reqbench.jsonl files the figures
 came from:
@@ -315,10 +341,9 @@ came from:
   against the verified run): noop 41.0 vs 44.8 ms (the verified run is slower),
   resolve 155.8 vs 154.3, connect_total 173.0 vs 163.8, screenshot 82.8 vs
   80.3, navigate 598.4 vs 409.1. The two runs were measured on different
-  hosts: the withdrawn series on this box (`cell.host_kernel_release`
-  7.0.14-fcvm-cd6cd2b4b52e, boot hash acac488d), the verified run on a
-  6.17.0-1019-aws host (boot hash 34dd09df), each on its own golden and fcvm
-  binary. So neither the navigate change nor the 3.8 ms noop shift is
+  hosts: the withdrawn series on a host with `cell.host_kernel_release`
+  7.0.14-fcvm-cd6cd2b4b52e, the verified run on a 6.17.0-1019-aws host, each on
+  its own golden and fcvm binary. So neither the navigate change nor the 3.8 ms noop shift is
   attributed to the DNS fix. The withdrawn 982.9 is 37.9% above the
   verified 712.6 across that host change; how much of the gap is DNS is
   not measured.
@@ -332,6 +357,9 @@ baked into the snapshot. Every rung passed its gates: 202 measured non-warmup
 cdp requests, 0 failures in 230 attempts per arm (202 measured plus 28 warmup;
 exact 95% interval 0 to 1.59%), `dns-evidence.json` verdict clean with
 first_mismatch null, diag violations none, teardown failures none.
+
+The figures are the `blocking_ms` medians in each run's `analysis.json`
+(`results/records-20260902.json` lists them).
 
 | guest vCPUs | cdp p50 | CI | noop | record |
 |---|---|---|---|---|
@@ -370,8 +398,9 @@ The 4-to-8 difference is not in the render. Stage medians, cdp arm:
 navigate and screenshot both keep falling from 4 to 8. What rises is `resolve`,
 by 51.5 ms, and that stage is a poll, not a lookup. cdpdrive.py's
 `resolve_target` GETs `http://{cdp_host}/json/list` until the answer carries a
-page target, sleeping `RESOLVE_RETRY_S = 0.05` between attempts
-(`cdpdrive.py:107,184`). `cdp_host` is `127.0.0.2:9222` in every record, an IP
+page target, sleeping between attempts: 50 ms in these runs (`RESOLVE_RETRY_S`,
+still cdpdrive's own default; reqbench has passed 5 ms since 2026-11,
+`RESOLVE_POLL_MS`). `cdp_host` is `127.0.0.2:9222` in every record, an IP
 literal, so nothing is name-resolved. The GET goes to pasta's host-side listener
 for the forwarded port, the same path as `tcp_ms`; a poll gets a page target
 only once Chromium in the restored guest answers with one, and the records do
@@ -389,7 +418,7 @@ was later is not measured. The stage resolves nothing finer than its own 50 ms
 quantum, and it spans host and guest with no field separating the wait from the
 request.
 
-The box was not equally quiet at every rung. `load_max_1min` is 2.62 at
+The host was not equally quiet at every rung. `load_max_1min` is 2.62 at
 2 vCPU, 18.3 at 4 and 16.97 at 8, against 2.87 in the 2026-08-30 run, and the
 per-request samples in the campaign index have medians 2.14, 4.41 and 4.19. The
 quiet-box gate is checked only at run start, with a limit of 2.0. The noop arm,
