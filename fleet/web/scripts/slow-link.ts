@@ -114,7 +114,7 @@ await new Promise<void>((resolve) => {
 });
 const next = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-p", String(P.web)], {
   stdio: ["ignore", "pipe", "inherit"],
-  env: { ...process.env, FLEET_COORD_URL: `ws://localhost:${P.coordProxy}/live`, FLEET_MEDIA_URL: `http://localhost:${P.coord}/media` },
+  env: { ...process.env, FLEET_COORD_URL: `ws://localhost:${P.coordProxy}/live`, FLEET_MEDIA_URL: `http://localhost:${P.coord}/media`, FLEET_EXPLAINERS: "closed" },
 });
 children.push(next);
 await new Promise<void>((resolve) => next.stdout!.on("data", (d: Buffer) => d.toString().includes("Ready") && resolve()));

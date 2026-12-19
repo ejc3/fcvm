@@ -946,7 +946,8 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
         <main className={`wall${state.ui.returning ? " arrive" : ""}${idle ? " idle" : ""}`} data-version={view.version} style={covered ? { visibility: "hidden" } : undefined}>
           {stage}
           <header className="hud-top" data-hud="">
-            <ModeSwitch current="wall" showStarts={showStarts} />
+            {/* This row is full: the explainer card opens from the About panel instead (PlayDrawer.tsx). */}
+            <ModeSwitch current="wall" showStarts={showStarts} about={false} />
             <div className="actions" data-hud-box="">
               <span className="status">
                 {live}

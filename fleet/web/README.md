@@ -93,6 +93,7 @@ pnpm build && pnpm exec playwright test -c playwright.minecraft.config.ts  # min
 pnpm build && pnpm exec playwright test -c playwright.potato.config.ts   # potato mode only, against a mock host with eight players
 pnpm build && pnpm exec playwright test -c playwright.pages.config.ts    # pages mode only, against a mock renders host, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.topbar.config.ts   # every mode's top bar on 390, 360, 1280 and 1728 px screens: each control inside the viewport, 44 px tall on touch
+pnpm build && pnpm exec playwright test -c playwright.explainer.config.ts  # each mode's explainer card on a first visit, its cookie, Escape and reopening, on a desktop and an iPhone screen
 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm test:e2e   # also rewrites the pictures
 pnpm build && pnpm measure [16 50 100]       # decode and draw cost
 ```
@@ -194,6 +195,17 @@ knobs are at the top of `mock/main.ts`. `POST /mock/renders` sets faults: `{"ipv
 goes on serving), `{"absent": true}` (no host of the
 mode), `{"stopped": "fcvm/<page>"}`, `{"unsupported": "<page>"}`, `{"shots_fail": "<side>/<page>"}`,
 `{"shots_slow_ms": n}`, `{"hang": true}` (every handshake held unanswered), and `{"reset": true}`.
+
+**Explainer cards.** The first time a visitor opens a mode, a card over the demo says what is
+running there, what to try and what is notable (`core/explainer.ts`, `app/_wall/Explainer.tsx`).
+Close or Escape dismisses it, and "About this demo" opens it again. That control is an icon after
+the mode links, and a line of text in the "What is this?" panel and in the wall's About drawer.
+The wall's desktop row has no room for the icon, and neither has potato's row at 320 px. The
+dismissed modes are kept in one first-party cookie, `fleet_explained` (the modes' names joined by
+`.`, `Path=/`, a year, `SameSite=Lax`, `Secure` over HTTPS), which `page.tsx` reads, so a
+dismissed card is never in the server's HTML. `FLEET_EXPLAINERS=closed` keeps every card closed
+until its control opens it; the mock suites run that way, and `playwright.explainer.config.ts`
+runs the cards as a first visit gets them.
 
 ## Production
 

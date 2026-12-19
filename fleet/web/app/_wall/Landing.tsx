@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { landingPanelText, type LandingView, type LegendEntry } from "../../core/index.ts";
 import "./landing.css";
+import { ExplainerButton } from "./ExplainerButton.tsx";
 
 /**
  * The control and its panel keep their keys to themselves: a taken-over server's handlers listen on
@@ -136,6 +137,10 @@ export function Landing({ landing, colour, sheet = "bottom" }: { landing: Landin
             <p key={t}>{t}</p>
           ))}
           {landing.legend ? <PotatoLegend legend={landing.legend} colour={colour} /> : null}
+          {/* The mode's explainer card: this panel closes, and focus comes back to What is this? */}
+          <p>
+            <ExplainerButton as="text" before={() => { setOpen(false); return btnRef.current; }} />
+          </p>
         </div>
         </>,
         (btnRef.current?.closest("[data-landing-root]") as HTMLElement | null) ?? document.body,
