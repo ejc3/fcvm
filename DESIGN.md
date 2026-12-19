@@ -1931,9 +1931,13 @@ temporaries are left out.
   identity, which is the SHA-256 of the disk, and the digest in a store entry's name), so
   no external file is read to write the manifest. Where the snapshot recorded an identity
   for its image disk (it records one for an overlay storage image, and none for a Docker
-  archive disk), the disk's SHA-256 is computed as the disk is streamed, and the export
-  fails unless it is the recorded identity. An identity that is not `sha256:` and 64
-  lowercase hex digits is refused before anything is written. The pmem entries are checked
+  archive disk), the export fails unless the disk's SHA-256 is the recorded identity. One
+  processor computes it, more slowly than the archive is written, so a thread reads the disk
+  for it from the start of the export on. The archive has the disk by the time the answer is
+  there, and gets no trailer when it is wrong. The digest in the disk's row of the trailer
+  must be the same for the bytes that this thread read and for those that were written. An
+  identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
+  written. The pmem entries are checked
   as a restore checks them, before the first is opened and after the last is streamed.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
@@ -1957,13 +1961,20 @@ temporaries are left out.
 - When the memory image has been written and no memory server or VM holds it in use, the
   export asks the kernel to drop it from the page cache, as a memory server does for idle
   snapshots when it starts. Every other file of the snapshot's directory is dropped once it
-  is written, so a large disk does not hold the page cache while the memory image is read.
+  is written, so a large disk does not hold the page cache for the rest of the export. A
+  thread of its own does that, and the archive does not wait for it. The memory image is
+  looked through for zero pages, which the archive leaves out, while the disks are written.
+  Both this and the reading of the image disk for its SHA-256 are done ahead only when the export
+  may run on more than two processors and `MemAvailable` holds the two files. Elsewhere the
+  memory image is looked through when its entry begins, and the image disk is read once: its
+  SHA-256 is computed of the bytes as they are sent.
   The image disk and the pmem store entries are read by the running VMs of their image, so
   their page cache is left as the export found it: one is dropped after it is written only
-  if none of it was cached before the export read it (`mincore`), and is left alone when
-  that cannot be asked. It cannot be asked about a file the exporting user neither owns nor
-  can write (a rootless export of a disk root built): the kernel reports every page of such
-  a file as cached.
+  if none of it was cached before the export read it (`mincore`) and nobody else has it open
+  by then (the kernel refuses a write lease on it if so: a VM of the image that started during
+  the export). It is left alone when the first cannot be asked. It cannot be asked about a file
+  the exporting user neither owns nor can write (a rootless export of a disk root built): the
+  kernel reports every page of such a file as cached.
 - Before it writes anything, the export holds the image disk against the rules an import
   has for its place, its name and its identity (below), on the exporting host's image
   cache, and refuses a snapshot whose image disk an import refuses.

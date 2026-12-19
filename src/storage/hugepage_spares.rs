@@ -94,7 +94,7 @@ pub fn default_count() -> Result<usize> {
 }
 
 /// A field of `/proc/meminfo`, in KiB.
-fn meminfo_kib(field: &str) -> Result<u64> {
+pub(crate) fn meminfo_kib(field: &str) -> Result<u64> {
     parse_meminfo(&std::fs::read_to_string("/proc/meminfo")?, field)
 }
 

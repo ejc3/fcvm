@@ -1743,6 +1743,25 @@ impl Drop for ReadLease<'_> {
     }
 }
 
+/// Whether `file` is open a second time, here or in another process, other than through a duplicate
+/// of this descriptor: the kernel grants no write lease then (EAGAIN). Where it grants none for
+/// another reason, nobody can say, and this is false.
+pub(crate) fn is_open_elsewhere(file: &File) -> bool {
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `file` keeps open. The lease is given back at once. Whoever opens
+    // the file in between waits for that, and its signal is one that is ignored.
+    unsafe {
+        if libc::fcntl(fd, F_SETSIG, LEASE_BREAK_SIGNAL) != 0 {
+            return false;
+        }
+        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0 {
+            libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+            return false;
+        }
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+}
+
 /// What a refused `F_SETLEASE` means for the copy.
 #[derive(Debug, PartialEq, Eq)]
 enum LeaseRefusal {
