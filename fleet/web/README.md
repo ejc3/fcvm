@@ -203,7 +203,9 @@ the mode links, and a line of text in the "What is this?" panel and in the wall'
 The wall's desktop row has no room for the icon, and neither has potato's row at 320 px. The
 dismissed modes are kept in one first-party cookie, `fleet_explained` (the modes' names joined by
 `.`, `Path=/`, a year, `SameSite=Lax`, `Secure` over HTTPS), which `page.tsx` reads, so a
-dismissed card is never in the server's HTML. `FLEET_EXPLAINERS=closed` keeps every card closed
+dismissed card is never in the server's HTML. Close writes it from script and posts the mode to
+`/explained` (`app/explained/route.ts`), whose `Set-Cookie` sets it again: Safari keeps a cookie
+written by script for 7 days at most. `FLEET_EXPLAINERS=closed` keeps every card closed
 until its control opens it; the mock suites run that way, and `playwright.explainer.config.ts`
 runs the cards as a first visit gets them.
 

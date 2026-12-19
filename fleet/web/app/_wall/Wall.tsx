@@ -909,7 +909,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             {live}
             <div className="actions">
               <GithubLink href={view.isolation.link.href} label={GITHUB_LABEL} />
-              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" onClick={(e) => openDrawer("about", e.currentTarget)}>
+              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" data-explainer-return="" onClick={(e) => openDrawer("about", e.currentTarget)}>
                 <MenuIcon />
               </button>
             </div>
@@ -965,7 +965,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
                 <PauseIcon paused={view.pause.on} />
               </button>
               <GithubLink href={view.isolation.link.href} label={GITHUB_LABEL} />
-              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} onClick={(e) => openDrawer("about", e.currentTarget)} data-testid="menu">
+              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} onClick={(e) => openDrawer("about", e.currentTarget)} data-testid="menu" data-explainer-return="">
                 <MenuIcon />
               </button>
               {view.play ? (

@@ -3,7 +3,7 @@
 // server's HTML on the first visit, closed by its button and by Escape, remembered per mode in a
 // cookie that page.tsx reads, so a reload's HTML has no card, and opened again from the top row.
 
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Response } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import { EXPLAINER_COOKIE, EXPLAINER_MODES, EXPLAINERS, LEAD, REOPEN, type ExplainerMode } from "../core/explainer.ts";
 
@@ -17,6 +17,16 @@ async function serverHtml(page: Page, m: ExplainerMode): Promise<string> {
   expect(r.ok()).toBe(true);
   return r.text();
 }
+
+/** The server's answer to Close, which sets the cookie with Set-Cookie (Safari keeps a script's cookie 7 days at most). */
+const explainedPost = (page: Page): Promise<Response> =>
+  page.waitForResponse((r) => new URL(r.url()).pathname === "/explained" && r.request().method() === "POST");
+
+/**
+ * The card is in the server's HTML before its script runs, so a key or a click on it can arrive
+ * before hydration and be lost. The card takes focus when it mounts: wait for that before acting.
+ */
+const hydrated = (page: Page) => expect(dialog(page)).toBeFocused();
 
 async function cookieValue(page: Page): Promise<string | null> {
   const c = (await page.context().cookies()).find((x) => x.name === EXPLAINER_COOKIE);
@@ -43,7 +53,7 @@ test("a first visit gets the card in the server's HTML, as a labelled dialog tha
 
 test("Close hides it and remembers it: a reload's HTML has no card", async ({ page }) => {
   await page.goto(href("minecraft"));
-  await expect(dialog(page)).toBeVisible();
+  await hydrated(page);
   await page.getByTestId("explainer-close").click();
   await expect(card(page)).toHaveCount(0);
   expect(await cookieValue(page)).toBe("minecraft");
@@ -60,9 +70,63 @@ test("Close hides it and remembers it: a reload's HTML has no card", async ({ pa
   expect(await card(page).count()).toBe(0);
 });
 
+test("the server sets the dismissal cookie as well, for a year, adding to the modes already dismissed", async ({ page }) => {
+  await page.goto(href("phones"));
+  await hydrated(page);
+  let posted = explainedPost(page);
+  await page.getByTestId("explainer-close").click();
+  let r = await posted;
+  expect(r.status()).toBe(204);
+  expect(await r.headerValue("set-cookie")).toBe(`${EXPLAINER_COOKIE}=phones; Path=/; Max-Age=31536000; SameSite=Lax`);
+  await page.goto(href("windows"));
+  await expect(dialog(page)).toBeFocused();
+  posted = explainedPost(page);
+  await page.keyboard.press("Escape");
+  r = await posted;
+  expect(await r.headerValue("set-cookie")).toBe(`${EXPLAINER_COOKIE}=phones.windows; Path=/; Max-Age=31536000; SameSite=Lax`);
+});
+
+test("while the card is open nothing behind it takes focus or sees a key", async ({ page }) => {
+  await page.goto(href("starts"));
+  await expect(dialog(page)).toBeFocused();
+  // A control behind the card refuses focus.
+  const behind = page.locator('a[href*="mode="]').first();
+  expect(await behind.evaluate((el) => { (el as HTMLElement).focus(); return document.activeElement === el; })).toBe(false);
+  // With focus left on the page (browser chrome and back, a screen reader's cursor), Tab goes into the card.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("Tab");
+  expect(await page.evaluate(() => document.activeElement?.closest(".explainer-card") != null)).toBe(true);
+  // A key pressed there does not reach the demo's window listeners.
+  await page.evaluate(() => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    (window as unknown as { seen: string[] }).seen = [];
+    window.addEventListener("keydown", (e) => (window as unknown as { seen: string[] }).seen.push(e.key));
+  });
+  await page.keyboard.press("p");
+  await expect(dialog(page)).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { seen: string[] }).seen)).toEqual([]);
+});
+
+test("closing a first-visit card leaves focus on a control where the row has no About icon", async ({ page }) => {
+  // The wall's desktop row has no icon (its card opens from the About drawer), and nor has potato's row at 320 px.
+  const cases: [ExplainerMode, { width: number; height: number } | null][] = [["wall", null], ["potato", { width: 320, height: 640 }]];
+  for (const [m, size] of cases) {
+    if (size) await page.setViewportSize(size);
+    await page.goto(href(m));
+    await hydrated(page);
+    await page.keyboard.press("Escape");
+    await expect(card(page)).toHaveCount(0);
+    const at = await page.evaluate(() => {
+      const a = document.activeElement as HTMLElement | null;
+      return a && a !== document.body && a.getClientRects().length > 0 ? a.outerHTML.slice(0, 80) : null;
+    });
+    expect(at, `${m}: focus is on a visible control, not the page`).not.toBeNull();
+  }
+});
+
 test("Escape closes it, focus goes to the top row's control, and nothing of the card is left over the demo", async ({ page }) => {
   await page.goto(href("potato"));
-  await expect(dialog(page)).toBeFocused();
+  await hydrated(page);
   await page.keyboard.press("Escape");
   await expect(card(page)).toHaveCount(0);
   expect(await cookieValue(page)).toBe("potato");
@@ -74,6 +138,7 @@ test("Escape closes it, focus goes to the top row's control, and nothing of the 
 
 test("dismissing one mode leaves the other modes' cards", async ({ page }) => {
   await page.goto(href("phones"));
+  await hydrated(page);
   await page.getByTestId("explainer-close").click();
   await expect(card(page)).toHaveCount(0);
   for (const m of EXPLAINER_MODES.filter((x) => x !== "phones")) {
@@ -81,6 +146,7 @@ test("dismissing one mode leaves the other modes' cards", async ({ page }) => {
   }
   await page.goto(href("minecraft"));
   await expect(page.getByRole("dialog", { name: EXPLAINERS.minecraft.title })).toBeVisible();
+  await hydrated(page);
   await page.keyboard.press("Escape");
   expect(await cookieValue(page)).toBe("phones.minecraft");
   await page.goto(href("phones"));
@@ -92,6 +158,7 @@ test("dismissing one mode leaves the other modes' cards", async ({ page }) => {
 
 test("the top row's control opens a dismissed card again, and closing it returns focus there", async ({ page }) => {
   await page.goto(href("windows"));
+  await hydrated(page);
   await page.getByTestId("explainer-close").click();
   await expect(card(page)).toHaveCount(0);
   const open = page.getByTestId("explainer-open").filter({ visible: true }).first();
@@ -142,6 +209,7 @@ test("every card fits the screen, scrolls nothing sideways and keeps its text an
 
 test("the wall's card opens again from its About panel, where its full top row has no room for the control", async ({ page }, info) => {
   await page.goto(href("wall"));
+  await hydrated(page);
   await page.keyboard.press("Escape");
   await expect(card(page)).toHaveCount(0);
   if (info.project.name === "desktop") await expect(page.locator(".hud-top [data-testid=explainer-open]")).toHaveCount(0);
@@ -158,6 +226,7 @@ test("the wall's card opens again from its About panel, where its full top row h
 test("at 320 px, where potato's row has no room for the control, its card opens from What is this?", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await page.goto(href("potato"));
+  await hydrated(page);
   await page.getByTestId("explainer-close").click();
   await expect(card(page)).toHaveCount(0);
   await expect(page.getByTestId("explainer-open")).toBeHidden();

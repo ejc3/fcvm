@@ -115,7 +115,7 @@ export function Landing({ landing, colour, sheet = "bottom" }: { landing: Landin
     <div className="landing" data-testid="landing">
       <p className="landing-line" data-testid="landing-line" onKeyDown={keepKeys} onKeyUp={keepKeys} onFocus={releaseHeld}>
         <span data-testid="landing-text">{landing.line}</span>{" "}
-        <button ref={btnRef} type="button" className="landing-btn" aria-expanded={open} aria-controls={open ? panelId : undefined} data-testid="landing-button" onClick={() => {
+        <button ref={btnRef} type="button" className="landing-btn" aria-expanded={open} aria-controls={open ? panelId : undefined} data-testid="landing-button" data-explainer-return="" onClick={() => {
           const r = btnRef.current?.getBoundingClientRect();
           if (r) setAnchor({ x: r.left, y: window.innerHeight - r.top - 6 });
           releaseHeld();

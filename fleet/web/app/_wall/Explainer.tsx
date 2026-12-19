@@ -3,9 +3,11 @@
 // The card over a mode's demo the first time a visitor opens it (core/explainer.ts holds the words).
 // page.tsx reads the dismissal cookie and decides `startOpen`, so the server's HTML already holds
 // the card, or does not: it never appears after the page has drawn, and a visitor who closed it
-// never sees it flash. Closing writes the cookie; ExplainerButton (ExplainerButton.tsx) opens it
-// again. The card is static: no timer, no animation, no backdrop filter, so the demo under it keeps
-// drawing at its own cost.
+// never sees it flash. Closing writes the cookie from script at once and asks the server to set it
+// too (app/explained/route.ts), because Safari keeps a script's cookie 7 days at most.
+// ExplainerButton (ExplainerButton.tsx) opens the card again. While it is open everything else on
+// the page is inert and keys pressed outside it reach nothing. The card is static: no timer, no
+// animation, no backdrop filter, so the demo under it keeps drawing at its own cost.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { CLOSE, EXPLAINERS, LEAD, explainedCookie, explainedFromCookieHeader, parseExplained, type ExplainerMode } from "../../core/explainer.ts";
@@ -20,10 +22,15 @@ const keepKeys = (e: ReactKeyboardEvent) => {
 
 const visible = (el: HTMLElement) => el.isConnected && el.getClientRects().length > 0;
 
+/** Where focus goes when the card closes and nothing opened it (the server drew it): a control marked for it that is on screen. */
+const RETURN_SELECTOR = "[data-explainer-return]";
+
 function remember(mode: ExplainerMode): void {
   const dismissed = parseExplained(explainedFromCookieHeader(document.cookie));
   dismissed.add(mode);
   document.cookie = explainedCookie(dismissed, { secure: window.location.protocol === "https:" });
+  // The lasting copy: the server's Set-Cookie keeps its year in Safari. A failure leaves the script's copy.
+  void fetch("/explained", { method: "POST", body: mode, keepalive: true, credentials: "same-origin" }).catch(() => undefined);
 }
 
 export function ExplainerProvider({ mode, startOpen, children }: { mode: ExplainerMode; startOpen: boolean; children: ReactNode }) {
@@ -31,6 +38,7 @@ export function ExplainerProvider({ mode, startOpen, children }: { mode: Explain
   const buttons = useRef(new Set<HTMLButtonElement>());
   /** Where focus was when the card opened, to go back to when it closes. */
   const back = useRef<HTMLElement | null>(null);
+  const focusAfter = useRef<HTMLElement | null>(null);
 
   const show = useCallback((from: HTMLElement | null) => {
     back.current = from;
@@ -43,9 +51,15 @@ export function ExplainerProvider({ mode, startOpen, children }: { mode: Explain
     setOpen(false);
     const to = back.current;
     back.current = null;
-    const target = to && visible(to) ? to : [...buttons.current].find(visible);
-    target?.focus();
+    focusAfter.current = to && visible(to) ? to : ([...buttons.current].find(visible) ?? [...document.querySelectorAll<HTMLElement>(RETURN_SELECTOR)].find(visible) ?? null);
   }, [mode]);
+
+  // Focus goes back once the card is gone and the page under it is no longer inert.
+  useEffect(() => {
+    if (open) return;
+    focusAfter.current?.focus();
+    focusAfter.current = null;
+  }, [open]);
 
   const register = useCallback((el: HTMLButtonElement | null) => {
     if (el) buttons.current.add(el);
@@ -64,21 +78,48 @@ export function ExplainerProvider({ mode, startOpen, children }: { mode: Explain
 function ExplainerCard({ mode, onClose }: { mode: ExplainerMode; onClose: () => void }) {
   const e = EXPLAINERS[mode];
   const titleId = useId();
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const root = rootRef.current;
+    // Everything beside the card is inert while it is open: nothing behind it takes focus or a
+    // click, however focus left the card. Only what this card made inert is given back.
+    const made: HTMLElement[] = [];
+    for (const el of root?.parentElement?.children ?? []) {
+      if (el === root || !(el instanceof HTMLElement) || el.inert) continue;
+      el.inert = true;
+      made.push(el);
+    }
     // Focus moves into the card once it is on screen, whether the server drew it or a click opened it.
     cardRef.current?.focus();
     window.dispatchEvent(new Event(RELEASE_HELD_EVENT));
-    // The topmost layer takes Escape: the card closes and nothing under it sees the key.
-    const key = (ev: KeyboardEvent) => {
-      if (ev.key !== "Escape") return;
+    // The topmost layer takes the keys, in the capture phase before any of the demo's window
+    // listeners: Escape closes the card, and a key pressed with focus outside it (on the page
+    // itself) reaches nothing, while Tab brings focus back into the card.
+    const outside = (ev: KeyboardEvent) => {
+      const card = cardRef.current;
+      if (card === null || (ev.target instanceof Node && card.contains(ev.target))) return false;
       ev.stopPropagation();
-      ev.preventDefault();
-      onClose();
+      return true;
     };
-    window.addEventListener("keydown", key, true);
-    return () => window.removeEventListener("keydown", key, true);
+    const down = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        ev.preventDefault();
+        onClose();
+      } else if (outside(ev) && ev.key === "Tab") {
+        ev.preventDefault();
+        cardRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", down, true);
+    window.addEventListener("keyup", outside, true);
+    return () => {
+      window.removeEventListener("keydown", down, true);
+      window.removeEventListener("keyup", outside, true);
+      for (const el of made) el.inert = false;
+    };
   }, [onClose]);
 
   // Tab stays inside the card while it is open.
@@ -100,7 +141,7 @@ function ExplainerCard({ mode, onClose }: { mode: ExplainerMode; onClose: () => 
   };
 
   return (
-    <div className="explainer" data-testid="explainer" data-mode={mode}>
+    <div ref={rootRef} className="explainer" data-testid="explainer" data-mode={mode}>
       {/* A press outside closes the card, and nothing under it sees the press. */}
       <div
         className="explainer-scrim"

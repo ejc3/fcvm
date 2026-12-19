@@ -186,7 +186,7 @@ export function explainedValue(modes: Iterable<ExplainerMode>): string {
   return EXPLAINER_MODES.filter((m) => set.has(m)).join(".");
 }
 
-/** What `document.cookie` is assigned to remember `modes`: first-party, the whole site, a year, Lax, and Secure over HTTPS. */
+/** The cookie that remembers `modes`, as the server's Set-Cookie and as `document.cookie` is assigned it: first-party, the whole site, a year, Lax, and Secure over HTTPS. */
 export function explainedCookie(modes: Iterable<ExplainerMode>, opts: { secure: boolean }): string {
   return `${EXPLAINER_COOKIE}=${explainedValue(modes)}; Path=/; Max-Age=${EXPLAINER_COOKIE_MAX_AGE_S}; SameSite=Lax${opts.secure ? "; Secure" : ""}`;
 }
