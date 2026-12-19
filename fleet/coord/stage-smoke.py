@@ -1225,6 +1225,7 @@ def prove_pages(connection, deadline, probe, fetch, listed):
             return
         sha = m.get("sha256")
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            probe.seen = {"page": index[key[1]], "side": key[0]}
             raise AssertionError("a render names no image")
         pending[key] = sha
 
@@ -1245,6 +1246,8 @@ def prove_pages(connection, deadline, probe, fetch, listed):
             continue
         key = next(iter(pending))
         sha = pending.pop(key)
+        # A fetch, hash or decode failure below names this tile; a later success clears it.
+        probe.seen = {"page": index[key[1]], "side": key[0]}
         path = (shot.replace("{side}", urllib.parse.quote(key[0], safe=""))
                 .replace("{page}", urllib.parse.quote(key[1], safe="")).replace("{sha256}", sha))
         status, body = fetch(path)
@@ -1265,6 +1268,7 @@ def prove_pages(connection, deadline, probe, fetch, listed):
             flat.setdefault(key, []).append(spread)
             continue
         shown[key] = (width, height, spread)
+        probe.seen = None
     if len(shown) == len(want):
         detail = {"pages": len(ids), "tiles": len(want), "width": min(w for w, _, _ in shown.values()),
                   "height": min(h for _, h, _ in shown.values()),

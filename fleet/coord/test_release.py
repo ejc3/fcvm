@@ -1217,6 +1217,13 @@ class PagesProbeTests(unittest.TestCase):
         self.assertEqual(p.error[1], "every picture a page's tile sent is flat: a blank tile")
         self.assertEqual((p.seen["page"], p.seen["side"], p.seen["flatPictures"]), (1, "kitesurf", 1))
 
+    def test_an_image_that_fails_its_checks_names_its_page_and_side(self):
+        images = self.every_tile()
+        images[("kitesurf", "example.org")] = b"not a picture"
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, images))
+        self.assertFalse(p.ok)
+        self.assertEqual((p.seen["page"], p.seen["side"]), (1, "kitesurf"), p.line())
+
     def test_a_picture_smaller_than_a_page_fails(self):
         images = self.every_tile()
         images[("fcvm", "example.com")] = self.small
