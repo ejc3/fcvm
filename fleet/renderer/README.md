@@ -131,7 +131,7 @@ shots/             the images the "Measurement log" cites
 
 The image builds everything in `nvidia/cuda:12.8.1-devel-ubuntu24.04` and ships the two
 binaries (`fleet-renderer`, `fleet-renderer-test`) on `ubuntu:24.04` with no NVIDIA libraries
-(CDI injects the driver's). It builds for x86_64 and compiles `sm_75` (T4) SASS only (`GENCODE`
+(CDI injects the driver's). It is built and run on x86_64 hosts (g4dn, `fleet-lambda-image.yml`); the build itself pins only the GPU target, `sm_75` (T4) SASS (`GENCODE`
 in the `Makefile`).
 The build runs the host tests, which read `fleet/core/tests/autopilot_lap.json` and
 `fleet/web/core/layout.ts`, so `make image` passes those directories as build contexts.
