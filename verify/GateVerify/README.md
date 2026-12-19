@@ -28,7 +28,7 @@ says which recorded breaks changed.
 ## Build
 
 ```sh
-make verify              # all of CI's Lean job: lake build, the sweeps, the gate tests, the drift check, this search against search.expected
+make verify              # all of CI's Lean job, for every model in verify/: lake build, the sweeps, the gate tests, the drift check, this search against search.expected
 make verify-gate-search  # lake exe gate-breaks: the exhaustive search, every rule book
 make verify-gate-drift   # lake exe gate-seq check: the model's order against the Rust source
 ```
@@ -42,14 +42,14 @@ already installed. Peak memory is the largest single process:
 
 | Command | Wall time | Peak memory |
 |---|---|---|
-| `lake build` from cold, both models | 1 min 32 s | 1.5 GB |
+| `lake build` from cold, the wake-up model and this one (before the resume model was added) | 1 min 32 s | 1.5 GB |
 | `lake build GateVerify gate-breaks gate-seq` from cold, this model alone | 58 s | 1.5 GB |
 | `lake exe gate-breaks` (20 runs, 8 rule books, 2,318,222 states in all) | 7.2 s with 7 books; 8.7 s with 8 on a box shared with another job | 96 MB; 118 MB |
 | `lake exe gate-breaks design all-routed all-proxy` (2,493,312 states) | 15 s | 0.5 GB |
 | `lake exe gate-breaks limit=10000000 all-routed all-proxy` for today's five rule books | 7 min 40 s | 2.5 GB |
 | `lake exe gate-breaks limit=10000000 owed all-routed all-proxy` (7,051,483 states, both complete) | 42 s on a box shared with another job | 1.2 GB |
 
-CI runs the first and the third (as `summary`, compared with `search.expected`) in the one job,
+CI runs the whole `lake build` and the third command (as `summary`, compared with `search.expected`) in the one job,
 under its 15 minute cap (`../../.github/workflows/verify.yml`).
 
 ## The rule books
@@ -63,6 +63,7 @@ branch, because `main` moves from one to the next as the fixes land.
 | `flags` | a1e5fc687 | #2113: the TCP rule reads the packet's flags | from #2113 (a0ef91072) until #2124 landed |
 | `cookieA` | a80e1ad34 | #2124 at its first commit: SYN cookies refused, the restore's own list | never |
 | `cookieB` | 27add63dd | #2124 at its head: the mirror rule, a second dump, the write-back after the gate | from #2124 (57aa83bb6) until #2151 and #2154 landed |
+| `cookieB-one-dump` | none | `cookieB` without its second dump (`Today.cookieBOneLook`): what the second dump is for | never |
 | `cookieB-restart-kept` | none | `cookieB` with #2158 fixed and nothing else: a restarted fc-agent gets a container running again | never |
 | `owed` | da5f2bb22 and #2256 | #2151, #2154 and #2256's guard on `cookieB`: `snapshot create` refuses an unpublished clone, the host asks for the reopen until the gate opens or reports the source, the resume puts `rcu_expedited` back, the watchdog leaves a boundary in progress alone, a restarted agent serves the resume before its boot plan and holds its container's start | since #2154 landed (9b32c630c) |
 | `design` | none | `cookieB` with the repairs of `REPAIRS.md`; `owed` has five of them | not yet |
@@ -88,7 +89,7 @@ code").
 | `Limits.lean` | Connections inside the guest: the reset that takes the other end, the manifest's second look, and one end left alone by the kernel, which the model does not make |
 | `Proofs.lean` | The `design_*` theorems |
 | `Axioms.lean` | Fails the build if anything a module of the library declares rests on more than `propext`, `Quot.sound`, `Classical.choice`; pins the axioms of the cited theorems |
-| `../check-imports.sh` | Fails if a file of either model is not imported by its `Axioms.lean`, if the sweep is not that file's last command, or if an executable's module declares a theorem or an axiom. Outside lake, because lake does not elaborate `Axioms.lean` again when a file it does not import is added |
+| `../check-imports.sh` | Fails if a file of any model is not imported by its `Axioms.lean`, if the sweep is not that file's last command, or if an executable's module declares a theorem or an axiom. Outside lake, because lake does not elaborate `Axioms.lean` again when a file it does not import is added |
 | `../GateSearch.lean` | `lake exe gate-breaks`: breadth-first search, shortest runs |
 | `../GateSeq.lean` | `lake exe gate-seq`: the rule books' restore order against the order fc-agent's tests pin |
 
@@ -376,7 +377,7 @@ Each abstraction, and whether it can hide a break:
    the tracker and a little longer", entries for the modelled inbound tuples only, no timeouts.
    The runs that reproduce #2106 depend on exactly these rules. The kernel functions are cited
    and were read at v6.18.60; none was driven by a harness as the first model's were. The
-   faithfulness review compared the cited functions in 7.3.3 (some kernel profiles run it) and
+   faithfulness review compared the cited functions in 7.3.3 (the guest and host kernels now pin 7.3.8) and
    found them the same in substance, with one timeout different (`BREAKS.md`, `reusedTuple`).
 3. **A clone of an image taken inside a restore** (`State.again`): the old restore goes on and
    the watcher then begins the new epoch's. Whether the old restore's completion acknowledges
@@ -441,7 +442,8 @@ Cited in `Today.lean`, per commit. In short: `gate_chain_rules`, `UDP_GATE_INPUT
 `restore_syn_cookies` in fc-agent/src/snapshot_network.rs; `handle_clone_restore` in restore.rs;
 `apply_restore_epoch` and `watch_restore_epoch` in mmds.rs; the one-shots in main.rs;
 payload_freeze.rs; `loopback_client_snat_args` in network.rs; `setup_iptables_redirect_v4` and
-`setup_ip6tables_redirect` in proxy.rs; `agent::run` in agent.rs and `fetch_plan` in bootplan.rs
+`setup_ip6tables_redirect` in proxy.rs (since replaced by `redirect_rules`, which the model has not
+followed); `agent::run` in agent.rs and `fetch_plan` in bootplan.rs
 (what a restarted agent does); `create_snapshot_core` and the restore's MMDS document in
 src/commands/common.rs; the unit file in src/setup/rootfs.rs.
 

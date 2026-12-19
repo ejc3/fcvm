@@ -8,8 +8,15 @@ monitor writes after it has stored `health_status=healthy` in the clone's state 
 records an HTTP health check (`prep` boots the workload with `--health-check http://localhost/`), so
 healthy means the clone's network is up, fc-agent is connected and the workload answered HTTP through
 the clone's own network path. After the last clone, `run` reads `fcvm ls --json` and exits non-zero
-unless every clone its log calls healthy is healthy in its state file too, and when any clone failed.
-`fcvm ls` failing, or `pidstat` missing, blocks the run before it starts.
+when any clone failed, when none turned healthy, or when a clone its log calls healthy is not healthy
+in its state file. A failing `fcvm ls` or a missing `pidstat` blocks the run before it starts.
+
+`RESTORE.md` (where a restored clone's time goes between resume and fc-agent ready) and
+`pieces/RESULTS.md` (each piece of a start alone, then ramps and churn of real clones) are the
+committed records. Both were measured on a stock host kernel fcvm no longer uses, and say so. In
+the churn record there ("Real clones: churn") no rung is a sustained rate: the most starts a
+second over a 60 s window was 73.5, with 100 clones asked for. No committed record shows a
+higher sustained rate.
 
 ## Running
 
@@ -34,12 +41,16 @@ make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
   measures what a user's first burst gets.
 - `LAUNCHERS=` is the number of harness threads spawning clones (default 4); `popen_ms` in the summary
   shows whether spawning itself limits the rate.
+- `TIMEOUT=` fails a clone that is not healthy within that many seconds (default 180; 30 for
+  `churn`). `HOLD=` keeps every clone up that many seconds after the last turns healthy, so
+  `host.tsv` and `pidstat.log` record what idle clones cost. `RATE=` paces the starts (below).
 
 ## The store
 
-Measure with `/mnt/fcvm-btrfs` on local NVMe: a pbox `kvm-96` with `--local-nvme`, btrfs on the
-instance-store RAID0 (`/dev/md127`). A btrfs image on a loop device, even one whose file is in tmpfs,
-caps the store at the loop device's request queue (128 requests). Each clone's `rootfs.raw` is an
+Measure with `/mnt/fcvm-btrfs` on local NVMe: btrfs on a RAID0 of the host's instance-store
+devices (a metal instance with local NVMe). A btrfs image on a loop device, even one
+whose file is in tmpfs, caps the store at the loop device's request queue (128 requests by
+default). Each clone's `rootfs.raw` is an
 inode of its own, so no clone finds another's reads of its disk in the page cache.
 
 To compare stores, read the device's requests in flight (`/sys/block/<dev>/inflight`) and its read
@@ -48,7 +59,6 @@ recorded.
 
 `host.json` records the store's device, its backing file and that file's filesystem, and the
 `nr_requests` of the device, or of each member when it has members (an md RAID0).
-
 
 ## Churn: starts and stops at one rate
 
@@ -86,9 +96,10 @@ make bench-start-rate-churn PREP=/mnt/fcvm-btrfs/sr/prep/prep.json OUT=/mnt/fcvm
 host that cannot start clones fast enough holds fewer than `ALIVE` up. The summary prints the
 clones up and starting beside `ALIVE`.
 
-The run warms up until every start of the last 2 s (longer for a run that starts fewer than
-ten clones a second) took a namespace another clone had before (`generation` 2 or more in the
-clone's "running in a pooled namespace" line) and a lifetime has passed, measures a window of
+The run warms up until a lifetime has passed and every start of the last 2 s, at least 20 of
+them, took a namespace another clone had before (`generation` 2 or more in the clone's "running
+in a pooled namespace" line; the stretch is longer for a run that starts fewer than 20 clones a
+second), measures a window of
 `DURATION` seconds between two samples of the pool's counters, then stops everything.
 `summary.json` has `ok`, one entry of `conditions` for each line below, the window's figures
 under `observed`, and the same figures under `sustained` only when every condition holds
@@ -102,8 +113,8 @@ The run exits 1 unless every condition holds (`churn_verdict`, a test per condit
 | condition | what it refuses |
 |---|---|
 | window | a window under 60 s or under 10 lifetimes (`churn` refuses to start with such a `DURATION`) |
-| starts equal stops | starts and stops in the window more than 2% apart: a ramp, or a backlog of stops |
-| no failed clone | a clone that failed or exited before its stop in the window, and a clone still starting at the window's end after ten times the window's p99 (or `--timeout`, which must be under `DURATION`), whatever became of it after the end |
+| starts equal stops | starts and stops in the window more than 2% apart (2 clones at least): a ramp, or a backlog of stops |
+| no failed clone | a clone that failed or exited before its stop in the window, and a clone still starting at the window's end after the shorter of ten times the window's p99 and `TIMEOUT` (which must be under `DURATION`), whatever became of it after the end |
 | alive count flat | an alive count whose first and last tenth of the window differ by over 2% of `ALIVE` (one clone for a small run), or that swings by over 20% of it (5 clones for a small run), or whose samples do not cover the window (one within 2 s of each edge, none over 3 s apart) |
 | alive count accounted for | clones up plus starting more than 5% from `ALIVE`, or an alive count more than 10% from the start rate times the time a clone stayed up |
 | every start in a recycled namespace | a start in a namespace no clone had before, or in one the clone built for itself |
@@ -119,7 +130,8 @@ The run exits 1 unless every condition holds (`churn_verdict`, a test per condit
 A start counts as in `run`: the clone's own log says its health monitor saw the VM healthy.
 A stop counts when the clone's fcvm process has exited. Records: `samples.jsonl` (per clone:
 spawn, healthy, stop, exit, generation), `alive.tsv` (every 0.5 s), `pool.jsonl` (the pool's
-counters every second), `host.tsv`.
+counters every second), `host.tsv`, and `run.json` (what only the run knows: warm-up, the
+state check, what the drain left).
 
 ## Records (OUT)
 
@@ -130,10 +142,14 @@ counters every second), `host.tsv`.
 | `clones/<name>.log` | the clone's own output, each line prefixed with ms since its spawn |
 | `host.tsv` | once a second: load average, running and blocked tasks, MemAvailable |
 | `pidstat.log` | `pidstat -u -h` per process every 2 s |
-| `summary.json` | rate (overall, best 1 s window, best 5 s window, per second), latency percentiles, stage p50/p99, verification |
+| `phases.json` | monotonic and wall-clock times of the run's start, the last clone done, the end of `HOLD` and the end of teardown |
+| `summary.json` | rate (overall, best 1 s window, best 5 s window, per second, `rate_with_alive`), `pacing` for a paced run, latency percentiles, stage p50/p99, verification, and where the VM states were kept (`state_location`: the directory `fcvm ls --runtime-dir` names, and its filesystem) |
 
-`python3 bench/start-rate/startrate.py report DIR...` prints summaries again. Stage times are the
-harness's receive times of the marker lines, so they include pipe and scheduling delay on a loaded host.
+`python3 bench/start-rate/startrate.py report DIR...` prints summaries again. It refuses to print
+runs whose VM states were on different filesystems side by side unless given
+`--across-state-locations`, since a start's state writes are directory operations there. Stage
+times are the harness's receive times of the marker lines, so they include pipe and scheduling
+delay on a loaded host.
 
 ## Restore timeline: resume to fc-agent ready
 
@@ -150,11 +166,9 @@ It also counts which of fc-agent's restore-watcher wakes dispatched each restore
 resume -> epoch per wake: `reset` (the vsock transport reset Firecracker raises on every restore),
 `nudge` (the host's restore nudge), or `poll` (the watcher's backstop poll). The label says which
 wake the watcher took first, not why a restore was late. Which one wins depends on the snapshot,
-whether the watcher was waiting on its short poll or its long backstop when the snapshot was taken,
-so nearly every cell is all `reset` or all `poll`. Over 109 cells the resume -> epoch p50 was 4.6 ms
-for `reset` cells and 3.3 ms for `poll` cells, with overlapping p90 ranges. A long row in either is
-a delay in the guest after resume: the guest not being scheduled, or the watcher's own fetches,
-retries included.
+whether the watcher was waiting on its short poll or its long backstop when the snapshot was
+taken, so a snapshot's clones mostly take the same wake. A long row in either is a delay in the
+guest after resume: the guest not being scheduled, or the watcher's own fetches, retries included.
 
 ```bash
 python3 bench/start-rate/restore_timeline.py /mnt/fcvm-btrfs/sr/run-c128

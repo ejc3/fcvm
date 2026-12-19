@@ -41,19 +41,19 @@ seen on hardware.
 
 | Repair | Change | State |
 |---|---|---|
-| 1 | #2130: the x86_64 host kernel keeps a pending kick across a page-ready completion (`kernel/patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch`) | merged; the x64 runners boot it (kernel release `7.3.3-fcvm-2a778d7a8b2d`) since 10:33 UTC on 2026-11-25 |
+| 1 | #2130: the x86_64 host kernel keeps a pending kick across a page-ready completion (`kernel/patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch`) | merged; the x64 runners booted it (kernel release `7.3.3-fcvm-2a778d7a8b2d`) from 10:33 UTC on 2026-11-25. The host kernel is now 7.3.8 with the same patch |
 | 1 | #2146: the same patch in the x86 guest kernels that run KVM themselves (nested, phone, the mountinfo pair) | merged |
-| 2 | #2135: after a snapshot load the Firecracker fork kicks each vCPU saved RUNNABLE in a guest that was offered `KVM_FEATURE_PV_UNHALT`; `rootfs-config.toml` pins that fork (2a33289b55b7 for the default profile) | merged |
+| 2 | #2135: after a snapshot load the Firecracker fork kicks each vCPU saved RUNNABLE in a guest that was offered `KVM_FEATURE_PV_UNHALT`; `rootfs-config.toml` pinned that fork (2a33289b55b7 for the default profile); every x86_64 pin since carries the kick (`every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore`, `src/setup/rootfs.rs`) | merged |
 | 3 (`REPAIRS.md`) | the VMM never writes `mp_state` to a live VM | the comment at the fork's one call is in #2135; the assertion and the test are not written |
 
-Issues: #2131 and #2132 are closed. #2125 is open: Linux from v6.15 on still clears the kick
-(the patch is not upstream as of v7.3.3), so a host whose kernel fcvm does not build has it.
+Issues #2125, #2131 and #2132 are closed. Linux from v6.15 on still clears the kick (the patch
+is not upstream as of v7.3.3), so a host whose kernel fcvm does not build still has the hang.
 
 Which rule book a host runs under the fork fcvm pins now:
 
 | Host kernel | Rule book | Breaks (`BREAKS.md`) |
 |---|---|---|
-| fcvm's x86_64 host kernel (v7.3.3 with the patch) | `Design.rules` | none: proved |
+| fcvm's x86_64 host kernel (v7.3.3, modelled, or 7.3.8, shipped, each with the patch) | `Design.rules` | none: proved for v7.3.3 |
 | v6.15 or later without the patch, a distribution's included | `Partial.v733Kick` | 1 (#2125) and 3 (#2132) |
 | v6.14 or earlier | `Partial.v614Kick` | none: proved (`v614Kick_sound`) |
 
@@ -69,7 +69,7 @@ for this file: 14 x64 root lanes started between 11:08 and 15:55 UTC name that k
 ## Build
 
 ```sh
-make verify           # the build and every check the CI job runs (below)
+make verify           # the build and every check the CI job runs (below), for all three models
 make verify-search    # all 76 searches against WakeVerify/search.expected (JOBS=7: side by side)
 make verify-harness   # the model's kernel rules against the kernel's own functions (needs cc, network)
 ```
@@ -86,11 +86,16 @@ make verify-harness   # the model's kernel rules against the kernel's own functi
 | `search-expected.sh quick` | the 19 small searches against `WakeVerify/search.expected` | about 2 min, 1.2 GB |
 | `lake exe gate-seq check ../fc-agent/src/snapshot_network.rs owed` | the boundary model's restore order against the order fc-agent's tests pin, naming this tree's rule book ([`GateVerify/README.md`](GateVerify/README.md), "The model against the code") | under 1 s |
 | `lake exe gate-breaks summary` | the boundary model's search of every default configuration and rule book against `GateVerify/search.expected` | about 10 s |
+| `lake exe resume-breaks` | the resume model's search of every configuration and rule book against `ResumeVerify/search.expected` ([`ResumeVerify/README.md`](ResumeVerify/README.md)) | not measured |
+| `lake exe resume-breaks mutants` | each of the resume model's mutants against `ResumeVerify/mutants.expected` | not measured |
+| `lake exe resume-breaks traces`, `gen-resume-breaks.py` | the shortest runs regenerated and compared with `ResumeVerify/Breaks.lean` | not measured |
+| `lake exe resume-breaks mutants traces`, `gen-resume-breaks.py mutants` | the same for the mutants, against `ResumeVerify/MutantBreaks.lean` | not measured |
 
 The toolchain is pinned in `lean-toolchain` (`leanprover/lean4:v4.35.0`; elan installs it on first
 use). Lean's core only: no Mathlib, no other package. The costs are from a shared arm64 dev box
 (Neoverse) with the toolchain installed, one run each: they say what to expect, and are not
-benchmarks. All of `make verify` on a built directory took 2 min 48 s and 1.6 GB. `make verify-search` is 76 searches and 449.8 million states: about 45 min of CPU and
+benchmarks, and the `lake build` and `make verify` figures predate the resume model. All of
+`make verify` on a built directory took 2 min 48 s and 1.6 GB. `make verify-search` is 76 searches and 449.8 million states: about 45 min of CPU and
 3.3 GB in one process, or 7 min 53 s with `JOBS=7` (one process a rule book, 3.3 GB each).
 
 ## The files
@@ -278,7 +283,7 @@ exits 1. Before it compares anything `run.sh` checks that every run of `Breaks.l
 `recordedRuns`, the hand-kept list `hostops` replays.
 
 A step that cannot be carried out ends the run as BLOCKED with exit status 2, never as agreement
-and never as a disagreement (exit 1). `harness/test-run.sh` injects five such failures through a
+and never as a disagreement (exit 1). `harness/test-run.sh` injects six such failures through a
 stand-in tool on PATH and checks each: `hostops` failing after ten rows, the self-test's `diff`
 exiting 2 and exiting 0, a kernel's own `diff` exiting 2, the count of differing operations
 unreadable, and the compiler failing. It does not inject a crash of the compiled functions, a
@@ -391,7 +396,8 @@ the pin since. Between the two, `lib.rs` and `vstate/vcpu.rs` are unchanged and
 | `MSR_IA32_TSC_DEADLINE` restored last | arch/x86_64/vcpu.rs:40-47, 514-517 |
 | `Ioctl.kick`: after every vCPU's state and the VM's, `KVM_SIGNAL_MSI` in remote-read mode to each vCPU saved RUNNABLE | at 2a33289b55b7: `restore_kvm_state` arch/x86_64/vm.rs:256-269, `kick_runnable_vcpus` :299-326, `pv_kick_target` :109-128; called from builder.rs:499 |
 
-fcvm's own restore loads the snapshot with `resume_vm: false` (`src/commands/common.rs:4315-4319`),
+fcvm's own restore loads the snapshot with `resume_vm: false` (`restore_from_snapshot`,
+`src/commands/common.rs`),
 patches the root drive and resumes; it issues no KVM state ioctl of its own, so it is the `clone`
 then `resume` of the model. Its userfaultfd server is the source of the host page faults
 (`faultPv`, `faultSynth`), which may start wherever the guest has interrupts on and complete at any
@@ -447,11 +453,11 @@ restore) is the third model, [`ResumeVerify`](ResumeVerify/README.md).
 request that changes `verify/**`, the kernel patch the harness applies, or
 fc-agent/src/snapshot_network.rs, whose pinned order the boundary model's drift check reads (no
 base-branch filter, so stacked pull requests are checked) and on every push to main. It runs
-the eight steps of `make verify` (the table under "Build"), capped at 15 minutes. elan comes from a checksum-pinned release
+the twelve steps of `make verify` (the table under "Build"), capped at 15 minutes. elan comes from a checksum-pinned release
 file, the toolchain is the one `lean-toolchain` names, and both are cached with the build
 directory. It is a workflow of its own and is not part of `Summary`.
 `tests/test_ci_workflow_coverage.rs` (`the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main`)
-pins its triggers and each of the eight lines of its build step.
+pins its triggers and each of the twelve lines of its build step.
 
 A second job, `search`, runs all 76 searches against `search.expected` when the workflow is
 dispatched by hand (`gh workflow run verify.yml --ref <branch>`): run it after a change to

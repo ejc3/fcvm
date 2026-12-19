@@ -6,7 +6,7 @@ snapshot restores and for the AWS ways of starting the same workload, in one int
 
 | lane | t0 | compute |
 |---|---|---|
-| `fcvm-file` | `fcvm snapshot run --snapshot <tag>` spawned | VM on the campaign host, memory file mapped (the wall's path) |
+| `fcvm-file` | `fcvm snapshot run --snapshot <tag>` spawned | VM on the campaign host, memory file mapped (Firecracker's File backend) |
 | `fcvm-uffd` | `fcvm snapshot run --pid <serve>` spawned | same, memory paged in by `fcvm snapshot serve` |
 | `ec2-launch` | `RunInstances` | c8g.medium from an AMI holding the workload |
 | `ec2-start` | `StartInstances` | the same AMI, stopped |
@@ -18,7 +18,9 @@ snapshot restores and for the AWS ways of starting the same workload, in one int
 
 t1 for every lane: a GET from the campaign host has read a complete `200` answer.
 
-The published campaign runs eight lanes, every one but `ecs-fargate`. The AWS side (ejc3/aws `boot-race.tf`) keeps
+The published campaign, `boot-race-20261114d`, ran eight lanes, every one but `ecs-fargate`, 30 samples each
+(`samples.jsonl` in ejc3/fcvm-bench-records, listed in `results/records-boot-race-20261114d.json`; the setup it ran
+in is `results/boot-race-20261114d/setup.json`). The AWS side (ejc3/aws `boot-race.tf`) keeps
 the Fargate lane off: a task without a public IP pulls its image through ECR interface endpoints, which bill by the
 hour and change ECR DNS for the whole VPC, and they have no reviewed teardown yet. boot-race-launcher refuses the lane
 while its subnet is unset. The page names it as not run, with that reason.
@@ -29,8 +31,8 @@ after RunTask; t0 is the time before, and the invoke's own cost is recorded besi
 
 ## Files
 
-- `workload/`: the program every lane runs (std-only Rust, static). In HTTP mode it serves `GET /`; as a Lambda
-  custom runtime `bootstrap` it runs the Runtime API loop, and exits after each response when
+- `workload/`: the program every lane runs (std-only Rust, static). In HTTP mode it answers every request on port
+  8080 with JSON; as a Lambda custom runtime `bootstrap` it runs the Runtime API loop, and exits after each response when
   `BOOT_RACE_EXIT_AFTER_RESPONSE=1`. Each answer carries a random id drawn at process start and the kernel boot id.
 - `box-setup.sh` and `scratch.py`: prepare a fresh benchmark worker (host settings, Btrfs on verified instance storage,
   fcvm at a pinned commit, the workload image). Copy both files into the same directory.
@@ -45,6 +47,8 @@ after RunTask; t0 is the time before, and the invoke's own cost is recorded besi
   `race.py setup`); `render.py` refuses page data holding instance,
   image or account ids, ARNs or addresses. The raw samples and REPORT lines go to ejc3/fcvm-bench-records with
   errors scrubbed; `bench/boot-race/results/records-<campaign>.json` lists them.
+- `summary.py`: copies the published page's numbers into `fleet/web/app/boot-race/summary.json` for the fleet web
+  page, with the campaign id, records commit, time window and each lane's configuration.
 
 ## Running a campaign
 
@@ -55,17 +59,17 @@ so the ECS container instance (launched by `ecs-host`, never restarted) bounds t
 of `cleanup`. Lambda recycles an idle environment after some minutes, so `lambda`, which primes the warm function,
 runs after `ecs-host` and `run` starts right after it.
 
-1. On primary FCVM ARM, use the dedicated Ohio benchmark worker managed by [ejc3/aws](https://github.com/ejc3/aws).
-   From that checkout, run:
+1. Start the benchmark worker that [ejc3/aws](https://github.com/ejc3/aws) manages, in us-east-2 (`REGION` in
+   `worker_aws.py`). From an ejc3/aws checkout:
 
    ```bash
    scripts/benchmark-worker.sh up
    scripts/benchmark-worker.sh ssh 'cloud-init status --wait'
    ```
 
-   Save the instance ID printed by `up` for teardown. This is a paid bare-metal Spot worker with local
-   instance storage. Copy files by streaming a tar archive over `scripts/benchmark-worker.sh ssh`. An
-   ordinary pbox does not have the benchmark worker role.
+   Keep the instance ID `up` prints for teardown. The worker is a paid bare-metal Spot instance with local
+   instance storage and the role that may assume `boot-race-driver`; a host without that role cannot run the AWS
+   lanes. Copy files to it by streaming a tar archive over `scripts/benchmark-worker.sh ssh`.
 2. Build the workload on an arm64 machine (`make build-boot-race-workload`) and copy the binary,
    `workload/Containerfile`, `workload/boot-race.service`, `box-setup.sh` and `scratch.py` to `~/boot-race/` on the
    box, with the binary and Containerfile also in `~/boot-race/img/`. Run `box-setup.sh <fcvm commit>` there before
@@ -95,10 +99,10 @@ runs after `ecs-host` and `run` starts right after it.
    `cleanup` stops the campaign's ECS tasks directly even if the monthly budget denies the launcher.
    The AWS driver policy must grant `ecs:StopTask` on the boot-race cluster before starting a campaign.
 
-   Copy `$RESULTS` back to the dev box while the run goes; it is on the box's instance store.
-4. Stop `fcvm snapshot serve` and copy the results back. On ARM, run
-   `scripts/benchmark-worker.sh down i-...` with the instance ID from step 1.
-5. On the dev box, render the page and the scrubbed records, then move the raw records out of the repository:
+   Copy `$RESULTS` off the worker while the run goes; it is on the worker's instance store.
+4. Stop `fcvm snapshot serve` and copy the results back. From the ejc3/aws checkout, run
+   `scripts/benchmark-worker.sh down <instance id>` with the instance ID from step 1.
+5. On the machine that holds the fcvm and records checkouts, render the page and the scrubbed records, then move the raw records out of the repository:
 
    ```bash
    python3 bench/boot-race/render.py $RESULTS --records-out bench/boot-race/results/$CAMPAIGN  # page + scrubbed records
