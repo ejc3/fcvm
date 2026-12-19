@@ -594,7 +594,8 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
         ("NAME", "last"),
         ("HOST_IPV6", "2001:db8::4"),
     ];
-    let vm = host.start("restore", &last).await?;
+    // Nobody saves this one, so it runs without the record of the pages it writes.
+    let vm = host.start("restore_untracked", &last).await?;
     let read = host.in_container("last", "sha256sum /tmp/www/own").await?;
     assert_eq!(read, written);
     vm.stop().await;
