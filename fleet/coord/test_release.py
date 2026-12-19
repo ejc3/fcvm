@@ -1224,6 +1224,34 @@ class PagesProbeTests(unittest.TestCase):
         self.assertFalse(p.ok)
         self.assertEqual((p.seen["page"], p.seen["side"]), (1, "kitesurf"), p.line())
 
+    def test_a_socket_failure_after_a_404_names_no_tile(self):
+        # The 404 is not a failure of that tile: a later, unrelated failure must not name it.
+        now = time.time() * 1000
+        messages = [{"type": "hello", "at": now, "pages": [{"id": p} for p in self.PAGES],
+                     "shot": "/shot/{side}/{page}/{sha256}.jpg"},
+                    {"type": "render", "ok": True, "side": "kitesurf", "page": self.PAGES[1],
+                     "at": now, "sha256": "a" * 64}]
+
+        class Connection:
+            def send(self, message):
+                pass
+
+            def message(self, deadline):
+                if not messages:
+                    raise TimeoutError()
+                m = messages.pop(0)
+                return 1, m if isinstance(m, bytes) else json.dumps(m).encode()
+
+        def fetch(path):
+            messages.append(b"not json")
+            return 404, b""
+
+        p = smoke.Probe("pages", "renders", "v4")
+        with self.assertRaisesRegex(AssertionError, "not JSON"):
+            smoke.prove_pages(Connection(), time.monotonic() + 4, p, fetch,
+                              [{"id": page} for page in self.PAGES])
+        self.assertIsNone(p.seen)
+
     def test_a_picture_smaller_than_a_page_fails(self):
         images = self.every_tile()
         images[("fcvm", "example.com")] = self.small

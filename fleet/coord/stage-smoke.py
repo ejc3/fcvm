@@ -1246,13 +1246,15 @@ def prove_pages(connection, deadline, probe, fetch, listed):
             continue
         key = next(iter(pending))
         sha = pending.pop(key)
-        # A fetch, hash or decode failure below names this tile; a later success clears it.
+        # A fetch, hash or decode failure below names this tile; a 404, a flat picture or a pass
+        # clears it, so a later failure of something else does not name it.
         probe.seen = {"page": index[key[1]], "side": key[0]}
         path = (shot.replace("{side}", urllib.parse.quote(key[0], safe=""))
                 .replace("{page}", urllib.parse.quote(key[1], safe="")).replace("{sha256}", sha))
         status, body = fetch(path)
         if status == 404:
             not_found += 1
+            probe.seen = None
             continue  # the tile has moved on four images since: its next render is fetched instead
         if status != 200:
             raise AssertionError("the renders host did not serve an image its socket named")
@@ -1266,6 +1268,7 @@ def prove_pages(connection, deadline, probe, fetch, listed):
         spread = max(picture) - min(picture)
         if spread < FLAT_SPREAD:
             flat.setdefault(key, []).append(spread)
+            probe.seen = None
             continue
         shown[key] = (width, height, spread)
         probe.seen = None
