@@ -17,6 +17,7 @@ use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 use crate::uffd::handover::{self, HandOver, Holes};
 use crate::uffd::holes::{HoleMap, MemfdHoles, MemfdRun, ResidentWindow};
 use crate::uffd::prefetch;
+use crate::uffd::stall;
 use crate::uffd::warmup::{host_page_size, Warmer};
 use crate::uffd::working_set::{PageSet, WorkingSetKey, WorkingSetPersistence, WorkingSetStore};
 
@@ -1075,7 +1076,9 @@ fn spawn_hole_map_build(
         .name("fcvm-holes".to_string())
         .spawn(move || {
             let started = std::time::Instant::now();
+            let call = stall::enter(stall::Call::Holes);
             let map = HoleMap::from_file(&file, mem_size);
+            drop(call);
             drop(file);
             publish_file_holes(&snapshot, &source, map, started.elapsed());
         });
@@ -1871,6 +1874,20 @@ impl UffdServer {
             .take()
             .context("the Unix socket was taken by another run")?;
 
+        // Until this server stops.
+        let _watch = match stall::watch(&self.snapshot_id) {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                warn!(
+                    target: "uffd",
+                    snapshot = %self.snapshot_id,
+                    %error,
+                    "nothing will say when page faults of the guest wait for a call"
+                );
+                None
+            }
+        };
+
         // A COPY server's memory file can hold millions of data runs, so its holes are
         // mapped on a thread of their own once clones can connect. Faults are served from
         // the file until the map is published, which reads a hole as zeros all the same.
@@ -2414,6 +2431,7 @@ fn copy_page(
             )
         })?;
 
+    let call = stall::enter(stall::Call::Fill);
     // SAFETY: `src` is `page_size` readable bytes that outlive the ioctl, and `page` is a
     // granule-aligned address inside a region the clone registered with this uffd.
     let result = if protect {
@@ -2428,6 +2446,7 @@ fn copy_page(
             )
         }
     };
+    drop(call);
     let Err(e) = result else {
         return Ok(FaultOutcome::Resolved);
     };
@@ -3606,6 +3625,7 @@ fn fill_on_worker(
 /// Touch every host page of `[offset, offset + len)` of the snapshot mapping, which reads it
 /// into the page cache, before the fill takes the gate.
 fn read_source_range(mmap: &[u8], offset: usize, len: usize) {
+    let _call = stall::enter(stall::Call::Read);
     let host_page = host_page_size() as usize;
     let end = offset.saturating_add(len).min(mmap.len());
     let mut at = offset;
@@ -4430,6 +4450,8 @@ impl ReplayGate {
     /// Hold while reading an event and recording a REMOVE. Returns once no copy is in flight;
     /// a worker that arrives meanwhile parks until the read finishes.
     fn reading(&self) -> ReadingGuard<'_> {
+        // Marked only once it has to wait.
+        let mut waits = None;
         // Phase 1: acquire the exclusive READING bit.
         loop {
             let s = self.state.load(Ordering::Acquire);
@@ -4465,6 +4487,7 @@ impl ReplayGate {
             } else {
                 s
             };
+            waits.get_or_insert_with(|| stall::enter(stall::Call::Gate));
             futex_wait_bitset(&self.state, expected, Self::BIT_COPIER);
         }
 
@@ -4492,6 +4515,7 @@ impl ReplayGate {
             } else {
                 s
             };
+            waits.get_or_insert_with(|| stall::enter(stall::Call::Gate));
             futex_wait_bitset(&self.state, expected, Self::BIT_READER);
         }
     }
@@ -13205,6 +13229,54 @@ mod tests {
             "the held fault gets the snapshot's bytes once its read is back"
         );
         assert_eq!(state.fault_count, 2);
+    }
+
+    /// A call that a fault of the guest waits for is seen while it lasts and when it is over:
+    /// a worker's read of the memory file, a copy on the handler, a replay copy, and the
+    /// handler's wait for the copies in flight.
+    #[test]
+    fn a_call_that_holds_up_a_fault_is_seen_while_it_lasts() {
+        use stall::Call;
+        const PAGE: usize = HeldSourceClone::PAGE;
+
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        let PageSource::Copy { mmap, .. } = &*clone.source else {
+            unreachable!()
+        };
+        let gate = ReplayGate::default();
+        let copy = |page: usize| {
+            let outcome = copy_page(
+                &clone.uffd,
+                "held",
+                mmap,
+                clone.guest_addr(page),
+                page * PAGE,
+                PAGE,
+                false,
+            );
+            assert!(matches!(outcome.unwrap(), FaultOutcome::Resolved));
+        };
+        let replay = |page: usize| {
+            let segment = prefetch::Segment {
+                host_addr: clone.guest_addr(page),
+                file_offset: (page * PAGE) as u64,
+                len: PAGE,
+            };
+            let source = prefetch::Source::Copy(&mmap[..]);
+            prefetch::populate_chunk(&clone.uffd, &source, &segment, 0, PAGE, "held")
+                .unwrap_or_else(|_| panic!("the replay copy was refused"));
+        };
+        let read = |page: usize| read_source_range(mmap, page * PAGE, PAGE);
+        let calls: [(Call, &(dyn Fn(usize) + Sync)); 3] = [
+            (Call::Read, &read),
+            (Call::Fill, &copy),
+            (Call::Fill, &replay),
+        ];
+        for (page, (call, run)) in calls.into_iter().enumerate() {
+            stall::assert_seen(call, || run(page), || clone.serve_source(page));
+        }
+        let copying = gate.copying();
+        stall::assert_seen(Call::Gate, || drop(gate.reading()), || drop(copying));
     }
 
     /// A fault's read-size bucket: 1, 2, 3-4, 5-8, 9-16, 17-32, 33 and up.

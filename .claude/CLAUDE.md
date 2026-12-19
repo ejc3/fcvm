@@ -3905,6 +3905,12 @@ fcvm snapshot run --pid <serve_pid> --name clone1
 - Each VM gets dedicated async task (JoinSet) for page faults
 - All clone tasks share one `Arc<PageSource>`: the copy-mode mapping or the
   minor-mode memfd.
+- A call that a page fault of the guest can wait for is logged as a warning once it has
+  taken a second, and again each time it has taken twice as long (`src/uffd/stall.rs`): a
+  read of the memory file, a copy into the guest, and the handler's wait for the copies in
+  flight. A walk of the memory file's holes that takes so long is logged the same way, as
+  information. Each call is marked where it is made, because its thread is inside the kernel
+  and logs nothing. The server's thread `fcvm-stalls` looks at the marks.
 - The serve runs until SIGTERM, or SIGINT when none of its clones is running (with
   clones running, a second SIGINT within 3 s), or until the server task fails.
   Shutdown stops this serve's clones first (SIGTERM, then SIGKILL after a timeout)
