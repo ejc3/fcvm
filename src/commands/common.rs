@@ -1666,9 +1666,10 @@ fn merge_with(
         size
     );
 
-    // Both passes find the diff's data with SEEK_DATA and SEEK_HOLE in a loop of their own, a window at a time. A
-    // diff on FUSE is flushed here, once, before the first of those seeks: until then a page still dirty in the
-    // page cache reads as a hole there, and the merge would leave it out of the base.
+    // Both passes find the diff's data with SEEK_DATA and SEEK_HOLE in a loop of their own, a window at a time. The
+    // diff is flushed here, once, before the first of those seeks: until then a page still dirty in the page cache
+    // reads as a hole on FUSE, and the merge would leave it out of the base, and many of them make each seek slow on
+    // btrfs. A diff that its VMM synced costs nothing here.
     let diff = std::fs::File::open(diff_path)
         .with_context(|| format!("opening diff snapshot: {}", diff_path.display()))?;
     crate::uffd::flush_for_hole_walk(&diff)
@@ -18843,10 +18844,10 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     }
 
     /// A merge seeks for the diff's data in loops of its own (`window_writes`, `diff_has_data_at`), not through
-    /// `uffd::for_each_data_run`, so it gives the diff the flush a file on FUSE needs itself, before either pass
+    /// `uffd::for_each_data_run`, so it gives the diff the flush a walk needs itself, before either pass
     /// starts. No fake filesystem misreports dirty pages to SEEK_HOLE, so the order is pinned by the source.
     #[test]
-    fn a_merge_flushes_a_diff_on_fuse_before_it_seeks_for_its_data() {
+    fn a_merge_flushes_its_diff_before_it_seeks_for_its_data() {
         let source = include_str!("common.rs");
         let start = source
             .find("\nfn merge_with(")

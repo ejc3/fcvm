@@ -1059,7 +1059,7 @@ fn open_for_hole_walk(file: &File) -> std::io::Result<File> {
 }
 
 /// Build the hole map of `file` on a thread of its own and publish it into `source`, a COPY
-/// page source, when it is whole. The walk flushes a memory file on FUSE first
+/// page source, when it is whole. The walk writes the memory file to disk first
 /// ([`HoleMap::from_file`]), and it moves the file offset, so `file` is a description of its
 /// own ([`open_for_hole_walk`]). The source is weak, so the build keeps nothing alive: a
 /// server dropped before the build ends gets nothing published.
