@@ -4689,6 +4689,7 @@ fn host_config(
         capacity_retry: Duration::from_millis(300),
         lost_launch_ttl: Duration::from_secs(60),
         agent_deadline: Some(Duration::from_secs(300)),
+        console_probe: None,
         hello_failures: Default::default(),
     }
 }
