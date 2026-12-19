@@ -2,9 +2,10 @@
 
 Status: **built**. The wall runs at https://fcvm.dev; this document began as its design and is kept current with the code.
 
-A web page shows every GPU in a cluster as a live tile. The cluster runs all the time on
-spot instances, uses every GPU it has, and grows and shrinks as spot capacity comes and
-goes. Each tile is a Firecracker VM with
+A web page shows every GPU in a cluster as a live tile. The cluster runs on spot instances
+while someone watches, and sleeps after 10 minutes with no active viewer or an hour with no
+new one (`idle_scale_down_secs`, `sleep_without_new_viewer_secs`, `fleet/core/src/state.rs`).
+Awake, it uses every GPU it has, and grows and shrinks as spot capacity comes and goes. Each tile is a Firecracker VM with
 one NVIDIA GPU passed through, running a renderer whose frames stream to the browser.
 Anyone watching can relaunch a tile or change what it renders, and everyone watching sees
 the same state and the same button presses in the same order. The point is to show that
@@ -160,7 +161,8 @@ agent (Rust, `fcvm fleet agent`)         renderer in the slot's VM (container, G
   one per GPU host: spot g4dn.metal / g5g.metal the coordinator launches, several regions
    |  spawns, supervises, tears down
    v
-fcvm snapshot run --snapshot <gold> --gpu <sbdf> --network routed --ipv6-address <slot addr>
+fcvm podman run --kernel-profile gpu --gpu <sbdf> --network routed --ipv6-address <slot addr> <renderer image>
+  (a hit on the host's pre-start snapshot of the renderer)
 ```
 
 Locally the same binaries run on one machine: the coordinator starts the agent as a child
@@ -220,8 +222,10 @@ up to three hosts; a quota increase raises it.
 
 A host boots a fixed AMI (Ubuntu, IOMMU on, GPUs bound to vfio-pci, fcvm and its assets for
 that architecture, the agent as a systemd unit), so a replacement host joins in minutes
-without building anything. The agent builds the gold snapshot on first start and keeps it
-on the instance store. A spot interruption notice (two minutes) makes the agent report its
+without building anything. The image also holds the pre-start snapshot of the renderer that
+the agent's launches restore: `fleet/ami/host/warm-root.sh` starts one GPU VM the way the
+agent starts a slot while the image is built (`VmSpec::for_slot`, `src/fleet/agent/vm.rs`),
+so a woken host's first launches restore it instead of booting cold. A spot interruption notice (two minutes) makes the agent report its
 slots as draining; the coordinator stops sending relaunches there and takes the host's GPUs
 off the wall. With one awake host per region, which is what the spot quota holds, the
 replacement is launched when EC2 takes the instance.
@@ -312,14 +316,16 @@ desired generation, and makes the host match:
   them. A slot names one of them; two slots naming one GPU is refused by the coordinator.
 - **Reconcile.** For each slot, if the running VM's generation is below the desired one, it
   tears the VM down, waits until the old Firecracker process has exited and the slot's
-  address and GPU are free, then restores a new VM from the gold snapshot with the slot's
-  name, GPU and address. One relaunch per slot at a time; a newer generation that arrives
+  address and GPU are free, then starts a new VM with the slot's name, GPU and address
+  (`fcvm podman run --kernel-profile gpu --gpu <sbdf> ...`), which restores the host's
+  pre-start snapshot of the renderer. One relaunch per slot at a time; a newer generation that arrives
   mid-relaunch waits for the current one to finish and then runs once.
 - **Relaunch all, as fast as the hosts allow.** "Relaunch all" is one intent that bumps
   every slot's generation in one event. Each agent then relaunches all of its slots at
   once, not one after another: teardowns run in parallel, and restores start as each
-  slot's old VM has exited. The snapshot is served to every clone from one memory server
-  per host, so the restores share the page cache. The header shows the time from the click
+  slot's old VM has exited. No memory server runs: each restore with `--gpu` gets its guest
+  memory as a hugepage file filled from the snapshot's memory file (DESIGN.md, "GPU guest
+  memory: prefilled hugepages"). The header shows the time from the click
   to the last tile's first frame, and that number is the one the demo is tuned for.
 - **Report.** Phase changes (`stopping`, `restoring`, `attaching_gpu`, `starting`,
   `running`, `failed`), the timings fcvm logs for the restore (including `gpu_ms` from the
@@ -327,7 +333,7 @@ desired generation, and makes the host match:
 - **Fail closed.** A VM that dies is reported and relaunched with backoff (1 s, doubling,
   capped at 30 s), never in a loop.
 
-The agent drives fcvm through its CLI, one `fcvm snapshot run` child per slot, so it owns
+The agent drives fcvm through its CLI, one `fcvm podman run` child per slot, so it owns
 the child's PID and sees its exit. fcvm arms `PR_SET_PDEATHSIG` on the processes it spawns
 (Firecracker, the namespace holder, pasta), but not on itself, so the agent arms it on each
 fcvm child: `PR_SET_PDEATHSIG(SIGKILL)` in the child's `pre_exec`, then a `getppid()` check

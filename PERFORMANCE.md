@@ -423,7 +423,7 @@ grep "TRACE" trace.log
 | Memory constrained | Reduce to 8-16 readers |
 | Nested VMs (L2+) | Avoid fsync, use local disk |
 | Debug latency | Enable FUSE tracing |
-| Many clones | Use UFFD memory sharing |
+| Many clones | File backend (`snapshot run --snapshot`) or `--uffd-mode minor` |
 | Fast disk copies | Use btrfs reflinks |
 
 ---

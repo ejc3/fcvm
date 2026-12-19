@@ -468,6 +468,21 @@ impl PortMapping {
 }
 ```
 
+**Listening on a named host address**: A mapping can name the host address to listen on instead: `--publish 127.0.0.1:8080:80`,
+or `--publish '[::]:80:80'` for every address of the host. An IPv6 address goes in
+brackets, quoted for the shell. `config.port_mappings[].host_ip` records the address.
+- **Rootless** and **Routed** listen on that address. In routed mode `[::]` accepts IPv4
+  and IPv6 clients; in rootless mode pasta's IPv6 listeners accept IPv6 only, and an IPv6
+  HOSTIP needs a global IPv6 address on the host: without one the guest has no IPv6
+  address and the mapping is refused. A routed VM whose mappings all name an address has
+  no `loopback_ip`.
+- **Bridged** always listens on the VM's veth address: it ignores an IPv4 HOSTIP and
+  rejects an IPv6 one. Two mappings with the same host port and protocol are one socket
+  there whatever their HOSTIPs, and are refused.
+- A listener on routed `[::]` or on `0.0.0.0` holds its port on every 127.x.y.z address
+  too. While it runs, a VM that publishes the same port on its per-VM IP fails to start
+  with "Address already in use", and the reverse.
+
 ---
 
 ## Storage & Cloning
@@ -644,6 +659,8 @@ fcvm's Cloud Hypervisor is upstream's main branch at the commit `[cloud_hypervis
 has had the same mechanism since v54.0 as `copyonwrite`, and in the 2,412 commits between
 the two it fixed three defects in arm64 snapshot and restore that fcvm hit on the fork
 (#2155).
+
+`FCVM_CLOUD_HYPERVISOR_BIN` names another binary instead; it has to take the restore options fcvm passes (`memory_restore_mode=copyonwrite`, in releases from v54.0, and `clock_restore_mode=preserve`, on upstream's main since 2026-11-23 and in no release up to v55.0). `cloud-hypervisor` on PATH is used only with a config that has no `[cloud_hypervisor]` section. A snapshot restores only on the Cloud Hypervisor build that wrote it.
 
 - **One build.** `fcvm setup --cloud-hypervisor` clones the repository, checks out the
   configured commit, refuses a checkout whose HEAD is anything else, and builds it with
@@ -864,6 +881,58 @@ Host (127.0.0.x:8080) → pasta → pasta0 → br0 (L2) → tap-fc → Guest (10
 - Works in nested VMs and restricted environments
 - Fully compatible with rootless Podman in guest
 
+#### Without pasta (`--rootless-stack tun`)
+
+`--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`) runs a rootless VM with no pasta process, for hosts where pasta is not available or not wanted:
+
+- Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta.
+- Every other packet the guest sends beyond its namespace is routed to a TUN device in the namespace, which fcvm reads. fcvm carries UDP (DNS included) and ICMP echo, sending each flow from a socket on the host, so the traffic carries the host's own address. It drops and counts every other protocol, IPv4 fragments and IPv6 packets with extension headers.
+- The namespace's kernel answers ARP and neighbour solicitations for the gateways with the bridge's pinned MAC, and forwards between the bridge and the TUN. The bridge has a fixed link-local address, `fe80::fc:ff:fe00:201`, added without duplicate detection: a reply from the TUN carries an address the namespace does not have, and the kernel sources its solicitation for the guest from the link-local address, or sends none without one. Nothing outside the VM's user and network namespaces changes: no host netfilter rule, no host sysctl, no root.
+- The gateways stand for the host's loopback, as under pasta: TCP to `10.0.2.2` reaches 127.0.0.1, or ::1 when 127.0.0.1 refuses; `fd00::2` reaches ::1, for UDP as well. Gateway TCP goes through the egress proxy, as all other guest TCP does, so a connection to a closed host port is accepted and then closed rather than refused, and an open one ends at `snapshot create` (whose vsock reset ends every proxied connection). Under pasta, pasta carries gateway TCP, and neither applies.
+- The guest's addresses, routes and MTU are the same under both stacks, so a snapshot made under one restores under the other, and the stack is not part of the snapshot key.
+- The guest's echo requests go out through unprivileged ping sockets, which the host's `net.ipv4.ping_group_range` must allow for the user running fcvm (it covers IPv6 too). A host whose range excludes that user drops them, and fcvm logs one warning naming the sysctl; `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"` allows every group.
+- `--publish` works as under pasta, with fcvm forwarding the ports instead of pasta. fcvm listens on the mapping's host address (the VM's loopback address when it names none) and reaches the guest through sockets the namespace holder makes in the namespace: a connection per TCP client connection, and for UDP a socket per client address, which closes after 180 s with no datagram either way (at most 4,096 a port). The guest sees each client come from the bridge, `10.0.2.1`, or `fd00::1` for a mapping on an IPv6 address. `--publish-limit-per-source` applies to the TCP mappings, as in routed mode.
+- The namespace pool (below) lends TUN namespaces when it is started with `--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`). A clone in a pooled namespace runs its own forwarder, as one that built its namespace does.
+
+#### Limiting which host ports a guest reaches (`--host-loopback-ports`)
+
+A rootless guest reaches every service the host runs, on the gateways and on the host's own addresses. `--host-loopback-ports` limits it to the ports you name, for a guest that runs code you do not trust:
+
+```bash
+fcvm podman run --name ci --rootless-stack tun --host-loopback-ports 8080,9000 alpine:latest
+```
+
+- The guest reaches the listed ports of the host's loopback at `10.0.2.2` and `fd00::2`, over TCP and UDP. An empty list (`--host-loopback-ports ""`) allows none. Without the option nothing is limited.
+- Everything else that is this host is refused, on listed ports too: other ports at the gateways, `127.0.0.1`, `::1`, `0.0.0.0` and their IPv4-mapped forms, and every address the host's routing tables call local. Broadcast, multicast and anycast addresses, and ICMP echo to the host, are refused as well, and so is an address whose route lookup fails. Every address outside the host stays reachable, and some of those lead back to the same machine (below).
+- fcvm decides once for each TCP connection and each UDP or echo flow, when it opens the host socket. An address the host gains later is refused to new ones; a connection or flow that is already open to it keeps going until it ends. Root in the guest gains nothing by removing the guest's redirect rules or by writing its own frames to the egress proxy.
+- It needs `--network rootless --rootless-stack tun`. pasta opens the guest's host sockets itself, and in bridged and routed mode the host's kernel forwards the guest's packets, so fcvm refuses to start a limited VM there.
+- A VM's limit goes into its snapshots. `fcvm snapshot run` applies the recorded limit, or in its place a list you give it, wider or narrower. It cannot lift the limit, and it refuses to restore a limited snapshot on the default pasta stack. `podman run` always applies its own limit, also when it starts from a cached snapshot. An older fcvm refuses to restore a limited snapshot and to snapshot a limited VM, if it is from 2026-10-23 or later; one from before that restores the snapshot without the limit.
+- Name every host service the guest needs, such as a proxy on the host's loopback. `podman run` and `snapshot run` refuse to start with a list that leaves out a `--forward-localhost` port. A snapshot's guest keeps the ports its source forwarded, so to leave one out, restore a snapshot of a VM run without it. They also refuse a list that keeps the guest from every DNS server it would use, which are the first three it gets. A clone that reboots gets its host's servers of that moment, and stops with a warning when the list refuses those. A guest whose host names no resolver asks `10.0.2.2`; for that, or for `--dns 10.0.2.2`, list 53.
+
+"This host" means the addresses of the network namespace fcvm runs in, and fcvm judges the address the guest names. The guest can still reach these, on any port, unless the host's own firewall stops it:
+
+- the parent machine, at its own address, when fcvm runs in a container or a VM;
+- other containers and VMs on this machine, at their addresses on its bridge, which the host has an ordinary route to;
+- this host itself, at a public address that a NAT outside it maps back to it;
+- wherever a NAT rule or a BPF `connect` program on the host sends a connection, because that runs after the check.
+
+#### Recycled namespaces (`fcvm netpool serve`)
+
+Building and destroying a rootless namespace holds the kernel's `rtnl_mutex`, one lock for the whole host, for milliseconds. A host that starts and stops many clones can keep a pool of namespaces instead: a clone's start then takes a namespace in under a millisecond, and the cleaning happens after the clone has stopped. The pool cleans 114 to 120 namespaces a second (`bench/start-rate/pieces/RESULTS.md`, changelog 7), so that is the rate of starts and stops it sustains; it does not yet raise the rate above building namespaces afresh.
+
+```bash
+fcvm netpool serve --slots 2000 &     # one per user and data directory; SIGTERM stops it
+fcvm snapshot run --snapshot my-snapshot --name clone1   # takes a pooled namespace when one is free
+fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"recycled_grants":0,...}
+```
+
+- A restored clone with no published port takes a pooled namespace when a pool runs and one is free, and gives it back when its VMM has exited. The pool has the namespace's pasta drop the VM's flows, removes what the VM left, and checks the namespace against a fingerprint taken when it was built; one that differs is destroyed and built again.
+- A pooled namespace's TAP stays attached by the pool, and the clone's Firecracker uses it through a descriptor it inherits, so a start and a stop change no link. That takes the Firecracker `fcvm setup` builds; a snapshot that restores with an older binary, and a Cloud Hypervisor clone, are not pooled.
+- A clone with `--publish`, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before.
+- `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
+- Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
+- A clone's state records its namespace as `netpool: {slot, generation}`; a generation of 2 or more is a recycled namespace.
+
 #### Recycled namespaces (`src/netpool/`)
 
 `fcvm netpool serve --slots N` builds N rootless namespaces through the builder above and lends each to one restored clone at a time.
@@ -941,6 +1010,8 @@ CLOSE frame when done                  ───→     Close TCP, cleanup
 
 **Snapshot Restore**: After `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, a `tokio::sync::Notify`
 signal breaks the stale mux session and triggers immediate vsock reconnection.
+
+**Dial concurrency**: fcvm dials at most 64 destinations at once, and further connections wait for their turn, so a guest that opens thousands in a second does not flood the network of a container that fcvm runs in. A dial that gets no answer for 250 ms goes on without its turn, and one that has waited 10 s goes on without waiting for one.
 
 ### Privileged Mode (Network Namespace + veth + iptables)
 
@@ -1114,9 +1185,24 @@ ip netns exec curl → br0 (10.0.2.1) → L2 forward → TAP → Guest (10.0.2.1
 - Port forwarding via built-in TCP proxy, on the mapping's HOSTIP or on the VM's loopback IP
 - All resources per-VM: no shared state, clean parallel operation
 
+#### Choosing a routed VM's address (`--ipv6-address`)
+
+A routed VM's address is derived from its random VM id unless `--ipv6-address` names one.
+That address must lie inside the prefix in use (`--ipv6-prefix`, `FCVM_IPV6_PREFIX`, or the
+detected /64) and must not be its address 0 or 1. An address another live VM holds is
+refused, naming that VM, and so is one the host already routes when no live VM holds it
+(a VM that exited without cleanup leaves its route). The flag is refused with any other
+network mode.
+
 ---
 
 ## VM Lifecycle
+
+### VM Names
+
+VM names are unique among running VMs: `podman run --name X` and `snapshot run --name X`
+are refused, naming the VM's pid, while a live VM is named X. A VM whose process exited
+frees its name, SIGKILL included, so `exec --name X` always finds at most one VM.
 
 ### `fcvm podman run` Flow
 
@@ -1366,6 +1452,43 @@ command runs, and every child (Firecracker, holder, pasta) and every in-process 
 | `--no-swap` | `memory.swap.max=0` on the scope before the VMM starts; refused when there is no scope with a memory controller |
 | lifetime | pdeathsig is per process and survives the move: a VM dies with its launcher where the launcher armed it; a foreground fcvm dies with its terminal's SIGHUP; a detached one outlives the session |
 | removal | at exit fcvm moves back to the cgroup it came from and removes the scope; a start sweeps the parent when a sweep is due (`src/sweep.rs`: at most once per 5 s and parent, behind a stamp under `<data_dir>/cgroup-sweep/`), removing the scopes whose (pid, start time) is gone and the empty `fcvm-<pid>.scope`s of earlier releases. A start holds the parent's `flock` shared across the empty window between its scope's `mkdir` and its entry, and a sweep removes only under that lock held exclusively, which it waits for at most 100 ms. The name is the owner record, not a `reclaim` record, because reclaim records are per data_dir and per user and a cgroup is per kernel |
+
+#### Using a VM's own cgroup
+
+Run as root, `podman run`, `podman prepare`, `snapshot run`, `snapshot serve` and `snapshot hold` move the
+fcvm process into `/sys/fs/cgroup/fcvm.slice/fcvm-<pid>-<starttime>.scope` before they
+start anything. Firecracker, the namespace holder, pasta, the memory server and the FUSE
+servers start inside it, so guest memory and the memory server's page cache are charged to
+the VM's cgroup and not to the session that ran fcvm, and a session that is killed for
+memory does not take the VM with it. `FCVM_CGROUP_PARENT` moves the scopes under another
+parent (for instance a slice your oomd watches), or `none` keeps fcvm where it was started;
+to run a VM in a systemd unit instead, start fcvm in one with
+`systemd-run --scope [-p MemorySwapMax=0] env FCVM_CGROUP_PARENT=none fcvm ...`.
+fcvm removes its scope when it exits; a scope whose fcvm was killed is removed by the first
+fcvm that starts under that parent 5 s or more after the last sweep of it began.
+
+An unprivileged fcvm with `FCVM_CGROUP_PARENT` unset makes its scope in
+`<delegated>/fcvm.slice/`, inside a cgroup delegated to its user, when it was started in one:
+
+- a system unit run for the user with `Delegate=yes` and `DelegateSubgroup=`:
+  `sudo systemd-run --uid=$USER --gid=$(id -g) -p Delegate=yes -p DelegateSubgroup=payload ... fcvm ...`.
+  `DelegateSubgroup=` runs the command in a leaf, so the unit's cgroup holds no process and
+  can give its children a memory controller; without it fcvm gets no scope;
+- a subtree root made and handed to the user (`mkdir`, `echo +memory >
+  cgroup.subtree_control`, `chown -R`) outside any systemd manager's tree.
+
+The kernel lets a process move only inside a subtree whose root it can write, so an fcvm
+started from an SSH session, a system service or a CI runner stays in its own cgroup, as
+does one started in a unit of the systemd user manager: `user@<uid>.service` belongs to the
+user manager, and systemd 255 to 262 do not mark the user manager's units delegated, so a
+`systemd-run --user -p Delegate=yes` unit cannot be told apart from one fcvm must not write.
+A systemd with commit 70a8c5eb ("core: Apply more cgroups for the user manager", after v262)
+marks them, and `systemd-run --user -p Delegate=yes -p DelegateSubgroup=payload` works there.
+
+`--no-swap` (on `podman run`, `podman prepare`, `snapshot run` and `snapshot serve`) sets `memory.swap.max` to 0 on that cgroup before the
+VMM starts. It needs the cgroup, so fcvm refuses the flag when it cannot create one with a
+memory controller: unprivileged outside a delegated cgroup, with `FCVM_CGROUP_PARENT=none`,
+or on a host without cgroup2.
 
 ---
 
@@ -1647,6 +1770,49 @@ One async session per connection:
 
 4. **Network modes**: `--network rootless` (default, no sudo), `--network bridged` (sudo), or `--network routed` (sudo + IPv6)
 
+#### `fcvm podman prepare`
+
+`podman prepare` boots one disposable VM, installs its startup snapshot and reaps the VM
+(README.md, "Building a Snapshot Without Leaving a VM Behind"). How it treats memory,
+a cached pre-start snapshot and free space:
+
+The VM a `prepare` boots runs without dirty page tracking and asks for the host's
+transparent huge pages, so a guest that writes much of its memory gets it faster. Restores
+of the snapshot use 4 KiB pages, as any other restore does. The host's
+`/sys/kernel/mm/transparent_hugepage/enabled` has to be `madvise` or `always`. The VM can
+take more host memory while it runs, because a 2 MiB page is taken whole.
+
+The gain depends on the host's free memory being in 2 MiB blocks, and a host that has just
+copied and unpacked images has few: its page cache is full. On a host that runs nothing
+else, empty the cache and let a huge page fault gather free memory before the `prepare`:
+
+```bash
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+```
+
+`--prefault-memory` needs neither setting: the VMM allocates all of the VM's memory and maps
+it before the guest starts, with one thread per vCPU, whatever pages the host has. The VM then
+takes all of `--mem` from the start, and a small guest that touches little of its memory only
+gets slower. It needs a Firecracker whose `--version` has `prefault` in it, and a `prepare`
+that is given another one fails before the guest starts. A `prepare` that restores a cached
+pre-start snapshot ignores it.
+
+A `prepare` whose image import is already in the cache, from a `podman run` of the same
+image and VM shape, restores that pre-start snapshot instead of booting cold, then waits
+for healthy as a cold `prepare` does. `--health-check` is not part of that snapshot's
+key, only of the startup snapshot's. `--force` always boots cold. A `prepare` that boots
+cold takes no pre-start snapshot of its own.
+
+Before any VM starts, `prepare` checks that the snapshot filesystem has room for the
+snapshot it will take: `--mem` MiB for a cold boot's full snapshot, a tenth of that for
+the diff on a restored pre-start snapshot. It refuses when it does not, and so does a
+cold `--gpu` run for its pre-start snapshot. The check is repeated when the snapshot is
+taken, because the VM's own disk and other writers use space meanwhile; a refusal there
+says how far free space fell since the start. A snapshot that `--force` or `--tag`
+replaces keeps its space until the new one is installed, and both refusals say how much
+it holds.
+
 #### `fcvm snapshot create`
 
 **Purpose**: Create a snapshot from a running VM.
@@ -1724,6 +1890,22 @@ of it, so data in a chunk of the new file says that the save no longer reads tha
 punches it. A save that fails half way costs the parent, so its memory file is renamed to `memory.consumed` before the
 first byte goes, and a restore of it is refused. It needs a parent that nothing but the VM reads:
 `src/storage/consume.rs`.
+
+##### Giving the parent's memory back (`--consume-parent`)
+
+`snapshot create --full --stop --consume-parent` gives the parent snapshot's memory file
+back to the store while the new one is written, for a store without room for two memory
+files of a large VM. It works only for a VM restored through fcvm's own memory server in
+copy mode:
+
+```bash
+FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy fcvm snapshot run --snapshot big --name big1
+fcvm snapshot create --pid <big1 pid> --tag big2 --full --stop --consume-parent
+```
+
+A clone restored the default way (`snapshot run --snapshot TAG`, whose memory maps the
+snapshot's file) and a clone of a separate `snapshot serve` are refused, with the reason,
+before anything is saved, and the VM is left running.
 
 The two ways to write a diff:
 
@@ -1888,6 +2070,72 @@ for i in {1..10}; do
 done
 wait  # Lightning fast: all start in <1 second each
 ```
+
+##### Taking the snapshot's cached disk (`--take-cached-disk`)
+
+A clone's disk is a copy-on-write copy of the snapshot's, and Linux caches a file by its
+inode, so the clone's reads start with nothing in memory, even right after a `snapshot
+import` has left the whole disk there. `snapshot run --snapshot <TAG> --take-cached-disk`
+gives the clone the snapshot's own file and leaves the snapshot the copy. Use it on a host
+that restores a snapshot once. The clone keeps a copy, with a warning, while another command
+uses the snapshot, when another user owns the disk, or when the snapshot is in a btrfs
+subvolume of its own, where fcvm puts it on btrfs when it can. On overlayfs, as in most
+containers, there are no subvolumes and the exchange works.
+
+##### A clone's port mappings (`--publish`)
+
+A clone inherits the snapshot's port mappings, host address included. An address and
+port belong to one VM at a time, so a clone of a VM published on a host address fails
+to start with "Address already in use" while its source or another clone runs.
+`snapshot run --publish` replaces the mappings with the ones given, in the grammar of
+`podman run --publish`:
+
+```bash
+# The baseline publishes guest port 80
+fcvm podman run --name web --publish 8080:80 nginx:alpine
+fcvm snapshot create web --tag web-warm
+
+# Inherits 8080:80, on the clone's own per-VM IP
+fcvm snapshot run --snapshot web-warm --name clone1
+# Publishes guest port 80 on 127.0.0.1:9090 and nowhere else
+fcvm snapshot run --snapshot web-warm --name clone2 --publish 127.0.0.1:9090:80
+```
+
+Each mapping's guest port and protocol must be one the snapshot published, because a
+guest restored from memory keeps the port setup it booted with. Anything else is refused
+before the clone starts, with the snapshot's guest ports in the error. A bridged clone
+listens on its veth address and ignores an IPv4 HOSTIP, as `podman run` does. `fcvm ls --json` shows the
+mappings a clone uses in `config.port_mappings`. The flag is in no snapshot key: with
+`--network routed`, one snapshot serves a clone on `--publish '[::]:80:80'` (port 80 on
+every host address) and clones on their per-VM IPs.
+
+##### A routed clone's address (`--ipv6-prefix`, `--ipv6-address`)
+
+A routed clone's IPv6 address comes from the host that runs it, as for `podman run`:
+from `snapshot run --ipv6-prefix` (also read from `FCVM_IPV6_PREFIX`), in the forms
+`podman run --ipv6-prefix` takes, and otherwise from the host's own /64. The prefix the
+snapshot was created under is never used, so a clone on another host, or on a host whose
+routed prefix changed, gets an address the network routes to it. On a host with no
+routable /64 of its own, set the variable. Other network modes ignore it.
+`snapshot run --ipv6-address` gives a routed clone that address instead of a derived one,
+under the rules `podman run --ipv6-address` follows; fc-agent swaps it in for the
+snapshot's address on restore. The address is in no snapshot key.
+
+##### A clone takes the restoring host's identity (`--host-ipv6`, resolv.conf)
+
+A clone also takes the restoring host's identity before its `--on-restore` hook runs.
+`snapshot run --host-ipv6 <ADDR>` (also read from `FCVM_HOST_IPV6`) replaces the host
+identity address the guest was booted with (`podman run --env HOST_IPV6=<ADDR>`) on lo,
+and on eth0 outside routed mode; without it the guest holds none. A disk-only snapshot's
+cold boot, and the relaunch of a clone whose guest reboots, get the same address as their
+`HOST_IPV6`. A `podman run` cache hit passes its own `HOST_IPV6`, which is not in the
+pre-start snapshot key, and the container the clone launches is given that value too. A
+startup snapshot's container already runs with one, so the startup snapshot's name
+carries it. The guest's resolv.conf is rewritten with the resolvers and search domains a
+boot on the restoring host would give it, unless the snapshot was made with `--dns`; a
+restore that cannot write it fails. A running container that has the guest's list gets the
+new one too. A container with a resolv.conf of its own, or with other name servers in it,
+keeps what it has.
 
 #### `fcvm snapshot ls`
 
@@ -2457,6 +2705,32 @@ prune:
   --image <NAME>          Only delete snapshots matching this container image name
 ```
 
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `FCVM_DATA_DIR` | `/mnt/fcvm-btrfs` | Base directory for all data |
+| `FCVM_RUNTIME_DIR` | `/run/fcvm-<uid>` if it exists or as root, else `<data_dir>/run` | Base directory under which each data directory keeps its VM states and namespace pool, in a subdirectory named from the data directory's path (`paths.runtime_dir` in the config). `sudo fcvm setup --runtime-dir` makes `/run/fcvm-<uid>` (tmpfs: faster starts) and installs `/etc/tmpfiles.d/fcvm-<uid>.conf`, which makes it at every boot; remove that file to undo. Every process that uses a data directory must see the same directory: a container with its own `/run` needs a base named here, and fcvm refuses a data directory whose runtime directory it cannot see. `fcvm ls --runtime-dir` prints where a data directory's states are |
+| `FCVM_NO_SNAPSHOT` | unset | `1` to disable snapshot creation (same as `--no-snapshot`) |
+| `FCVM_NO_WRITEBACK_CACHE` | unset | `1` to mount read-write `--map` volumes without the FUSE writeback cache, so every write goes to the host as it is made and the guest takes a file's size and mtime from the host even while a guest process has it open for writing. Read-only maps never use that cache, and a run with no read-write map is the same run with or without it |
+| `FCVM_SNAPSHOT_CONCURRENCY` | `10` | Max concurrent snapshot creations |
+| `FCVM_UFFD_MAX_CLONES` | `256` | Clones one `fcvm snapshot serve` will accept. They share that server's failure and fairness domain, so raising it widens the blast radius. Running two serve processes with half the clones each halves what one crashed or overloaded handler takes down |
+| `FCVM_SWEEP_EVERY_MS` | unset | How often a start sweeps for what killed fcvm processes left, as `name=milliseconds` pairs separated by commas. The sweeps are `state` (VM states, 60 s), `reclaim` (owner records, 1 s), `cgroup-scopes` (per-VM cgroups, 5 s) and `routed-leases` (routed IPv6 address leases, 5 s); `*` names every sweep not named. `0` makes every start sweep, which costs each start a pass over every VM running |
+| `FCVM_CGROUP_PARENT` | `fcvm.slice` | Parent, below the cgroup2 root, of the cgroup each VM and memory server runs in; `none` keeps fcvm in the cgroup it was started in. Unset, an unprivileged fcvm puts `fcvm.slice` inside the cgroup delegated to it. See [Using a VM's own cgroup](#using-a-vms-own-cgroup) |
+| `FCVM_CLOUD_HYPERVISOR_BIN` | unset | Path to a `cloud-hypervisor` binary to run instead of the build `[cloud_hypervisor]` pins |
+| `FCVM_FIRECRACKER_LOG_LEVEL` | `Info` | Level of Firecracker's own per-VM `firecracker.log`: `Error`, `Warning`, `Info` or `Debug`. Below `Debug` the log is in the VM's runtime directory (tmpfs) and fcvm keeps its last 1 MiB. `Debug` adds one line per vsock packet, which is gigabytes an hour under FUSE-over-vsock volumes, so at `Debug` the log is in the VM's disk directory on the store and kept whole. With `FCVM_KEEP_FIRECRACKER_LOG` set, teardown copies the log's last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
+| `FCVM_FIRECRACKER_RESOLVE_TTL_SECS` | `3600` | How long a cached firecracker-fork resolution stays valid before a launch re-queries the remote; `0` forces a query every launch |
+| `FCVM_CONFINE` | config | `required` confines every VMM this host starts (see [Confining the VMM](#confining-the-vmm---confine)); it can tighten the config's `[confine] mode`, never loosen it |
+| `FCVM_CONFINE_SECCOMP` | `enforce` | `log` allows a confined VMM the syscalls its allowlist does not list and has the kernel record each one, to check a workload before enforcing. It restricts nothing, so `fcvm ls` shows the layer as `seccomp-log`, every such start warns, and a host whose config has `[confine] mode = "required"` refuses it unless the config also has `allow_seccomp_log = true` |
+| `FCVM_FIRECRACKER_BIN` | unset | A Firecracker binary for the setup VM of `fcvm setup`, which tries it first, and for a run or restore whose config, kernel profile and snapshot name no Firecracker. With the stock config every run's profile names one, so the variable is not used there; a clone runs another binary with `snapshot run --firecracker-bin` |
+| `FCVM_KEEP_FIRECRACKER_LOG` | unset | Set to anything but empty or `0`, teardown copies the last 16 MiB of the VM's `firecracker.log` to `/tmp/fcvm-firecracker-<vm_id>.log`; unset, it copies nothing |
+| `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix` of `podman run` and `snapshot run`: routed mode's prefix, for a host whose own addresses are not a routable /64 |
+| `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack` of `podman run`, `snapshot run` and `netpool serve`: `pasta`, or `tun` (see [Without pasta](#without-pasta---rootless-stack-tun)) |
+| `FCVM_UFFD_MODE` | `copy` | `--uffd-mode` of `snapshot serve`, and the mode of the memory server `snapshot run --snapshot` starts for itself: `copy` or `minor`. An NV2 snapshot is always served in copy mode |
+| `FCVM_FORCE_UFFD` | unset | Set, `snapshot run --snapshot` restores through a memory server of its own instead of the snapshot's memory file (for debugging and tests, and for `--consume-parent`) |
+| `FCVM_HOST_IPV6` | unset | `--host-ipv6` of `snapshot run`: the host identity address a clone takes before its `--on-restore` hook |
+| `RUST_LOG` | `warn` | Logging level (`info`, `debug` for verbose) |
+
 ---
 
 ## Implementation Details
@@ -2955,6 +3229,103 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 - **Encrypt snapshots**: Option to encrypt at rest (future)
 - **Access control**: Snapshots stored in user-owned directories
 
+### Confining the VMM (`--confine`)
+
+`--confine` on `podman run` or `snapshot run` (or, for every start on a host,
+`[confine] mode = "required"` in the config or `FCVM_CONFINE=required`) runs the VM's
+Firecracker with two layers:
+
+- **Process:** no capabilities and none regained by its exec, `no_new_privs`, no core dumps.
+- **Syscalls:** an allowlist per Firecracker thread
+  (`resources/seccomp/firecracker-confined-<arch>.json`): Firecracker's own shipped filter
+  for the pinned commit, less io_uring, plus the calls glibc makes where musl makes others
+  and `fstatfs`, which that Firecracker calls and its filter omits. It has no process
+  creation, exec, ptrace, mount, bpf, unshare or setns. The VMM runs with
+  `MALLOC_ARENA_MAX=1`, so that glibc grows the heap with `brk`, which the allowlist has,
+  and does not reserve an arena for each thread with a kind of `mmap` that three of the
+  four thread classes lack; and
+  with `TZ=<UTC>0`, so that glibc reads no time zone file at the first log line, which the
+  API and vCPU threads could not do. Firecracker's own log is therefore stamped in UTC.
+
+A start that cannot be confined is refused, never run unconfined. Confinement needs
+rootless networking, the Firecracker backend, the default build of Firecracker, and a
+kernel with Landlock ABI 9 or later. A kernel profile that pins its own Firecracker is
+refused, and so is a start that passes a host device through (`--gpu`): the allowlist has
+no VFIO request. `fcvm setup` compiles the allowlist beside each Firecracker it builds from the
+commit the allowlist is derived from, and records the compiled file's SHA-256 beside it
+(`<filter>.sha256`). A confined start opens the filter without following a symbolic link
+and refuses one that is not a regular file owned by the user (or root, or the owner of
+the Firecracker binary), that its group or other users can write, that sits under a
+directory someone else owns or its group or other users can write (a sticky directory
+such as `/tmp` excepted), or whose bytes are not the recorded ones. It checks before
+anything is created, so a host that was upgraded and not set up again, or whose
+Firecracker binary is not there, is told to run `fcvm setup` with nothing started.
+`fcvm setup` rebuilds a filter that does not match its record, writes the filter and the
+record with mode 0644 whatever the umask, and takes group and other write off the
+directory of the Firecracker it builds. The launch checks again and hands the VMM the bytes it
+checked, in a sealed memory file. Another binary (`--firecracker-bin`, or the one an
+older snapshot recorded) has no recorded filter and is refused the same way. Once
+Firecracker has built the VM, fcvm reads every thread of the VMM from `/proc` and
+requires each to run under a seccomp filter of its own: more filters than fcvm's own
+threads have, since a VMM inherits whatever fcvm runs under (a systemd unit's
+`SystemCallFilter=`, a container's default profile). Otherwise it kills the VMM and fails
+the start naming the threads, because Firecracker accepts a filter file that installs
+nothing. A restore is checked before its guest resumes; a boot within 5 s of its guest's
+start (the check waited 0 to 6 ms in the test suites). `fcvm ls` shows the layers a VM
+runs with.
+
+The `[confine]` table takes `mode` and `allow_seccomp_log` and refuses any other key, so
+a misspelled `mode` is an error and not `off`. When `fcvm setup` cannot build the
+allowlist's compiler it warns, removes the build's checkout and records the failure
+beside the Firecracker binary (`<firecracker>.seccompiler-bin.build-failed`); it does not
+build again for a day or until that file is removed, and a confined start is refused
+meanwhile.
+
+**What the two layers do not stop.** The record and the filter belong to the same user
+as fcvm, so the digest catches a damaged, truncated or half-replaced filter and not a
+process that already runs as that user. A confined VMM is such a process, and the
+allowlist still lets it open and write any file its uid can (`openat`, `write`), connect
+to any Unix socket its uid can reach (`socket`, `connect`), and signal any process of its
+uid, fcvm included (`tgkill`, `tkill`). A compromised confined VMM can therefore replace
+the filter, its record or the Firecracker binary for later starts, or stop the fcvm that
+watches it. Closing that needs the file and socket layer (Landlock: the paths the VMM may
+read and write, the Unix sockets it may reach, signals scoped to itself), which fcvm does
+not apply yet. Until it does, confinement narrows what a compromised VMM can ask the
+kernel for; it is not a boundary between the VMM and the rest of the user's files.
+
+**A syscall outside the allowlist kills the VMM, and the guest with it.** fcvm logs at ERROR
+which Firecracker thread made which syscall. That holds at any point of the thread, also while
+it allocates memory or writes a log line: Firecracker's handler for the trap allocates nothing
+and takes no lock. The allowlist covers what fcvm's test suites
+ask of Firecracker; a workload that takes Firecracker down a path they do not can hit a
+syscall it does not list. Check a workload first with `FCVM_CONFINE_SECCOMP=log`: a syscall
+outside the allowlist is then allowed and the kernel records it as an audit record of type
+`SECCOMP` that names the thread (`comm=`, in hex when the name holds a space, as a vCPU
+thread's `fc_vcpu 0` does) and the syscall number (`syscall=`):
+
+```bash
+FCVM_CONFINE_SECCOMP=log fcvm podman run --confine --name check my-image
+sudo grep -h 'type=SECCOMP' /var/log/audit/audit.log* | grep 'exe="[^"]*firecracker'
+```
+
+(The kernel writes `exe=` as hex when the path holds a space, which this pattern misses;
+`scripts/confine-seccomp-audit.sh` decodes those.) Log mode restricts nothing:
+every start in it warns, `fcvm ls` lists the layer as `seccomp-log` and not `seccomp`, and
+a host whose config sets `[confine] mode = "required"` refuses it unless the config also
+sets `allow_seccomp_log = true`. Where only `FCVM_CONFINE=required` in the environment
+requires confinement, log mode is accepted, since whoever sets that variable can leave it
+unset.
+
+Without auditd the records go to the kernel log, rate-limited, so a run can lose some.
+auditd rotates its log (by default it keeps five files of 8 MB), so a syscall made in a
+loop can push earlier records out of all of them: read every file, and raise
+`max_log_file` in `/etc/audit/auditd.conf` if they filled. No record over a representative
+run means enforce mode would not have stopped it.
+
+A syscall made through another architecture's entry (on x86_64, `int 0x80`) is not trapped:
+libseccomp's default for it, which Firecracker's compiler does not change, kills the
+calling thread and leaves the process. That is the same under Firecracker's own filters.
+
 ---
 
 ## Kernel Profiles
@@ -3035,6 +3406,17 @@ my custom config
 ```
 
 After changing the config, run `fcvm setup` to rebuild the rootfs with the new SHA.
+
+### Firecracker Branch Resolution
+
+A Firecracker that `[firecracker]` or a kernel profile
+pins by `commit` (the default config does) is found with no network access. One that names
+only a branch is built from the branch's head, which a launch resolves with `git ls-remote`
+at most once per `FCVM_FIRECRACKER_RESOLVE_TTL_SECS`, caching the answer in
+`<assets_dir>/firecracker/<profile>-<identity>.resolved.json`. `fcvm setup` always queries
+the remote and rewrites that file, so a rebuilt branch takes effect at once. `<binary>
+--version` probes are cached by the binary's path, mtime and size, so a rebuilt binary is
+checked again.
 
 ---
 
