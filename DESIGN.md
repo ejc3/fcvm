@@ -2021,8 +2021,11 @@ wrote, and the VM reads no byte that was not checked. A piece that failed, or do
 process never removes a table, because by then its path can belong to another file. A table in which
 every piece is present says that the disk is whole. An image disk that did not change after that
 still has the digest its archive names, so the next import or restore does not read it to compare
-builds. After a restart of the host it does, since nothing synced the disk. Until the disk is
-whole:
+builds. After a restart of the host it does, since nothing synced the disk. Once the disks that a
+clone took and its image disk have arrived, `snapshot run` asks the kernel to drop them from the page
+cache: all of each disk went through it, and the VM reads a small part. It asks four times in 70 s,
+because a page stays until the kernel has written it. `snapshot hold` does the same for a snapshot
+whose memory waits for a VM. Until the disk is whole:
 
 - the first clone takes the disk itself, with its table, because a copy would lack what comes
   later. The snapshot has no disk for a second clone.
