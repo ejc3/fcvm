@@ -7,7 +7,12 @@
 //! A restore with `--memory-from` answers a page of a run only with bytes that arrived for it
 //! (`crate::uffd::arriving`), so a list that lost a run would give the guest zeros for data:
 //! whatever breaks a rule here is refused.
+//!
+//! A snapshot that brings an overlay (`super::overlay`) has the overlay's own `memory.runs` there.
+//! It does not run without that overlay. An overlay also has such a list for each disk. A disk's
+//! last page can be short, and the last run then ends where the disk does.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -17,7 +22,7 @@ pub const MEMORY_RUNS_FILE: &str = "memory.runs";
 /// A page of guest memory. Such a snapshot is not restored on huge pages.
 pub const PAGE: u64 = 4096;
 const MAGIC: &[u8; 8] = b"FCVMRUN1";
-/// The header of a list in an overlay (`crate::uffd::Overlay`). A page that such a list does not
+/// The header of a list in an overlay (`super::overlay`). A page that such a list does not
 /// name is the held memory's, where in the list of an image it is zeros. So neither reader takes
 /// the other's list.
 const OVERLAY_MAGIC: &[u8; 8] = b"FCVMOVR1";
@@ -32,6 +37,22 @@ pub struct MemoryRuns {
 impl MemoryRuns {
     pub fn read(path: &Path) -> Result<Self> {
         Self::read_as(MAGIC, path)
+    }
+
+    /// Read the list that a snapshot has in place of its memory image, and whether it is one of an
+    /// overlay. Then the snapshot is what changed in another one, and its disks are that one's.
+    pub fn read_of_snapshot(path: &Path) -> Result<(Self, bool)> {
+        let mut magic = [0; OVERLAY_MAGIC.len()];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .with_context(|| format!("reading the header of {}", path.display()))?;
+        let overlay = magic == *OVERLAY_MAGIC;
+        let list = if overlay {
+            Self::read_overlay(path)
+        } else {
+            Self::read(path)
+        };
+        Ok((list?, overlay))
     }
 
     /// Read one of an overlay's lists.
@@ -53,15 +74,16 @@ impl MemoryRuns {
         let mut words = words.iter().map(|word| u64::from_le_bytes(*word));
         let image_len = words.next().context("it has no image length")?;
         ensure!(
-            image_len > 0 && image_len.is_multiple_of(PAGE),
+            image_len > 0 && (image_len.is_multiple_of(PAGE) || magic == OVERLAY_MAGIC),
             "an image of {image_len} bytes is not whole pages"
         );
         let mut runs = Vec::with_capacity(words.len() / 2);
         let mut end = None;
         while let Some(offset) = words.next() {
             let len = words.next().context("it ends inside a run")?;
+            let whole = len.is_multiple_of(PAGE) || image_len.checked_sub(offset) == Some(len);
             ensure!(
-                len > 0 && offset.is_multiple_of(PAGE) && len.is_multiple_of(PAGE),
+                len > 0 && offset.is_multiple_of(PAGE) && whole,
                 "the run of {len} bytes at {offset} is not whole pages"
             );
             ensure!(
@@ -116,13 +138,11 @@ pub(crate) fn list_of(image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
     list_with(MAGIC, image_len, runs)
 }
 
-/// The bytes of one of an overlay's lists.
-#[cfg(test)]
+/// The bytes of one of an overlay's lists, whose runs are in order and do not touch.
 pub(crate) fn overlay_list_of(image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
     list_with(OVERLAY_MAGIC, image_len, runs)
 }
 
-#[cfg(test)]
 fn list_with(magic: &[u8; 8], image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
     let words = std::iter::once(image_len).chain(runs.iter().flat_map(|(at, len)| [*at, *len]));
     let mut bytes = magic.to_vec();
@@ -189,6 +209,37 @@ mod tests {
         ] {
             assert!(MemoryRuns::parse(MAGIC, &bytes).is_err(), "{why}");
         }
+    }
+
+    /// A disk's last page may be short, and memory's is not.
+    #[test]
+    fn an_overlays_list_may_end_inside_the_last_page_and_nowhere_else() {
+        let len = 4 * P + 100;
+        for (runs, fits) in [
+            (vec![], true),
+            (vec![(P, P), (4 * P, 100)], true),
+            (vec![(3 * P, P + 100)], true),
+            (vec![(4 * P, 50)], false),
+            (vec![(4 * P, P)], false),
+            (vec![(P, 100)], false),
+        ] {
+            let read = MemoryRuns::parse(OVERLAY_MAGIC, &overlay_list_of(len, &runs));
+            assert_eq!(read.is_ok(), fits, "{runs:?}: {read:?}");
+        }
+        assert!(MemoryRuns::parse(MAGIC, &list_of(len, &[])).is_err());
+    }
+
+    /// The header says whether a snapshot has its whole memory or only what changed.
+    #[test]
+    fn a_snapshots_list_says_whether_it_is_an_overlays() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (list, overlay) in [(list_of(P, &[]), false), (overlay_list_of(P, &[]), true)] {
+            std::fs::write(file.path(), list).unwrap();
+            let (runs, is) = MemoryRuns::read_of_snapshot(file.path()).unwrap();
+            assert_eq!((runs.image_len(), is), (P, overlay));
+        }
+        std::fs::write(file.path(), "FCVMRUN2").unwrap();
+        MemoryRuns::read_of_snapshot(file.path()).unwrap_err();
     }
 
     /// Every command that opens a snapshot's memory asks `ensure_memory_file_present` first.

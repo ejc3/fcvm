@@ -2412,6 +2412,23 @@ fn taken_disk_message(base: &Path, marker: &Path) -> String {
     )
 }
 
+/// A temporary directory on the btrfs store, which every host that runs these tests has.
+#[cfg(test)]
+pub(crate) fn btrfs_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
+    assert_eq!(
+        nix::sys::statfs::statfs(dir.path())
+            .unwrap()
+            .filesystem_type(),
+        nix::sys::statfs::BTRFS_SUPER_MAGIC,
+        "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
+    );
+    // The create mark and the reflink slots are per filesystem, which every test here
+    // shares: each test process keeps its own.
+    crate::storage::creates_in_flight::use_private_marks();
+    dir
+}
+
 #[cfg(test)]
 mod snapshot_dir_tests {
     use super::*;
@@ -2909,22 +2926,6 @@ mod snapshot_dir_tests {
         // The encoding against a request whose number is known: FICLONE is
         // _IOW(0x94, 9, int).
         assert_eq!(ioc_write(0x94, 9, size_of::<libc::c_int>()), FICLONE);
-    }
-
-    /// A temporary directory on the btrfs store, which every host that runs these tests has.
-    fn btrfs_tempdir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
-        assert_eq!(
-            nix::sys::statfs::statfs(dir.path())
-                .unwrap()
-                .filesystem_type(),
-            nix::sys::statfs::BTRFS_SUPER_MAGIC,
-            "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
-        );
-        // The create mark and the reflink slots are per filesystem, which every test here
-        // shares: each test process keeps its own.
-        crate::storage::creates_in_flight::use_private_marks();
-        dir
     }
 
     /// A rewrite the filesystem stops part way still syncs the file before it reports the

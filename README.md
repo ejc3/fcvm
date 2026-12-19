@@ -599,6 +599,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
 | `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that) |
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
+| `fcvm snapshot overlay` | Write what a snapshot changed in the disks of the snapshot it was made from, for `snapshot run --memory-overlay` on a host that has that one |
 | `fcvm snapshot hold` | Keep the memory of an imported snapshot on this host, with no VM running, for `snapshot run --memory-base` |
 | `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs, `--memory-base <FILE>` runs on memory that `snapshot hold` keeps, `--record-disk-reads <FILE>` lists which parts of its disks the VM uses) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
