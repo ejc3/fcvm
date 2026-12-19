@@ -582,7 +582,7 @@ pub fn fill_from(
     if dest.metadata()?.len() < size {
         bail!("the hugepage file is smaller than {}", source.display());
     }
-    // The walk flushes a source on FUSE first: a run still dirty in this kernel's page cache
+    // The walk flushes the source first: a run still dirty in this kernel's page cache
     // over FUSE (a nested L1) would read as a hole and stay zeros in guest memory.
     let mut extents = Vec::new();
     crate::uffd::for_each_data_run(&src, size, |start, end| extents.push((start, end - start)))?;

@@ -20,6 +20,8 @@ use crate::paths;
 use crate::state::{
     generate_vm_id, truncate_id, validate_vm_name, StateManager, VmState, VmStatus,
 };
+use crate::storage::memory_runs::MemoryRuns;
+use crate::storage::overlay::Overlay;
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
 use crate::uffd::{
     record_window_from_env, FaultAround, Prefetch, ReplayLimit, ReplayThreads, ServeShape,
@@ -249,6 +251,8 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Create(create_args) => cmd_snapshot_create(create_args).await,
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
+        SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
+        SnapshotCommands::Overlay(overlay_args) => cmd_snapshot_overlay(overlay_args).await,
         SnapshotCommands::Ls => cmd_snapshot_ls().await,
         SnapshotCommands::Export(export_args) => {
             super::snapshot_export::cmd_snapshot_export(export_args).await
@@ -1273,11 +1277,54 @@ async fn record_write_set_by_probe(
 }
 
 /// The list of the data in the memory of a snapshot that `--memory-from` restores.
-fn arriving_memory_runs(
+fn arriving_memory_runs(config: &crate::storage::SnapshotConfig, name: &str) -> Result<MemoryRuns> {
+    let (runs, overlay) = memory_list(config, name)?;
+    anyhow::ensure!(
+        !overlay,
+        "{name} is only what changed in the snapshot it was made from: `snapshot run --snapshot \
+         {name} --memory-base FILE --memory-overlay DIR` runs it"
+    );
+    Ok(runs)
+}
+
+/// Check that a snapshot that is to run on held memory gets the overlay that belongs to it.
+/// Without it, or with another, the VM would have the held snapshot's disks and pages and not
+/// know it.
+fn check_overlay(
     config: &crate::storage::SnapshotConfig,
     name: &str,
-) -> Result<crate::storage::memory_runs::MemoryRuns> {
-    use crate::storage::memory_runs::{beside, MemoryRuns};
+    dir: Option<&Path>,
+) -> Result<()> {
+    let Some(dir) = dir else {
+        return arriving_memory_runs(config, name).map(drop);
+    };
+    let (runs, overlay) = memory_list(config, name)?;
+    let path = dir.join(crate::storage::memory_runs::MEMORY_RUNS_FILE);
+    anyhow::ensure!(
+        overlay && runs == MemoryRuns::read_overlay(&path)?,
+        "{} is not the memory.runs that {name} was imported with, so the overlay is not of this \
+         snapshot",
+        path.display()
+    );
+    // Before the VM's disks are made: a VM takes a disk that is still arriving out of the
+    // snapshot, and the disk is gone with a VM that does not start.
+    for (_, disk) in snapshot_disks(config)? {
+        crate::storage::arrival::ensure_whole(&disk, "put an overlay on it")?;
+    }
+    Ok(())
+}
+
+/// A snapshot's disks, each with its name in an overlay.
+fn snapshot_disks(config: &crate::storage::SnapshotConfig) -> Result<Vec<(String, PathBuf)>> {
+    let extra = config.metadata.extra_disks.iter();
+    let extra = extra.map(|disk| config.disk_path.with_file_name(&disk.filename));
+    super::common::overlay_disks(config.disk_path.clone(), extra)
+}
+
+/// The list that a snapshot imported with --memory-arrives has in place of its memory image, and
+/// whether it is one of an overlay.
+fn memory_list(config: &crate::storage::SnapshotConfig, name: &str) -> Result<(MemoryRuns, bool)> {
+    use crate::storage::memory_runs::beside;
     let list = beside(&config.memory_path).with_context(|| {
         format!("--memory-from is for a snapshot imported with --memory-arrives, and {name} is not")
     })?;
@@ -1285,7 +1332,7 @@ fn arriving_memory_runs(
         config.metadata.guest.runs_fc_agent(),
         "--memory-from does not restore {name}, whose guest runs no fc-agent"
     );
-    let runs = MemoryRuns::read(&list)?;
+    let (runs, overlay) = MemoryRuns::read_of_snapshot(&list)?;
     let memory = u64::from(config.metadata.memory_mib) << 20;
     anyhow::ensure!(
         runs.image_len() == memory,
@@ -1293,7 +1340,106 @@ fn arriving_memory_runs(
         list.display(),
         runs.image_len()
     );
-    Ok(runs)
+    Ok((runs, overlay))
+}
+
+/// The generation of the snapshot `name` in `snapshots`, and the list of its memory's data. The
+/// snapshot's lock is held while both are read, so they are of one generation.
+async fn memory_to_hold(
+    snapshots: PathBuf,
+    name: &str,
+) -> Result<(uuid::Uuid, crate::storage::memory_runs::MemoryRuns)> {
+    validate_snapshot_name(name)?;
+    let _generation =
+        super::common::acquire_snapshot_dir_lock(&snapshots.join(name), false).await?;
+    let (config, _) = SnapshotManager::new(snapshots)
+        .load_snapshot_for_restore(name)
+        .await
+        .context("loading snapshot configuration")?;
+    let runs = arriving_memory_runs(&config, name)?;
+    Ok((config.generation_id, runs))
+}
+
+/// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
+async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+        stop.cancel();
+    });
+    let (of, runs) = memory_to_hold(paths::snapshot_dir(), &args.snapshot).await?;
+    let owners = crate::reclaim::owner_dir()?;
+    let held = crate::uffd::hold(runs, of, &args.memory_from, &owners, &cancel);
+    let Some(held) = held.await? else {
+        return Ok(());
+    };
+    let path = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
+    crate::utils::write_whole_line(
+        &mut std::io::stdout(),
+        &serde_json::json!({ "memory_base": path }).to_string(),
+    )?;
+    cancel.cancelled().await;
+    Ok(())
+}
+
+/// Write the overlay of a snapshot's disks (`fcvm snapshot overlay`).
+async fn cmd_snapshot_overlay(args: crate::cli::SnapshotOverlayArgs) -> Result<()> {
+    let snapshots = paths::snapshot_dir();
+    let names = [&args.base, &args.changed];
+    names
+        .iter()
+        .try_for_each(|name| validate_snapshot_name(name))?;
+    // A create or a delete of either snapshot waits until their disks are compared.
+    let locks =
+        super::common::acquire_snapshot_dirs_shared(&names.map(|name| snapshots.join(name)))
+            .await?;
+    let mut disks = Vec::new();
+    for name in names {
+        let (config, _) = SnapshotManager::new(snapshots.clone())
+            .load_snapshot_for_restore(name)
+            .await
+            .with_context(|| format!("loading the snapshot {name}"))?;
+        // A snapshot that is an overlay itself has the disks of the one it was made from.
+        crate::storage::disk::ensure_memory_file_present(&config.memory_path, name)?;
+        disks.push(snapshot_disks(&config)?);
+    }
+    let (changed, base) = (disks.remove(1), disks.remove(0));
+    let names = |disks: &[(String, PathBuf)]| -> Vec<String> {
+        disks.iter().map(|(name, _)| name.clone()).collect()
+    };
+    if names(&base) != names(&changed) {
+        bail!(
+            "'{}' has the disks {:?} and '{}' has {:?}",
+            args.base,
+            names(&base),
+            args.changed,
+            names(&changed)
+        );
+    }
+    let output = args.output;
+    let wrote = tokio::task::spawn_blocking(move || {
+        let _locks = locks;
+        std::fs::create_dir(&output).with_context(|| format!("making {}", output.display()))?;
+        let mut wrote = serde_json::Map::new();
+        for ((name, base), (_, disk)) in base.iter().zip(&changed) {
+            let changed = crate::storage::overlay::write_disk(base, disk, &output, name)
+                .with_context(|| format!("comparing the disk {name}"))?;
+            let bytes = serde_json::json!({ "data": changed.data, "zeros": changed.zeros });
+            wrote.insert(name.clone(), bytes);
+        }
+        anyhow::Ok(serde_json::Value::Object(wrote).to_string())
+    })
+    .await
+    .context("the thread that compares the disks ended")??;
+    crate::utils::write_whole_line(&mut std::io::stdout(), &wrote)?;
+    Ok(())
 }
 
 /// Choose the memory transport for a restore with no serve process.
@@ -1482,7 +1628,7 @@ enum RestoreAck {
 /// after the guest acknowledges the exact restore generation. Same contract
 /// rules as the serve record: add fields, never rename or remove them.
 ///
-/// `backend` is the memory transport (`uffd` | `uffd-file` | `uffd-arriving` | `hugepage-prefilled` | `file`), the
+/// `backend` is the memory transport (`uffd` | `uffd-file` | `uffd-arriving` | `held-base` | `hugepage-prefilled` | `file`), the
 /// vocabulary benchmark arms use; `hypervisor` names the VMM, so a
 /// cloud-hypervisor file restore is distinguishable from a firecracker one.
 /// `ack_ms` is the host-observed clock from the start of the restore call to
@@ -2035,8 +2181,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         let memory = paths::snapshot_dir().join(parent).join("memory.bin");
         anyhow::ensure!(
             crate::storage::memory_runs::beside(&memory).is_none(),
-            "the VM's memory arrived over --memory-from from the snapshot {parent}, and a \
-             snapshot of such a VM is not supported"
+            "the VM runs on memory that is not in the snapshot {parent} on this host (--memory-from \
+             or --memory-base), and a snapshot of such a VM is not supported"
         );
     }
 
@@ -3940,12 +4086,20 @@ async fn cmd_snapshot_run_inner(
         snapshot_config.metadata.guest.runs_fc_agent(),
         &snapshot_name,
     )?;
-    let arriving_memory = match &args.memory_from {
-        Some(from) => Some((
+    let arriving_memory = match (&args.memory_from, &args.memory_base) {
+        (Some(from), _) => Some((
             from.clone(),
             arriving_memory_runs(&snapshot_config, &snapshot_name)?,
         )),
-        None => {
+        (None, Some(_)) => {
+            check_overlay(
+                &snapshot_config,
+                &snapshot_name,
+                args.memory_overlay.as_deref(),
+            )?;
+            None
+        }
+        (None, None) => {
             crate::storage::disk::ensure_memory_file_present(
                 &snapshot_config.memory_path,
                 &snapshot_name,
@@ -4836,6 +4990,43 @@ async fn cmd_snapshot_run_inner(
         let cancel = setup.implicit_uffd_cancel.clone();
         setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
         MemoryBackend::Uffd { socket_path }
+    } else if let Some(base) = &args.memory_base {
+        let nv2 = runtime_config
+            .effective_firecracker_args()
+            .as_deref()
+            .is_some_and(crate::setup::firecracker_args_enable_nv2);
+        setup_try!(refuse_arriving_memory(
+            is_ch,
+            hugepages,
+            nv2,
+            !args.gpu.is_empty()
+        ));
+        // The VM maps the held memory as a minor-mode clone maps its server's.
+        let shortfall = setup_try!(restore_map_count_shortfall(
+            &snapshot_config.metadata,
+            snapshot_config.metadata.memory_mib,
+        ));
+        setup_try!(ensure_minor_within_map_count(
+            UffdBacking::Minor { hugepages: false },
+            shortfall,
+            "restore it with --memory-from",
+        ));
+        let overlay = setup_try!(args
+            .memory_overlay
+            .as_deref()
+            .map(|dir| Overlay::open(dir, crate::uffd::MEMORY_NAME))
+            .transpose());
+        let server = setup_try!(crate::uffd::MemoryBase::bind(
+            &data_dir,
+            base,
+            snapshot_config.generation_id,
+            u64::from(snapshot_config.metadata.memory_mib) << 20,
+            overlay,
+        ));
+        let socket_path = server.socket_path();
+        let cancel = setup.implicit_uffd_cancel.clone();
+        setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
+        MemoryBackend::UffdMinor { socket_path }
     } else if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
@@ -5139,6 +5330,7 @@ async fn cmd_snapshot_run_inner(
         snapshot_dir: Some(snapshot_dir),
         cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
         cached_disk,
+        overlay: args.memory_overlay.clone(),
     };
 
     // Run clone setup using shared restore function
@@ -5500,6 +5692,8 @@ async fn cmd_snapshot_run_inner(
             );
             if args.memory_from.is_some() {
                 println!("  Memory pages arrive while the VM runs");
+            } else if args.memory_base.is_some() {
+                println!("  Memory pages shared with the held snapshot");
             } else if use_uffd {
                 println!("  Memory pages served on-demand by UFFD serve process");
             } else {
@@ -5516,6 +5710,8 @@ async fn cmd_snapshot_run_inner(
         println!("  Disk uses CoW overlay");
         let backend = if args.memory_from.is_some() {
             "uffd-arriving"
+        } else if args.memory_base.is_some() {
+            "held-base"
         } else if use_uffd {
             "uffd"
         } else if is_uffd {
@@ -7390,6 +7586,7 @@ async fn cmd_snapshot_run_raw(
         snapshot_dir: Some(paths::snapshot_dir().join(&snapshot_name)),
         cloud_hypervisor_version: meta.cloud_hypervisor_version.clone(),
         cached_disk,
+        overlay: None,
     };
     // The clone's first boot is generation 0 of its own id, served from before it resumes.
     if let Err(e) = super::vm::write_generation(&data_dir, &vm_id, 0) {
@@ -8704,6 +8901,43 @@ mod tests {
             serde_json::to_vec_pretty(&config).unwrap(),
         )
         .unwrap();
+    }
+
+    /// A disk that is still arriving goes to the one VM that asks for it first. The overlay is
+    /// refused on it, so it is refused before the VM takes it: the disk can finish arriving, and
+    /// the next run has it.
+    #[test]
+    fn an_overlay_is_refused_before_a_vm_takes_an_arriving_disk() {
+        use crate::storage::memory_runs::overlay_list_of;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("changed");
+        write_set_generation(&dir, "changed", 1);
+        std::fs::remove_file(dir.join("memory.bin")).unwrap();
+        let config = std::fs::read(dir.join("config.json")).unwrap();
+        let config: crate::storage::SnapshotConfig = serde_json::from_slice(&config).unwrap();
+        let disk = config.disk_path.clone();
+        std::fs::write(&disk, [1; 4096]).unwrap();
+        let overlay = tmp.path().join("overlay");
+        std::fs::create_dir(&overlay).unwrap();
+        for at in [&dir, &overlay] {
+            let list = overlay_list_of(256 << 20, &[(4096, 4096)]);
+            std::fs::write(at.join("memory.runs"), list).unwrap();
+        }
+        let check = |dir| check_overlay(&config, "changed", dir).map_err(|e| format!("{e:#}"));
+        check(Some(&overlay)).unwrap();
+        let alone = check(None).unwrap_err();
+        assert!(alone.contains("--memory-overlay DIR"), "{alone}");
+
+        let table = crate::storage::arrival::table_of(&disk);
+        std::fs::write(&table, [4096u32, 0].map(u32::to_ne_bytes).concat()).unwrap();
+        let arriving = check(Some(&overlay)).unwrap_err();
+        assert!(arriving.contains("still arriving"), "{arriving}");
+        std::fs::remove_file(&table).unwrap();
+
+        let other = overlay_list_of(256 << 20, &[(8192, 4096)]);
+        std::fs::write(overlay.join("memory.runs"), other).unwrap();
+        let another = check(Some(&overlay)).unwrap_err();
+        assert!(another.contains("not of this snapshot"), "{another}");
     }
 
     /// A create into the tag its VM was restored from (a potato player's sleep) replaces the
@@ -10155,6 +10389,30 @@ mod tests {
         );
     }
 
+    /// While a tag is replaced, its config and its list of memory can be of two generations.
+    #[tokio::test]
+    async fn a_hold_reads_no_snapshot_that_is_being_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let replaces =
+            crate::commands::common::acquire_snapshot_dir_lock(&snapshots.join("base"), true)
+                .await
+                .unwrap();
+        let early = tokio::time::timeout(
+            Duration::from_millis(500),
+            memory_to_hold(snapshots.clone(), "base"),
+        )
+        .await;
+        assert!(early.is_err(), "read beside the writer: {early:?}");
+        drop(replaces);
+        // Only the lock kept it: there is no such snapshot.
+        let error = memory_to_hold(snapshots, "base").await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("loading snapshot configuration"),
+            "{error:#}"
+        );
+    }
+
     /// Two creates that ask to consume one parent ask one after the other: the first one's
     /// question takes the lock its VM reads the parent under away for a moment.
     #[tokio::test]
@@ -10349,6 +10607,8 @@ mod tests {
             inherit_recorded_hook: true,
             write_set_probe: false,
             memory_from: None,
+            memory_base: None,
+            memory_overlay: None,
             record_disk_reads: None,
             guest_thp: None,
             health_check: None,
@@ -11115,6 +11375,8 @@ mod tests {
             inherit_recorded_hook: true,
             write_set_probe: false,
             memory_from: None,
+            memory_base: None,
+            memory_overlay: None,
             record_disk_reads: None,
             guest_thp: None,
             health_check: None,

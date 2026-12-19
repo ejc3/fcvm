@@ -2093,9 +2093,59 @@ above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm
 and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
 sender may close everything.
 
-`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` refuse such a
-snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
+`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` or `--memory-base`
+refuse such a snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
 pages, without nested virtualization and without GPUs.
+
+**Memory that waits.** `fcvm snapshot hold TAG --memory-from SOCK` takes the memory of such a
+snapshot into a memfd and keeps it until the command is ended. The sender does what it does for a
+VM. No Firecracker runs meanwhile, so nothing in the snapshot runs, connects or gets a credential.
+Once all of the memory is here, one line of JSON on stdout names it: `{"memory_base":PATH}`. A
+sender without a control connection 10 s after the last page is an error. The
+memfd is sealed: nothing can change it any more.
+
+`fcvm snapshot run --snapshot TAG --memory-base PATH` maps it privately into the VM. A page that
+the guest only reads is the memfd's own, so several VMs on one host share it, and a page it writes
+becomes the VM's own. The kernel answers every fault, and no memory server takes part
+(`src/uffd/base.rs`).
+
+TAG can also be a snapshot that was made later from the held one. It has its own VM state, and
+`--memory-overlay DIR` has the pages in which its memory and its disks differ. For the memory:
+
+- `memory.runs`: the runs of pages with other data, in the format above but with the header
+  `FCVMOVR1`. A page that no list names is the held memory's, where in the list of a whole image
+  it is zeros. With another header neither reader takes the other's list.
+- `memory.data`: the bytes of those runs, in the same order.
+- `memory.zero`: the runs of pages that became zeros, with the same header.
+
+No page is in both lists. fcvm puts these pages into the VM as pages of its own before Firecracker
+reads any guest memory: whoever touches a page earlier waits. The restrictions of `--memory-from`
+hold here too, and `--no-swap` is refused: it keeps a VM's own cgroup out of swap, and the held
+memory belongs to the command that holds it. fcvm checks that the lists and the held memory are as
+long as the snapshot's memory. Without an overlay it also checks that the held memory is of the same
+generation of TAG: a snapshot that was imported again under that name since is refused. That an
+overlay was made from this held memory is for the caller to know.
+
+DIR has three such files for each disk too: `disk.runs`, `disk.data` and `disk.zero` for the root
+disk, and for an extra disk its file's name without the ending (`disk-dir-0.runs`). A disk need
+not be whole pages: a run that has its last page ends where the disk does. A disk that
+did not change has empty lists. One without lists is an error, since lists that were lost would
+otherwise leave the VM with the held snapshot's disk. TAG was imported with the held snapshot's
+disks and with the overlay's `memory.runs` in the place of the image's list. Its header marks TAG
+as an overlay: fcvm does not run it without `--memory-overlay`, or with a DIR that has another
+`memory.runs`, since the VM would have the wrong disk and nobody would notice. fcvm writes the pages into the VM's own copies before Firecracker opens them
+(`src/storage/overlay.rs`). It refuses a disk that is still arriving: a piece that came after the
+overlay's pages would put the old ones back. So the held snapshot's disks have to be whole on the
+host first.
+
+`fcvm snapshot overlay BASE CHANGED --output DIR` writes the disks' files, on the host where both
+snapshots are. CHANGED was made from a VM that started from BASE, so its disks share BASE's blocks
+wherever the guest wrote nothing. The command asks the filesystem for the extents of both
+(FIEMAP), reads only the pages whose blocks differ, and leaves out those that hold the same bytes
+again. Disks that share no block are an error. It prints one line of JSON with the bytes of each
+disk: `{"disk":{"data":N,"zeros":N}}`. Of a compressed extent btrfs tells where the whole starts
+and not which part a file has, so do not run a block deduplicator on the store: fcvm reads the
+pages where one has left its usual trace, two touching parts of one extent, and could miss others.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
@@ -4210,16 +4260,19 @@ reads no data and does not delay the bind (the walk costs about 1.7 us per data 
 btrfs, about 3.9 s for a file of 2.3 million runs). It publishes the map once, whole,
 through a `OnceLock`: a fault sees either no map or all of it. Until then every fault is
 served from the file, which reads a hole as zeros, so only the saving waits. A file without
-holes costs one branch per fault. A memory file on FUSE is flushed with `fdatasync` before
-the walk: fuse-pipe forwards `SEEK_HOLE` to the host, so in a nested L1 with the writeback
-cache a page still dirty in the L1 would read as a hole. A local filesystem answers
-`SEEK_HOLE` from its page cache and is not flushed, which saves seconds on a file just
-written (3.27 s measured on btrfs). A fault on a hole is answered with zeros and recorded
-into the working set like any other fault. Replay maps a run of recorded holes to the
-kernel's zero page with one `UFFDIO_ZEROPAGE`, as a read fault on a hole is answered, and
-gives an NV2 clone and hugetlb memory private copies of zeros instead. Fault-around steps
-over holes, and still runs after a fault on one, since a page of zeros among data says
-nothing about its neighbours.
+holes costs one branch per fault. The memory file is flushed before the walk, on the same
+thread, with FIEMAP's sync flag, and with `fdatasync` on a filesystem that has no FIEMAP
+(an overlay mounted `volatile` ignores `fdatasync`): fuse-pipe forwards `SEEK_HOLE` to the host, so in a nested L1
+with the writeback cache a page still dirty in the L1 would read as a hole. btrfs
+answers each seek under a lock on the rest of the file, and looks at every dirty run
+there, while page reads and the writeback wait for the lock: a file of 122,070 dirty
+runs answered 26 seeks a second, and written to disk first (4.1 s for its 8 GB) it was
+walked in 0.3 s. A fault on a hole is answered with zeros and recorded into the working
+set like any other fault. Replay maps a run of recorded holes to the kernel's zero page
+with one `UFFDIO_ZEROPAGE`, as a read fault on a hole is answered, and gives an NV2
+clone and hugetlb memory private copies of zeros instead. Fault-around steps over holes,
+and still runs after a fault on one, since a page of zeros among data says nothing about
+its neighbours.
 
 Long holes leave the userfaultfd as soon as the map is published (`src/uffd/handover.rs`,
 `UFFDIO_UNREGISTER`), before the first fault is answered when the map is there by then. The

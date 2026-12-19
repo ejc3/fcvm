@@ -5,7 +5,6 @@
 use std::fs::File;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use nix::sys::statfs::{fstatfs, FsType, FUSE_SUPER_MAGIC};
 use nix::unistd::{lseek, Whence};
 use tracing::warn;
 
@@ -60,7 +59,7 @@ impl HoleMap {
     /// nothing.
     ///
     /// The kernel may report a hole as data, which only leaves that granule unmarked. It never
-    /// reports data as a hole, once the walk has flushed a file on FUSE
+    /// reports data as a hole, once the walk has flushed the file
     /// ([`flush_for_hole_walk`]). The walk moves the file offset of `file`, which a caller
     /// that reads through the offset has to set again.
     pub fn from_file(file: &File, len: usize) -> Result<Self> {
@@ -398,29 +397,32 @@ fn resident_run(
     Some((first, (run * page_size).min(len)))
 }
 
-/// Whether a file on a filesystem of type `fs_type` has to be flushed before `SEEK_DATA` and
-/// `SEEK_HOLE` describe it. Only on FUSE: fuse-pipe forwards both to the host, so in a nested
-/// L1 whose data dir is on fuse-pipe with the writeback cache, a page still dirty in the L1's
-/// page cache reads as a hole. A caller that trusts the walk would then take written data for
-/// zeros: a memory server would serve zeros for the page, and a copy of the data runs would
-/// leave it out. A local filesystem answers from its page cache, dirty pages included, and
-/// flushing a file just written costs seconds (`fdatasync` took 3.27 s for one on btrfs).
-pub(crate) fn hole_walk_needs_flush(fs_type: FsType) -> bool {
-    fs_type == FUSE_SUPER_MAGIC
-}
-
-/// Flush `file` if its filesystem needs that before `SEEK_DATA` and `SEEK_HOLE` describe it
-/// ([`hole_walk_needs_flush`]). [`for_each_data_run`] calls this itself. Code that seeks for
-/// data and holes with a loop of its own calls it once before its first seek.
+/// Write `file`'s dirty pages to its disk, which `SEEK_DATA` and `SEEK_HOLE` need first, on
+/// every filesystem. [`for_each_data_run`] calls this itself. Code that seeks for data and
+/// holes with a loop of its own calls it once before its first seek.
+///
+/// On FUSE the answers are wrong without it: fuse-pipe forwards both seeks to the host, so in
+/// a nested L1 whose data dir is on fuse-pipe with the writeback cache, a page still dirty in
+/// the L1's page cache reads as a hole. A caller that trusts the walk would then take written
+/// data for zeros: a memory server would serve zeros for the page, and a copy of the data runs
+/// would leave it out.
+///
+/// On btrfs each seek is slow without it, and blocks the file. btrfs locks the file from the
+/// offset to its end and looks at every dirty run there. Reads that miss the page cache, and
+/// the writeback that would end it, wait for the same lock. A file of 122,070 dirty runs
+/// answered 26 seeks a second, which is hours for the walk, and its dirty pages stayed dirty.
+/// Written to disk first (4.1 s for its 8 GB), the walk took 0.3 s.
+///
+/// The store of a container can be on overlayfs. There `sync_file_range` does nothing, and on one
+/// mounted `volatile`, as podman mounts the root of a container it removes at its end, neither do
+/// `fsync` and `fdatasync`. FIEMAP goes to the file underneath
+/// ([`crate::storage::disk::write_back_dirty_pages`]). FUSE has none, and takes the `fdatasync`.
 pub(crate) fn flush_for_hole_walk(file: &File) -> Result<()> {
-    let fs_type = fstatfs(file)
-        .context("reading the filesystem type of a file before walking its holes")?
-        .filesystem_type();
-    if hole_walk_needs_flush(fs_type) {
-        file.sync_data()
-            .context("flushing a file on FUSE before walking its holes")?;
+    match crate::storage::disk::write_back_dirty_pages(file) {
+        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => file.sync_data(),
+        written => written,
     }
-    Ok(())
+    .context("flushing a file before walking its holes")
 }
 
 /// Call `each(start, end)` for every data run of the first `len` bytes of `file`, in order,
@@ -429,8 +431,8 @@ pub(crate) fn flush_for_hole_walk(file: &File) -> Result<()> {
 /// error: the file is then longer than the caller believes, and its runs would not describe
 /// the bytes the caller asked about.
 ///
-/// A file on FUSE is flushed first ([`flush_for_hole_walk`]). After that the kernel may
-/// report a hole as data, and never reports data as a hole. The calls move the file offset of
+/// The file is flushed first ([`flush_for_hole_walk`]). After that the kernel may report a
+/// hole as data, and never reports data as a hole. The calls move the file offset of
 /// `file`, which a caller that reads through the offset has to set again.
 pub fn for_each_data_run(file: &File, len: u64, mut each: impl FnMut(u64, u64)) -> Result<()> {
     try_for_each_data_run(file, len, |start, end| {
@@ -795,40 +797,6 @@ mod tests {
         assert!(!map.covers(0, page));
     }
 
-    /// A file on FUSE is flushed before its holes are read, and one on a local filesystem is
-    /// not. fuse-pipe forwards SEEK_HOLE to the host, so in a nested L1 with the writeback
-    /// cache a page still dirty in the L1 would read as a hole. A local filesystem answers
-    /// SEEK_HOLE from its page cache, and a flush of a file just written costs seconds.
-    #[test]
-    fn a_file_is_flushed_before_its_holes_are_read_only_on_fuse() {
-        use nix::sys::statfs::{BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC};
-        assert!(
-            hole_walk_needs_flush(FUSE_SUPER_MAGIC),
-            "a file on FUSE must be flushed: SEEK_HOLE there sees only what was written back"
-        );
-        for (name, local) in [
-            ("btrfs", BTRFS_SUPER_MAGIC),
-            ("ext4", EXT4_SUPER_MAGIC),
-            ("xfs", XFS_SUPER_MAGIC),
-            ("tmpfs", TMPFS_MAGIC),
-        ] {
-            assert!(
-                !hole_walk_needs_flush(local),
-                "a file on {name} must not be flushed: SEEK_HOLE there reads the page cache, \
-                 and a flush of a file just written costs seconds"
-            );
-        }
-        // Control: the decision is made on the type of the file walked, and a memfd is tmpfs.
-        let memfd = memfd_with_pages(c"fcvm-holes-fs-type", 1, &[]);
-        assert_eq!(
-            fstatfs(&memfd)
-                .expect("fstatfs on a memfd")
-                .filesystem_type(),
-            TMPFS_MAGIC
-        );
-        flush_for_hole_walk(&memfd).expect("a file that needs no flush");
-    }
-
     /// The text of the function of `source` whose signature starts with `signature`, up to
     /// the line that closes it.
     fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
@@ -845,10 +813,10 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} has no `{needle}`"))
     }
 
-    /// The flush that a file on FUSE gets comes before the first seek of the walk, inside the
-    /// walk itself, so every caller of the walk gets it, the memory server's hole map among
-    /// them. No fake filesystem misreports dirty pages to SEEK_HOLE, so the order is pinned
-    /// by the source.
+    /// The flush comes before the first seek of the walk, inside the walk itself, so every
+    /// caller of the walk gets it, the memory server's hole map among them. No fake filesystem
+    /// misreports dirty pages to SEEK_HOLE as FUSE does, so the order is pinned by the source.
+    /// `tests/test_hole_walk.rs` has what btrfs does without the flush.
     #[test]
     fn the_hole_walk_flushes_before_its_first_seek() {
         let source = include_str!("holes.rs");
@@ -864,9 +832,9 @@ mod tests {
 
         let flush = function_body(source, "pub(crate) fn flush_for_hole_walk(");
         assert!(
-            position(flush, "flush_for_hole_walk", "if hole_walk_needs_flush(")
-                < position(flush, "flush_for_hole_walk", ".sync_data()"),
-            "a file is flushed only where hole_walk_needs_flush says so"
+            position(flush, "flush_for_hole_walk", "write_back_dirty_pages(file)")
+                < position(flush, "flush_for_hole_walk", "file.sync_data()"),
+            "every file is flushed, whatever its filesystem"
         );
 
         let from_file = function_body(source, "pub fn from_file(");

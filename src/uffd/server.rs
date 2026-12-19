@@ -17,6 +17,7 @@ use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 use crate::uffd::handover::{self, HandOver, Holes};
 use crate::uffd::holes::{HoleMap, MemfdHoles, MemfdRun, ResidentWindow};
 use crate::uffd::prefetch;
+use crate::uffd::stall;
 use crate::uffd::warmup::{host_page_size, Warmer};
 use crate::uffd::working_set::{PageSet, WorkingSetKey, WorkingSetPersistence, WorkingSetStore};
 
@@ -293,7 +294,7 @@ impl AsRawFd for PidfdRef<'_> {
 }
 
 /// Register an owned userfaultfd with tokio's reactor.
-fn register_uffd(uffd: Uffd) -> std::io::Result<AsyncFd<Uffd>> {
+pub(super) fn register_uffd(uffd: Uffd) -> std::io::Result<AsyncFd<Uffd>> {
     // SAFETY: `Uffd` owns its descriptor, closes it only on drop, and returns the same one
     // from every `as_raw_fd`. Nothing replaces it through `AsyncFd::get_mut`.
     Ok(unsafe { AsyncFd::register(uffd) }?)
@@ -1059,7 +1060,7 @@ fn open_for_hole_walk(file: &File) -> std::io::Result<File> {
 }
 
 /// Build the hole map of `file` on a thread of its own and publish it into `source`, a COPY
-/// page source, when it is whole. The walk flushes a memory file on FUSE first
+/// page source, when it is whole. The walk writes the memory file to disk first
 /// ([`HoleMap::from_file`]), and it moves the file offset, so `file` is a description of its
 /// own ([`open_for_hole_walk`]). The source is weak, so the build keeps nothing alive: a
 /// server dropped before the build ends gets nothing published.
@@ -1075,7 +1076,9 @@ fn spawn_hole_map_build(
         .name("fcvm-holes".to_string())
         .spawn(move || {
             let started = std::time::Instant::now();
+            let call = stall::enter(stall::Call::Holes);
             let map = HoleMap::from_file(&file, mem_size);
+            drop(call);
             drop(file);
             publish_file_holes(&snapshot, &source, map, started.elapsed());
         });
@@ -1871,6 +1874,20 @@ impl UffdServer {
             .take()
             .context("the Unix socket was taken by another run")?;
 
+        // Until this server stops.
+        let _watch = match stall::watch(&self.snapshot_id) {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                warn!(
+                    target: "uffd",
+                    snapshot = %self.snapshot_id,
+                    %error,
+                    "nothing will say when page faults of the guest wait for a call"
+                );
+                None
+            }
+        };
+
         // A COPY server's memory file can hold millions of data runs, so its holes are
         // mapped on a thread of their own once clones can connect. Faults are served from
         // the file until the map is published, which reads a hole as zeros all the same.
@@ -2414,6 +2431,7 @@ fn copy_page(
             )
         })?;
 
+    let call = stall::enter(stall::Call::Fill);
     // SAFETY: `src` is `page_size` readable bytes that outlive the ioctl, and `page` is a
     // granule-aligned address inside a region the clone registered with this uffd.
     let result = if protect {
@@ -2428,6 +2446,7 @@ fn copy_page(
             )
         }
     };
+    drop(call);
     let Err(e) = result else {
         return Ok(FaultOutcome::Resolved);
     };
@@ -3606,6 +3625,7 @@ fn fill_on_worker(
 /// Touch every host page of `[offset, offset + len)` of the snapshot mapping, which reads it
 /// into the page cache, before the fill takes the gate.
 fn read_source_range(mmap: &[u8], offset: usize, len: usize) {
+    let _call = stall::enter(stall::Call::Read);
     let host_page = host_page_size() as usize;
     let end = offset.saturating_add(len).min(mmap.len());
     let mut at = offset;
@@ -4430,6 +4450,8 @@ impl ReplayGate {
     /// Hold while reading an event and recording a REMOVE. Returns once no copy is in flight;
     /// a worker that arrives meanwhile parks until the read finishes.
     fn reading(&self) -> ReadingGuard<'_> {
+        // Marked only once it has to wait.
+        let mut waits = None;
         // Phase 1: acquire the exclusive READING bit.
         loop {
             let s = self.state.load(Ordering::Acquire);
@@ -4465,6 +4487,7 @@ impl ReplayGate {
             } else {
                 s
             };
+            waits.get_or_insert_with(|| stall::enter(stall::Call::Gate));
             futex_wait_bitset(&self.state, expected, Self::BIT_COPIER);
         }
 
@@ -4492,6 +4515,7 @@ impl ReplayGate {
             } else {
                 s
             };
+            waits.get_or_insert_with(|| stall::enter(stall::Call::Gate));
             futex_wait_bitset(&self.state, expected, Self::BIT_READER);
         }
     }
@@ -7429,26 +7453,7 @@ fn create_backing_memfd(
     // mappings exist.
     drop(dest);
 
-    // Seal the inode so nothing — not this fd, not any /proc/self/fd reopen of it in a
-    // clone — can ever modify the populated snapshot again.
-    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-    // SAFETY: fcntl(F_ADD_SEALS) on an owned memfd created with MFD_ALLOW_SEALING; the
-    // only writable mapping was just dropped.
-    if unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("sealing backing memfd (F_ADD_SEALS)");
-    }
-    // SAFETY: fcntl(F_GET_SEALS) on an owned fd.
-    let got = unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_GET_SEALS) };
-    anyhow::ensure!(
-        got >= 0 && (got & seals) == seals,
-        "backing memfd seals did not stick (want {seals:#x}, got {got:#x}) — refusing to hand \
-         a writable snapshot fd to clones"
-    );
-
-    // Hand out an O_RDONLY reopen of the sealed inode, not the O_RDWR original.
-    let backing_ro = File::open(format!("/proc/self/fd/{}", backing.as_raw_fd()))
-        .context("reopening sealed backing memfd read-only")?;
-    drop(backing);
+    let backing_ro = seal_read_only(backing)?;
 
     // The snapshot file's page cache is dead weight now: every clone reads the memfd.
     // SAFETY: fadvise on a valid fd with a whole-file range.
@@ -7469,6 +7474,32 @@ fn create_backing_memfd(
     );
 
     Ok((backing_ro, holes))
+}
+
+/// Seal a memfd so that nothing can change it any more, and reopen it read-only. The caller has
+/// dropped every writable mapping of it.
+pub(super) fn seal_read_only(backing: File) -> Result<File> {
+    // Seal the inode so nothing — not this fd, not any /proc/self/fd reopen of it in a
+    // clone — can ever modify the populated snapshot again.
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: fcntl(F_ADD_SEALS) on an owned memfd created with MFD_ALLOW_SEALING; the
+    // only writable mapping was just dropped.
+    if unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("sealing backing memfd (F_ADD_SEALS)");
+    }
+    // SAFETY: fcntl(F_GET_SEALS) on an owned fd.
+    let got = unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_GET_SEALS) };
+    anyhow::ensure!(
+        got >= 0 && (got & seals) == seals,
+        "backing memfd seals did not stick (want {seals:#x}, got {got:#x}) — refusing to hand \
+         a writable snapshot fd to clones"
+    );
+
+    // Hand out an O_RDONLY reopen of the sealed inode, not the O_RDWR original.
+    let backing_ro = File::open(format!("/proc/self/fd/{}", backing.as_raw_fd()))
+        .context("reopening sealed backing memfd read-only")?;
+    drop(backing);
+    Ok(backing_ro)
 }
 
 /// Refuse an allocation the host hugepage pool cannot hold.
@@ -13205,6 +13236,54 @@ mod tests {
             "the held fault gets the snapshot's bytes once its read is back"
         );
         assert_eq!(state.fault_count, 2);
+    }
+
+    /// A call that a fault of the guest waits for is seen while it lasts and when it is over:
+    /// a worker's read of the memory file, a copy on the handler, a replay copy, and the
+    /// handler's wait for the copies in flight.
+    #[test]
+    fn a_call_that_holds_up_a_fault_is_seen_while_it_lasts() {
+        use stall::Call;
+        const PAGE: usize = HeldSourceClone::PAGE;
+
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        let PageSource::Copy { mmap, .. } = &*clone.source else {
+            unreachable!()
+        };
+        let gate = ReplayGate::default();
+        let copy = |page: usize| {
+            let outcome = copy_page(
+                &clone.uffd,
+                "held",
+                mmap,
+                clone.guest_addr(page),
+                page * PAGE,
+                PAGE,
+                false,
+            );
+            assert!(matches!(outcome.unwrap(), FaultOutcome::Resolved));
+        };
+        let replay = |page: usize| {
+            let segment = prefetch::Segment {
+                host_addr: clone.guest_addr(page),
+                file_offset: (page * PAGE) as u64,
+                len: PAGE,
+            };
+            let source = prefetch::Source::Copy(&mmap[..]);
+            prefetch::populate_chunk(&clone.uffd, &source, &segment, 0, PAGE, "held")
+                .unwrap_or_else(|_| panic!("the replay copy was refused"));
+        };
+        let read = |page: usize| read_source_range(mmap, page * PAGE, PAGE);
+        let calls: [(Call, &(dyn Fn(usize) + Sync)); 3] = [
+            (Call::Read, &read),
+            (Call::Fill, &copy),
+            (Call::Fill, &replay),
+        ];
+        for (page, (call, run)) in calls.into_iter().enumerate() {
+            stall::assert_seen(call, || run(page), || clone.serve_source(page));
+        }
+        let copying = gate.copying();
+        stall::assert_seen(Call::Gate, || drop(gate.reading()), || drop(copying));
     }
 
     /// A fault's read-size bucket: 1, 2, 3-4, 5-8, 9-16, 17-32, 33 and up.

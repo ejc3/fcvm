@@ -1,4 +1,5 @@
 mod arriving;
+mod base;
 pub mod failure;
 mod handler;
 mod handover;
@@ -7,10 +8,12 @@ mod prefetch;
 mod protect;
 mod release;
 mod server;
+mod stall;
 pub(crate) mod warmup;
 pub(crate) mod working_set;
 
 pub use arriving::ArrivingMemory;
+pub use base::{hold, MemoryBase, MEMORY_NAME};
 pub use handler::UffdHandler;
 pub(crate) use holes::flush_for_hole_walk;
 pub use holes::{for_each_data_run, try_for_each_data_run};

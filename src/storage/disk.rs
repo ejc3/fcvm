@@ -170,6 +170,23 @@ const BTRFS_DEFRAG_RANGE_NOCOMPRESS: u64 = 8;
 
 /// The extents of `file`, as `FS_IOC_FIEMAP` counts them after a sync.
 pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
+    fiemap_after_sync(file, 0)
+}
+
+/// Write the dirty pages of `file` to its disk with `FS_IOC_FIEMAP`, which waits for them when it
+/// is asked for the extents of the file as they are on disk. It asks for one extent, so the
+/// call takes no longer for a file that has many. A filesystem that has no extents to report,
+/// such as tmpfs or FUSE, refuses with `EOPNOTSUPP`.
+///
+/// It is not for data that has to survive a crash: no filesystem has to commit its metadata
+/// for it.
+pub(crate) fn write_back_dirty_pages(file: &std::fs::File) -> std::io::Result<()> {
+    fiemap_after_sync(file, 1).map(drop)
+}
+
+/// `FS_IOC_FIEMAP` over the whole of `file`, after a sync, with room for `room` extents (0 or 1).
+/// Returns how many it reported, and with no room how many there are.
+fn fiemap_after_sync(file: &std::fs::File, room: u32) -> std::io::Result<u32> {
     use std::os::fd::AsRawFd;
     #[repr(C)]
     struct Fiemap {
@@ -179,19 +196,24 @@ pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
         mapped_extents: u32,
         extent_count: u32,
         reserved: u32,
+        /// A struct fiemap_extent.
+        extent: [u64; 7],
     }
     // _IOWR('f', 11, struct fiemap)
     const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
     const FIEMAP_FLAG_SYNC: u32 = 1;
+    assert!(room <= 1, "there is room for one extent");
     let mut map = Fiemap {
         start: 0,
         length: u64::MAX,
         flags: FIEMAP_FLAG_SYNC,
         mapped_extents: 0,
-        extent_count: 0,
+        extent_count: room,
         reserved: 0,
+        extent: [0; 7],
     };
-    // SAFETY: `map` is a struct fiemap with no extent array, which asks for the count.
+    // SAFETY: `map` is a struct fiemap with an array of at least `extent_count` extents, and
+    // the kernel writes no more of them than that.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut map) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -2412,6 +2434,23 @@ fn taken_disk_message(base: &Path, marker: &Path) -> String {
     )
 }
 
+/// A temporary directory on the btrfs store, which every host that runs these tests has.
+#[cfg(test)]
+pub(crate) fn btrfs_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
+    assert_eq!(
+        nix::sys::statfs::statfs(dir.path())
+            .unwrap()
+            .filesystem_type(),
+        nix::sys::statfs::BTRFS_SUPER_MAGIC,
+        "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
+    );
+    // The create mark and the reflink slots are per filesystem, which every test here
+    // shares: each test process keeps its own.
+    crate::storage::creates_in_flight::use_private_marks();
+    dir
+}
+
 #[cfg(test)]
 mod snapshot_dir_tests {
     use super::*;
@@ -2909,22 +2948,6 @@ mod snapshot_dir_tests {
         // The encoding against a request whose number is known: FICLONE is
         // _IOW(0x94, 9, int).
         assert_eq!(ioc_write(0x94, 9, size_of::<libc::c_int>()), FICLONE);
-    }
-
-    /// A temporary directory on the btrfs store, which every host that runs these tests has.
-    fn btrfs_tempdir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
-        assert_eq!(
-            nix::sys::statfs::statfs(dir.path())
-                .unwrap()
-                .filesystem_type(),
-            nix::sys::statfs::BTRFS_SUPER_MAGIC,
-            "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
-        );
-        // The create mark and the reflink slots are per filesystem, which every test here
-        // shares: each test process keeps its own.
-        crate::storage::creates_in_flight::use_private_marks();
-        dir
     }
 
     /// A rewrite the filesystem stops part way still syncs the file before it reports the
