@@ -3929,7 +3929,7 @@ class CargoCarryTests(unittest.TestCase):
             self.assertRegex(first, r"^tree=[0-9a-f]{40} machine=[a-z0-9_]+ toolchain=[0-9a-f]{64}$")
             self.assertEqual(key(), first)
             self.assertNotEqual(key("rustc 1.93.0"), first)
-            (repo / "a").write_text("2"); git("commit", "-qam", "b")
+            (repo / "a").write_text("2"); git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "b")
             self.assertNotEqual(key(), first)
 
     def test_prep_carries_its_compile_and_the_build_phase_restores_it_before_make_build(self):
