@@ -3083,6 +3083,27 @@ async fn an_ec2_tile_whose_instance_is_reclaimed_is_launched_again() {
         launches: Default::default(),
         terminated: terminated.clone(),
     });
+    // The coordinator's log, which must say why the tile was launched again (#2606: only
+    // /live carried the reason, and only until the next launch).
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Buf::default();
+    let w = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     let (handle, _actor) = start(
         State::new(config, now_ms()),
         None,
@@ -3108,6 +3129,14 @@ async fn an_ec2_tile_whose_instance_is_reclaimed_is_launched_again() {
     .await
     .expect("the tile runs on a new instance after its first was reclaimed");
     assert_eq!(terminated.lock().unwrap()[0], "i-test-0");
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("a running tile stopped serving")
+                && l.contains("instance=i-test-0")
+                && l.contains("reason=instance i-test-0 is terminated")),
+        "{log}"
+    );
 }
 
 /// A tile that leaves the assignment and comes back gets a new task while the old one can

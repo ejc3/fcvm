@@ -1033,9 +1033,12 @@ class ViewerPathFlowTests(unittest.TestCase):
     """main() with modes: it waits for every mode to settle, probes every tile, borrows a
     Minecraft server and gives it back, and needs a potato catch it saw."""
 
-    def run_flow(self, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None):
+    def run_flow(self, claim="committed", catch=True, drop_claim=False, claims=None, claimed_at=None,
+                 refused=None):
         """`claims`: the receipts the claims get in turn, as (outcome, reason); after them every
-        claim gets `claim`. `claimed_at` collects the clock at each claim sent."""
+        claim gets `claim`. `claimed_at` collects the clock at each claim sent. `refused`: the
+        wall tile's probe is refused, and the snapshots it names are sent next (before the
+        claim's receipt), each the wall tile's fields as the coordinator then reports them."""
         clock, sent, probed, opened = [100.0], [], [], []
         claims = list(claims or [])
         tile = lambda i, **k: {"id": f"t:{i}", "slot": f"s-{i}", "half": "fcvm", "phase": "running",
@@ -1085,6 +1088,12 @@ class ViewerPathFlowTests(unittest.TestCase):
         def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
             probed.append((mode, t["id"], admit, bool(takeover)))
             p = smoke.Probe(mode, t["id"], family)
+            if refused is not None and mode == "wall":
+                p.step, p.error = "connect", ("ConnectionRefusedError", "ECONNREFUSED")
+                for fields in refused:
+                    state["tiles"][0].update(fields)
+                    opened[-1].queue.append({"type": "snapshot", "state": copy.deepcopy(state)})
+                return p
             p.ok = True
             return p
         env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
@@ -1098,6 +1107,25 @@ class ViewerPathFlowTests(unittest.TestCase):
                 patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
             failed = smoke.main(family="v6", modes=smoke.MODES, relaunch=False, takeover=True)
         return failed, sent, probed, [json.loads(l) for l in out.getvalue().splitlines()]
+
+    def test_a_refused_tile_the_coordinator_replaced_after_the_probe_says_so(self):
+        # 50297428727 (2026-12-18): the IPv6 viewer's probe of `ec2:3` was refused, verdict
+        # inconclusive with no cause. 2 to 8 s later the coordinator found the tile's instance
+        # gone and launched the tile again; its log never said why and the smoke never looked.
+        # The failed snapshot arrives while the take-over's claim waits for its receipt.
+        gone = "instance i-0example0tile00a is stopping"
+        failed, _, _, lines = self.run_flow(refused=[
+            {"phase": "failed", "error": gone, "failure": {"kind": "relaunch_failed", "message": gone}},
+            {"phase": "launching", "error": None, "failure": None, "vm": None},
+            {"phase": "running", "vm": "us-east-1/i-0example0tile00b"}])
+        self.assertEqual(failed, 1, lines)
+        line = next(l for l in lines if l.get("tile") == "t:1")
+        self.assertEqual(line["cause"], "after the probe the coordinator found its instance stopping "
+                                        "and launched the tile again")
+        self.assertNotIn("i-0", json.dumps(lines))
+        # The verdict the release gate reads is unchanged.
+        summary = next(l for l in lines if "attribution" in l)
+        self.assertEqual([a["verdict"] for a in summary["attribution"] if a["tile"] == "t:1"], ["inconclusive"])
 
     def test_a_take_over_claimed_on_a_new_connection_is_that_connections(self):
         # Greptile on #2003: a claim sent again on a new connection belongs to that connection's
@@ -1822,7 +1850,7 @@ class SmokeHoldTests(unittest.TestCase):
                     raise TimeoutError()
                 return 1, json.dumps(self.queue.pop(0) if self.queue else {"type": "snapshot", "state": {"tiles": []}}).encode()
             def close(self): pass
-        def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_seconds):
+        def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_seconds, watchers):
             until(lambda s: True)
             paths.append(clock[0])
             return 0
