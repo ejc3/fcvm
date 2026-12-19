@@ -1226,6 +1226,25 @@ print("warm-log-permissions-pass")
                 self.assertEqual([row for row in rows if "factoryStepFailed" in row],
                                  [{"factoryStepFailed": {"slot": slot, "step": step}}])
 
+    def test_a_failure_stops_the_other_side_before_it_is_reported(self):
+        # The report was printed first, and in that time the tile build launched its instance: 8 of 60
+        # runs of test_artifact_versions_are_immutable_and_an_uncertain_copy_is_not_replayed.
+        class Output(io.StringIO):
+            def write(output, text):
+                stopped.append(self.driver.cancelled.is_set())
+                return super().write(text)
+        for slot, command in (("host-build", "host/build.sh prep"), ("tile-build", "tile/build.sh prep"),
+                              ("host-verify", "pipeline_guest.py verify")):
+            with self.subTest(slot=slot):
+                self.setUp()
+                stopped, output = [], Output()
+                self.worker.fail_command = (slot, command)
+                with contextlib.redirect_stdout(output), self.assertRaises(RuntimeError):
+                    self.run_driver()
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row["factoryStepFailed"]["slot"] for row in rows if "factoryStepFailed" in row], [slot])
+                self.assertTrue(stopped[-1])
+
     def test_a_build_scripts_last_word_names_the_line_that_failed(self):
         # The factory's report (ejc3/aws dispatch.py PHASE_FAILED) reads the exit status and the line. Each
         # script's own traps run here on each way a phase ends early.

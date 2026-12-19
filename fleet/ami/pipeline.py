@@ -163,13 +163,18 @@ class Pipeline:
         self.call_lock = threading.Lock()
         self.cancelled = threading.Event()
         self.steps = {}         # each slot's current step
+        self.report_lock = threading.Lock()
         self.reported = False   # one failure is reported: the first, which the others follow from
 
     def report_failure(self, slot):
         """Name the step a slot failed at, in fixed words, for the factory's failure report. The log
-        text stays private; the failing phase's own line is in its archived log."""
-        if not self.reported:
-            self.reported = True
+        text stays private; the failing phase's own line is in its archived log. The other side is
+        stopped before the line is printed, since it may be about to launch, and after this failure
+        is known to be the first, since the stop makes it fail too."""
+        with self.report_lock:
+            first, self.reported = not self.reported, True
+        self.cancelled.set()
+        if first:
             print(json.dumps({"factoryStepFailed": {"slot": slot, "step": self.steps.get(slot, "launch")}}), flush=True)
 
     def remaining(self, *, cleanup=False):
@@ -520,8 +525,7 @@ class Pipeline:
             with lock:
                 if not first:
                     first.append(error)
-                    self.report_failure(slot)
-            self.cancelled.set()
+            self.report_failure(slot)
         def host():
             try:
                 return self.build_host(renderer_ready)
@@ -744,9 +748,7 @@ class Pipeline:
                 try:
                     return self.verify(kind, renderer)
                 except BaseException:
-                    if not self.cancelled.is_set():
-                        self.report_failure(kind + "-verify")
-                    self.cancelled.set()
+                    self.report_failure(kind + "-verify")
                     raise
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 results = {executor.submit(validate, kind): kind for kind in ("host", "tile")}
