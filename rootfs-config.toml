@@ -223,6 +223,12 @@ archives = [
 #   sends one request for each contiguous piece, 32 for a 128 KiB read into
 #   scattered pages. A VM keeps what it was booted with: one restored from a
 #   snapshot of layout 6 goes on sending one piece per request.
+# - on x86_64 a guest boots with the CPU features that KVM of Linux 6.16 offers and
+#   none that a later KVM adds, so a snapshot starts on a host with either kernel. A
+#   guest that booted on Linux 7.1 saw shadow stacks and set IA32_XSS, which KVM of
+#   6.16 refuses. A load leaves out an MSR that was 0 and that KVM on the host does
+#   not list, and an MSR that KVM refuses is named in the error. An AMD guest boots
+#   without the instructions that Zen 5 added, so its snapshot also starts on Zen 4.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
@@ -250,8 +256,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/one-9b58cc99-level-info"
-commit = "e45fea1b7bcb40d839fbd3ffcaaf32b0224048b0"
+branch = "fcvm/one-9b58cc99-older-kvm"
+commit = "8811d4cc2cea24bdd9956c9338edb3d1105e7008"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
