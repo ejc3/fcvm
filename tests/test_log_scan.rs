@@ -2617,6 +2617,48 @@ fn review_gate_reads_a_coderabbit_walkthrough_whose_clean_line_is_in_the_status_
     );
 }
 
+/// CodeRabbit puts a marker of its own around the walkthrough's related PRs (#2697, #2789). The
+/// gate took it for a notice, and a clean review of the head covered nothing. Any other marker
+/// still takes the coverage, inside the walkthrough as well as outside it.
+#[test]
+fn review_gate_allows_only_the_related_prs_marker_in_a_coderabbit_walkthrough() {
+    require_jq();
+    let text = std::fs::read_to_string(
+        repo_root().join("tests/fixtures/review-gate/cr-clean-walkthrough-status.md"),
+    )
+    .unwrap();
+    let marker =
+        |of: &str| format!("<!-- This is an auto-generated comment: {of} by coderabbit.ai -->");
+    let start = "<!-- walkthrough_start -->";
+    let related = text.replace(
+        "**Possibly related PRs**",
+        &format!(
+            "{}\n**Possibly related PRs**",
+            marker("fix attribution related PRs")
+        ),
+    );
+    assert_ne!(related, text);
+    let inside = |of: &str| related.replace(start, &format!("{start}\n{}", marker(of)));
+    let outside = related.replace(start, &format!("{}\n{start}", marker("rate limited")));
+    assert_ne!(outside, related);
+    for (body, covered) in [
+        (related.clone(), true),
+        (inside("review in progress"), false),
+        (inside("something new"), false),
+        (outside, false),
+    ] {
+        let (code, out) = run_gate_on_comment(
+            "cr-status-walkthrough-marker",
+            "coderabbitai",
+            "Bot",
+            &serde_json::to_string(&body).unwrap(),
+            STATUS_WALKTHROUGH_HEAD,
+        );
+        assert_eq!(code, Some(if covered { 0 } else { 1 }), "{out}");
+        assert_eq!(out.contains("HEAD COVERED"), covered, "{out}");
+    }
+}
+
 /// The status-block walkthrough with anything added, or without its clean line where that
 /// layout puts it, is a claim. Whether it still covers the head is decided separately, from
 /// the status block, the recent-review block and the reviewed range outside the free regions:

@@ -1028,6 +1028,10 @@ def summary_rows:
 def cr_range_re: "Reviewing files that changed from the base of the PR and between [0-9a-f]{40} and (?<sha>[0-9a-f]{40})\\.";
 def cr_marker_re: "<!-- This is an auto-generated comment: [^>]*-->";
 def cr_summarize_marker: "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->";
+# Not a notice: it stands in the walkthrough, around the related PRs (#2697, #2789). It is the
+# only other marker allowed, wherever it stands. Any marker the gate does not know blocks.
+def cr_related_marker: "<!-- This is an auto-generated comment: fix attribution related PRs by coderabbit.ai -->";
+def cr_no_notice_marker: ([scan(cr_marker_re)] - [cr_related_marker]) == [cr_summarize_marker];
 # The summary comment without its free regions. Their text is the bot own description of
 # the change and is not read, so a block quoted there (a walkthrough of a diff that holds
 # these markers) is neither the status block nor the recent-review block.
@@ -1068,7 +1072,7 @@ def cr_no_findings:
          end);
 def walkthrough_sha:
   ([ (. // "")
-     | select([scan(cr_marker_re)] == [cr_summarize_marker])
+     | select(cr_no_notice_marker)
      | select(test("(?m)^>[[:space:]]*##") | not)
      | select(cr_no_findings)
      | cr_recent_block
@@ -1193,7 +1197,7 @@ def cr_walkthrough_names:
   ["review_stack_entry", "recent_review", "walkthrough", "final_review_risk", "pre_merge_checks_walkthrough", "finishing_touch_checkbox"];
 def is_cr_clean_walkthrough:
   (. // "") as $b
-  | ([$b | scan(cr_marker_re)] == [cr_summarize_marker])
+  | ($b | cr_no_notice_marker)
     and ($b | test("(?m)^>[[:space:]]*##") | not)
     and all(cr_walkthrough_names[]; . as $n
             | ([$b | scan("<!-- \($n)_start -->")] | length) == 1
