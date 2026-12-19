@@ -2103,9 +2103,15 @@ stays inside the runs, that no byte comes twice, and that every page came before
 
 The memory cannot arrive whole when the sender says `failed`, when the control connection closes
 before `done`, when a data connection closes inside a frame, when a frame or a line breaks a rule
-above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm then kills the VM
-and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
-sender may close everything.
+above, when nothing comes for 60 s (no sender connected, or the sender fell silent), or when the
+VM waits 60 s for one page. fcvm then kills the VM and `snapshot run` fails with `the VM's memory
+did not arrive: ` and the reason, which says how many bytes the sender sent where that matters.
+The snapshot load itself touches guest memory and waits for those pages, so it is given the
+server's 61 s bound plus Firecracker's usual 30 s, from the start of the load: a sender that is
+not there, falls silent or leaves while the load waits is reported with the server's reason. A
+load that is still waiting for pages 91 s after it began, because each came just before its own
+60 s ran out, ends at the load's timeout. A SIGTERM ends the load at once. After `done` the sender
+may close everything.
 
 `snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` or `--memory-base`
 refuse such a snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB

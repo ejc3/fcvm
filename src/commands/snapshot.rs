@@ -5056,9 +5056,12 @@ async fn cmd_snapshot_run_inner(
             &data_dir, &from, &owners, runs
         ));
         let socket_path = server.socket_path();
-        let cancel = setup.implicit_uffd_cancel.clone();
-        setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
-        MemoryBackend::Uffd { socket_path }
+        setup.implicit_uffd_handle =
+            Some(tokio::spawn(server.run(setup.implicit_uffd_cancel.clone())));
+        MemoryBackend::Arriving {
+            socket_path,
+            stop: cancel.clone(),
+        }
     } else if let Some(base) = &args.memory_base {
         let nv2 = runtime_config
             .effective_firecracker_args()
