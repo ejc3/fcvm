@@ -65,7 +65,7 @@ permissions:
 
 # The modes staging runs. A mode the coordinator reports no tiles of fails the smoke.
 env:
-  MODES: wall,phones,windows,minecraft,potato
+  MODES: wall,phones,windows,minecraft,potato,starts
 
 jobs:
   ipv4:
