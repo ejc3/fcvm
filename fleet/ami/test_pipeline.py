@@ -1226,6 +1226,49 @@ print("warm-log-permissions-pass")
                 self.assertEqual([row for row in rows if "factoryStepFailed" in row],
                                  [{"factoryStepFailed": {"slot": slot, "step": step}}])
 
+    def test_a_failure_stops_the_other_side_before_it_is_reported(self):
+        # The report was printed first, and in that time the tile build launched its instance: 8 of 60
+        # runs of test_artifact_versions_are_immutable_and_an_uncertain_copy_is_not_replayed.
+        class Output(io.StringIO):
+            def write(output, text):
+                stopped.append(self.driver.cancelled.is_set())
+                return super().write(text)
+        for slot, command in (("host-build", "host/build.sh prep"), ("tile-build", "tile/build.sh prep"),
+                              ("host-verify", "pipeline_guest.py verify")):
+            with self.subTest(slot=slot):
+                self.setUp()
+                stopped, output = [], Output()
+                self.worker.fail_command = (slot, command)
+                with contextlib.redirect_stdout(output), self.assertRaises(RuntimeError):
+                    self.run_driver()
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row["factoryStepFailed"]["slot"] for row in rows if "factoryStepFailed" in row], [slot])
+                self.assertTrue(stopped[-1])
+
+    def test_the_side_that_is_reported_is_the_side_whose_error_is_raised(self):
+        # Codex on #2749: the tile failed between the host's error and its report, and was reported.
+        reporting, report = threading.Event(), self.driver.report_failure
+
+        def host(renderer_ready=None):
+            raise ValueError("host failed")
+
+        def tile():
+            reporting.wait(10)
+            raise ValueError("tile failed")
+
+        def slow_report(slot):
+            if slot == "host-build":
+                reporting.set()
+                time.sleep(0.3)
+            report(slot)
+        output = io.StringIO()
+        with patch.object(self.driver, "build_host", side_effect=host), patch.object(self.driver, "build_tile_prep", side_effect=tile), \
+                patch.object(self.driver, "report_failure", side_effect=slow_report), \
+                patch.object(self.driver, "remaining", side_effect=lambda cleanup=False: 30), contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(ValueError, "host failed"):
+                self.driver.build_pair()
+        self.assertEqual([json.loads(line)["factoryStepFailed"]["slot"] for line in output.getvalue().splitlines()], ["host-build"])
+
     def test_a_build_scripts_last_word_names_the_line_that_failed(self):
         # The factory's report (ejc3/aws dispatch.py PHASE_FAILED) reads the exit status and the line. Each
         # script's own traps run here on each way a phase ends early.
