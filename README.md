@@ -1,27 +1,29 @@
 # fcvm
 
-fcvm runs Podman containers inside microVMs, with a pluggable hypervisor backend — Firecracker (default) or Cloud Hypervisor, selected with `--hypervisor firecracker|cloud-hypervisor`. You use the same images and registries as plain Podman, and each container gets its own kernel, so isolation comes from a VM boundary rather than from namespaces sharing the host kernel.
+fcvm runs Podman containers inside microVMs on Linux with KVM. It takes the same images and registries as Podman, and each container gets its own guest kernel, so the isolation boundary is a VM rather than namespaces on the host kernel. The VMM is Firecracker by default, or Cloud Hypervisor with `--hypervisor cloud-hypervisor`.
 
-fcvm avoids paying the VM boot cost on every run: the first run of an image boots cold and saves a snapshot once the image is loaded, later runs restore from that snapshot, and a running VM can be cloned in milliseconds with copy-on-write memory and disk. `fcvm serve` exposes the same workflow over an HTTP API for programs that create sandboxes on demand.
+fcvm is built around snapshots, so that a VM is restored rather than booted. The first run of an image boots cold and saves a snapshot once the image is loaded, and later runs of the same image restore it. A running VM can be snapshotted and restored as many clones, each with a copy-on-write disk and with memory paged in from the snapshot as the guest touches it. `fcvm serve` offers the same over an HTTP API for programs that create sandboxes on demand, and https://fcvm.dev runs it in public (see [Demos](#demos)).
 
-- Cached startup takes ~540ms via snapshot restore, compared to ~3.1s for a cold boot (see [Container Image Cache](#container-image-cache))
-- Cloning a running VM takes ~10ms using UFFD memory sharing and btrfs reflinks
-- 50 clones of a 512MB VM share physical pages through the kernel page cache, using ~512MB total rather than 25GB
-- Three network modes: rootless (no root required), bridged, and routed (native IPv6 at kernel line rate)
+- From the call that asks for compute to a complete HTTP answer from a small workload, the median of 30 rounds was 68.0 ms for an fcvm restore through a memory server and 79.7 ms for a restore from the snapshot's memory file, against 165.0 ms for an AWS Lambda cold start and 8,198 ms for an EC2 launch from an AMI ([boot race](#boot-race), `fleet/web/app/boot-race/summary.json`)
+- From spawning `fcvm snapshot run` to the guest accepting `fcvm exec`, a clone took 331 ms at the median, 6 ms of it loading and resuming the snapshot (Graviton3, alpine, rootless networking; [PERFORMANCE.md](PERFORMANCE.md#clone-spawn--exec-ready-latency))
+- Clones restored from a snapshot's memory file share its clean pages through the host page cache; four concurrent 1 GiB alpine/nginx clones each held about 40 MiB of written pages of their own ([DESIGN.md](DESIGN.md#clone-memory-sharing))
+- Three network modes: rootless (no root required), bridged, and routed (native IPv6 kernel routing, no userspace proxy)
 - Interactive containers behave like local ones: `-it`, colors, Ctrl+C, vim
 
-Benchmarks were measured on c7g.metal ARM64. See [PERFORMANCE.md](PERFORMANCE.md) for methodology and results.
+See [PERFORMANCE.md](PERFORMANCE.md) for methodology and more results.
 
 ---
 
 ## Quick Start
 
 ```bash
-# Build (~2 min)
+# Build fcvm and the guest agent, fc-agent
 git clone https://github.com/ejc3/fcvm && cd fcvm
 make build
+ln -s target/release/fcvm fcvm                   # .gitignore keeps this link out of git
 
-# Download kernel + build rootfs (~5 min first time, then cached)
+# Download the kernel, install the pinned Firecracker, build the rootfs
+# (5 to 10 minutes the first time, then cached; sudo creates the btrfs store)
 sudo ./fcvm setup
 
 # Run a container in a microVM
@@ -39,13 +41,13 @@ sudo ./fcvm setup
 ### Network Modes
 
 ```bash
-# Rootless (default) — no sudo needed
+# Rootless (default): no sudo needed
 ./fcvm podman run --name web nginx:alpine
 
-# Bridged — better performance, requires sudo
+# Bridged: iptables NAT in a network namespace, requires sudo
 sudo ./fcvm podman run --name web --network bridged nginx:alpine
 
-# Routed — IPv6 native at kernel line rate, requires sudo + IPv6 host
+# Routed: native IPv6 kernel routing, requires sudo and a host with a routable IPv6 /64
 sudo ./fcvm podman run --name web --network routed nginx:alpine
 
 # Routed at a chosen address in the prefix in use, instead of one derived from the VM id
@@ -96,9 +98,48 @@ A `--map` with `:ro` is mounted read-only in the guest, for the guest OS and the
 
 ---
 
+## Demos
+
+https://fcvm.dev is one page whose view is chosen by `?mode=`; the links at its top switch between Wall, Phones, Potato, Windows, Minecraft, Pages and Starts. Each view has a "What is this?" panel that opens with "fcvm starts virtual machines from saved snapshots instead of booting them." The views below that show VMs need the fleet to be awake (see [How the fleet runs](#how-the-fleet-runs)).
+
+**Wall** (the default view, "Every GPU, live"). A mosaic of tiles, each a VM with its own NVIDIA GPU, that together draw one ray-marched fractal scene. The left half is fcvm: each tile is a Firecracker VM with one GPU passed through by VFIO, restored from the host's gold snapshot with `fcvm snapshot run --snapshot <gold> --gpu <address> --network routed`, running a CUDA renderer that encodes its rectangle of the scene as H.264 with NVENC. The right half is EC2 spot instances with one GPU each (g4dn.xlarge or g5g.xlarge), launched from an AMI with the same renderer already pulled. "Restart all" restarts every tile on both sides, and each side shows how long it took to come back: the comparison is restoring a GPU VM from a snapshot against launching an instance.
+
+**Phones** (`?mode=phones`). Android phones that draw one scene together until "Zoom out" separates them into phones. Each phone is an fcvm VM on the `phone` kernel profile with one GPU passed through and KVM inside, running the Android Emulator (Android 15, x86_64) in a container; the emulator renders on the GPU and the phone's screen streams as H.264. Every phone is a clone of one warm GPU snapshot of a running phone (`fcvm snapshot create --gpu-warm`), on the x86 GPU hosts. A visitor can open a phone to see how long its restore took, or take one over for a fixed set of actions.
+
+**Potato** (`?mode=potato`, "Hot potato"). A ring of players passing a ball. Each player is a CPU-only fcvm VM (one vCPU, 256 MiB) that keeps a colour, a counter and a hash chain in guest memory. After it throws, the host's agent saves it with `fcvm snapshot create --stop` and it holds no CPU; before the ball comes round, `fcvm snapshot run --snapshot` restores it, and the coordinator checks its colour, counter and chain to prove its memory survived. The hold gets a tenth shorter each lap until a player is still waking when the ball arrives, which measures how fast fcvm can put VMs to sleep and wake them.
+
+**Windows** (`?mode=windows`). Windows desktops, one per tile, each labelled with its time to desktop. Each sandbox is a Cloud Hypervisor VM booted from UEFI firmware (Firecracker cannot boot Windows), restored from one gold snapshot of Windows Server 2025 Datacenter Evaluation, with no GPU and no container, on the x86 GPU hosts. A host-side bridge logs on over RDP and streams the desktop as H.264. Clicking a tile throws its sandbox away and restores a new one; "Take over" lends one for a fixed set of actions, after which it is reset.
+
+**Minecraft** (`?mode=minecraft`). Minecraft servers, each drawn in 3D by the page from its world's top blocks. Each tile is an fcvm VM running [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), a Minecraft Java Edition server in Rust, with three bots that build, all restored from one snapshot taken once the world was loaded and ticking. "Fork" snapshots a running server and restores the copy as the next tile on its host; a visitor can also take over a bot or join a server with a Java Edition client. On one c8g.metal-48xl, 512 such servers (1 vCPU and 1024 MiB each) were all up 29.9 s after the first restore began and held 20 ticks per second for half an hour ([docs/fleet/minecraft.md](docs/fleet/minecraft.md)).
+
+**Pages** (`?mode=pages`, "One VM per page"). The same replayed web pages (the ones Cloudflare published Kitesurf figures for, 14 in the recorded campaign) rendered side by side on one CPU host (an m8gd.metal-24xl), with an equal set of pinned CPUs for each side. On the left, every render restores a new Firecracker VM running unmodified Chromium from one snapshot and discards it afterwards, so the restore is inside every time shown; on the right, Cloudflare's Kitesurf engine renders on workerd, kept warm. Each side raises the renders it has in flight until its CPUs are full or render time spikes, and the page compares renders per second and CPU per render. The page has not served on the live site yet: its host image is being rebuilt.
+
+**Starts** (`?mode=starts`). A 1,000-flap split-flap board in which every flip is a microVM that started and proved it ran. Each flap launches a fresh fcvm clone, sends it a nonce over vsock, checks the HMAC-SHA256 answer, then tears the VM down; the board shows verified starts per second and the start-to-answer latency, and a visitor can click a flap for its receipt. In Remember mode 36 VMs restore their snapshot, show their earlier state on a new process, change it and snapshot again. The host agent runs it (`fcvm fleet starts-demo`) at a target of 200 verified starts a second while someone watches.
+
+<a id="boot-race"></a>**Boot race** (https://fcvm.dev/boot-race). Recorded results, not a live measurement: one campaign of 30 rounds timing each way of getting a small program to answer an HTTP request, from the call that asks for compute until the answer has been read. Both fcvm lanes restore the same snapshot (1 vCPU, 2048 MiB) on one c8gd.metal-24xl.
+
+| Lane | Median | p99 |
+|------|--------|-----|
+| AWS Lambda, warm | 45.9 ms | 56.6 ms |
+| fcvm restore through `snapshot serve` (UFFD) | 68.0 ms | 136.3 ms |
+| fcvm restore from the memory file | 79.7 ms | 153.5 ms |
+| AWS Lambda, cold start | 165.0 ms | 277.2 ms |
+| ECS on EC2, warm host | 1,258.1 ms | 2,565.4 ms |
+| EC2 hibernate resume (6 of 30 failed) | 5,944.1 ms | 14,390.0 ms |
+| EC2 start of a stopped instance | 7,345.1 ms | 7,568.0 ms |
+| EC2 launch from an AMI | 8,198.0 ms | 16,929.1 ms |
+
+The page is built from `fleet/web/app/boot-race/summary.json`; the harness is [bench/boot-race](bench/boot-race/README.md).
+
+### How the fleet runs
+
+A coordinator (`fcvm fleet coord`, one ECS Fargate task) holds the fleet's state, serves the page's WebSocket, and launches and terminates the GPU hosts: bare-metal spot g4dn.metal (eight T4) and g5g.metal (two T4G) instances, on demand when spot is refused. Each host boots an image with its GPUs bound to vfio-pci and runs `fcvm fleet agent`, which dials out to the coordinator and runs one fcvm VM per slot, plus the phones, Windows sandboxes, Minecraft servers, potato players and the Starts board. With no active viewer for 10 minutes, or no new one for an hour, the coordinator terminates every host and EC2 tile and only it keeps running; the next visitor, after a Cloudflare Turnstile check, or the page's Wake button, wakes the fleet. A tile's stream goes straight from the VM to the browser over a WebSocket with TLS ending in the VM: over IPv6 each slot has its own address and an AAAA record, and over IPv4 the host's agent routes each connection by its TLS server name. The page is a Next.js app on Cloudflare Workers. After every staging deploy, and daily, `fleet/coord/stage-smoke.py` checks every running tile of the wall, phones, Windows, Minecraft, potato and Starts modes over IPv4 and IPv6 from public DNS to the first real payload (a decoded frame, a Minecraft map, a verified catch or a verified VM record); Pages is not in it. [docs/fleet/ARCHITECTURE.md](docs/fleet/ARCHITECTURE.md) has the design.
+
+---
+
 ## Snapshot & Clone Workflow
 
-Snapshot a running VM and restore clones from it. Two modes: UFFD (memory server, many concurrent clones) or direct (simpler, single clone from file).
+Snapshot a running VM and restore clones from it. A clone's memory comes either from a memory server (`snapshot serve`, which pages memory in over userfaultfd and replays the pages earlier clones touched) or straight from the snapshot's memory file (`snapshot run --snapshot`, where clones share clean pages through the host page cache and no server runs).
 
 ```bash
 # 1. Start a baseline VM
@@ -110,11 +151,11 @@ Snapshot a running VM and restore clones from it. Two modes: UFFD (memory server
 # 3. Start memory server (serves pages on demand)
 ./fcvm snapshot serve nginx-warm
 
-# 4. Clone — each takes ~10ms for VM restore, ~610ms end-to-end
+# 4. Clone (PERFORMANCE.md: snapshot load 9.08 ms, full clone cycle 611 ms, on average)
 ./fcvm snapshot run --pid <serve_pid> --name clone1
 ./fcvm snapshot run --pid <serve_pid> --name clone2
 
-# Or clone directly from file (simpler, no server needed)
+# Or clone from the snapshot's memory file, with no server
 ./fcvm snapshot run --snapshot nginx-warm --name clone3
 
 # One-shot: clone, run command, cleanup
@@ -246,9 +287,9 @@ it holds.
 
 ### Disk-Only (Cold-Boot) Clones
 
-`--disk-only` captures just the disk — no vCPU pause, no memory image. The guest
-filesystem is frozen (`fsfreeze`) for crash consistency, the disk is reflinked
-(~ms), and the guest resumes. Clones cold-boot fresh from the captured disk: the
+`--disk-only` captures just the disk, with no vCPU pause and no memory image. The guest
+filesystem is frozen (`fsfreeze`) for crash consistency, the disk is copied with a btrfs
+reflink, and the guest resumes. Clones cold-boot fresh from the captured disk: the
 container storage and writable layer are preserved, the container restarts, and
 per-machine identity (machine-id, SSH host keys) is regenerated.
 
@@ -258,8 +299,8 @@ per-machine identity (machine-id, SSH host keys) is regenerated.
 ```
 
 This is also the stop→start lifecycle: capture, shut the VM down, start again later
-from the captured disk. The sequence behaves identically to an in-place reboot —
-same guest path (preserve storage, restart container, regenerate identity).
+from the captured disk. The guest takes the same path as in an in-place reboot: storage preserved, container
+restarted, identity regenerated.
 
 ### Giving the Parent's Memory Back (`--consume-parent`)
 
@@ -280,14 +321,14 @@ before anything is saved, and the VM is left running.
 ### In-Place Reboot
 
 A guest `reboot` does not terminate the VM. The host relaunches the configured hypervisor backend
-against the same disk, network, and listeners — the fcvm process and its PID stay
-stable — and the guest comes back exactly like a disk-only clone cold boot:
+against the same disk, network, and listeners (the fcvm process and its PID stay
+the same), and the guest comes back as a disk-only clone's cold boot does:
 storage preserved, container restarted, identity regenerated. A guest `poweroff`
 still terminates the VM normally.
 
 ### Container Image Cache
 
-After the first run with a given image, fcvm snapshots the VM state post-image-pull. Subsequent runs restore from snapshot instead of re-pulling — ~6x faster (540ms vs 3100ms).
+The first run of an image and VM shape boots cold, loads the image, and saves a pre-start snapshot before the container starts. Later runs with the same key restore that snapshot instead of booting and loading the image again. `--no-snapshot` (or `FCVM_NO_SNAPSHOT=1`) runs without the cache, and `fcvm snapshots ls` and `fcvm snapshots prune` list and remove what it holds.
 
 ```bash
 ./fcvm podman run --name web1 nginx:alpine   # First run: pulls image, creates cache
@@ -322,6 +363,10 @@ one image are identical by design.
 
 With `--balloon`, the startup snapshot is kept per target, because the app initialized under that target. Runs that differ only in the target still share the pre-start snapshot. A run whose target `fcvm balloon` changed before the app turned healthy saves no startup snapshot, and `podman prepare` fails.
 
+### Working-Set Replay
+
+A memory server (`snapshot serve`) records which pages each clone faults in during its first 300 s (`--uffd-prefetch-record-window`) and keeps the union beside the snapshot's memory file. Every later clone gets those pages copied in from the moment it connects, while its guest already runs, instead of taking one fault per page. The bytes always come from the snapshot itself, so a missing or stale record only means demand paging. In copy mode (the default `--uffd-mode`) each replayed page is a private copy in each clone, so replay trades memory for start-up latency: `--uffd-prefetch-max-mib` bounds it per clone and `--uffd-prefetch off` turns it off. `--uffd-mode minor` instead maps clean pages from one shared memory file that every clone of the server uses. `snapshot create --inherit-working-set` gives a snapshot of a restored clone its parent's recorded set.
+
 ---
 
 ## Interactive Mode & TTY
@@ -331,7 +376,7 @@ fcvm supports `-i` and `-t` flags just like docker/podman:
 ```bash
 ./fcvm podman run --name shell -it alpine:latest sh          # Interactive shell
 ./fcvm podman run --name editor -it alpine:latest vi /tmp/x   # Full-screen apps work
-./fcvm exec --name web -it -- bash                            # Shell in running VM
+./fcvm exec --name web -it -- sh                              # Shell in a running container
 echo "data" | ./fcvm podman run --name pipe -i alpine:latest cat  # Pipe stdin
 ```
 
@@ -353,8 +398,8 @@ Where fcvm differs on purpose, such as killing a guest command when its `fcvm ex
 fcvm supports VMs inside VMs on ARM64 with FEAT_NV2 (Graviton3+).
 
 ```bash
-# Setup (one-time)
-sudo ./fcvm setup --kernel-profile nested --install-host-kernel && sudo reboot
+# Setup (one-time, from the checkout): builds and installs the host kernel
+make install-host-kernel && sudo reboot
 
 # Outer VM with nested kernel
 sudo ./fcvm podman run --name outer --network bridged \
@@ -363,7 +408,7 @@ sudo ./fcvm podman run --name outer --network bridged \
     --map "$(pwd)":/opt/fcvm nginx:alpine
 
 # Inner VM (inside outer)
-./fcvm exec --pid <outer_pid> --vm -- \
+sudo ./fcvm exec --pid <outer_pid> --vm -- \
     /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"
 ```
 
@@ -372,7 +417,7 @@ A `--kernel-profile nested` VM started with no `--mem` gets 2048 MiB (the profil
 so the outer VM needs room for it and for what it runs itself. Give the outer VM more for a
 larger inner VM or several.
 
-L2 VMs have ~5-7x FUSE overhead. See [NESTED.md](NESTED.md) for details.
+L1 through L4 work. FUSE at L2 is 2.2x to 7.0x slower than at L1 (PERFORMANCE.md). See [NESTED.md](NESTED.md) for the host kernel build, the measurements per level and the tests.
 
 ---
 
@@ -411,7 +456,9 @@ await sandbox.destroy();
 |--------|------|-------------|
 | `POST` | `/s/{id}/run/code` | Run code |
 | `POST` | `/s/{id}/run/command` | Run shell command |
-| `GET/POST/DELETE` | `/s/{id}/files/*` | File operations |
+| `GET/POST` | `/s/{id}/files` | List or create files |
+| `GET/HEAD/DELETE` | `/s/{id}/files/*` | Read, test or delete a file |
+| `GET` | `/s/{id}/health`, `/s/{id}/ready` | Sandbox health and readiness |
 | `POST` | `/s/{id}/terminals` | Create terminal |
 | `GET` | `/s/{id}` | WebSocket terminal |
 
@@ -422,7 +469,7 @@ curl -s -X POST localhost:8090/s/<id>/run/code -H 'Content-Type: application/jso
 curl -s -X DELETE localhost:8090/v1/sandboxes/<id> | jq .
 ```
 
-Supported runtimes: `python`, `node`, `ruby`, `go`, or any custom image name.
+Runtimes: `python` (python:3.12-slim), `node` (node:22-slim), `ruby` (ruby:3.3-slim), `go` (golang:1.23-alpine), or any other image name, which is used as given.
 
 </details>
 
@@ -490,7 +537,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 
 ### Routed Architecture
 
-Connects VMs directly to the host via a veth pair with native IPv6 routing — no userspace proxy. Each VM gets a unique IPv6 derived from the host's /64 subnet. Requires a host with a global IPv6 address (e.g., AWS VPC with IPv6 enabled).
+Connects VMs directly to the host via a veth pair with native IPv6 routing and no userspace proxy. Each VM gets a unique IPv6 derived from the host's /64 subnet. Requires a host with a global IPv6 address (e.g., AWS VPC with IPv6 enabled).
 
 ```
 Host                            Namespace
@@ -505,7 +552,7 @@ veth-host ←──veth pair──→ veth-ns
 
 ### Egress Proxy
 
-In rootless mode, outbound IPv4 TCP goes through a transparent egress proxy that multiplexes all connections over a single vsock. No configuration needed. In routed mode, all traffic goes native IPv6 — no proxy.
+In rootless mode, outbound IPv4 TCP goes through a transparent egress proxy that multiplexes all connections over a single vsock. No configuration needed. In routed mode, all traffic goes over native IPv6, with no proxy.
 
 fcvm dials at most 64 destinations at once, and further connections wait for their turn, so a guest that opens thousands in a second does not flood the network of a container that fcvm runs in. A dial that gets no answer for 250 ms goes on without its turn, and one that has waited 10 s goes on without waiting for one.
 
@@ -547,20 +594,20 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 ## Prerequisites
 
 **Hardware:**
-- Linux with `/dev/kvm` — bare-metal or nested virtualization
+- Linux with `/dev/kvm`: bare metal or nested virtualization
 - AWS: c6g.metal (ARM64) or c5.metal (x86_64)
 
 **Dependencies:**
-- Rust 1.100 (pinned by `rust-toolchain.toml`) with musl target: `rustup target add $(uname -m)-unknown-linux-musl`
-- Firecracker binary in PATH (default backend)
-- Cloud Hypervisor (only if using `--hypervisor cloud-hypervisor`): `fcvm setup --cloud-hypervisor` builds the commit that `[cloud_hypervisor]` in `rootfs-config.toml` pins (upstream main with one patch, on a branch of ejc3/cloud-hypervisor), and fcvm runs that build and no other. `FCVM_CLOUD_HYPERVISOR_BIN` names another binary instead; it has to take the restore options fcvm passes (`memory_restore_mode=copyonwrite`, in releases from v54.0, and `clock_restore_mode=preserve`, on upstream's main since 2026-11-23 and in no release up to v55.0). `cloud-hypervisor` on PATH is used only with a config that has no `[cloud_hypervisor]` section. A snapshot restores only on the Cloud Hypervisor build that wrote it
-- For rootless: `passt` package (provides `pasta`)
+- Rust 1.100.1 (pinned by `rust-toolchain.toml`, which also adds the musl targets fc-agent is built for)
+- Firecracker: `fcvm setup` installs the build of the commit that `[firecracker]` in `rootfs-config.toml` pins (a branch of ejc3/firecracker), from a published build or from source. PATH is never searched; `FCVM_FIRECRACKER_BIN` names another binary instead
+- Cloud Hypervisor (only if using `--hypervisor cloud-hypervisor`): `fcvm setup --cloud-hypervisor` builds the commit that `[cloud_hypervisor]` in `rootfs-config.toml` pins (upstream main with two patches, on a branch of ejc3/cloud-hypervisor), and fcvm runs that build and no other. `FCVM_CLOUD_HYPERVISOR_BIN` names another binary instead; it has to take the restore options fcvm passes (`memory_restore_mode=copyonwrite`, in releases from v54.0, and `clock_restore_mode=preserve`, on upstream's main since 2026-11-23 and in no release up to v55.0). `cloud-hypervisor` on PATH is used only with a config that has no `[cloud_hypervisor]` section. A snapshot restores only on the Cloud Hypervisor build that wrote it
+- For rootless: nothing to install. `fcvm setup` builds the pasta (passt) commit `[pasta]` pins, with fcvm's patches, and rootless VMs use that binary
 - For bridged: sudo, iptables, iproute2
 - For routed: sudo, iproute2, host with global IPv6 /64 (ip6tables also needed unless `--ipv6-prefix` is set), and `net.ipv6.conf.all.forwarding=1` (fcvm refuses routed mode without it)
-- For rootfs build: qemu-utils, e2fsprogs
+- For setup: qemu-utils, e2fsprogs, btrfs-progs (the store), busybox-static and cpio (the initrd), and podman and skopeo, which also export a run's container image unless the image is given as a file (see [Image Delivery Modes](#image-delivery-modes))
 - `fcvm setup` builds the static libseccomp pinned in `[libseccomp]` for the Firecracker build to link, into the assets directory; nothing is installed on the host
 
-**Storage:** btrfs at `/mnt/fcvm-btrfs` (auto-created as loopback on non-btrfs hosts)
+**Storage:** btrfs at `/mnt/fcvm-btrfs`. `sudo fcvm setup` uses the host's btrfs when `/mnt/fcvm-btrfs` or its parent is on one, and otherwise creates a sparse loopback image as large as the filesystem that holds it
 
 <details>
 <summary>Full setup for Ubuntu/Debian</summary>
@@ -569,17 +616,20 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 # Install dependencies
 sudo apt-get update && sudo apt-get install -y \
     fuse3 libfuse3-dev libclang-dev clang musl-tools \
-    iproute2 iptables passt qemu-utils e2fsprogs uidmap jq
+    iproute2 iptables qemu-utils e2fsprogs btrfs-progs \
+    podman skopeo busybox-static cpio zstd uidmap jq \
+    flex bison bc libelf-dev libssl-dev   # a local kernel build, when a release is absent
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add $(uname -m)-unknown-linux-musl
 
 # System configuration
-sudo chmod 666 /dev/kvm
+sudo usermod -aG kvm $USER                 # takes effect at the next login
 sudo sysctl -w vm.unprivileged_userfaultfd=1
+sudo chmod 666 /dev/userfaultfd            # rootless snapshot restores open it
 echo "user_allow_other" | sudo tee -a /etc/fuse.conf
-sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # Ubuntu 24.04+
+sudo sysctl -w kernel.unprivileged_userns_clone=1
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # Ubuntu 24.04+; host-wide, so use a dedicated host
 sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"  # guest ping through the TUN forwarder
 sudo sysctl -w net.ipv4.conf.all.forwarding=1
 # Routed networking. If the kernel itself takes the uplink's IPv6 default route from
@@ -605,7 +655,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 
 | Command | Description |
 |---------|-------------|
-| `fcvm setup` | Download kernel and create rootfs (5-10 min first run, then cached) |
+| `fcvm setup` | Download the kernel, install the pinned Firecracker and pasta, and create the rootfs (5 to 10 minutes the first run, then cached) |
 | `fcvm setup --cloud-hypervisor` | Build the Cloud Hypervisor backend binary (content-addressed, on demand) |
 | `fcvm podman run` | Run container in a microVM (backend selected with `--hypervisor`, default `firecracker`) |
 | `fcvm podman prepare` | Build and verify a startup snapshot, then reap the VM that produced it (`--tag`, `--force`) |
@@ -614,15 +664,21 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm ls` | List running VMs (`--json` for JSON) |
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
 | `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that). `--overlay` saves only what a clone changed in its snapshot, packed, for a host that has that snapshot |
-| `fcvm snapshot serve` | Start UFFD memory server for cloning |
+| `fcvm snapshot serve` | Start a memory server (userfaultfd) that clones restore through, with working-set replay |
 | `fcvm snapshot hold` | Keep the memory of an imported snapshot on this host, with no VM running, for `snapshot run --memory-base` |
 | `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs, `--memory-base <FILE>` runs on memory that `snapshot hold` keeps, `--record-disk-reads <FILE>` lists which parts of its disks the VM uses) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
 | `fcvm snapshot check` | Say whether this fcvm can restore a snapshot, from its `config.json` alone (`--config <FILE>`, or `-` for stdin), before anything else of it is fetched |
 | `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>`, whose memory can follow later (`--memory-arrives`). `--overlay <DIR> --on <SNAPSHOT> --tag <NAME>` installs what `snapshot create --overlay` saved |
-| `fcvm serve` | Start HTTP API server |
+| `fcvm snapshot ls` | List running memory servers |
+| `fcvm snapshots ls`, `delete`, `prune` | List stored snapshots, delete one, or delete the cache's (`prune --all` deletes user snapshots too) |
+| `fcvm serve` | Start the ComputeSDK HTTP API server (`--port`, default 8090) |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |
+| `fcvm vm run` | Boot a raw VM with no container and no fc-agent from UEFI firmware and a disk image, on Cloud Hypervisor (`--guest windows`, x86_64 only); Remote Desktop is reached through the VM's `rdp.sock` |
+| `fcvm gpu scrub`, `status`, `spares` | Clear a GPU's memory between VMs, show each GPU's scrubs and quarantine, manage the hugepage files GPU restores use |
+| `fcvm fleet` | The control plane of the [demos](#demos): `coord`, `agent`, `aggregate`, `starts-demo` and others |
+| `fcvm completions <SHELL>` | Print shell completions |
 
 **Key `podman run` flags:**
 ```
@@ -633,21 +689,29 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --env <K=V>           Environment variable
 -i / -t / -it         Interactive / TTY / both
 --setup               Auto-setup if assets missing (rootless only)
---health-check <URL>  Create startup snapshot after health passes
+--health-check <URL>  Plain http:// URL that decides healthy; also asks for a startup snapshot once it passes
 --startup-snapshot    Snapshot the running container at its first Healthy (off by default)
---cpu <N> --mem <MB>  CPU count and memory (default 2 and 1024; 2048 MiB with --kernel-profile nested)
+--cpu <N> --mem <MB>  vCPUs (default 2, at most 32) and MiB (default 1024; 2048 with --kernel-profile nested); "unlimited" takes the host's
 --hugepages           Use 2MB hugepages (pre-allocate pool first)
 --guest-thp <MODE>    Guest transparent huge pages: always, madvise or never (default: the guest kernel's); applied at boot and at every restore, not in the snapshot key, inherited by `snapshot run`
 --balloon <MIB>       Balloon device target; runs that differ only in the target share the pre-start snapshot
 --free-page-reporting Guest reports freed memory and the host takes it back (needs --balloon, Firecracker only, not with --hugepages; the run fails if the guest refuses it; in the snapshot key)
 --drive-queues <N>    Queues of each drive, each served by a host thread (default: one per vCPU; at most --cpu; Firecracker only, 1 elsewhere; in the snapshot key)
 --privileged          Allow device access and mknod in container
---image-mode <MODE>   overlay (default), btrfs, or archive
+--image-mode <MODE>   overlay (default; btrfs with a btrfs kernel profile), btrfs, or archive
 --portable-volumes    Path-hash inode numbers in the guest (snapshots restore held inodes by path either way)
 --rootfs-size <SIZE>  Minimum free space on rootfs (default: 10G)
 --no-snapshot         Disable automatic snapshot creation
---hypervisor <VMM>    firecracker (default) or cloud-hypervisor (#632)
---ipv6-prefix <PREFIX>  Use explicit /64 prefix for routed mode (skips auto-detect and MASQUERADE; also read from FCVM_IPV6_PREFIX)
+--hypervisor <VMM>    firecracker (default) or cloud-hypervisor
+--kernel-profile <P>  A kernel profile from rootfs-config.toml: nested, btrfs, gpu, phone
+--disk <H:G[:ro]>     Extra raw disk image; read-write disks block snapshots
+--disk-dir <D:G[:ro]> Extra disk built as ext4 from a host directory
+--pmem <IMG:G:ro>     Read-only ext4 image over virtio-pmem with DAX, shared by clones through the page cache (Firecracker only)
+--nfs <H:G[:ro]>      Share a host directory over NFS
+--gpu <PCI_ADDRESS>   Pass a vfio-pci bound device, such as a GPU, through (needs --kernel-profile gpu; attached at restore, so GPU and non-GPU runs share a snapshot)
+--confine             Run the VMM with no capabilities and a syscall allowlist (see Confining the VMM)
+--no-swap             memory.swap.max=0 on the VM's cgroup
+--ipv6-prefix <PREFIX>  Routed mode's prefix, a CIDR up to /120 or a bare /64 (skips auto-detect and MASQUERADE; also read from FCVM_IPV6_PREFIX)
 --ipv6-address <ADDR>   Routed mode only: the VM's address, inside the prefix in use, instead of a derived one
 --publish-limit-per-source <N>  Routed mode only: close a published port's client, without a byte, while its source (IPv4 address or IPv6 /64) holds N connections on the VM's published ports; the host's loopback, private and link-local sources are not counted (also `snapshot run`)
 ```
@@ -673,14 +737,14 @@ Run `fcvm --help` or `fcvm <command> --help` for full options.
 | `FCVM_CONFINE_SECCOMP` | `enforce` | `log` allows a confined VMM the syscalls its allowlist does not list and has the kernel record each one, to check a workload before enforcing. It restricts nothing, so `fcvm ls` shows the layer as `seccomp-log`, every such start warns, and a host whose config has `[confine] mode = "required"` refuses it unless the config also has `allow_seccomp_log = true` |
 | `RUST_LOG` | `warn` | Logging level (`info`, `debug` for verbose) |
 
-**Firecracker fork resolution.** When a kernel profile builds firecracker from a
-fork branch, the branch head is resolved with `git ls-remote` — a network round
-trip that used to run on *every* VM launch and snapshot clone. The result is now
-cached in `assets_dir/firecracker/<profile>.resolved.json` and reused for
-`FCVM_FIRECRACKER_RESOLVE_TTL_SECS`. `fcvm setup` always re-queries and rewrites
-that file, so rebuilding the fork takes effect for launches immediately rather
-than after the TTL. `<binary> --version` probes are cached the same way, keyed by
-the binary's path + mtime + size, so a rebuilt binary is always re-checked.
+**Firecracker branch resolution.** A Firecracker that `[firecracker]` or a kernel profile
+pins by `commit` (the default config does) is found with no network access. One that names
+only a branch is built from the branch's head, which a launch resolves with `git ls-remote`
+at most once per `FCVM_FIRECRACKER_RESOLVE_TTL_SECS`, caching the answer in
+`<assets_dir>/firecracker/<profile>-<identity>.resolved.json`. `fcvm setup` always queries
+the remote and rewrites that file, so a rebuilt branch takes effect at once. `<binary>
+--version` probes are cached by the binary's path, mtime and size, so a rebuilt binary is
+checked again.
 
 ### Confining the VMM (`--confine`)
 
@@ -811,7 +875,7 @@ user manager, and systemd 255 to 262 do not mark the user manager's units delega
 A systemd with commit 70a8c5eb ("core: Apply more cgroups for the user manager", after v262)
 marks them, and `systemd-run --user -p Delegate=yes -p DelegateSubgroup=payload` works there.
 
-`--no-swap` (on all four commands) sets `memory.swap.max` to 0 on that cgroup before the
+`--no-swap` (on `podman run`, `podman prepare`, `snapshot run` and `snapshot serve`) sets `memory.swap.max` to 0 on that cgroup before the
 VMM starts. It needs the cgroup, so fcvm refuses the flag when it cannot create one with a
 memory controller: unprivileged outside a delegated cgroup, with `FCVM_CGROUP_PARENT=none`,
 or on a host without cgroup2.
@@ -834,7 +898,7 @@ Btrfs mode requires a btrfs kernel profile: `./fcvm setup --kernel-profile btrfs
 
 ### Guest OS and Kernel
 
-Guest VMs run Ubuntu 24.04 LTS with Podman, crun, and fuse-overlayfs. fcvm publishes its default kernel for arm64 and amd64 with FUSE plus the socket-diagnostic options required for safe snapshot cleanup. `fcvm setup` downloads the content-addressed artifact; release jobs build it from the pinned profile recipe. The release workflow also builds and publishes the `nested` and `btrfs` profiles for both architectures. Custom kernels use `--kernel-profile`; see [DESIGN.md](DESIGN.md#kernel-profiles).
+Guest VMs run Ubuntu 24.04 LTS with Podman and crun built from upstream (`scripts/container-runtime-build.sh`). fcvm publishes its default kernel (Linux 7.3.8, `rootfs-config.toml`) for arm64 and amd64 with FUSE plus the socket-diagnostic options required for safe snapshot cleanup. `fcvm setup` downloads the content-addressed artifact; release jobs build it from the pinned profile recipe. The release workflow also builds and publishes the `nested` and `btrfs` profiles for both architectures. The config also defines `gpu` and `phone` profiles for GPU passthrough (`make setup-gpu`, `make setup-phone`). Custom kernels use `--kernel-profile`; see [DESIGN.md](DESIGN.md#kernel-profiles) and, for GPU guests, [DESIGN.md](DESIGN.md#gpu-passthrough-guest-side).
 
 ---
 
@@ -844,7 +908,7 @@ Guest VMs run Ubuntu 24.04 LTS with Podman, crun, and fuse-overlayfs. fcvm publi
 make test-root                       # All tests (requires sudo + KVM)
 make test-root FILTER=sanity         # Filter by name
 make test-root FILTER=exec STREAM=1  # Live output
-make container-test                  # All tests in container (just needs podman + KVM)
+make container-test                  # Unprivileged VM tests in a container (needs podman + KVM)
 ```
 
 <details>
@@ -858,7 +922,7 @@ make test-root       # + privileged tests (bridged, pjdfstest, sudo)
 make test-fc-mock    # Container mode tests (no KVM, uses fc-mock)
 ```
 
-CI runs on every PR across ARM64 and x64 with both snapshot-enabled and snapshot-disabled modes. Tests include POSIX compliance (pjdfstest), VM lifecycle, networking, snapshot/clone workflows, and egress connectivity.
+A pull request runs every arm64 job and one x64 job (`Host-Root-x64-SnapshotEnabled`); a push to main runs the jobs not already proven for its tree (`.github/workflows/ci.yml`). The host suites run in two modes: SnapshotDisabled (`FCVM_NO_SNAPSHOT=1`) and SnapshotEnabled, which runs the suite twice on one runner so the second run restores the snapshots the first made. Tests include POSIX compliance (pjdfstest), VM lifecycle, networking, snapshot/clone workflows, and egress connectivity.
 
 **Pooled CI:** pull requests are tested together as a pool read from their bases: `scripts/ci-pool/ci_pool.py` builds and publishes pools, finds what broke a red one, lands a tested one and accounts for CI cost. See [docs/ci-pool.md](docs/ci-pool.md).
 
@@ -870,10 +934,14 @@ CI runs on every PR across ARM64 and x64 with both snapshot-enabled and snapshot
 
 ```
 fcvm/
-├── src/           # Host CLI (fcvm binary)
+├── src/           # Host CLI (fcvm binary), including the demo fleet's coordinator and agent (src/fleet/)
 ├── fc-agent/      # Guest agent (runs inside VM)
 ├── fuse-pipe/     # FUSE passthrough library
-└── tests/         # Integration tests
+├── tests/         # Integration tests
+├── fleet/         # The fcvm.dev demos: web page, workload images, host images
+├── bench/         # Benchmark harnesses and their committed results
+├── kernel/        # Kernel configs and patches
+└── docs/          # Design notes, including docs/fleet/ for the demos
 ```
 
 ## Documentation
@@ -885,28 +953,31 @@ fcvm/
 | [Pooled CI](docs/ci-pool.md) | Pools read from pull request bases, and what CI costs and why it fails |
 | [PERFORMANCE.md](PERFORMANCE.md) | Benchmarks, tuning, tracing |
 | [NESTED.md](NESTED.md) | Nested virtualization setup |
+| [docs/fleet/ARCHITECTURE.md](docs/fleet/ARCHITECTURE.md) | The demo fleet behind https://fcvm.dev, with [Minecraft](docs/fleet/minecraft.md) and [Windows sandboxes](docs/fleet/windows-sandboxes.md) |
 
 ---
 
 ## Troubleshooting
 
-**VM won't start?** Check `./fcvm ls --json` for logs, verify `/mnt/fcvm-btrfs/` exists with kernel and rootfs.
+**VM won't start?** Run it again with `RUST_LOG=debug`, and check that the data directory `./fcvm paths` prints holds the kernel and rootfs (`sudo ./fcvm setup` makes them).
 
-**Tests hang?** Kill test VMs: `ps aux | grep fcvm | grep test | awk '{print $2}' | xargs sudo kill`
+**Tests hang?** Read what the test is running before killing anything: `ps aux | grep -E 'fcvm|firecracker'` shows the command, such as an exec waiting for input. Each test's debug log is in `/tmp/fcvm-test-logs/`.
 
 **KVM not available?** Both Firecracker and Cloud Hypervisor require bare-metal KVM or nested virtualization. On AWS, use `.metal` instances.
 
 **"holds N running VM(s) started by an older fcvm"?** A new fcvm keeps VM state in another layout than the build that started those VMs, and refuses every command, `fcvm ls` included, while one of them runs. It changes nothing in the state directory and leaves the VMs running. List and stop them with the fcvm binary that started them (its `ls` shows them; the new one's does not), then run the command again. A VM of the older build that was killed leaves a state file and holds nothing up: the new build does not list it, and its first launch removes what the older layout left.
 
-**Network issues?** Test incrementally inside a VM:
+**Network issues?** Test step by step in the guest OS:
 ```bash
-./fcvm exec --name web -- ping -c1 10.0.2.2        # Gateway
-./fcvm exec --name web -- nslookup example.com      # DNS
-./fcvm exec --name web -- wget -qO- http://ifconfig.me  # External
+./fcvm exec --name web --vm -- /usr/bin/ip route                                  # Guest routes
+./fcvm exec --name web --vm -- /usr/bin/getent hosts example.com                  # DNS
+./fcvm exec --name web --vm -- /usr/bin/curl -sS --max-time 10 http://ifconfig.me # External
 ```
+
+`fcvm exec` runs in the container unless `--vm` is given. The guest OS has these tools, where a small container image may not, and exec's PATH is minimal, so give absolute paths.
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT or Apache-2.0, at your option: see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

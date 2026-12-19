@@ -1,6 +1,6 @@
 # Windows sandboxes: `?mode=windows`
 
-Status: **design**, the first PR of its stack. The owner, 2026-11-07: a demo of Windows
+Status: **built** (`?mode=windows`). The owner, 2026-11-07: a demo of Windows
 sandboxes in fcvm, "disposable Windows desktops restored from a snapshot, shown on the fleet's
 staging wall the way the phones mode shows Android, with a time-to-desktop readout", chosen
 over adding Windows lanes to the EC2 race. The phones mode

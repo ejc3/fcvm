@@ -337,17 +337,19 @@ guest's step, from the ACK's phases) was 0.58 ms median. The integration test
 
 ## Memory Efficiency
 
-### UFFD Memory Sharing
+### Memory Shared Between Clones
 
-Multiple VMs cloned from the same snapshot share memory via kernel page cache:
+How much memory clones of one snapshot share depends on the restore backend
+(DESIGN.md, "The three memory backends", N=4 concurrent 1 GiB clones):
 
-| Scenario | Expected RAM | Actual RAM |
-|----------|--------------|------------|
-| 1 VM (512MB) | 512MB | 512MB |
-| 10 clones | 5.1GB | ~550MB |
-| 50 clones | 25.6GB | ~600MB |
-
-Memory is only copied on write (true CoW at page level).
+- **File backend** (`snapshot run --snapshot`): clean pages stay in the page cache, one
+  reclaimable copy for all clones; only pages a clone writes are its own (about 40 MiB per
+  clone measured).
+- **UFFD copy mode** (the default for `snapshot serve`): every page a clone faults is a
+  private copy in that clone. With working-set replay on, so is every page of the recorded
+  set.
+- **UFFD minor mode** (`--uffd-mode minor`): clean pages map one shared, sealed memfd; a
+  page a clone writes becomes its own.
 
 ### btrfs CoW Disk Snapshots
 

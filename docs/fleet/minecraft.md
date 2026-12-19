@@ -1,6 +1,6 @@
 # Minecraft servers: `?mode=minecraft`
 
-Status: **design and prototype**, the first PR of its stack. The owner, 2026-11-08: "Research
+Status: **built** (`?mode=minecraft`). The owner, 2026-11-08: "Research
 Minecraft port to rust. A lot of these demos are Minecraft, look those up and let's write / use
 a more efficient implementation if available so more than one per core possibly and create a
 similar demo as others."

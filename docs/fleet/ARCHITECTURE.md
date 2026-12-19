@@ -1,6 +1,6 @@
 # fcvm fleet: a GPU VM wall
 
-Status: **design**, first PR of a stack. Nothing here is implemented yet.
+Status: **built**. The wall runs at https://fcvm.dev; this document began as its design and is kept current with the code.
 
 A web page shows every GPU in a cluster as a live tile. The cluster runs all the time on
 spot instances, uses every GPU it has, and grows and shrinks as spot capacity comes and
@@ -759,8 +759,7 @@ through its transcode, and it has nothing to run.
 
 ## Phones mode
 
-Status: **design**, from a feasibility spike on a g4dn.metal (2026-10-27). The first PR of
-its stack is the phone VM profile and its test (`make phone-test`). The owner, 2026-10-27:
+Status: **built** (`?mode=phones`). The design below came from a feasibility spike on a g4dn.metal (2026-10-27). The phone VM profile's test is `make phone-test`. The owner, 2026-10-27:
 "I want to stand up Android phones in this environment that have access to the gpu. So by
 default it's still this seamless view, but then you can 'zoom out' and the phone is revealed
 running the simulation in an app ... If you take over the phone, we give predefined actions
@@ -1851,8 +1850,8 @@ Two things the browser showed wrong in the mirror, both fixed in `app/_wall/mirr
 
 ## Potato mode
 
-Status: **design**, from measurements on a g4dn.metal launched from the fleet host image
-(2026-11-05). The owner, 2026-11-05: "a set of VMs, cpu only so fine, whenever they receive
+Status: **built** (`?mode=potato`). The design below came from measurements on a g4dn.metal
+launched from the fleet host image (2026-11-05). The owner, 2026-11-05: "a set of VMs, cpu only so fine, whenever they receive
 the item, they go to sleep and then wake up. State is maintained across sleep / wake by color
 or some such. If the thing that is being passed around goes fast enough or the sleep restore
 isn't fast enough / glitchy, the ball drops and the simulation restarts, sadly." Then: "It can
