@@ -107,7 +107,7 @@ class StandInFrames:
     most (the source being loopback for all of them)."""
 
     def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=(), wrong_hash=False, hold_s=None,
-                 no_images=False):
+                 no_images=False, fail_with=None, render_s=0.0):
         import socketserver
         self.pages = pages
         # with hold_s, an image connection answers every request it is sent (keep-alive) and is
@@ -115,6 +115,11 @@ class StandInFrames:
         self.hold_s = hold_s
         # with no_images, every image is gone by the time it is asked for (a 404)
         self.no_images = no_images
+        # with fail_with, every render fails with that error and carries no image
+        self.fail_with = fail_with
+        # with render_s, each tile renders once in that many seconds at most, whatever a
+        # connection wants: a module slower than the want
+        self.render_s = render_s
         self.size = size
         self.per_source = per_source
         self.missing_first = set(missing_first)
@@ -227,6 +232,10 @@ class StandInFrames:
         last = {}
         sock.settimeout(0.01)
         tiles = [(s, p["id"]) for s in ("fcvm", "kitesurf") for p in self.pages]
+        if self.render_s:
+            # the tiles' renders spread over render_s, as a module's are
+            start = time.monotonic()
+            last = {t: start - self.render_s + i * self.render_s / len(tiles) for i, t in enumerate(tiles)}
         while True:
             try:
                 data = sock.recv(4096)
@@ -245,7 +254,7 @@ class StandInFrames:
                 return  # a frame this small server does not take: the flood's oversized one
             now = time.monotonic()
             for side, page in tiles:
-                if now - last.get((side, page), 0) >= per_tile:
+                if now - last.get((side, page), 0) >= max(per_tile, self.render_s):
                     last[(side, page)] = now
                     with self.lock:
                         self.seq += 1
@@ -254,6 +263,11 @@ class StandInFrames:
                         sha = hashlib.sha256(body).hexdigest()
                         if not self.no_images:
                             self.bodies[sha] = body
+                    if self.fail_with:
+                        self.send(sock, {"type": "render", "side": side, "page": page, "seq": seq, "at": 1,
+                                         "ms": 300.0, "ok": False, "error": self.fail_with,
+                                         "level": 1, "skipped": 0})
+                        continue
                     self.send(sock, {"type": "render", "side": side, "page": page, "seq": seq, "at": 1,
                                      "ms": 300.0, "ok": True, "sha256": sha, "bytes": len(body),
                                      "level": 1, "skipped": 0})
@@ -278,6 +292,14 @@ class FramesCase(unittest.TestCase):
         self.assertTrue(row["ok"])
         self.assertEqual((row["tiles"], row["held"]), (4, 8))
         self.assertLess(row["rate"][1], row["rate"][0] / 2)
+
+    def test_a_module_slower_than_the_want_still_has_its_rate_lowered(self):
+        # 4 tiles rendering once in 4 s each, 1 a second: above the 5 s want's cap of 0.8 a
+        # second by a fifth only, so that want did not halve the rate (#2760)
+        frames = self.stand_in(render_s=4.0)
+        row = check.frames_case(frames.addr, 2, ["fcvm", "kitesurf"], "1280x720", 20, window_s=8.0)
+        self.assertEqual(row["problems"], [])
+        self.assertGreater(row["rate"][0], 0)
 
     def test_images_of_another_size_are_caught(self):
         row = self.run_case(self.stand_in(size=(800, 600)))
@@ -635,6 +657,66 @@ class StandInAgent(unittest.TestCase):
         agent.next(lambda m: True, 10, "the hello")
         with self.assertRaises(RuntimeError):
             agent.next(check.is_report, 10, "a report")
+
+
+class FailureDiagnostics(unittest.TestCase):
+    """A failed case leaves the cause in the check's own output (#2760): a renders wait that
+    times out names the module's last report, and the run prints the agent's log and the
+    module's failed renders and logs."""
+
+    def test_a_wait_that_times_out_names_the_last_report(self):
+        command = [sys.executable, "-c", STAND_IN, json.dumps(HELLO), json.dumps(REPORT), "late"]
+        agent = check.Agent(command, subprocess.DEVNULL)
+        self.addCleanup(lambda: agent.close(5) or agent.proc.kill())
+        agent.next(lambda m: True, 10, "the hello")
+        agent.send(check.order(True))
+        with self.assertRaises(TimeoutError) as raised:
+            agent.next(lambda m: False, 1.0, "renders on every side")
+        self.assertIn("last report: fcvm done 1 failed 0, kitesurf done 1 failed 0", str(raised.exception))
+
+    def test_a_wait_with_no_report_says_so(self):
+        self.assertEqual(check.report_summary(None), "no renders report")
+        self.assertIn("withheld: no snapshot", check.report_summary({"type": "renders", "withheld": "no snapshot"}))
+
+    def test_a_failed_run_prints_the_agents_log_and_the_modules_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "check")
+            os.makedirs(os.path.join(out, "logs"))
+            agent_log = os.path.join(tmp, "check.agent-check.log")
+            with open(agent_log, "w") as handle:
+                handle.write("".join(f"agent line {i}\n" for i in range(100)))
+            with open(os.path.join(out, "renders.jsonl"), "w") as handle:
+                handle.write(json.dumps({"side": "fcvm", "page": "example.com", "ok": True}) + "\n")
+                handle.write(json.dumps({"side": "kitesurf", "page": "example.com", "ok": False,
+                                         "stage": "navigate", "error": "the cause", "detail": {}}) + "\n")
+            with open(os.path.join(out, "logs", "worker-fcvm-0.log"), "w") as handle:
+                handle.write("a worker's traceback\n")
+            opts = check.parse(["--unit", "u", "--status", "s", "--teardown", os.path.join(out, "teardown.json"),
+                                "--run-dir", "r", "--pages", "1", "--log", agent_log, "--", "true"])
+            text = check.diagnostics(opts)
+        self.assertIn("agent line 99", text)
+        self.assertNotIn("agent line 59\n", text)
+        self.assertIn("kitesurf example.com stage=navigate error='the cause'", text)
+        self.assertNotIn("fcvm example.com stage", text)
+        self.assertIn("a worker's traceback", text)
+
+    def test_main_prints_the_diagnostics_when_a_case_fails(self):
+        opts = check.parse(["--unit", "u", "--status", "s", "--teardown", "/nonexistent/teardown.json",
+                            "--run-dir", "r", "--pages", "1", "--cases", "running", "--", "true"])
+        failing = [{"case": "renders", "ok": False}]
+        err = io.StringIO()
+        with mock.patch.object(check, "parse", return_value=opts), \
+                mock.patch.object(check.Check, "running_cases", return_value=failing), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(check.main([]), 1)
+        self.assertIn("the module's last failed renders", err.getvalue())
+
+    def test_the_frames_case_names_a_failed_renders_error(self):
+        frames = StandInFrames(FramesCase.PAGES, fail_with="Boom: the page")
+        self.addCleanup(frames.stop)
+        row = check.frames_case(frames.addr, 2, ["fcvm", "kitesurf"], "1280x720", 2, window_s=0.5)
+        self.assertFalse(row["ok"])
+        self.assertIn("a failed render on fcvm: 'Boom: the page'", row["problems"])
 
 
 class Arguments(unittest.TestCase):

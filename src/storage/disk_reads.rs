@@ -18,10 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use tracing::{info, warn};
 
-use super::arrival::{table_of, PRESENT};
+use super::arrival::{table_of, PRESENT, WANTED};
 
-/// What Firecracker makes of a missing piece (0) when a request waits for it.
-const WANTED: u32 = 3;
 /// The piece size, that of the parts in which an archive is stored.
 const PIECE: u32 = 4 << 20;
 /// How often the tables are looked at: a table of 60 GiB is 60 KiB, read in a few microseconds.

@@ -1931,9 +1931,13 @@ temporaries are left out.
   identity, which is the SHA-256 of the disk, and the digest in a store entry's name), so
   no external file is read to write the manifest. Where the snapshot recorded an identity
   for its image disk (it records one for an overlay storage image, and none for a Docker
-  archive disk), the disk's SHA-256 is computed as the disk is streamed, and the export
-  fails unless it is the recorded identity. An identity that is not `sha256:` and 64
-  lowercase hex digits is refused before anything is written. The pmem entries are checked
+  archive disk), the export fails unless the disk's SHA-256 is the recorded identity. One
+  processor computes it, more slowly than the archive is written, so a thread reads the disk
+  for it from the start of the export on. The archive has the disk by the time the answer is
+  there, and gets no trailer when it is wrong. The digest in the disk's row of the trailer
+  must be the same for the bytes that this thread read and for those that were written. An
+  identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
+  written. The pmem entries are checked
   as a restore checks them, before the first is opened and after the last is streamed.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
@@ -1957,13 +1961,20 @@ temporaries are left out.
 - When the memory image has been written and no memory server or VM holds it in use, the
   export asks the kernel to drop it from the page cache, as a memory server does for idle
   snapshots when it starts. Every other file of the snapshot's directory is dropped once it
-  is written, so a large disk does not hold the page cache while the memory image is read.
+  is written, so a large disk does not hold the page cache for the rest of the export. A
+  thread of its own does that, and the archive does not wait for it. The memory image is
+  looked through for zero pages, which the archive leaves out, while the disks are written.
+  Both this and the reading of the image disk for its SHA-256 are done ahead only when the export
+  may run on more than two processors and `MemAvailable` holds the two files. Elsewhere the
+  memory image is looked through when its entry begins, and the image disk is read once: its
+  SHA-256 is computed of the bytes as they are sent.
   The image disk and the pmem store entries are read by the running VMs of their image, so
   their page cache is left as the export found it: one is dropped after it is written only
-  if none of it was cached before the export read it (`mincore`), and is left alone when
-  that cannot be asked. It cannot be asked about a file the exporting user neither owns nor
-  can write (a rootless export of a disk root built): the kernel reports every page of such
-  a file as cached.
+  if none of it was cached before the export read it (`mincore`) and nobody else has it open
+  by then (the kernel refuses a write lease on it if so: a VM of the image that started during
+  the export). It is left alone when the first cannot be asked. It cannot be asked about a file
+  the exporting user neither owns nor can write (a rootless export of a disk root built): the
+  kernel reports every page of such a file as cached.
 - Before it writes anything, the export holds the image disk against the rules an import
   has for its place, its name and its identity (below), on the exporting host's image
   cache, and refuses a snapshot whose image disk an import refuses.
@@ -2092,9 +2103,15 @@ stays inside the runs, that no byte comes twice, and that every page came before
 
 The memory cannot arrive whole when the sender says `failed`, when the control connection closes
 before `done`, when a data connection closes inside a frame, when a frame or a line breaks a rule
-above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm then kills the VM
-and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
-sender may close everything.
+above, when nothing comes for 60 s (no sender connected, or the sender fell silent), or when the
+VM waits 60 s for one page. fcvm then kills the VM and `snapshot run` fails with `the VM's memory
+did not arrive: ` and the reason, which says how many bytes the sender sent where that matters.
+The snapshot load itself touches guest memory and waits for those pages, so it is given the
+server's 61 s bound plus Firecracker's usual 30 s, from the start of the load: a sender that is
+not there, falls silent or leaves while the load waits is reported with the server's reason. A
+load that is still waiting for pages 91 s after it began, because each came just before its own
+60 s ran out, ends at the load's timeout. A SIGTERM ends the load at once. After `done` the sender
+may close everything.
 
 `snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` or `--memory-base`
 refuse such a snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
@@ -2112,43 +2129,62 @@ the guest only reads is the memfd's own, so several VMs on one host share it, an
 becomes the VM's own. The kernel answers every fault, and no memory server takes part
 (`src/uffd/base.rs`).
 
-TAG can also be a snapshot that was made later from the held one. It has its own VM state, and
-`--memory-overlay DIR` has the pages in which its memory and its disks differ. For the memory:
+TAG is the held snapshot or an overlay on it. The restrictions of `--memory-from` hold here too, and
+`--no-swap` is refused: it keeps a VM's own cgroup out of swap, and the held memory belongs to the
+command that holds it. fcvm checks that the held memory is as long as the snapshot's, and that it is
+of the same generation of the snapshot: one that was imported again under that name since is refused.
 
-- `memory.runs`: the runs of pages with other data, in the format above but with the header
-  `FCVMOVR1`. A page that no list names is the held memory's, where in the list of a whole image
-  it is zeros. With another header neither reader takes the other's list.
-- `memory.data`: the bytes of those runs, in the same order.
-- `memory.zero`: the runs of pages that became zeros, with the same header.
+**Overlays.** `fcvm snapshot create --pid PID --tag TAG --overlay` saves only what a VM changed in the
+snapshot it was made from, its base (`src/commands/snapshot_overlay.rs`). A host that has the base
+installs it with `fcvm snapshot import --overlay DIR --on BASE --tag TAG`, and starts VMs of it with
+`fcvm snapshot run --snapshot TAG --memory-base PATH`, where PATH is the base's held memory. DIR has
+the files of the directory that the create made: `config.json`, `vmstate.bin`, the volumes' inode
+tables, and three files for the memory (`memory`) and for each disk (`disk`, and for an extra disk its
+file's name without the ending, `disk-dir-0`). Other files in it are ignored.
 
-No page is in both lists. fcvm puts these pages into the VM as pages of its own before Firecracker
-reads any guest memory: whoever touches a page earlier waits. The restrictions of `--memory-from`
-hold here too, and `--no-swap` is refused: it keeps a VM's own cgroup out of swap, and the held
-memory belongs to the command that holds it. fcvm checks that the lists and the held memory are as
-long as the snapshot's memory. Without an overlay it also checks that the held memory is of the same
-generation of TAG: a snapshot that was imported again under that name since is refused. That an
-overlay was made from this held memory is for the caller to know.
+- `NAME.runs`: where the changed pages are, in the format of `memory.runs` above but with the header
+  `FCVMOVR1`. A page that no list names is as in the base. With another header neither reader takes
+  the other's list. The last run of a disk that is not whole pages ends where the disk does.
+- `NAME.zero`: the runs of pages that became zeros, with the same header. No page is in both lists.
+- `NAME.pack`: the bytes of the runs in `NAME.runs`, in that order, packed. All numbers are
+  little-endian. `FCVMOVP2`, the SHA-256 of the base's `vmstate.bin` (32 bytes), then as 64-bit
+  numbers the image's length, the length of the unpacked bytes, the length of a chunk (2 MiB) and the
+  number of chunks. For each chunk 40 bytes: its packed length and a zero, 32 bits each, and the
+  SHA-256 of its unpacked bytes. Then the chunks in order, each a zstd frame. The prefix (dictionary)
+  of a frame is what the base has at the places of the same bytes, so any thread can unpack any
+  chunk, and a page that changed in a few bytes takes few.
 
-DIR has three such files for each disk too: `disk.runs`, `disk.data` and `disk.zero` for the root
-disk, and for an extra disk its file's name without the ending (`disk-dir-0.runs`). A disk need
-not be whole pages: a run that has its last page ends where the disk does. A disk that
-did not change has empty lists. One without lists is an error, since lists that were lost would
-otherwise leave the VM with the held snapshot's disk. TAG was imported with the held snapshot's
-disks and with the overlay's `memory.runs` in the place of the image's list. Its header marks TAG
-as an overlay: fcvm does not run it without `--memory-overlay`, or with a DIR that has another
-`memory.runs`, since the VM would have the wrong disk and nobody would notice. fcvm writes the pages into the VM's own copies before Firecracker opens them
-(`src/storage/overlay.rs`). It refuses a disk that is still arriving: a piece that came after the
-overlay's pages would put the old ones back. So the held snapshot's disks have to be whole on the
-host first.
+A base is named by its `vmstate.bin`, because no two saves have the same one, and an import keeps it
+while it gives the snapshot a new generation. The import refuses an overlay that was made on another
+snapshot, or whose VM had another memory size, Firecracker, image disk or set of disks than the
+base has here. The overlay's `config.json` has a digest of each of its other files (the SHA-256 of the
+SHA-256s of every 4 MiB), and the import checks them all: a list that lost its end would leave old
+pages in the VM, and files of two saves on one base would put a VM's state on another's memory. When a
+pack is read, a chunk that does not unpack to the bytes with its digest is an error before any of it
+is put anywhere.
 
-`fcvm snapshot overlay BASE CHANGED --output DIR` writes the disks' files, on the host where both
-snapshots are. CHANGED was made from a VM that started from BASE, so its disks share BASE's blocks
-wherever the guest wrote nothing. The command asks the filesystem for the extents of both
-(FIEMAP), reads only the pages whose blocks differ, and leaves out those that hold the same bytes
-again. Disks that share no block are an error. It prints one line of JSON with the bytes of each
-disk: `{"disk":{"data":N,"zeros":N}}`. Of a compressed extent btrfs tells where the whole starts
-and not which part a file has, so do not run a block deduplicator on the store: fcvm reads the
-pages where one has left its usual trace, two touching parts of one extent, and could miss others.
+A disk that did not change has empty lists. One without lists is an error, since lists that were lost
+would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its
+`config.json` names the base's, and the base's generation (`overlay_of`). A VM of it gets its disks as
+a VM of the base does, and fcvm writes the overlay's pages into them before Firecracker opens them.
+So the base has to stay in the store. `snapshots prune` keeps it, and a run is refused once it was
+deleted or made again. The base's disks may still be arriving: fcvm asks for the pieces that the
+overlay writes into, waits for them, and leaves the others to Firecracker. The memory's pages are put
+into the VM as pages of its own before Firecracker reads any guest memory: whoever touches a page
+earlier waits.
+
+The create writes no memory file, not even for a moment. Firecracker saves the VM's state alone and
+says where guest memory is in its process (`mem_map_path`, only a build whose version says
+`mem-map`). While the VM is paused, fcvm asks `/proc/PID/pagemap` which pages it has, compares those
+with the base's memory file, and packs what differs. A page that the VM does not have is as in the
+base. That is not so for a page that a balloon gave back, so a VM with a balloon is refused, and one on
+huge pages is, too. The VM's record of what it changed since its last snapshot stays, so its next diff
+is over the same parent. After the resume the disks are compared: the VM's share the base's blocks
+wherever the guest wrote nothing, so fcvm asks the filesystem for the extents of both (FIEMAP), reads
+only the pages whose blocks differ, and leaves out those that hold the same bytes again. Of a
+compressed extent btrfs tells where the whole starts and not which part a file has, so do not run a
+block deduplicator on the store: fcvm reads the pages where one has left its usual trace, two touching
+parts of one extent, and could miss others.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive

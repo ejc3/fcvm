@@ -1,0 +1,213 @@
+//! The memory of a paused VM, read from the process of its Firecracker.
+//!
+//! Firecracker writes where that memory is when it saves the VM's state alone (`mem_map_path` of
+//! `PUT /snapshot/create`). Nobody writes a memory file then, and the reader takes only the pages
+//! that it wants.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{ensure, Context, Result};
+
+use super::memory_runs::PAGE;
+use super::overlay::{on_threads, Bytes};
+use crate::uffd::GuestRegionUffdMapping;
+
+/// The bits of an entry of /proc/PID/pagemap for a page in memory and for one swapped out.
+const PRESENT: u64 = 1 << 63;
+const SWAPPED: u64 = 1 << 62;
+/// How much of the memory one thread looks up at a time.
+const BLOCK: u64 = 64 << 20;
+
+/// The memory of a Firecracker process, open before its VM is paused: a caller that may not read
+/// it learns so while the VM still runs.
+#[derive(Debug)]
+pub struct VmmMemory {
+    memory: File,
+    pagemap: File,
+}
+
+impl VmmMemory {
+    pub fn open(pid: u32) -> Result<Self> {
+        let open = |of: &str| {
+            let path = format!("/proc/{pid}/{of}");
+            File::open(&path).with_context(|| format!("opening {path}"))
+        };
+        Ok(Self {
+            memory: open("mem")?,
+            pagemap: open("pagemap")?,
+        })
+    }
+}
+
+/// The memory of a VM. The VM has to stay paused for as long as this is read.
+#[derive(Debug)]
+pub struct GuestMemory {
+    memory: File,
+    pagemap: File,
+    /// In the order of the image, without a gap.
+    regions: Vec<GuestRegionUffdMapping>,
+    len: u64,
+}
+
+impl GuestMemory {
+    /// The memory of the VM that the Firecracker `vmm` runs, which wrote the file `map`.
+    pub fn open(vmm: VmmMemory, map: &Path) -> Result<Self> {
+        let map = std::fs::read(map).with_context(|| format!("reading {}", map.display()))?;
+        let regions: Vec<GuestRegionUffdMapping> =
+            serde_json::from_slice(&map).context("parsing where the VM's memory is")?;
+        let mut len = 0;
+        for region in &regions {
+            ensure!(
+                region.offset == len && region.page_size as u64 == PAGE,
+                "a region at {} of the VM's memory with pages of {} bytes, after {len} bytes",
+                region.offset,
+                region.page_size
+            );
+            len += region.size as u64;
+        }
+        Ok(Self {
+            memory: vmm.memory,
+            pagemap: vmm.pagemap,
+            regions,
+            len,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The region that has the byte at `at` of the image, and its address there.
+    fn place(&self, at: u64) -> Option<(&GuestRegionUffdMapping, u64)> {
+        let next = self.regions.partition_point(|region| region.offset <= at);
+        let region = &self.regions[next.checked_sub(1)?];
+        let into = at - region.offset;
+        (into < region.size as u64).then(|| (region, region.base_host_virt_addr + into))
+    }
+
+    /// The pages that the VM has, in memory or swapped out, as runs in the order of the image.
+    /// The others are as they are in what the VM was restored from: nobody asked for them yet. To
+    /// read one would ask the VM's memory server for it.
+    pub fn present(&self) -> Result<Vec<(u64, u64)>> {
+        let blocks: Vec<(u64, u64)> = self
+            .regions
+            .iter()
+            .flat_map(|region| {
+                let end = region.offset + region.size as u64;
+                (region.offset..end)
+                    .step_by(BLOCK as usize)
+                    .map(move |at| (at, BLOCK.min(end - at)))
+            })
+            .collect();
+        let found = Mutex::new(vec![Vec::new(); blocks.len()]);
+        on_threads(
+            blocks.len(),
+            || Ok(vec![0; (BLOCK / PAGE) as usize * size_of::<u64>()]),
+            |entries, number| {
+                let (start, len) = blocks[number];
+                let (_, address) = self.place(start).context("a block outside the memory")?;
+                let entries = &mut entries[..(len / PAGE) as usize * size_of::<u64>()];
+                self.pagemap
+                    .read_exact_at(entries, address / PAGE * size_of::<u64>() as u64)
+                    .context("reading which pages the VM has")?;
+                let mut runs: Vec<(u64, u64)> = Vec::new();
+                let (words, _) = entries.as_chunks::<8>();
+                for (page, entry) in words.iter().enumerate() {
+                    if u64::from_ne_bytes(*entry) & (PRESENT | SWAPPED) == 0 {
+                        continue;
+                    }
+                    let at = start + page as u64 * PAGE;
+                    match runs.last_mut() {
+                        Some((from, len)) if *from + *len == at => *len += PAGE,
+                        _ => runs.push((at, PAGE)),
+                    }
+                }
+                found.lock().expect("no thread panicked with the list")[number] = runs;
+                Ok(())
+            },
+        )?;
+        let found = found
+            .into_inner()
+            .expect("no thread panicked with the list");
+        Ok(found.into_iter().flatten().collect())
+    }
+}
+
+impl Bytes for GuestMemory {
+    fn read_at(&self, mut into: &mut [u8], mut at: u64) -> std::io::Result<()> {
+        while !into.is_empty() {
+            let outside = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+            let (region, address) = self.place(at).ok_or_else(outside)?;
+            let room = region.offset + region.size as u64 - at;
+            let (piece, rest) = into.split_at_mut((into.len() as u64).min(room) as usize);
+            self.memory.read_exact_at(piece, address)?;
+            at += piece.len() as u64;
+            into = rest;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P: usize = PAGE as usize;
+
+    /// The memory is two regions of this process, wherever the kernel put them.
+    #[test]
+    fn a_vms_pages_are_found_and_read_where_the_map_says() {
+        let maps: Vec<_> = [8 * P, 4 * P]
+            .map(|len| memmap2::MmapOptions::new().len(len).map_anon().unwrap())
+            .into();
+        let [mut low, mut high]: [memmap2::MmapMut; 2] = maps.try_into().unwrap();
+        for (page, byte) in [(1, 1u8), (2, 2), (7, 3)] {
+            low[page * P..(page + 1) * P].fill(byte);
+        }
+        high[..P].fill(4);
+        let regions = [(&low, 0), (&high, 8 * P)].map(|(map, offset)| {
+            serde_json::json!({
+                "base_host_virt_addr": map.as_ptr() as u64,
+                "size": map.len(),
+                "offset": offset,
+                "page_size": P,
+            })
+        });
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&regions).unwrap()).unwrap();
+        let this = VmmMemory::open(std::process::id()).unwrap();
+        let memory = GuestMemory::open(this, file.path()).unwrap();
+        assert_eq!(memory.len(), 12 * PAGE);
+        // Pages 7 and 8 lie in two regions, and are one run of the image.
+        let mut pages = [false; 12];
+        for (at, len) in memory.present().unwrap() {
+            pages[at as usize / P..(at + len) as usize / P].fill(true);
+        }
+        let there: Vec<usize> = (0..12).filter(|page| pages[*page]).collect();
+        assert_eq!(there, [1, 2, 7, 8]);
+        let mut bytes = vec![0; 2 * P];
+        memory.read_at(&mut bytes, 7 * PAGE).unwrap();
+        assert_eq!(bytes, [[3; P], [4; P]].concat());
+        memory.read_at(&mut bytes, 11 * PAGE).unwrap_err();
+    }
+
+    #[test]
+    fn a_map_with_a_gap_or_with_huge_pages_is_refused() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (offset, page_size) in [(P, P), (0, 2 << 20)] {
+            let regions = serde_json::json!([{
+                "base_host_virt_addr": 4096, "size": 4 << 20, "offset": offset, "page_size": page_size,
+            }]);
+            std::fs::write(file.path(), regions.to_string()).unwrap();
+            let this = VmmMemory::open(std::process::id()).unwrap();
+            GuestMemory::open(this, file.path()).unwrap_err();
+        }
+    }
+}

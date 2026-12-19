@@ -656,6 +656,69 @@ async fn a_block_read_names_a_failed_read_a_short_read_and_lost_output() {
     );
 }
 
+/// The TCP oracle's netstat tells a listing that arrived from one that did not. An exec
+/// that exits 0 with its output lost (#2447) gave an empty set, which `held_connection_in_guest`
+/// reported as the guest holding no connection (gym_pairs_00, CI run 50488749644, #2777) and
+/// `tcp_after_restore` took as the held connection being gone.
+#[tokio::test]
+async fn a_netstat_whose_output_did_not_arrive_is_not_an_empty_connection_list() {
+    let lost = format!(
+        "{:#}",
+        established_to_nginx_by(|_| async { Ok(String::new()) })
+            .await
+            .unwrap_err()
+    );
+    assert!(lost.contains("#2447"), "lost output: {lost}");
+
+    let header = "Active Internet connections (w/o servers)\n\
+                  Proto Recv-Q Send-Q Local Address           Foreign Address         State       \n";
+    let row = "tcp        0      0 10.0.2.100:80           10.0.2.1:51234          ESTABLISHED \n";
+    // Cut short before the end line.
+    let cut = format!("{header}{row}");
+    let error = format!(
+        "{:#}",
+        established_to_nginx_by(|_| async move { Ok(cut) })
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("#2447"), "a cut listing: {error}");
+
+    // The end line with nothing before it.
+    let bare = format!("{NETSTAT_END}\n");
+    let error = format!(
+        "{:#}",
+        established_to_nginx_by(|_| async move { Ok(bare) })
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("no header"), "no listing: {error}");
+
+    // A whole listing with no connection to nginx is the empty set.
+    let none = format!(
+        "{header}tcp        0      0 10.0.2.100:40000        10.0.2.1:53             TIME_WAIT   \n{NETSTAT_END}\n"
+    );
+    let set = established_to_nginx_by(|_| async move { Ok(none) })
+        .await
+        .unwrap();
+    assert!(set.is_empty(), "{set:?}");
+
+    // A whole listing names the established connection to port 80, and the script the
+    // exec is given prints the end line only after netstat succeeds.
+    let whole = format!(
+        "{header}{row}tcp        0      0 10.0.2.100:80           10.0.2.1:51240          TIME_WAIT   \n{NETSTAT_END}\n"
+    );
+    let set = established_to_nginx_by(|script| async move {
+        assert_eq!(script, format!("netstat -tn && echo {NETSTAT_END}"));
+        Ok(whole)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        set.into_iter().collect::<Vec<_>>(),
+        vec![("10.0.2.100:80".to_string(), "10.0.2.1:51234".to_string())]
+    );
+}
+
 /// A notify hold's check names must never repeat: a clone restored from a snapshot runs
 /// the same check numbers again, and a name a killed later generation left on the shared
 /// host directory makes the create find the file and raise no IN_CREATE. Here the files
@@ -1283,8 +1346,40 @@ async fn hold_tcp(ip: &str) -> Result<tokio::net::TcpStream> {
 /// The guest side of every TCP connection to nginx (port 80) that is established now,
 /// as (local, peer) from the container's `netstat -tn`.
 async fn established_to_nginx(pid: u32) -> Result<std::collections::BTreeSet<(String, String)>> {
-    let out = common::exec_in_container(pid, &["netstat -tn"]).await?;
-    Ok(out
+    established_to_nginx_by(
+        |script| async move { common::exec_in_container(pid, &[&script]).await },
+    )
+    .await
+}
+
+/// The last line `established_to_nginx` has netstat's shell print after the listing.
+const NETSTAT_END: &str = "gym-netstat-end";
+
+/// `established_to_nginx` with the exec supplied, so a test can hand it output that never
+/// arrived. An exec whose output is lost exits 0 with nothing on stdout (#2447), which read
+/// as "no connection": gym_pairs_00 in CI run 50488749644 reported a missing connection
+/// for a netstat that forwarded 0 bytes (#2777), and the restore's check that the held
+/// connection is gone passed on the same empty set without looking. The listing counts
+/// only with busybox's header before it and the end line after it.
+async fn established_to_nginx_by<F, Fut>(
+    run: F,
+) -> Result<std::collections::BTreeSet<(String, String)>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let out = run(format!("netstat -tn && echo {NETSTAT_END}")).await?;
+    let listing = out
+        .trim_end()
+        .strip_suffix(NETSTAT_END)
+        .with_context(|| {
+            format!("netstat's exec printed no end line, so its output was lost or cut short (#2447): {out:?}")
+        })?;
+    ensure!(
+        listing.starts_with("Active Internet connections"),
+        "netstat printed no header, so its output was lost or cut short (#2447): {out:?}"
+    );
+    Ok(listing
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();

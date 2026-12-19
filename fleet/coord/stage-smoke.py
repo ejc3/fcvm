@@ -1771,10 +1771,15 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         seat, reconnects, viewer = None, 0, None
         # Each `error` /live sent this connection, oldest first: what a refused request was told.
         errors = []
+        # Called with every snapshot /live sends, whichever wait reads it (`viewer_path` adds
+        # its `Replacements` while it runs).
+        watchers = []
         def take(message):
             nonlocal state, admission, seat, viewer
             if message.get("type") == "snapshot":
                 state = message["state"]
+                for watcher in watchers:
+                    watcher(state)
                 if soak is not None:
                     soak.see(state, time.monotonic())
             elif message.get("type") == "minecraft_status" and soak is not None:
@@ -1883,7 +1888,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             return 0
         if modes:
             failures = viewer_path(family, modes, takeover, resolvers, until, commit,
-                                   lambda: (state, admission, viewer), settle_seconds)
+                                   lambda: (state, admission, viewer), settle_seconds, watchers)
             if hold_seconds:
                 # A drill (a Spot reclaim, a host replacement) runs while this viewer keeps its seat,
                 # which keeps the fleet awake; then every tile must reach this viewer again.
@@ -1903,7 +1908,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                     failures += not line["ok"]
                 print(json.dumps({"held": hold_seconds, "reconnects": reconnects}), flush=True)
                 failures += viewer_path(family, modes, takeover, resolvers, until, commit,
-                                        lambda: (state, admission, viewer), settle_seconds)
+                                        lambda: (state, admission, viewer), settle_seconds, watchers)
         if broadcast:
             step("broadcast: a fresh playback token")
             before, errors_before = admission, len(errors)
@@ -2076,9 +2081,11 @@ def unverified_probe(family, watch_seconds=20):
                       "power": power if power in ("asleep", "waking", "awake") else None}), flush=True)
 
 
-def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_seconds=SETTLE_SECONDS):
+def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_seconds=SETTLE_SECONDS,
+                watchers=None):
     """Every tile of every mode over `family`, as a viewer's browser reaches it; prints a line per
-    tile and returns how many failed. `until`, `commit` and `now` are main's /live helpers."""
+    tile and returns how many failed. `until`, `commit` and `now` are main's /live helpers;
+    `watchers`, main's list of what is called with every snapshot /live sends."""
     step("/live: wait for every mode's tiles to run")
     started = time.monotonic()
     settle_by = started + settle_seconds
@@ -2111,6 +2118,10 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     catches = ((state.get("potato") or {}).get("round") or {}).get("seq")
     step("viewer path")
     jobs, probes = sweep_jobs(state, modes, family, token, viewer, resolvers)
+    # What the coordinator does with each probed tile from here on, whichever wait reads it.
+    replacements = Replacements([(job[0], job[2]) for job in jobs])
+    if watchers is not None:
+        watchers.append(replacements.see)
     probes = probe_all(jobs) + probes
     if takeover and "minecraft" in modes:
         probes.append(minecraft_takeover(family, token, viewer, resolvers, until, commit, now))
@@ -2127,6 +2138,19 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         seq = (potato.get("round") or {}).get("seq")
         probes.append(potato_probe(family, seq is not None and seq != catches,
                                    watch.evidence(time.monotonic()), host=potato.get("host")))
+    failed_tiles = [p for p in probes if not p.ok and p.cause is None and replacements.probed(p.mode, p.tile)]
+    if failed_tiles:
+        # A tile can stop serving between the snapshot the sweep read and its probe; the
+        # coordinator notices at its next liveness check of the tile. Read /live until it has
+        # said something of each failed tile, or for as long as it may take to notice.
+        step("/live: what the coordinator did with each tile whose probe failed")
+        keys = [(p.mode, p.tile) for p in failed_tiles]
+        until(lambda s: replacements.see(s) or all(replacements.found(*k) for k in keys),
+              by=time.monotonic() + REPLACED_WITHIN)
+        for p in failed_tiles:
+            p.cause = replacements.found(p.mode, p.tile)
+    if watchers is not None:
+        watchers.remove(replacements.see)
     for p in probes:
         print(json.dumps(p.line()), flush=True)
     failed = sum(not p.ok for p in probes)
@@ -2135,6 +2159,66 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     print(json.dumps({"family": family, "modes": list(modes), "probes": len(probes), "failed": failed,
                       "attribution": [p.attributed() for p in probes]}), flush=True)
     return failed
+
+
+# How long the smoke reads /live after a failed probe for what the coordinator did with the
+# tile: the coordinator checks a running EC2 tile every 15 s and replaces one whose renderer left
+# 3 checks in a row unanswered (LIVENESS_EVERY, RENDERER_SILENT_LIMIT in src/fleet/coord/ec2.rs),
+# and one more check.
+REPLACED_WITHIN = 60
+
+# What the coordinator says of an EC2 tile it found gone (src/fleet/coord/ec2_aws.rs `alive`,
+# ec2.rs), as the fixed words the smoke prints.
+INSTANCE_GONE = re.compile(r"\bis (shutting-down|terminated|stopping|stopped)\b")
+
+
+class Replacements:
+    """What the coordinator reported of each probed tile after the sweep read its state: the
+    first snapshot in which the tile is no longer running on the instance and generation it
+    was probed on, as fixed text (`found`). The coordinator's own message can name a host, so
+    only the words matched from it are kept."""
+
+    def __init__(self, probed):
+        # (mode, tile id) -> (vm, generation) the sweep probed.
+        self._before = {(mode, t.get("id")): (t.get("vm"), t.get("generation")) for mode, t in probed}
+        self._found = {}
+
+    def probed(self, mode, tile):
+        return (mode, tile) in self._before
+
+    def found(self, mode, tile):
+        return self._found.get((mode, tile))
+
+    def see(self, state):
+        """Note what `state` says of every probed tile not yet accounted for; False, so it can
+        stand first in a wait's predicate."""
+        for mode in {m for m, _ in self._before}:
+            for _, t in tiles_of(state, mode) or []:
+                key = (mode, t.get("id"))
+                if key not in self._before or key in self._found:
+                    continue
+                vm, generation = self._before[key]
+                if t.get("generation") != generation:
+                    self._found[key] = "after the probe the tile was relaunched"
+                    continue
+                failure = t.get("failure") if isinstance(t.get("failure"), dict) else {}
+                message = str(failure.get("message") or t.get("error") or "")
+                if t.get("phase") == "failed" or failure:
+                    gone = INSTANCE_GONE.search(message)
+                    if gone:
+                        why = f"found its instance {gone[1]}"
+                    elif "renderer failed" in message:
+                        why = "found its renderer failed"
+                    elif "did not answer" in message:
+                        why = "found its renderer silent"
+                    else:
+                        why = "reported it failed"
+                    self._found[key] = f"after the probe the coordinator {why} and launched the tile again"
+                elif t.get("phase", "running") not in ("running", "borrowed"):
+                    self._found[key] = "after the probe the coordinator launched the tile again"
+                elif t.get("vm") != vm:
+                    self._found[key] = "after the probe the coordinator moved the tile to another instance"
+        return False
 
 
 def minecraft_takeover(family, token, viewer, resolvers, until, commit, now):

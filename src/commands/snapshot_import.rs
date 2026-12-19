@@ -578,7 +578,7 @@ where
 /// whatever has the name since was made without the lock and is not this import's to
 /// remove. `atomic_replace_dir`, which a create publishes with, would move it aside and
 /// delete it.
-fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<()> {
+pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<()> {
     let root_dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
     let name = |path: &Path| {
         path.file_name()
@@ -2190,7 +2190,7 @@ mod tests {
                     .externals
                     .get(index)
                     .map_or(&b"external"[..], Vec::as_slice);
-                writer.append_external(&file_of(bytes)).unwrap();
+                writer.append_external(&file_of(bytes), None).unwrap();
             }
             writer.finish().unwrap()
         }
@@ -3254,7 +3254,10 @@ mod tests {
 
     /// A clone that takes one of the snapshot's disks while it is still arriving locks and
     /// writes a marker beside it. An extra disk at a marker's name would be truncated by that
-    /// clone, so the name is refused before anything is written.
+    /// clone, so the name is refused before anything is written. The archive carries no file
+    /// at that name, since an archive cannot hold one
+    /// (`an_entry_at_or_below_a_disks_taken_marker_is_rejected`): the config's name is what is
+    /// refused.
     #[tokio::test]
     async fn a_snapshot_whose_extra_disk_has_the_taken_disk_markers_name_is_refused() {
         let (fake, archive) = exported().await;
@@ -3266,11 +3269,10 @@ mod tests {
             unpacked.edit_config(|config| {
                 config.metadata.extra_disks = vec![extra_disk("extra.raw"), extra_disk(&name)];
             });
-            for file in ["extra.raw", name.as_str()] {
-                unpacked
-                    .files
-                    .push((Path::new("disk").join(file), b"an extra disk".to_vec()));
-            }
+            unpacked.files.push((
+                Path::new("disk").join("extra.raw"),
+                b"an extra disk".to_vec(),
+            ));
 
             let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
 

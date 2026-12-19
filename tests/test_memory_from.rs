@@ -341,46 +341,6 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     Ok(())
 }
 
-/// The pages of `changed` that differ from `base`, as an overlay in `dir`. How many bytes they are.
-fn overlay(dir: &Path, base: &Path, changed: &Path) -> Result<u64> {
-    const PAGE: usize = 4096;
-    let (base, changed) = (std::fs::File::open(base)?, std::fs::File::open(changed)?);
-    let len = changed.metadata()?.len();
-    ensure!(
-        len == base.metadata()?.len(),
-        "images of two different sizes"
-    );
-    let (mut data, mut zeros) = (Vec::new(), Vec::new());
-    let mut bytes = std::io::BufWriter::new(std::fs::File::create(dir.join("memory.data"))?);
-    let (mut old, mut new) = (vec![0; 256 * PAGE], vec![0; 256 * PAGE]);
-    for start in (0..len).step_by(old.len()) {
-        let have = old.len().min((len - start) as usize);
-        base.read_exact_at(&mut old[..have], start)?;
-        changed.read_exact_at(&mut new[..have], start)?;
-        let pages = old[..have].chunks(PAGE).zip(new[..have].chunks(PAGE));
-        for (number, (was, is)) in pages.enumerate() {
-            if was == is {
-                continue;
-            }
-            let at = start + (number * PAGE) as u64;
-            let runs = if is.iter().all(|byte| *byte == 0) {
-                &mut zeros
-            } else {
-                bytes.write_all(is)?;
-                &mut data
-            };
-            match runs.last_mut() {
-                Some((from, len)) if *from + *len == at => *len += PAGE as u64,
-                _ => runs.push((at, PAGE as u64)),
-            }
-        }
-    }
-    bytes.flush()?;
-    std::fs::write(dir.join("memory.runs"), list(b"FCVMOVR1", len, &data))?;
-    std::fs::write(dir.join("memory.zero"), list(b"FCVMOVR1", len, &zeros))?;
-    Ok(data.iter().map(|(_, len)| len).sum())
-}
-
 /// How much memory only this VM's VMM has, in KiB.
 fn private_kib(vmm: u32) -> Result<u64> {
     let rollup = std::fs::read_to_string(format!("/proc/{vmm}/smaps_rollup"))?;
@@ -403,7 +363,7 @@ fn vmm_of(pid: u32) -> Result<u32> {
 }
 
 /// Deletes the snapshots of these names when the test ends, however it ends.
-struct Delete<'a>([&'a str; 2]);
+struct Delete<'a>([&'a str; 3]);
 
 impl Drop for Delete<'_> {
     fn drop(&mut self) {
@@ -420,49 +380,80 @@ impl Drop for Delete<'_> {
 }
 
 /// Two VMs run on memory that was on the host before them, and neither sees what the other
-/// writes. A later snapshot of the same source starts on that memory too, and brings only the
-/// pages that differ.
+/// writes. What a clone of the same snapshot changed is saved without a memory file, and brought
+/// to that memory.
 #[tokio::test]
 async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     let (baseline, clone, snapshot, changed) = common::unique_names("memory-base");
-    let _delete = Delete([&snapshot, &changed]);
+    let later = format!("{changed}-later");
+    let _delete = Delete([&snapshot, &changed, &later]);
     let work = tempfile::Builder::new()
         .prefix("memory-base-test-")
         .tempdir_in(fcvm::paths::data_dir())?;
     let work = work.path();
+    let start = async |args: Vec<String>, name: &str| -> Result<(tokio::process::Child, u32)> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let started = common::spawn_fcvm_with_logs(&args, name).await?;
+        common::poll_health_by_pid(started.1, 180).await?;
+        Ok(started)
+    };
+    let run_of = |snapshot: &str, name: &str| {
+        ["snapshot", "run", "--snapshot", snapshot, "--name", name]
+            .map(String::from)
+            .to_vec()
+    };
     let run = ["podman", "run", "--name", &baseline, "--no-snapshot"];
     let run = [&run[..], &[common::TEST_IMAGE]].concat();
-    let (_child, pid) = common::spawn_fcvm_with_logs(&run, &baseline).await?;
-    common::poll_health_by_pid(pid, 180).await?;
+    let (_child, pid) = start(run.iter().map(|arg| arg.to_string()).collect(), &baseline).await?;
     let fill = "head -c 100000000 /dev/urandom > /dev/shm/big && sha256sum < /dev/shm/big";
     let sum = "sha256sum < /dev/shm/big";
     let before = common::exec_in_vm(pid, &[fill]).await?;
     common::create_snapshot_by_pid(pid, &snapshot).await?;
+    common::kill_process(pid).await;
+
     // Some pages of data are other data now, and some are zeros.
     let write = "head -c 5000000 /dev/urandom | dd of=/dev/shm/big conv=notrunc bs=1M 2> /dev/null && \
                  dd if=/dev/zero of=/dev/shm/big conv=notrunc bs=1M seek=50 count=5 2> /dev/null && \
                  sha256sum < /dev/shm/big";
-    let after = common::exec_in_vm(pid, &[write]).await?;
-    assert_ne!(after, before);
     // The root disk has a file that it had not when the first snapshot was made.
     let file = "head -c 3000000 /dev/urandom > /root/new && sync && sha256sum < /root/new";
+    let (_source, pid) = start(run_of(&snapshot, &clone), &clone).await?;
+    let after = common::exec_in_vm(pid, &[write]).await?;
+    assert_ne!(after, before);
     let on_disk = common::exec_in_vm(pid, &[file]).await?;
-    common::create_snapshot_by_pid(pid, &changed).await?;
+    let by_pid = pid.to_string();
+    let save = ["snapshot", "create", "--pid", &by_pid, "--tag", &changed];
+    // --stop stops a VM whose save failed, but not one that the save never touched.
+    let over_its_base = [&save[..4], &["--tag", &snapshot, "--overlay", "--stop"]].concat();
+    let refused = format!("{:#}", fcvm(&over_its_base).await.unwrap_err());
+    assert!(refused.contains("would replace it"), "{refused}");
+    common::exec_in_vm(pid, &["true"]).await?;
+    fcvm(&[&save[..], &["--overlay"]].concat()).await?;
+    // The save leaves the VM's record of what it changed, for the next snapshot of it.
+    let more = "head -c 2000000 /dev/urandom | dd of=/dev/shm/big conv=notrunc bs=1M seek=70 2> /dev/null && \
+                sha256sum < /dev/shm/big";
+    let last = common::exec_in_vm(pid, &[more]).await?;
+    common::create_snapshot_by_pid(pid, &later).await?;
     common::kill_process(pid).await;
-    let pages = work.join("overlay");
-    let pages = pages.to_str().context("a path in UTF-8")?;
-    let wrote = fcvm(&[
-        "snapshot", "overlay", &snapshot, &changed, "--output", pages,
-    ])
-    .await?;
-    let wrote: serde_json::Value = serde_json::from_slice(&wrote.stdout)?;
-    println!("the overlay of the disks: {wrote}");
-    let bytes = wrote["disk"]["data"]
-        .as_u64()
-        .context("no bytes of the root disk")?;
-    assert!((3_000_000..300_000_000).contains(&bytes), "{wrote}");
+    let (_later, pid) = start(run_of(&later, &clone), &clone).await?;
+    assert_eq!(common::exec_in_vm(pid, &[sum]).await?, last);
+    common::kill_process(pid).await;
+
+    // The overlay goes to another host as the files of its directory.
+    let saved = fcvm::paths::snapshot_dir().join(&changed);
+    let brought = work.join("overlay");
+    std::fs::create_dir(&brought)?;
+    let mut size = 0;
+    for entry in std::fs::read_dir(&saved)? {
+        let entry = entry?;
+        assert!(entry.file_type()?.is_file(), "{:?}", entry.path());
+        assert_ne!(entry.file_name(), "memory.bin");
+        size += std::fs::copy(entry.path(), brought.join(entry.file_name()))?;
+    }
+    println!("the overlay has {size} bytes");
+    assert!((8_000_000..500_000_000).contains(&size), "{size}");
+    fcvm(&["snapshots", "delete", &changed, "--force"]).await?;
     let base = archived(&snapshot, work).await?;
-    let next = archived(&changed, work).await?;
     let whole = list(b"FCVMRUN1", base.image_len, &base.runs);
     import(&base.unpacked, work, whole).await?;
 
@@ -490,17 +481,9 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     let held = said["memory_base"].as_str().context("no memory_base")?;
 
     let on_base = |snapshot: &str, name: &str| {
-        ["snapshot", "run", "--snapshot", snapshot, "--name", name]
-            .into_iter()
-            .chain(["--memory-base", held])
-            .map(String::from)
-            .collect::<Vec<_>>()
-    };
-    let start = async |args: Vec<String>, name: &str| -> Result<(tokio::process::Child, u32)> {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let started = common::spawn_fcvm_with_logs(&args, name).await?;
-        common::poll_health_by_pid(started.1, 180).await?;
-        Ok(started)
+        let mut args = run_of(snapshot, name);
+        args.extend(["--memory-base", held].map(String::from));
+        args
     };
     let second = format!("{clone}-2");
     let (_first, first_pid) = start(on_base(&snapshot, &clone), &clone).await?;
@@ -514,33 +497,48 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
         private < data / 2,
         "{private} of {data} bytes are the VM's own"
     );
-
     common::kill_process(first_pid).await;
     common::kill_process(second_pid).await;
-    let brought = overlay(Path::new(pages), &base.image, &next.image)?;
-    println!("the overlay has {brought} bytes of memory");
-    // The host has the first snapshot's disk, and only the overlay brings what changed on it.
-    let disk = "snapshot/disk/disk.raw";
-    std::fs::copy(base.unpacked.join(disk), next.unpacked.join(disk))?;
-    let marked = std::fs::read(Path::new(pages).join("memory.runs"))?;
-    import(&next.unpacked, work, marked).await?;
-    let mut run = on_base(&changed, &clone);
-    let alone: Vec<&str> = run.iter().map(String::as_str).collect();
-    let refused = format!("{:#}", fcvm(&alone).await.unwrap_err());
-    assert!(refused.contains("--memory-overlay DIR"), "{refused}");
-    run.extend(["--memory-overlay", pages].map(String::from));
-    let (_third, third_pid) = start(run, &clone).await?;
+
+    let brought = brought.to_str().context("a path in UTF-8")?;
+    let install = |on| {
+        [
+            "snapshot",
+            "import",
+            "--overlay",
+            brought,
+            "--on",
+            on,
+            "--tag",
+        ]
+    };
+    let other = fcvm(&[&install(&later)[..], &[&changed]].concat()).await;
+    let other = format!("{:#}", other.unwrap_err());
+    assert!(other.contains("was made on a snapshot whose"), "{other}");
+    fcvm(&[&install(&snapshot)[..], &[&changed]].concat()).await?;
+    let refused = |args: Vec<String>| async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        format!("{:#}", fcvm(&args).await.unwrap_err())
+    };
+    let alone = refused(run_of(&changed, &clone)).await;
+    assert!(alone.contains("--memory-base"), "{alone}");
+    let (_third, third_pid) = start(on_base(&changed, &clone), &clone).await?;
     assert_eq!(common::exec_in_vm(third_pid, &[sum]).await?, after);
     let read = "echo 3 > /proc/sys/vm/drop_caches && sha256sum < /root/new";
     assert_eq!(common::exec_in_vm(third_pid, &[read]).await?, on_disk);
     common::kill_process(third_pid).await;
 
+    // The overlay has no disks of its own.
+    fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
+    let without = refused(on_base(&changed, &clone)).await;
+    assert!(without.contains("was deleted or made again"), "{without}");
+
     // Memory that nobody holds any more is no memory to run on.
+    let whole = list(b"FCVMRUN1", base.image_len, &base.runs);
+    import(&base.unpacked, work, whole).await?;
     common::kill_process(hold.id().context("the holder")?).await;
     hold.wait().await?;
-    let run = on_base(&snapshot, &clone);
-    let run: Vec<&str> = run.iter().map(String::as_str).collect();
-    let refused = format!("{:#}", fcvm(&run).await.unwrap_err());
-    assert!(refused.contains(held), "{refused}");
+    let gone = refused(on_base(&snapshot, &clone)).await;
+    assert!(gone.contains(held), "{gone}");
     Ok(())
 }

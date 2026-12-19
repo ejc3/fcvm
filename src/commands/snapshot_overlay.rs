@@ -1,0 +1,698 @@
+//! Snapshots that are overlays (`crate::storage::overlay`): what a VM changed in the snapshot it
+//! was restored from, its base, and nothing else.
+//!
+//! `snapshot create --overlay` writes one: the VM's state, the volumes' inode tables, and the
+//! lists and packs of the memory and of each disk. `snapshot import --overlay` installs one on a
+//! host that has the base. In both cases the snapshot's `config.json` names the base's generation
+//! (`overlay_of`) and the base's disks, since the snapshot has none of its own: a VM of it gets
+//! its disks as a VM of the base does, and then the overlay is written on them. So it runs only
+//! while the base is there, and only on the base's held memory
+//! (`snapshot run --memory-base`).
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{bail, ensure, Context, Result};
+use tracing::info;
+
+use super::common;
+use crate::storage::guest_memory::{GuestMemory, VmmMemory};
+use crate::storage::overlay::{self, BaseId, Overlay};
+use crate::storage::snapshot::{
+    parse_snapshot_config, snapshot_disk_dir, validate_new_snapshot_name, OverlayOf,
+    SnapshotConfig, SnapshotKind, SnapshotManager, SNAPSHOT_MEMORY_FILE, SNAPSHOT_VMSTATE_FILE,
+};
+use crate::storage::validate_snapshot_name;
+
+/// A snapshot's disks, each with its name in an overlay.
+pub(crate) fn disks_of(config: &SnapshotConfig) -> Result<Vec<(String, PathBuf)>> {
+    let extra = config.metadata.extra_disks.iter();
+    let extra = extra.map(|disk| config.disk_path.with_file_name(&disk.filename));
+    common::overlay_disks(config.disk_path.clone(), extra)
+}
+
+/// The context of an error from before a create touched the VM. `--stop` leaves that VM running.
+#[derive(Debug)]
+pub(crate) struct Untouched;
+
+impl std::fmt::Display for Untouched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was saved, and the VM runs as before")
+    }
+}
+
+/// Make `config` that of an overlay on `base` with `files`.
+fn put_on(config: &mut SnapshotConfig, base: &SnapshotConfig, files: BTreeMap<String, String>) {
+    config.overlay_of = Some(OverlayOf {
+        generation: base.generation_id,
+        files,
+    });
+    config.parent_snapshot = None;
+    config.disk_path = base.disk_path.clone();
+    config.disk_extents = base.disk_extents;
+}
+
+/// Load the snapshot in `dir`, whose lock the caller holds, as the base of an overlay.
+async fn load_base(dir: &Path) -> Result<SnapshotConfig> {
+    let (snapshots, name) = dir
+        .parent()
+        .zip(dir.file_name().and_then(|name| name.to_str()))
+        .context("a snapshot's directory has a name")?;
+    let (base, _) = SnapshotManager::new(snapshots.to_path_buf())
+        .load_snapshot_for_restore(name)
+        .await
+        .context("loading the snapshot that the overlay is on")?;
+    ensure!(
+        base.kind == SnapshotKind::Full && base.overlay_of.is_none(),
+        "{name} has no whole memory of its own, so nothing can be an overlay on it"
+    );
+    Ok(base)
+}
+
+/// The files of an overlay with the packs `names`, without `config.json` and the inode tables.
+fn files_of(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let parts = names
+        .into_iter()
+        .flat_map(|name| overlay::PARTS.map(|part| format!("{name}.{part}")));
+    std::iter::once(SNAPSHOT_VMSTATE_FILE.to_string())
+        .chain(parts)
+        .collect()
+}
+
+fn digests(dir: &Path, files: Vec<String>) -> Result<BTreeMap<String, String>> {
+    let digest = |file: String| {
+        let digest = overlay::digest_of(&dir.join(&file))?;
+        Ok((file, digest))
+    };
+    files.into_iter().map(digest).collect()
+}
+
+/// The directory of the snapshot whose disk is at `disk`.
+fn snapshot_of(disk: &Path) -> Result<&Path> {
+    disk.parent()
+        .and_then(Path::parent)
+        .context("a snapshot's disk has a directory")
+}
+
+/// The directory of the snapshot that the one in `dir` is an overlay on, if it is one.
+fn base_dir(dir: &Path) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        overlay_of: Option<OverlayOf>,
+        disk_path: PathBuf,
+    }
+    let config = std::fs::read(dir.join("config.json")).ok()?;
+    let config: Config = serde_json::from_slice(&config).ok()?;
+    config.overlay_of?;
+    snapshot_of(&config.disk_path).ok().map(Path::to_path_buf)
+}
+
+async fn shared(dir: &Path) -> Result<File> {
+    common::acquire_snapshot_dir_lock(dir, false).await
+}
+
+/// The shared locks that a run holds: of the snapshot in `dir`, and of the one that it is an
+/// overlay on. That keeps both as they are for as long as the VM's disks are made from them.
+///
+/// A create takes several of these locks too, in the order of their paths, and so does this: else
+/// each could wait for the other. Only the locked `config.json` says which one the base is, so it
+/// is read once more when the locks are there.
+pub(crate) async fn lock_for_run(dir: &Path) -> Result<(File, Option<File>)> {
+    loop {
+        let base = base_dir(dir);
+        let locks = match base.as_deref() {
+            None => (shared(dir).await?, None),
+            Some(base) if base < dir => {
+                let of_base = shared(base).await?;
+                (shared(dir).await?, Some(of_base))
+            }
+            Some(base) => (shared(dir).await?, Some(shared(base).await?)),
+        };
+        if base_dir(dir) == base {
+            return Ok(locks);
+        }
+    }
+}
+
+/// Refuse the snapshot `name` with this `config` if it is an overlay and its base, which the caller
+/// has locked, is not the generation that it was put on.
+pub(crate) fn ensure_base(config: &SnapshotConfig, name: &str) -> Result<()> {
+    let Some(of) = &config.overlay_of else {
+        return Ok(());
+    };
+    let base = snapshot_of(&config.disk_path)?;
+    ensure!(
+        common::parent_generation_matches(base, Some(of.generation)),
+        "{name} is only what changed in the snapshot {}, and that one was deleted or made again \
+         since",
+        base.display()
+    );
+    Ok(())
+}
+
+/// The directory of the snapshot that a VM on `hypervisor` was made from, `parent`, if an overlay
+/// can be saved over it as the snapshot in `dir`.
+pub(crate) fn ensure_parent(
+    hypervisor: crate::hypervisor::Backend,
+    parent: Option<&Path>,
+    dir: &Path,
+) -> Result<()> {
+    ensure!(
+        hypervisor == crate::hypervisor::Backend::Firecracker,
+        "--overlay needs a Firecracker VM"
+    );
+    let parent = parent.context(
+        "--overlay: the snapshot that the VM was made from is not on this host any more, or it was \
+         made from none",
+    )?;
+    ensure!(
+        parent != dir,
+        "--overlay: {} is the snapshot that the VM was made from, and the overlay would replace it",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// What `snapshot create --overlay` needs of the base, and the VM's memory. All that can refuse
+/// the create refuses it here, while the VM still runs.
+pub(crate) struct OverlaySave {
+    base: SnapshotConfig,
+    id: BaseId,
+    memory: File,
+    vmm: VmmMemory,
+    /// Where Firecracker says where the VM's memory is.
+    map: PathBuf,
+}
+
+impl OverlaySave {
+    /// `base` is the directory of the snapshot that the VM of `config` was made from, whose lock
+    /// the caller holds, and `staging` that of the new one.
+    pub async fn prepare(
+        client: &crate::firecracker::FirecrackerClient,
+        base: &Path,
+        config: &SnapshotConfig,
+        staging: &Path,
+    ) -> Result<Self> {
+        let base = load_base(base).await?;
+        let version = client.version().await?;
+        ensure!(
+            common::parse_firecracker_version(&version)?.mem_map,
+            "--overlay: the VM's Firecracker ({version}) cannot say where the VM's memory is. It \
+             is the one that its first snapshot was made on"
+        );
+        ensure!(
+            !client.memory_facts().await?.balloon,
+            "--overlay: the VM has a balloon, and a page that it gave back would become the old one"
+        );
+        ensure!(
+            !config.metadata.hugepages,
+            "--overlay does not save a VM on huge pages"
+        );
+        let bytes = u64::from(config.metadata.memory_mib) << 20;
+        let memory = File::open(&base.memory_path)
+            .with_context(|| format!("opening {}", base.memory_path.display()))?;
+        let has = memory.metadata()?.len();
+        ensure!(
+            has == bytes,
+            "the snapshot {} has {has} bytes of memory and the VM {bytes}",
+            base.name
+        );
+        let names = |config| -> Result<Vec<String>> {
+            Ok(disks_of(config)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect())
+        };
+        let (had, has) = (names(&base)?, names(config)?);
+        ensure!(
+            had == has,
+            "the snapshot {} has the disks {had:?} and the VM has {has:?}",
+            base.name
+        );
+        let id = overlay::base_id(&base.vmstate_path)?;
+        let pid = common::api_socket_peer_pid(client.socket_path())
+            .await
+            .context("finding the VM's Firecracker")?;
+        let vmm = VmmMemory::open(pid).context("--overlay reads the VM's memory")?;
+        Ok(Self {
+            base,
+            id,
+            memory,
+            vmm,
+            map: staging.join("memory.map"),
+        })
+    }
+
+    /// What Firecracker is asked to write the map of the memory to.
+    pub fn map(&self) -> &Path {
+        &self.map
+    }
+
+    /// Write the memory's part of the overlay to `staging`. The VM is paused, and its state is
+    /// saved: saving a device can write to guest memory.
+    pub async fn memory(self, staging: &Path) -> Result<OverlayDisks> {
+        let staging = staging.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let memory = GuestMemory::open(self.vmm, &self.map)?;
+            std::fs::remove_file(&self.map).context("removing the map of the VM's memory")?;
+            let changed = overlay::write_memory(&self.memory, &memory, &self.id, &staging)
+                .context("writing what changed in the VM's memory")?;
+            info!(
+                base = %self.base.name,
+                ?changed,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "wrote what changed in the VM's memory"
+            );
+            Ok(OverlayDisks {
+                base: self.base,
+                id: self.id,
+            })
+        })
+        .await
+        .context("the thread that saves the VM's memory ended")?
+    }
+}
+
+/// What is left of the save once the VM may run again.
+pub(crate) struct OverlayDisks {
+    base: SnapshotConfig,
+    id: BaseId,
+}
+
+impl OverlayDisks {
+    /// Write the disks' part of the overlay to `staging`, where the VM's disks are, remove them,
+    /// and make `config` that of an overlay. `tables` are the files that the caller adds to those
+    /// in `staging`.
+    pub async fn finish(
+        self,
+        staging: &Path,
+        config: &mut SnapshotConfig,
+        tables: &[(String, Vec<u8>)],
+    ) -> Result<()> {
+        let of_vm = snapshot_disk_dir(staging);
+        let pairs: Vec<_> = disks_of(&self.base)?
+            .into_iter()
+            .map(|(name, was)| {
+                let file = was.file_name().context("a disk has a name")?;
+                Ok((name, of_vm.join(file), was))
+            })
+            .collect::<Result<_>>()?;
+        let (dir, id) = (staging.to_path_buf(), self.id);
+        let mut files = tokio::task::spawn_blocking(move || {
+            let names = pairs.iter().map(|(name, ..)| name.clone());
+            let files = files_of(std::iter::once(overlay::MEMORY_NAME.to_string()).chain(names));
+            for (name, is, was) in pairs {
+                let started = Instant::now();
+                let changed = overlay::write_disk(&was, &is, &id, &dir, &name)
+                    .with_context(|| format!("writing what changed on the disk {name}"))?;
+                info!(disk = %name, ?changed, elapsed_ms = started.elapsed().as_millis() as u64,
+                    "wrote what changed on the VM's disk");
+            }
+            super::podman::sync_generation(&dir).context("syncing the overlay")?;
+            digests(&dir, files)
+        })
+        .await
+        .context("the thread that compares the disks ended")??;
+        for (name, bytes) in tables {
+            files.insert(name.clone(), overlay::digest(bytes)?);
+        }
+        crate::storage::disk::remove_snapshot_dir(&of_vm)
+            .await
+            .context("removing the copy of the VM's disks")?;
+        put_on(config, &self.base, files);
+        Ok(())
+    }
+}
+
+/// Install the overlay in `from` as the snapshot `tag` on the snapshot `on`
+/// (`snapshot import --overlay`). `from` has the files that `snapshot create --overlay` wrote and
+/// may have others.
+pub(crate) async fn import(from: &Path, on: &str, tag: &str) -> Result<()> {
+    crate::reclaim::reclaim_abandoned().await;
+    install(
+        &crate::paths::data_dir(),
+        &crate::paths::snapshot_dir(),
+        from,
+        on,
+        tag,
+    )
+    .await?;
+    info!(snapshot = %tag, base = %on, "imported the overlay");
+    Ok(())
+}
+
+async fn install(data: &Path, snapshots: &Path, from: &Path, on: &str, tag: &str) -> Result<()> {
+    validate_snapshot_name(on)?;
+    validate_new_snapshot_name(tag)?;
+    let (dir, base) = (snapshots.join(tag), snapshots.join(on));
+    let _locks = common::acquire_snapshot_create_generation_locks(&dir, Some(&base), false).await?;
+    ensure!(
+        std::fs::symlink_metadata(&dir).is_err(),
+        "snapshot '{tag}' exists on this host ({}); delete it to import the overlay",
+        dir.display()
+    );
+    let base = load_base(&base).await?;
+    let json = from.join("config.json");
+    let json = std::fs::read(&json).with_context(|| format!("reading {}", json.display()))?;
+    let mut config = parse_snapshot_config(tag, &json)?;
+    crate::guest_protocols::check(tag, &config)?;
+    ensure_goes_with(&config, &base)?;
+
+    let staging = common::snapshot_sibling(&dir, "creating");
+    let owners = crate::reclaim::owner_dir_in(data)?;
+    let _staging = common::record_snapshot_staging_in(&owners, &dir)?;
+    crate::storage::disk::clear_staging(&staging).await?;
+    crate::storage::disk::create_dir_or_subvolume(&staging)
+        .await
+        .context("creating the staging directory")?;
+    config.name = tag.to_string();
+    config.generation_id = uuid::Uuid::new_v4();
+    config.memory_path = dir.join(SNAPSHOT_MEMORY_FILE);
+    config.vmstate_path = dir.join(SNAPSHOT_VMSTATE_FILE);
+    // Its images are the base's, whose identities here are not those of the other host.
+    config.metadata.pmem_devices = base.metadata.pmem_devices.clone();
+    let saved = config.overlay_of.take().context("checked before")?.files;
+    put_on(&mut config, &base, saved);
+    let installed = {
+        let (from, staging, root) = (from.to_owned(), staging.clone(), snapshots.to_owned());
+        let tag = tag.to_string();
+        tokio::task::spawn_blocking(move || {
+            copy_files(&from, &staging, &config, &base)?;
+            let json = serde_json::to_vec_pretty(&config).context("serializing the config")?;
+            std::fs::write(staging.join("config.json"), json).context("writing the config")?;
+            super::podman::sync_generation(&staging).context("syncing the staged overlay")?;
+            super::snapshot_import::publish(&root, &staging, &dir, &tag)
+        })
+        .await
+        .context("the thread that installs the overlay ended")
+        .and_then(|installed| installed)
+    };
+    if installed.is_err() {
+        // The next launch removes what is left if this fails.
+        let _ = crate::storage::disk::remove_snapshot_dir(&staging).await;
+    }
+    installed
+}
+
+/// Copy the overlay's files from `from` to `staging`, and check that they are those that were saved
+/// with its `config`, on `base`.
+fn copy_files(
+    from: &Path,
+    staging: &Path,
+    config: &SnapshotConfig,
+    base: &SnapshotConfig,
+) -> Result<()> {
+    let names: Vec<_> = std::iter::once(overlay::MEMORY_NAME.to_string())
+        .chain(disks_of(base)?.into_iter().map(|(name, _)| name))
+        .collect();
+    let volumes = config.metadata.volumes.iter();
+    let mut files = files_of(names.clone());
+    files.extend(volumes.map(|volume| crate::volume::inode_table_file_name(volume.vsock_port)));
+    for file in &files {
+        std::fs::copy(from.join(file), staging.join(file))
+            .with_context(|| format!("copying the overlay's {file}"))?;
+    }
+    let saved = config.overlay_of.as_ref().context("checked before")?;
+    for (file, digest) in digests(staging, files)? {
+        ensure!(
+            saved.files.get(&file) == Some(&digest),
+            "the overlay's {file} is not the one that was saved with its config.json: it is \
+             damaged, or it is of another save"
+        );
+    }
+    let id = overlay::base_id(&base.vmstate_path)?;
+    for name in names {
+        let overlay = Overlay::open(staging, &name)?;
+        ensure!(
+            overlay.base == id,
+            "the overlay's {name} was made on a snapshot whose {SNAPSHOT_VMSTATE_FILE} has the \
+             SHA-256 {}, and that of {} has {}",
+            hex::encode(overlay.base),
+            base.name,
+            hex::encode(id)
+        );
+        ensure!(
+            name != overlay::MEMORY_NAME
+                || overlay.image_len() == u64::from(config.metadata.memory_mib) << 20,
+            "the overlay's memory has {} bytes, and its VM has {} MiB",
+            overlay.image_len(),
+            config.metadata.memory_mib
+        );
+    }
+    Ok(())
+}
+
+/// Refuse the overlay with this `config` where something that it was saved with is not what the
+/// base has here.
+fn ensure_goes_with(config: &SnapshotConfig, base: &SnapshotConfig) -> Result<()> {
+    ensure!(
+        config.overlay_of.is_some() && config.kind == SnapshotKind::Full,
+        "the config.json is not of a snapshot that `snapshot create --overlay` made"
+    );
+    // The VM's state has paths under the data directory of the host it was saved on.
+    ensure!(
+        config.memory_path.parent().and_then(Path::parent)
+            == base.memory_path.parent().and_then(Path::parent),
+        "the overlay was saved under {}, and this host's snapshots are elsewhere ({})",
+        config.memory_path.display(),
+        base.memory_path.display()
+    );
+    let (is, was) = (&config.metadata, &base.metadata);
+    let disks = |of: &crate::storage::snapshot::SnapshotMetadata| -> Vec<String> {
+        let disks = of.extra_disks.iter().map(|disk| disk.filename.clone());
+        let images = of.pmem_devices.iter();
+        disks
+            .chain(images.map(|image| image.path.clone()))
+            .collect()
+    };
+    for (what, same) in [
+        ("the memory's size", is.memory_mib == was.memory_mib),
+        ("the hypervisor", is.hypervisor == was.hypervisor),
+        ("the Firecracker", is.firecracker_bin == was.firecracker_bin),
+        (
+            "the kernel profile",
+            is.kernel_profile == was.kernel_profile,
+        ),
+        (
+            "the image disk",
+            is.image_disk_path == was.image_disk_path
+                && is.image_disk_identity == was.image_disk_identity,
+        ),
+        ("the disks", disks(is) == disks(was)),
+    ] {
+        if !same {
+            bail!(
+                "{what} of the overlay's VM and of the snapshot {} differ",
+                base.name
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::disk::btrfs_tempdir;
+    use std::os::unix::fs::FileExt;
+
+    const PAGE: usize = 4096;
+
+    /// The config of a snapshot in `dir`, whose files are there or are not.
+    fn config(dir: &Path) -> SnapshotConfig {
+        use crate::storage::snapshot::{
+            SNAPSHOT_CONTAINER_START_VERSION, SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+        };
+        serde_json::from_value(serde_json::json!({
+            "name": dir.file_name().unwrap().to_str(),
+            "vm_id": "vm",
+            "generation_id": uuid::Uuid::new_v4(),
+            "network_boundary_version": SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+            "container_start_version": SNAPSHOT_CONTAINER_START_VERSION,
+            "guest_protocols": crate::guest_protocols::ours(),
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "memory_path": dir.join("memory.bin"),
+            "vmstate_path": dir.join("vmstate.bin"),
+            "disk_path": dir.join("disk/disk.raw"),
+            "created_at": "2026-12-19T00:00:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "alpine",
+                "vcpu": 1,
+                "memory_mib": 1,
+                "firecracker_bin": "/fc/one",
+                "network_config": {"tap_device": "tap", "guest_mac": "00:00:00:00:00:00"}
+            }
+        }))
+        .unwrap()
+    }
+
+    fn put(dir: &Path, config: &SnapshotConfig) {
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(config).unwrap()).unwrap();
+    }
+
+    fn base(snapshots: &Path, name: &str) -> SnapshotConfig {
+        let dir = snapshots.join(name);
+        std::fs::create_dir_all(dir.join("disk")).unwrap();
+        let config = config(&dir);
+        put(&dir, &config);
+        std::fs::write(&config.vmstate_path, name).unwrap();
+        std::fs::write(&config.memory_path, vec![1; 1 << 20]).unwrap();
+        std::fs::write(&config.disk_path, vec![1; 1 << 20]).unwrap();
+        config
+    }
+
+    /// What `snapshot create --overlay` leaves of a clone of `base`, in `to`.
+    fn saved(base: &SnapshotConfig, to: &Path) -> SnapshotConfig {
+        std::fs::create_dir(to).unwrap();
+        let id = overlay::base_id(&base.vmstate_path).unwrap();
+        let changed = |of: &Path, name: &str| {
+            let copy = to.join("copy");
+            crate::storage::disk::reflink_file(of, &copy).unwrap();
+            let file = File::options().read(true).write(true).open(&copy).unwrap();
+            file.write_all_at(&[2; PAGE], PAGE as u64).unwrap();
+            file.write_all_at(&[0; PAGE], 9 * PAGE as u64).unwrap();
+            let all = [(0, 1 << 20)];
+            let was = File::open(of).unwrap();
+            overlay::write(&was, &file, 1 << 20, &all, &id, to, name).unwrap();
+            std::fs::remove_file(copy).unwrap();
+        };
+        changed(&base.memory_path, "memory");
+        changed(&base.disk_path, "disk");
+        std::fs::write(to.join("vmstate.bin"), "the clone's").unwrap();
+        // Something else that whoever sends the overlay keeps beside it.
+        std::fs::write(to.join("vm.json"), "{}").unwrap();
+        let mut config = config(&base.memory_path.parent().unwrap().with_file_name("saved"));
+        let names = ["memory", "disk"].map(String::from);
+        put_on(&mut config, base, digests(to, files_of(names)).unwrap());
+        put(to, &config);
+        config
+    }
+
+    #[tokio::test]
+    async fn an_overlay_is_installed_on_its_own_base_only() {
+        let tmp = btrfs_tempdir();
+        let snapshots = tmp.path().join("snapshots");
+        let (one, _other) = (base(&snapshots, "one"), base(&snapshots, "other"));
+        let from = tmp.path().join("from");
+        let config = saved(&one, &from);
+        // The base was imported again on this host.
+        let here = SnapshotConfig {
+            generation_id: uuid::Uuid::new_v4(),
+            ..one.clone()
+        };
+        put(&snapshots.join("one"), &here);
+        let install = async |on: &str, tag: &str| {
+            let installed = install(tmp.path(), &snapshots, &from, on, tag).await;
+            installed.map_err(|error| format!("{error:#}"))
+        };
+        let refused = install("other", "new").await.unwrap_err();
+        assert!(
+            refused.contains("was made on a snapshot whose"),
+            "{refused}"
+        );
+        for (edit, says) in [
+            (
+                (|it| it.metadata.firecracker_bin = Some("/fc/two".into()))
+                    as fn(&mut SnapshotConfig),
+                "the Firecracker of the overlay's VM",
+            ),
+            (|it| it.metadata.memory_mib = 2, "the memory's size"),
+            (|it| it.overlay_of = None, "is not of a snapshot that"),
+            (
+                |it| it.memory_path = "/elsewhere/snapshots/saved/memory.bin".into(),
+                "are elsewhere",
+            ),
+        ] {
+            let mut edited = config.clone();
+            edit(&mut edited);
+            put(&from, &edited);
+            let refused = install("one", "new").await.unwrap_err();
+            assert!(refused.contains(says), "{says}: {refused}");
+        }
+        put(&from, &config);
+        // A list that lost its last run still is a list, and one of another save is whole.
+        let zeros = std::fs::read(from.join("memory.zero")).unwrap();
+        for wrong in [&zeros[..zeros.len() - 16], &[&zeros[..], &[0; 16]].concat()] {
+            std::fs::write(from.join("memory.zero"), wrong).unwrap();
+            let refused = install("one", "new").await.unwrap_err();
+            assert!(
+                refused.contains("memory.zero is not the one that was saved"),
+                "{refused}"
+            );
+        }
+        std::fs::write(from.join("memory.zero"), &zeros).unwrap();
+        let names = || {
+            let entries = std::fs::read_dir(&snapshots).unwrap();
+            // The locks of the snapshots are files, and stay.
+            let dirs = entries.map(Result::unwrap).filter(|it| it.path().is_dir());
+            let mut names: Vec<_> = dirs
+                .map(|it| it.file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), ["one", "other"], "a refused import left something");
+
+        install("one", "new").await.unwrap();
+        let (new, _) = SnapshotManager::new(snapshots.clone())
+            .load_snapshot_for_restore("new")
+            .await
+            .unwrap();
+        let of = OverlayOf {
+            generation: here.generation_id,
+            ..config.overlay_of.clone().unwrap()
+        };
+        assert_eq!(new.overlay_of, Some(of));
+        assert_ne!(new.generation_id, config.generation_id);
+        assert_eq!(new.disk_path, one.disk_path);
+        assert_eq!(new.memory_path, snapshots.join("new/memory.bin"));
+        assert!(!snapshots.join("new/vm.json").exists());
+        ensure_base(&new, "new").unwrap();
+        let refused = install("one", "new").await.unwrap_err();
+        assert!(refused.contains("exists on this host"), "{refused}");
+        let refused = install("new", "newer").await.unwrap_err();
+        assert!(refused.contains("no whole memory of its own"), "{refused}");
+        // Imported once more, the base is another generation.
+        put(&snapshots.join("one"), &one);
+        let refused = ensure_base(&new, "new").unwrap_err().to_string();
+        assert!(refused.contains("was deleted or made again"), "{refused}");
+        // A file that did not arrive.
+        std::fs::remove_file(from.join("disk.zero")).unwrap();
+        let refused = install("one", "newest").await.unwrap_err();
+        assert!(
+            refused.contains("copying the overlay's disk.zero"),
+            "{refused}"
+        );
+    }
+
+    /// A create that consumes a parent has the parent's lock and waits for its tag's, in the order
+    /// of their paths. A run of an overlay that waits for the base must not hold its own meanwhile.
+    #[tokio::test]
+    async fn a_run_waits_for_its_base_without_the_overlays_lock() {
+        let tmp = btrfs_tempdir();
+        let one = base(tmp.path(), "a-base");
+        let mut config = config(&tmp.path().join("overlay"));
+        put_on(&mut config, &one, BTreeMap::new());
+        let dir = tmp.path().join("overlay");
+        std::fs::create_dir(&dir).unwrap();
+        put(&dir, &config);
+        let of_base = tmp.path().join("a-base");
+        let held = common::acquire_snapshot_dir_lock(&of_base, true).await;
+        let run = tokio::spawn({
+            let dir = dir.clone();
+            async move { lock_for_run(&dir).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!run.is_finished(), "the base is locked");
+        let create = common::acquire_snapshot_dir_lock(&dir, true);
+        let create = tokio::time::timeout(std::time::Duration::from_secs(5), create);
+        drop(create.await.expect("the run holds the lock").unwrap());
+        drop(held.unwrap());
+        assert!(run.await.unwrap().unwrap().1.is_some());
+    }
+}

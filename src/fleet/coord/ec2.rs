@@ -815,6 +815,12 @@ async fn tile(
                 // renderer stopped: report it, terminate the instance, and launch the same
                 // generation again after the backoff.
                 let (l, generation) = current.take().expect("checked a current instance");
+                // The report's reason reaches /live only until the next launch: the log keeps
+                // it, so a viewer refused by the tile just before this can be explained later.
+                tracing::info!(
+                    tile = %id, instance = %l.instance, reason = %why,
+                    "a running tile stopped serving; launching it again"
+                );
                 remove_own(&running, &id, token);
                 let wait = retry;
                 retry = (retry * 2).min(Duration::from_secs(30));

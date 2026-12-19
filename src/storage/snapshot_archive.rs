@@ -89,7 +89,7 @@ use tar::{EntryType, Header};
 use tracing::info;
 
 use super::pmem_store::is_zero;
-use super::snapshot::SNAPSHOT_MEMORY_FILE;
+use super::snapshot::{SNAPSHOT_DISK_SUBDIR, SNAPSHOT_MEMORY_FILE};
 use super::SnapshotKind;
 use crate::hypervisor::Backend;
 
@@ -537,7 +537,7 @@ fn read_pieces(
 }
 
 /// What a caller of [`ArchiveWriter::append_external_with`] is shown.
-type ShowPiece<'a> = &'a mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send);
+pub type ShowPiece<'a> = &'a mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send);
 
 /// Where a thread puts the digest of a piece.
 type Slot = Arc<OnceLock<PieceDigest>>;
@@ -754,7 +754,20 @@ pub(super) fn parse_entry_name(name: &str) -> Result<EntryName> {
         );
     }
     if let Some(path) = name.strip_prefix(SNAPSHOT_PREFIX) {
-        return Ok(EntryName::Snapshot(PathBuf::from(path)));
+        let path = PathBuf::from(path);
+        // A clone that takes a disk while it is still arriving writes the disk's taken
+        // marker beside it, and nothing else is ever at that name (#2725).
+        let mut components = path.iter();
+        let marker = components.next() == Some(SNAPSHOT_DISK_SUBDIR.as_ref())
+            && components
+                .next()
+                .is_some_and(|disk| crate::storage::disk::is_taken_marker(Path::new(disk)));
+        ensure!(
+            !marker,
+            "archive entry name {name:?} is at or below the place of a disk's taken marker, \
+             which a clone writes when it takes a disk that is still arriving"
+        );
+        return Ok(EntryName::Snapshot(path));
     }
     if let Some(index) = name.strip_prefix(EXTERNAL_PREFIX) {
         let index = parse_decimal(index.as_bytes())
@@ -936,13 +949,52 @@ fn aligned_data_runs(file: &File, len: u64, max_runs: usize) -> Result<Vec<Run>>
     Ok(runs)
 }
 
-/// What an archive does with the all-zero pages among a file's data.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ZeroPages {
-    /// They are data like any other.
-    Data,
-    /// They are left out, so a reader finds holes there.
-    LeftOut,
+/// Where a file has data, which an entry says before the data itself. Two entries of one file that
+/// are given the same runs have the same digest exactly when their bytes are the same.
+#[derive(Clone)]
+pub struct FileRuns {
+    /// From before the runs were found. A file that changed since then fails its entry.
+    meta: std::fs::Metadata,
+    runs: Vec<Run>,
+}
+
+impl FileRuns {
+    pub fn of(file: &File) -> Result<Self> {
+        let meta = file.metadata().context("stat-ing the file")?;
+        ensure!(meta.is_file(), "it is not a regular file");
+        let runs = aligned_data_runs(file, meta.len(), MAX_RUNS).context("finding its data")?;
+        Ok(Self { meta, runs })
+    }
+
+    /// Leave out the all-zero pages of a guest's memory image, as its holes are. Firecracker writes a
+    /// hole of less than 64 KiB between two runs of data as zeros, which makes the save faster and the
+    /// file larger. A guest whose memory comes from the archive reads a page that is not in it as
+    /// zeros and holds no memory for it, and would hold a private page for each one that is.
+    ///
+    /// This reads the whole file, and nothing of its entry can be written before it is done. The bytes
+    /// that were read are added to `read`, also when this fails. It ends early with an error once
+    /// `stop` is set.
+    pub fn without_zero_pages(
+        mut self,
+        file: &File,
+        read: &AtomicU64,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let left = without_zero_pages(file, &self.runs, MAX_RUNS, read, stop)
+            .context("looking for zero pages")?;
+        if let Some(left) = left {
+            let bytes = |runs: &[Run]| -> u64 { runs.iter().map(|run| run.len).sum() };
+            info!(
+                data_mib = bytes(&self.runs) >> 20,
+                zero_mib = (bytes(&self.runs) - bytes(&left)) >> 20,
+                runs_in_file = self.runs.len(),
+                runs = left.len(),
+                "left the zero pages of the memory image out of the archive"
+            );
+            self.runs = left;
+        }
+        Ok(self)
+    }
 }
 
 /// The page a zero page is looked for in: the granule of a guest's memory image.
@@ -953,7 +1005,7 @@ const ZERO_SCAN_PIECE: u64 = 64 << 20;
 
 /// `runs` of `file` without its all-zero 4 KiB pages. `None` when more than `max_runs` would be
 /// left, which an archive cannot hold: the caller then archives the zeros as data. The bytes
-/// that were read are added to `data_read`, also when a read fails.
+/// that were read are added to `read`, also when a read fails.
 ///
 /// Only whole pages at page boundaries are cut, so every cut lies on the 512-byte boundaries
 /// the format asks for. The pieces are read by up to 16 threads, because the archive's map
@@ -962,7 +1014,8 @@ fn without_zero_pages(
     file: &File,
     runs: &[Run],
     max_runs: usize,
-    data_read: &mut u64,
+    read: &AtomicU64,
+    stop: &AtomicBool,
 ) -> Result<Option<Vec<Run>>> {
     let pieces: Vec<(u64, u64)> = runs
         .iter()
@@ -983,7 +1036,6 @@ fn without_zero_pages(
         })
         .collect();
     let next = AtomicUsize::new(0);
-    let read = AtomicU64::new(0);
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(16)
@@ -999,6 +1051,7 @@ fn without_zero_pages(
             let mut kept: Vec<Run> = Vec::new();
             let mut at = start;
             while at < end {
+                ensure!(!stop.load(Ordering::Relaxed), "the export has ended");
                 // Up to the next multiple of CHUNK, so every read after the first starts a page.
                 let stop = ((at / CHUNK as u64 + 1) * CHUNK as u64).min(end);
                 let bytes = &mut buf[..(stop - at) as usize];
@@ -1046,7 +1099,6 @@ fn without_zero_pages(
         }
         Ok(found)
     });
-    *data_read += read.into_inner();
     let mut found = found?;
     found.sort_unstable_by_key(|(index, _)| *index);
     let mut left: Vec<Run> = Vec::new();
@@ -1164,25 +1216,25 @@ impl<W: Write> ArchiveWriter<W> {
     /// reading only its data runs. Fails once an external file has been appended. Finding
     /// the runs moves the offset of `file`; the data is read at explicit offsets.
     pub fn append_snapshot_file(&mut self, relative: &Path, file: &File) -> Result<EntryRecord> {
-        self.append_snapshot_entry(relative, file, ZeroPages::Data)
+        self.append_snapshot_entry(relative, file, None)
     }
 
-    /// [`ArchiveWriter::append_snapshot_file`] for a guest's memory image: its all-zero pages
-    /// are left out, as its holes are. Firecracker writes a hole of less than 64 KiB between
-    /// two runs of data as zeros, which makes the save faster and the file larger. A guest
-    /// whose memory comes from the archive reads a page that is not in it as zeros and holds
-    /// no memory for it, and would hold a private page for each one that is.
-    ///
-    /// The file is read twice: the runs come before the data in the archive.
-    pub fn append_memory_image(&mut self, relative: &Path, file: &File) -> Result<EntryRecord> {
-        self.append_snapshot_entry(relative, file, ZeroPages::LeftOut)
+    /// [`ArchiveWriter::append_snapshot_file`] with only the `runs` of the file, which are all of
+    /// its data but zeros.
+    pub fn append_snapshot_runs(
+        &mut self,
+        relative: &Path,
+        file: &File,
+        runs: FileRuns,
+    ) -> Result<EntryRecord> {
+        self.append_snapshot_entry(relative, file, Some(runs))
     }
 
     fn append_snapshot_entry(
         &mut self,
         relative: &Path,
         file: &File,
-        zero_pages: ZeroPages,
+        runs: Option<FileRuns>,
     ) -> Result<EntryRecord> {
         self.guard(|writer| {
             writer.room_for_a_file()?;
@@ -1198,14 +1250,15 @@ impl<W: Write> ArchiveWriter<W> {
                 parse_entry_name(&name)? == EntryName::Snapshot(relative.to_path_buf()),
                 "the snapshot file name {relative:?} is not a plain relative path"
             );
-            writer.append_sparse(name, file, zero_pages, None)
+            writer.append_sparse(name, file, runs, None)
         })
     }
 
     /// Append the next external file, reading only its data runs. The first call writes
-    /// `external/0`, the file `manifest.externals[0]` describes, and so on.
-    pub fn append_external(&mut self, file: &File) -> Result<EntryRecord> {
-        self.append_external_showing(file, None)
+    /// `external/0`, the file `manifest.externals[0]` describes, and so on. A caller that has found
+    /// the file's `runs` already gives them.
+    pub fn append_external(&mut self, file: &File, runs: Option<FileRuns>) -> Result<EntryRecord> {
+        self.append_external_showing(file, runs, None)
     }
 
     /// [`ArchiveWriter::append_external`], showing `piece` every piece of the file's data
@@ -1216,14 +1269,17 @@ impl<W: Write> ArchiveWriter<W> {
     pub fn append_external_with(
         &mut self,
         file: &File,
+        runs: Option<FileRuns>,
         mut piece: impl FnMut(u64, &[u8]) -> Result<()> + Send,
     ) -> Result<EntryRecord> {
-        self.append_external_showing(file, Some(&mut piece))
+        self.append_external_showing(file, runs, Some(&mut piece))
     }
 
-    fn append_external_showing(
+    /// [`ArchiveWriter::append_external`] or, with `piece`, [`ArchiveWriter::append_external_with`].
+    pub fn append_external_showing(
         &mut self,
         file: &File,
+        runs: Option<FileRuns>,
         piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         self.guard(|writer| {
@@ -1234,7 +1290,7 @@ impl<W: Write> ArchiveWriter<W> {
                 writer.externals_expected
             );
             let name = format!("{EXTERNAL_PREFIX}{}", writer.externals_written);
-            let record = writer.append_sparse(name, file, ZeroPages::Data, piece)?;
+            let record = writer.append_sparse(name, file, runs, piece)?;
             writer.externals_written += 1;
             Ok(record)
         })
@@ -1342,38 +1398,19 @@ impl<W: Write> ArchiveWriter<W> {
         &mut self,
         name: String,
         file: &File,
-        zero_pages: ZeroPages,
+        runs: Option<FileRuns>,
         piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         ensure!(
             !self.names.contains(&name),
             "the archive already has an entry named {name}"
         );
-        let meta = file
-            .metadata()
-            .with_context(|| format!("stat-ing the file for {name}"))?;
-        ensure!(meta.is_file(), "{name} is not a regular file");
+        let runs = match runs {
+            Some(runs) => runs,
+            None => FileRuns::of(file).with_context(|| format!("archiving {name}"))?,
+        };
+        let FileRuns { meta, runs } = runs;
         let len = meta.len();
-
-        let mut runs = aligned_data_runs(file, len, MAX_RUNS)
-            .with_context(|| format!("finding the data runs of {name}"))?;
-        if zero_pages == ZeroPages::LeftOut {
-            let in_file: u64 = runs.iter().map(|run| run.len).sum();
-            let left = without_zero_pages(file, &runs, MAX_RUNS, &mut self.data_read)
-                .with_context(|| format!("looking for zero pages in {name}"))?;
-            if let Some(left) = left {
-                let kept: u64 = left.iter().map(|run| run.len).sum();
-                info!(
-                    file = %name,
-                    data_mib = in_file >> 20,
-                    zero_mib = (in_file - kept) >> 20,
-                    runs_in_file = runs.len(),
-                    runs = left.len(),
-                    "left the zero pages of the memory image out of the archive"
-                );
-                runs = left;
-            }
-        }
         let data_len: u64 = runs.iter().map(|run| run.len).sum();
         // A file that ends in a hole gets a run of length 0 at its length.
         let ends_in_hole = runs.last().map_or(0, Run::end) < len;
@@ -2468,6 +2505,9 @@ mod tests {
     use std::process::Command;
     use std::time::Instant;
 
+    static READ: AtomicU64 = AtomicU64::new(0);
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+
     const PAGE: u64 = 4096;
     const MIB: u64 = 1 << 20;
 
@@ -2655,7 +2695,7 @@ mod tests {
         let mut shown = Vec::new();
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(1)).unwrap();
         let record = writer
-            .append_external_with(&file, |offset, bytes| {
+            .append_external_with(&file, None, |offset, bytes| {
                 shown.push((offset, bytes.to_vec()));
                 Ok(())
             })
@@ -2729,7 +2769,9 @@ mod tests {
             let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
             let name = Path::new("memory.bin");
             if zeros_left_out {
-                writer.append_memory_image(name, &source).unwrap();
+                let image = FileRuns::of(&source).unwrap();
+                let image = image.without_zero_pages(&source, &READ, &GO_ON).unwrap();
+                writer.append_snapshot_runs(name, &source, image).unwrap();
             } else {
                 writer.append_snapshot_file(name, &source).unwrap();
             }
@@ -2762,6 +2804,31 @@ mod tests {
         assert_eq!(archive(true), kept);
     }
 
+    /// The runs are from before the write, so the archive would have a mix of two states.
+    #[test]
+    fn a_memory_image_that_changed_since_it_was_looked_through_is_refused() {
+        let dir = test_dir();
+        let bytes = pattern(1, PAGE as usize);
+        let source = sparse_file(dir.path(), "memory", 6 * PAGE, &[(0, bytes.clone())]);
+        let image = FileRuns::of(&source).unwrap();
+        let image = image.without_zero_pages(&source, &READ, &GO_ON).unwrap();
+        let path = dir.path().join("memory");
+        let changed = File::options().write(true).open(&path).unwrap();
+        changed.write_all_at(&bytes, 3 * PAGE).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        changed.set_modified(later).unwrap();
+        // An export that has failed does not wait for the rest of a large image.
+        let stopped = AtomicBool::new(true);
+        let stopped = image.clone().without_zero_pages(&source, &READ, &stopped);
+        let stopped = format!("{:#}", stopped.map(drop).unwrap_err());
+        assert!(stopped.contains("the export has ended"), "{stopped}");
+        let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
+        let name = Path::new("memory.bin");
+        let error = writer.append_snapshot_runs(name, &source, image);
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("changed while it was archived"), "{error}");
+    }
+
     /// An archive holds a limited number of runs. When the zero pages would cut a memory
     /// image into more, they stay in it as data.
     #[test]
@@ -2771,9 +2838,9 @@ mod tests {
         let source = sparse_file(dir.path(), "memory", 6 * PAGE, &[(0, bytes.repeat(3))]);
         let runs = aligned_data_runs(&source, 6 * PAGE, MAX_RUNS).unwrap();
         let count = |max| {
-            let mut read = 0;
-            let left = without_zero_pages(&source, &runs, max, &mut read).unwrap();
-            assert_eq!(read, 6 * PAGE);
+            let read = AtomicU64::new(0);
+            let left = without_zero_pages(&source, &runs, max, &read, &GO_ON).unwrap();
+            assert_eq!(read.into_inner(), 6 * PAGE);
             left.map(|left| left.len())
         };
         assert_eq!(count(3), Some(3));
@@ -2792,11 +2859,12 @@ mod tests {
             &[(0, pattern(1, PAGE as usize))],
         );
         let run = |offset| Run { offset, len: PAGE };
-        let mut read = 0;
-        let error = without_zero_pages(&source, &[run(0), run(2 * PAGE)], MAX_RUNS, &mut read);
+        let read = AtomicU64::new(0);
+        let runs = [run(0), run(2 * PAGE)];
+        let error = without_zero_pages(&source, &runs, MAX_RUNS, &read, &GO_ON);
         let error = format!("{:#}", error.unwrap_err());
         assert!(error.contains("at offset 8192"), "{error}");
-        assert_eq!(read, PAGE);
+        assert_eq!(read.into_inner(), PAGE);
     }
 
     /// Read all of `stream`. `Ok` only when the reader verified it.
@@ -2874,7 +2942,7 @@ mod tests {
         writer
             .append_snapshot_file(Path::new("empty"), &empty)
             .unwrap();
-        writer.append_external(&external).unwrap();
+        writer.append_external(&external, None).unwrap();
         let trailer_at = writer.out.len();
         let archive = writer.finish().unwrap();
         // Control: the archive the rejection tests cut and corrupt is one the reader accepts.
@@ -2938,7 +3006,7 @@ mod tests {
         for (name, file) in &sources {
             written.push(match name {
                 EntryName::Snapshot(path) => writer.append_snapshot_file(path, file).unwrap(),
-                EntryName::External(_) => writer.append_external(file).unwrap(),
+                EntryName::External(_) => writer.append_external(file, None).unwrap(),
             });
         }
         let archive = writer.finish().unwrap();
@@ -3155,9 +3223,31 @@ mod tests {
     fn archive_with_entry_named(file: &File, name: &str) -> Vec<u8> {
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
         writer
-            .append_sparse(name.to_string(), file, ZeroPages::Data, None)
+            .append_sparse(name.to_string(), file, None, None)
             .unwrap();
         writer.finish().unwrap()
+    }
+
+    /// A clone that takes a disk while it is still arriving writes `disk/<disk>.taken`. An
+    /// archive entry there, or below it as a directory, would stand in for that marker or keep
+    /// the clone from writing it (#2725).
+    #[test]
+    fn an_entry_at_or_below_a_disks_taken_marker_is_rejected() {
+        let dir = test_dir();
+        let file = sparse_file(dir.path(), "file", 100, &[(0, pattern(4, 100))]);
+        // Control: a `.taken` name outside the disk directory is an ordinary file.
+        let control = archive_with_entry_named(&file, "snapshot/notes.taken");
+        let (_, entries) = read_all(&control).unwrap();
+        assert_eq!(entries[0].0.name, EntryName::Snapshot("notes.taken".into()));
+
+        for name in [
+            "snapshot/disk/disk.raw.taken",
+            "snapshot/disk/disk.raw.taken/below",
+            "snapshot/disk/disk-dir-0.raw.taken",
+        ] {
+            let error = rejection(&archive_with_entry_named(&file, name));
+            assert!(error.contains("taken marker"), "{name:?}: {error}");
+        }
     }
 
     #[test]
@@ -3305,7 +3395,7 @@ mod tests {
         );
 
         writer = ArchiveWriter::new(Vec::new(), &manifest(1)).unwrap();
-        writer.append_external(&file).unwrap();
+        writer.append_external(&file, None).unwrap();
         let error = writer
             .append_snapshot_file(Path::new("late"), &file)
             .unwrap_err()
@@ -3316,8 +3406,8 @@ mod tests {
         assert!(error.contains("an earlier write"), "{error}");
 
         writer = ArchiveWriter::new(Vec::new(), &manifest(1)).unwrap();
-        writer.append_external(&file).unwrap();
-        let error = writer.append_external(&file).unwrap_err().to_string();
+        writer.append_external(&file, None).unwrap();
+        let error = writer.append_external(&file, None).unwrap_err().to_string();
         assert!(error.contains("one more was appended"), "{error}");
 
         writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
@@ -3529,7 +3619,7 @@ mod tests {
             for (name, file) in &files {
                 match name.strip_prefix(SNAPSHOT_PREFIX) {
                     Some(path) => writer.append_snapshot_file(Path::new(path), file).unwrap(),
-                    None => writer.append_external(file).unwrap(),
+                    None => writer.append_external(file, None).unwrap(),
                 };
             }
             writer.finish().unwrap().sync_all().unwrap();
@@ -3751,7 +3841,7 @@ mod tests {
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
         for n in 0..files {
             writer
-                .append_sparse(format!("snapshot/file-{n}"), empty, ZeroPages::Data, None)
+                .append_sparse(format!("snapshot/file-{n}"), empty, None, None)
                 .unwrap();
         }
         writer.finish().unwrap()
@@ -3768,7 +3858,10 @@ mod tests {
                 .unwrap();
         }
         let sent = writer.out.len();
-        let error = writer.append_external(&empty).unwrap_err().to_string();
+        let error = writer
+            .append_external(&empty, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("at most 1024 files"), "{error}");
         assert_eq!(writer.out.len(), sent, "nothing of the file was sent");
 
@@ -3856,7 +3949,7 @@ mod tests {
         let mut shown = Vec::new();
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(1)).unwrap();
         writer
-            .append_external_with(&file, |offset, bytes| {
+            .append_external_with(&file, None, |offset, bytes| {
                 shown.push((offset, bytes.len()));
                 written.piece(offset, bytes)
             })
@@ -3895,7 +3988,7 @@ mod tests {
 
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(1)).unwrap();
         let error = writer
-            .append_external_with(&file, |_, _| bail!("the caller refused the piece"))
+            .append_external_with(&file, None, |_, _| bail!("the caller refused the piece"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("the caller refused the piece"), "{error}");

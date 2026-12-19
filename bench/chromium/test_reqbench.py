@@ -10781,7 +10781,7 @@ class FcvmPaths(unittest.TestCase):
 
 
 class StateLayoutReaders(unittest.TestCase):
-    """The harness reads fcvm state layout 3 (vms/<bucket>/, pids/<bucket>/)."""
+    """The harness reads fcvm state layout STATE_LAYOUT (vms/<bucket>/, pids/<bucket>/)."""
 
     VM = "vm-0123456789abcdef0123456789abcdef"
 
@@ -10789,6 +10789,16 @@ class StateLayoutReaders(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         return state_fixture.make_store(os.path.join(tmp.name, "state"))
+
+    def test_the_harness_reads_the_layout_fcvm_writes(self):
+        # fcvm marked its stores 4 on 2026-12-13 and the harness kept refusing anything but 3,
+        # so every fcvm render of pages mode failed at its first state read (#2760).
+        import re
+        with open(os.path.join(HERE, "..", "..", "src", "state", "manager.rs")) as handle:
+            marked = re.findall(r'^const LAYOUT: &str = "([^"]+)";$', handle.read(), re.M)
+        self.assertEqual(marked, [reqbench.STATE_LAYOUT])
+        with open(os.path.join(HERE, "reqbench.sh")) as handle:
+            self.assertIn(f'2>/dev/null)" != {reqbench.STATE_LAYOUT} ]', handle.read())
 
     def test_bucket_examples_from_the_contract(self):
         self.assertEqual(reqbench.bucket_of(self.VM), "ae")
@@ -10951,7 +10961,7 @@ class StateLayoutReaders(unittest.TestCase):
         self.assertEqual(reqbench.serve_uffd_mode(d, me, "snap"), "minor")
 
 class AssertVmArtifactsAbsent(unittest.TestCase):
-    """reqbench.sh's leak check must look where layout 3 keeps a VM's files."""
+    """reqbench.sh's leak check must look where layout STATE_LAYOUT keeps a VM's files."""
 
     VM = "vm-0123456789abcdef0123456789abcdef"
 

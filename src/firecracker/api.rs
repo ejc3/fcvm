@@ -23,7 +23,7 @@ pub struct FirecrackerClient {
 /// Default timeout for Firecracker API requests.
 /// Firecracker API calls are local Unix socket RPCs and should complete quickly.
 /// 30s is generous — if an API call takes this long, Firecracker is stuck.
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl FirecrackerClient {
     pub fn new(socket_path: PathBuf) -> Result<Self> {
@@ -506,7 +506,13 @@ pub struct MmdsConfig {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SnapshotCreate {
     pub snapshot_path: String,
-    pub mem_file_path: String,
+    /// The memory file. This or `mem_map_path` is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_file_path: Option<String>,
+    /// Save the VM's state alone, and write to this new file where guest memory is in the VMM
+    /// (`crate::storage::guest_memory`). Only a build whose version says `mem-map` takes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_map_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_type: Option<String>, // "Full" or "Diff"
     /// A file of the guest's memory that holds every page the VMM does not have, for a Full

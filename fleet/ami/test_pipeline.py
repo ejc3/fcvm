@@ -825,6 +825,15 @@ class PipelineTests(unittest.TestCase):
         self.assertGreaterEqual(int(re.search(r"pub const NEIGH_PER_VM: u64 = (\d+);", agent).group(1)), 20)
         self.assertGreaterEqual(int(re.search(r"pub const NEIGH_PER_VM_V4: u64 = (\d+);", agent).group(1)), 3)
 
+    def test_host_image_forwards_ipv4_for_the_bridged_starts_vms(self):
+        # The Starts demo's base VM is bridged when the agent is root, and fcvm refuses bridged
+        # networking on a host with net.ipv4.ip_forward off (require_ip_forwarding,
+        # src/network/portmap.rs). podman turns it on with its first bridge container, so without
+        # the image's own setting the demo waited for a Windows sandbox (#2780).
+        source = (HERE / "host/build.sh").read_text()
+        conf = re.search(r"cat > /etc/sysctl\.d/99-fcvm\.conf <<'X'\n(.*?)\nX\n", source, re.S).group(1)
+        self.assertIn("net.ipv4.ip_forward=1", conf.splitlines())
+
     def test_the_agent_starts_after_the_sysctls_are_applied(self):
         # The agent reads the neighbour limits when it starts. /etc/sysctl.d is applied by
         # systemd-sysctl before sysinit.target, and a unit with systemd's default dependencies
@@ -2591,8 +2600,11 @@ class RendersRecipeTests(unittest.TestCase):
                      "MAX_FCVM=$RENDERS_CHECK_MAX_FCVM", "MAX_ENGINES=$RENDERS_CHECK_MAX_ENGINES"):
             self.assertIn(word, line)
         self.assertLess(check, build.index('python3 "$HERE/host-check.py" host'))
-        # the build's run asserts its own cases and that none failed, rather than printing them
-        names = json.dumps(list(guest.AGENT_RUNNING_CASES), separators=(",", ":"))
+        # the build's run asserts its own cases and that none failed, rather than printing them;
+        # it serves the frame socket (renders_bench.sh's default), so its cases are the check's
+        # with the frame socket's (#2760)
+        self.assertNotIn("FRAMES=", line)
+        names = json.dumps(list(guest.AGENT_CHECK_RUNNING_CASES), separators=(",", ":"))
         assertion = "jq -e '[.rows[].case] == " + names + " and .failed == []' /mnt/fcvm-btrfs/renders/build-check.agent-check.json"
         self.assertIn(assertion, build)
         self.assertLess(check, build.index(assertion))
@@ -3232,13 +3244,33 @@ class RendersVerdictTests(unittest.TestCase):
         self.assertEqual(result["renders_agent_failure_count"], 1)
         self.assertEqual(result["renders_agent_failures"], [guest.RENDERS_UNREADABLE])
 
+    def ran_running_cases(self, frames):
+        """The names of the cases the check's running case runs, read by running it with every
+        case's body skipped: the frame socket's cases with --frames, as renders_bench.sh gives it."""
+        spec = importlib.util.spec_from_file_location("rac_running", HERE.parents[1] / "bench/chromium/renders_agent_check.py")
+        rac = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rac)
+        argv = ["--unit", "u", "--status", "s", "--teardown", "t", "--run-dir", "r", "--pages", "1", "--cases", "running"]
+        argv += ["--frames", guest.AGENT_CHECK_FRAMES] if frames else []
+        check = rac.Check(rac.parse([*argv, "--", "x"]))
+        names = []
+        with patch.object(rac.census_of, "census", return_value={}), \
+                patch.object(check, "start", return_value=(SimpleNamespace(), {})), \
+                patch.object(check, "stop_agent", lambda agent: None), \
+                patch.object(check, "run_case", lambda name, body: names.append(name) or {"case": name, "ok": True}):
+            check.running_cases()
+        return names
+
     def test_every_case_is_the_checks_own_list(self):
-        source = (HERE.parents[1] / "bench/chromium/renders_agent_check.py").read_text()
-        running = re.findall(r'self\.run_case\("([a-z]+)"', source)
+        # read by running the check, not by a pattern over its source: `[a-z]+` missed
+        # frames-serving, and the image expected one case fewer than the check ran (#2760)
+        running = self.ran_running_cases(frames=True)
         names = self.all_cases()
         self.assertEqual(names[:len(running)], running)
-        # the frames case runs because renders_bench.sh serves the frame socket by default
-        self.assertEqual(running, ["hello", "renders", "overlay", "frames", "stop"])
+        self.assertEqual(tuple(running), guest.AGENT_CHECK_RUNNING_CASES)
+        self.assertEqual(tuple(self.ran_running_cases(frames=False)), guest.AGENT_RUNNING_CASES)
+        # the frame socket's cases run because renders_bench.sh serves the frame socket by default
+        self.assertIn("frames", running)
         self.assertIn('${FRAMES-' + guest.AGENT_CHECK_FRAMES + '}', (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text())
         self.assertIn("kill:running:TERM", names)
         self.assertIn("stop:engines-starting", names)

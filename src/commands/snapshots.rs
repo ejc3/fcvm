@@ -389,12 +389,16 @@ struct PruneCandidate {
 /// creator holds `<key>.lock`, not their own lock, so a delete of one runs under the
 /// creator. A staging directory's config names the snapshot it belongs to, not the
 /// directory, so a directory is a snapshot only when its config names it.
+///
+/// A snapshot that is an overlay runs only while the one it is on is there, so prune keeps that
+/// one with it. It deletes the overlays first: then it may delete what they were on.
 async fn prune_candidates(
     manager: &SnapshotManager,
     prune_all: bool,
     image: Option<&str>,
 ) -> Result<Vec<PruneCandidate>> {
     let mut candidates = Vec::new();
+    let mut needed = Vec::new();
     for name in manager.list_snapshots().await? {
         if let Ok((config, generation)) = manager.load_snapshot_with_generation(&name).await {
             if config.name != name {
@@ -406,9 +410,13 @@ async fn prune_candidates(
                     config,
                     generation,
                 });
+            } else {
+                needed.extend(config.overlay_of.map(|base| base.generation));
             }
         }
     }
+    candidates.retain(|it| !needed.contains(&it.config.generation_id));
+    candidates.sort_by_key(|it| it.config.overlay_of.is_none());
     Ok(candidates)
 }
 
@@ -435,11 +443,7 @@ async fn prune_delete(manager: &SnapshotManager, candidates: Vec<PruneCandidate>
     for candidate in candidates {
         let name = candidate.name;
         match manager
-            .delete_snapshot_if_generation_compacting(
-                &name,
-                &candidate.generation,
-                Some(&mut compaction),
-            )
+            .prune_snapshot(&name, &candidate.generation, &mut compaction)
             .await
         {
             Ok(true) => {
@@ -448,7 +452,10 @@ async fn prune_delete(manager: &SnapshotManager, candidates: Vec<PruneCandidate>
             }
             Ok(false) => {
                 outcome.retained += 1;
-                info!("Kept {}: it changed after prune selected it", name);
+                info!(
+                    "Kept {}: it changed after prune selected it, or an overlay was made on it",
+                    name
+                );
             }
             Err(e) => {
                 outcome.failed += 1;
@@ -657,6 +664,33 @@ mod tests {
         assert!(!root.path().join("tag.old").exists());
     }
 
+    /// A named snapshot survives a prune, so the cached one that it is an overlay on does too,
+    /// also when the overlay was made after prune selected that one.
+    #[tokio::test]
+    async fn prune_keeps_a_snapshot_that_another_one_is_an_overlay_on() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(root.path().to_path_buf());
+        let base = cache_snapshot("base", "vm-base");
+        write_config(root.path(), "base", &base);
+        let before = prune_candidates(&manager, false, None).await.unwrap();
+        assert_eq!(before.len(), 1);
+        let mut overlay = cache_snapshot("overlay", "vm-overlay");
+        overlay.snapshot_type = SnapshotType::User;
+        overlay.overlay_of = Some(crate::storage::snapshot::OverlayOf {
+            generation: base.generation_id,
+            files: Default::default(),
+        });
+        write_config(root.path(), "overlay", &overlay);
+
+        let selected = prune_candidates(&manager, false, None).await.unwrap();
+        assert!(selected.is_empty(), "the overlay would never run again");
+        let outcome = prune_delete(&manager, before).await;
+        assert_eq!((outcome.retained, outcome.deleted), (1, 0));
+        let all = prune_candidates(&manager, true, None).await.unwrap();
+        let outcome = prune_delete(&manager, all).await;
+        assert_eq!((outcome.retained, outcome.deleted), (0, 2));
+    }
+
     /// Prune decides from an unlocked read and deletes later, under the
     /// generation lock. A create that installs a new generation of the same key
     /// in between holds that lock until its rename, so the delete runs after
@@ -705,6 +739,32 @@ mod tests {
         let outcome = prune_delete(&manager, candidates).await;
         assert_eq!((outcome.deleted, outcome.failed), (1, 0));
         assert!(!root.path().join("old").exists());
+    }
+
+    /// A restore refuses a snapshot whose extra disk has a disk's taken-marker name, before a
+    /// clone that takes the root disk while it arrives writes that marker over it (#2725).
+    /// Listing and deleting still load it.
+    #[tokio::test]
+    async fn a_restore_refuses_an_extra_disk_named_as_a_taken_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(root.path().to_path_buf());
+        let mut snapshot = cache_snapshot("taken", "vm-taken");
+        snapshot.metadata.extra_disks = vec![serde_json::from_value(serde_json::json!({
+            "filename": "disk.raw.taken", "mount_path": "/small", "read_only": true,
+            "drive_id": "disk0",
+        }))
+        .unwrap()];
+        manager.save_snapshot(snapshot).await.unwrap();
+
+        let refusal = manager
+            .load_snapshot_for_restore("taken")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("is named disk.raw.taken"),
+            "{refusal:#}"
+        );
+        manager.load_snapshot("taken").await.unwrap();
     }
 
     /// A snapshot taken of a clone copies the versions from the clone's state, so the state must

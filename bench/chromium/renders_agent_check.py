@@ -115,6 +115,69 @@ def rendered(report, sides):
     return all(got.get(side, {}).get("done", 0) > 0 for side in sides)
 
 
+def report_summary(report):
+    """What a renders report says of each side's renders, for a failure's message."""
+    if not report:
+        return "no renders report"
+    sides = report.get("sides") or {}
+    parts = [f"{side} done {got.get('done')} failed {got.get('failed')}" for side, got in sorted(sides.items())]
+    if report.get("withheld"):
+        parts.append(f"withheld: {report['withheld']}")
+    return "last report: " + (", ".join(parts) or "no sides")
+
+
+def tail(path, lines):
+    """The last `lines` lines of `path`, or a line saying why there are none."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 256 * 1024))
+            text = handle.read().decode(errors="replace")
+    except OSError as error:
+        return [f"({path}: {error.strerror})"]
+    return text.splitlines()[-lines:]
+
+
+def failed_renders(records, most=8):
+    """The last `most` failed rows of the module's renders.jsonl, one line each."""
+    rows = []
+    for line in tail(records, 2000):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("ok") is False:
+            log = (row.get("detail") or {}).get("log") if isinstance(row.get("detail"), dict) else None
+            rows.append(f"{row.get('side')} {row.get('page')} stage={row.get('stage')} "
+                        f"error={row.get('error')!r}" + (f" log={log}" if log else ""))
+    return rows[-most:]
+
+
+def diagnostics(opts, lines=40):
+    """What the agent and the module left that says why a case failed: the agent's log, the
+    module's failed renders and its workers' and processes' logs, each cut to its tail. Printed
+    when a case fails, so a host's build log carries the cause (#2760)."""
+    out_dir = os.path.dirname(opts.teardown)
+    logs = os.path.join(out_dir, "logs")
+    text = []
+    if opts.log:
+        text += [f"== the agent's log ({opts.log}), last {lines} lines", *tail(opts.log, lines)]
+    records = os.path.join(out_dir, "renders.jsonl")
+    text += [f"== the module's last failed renders ({records})", *(failed_renders(records) or ["(none)"])]
+    try:
+        names = sorted(os.listdir(logs))
+    except OSError as error:
+        names = []
+        text.append(f"== ({logs}: {error.strerror})")
+    workers = [n for n in names if n.startswith("worker-") and n.endswith(".log")]
+    # one worker of each side is enough to show a fault every render shares
+    shown = [next((n for n in workers if n.startswith(f"worker-{side}-")), None) for side in ("fcvm", "kitesurf")]
+    for name in [*(n for n in shown if n), *(n for n in ("serve.log", "frames.log") if n in names)]:
+        text += [f"== {os.path.join(logs, name)}, last 15 lines", *tail(os.path.join(logs, name), 15)]
+    return "\n".join(text)
+
+
 def hello_problems(hello, pages):
     """What is wrong with the agent's hello for a module of `pages` pages."""
     if hello.get("type") != "hello":
@@ -354,6 +417,13 @@ def render_rate(ws, seconds):
     return count / seconds
 
 
+# The `want` the frames case sends: one render a tile a minute at most, so the rate after it is
+# under half the rate before at any rate a module that renders reaches. A want of 5 s capped the
+# rate at 28 tiles / 5 s = 5.6 a second, which a host rendering 3.2 a second never reached, and
+# its rate then did not halve (#2760).
+WANT_PER_TILE_MS = 60_000
+
+
 def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
     """The frame socket on the host, as a viewer sees it (the `frames` case)."""
     problems = []
@@ -365,11 +435,14 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
             return {"ok": False, "problems": problems}
         want_size = tuple(int(x) for x in viewport.split("x"))
         tiles = {(s, p["id"]) for s in sides for p in hello["pages"]}
-        shown, tried = {}, {}
+        shown, tried, failed = {}, {}, {}
         until = time.monotonic() + timeout
         while set(shown) != tiles and time.monotonic() < until:
             msg = ws.recv(max(0.1, until - time.monotonic()))
-            if not msg or msg.get("type") != "render" or not msg.get("ok"):
+            if not msg or msg.get("type") != "render":
+                continue
+            if not msg.get("ok"):
+                failed.setdefault(msg.get("side"), msg.get("error"))
                 continue
             tile = (msg["side"], msg["page"])
             if tile not in tiles or tile in shown:
@@ -386,11 +459,12 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
         missing = sorted(tiles - set(shown))
         if missing:
             problems.append(f"no image for {len(missing)} tiles, first {missing[0]}")
+            problems += [f"a failed render on {side}: {error!r}" for side, error in sorted(failed.items(), key=str)]
         wrong = sorted(f"{t}: {size}" for t, size in shown.items() if size != want_size)
         if wrong:
             problems.append(f"images not of {viewport}: {wrong[:3]}")
         before = render_rate(ws, window_s)
-        ws.send({"type": "want", "per_tile_ms": 5000})
+        ws.send({"type": "want", "per_tile_ms": WANT_PER_TILE_MS})
         ws.recv(1.0)
         after = render_rate(ws, window_s)
         if not (before > 0 and after < before / 2):
@@ -1045,6 +1119,9 @@ class Agent:
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=log, text=True, bufsize=1)
         self.lines = queue.Queue()
+        # The newest renders report read, for a wait that times out to say what the module
+        # last reported (report_summary).
+        self.last_report = None
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -1053,7 +1130,10 @@ class Agent:
             line = line.strip()
             if line:
                 try:
-                    self.lines.put(json.loads(line))
+                    msg = json.loads(line)
+                    if isinstance(msg, dict) and is_report(msg):
+                        self.last_report = msg
+                    self.lines.put(msg)
                 except ValueError:
                     self.lines.put({"type": "unparsed", "line": line})
         self.lines.put(None)
@@ -1068,7 +1148,7 @@ class Agent:
         while True:
             left = until - time.monotonic()
             if left <= 0:
-                raise TimeoutError(f"{what}: nothing within {timeout} s")
+                raise TimeoutError(f"{what}: nothing within {timeout} s; {report_summary(self.last_report)}")
             try:
                 msg = self.lines.get(timeout=left)
             except queue.Empty:
@@ -1450,6 +1530,8 @@ def main(argv=None):
     failed = [r["case"] for r in rows if not r.get("ok")] or (["no case ran"] if not rows else [])
     verdict = {"cases": len(rows), "failed": failed}
     print(json.dumps(verdict), flush=True)
+    if failed:
+        print(diagnostics(opts), file=sys.stderr, flush=True)
     if opts.out:
         with open(opts.out, "w") as handle:
             json.dump({"rows": rows, **verdict}, handle, indent=1)

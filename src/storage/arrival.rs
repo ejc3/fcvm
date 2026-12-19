@@ -10,6 +10,7 @@
 //! What fcvm does with the file until then:
 //!
 //! - a clone takes the file and its table (a copy would lack what arrives later);
+//! - an overlay is written only into pieces that are present ([`Pieces::wait_for`]);
 //! - nothing reads it whole, to hash or to sync it;
 //! - a VM on it is not snapshotted, its snapshot is not exported, and no VM boots on it without
 //!   a memory image ([`ensure_whole`]);
@@ -21,9 +22,13 @@
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{
+    AtomicU32,
+    Ordering::{AcqRel, Acquire},
+};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use nix::fcntl::{posix_fadvise, PosixFadviseAdvice};
 use tracing::{info, warn};
 
@@ -31,6 +36,11 @@ use tracing::{info, warn};
 pub const PRESENT: u32 = 1;
 /// The state of a piece that will not arrive.
 const FAILED: u32 = 2;
+/// The state of a piece that is missing and that somebody waits for.
+pub const WANTED: u32 = 3;
+/// How long a reader waits for the next piece, as Firecracker does, and how often it looks.
+const PIECE_TIMEOUT: Duration = Duration::from_secs(60);
+const PIECE_LOOK_EVERY: Duration = Duration::from_millis(5);
 
 /// The table of the file at `path`, whether it has one or not.
 pub fn table_of(path: &Path) -> PathBuf {
@@ -87,13 +97,107 @@ fn is_whole_with(path: &Path, is_incomplete: impl Fn(&Path) -> Result<bool>) -> 
     Ok(before.is_some() && !is_incomplete(path)? && inode() == before)
 }
 
+/// The table of a disk that may still be arriving, for a process that changes the disk itself.
+pub struct Pieces {
+    words: memmap2::MmapRaw,
+    timeout: Duration,
+}
+
+impl Pieces {
+    /// `None` for a file without a table, which is whole.
+    pub fn of(path: &Path) -> Result<Option<Self>> {
+        let table = table_of(path);
+        if std::fs::symlink_metadata(&table).is_err() {
+            return Ok(None);
+        }
+        let context = || format!("opening the table {}", table.display());
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(&table)
+            .with_context(context)?;
+        let words = memmap2::MmapRaw::map_raw(&file).with_context(context)?;
+        ensure!(words.len() >= 8, "the table {} is short", table.display());
+        let pieces = Self {
+            words,
+            timeout: PIECE_TIMEOUT,
+        };
+        ensure!(
+            pieces.word(0).load(Acquire) > 0,
+            "the table {} has no piece size",
+            table.display()
+        );
+        Ok(Some(pieces))
+    }
+
+    fn word(&self, index: usize) -> &AtomicU32 {
+        assert!(4 * (index + 1) <= self.words.len());
+        // SAFETY: the word is in the mapping (above), which starts at a page, so it is aligned.
+        // The process that fills the disk and this one access it as an atomic word alone.
+        unsafe { AtomicU32::from_ptr(self.words.as_mut_ptr().cast::<u32>().add(index)) }
+    }
+
+    /// Ask for the pieces that hold the bytes of `runs`, an offset and a length each, and wait
+    /// until all of them are present. Nobody writes a present piece again, so the caller may.
+    pub fn wait_for(&self, runs: impl Iterator<Item = (u64, u64)>) -> Result<()> {
+        let size = u64::from(self.word(0).load(Acquire));
+        let mut pieces: Vec<u64> = runs
+            .flat_map(|(at, len)| at / size..(at + len).div_ceil(size))
+            .collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        if let Some(last) = pieces.last() {
+            ensure!(
+                last + 1 < self.words.len() as u64 / 4,
+                "the table has no piece {last}"
+            );
+        }
+        let state = |piece: u64| self.word(piece as usize + 1);
+        for piece in &pieces {
+            // Another state than 0 stays: the piece may have come meanwhile.
+            let _ = state(*piece).compare_exchange(0, WANTED, AcqRel, Acquire);
+        }
+        let mut last = Instant::now();
+        loop {
+            let before = pieces.len();
+            if let Some(piece) = pieces.iter().find(|it| state(**it).load(Acquire) == FAILED) {
+                bail!("piece {piece} of the disk did not arrive");
+            }
+            pieces.retain(|piece| state(*piece).load(Acquire) != PRESENT);
+            let Some(piece) = pieces.first() else {
+                return Ok(());
+            };
+            if pieces.len() < before {
+                last = Instant::now();
+            }
+            ensure!(
+                last.elapsed() < self.timeout,
+                "{} pieces of the disk are missing, piece {piece} among them, and none of them \
+                 came in {} s",
+                pieces.len(),
+                self.timeout.as_secs()
+            );
+            std::thread::sleep(PIECE_LOOK_EVERY);
+        }
+    }
+}
+
 /// Refuse to `act` on the disk at `path` while it lacks pieces: whoever copies it, reads it as a
 /// whole or gives it to a VMM that was not asked whether it waits gets zeros for them.
 pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
     if is_whole(path)? {
         return Ok(());
     }
-    std::fs::metadata(path).with_context(|| format!("looking for the disk {}", path.display()))?;
+    if let Err(error) = std::fs::metadata(path) {
+        // A clone took the disk while it was still arriving, and left its marker (#2775).
+        let marker = super::disk::taken_marker_of(path);
+        if error.kind() == std::io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(&marker).is_ok()
+        {
+            anyhow::bail!(super::disk::taken_disk_refusal(path, &marker, act));
+        }
+        return Err(error).with_context(|| format!("looking for the disk {}", path.display()));
+    }
     if std::fs::symlink_metadata(recording_mark_of(path)).is_ok() {
         anyhow::bail!(
             "the reads of the disk {} are being recorded (--record-disk-reads), so it counts as \
@@ -386,6 +490,47 @@ mod tests {
             assert_eq!(is_incomplete(&disk).unwrap(), incomplete, "{states:?}");
             assert_eq!(ensure_whole(&disk, "copy it").is_err(), incomplete);
         }
+    }
+
+    /// Whoever writes to a disk that still arrives waits for the pieces it writes into, and asks
+    /// for those alone.
+    #[test]
+    fn a_writer_waits_for_its_own_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.raw");
+        std::fs::write(&disk, "disk").unwrap();
+        assert!(Pieces::of(&disk).unwrap().is_none(), "it is whole");
+        const SIZE: u32 = 4096;
+        let states = [PRESENT, 0, 0, 0, 0];
+        let words: Vec<u32> = std::iter::once(SIZE).chain(states).collect();
+        let words: Vec<u8> = words.into_iter().flat_map(u32::to_ne_bytes).collect();
+        std::fs::write(table_of(&disk), words).unwrap();
+        let mut pieces = Pieces::of(&disk).unwrap().unwrap();
+        let size = u64::from(SIZE);
+        let of = |piece: usize| pieces.word(piece + 1);
+        let fill = |pieces: &[usize], with: u32| {
+            for piece in pieces {
+                while of(*piece).load(Acquire) != WANTED {
+                    std::thread::sleep(PIECE_LOOK_EVERY);
+                }
+                of(*piece).store(with, std::sync::atomic::Ordering::Release);
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| fill(&[1, 3], PRESENT));
+            let runs = [(0, size), (2 * size - 1, 1), (3 * size, 10)];
+            pieces.wait_for(runs.into_iter()).unwrap();
+        });
+        assert_eq!(of(2).load(Acquire), 0, "nobody asked for piece 2");
+        std::thread::scope(|scope| {
+            scope.spawn(|| fill(&[2], FAILED));
+            let refused = pieces.wait_for([(2 * size, size)].into_iter()).unwrap_err();
+            assert!(refused.to_string().contains("piece 2"), "{refused}");
+        });
+        pieces.wait_for([(5 * size, 1)].into_iter()).unwrap_err();
+        pieces.timeout = Duration::from_millis(50);
+        let refused = pieces.wait_for([(4 * size, 1)].into_iter()).unwrap_err();
+        assert!(refused.to_string().contains("piece 4"), "{refused}");
     }
 
     /// The process that fills a disk may keep the table in memory, with a link to it beside the
