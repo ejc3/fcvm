@@ -108,9 +108,13 @@ def renders_conf(root):
 LEASE_MINUTES = 360
 
 # botocore's classes for a request that did not complete: ConnectionError (its connection and
-# endpoint errors) and HTTPClientError (timeouts and the like). Matched by name along the class
-# chain so that botocore is not imported (the tests run without it); OSError covers the sockets.
-TRANSPORT_ERROR_NAMES = frozenset({"ConnectionError", "HTTPClientError"})
+# endpoint errors), HTTPClientError (timeouts, a closed connection), IncompleteReadError (a body cut
+# short under urllib3 1.x) and CredentialRetrievalError (a refresh of the instance's role
+# credentials that failed). Matched by name along the class chain so that botocore is not imported
+# (the tests run without it); OSError covers the sockets. NoCredentialsError is configuration,
+# not transport, and is not asked again.
+TRANSPORT_ERROR_NAMES = frozenset({"ConnectionError", "HTTPClientError", "IncompleteReadError",
+                                   "CredentialRetrievalError"})
 
 
 def is_transport_error(error):
@@ -262,9 +266,9 @@ class Pipeline:
             require(action == "command_status" and slot and re.fullmatch(r"[0-9a-f-]{36}", command_id),
                     "invalid broker command receipt")
             request["command_id"] = command_id
-        retry_until = self.clock() + 60
-        if self.deadline:
-            retry_until = min(retry_until, self.deadline)
+        # The 60 s retry window starts at the first failure, not at the first send: a read
+        # that times out after the client's 60 s read_timeout is still asked again.
+        retry_until = None
         with self.call_lock:
             while True:
                 require(action in {"cleanup", "status"} or not self.cancelled.is_set(),
@@ -289,6 +293,10 @@ class Pipeline:
                     # is never asked again.
                     lost = (action in {"status", "command_status"} and code is None
                             and is_transport_error(error))
+                    if retry_until is None:
+                        retry_until = self.clock() + 60
+                        if self.deadline:
+                            retry_until = min(retry_until, self.deadline)
                     if not (code == "TooManyRequestsException" or lost) or self.clock() >= retry_until:
                         raise
                     self.sleep(min(0.5, retry_until - self.clock()))

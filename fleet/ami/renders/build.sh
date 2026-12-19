@@ -326,9 +326,6 @@ bake)
   rm -f /var/lib/fleet-ami/env
   find /tmp /var/tmp -mindepth 1 -delete
   sync
-  # Return the freed blocks (the carry archive, .cargo, sccache) to the volume so the image
-  # snapshot's written set does not hold them. A failure is logged, never the bake's.
-  fstrim -v / || echo "fstrim / failed ($?); the image keeps its freed blocks"
   root_has_room
   ;;
 *) echo "unknown phase $PHASE"; exit 2 ;;

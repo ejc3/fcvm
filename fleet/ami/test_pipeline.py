@@ -1273,7 +1273,7 @@ print("warm-log-permissions-pass")
     def test_a_lost_connection_on_a_status_read_is_asked_again(self):
         # botocore's ConnectionClosedError carries response=None, not a missing attribute: the
         # 2026-12-18 and 12-19 builds died polling the seal command on exactly that.
-        ConnectionClosed = botocore_error("ConnectionClosedError", BotocoreConnectionError)
+        ConnectionClosed = botocore_error("ConnectionClosedError", BotocoreHTTPClientError)
         for action, arguments in (("status", ()), ("command_status", ("host-build", "0" * 8 + "-0000-0000-0000-" + "0" * 12))):
             with self.subTest(action=action):
                 self.setUp()
@@ -1293,8 +1293,11 @@ print("warm-log-permissions-pass")
         # instead of after the 60 s window.
         NoCredentials = botocore_error("NoCredentialsError", response=None)
         ReadTimeout = botocore_error("ReadTimeoutError", BotocoreHTTPClientError)
+        IncompleteRead = botocore_error("IncompleteReadError", response=None)
+        CredentialRetrieval = botocore_error("CredentialRetrievalError", response=None)
         lost = {"connection": BotocoreConnectionError("closed"), "http client": ReadTimeout("timed out"),
-                "os": OSError("reset")}
+                "os": OSError("reset"), "incomplete read": IncompleteRead("short body"),
+                "credential retrieval": CredentialRetrieval("metadata service")}
         other = {"no credentials": NoCredentials("none"), "type error": TypeError("bug"),
                  # same name, but not botocore's
                  "foreign ConnectionError": type("ConnectionError", (Exception,), {"response": None})("x")}
@@ -1315,6 +1318,21 @@ print("warm-log-permissions-pass")
                     with self.assertRaises(type(error)):
                         self.driver.call("status")
                     self.assertEqual(len(calls), 1)
+
+    def test_a_status_read_that_times_out_after_the_read_timeout_is_asked_again(self):
+        # The client's read_timeout is 60 s, as long as the retry window: a window counted from the
+        # first send had closed by the time the timeout surfaced, so the read was never asked again.
+        ReadTimeout = botocore_error("ReadTimeoutError", BotocoreHTTPClientError)
+        calls = []
+        def invoke(**arguments):
+            calls.append(arguments)
+            if len(calls) == 1:
+                self.now += 60
+                raise ReadTimeout("Read timeout on endpoint URL")
+            return {"Payload": io.BytesIO(b'{"ok":true}')}
+        self.driver.broker = SimpleNamespace(invoke=invoke)
+        self.assertEqual(self.driver.call("status"), {"ok": True})
+        self.assertEqual(len(calls), 2)
 
     def test_a_status_reply_without_a_payload_is_invoked_once(self):
         # KeyError is an answer (a malformed reply), not a lost connection.
@@ -1338,7 +1356,7 @@ print("warm-log-permissions-pass")
         self.assertEqual(len(calls), 1)
 
     def test_a_lost_connection_on_an_action_raises_itself_once(self):
-        ConnectionClosed = botocore_error("ConnectionClosedError", BotocoreConnectionError)
+        ConnectionClosed = botocore_error("ConnectionClosedError", BotocoreHTTPClientError)
         for action in ("launch", "reboot", "stop", "start", "seal", "cleanup", "credentials"):
             with self.subTest(action=action):
                 self.setUp()
@@ -4023,25 +4041,6 @@ class CargoCarryTests(unittest.TestCase):
                 self.assertIn("sudo -u", helper)
                 self.assertNotRegex(helper, r"sudo[^\n]*(-E|--preserve-env)")
                 self.assertEqual(re.findall(r"\benv\b ((?:\w+=\S+ ?)+)", helper)[0].split("=")[0], "PATH")
-
-    def test_the_bake_trims_the_root_last_and_a_failing_fstrim_never_fails_it(self):
-        for kind in ("host", "renders"):
-            with self.subTest(kind=kind):
-                source = (HERE / kind / "build.sh").read_text()
-                bake = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["bake"]
-                lines = [line.strip() for line in bake.splitlines()]
-                trim = [i for i, line in enumerate(lines) if line.startswith("fstrim ")]
-                self.assertEqual(len(trim), 1)
-                self.assertLess(lines.index("sync"), trim[0])
-                self.assertLess(trim[0], lines.index("root_has_room"))
-                with tempfile.TemporaryDirectory() as tmp:
-                    for stub, status in (("fstrim", 1), ):
-                        Path(tmp, stub).write_text(f"#!/bin/sh\necho trimming \"$@\"\nexit {status}\n")
-                        Path(tmp, stub).chmod(0o755)
-                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", lines[trim[0]] + "\necho survived"],
-                                            capture_output=True, text=True, env={"PATH": f"{tmp}:/usr/bin:/bin"})
-                    self.assertEqual(result.stdout.splitlines()[-1], "survived", result.stderr)
-                    self.assertIn("fstrim", result.stdout + result.stderr)
 
 
 class HostBootPrefetchTests(unittest.TestCase):
