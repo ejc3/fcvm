@@ -1225,12 +1225,18 @@ class PagesProbeTests(unittest.TestCase):
         self.assertEqual((p.seen["page"], p.seen["side"]), (1, "kitesurf"), p.line())
 
     def test_a_socket_failure_after_a_404_names_no_tile(self):
-        # The 404 is not a failure of that tile: a later, unrelated failure must not name it.
+        # A 404, a flat picture or a good one is not a failure of that tile: a later, unrelated
+        # failure must not name it.
+        for answer in ((404, b""), (200, self.blank), (200, self.picture)):
+            with self.subTest(status=answer[0], flat=answer[1] == self.blank):
+                self.assert_a_later_failure_names_no_tile(answer)
+
+    def assert_a_later_failure_names_no_tile(self, answer):
         now = time.time() * 1000
         messages = [{"type": "hello", "at": now, "pages": [{"id": p} for p in self.PAGES],
                      "shot": "/shot/{side}/{page}/{sha256}.jpg"},
                     {"type": "render", "ok": True, "side": "kitesurf", "page": self.PAGES[1],
-                     "at": now, "sha256": "a" * 64}]
+                     "at": now, "sha256": hashlib.sha256(answer[1]).hexdigest()}]
 
         class Connection:
             def send(self, message):
@@ -1244,7 +1250,7 @@ class PagesProbeTests(unittest.TestCase):
 
         def fetch(path):
             messages.append(b"not json")
-            return 404, b""
+            return answer
 
         p = smoke.Probe("pages", "renders", "v4")
         with self.assertRaisesRegex(AssertionError, "not JSON"):
