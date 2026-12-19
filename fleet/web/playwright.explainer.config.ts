@@ -25,6 +25,7 @@ export default defineConfig({
       FLEET_MOCK_POTATO_PLAYERS: "8",
       FLEET_MOCK_MINECRAFT: "4",
       FLEET_MOCK_MINECRAFT_PORT: String(PORTS.minecraft),
+      FLEET_MOCK_MINECRAFT_JOIN_ZONE: "mc.example.test",
       FLEET_MOCK_RENDERS: "1",
       FLEET_MOCK_RENDERS_PORT: String(PORTS.renders),
     },

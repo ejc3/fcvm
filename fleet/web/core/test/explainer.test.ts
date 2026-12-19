@@ -12,6 +12,7 @@ import {
   explainerText,
   type ExplainerMode,
 } from "../explainer.ts";
+import { KIND_NAME } from "../view.ts";
 
 const words = (s: string) => s.split(/\s+/).filter((w) => w !== "").length;
 
@@ -63,6 +64,16 @@ describe("the explainer cards", () => {
     expect(explainerModeOf("nope")).toBe("wall");
     expect(explainerModeOf(["phones"])).toBe("wall");
     expect(explainerModeOf("constructor")).toBe("wall");
+  });
+});
+
+describe("the wall's card", () => {
+  it("names every kind of machine the wall's halves run on (core/view.ts KIND_NAME)", () => {
+    const text = EXPLAINERS.wall.body.join(" ");
+    expect(text).toContain("fcvm VM");
+    expect(text).toContain("EC2 machines");
+    expect(text).toContain("Lambda environments");
+    expect(Object.keys(KIND_NAME).sort()).toEqual(["ec2", "fcvm", "lambda"]);
   });
 });
 

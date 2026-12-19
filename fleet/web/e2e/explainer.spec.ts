@@ -250,6 +250,35 @@ test("the wall's card opens again from its About panel, where its full top row h
   await expect(again).toBeFocused();
 });
 
+test("before the first snapshot the wall's dismissed card can still be opened again", async ({ page, baseURL }) => {
+  await page.context().addCookies([{ name: explainerCookieName("wall"), value: "1", url: baseURL!, sameSite: "Lax" }]);
+  // The coordinator's socket opens and sends nothing: no snapshot, so no Play panel and no About drawer.
+  await page.routeWebSocket(/\/live$/, () => {});
+  await page.goto(href("wall"));
+  await expect(card(page)).toHaveCount(0);
+  const again = page.getByRole("button", { name: REOPEN }).filter({ visible: true }).first();
+  await expect(again).toBeVisible();
+  await again.click();
+  await expect(page.getByRole("dialog", { name: EXPLAINERS.wall.title })).toBeVisible();
+});
+
+test("a card opened by keyboard over Minecraft's open Join panel closes with one Escape", async ({ page }) => {
+  await page.goto(href("minecraft"));
+  await hydrated(page);
+  await page.getByTestId("explainer-close").click();
+  await expect(card(page)).toHaveCount(0);
+  await page.getByTestId("mc-join").filter({ visible: true }).first().click();
+  await expect(page.getByTestId("mc-join-panel")).toBeVisible();
+  const open = page.getByTestId("explainer-open").filter({ visible: true }).first();
+  await open.focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog(page)).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(card(page)).toHaveCount(0);
+  await expect(open).toBeFocused();
+  await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
+});
+
 test("at 320 px, where potato's row has no room for the control, its card opens from What is this?", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await page.goto(href("potato"));

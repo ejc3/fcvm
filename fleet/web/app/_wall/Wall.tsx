@@ -946,8 +946,9 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
         <main className={`wall${state.ui.returning ? " arrive" : ""}${idle ? " idle" : ""}`} data-version={view.version} style={covered ? { visibility: "hidden" } : undefined}>
           {stage}
           <header className="hud-top" data-hud="">
-            {/* This row is full: the explainer card opens from the About panel instead (PlayDrawer.tsx). */}
-            <ModeSwitch current="wall" showStarts={showStarts} about={false} />
+            {/* With a snapshot this row is full, and the explainer card opens from the About panel
+                (PlayDrawer.tsx). Before one there is no panel and no Play button, so the row has it. */}
+            <ModeSwitch current="wall" showStarts={showStarts} about={view.play === null} />
             <div className="actions" data-hud-box="">
               <span className="status">
                 {live}

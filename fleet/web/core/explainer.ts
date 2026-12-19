@@ -3,8 +3,9 @@
 //
 // - wall: the renderer path-traces one procedural planet (fleet/renderer/README.md); fcvm GPUs are
 //   passed through to their own VM on bare-metal hosts and a restart restores from a snapshot, the
-//   other half launches new GPU machines from a prepared AMI (docs/fleet/ARCHITECTURE.md, "Hosts and
-//   capacity", "EC2 tiles"); with no new arrival the GPU hosts are terminated and the recording
+//   other half gets GPUs from AWS at each restart: new EC2 machines from a prepared AMI
+//   (docs/fleet/ARCHITECTURE.md, "Hosts and capacity", "EC2 tiles"), or a new Lambda environment on
+//   a GPU instance already running (core/view.ts CAPTIONS.lambda); with no new arrival the GPU hosts are terminated and the recording
 //   plays until an arrival wakes them (fleet/PROTOCOL.md, `fleet.power`; fleet/web/README.md).
 // - phones: Android 15 built from AOSP (fleet/phone/aosp.xml) in the Android Emulator, itself QEMU
 //   with KVM inside the phone VM, which has its GPU passed through (ARCHITECTURE.md, "The phone");
@@ -67,13 +68,13 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
   wall: {
     title: "The wall",
     body: [
-      "This is one live picture of a planet, each tile drawn by its own NVIDIA GPU.",
-      "Left: each GPU is passed through to its own fcvm VM on a bare-metal EC2 host, and a restart restores a fresh VM from a snapshot. Right: the same renderer on GPU machines AWS launches new at each restart, from a prepared image.",
-      "With no new visitor for a while, the GPU hosts are turned off. The next visitor wakes them, and a recording plays until they are back.",
+      "This is one live picture of a planet, each tile drawn by its own NVIDIA GPU. Left: each GPU is passed through to its own fcvm VM on bare-metal EC2; a restart restores a fresh VM from a snapshot.",
+      "Right: the same renderer on GPUs AWS provides at each restart: new EC2 machines from an image, or Lambda environments on GPU instances already running.",
+      "With no new visitor for a while, the GPU hosts are turned off. The next visitor wakes them; a recording plays meanwhile.",
     ],
     listTitle: TRY,
     list: [
-      "Press Restart all, then compare how long each half takes to come back.",
+      "Press Restart all and compare how long each half takes to return.",
       "Get your own GPU for a minute, with your own camera.",
       "Open Direct the scene to write a word into the picture.",
     ],

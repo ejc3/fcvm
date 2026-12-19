@@ -9,7 +9,7 @@
 // and draws the view model core/minecraft.ts computes; every word on it comes from there.
 
 import { PageCaption, RELEASE_HELD_EVENT } from "./Landing.tsx";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   cellAt,
   cellText,
@@ -44,6 +44,7 @@ import { McField } from "./minecraft-field.ts";
 import { McSweep } from "./minecraft-sweep.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { ExplainerContext } from "./ExplainerButton.tsx";
 import { NoVideoCard } from "./NoVideoCard.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { boxOf, sameBox, useMedia, useTabVisibility } from "./hooks.ts";
@@ -150,11 +151,19 @@ function Join({ join }: { join: NonNullable<MinecraftHeader["join"]> }) {
   const [copied, setCopied] = useState(false);
   const root = useRef<HTMLDivElement | null>(null);
   const button = useRef<HTMLButtonElement | null>(null);
+  // The explainer card, opened over it, closes it: the card takes Escape and focus from then on.
+  const explaining = useContext(ExplainerContext)?.open ?? false;
+  useEffect(() => {
+    if (explaining) setOpen(false);
+  }, [explaining]);
   // Escape, or a press anywhere else, closes it.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "Escape") return;
+      // Under the explainer card the page is inert and the Escape is the card's. The effect above
+      // closes this panel too, but only after a render, and a key can come first.
+      if (root.current?.closest("[inert]")) return;
       // this panel's Escape, not the opened or held server's
       e.stopImmediatePropagation();
       setOpen(false);
