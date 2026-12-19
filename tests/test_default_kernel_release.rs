@@ -1825,6 +1825,22 @@ fn the_x86_64_nested_notes_describe_the_flow_that_works() {
             "NESTED.md does not mention `{required}`"
         );
     }
+    assert!(
+        !guide.contains("works only when the outer VM cold booted"),
+        "NESTED.md still says x86_64 nesting works only in a cold-booted outer VM"
+    );
+
+    // What both rest on: the profile runs the [firecracker] build, which saves KVM's nested
+    // state. A Firecracker pinned for this profile alone could lack it.
+    let config = rootfs_config();
+    let profile = &config["kernel_profiles"]["nested"]["amd64"];
+    for key in ["firecracker_repo", "firecracker_branch", "firecracker_commit", "firecracker_bin"] {
+        assert!(
+            profile.get(key).is_none(),
+            "kernel_profiles.nested.amd64 sets {key}: the notes and NESTED.md say it runs the \
+             [firecracker] build, which saves KVM's nested state"
+        );
+    }
 }
 
 /// A matrix leg that is listed and then gated off publishes nothing, while

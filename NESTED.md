@@ -27,10 +27,13 @@ aws ec2 run-instances \
 
 **Step 2: Build and install the host kernel**
 
-The host kernel is built from the running kernel's config, `kernel/host-arm64.conf`, and fcvm's host patches in `kernel/patches-arm64-host/` (KVM nested virtualization, FUSE, memory management), which a stock kernel does not have. For example, `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` needs `nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`. The build needs a checkout of this repository, the packages and Rust toolchain under [Prerequisites](README.md#prerequisites), and 40 GiB free where it builds (`scripts/check-host-kernel-build.sh` checks both). It takes 15 to 30 minutes.
+The host kernel is built from the running kernel's config, `kernel/host-arm64.conf`, and fcvm's host patches in `kernel/patches-arm64-host/` (KVM nested virtualization, FUSE, memory management), which a stock kernel does not have. For example, `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` needs `nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`. The build needs a checkout of this repository, the packages and Rust toolchain fcvm builds with (see [Prerequisites](README.md#prerequisites)), the kernel build packages below, and 40 GiB free where it builds (`scripts/check-host-kernel-build.sh` checks the last two). It takes 15 to 30 minutes.
 
 ```bash
-sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev libdw-dev \
+sudo apt-get update && sudo apt-get install -y \
+    fuse3 libfuse3-dev libclang-dev clang musl-tools \
+    iproute2 iptables passt qemu-utils e2fsprogs uidmap jq \
+    build-essential bc bison flex libssl-dev libelf-dev libdw-dev \
     debhelper rsync kmod cpio patch
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
 git clone https://github.com/ejc3/fcvm.git && cd fcvm
@@ -38,10 +41,10 @@ make install-host-kernel   # builds fcvm, then the kernel; writes kvm-arm.mode=n
 sudo reboot
 ```
 
-The installer writes `arm64.nv2` too; only the guest kernel acts on it. The build leaves the fcvm binary at `target/release/fcvm`. The commands below use it through `FCVM`:
+The installer writes `arm64.nv2` too; only the guest kernel acts on it. The build leaves the fcvm binary at `target/release/fcvm` in the checkout. After the reboot, the commands below use it through `FCVM`:
 
 ```bash
-FCVM="$PWD/target/release/fcvm"
+FCVM="$HOME/fcvm/target/release/fcvm"
 ```
 
 **Step 3: Verify nested KVM is enabled**
@@ -56,6 +59,8 @@ ls -la /dev/kvm
 ## Getting the Nested Kernel
 
 If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it does not, or you need the features fcvm's host patches provide, install fcvm's host kernel (Step 2) and reboot before installing the nested kernel:
+
+Build fcvm first if you skipped Step 2 (`make build` in a checkout, with the packages from Step 2) and set `FCVM` as above.
 
 ```bash
 uname -r   # must be a 7.3 release
