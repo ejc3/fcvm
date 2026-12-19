@@ -108,6 +108,10 @@ pub fn hold_image(
             }
         }
     }
+    // It may have come during the last read, or the image has no data to read.
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     // Sealing refuses while a writable mapping is left.
     drop(map);
     let held = seal_read_only(backing)?;
@@ -534,6 +538,9 @@ mod tests {
         );
         go_on.cancel();
         assert!(hold_image(&image, LEN, OF, &go_on).unwrap().is_none());
+        let of_holes = File::create_new(dir.path().join("holes.bin")).unwrap();
+        of_holes.set_len(LEN).unwrap();
+        assert!(hold_image(&of_holes, LEN, OF, &go_on).unwrap().is_none());
     }
 
     /// A file of another length is refused by saying it is not held memory, and with no

@@ -1415,6 +1415,19 @@ async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
     Ok((config.generation_id, runs, arriving_disks_of(&config)))
 }
 
+/// What `waits` gives, or None when `cancel` comes first. `waits` is dropped then, so it only waits
+/// for something and leaves nothing half done.
+async fn unless_cancelled<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    waits: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        done = waits => done.map(Some),
+    }
+}
+
 /// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
 async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
     use std::os::fd::AsRawFd;
@@ -1431,7 +1444,10 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
     });
     let held = match &args.memory_from {
         Some(from) => {
-            let (of, runs, disks) = memory_to_hold(paths::snapshot_dir(), &args.snapshot).await?;
+            let to_hold = memory_to_hold(paths::snapshot_dir(), &args.snapshot);
+            let Some((of, runs, disks)) = unless_cancelled(&cancel, to_hold).await? else {
+                return Ok(());
+            };
             // A VM may be asked for long after they are whole, and `snapshot run` drops only those
             // that arrive then.
             crate::storage::arrival::drop_from_cache(disks);
@@ -1439,7 +1455,10 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
             crate::uffd::hold(runs, of, from, &owners, &cancel).await?
         }
         None => {
-            let from = image_to_hold(paths::snapshot_dir(), &args.snapshot).await?;
+            let to_hold = image_to_hold(paths::snapshot_dir(), &args.snapshot);
+            let Some(from) = unless_cancelled(&cancel, to_hold).await? else {
+                return Ok(());
+            };
             let stop = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 crate::uffd::hold_image(&from.image, from.len, from.of, &stop)
@@ -10532,6 +10551,42 @@ mod tests {
             format!("{error:#}").contains("loading snapshot configuration"),
             "{error:#}"
         );
+    }
+
+    /// Whoever writes the snapshot may keep its lock for minutes, or forever when it hangs.
+    #[tokio::test]
+    async fn a_hold_that_waits_for_the_snapshots_lock_can_be_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let _writer =
+            crate::commands::common::acquire_snapshot_dir_lock(&snapshots.join("base"), true)
+                .await
+                .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let ends = async {
+            let image = image_to_hold(snapshots.clone(), "base");
+            assert!(unless_cancelled(&cancel, image).await.unwrap().is_none());
+            let memory = memory_to_hold(snapshots, "base");
+            assert!(unless_cancelled(&cancel, memory).await.unwrap().is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(10), ends)
+            .await
+            .expect("the hold waits on after it was told to stop");
+
+        // Both ways to hold a snapshot wait for its lock that way.
+        let source = include_str!("snapshot.rs");
+        let hold = &source[source.find("async fn cmd_snapshot_hold(").unwrap()..];
+        let hold = &hold[..hold.find("cancel.cancelled().await").unwrap()];
+        for reads in ["memory_to_hold(", "image_to_hold("] {
+            let waits = &hold[hold.find(reads).unwrap()..];
+            let end = waits.find("unless_cancelled(&cancel, to_hold)").unwrap();
+            assert!(!waits[..end].contains(".await"), "{reads}");
+        }
     }
 
     /// Two creates that ask to consume one parent ask one after the other: the first one's
