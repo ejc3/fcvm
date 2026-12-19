@@ -1863,7 +1863,7 @@ def post(url, body, headers=None):
 def prove_explained_cookie(origin, headers):
     """POST /explained answers with the mode's dismissal cookie, and the cookie carries Secure.
     The route (fleet/web/app/explained/route.ts) leaves Secure off only when x-forwarded-proto
-    says http, so a hop that drops or rewrites that header would send a cookie a browser keeps
+    says http, so a hop that rewrites that header to http would send a cookie a browser keeps
     on plain HTTP; the page on staging is https, so the cookie must say Secure."""
     code, response_headers, _ = post(origin + "/explained", b"wall", headers)
     if code != 204:

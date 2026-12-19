@@ -15,7 +15,18 @@ export default defineConfig({
     { name: "iphone", use: { ...devices["iPhone 13"], defaultBrowserType: "chromium" } },
     // WebKit (Playwright's Linux build, not Apple's Safari) runs the tests tagged @webkit: the ones
     // whose result depends on how the engine treats [inert] and focus.
-    { name: "webkit", grep: /@webkit/, use: { ...devices["Desktop Safari"], viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 } },
+    // The frame canvas in memory, as the base config's WebKit project has it: on a GPU canvas drawn
+    // in a worker this WebKit build aborts in Skia's GPU flush (#1523). No cookies, so the card shows.
+    {
+      name: "webkit",
+      grep: /@webkit/,
+      use: {
+        ...devices["Desktop Safari"],
+        viewport: { width: 1280, height: 800 },
+        deviceScaleFactor: 1,
+        storageState: { cookies: [], origins: [{ origin: `http://localhost:${PORTS.web}`, localStorage: [{ name: "fleet-wall.canvas", value: "cpu" }] }] },
+      },
+    },
   ],
   webServer: {
     ...mockServer,

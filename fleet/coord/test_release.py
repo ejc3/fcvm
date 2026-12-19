@@ -1848,6 +1848,45 @@ class PartialFrameTests(unittest.TestCase):
             self.assertEqual(connection.message(100.0), (1, b"{}"))
 
 
+class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
+    """main posts to /explained on staging, after the Access check, and never on prod, whose page
+    is public: the Access id and secret go only to the staging origin."""
+
+    class Stop(Exception):
+        pass
+
+    def run_main(self, target, env):
+        posts = []
+        def get(url, headers=None):
+            if url.endswith("/agent"):
+                raise self.Stop()  # the step after the cookie check: far enough
+            if not headers:
+                return 302, {"Location": "https://team.cloudflareaccess.com/login"}, b""
+            return 200, {}, b""
+        def post(url, body, headers=None):
+            posts.append((url, body, dict(headers or {})))
+            return _secure_explained(url, body, headers)
+        with patch.dict(os.environ, env), patch.object(smoke, "get", get), patch.object(smoke, "post", post), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(self.Stop):
+                smoke.main(family="v4", modes=(), relaunch=False, target=target)
+        return posts
+
+    def test_staging_posts_the_wall_dismissal_once(self):
+        posts = self.run_main("stage", {"STAGING_API_URL": "https://api.example.test",
+                                        "STAGING_ORIGIN": "https://stage.example.test",
+                                        "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"})
+        self.assertEqual([(url, body) for url, body, _ in posts], [("https://stage.example.test/explained", b"wall")])
+        self.assertEqual(posts[0][2]["CF-Access-Client-Id"], "synthetic-id")
+
+    def test_prod_posts_nothing(self):
+        posts = self.run_main("prod", {"PROD_API_URL": "https://api.prod.example.test",
+                                       "PROD_ORIGIN": "https://site.example.test",
+                                       "PROD_PUBLIC_URL": "https://fleet-api.example.test",
+                                       "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"})
+        self.assertEqual(posts, [])
+
+
 class AccessCheckMessageTests(unittest.TestCase):
     ENV = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
            "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
