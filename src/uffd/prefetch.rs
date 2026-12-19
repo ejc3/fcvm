@@ -432,6 +432,7 @@ pub fn populate_chunk_counted(
     };
     let len = CHUNK_BYTES.min(remaining);
     let dst = host_addr as *mut std::ffi::c_void;
+    let _call = super::stall::enter(super::stall::Call::Fill);
     let filled = match source {
         Source::Copy(mmap) => {
             // Checked, not indexed. `plan` bounds segments by the `mem_len` it was given,

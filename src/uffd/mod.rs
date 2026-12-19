@@ -7,6 +7,7 @@ mod prefetch;
 mod protect;
 mod release;
 mod server;
+mod stall;
 pub(crate) mod warmup;
 pub(crate) mod working_set;
 
