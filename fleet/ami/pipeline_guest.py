@@ -752,7 +752,7 @@ RENDERS_UNIT_CHECK = "fcvm-fleet-renders-unit-check"
 # socket (the unit proof, which runs the check itself), and with it (make
 # test-fleet-renders-agent, whose renders_bench.sh serves it on a loopback port by default).
 AGENT_RUNNING_CASES = ("hello", "renders", "overlay", "stop")
-AGENT_CHECK_RUNNING_CASES = ("hello", "renders", "overlay", "frames", "stop")
+AGENT_CHECK_RUNNING_CASES = ("hello", "renders", "overlay", "frames", "frames-serving", "stop")
 # The frame socket's loopback listener in the agent check (renders_bench.sh's FRAMES default).
 AGENT_CHECK_FRAMES = "127.0.0.1:28790"
 
