@@ -1029,6 +1029,65 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
   });
 
+  test("a 3D tile's message while its view is not there fits inside the tile, on a short phone too", async ({ page }, info) => {
+    test.setTimeout(600_000);
+    // 2026-12-19, staging at 390 px wide: a 58 px tile read "onnectin" over "to mc-35.", both
+    // ends of each line cut off by the tile's edge.
+    const sizes = isPhone(info) ? [page.viewportSize()!, { width: 390, height: 664 }] : [page.viewportSize()!, { width: 720, height: 640 }];
+    const outside = () =>
+      page.evaluate(() => {
+        const bad: string[] = [];
+        for (const tile of document.querySelectorAll<HTMLElement>(".mc-tile")) {
+          const box = tile.getBoundingClientRect();
+          for (const el of tile.querySelectorAll<HTMLElement>(".stream .text, .stream .btn")) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            for (const r of [el.getBoundingClientRect(), range.getBoundingClientRect()]) {
+              if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5)
+                bad.push(`${tile.dataset.testid} "${el.textContent}" is ${Math.round(r.width)}x${Math.round(r.height)} px in a ${Math.round(box.width)}x${Math.round(box.height)} px tile`);
+            }
+          }
+        }
+        return [...new Set(bad)];
+      });
+    // While every handshake is left unanswered each tile says it is connecting; once the view
+    // server is down, each says it cannot reach its view, with a Retry. Every message is measured
+    // as it is shown.
+    const watch = async (cut: Set<string>, said: Set<string>, count: () => Promise<number>) => {
+      await expect
+        .poll(
+          async () => {
+            for (const b of await outside()) cut.add(b);
+            for (const t of await page.locator(".mc-tile .stream .text").allTextContents()) said.add(t.replace(/mc-\d+/, "mc-N"));
+            return count();
+          },
+          // a hang guard: after many failed connects Chromium holds a tile's next handshake back for seconds
+          { timeout: 120_000, intervals: [100] },
+        )
+        .toBe(6);
+      for (const b of await outside()) cut.add(b);
+    };
+    try {
+      for (const size of sizes) {
+        await admin("/mock/fault", { minecraft_down: false, minecraft_hang: true });
+        await page.setViewportSize(size);
+        await openField(page, 512);
+        await expect(page.locator(".mc-tile")).toHaveCount(6);
+        const cut = new Set<string>();
+        const said = new Set<string>();
+        await watch(cut, said, () => page.locator(".mc-tile .stream .text").count());
+        await admin("/mock/fault", { minecraft_hang: false, minecraft_down: true });
+        await watch(cut, said, () => page.locator(".mc-tile .stream .btn").count());
+        expect([...said], `${size.width}x${size.height}`).toEqual(expect.arrayContaining(["Connecting to mc-N.", "Cannot reach mc-N's view. Trying again."]));
+        expect([...cut], `${size.width}x${size.height}`).toEqual([]);
+        const dir = process.env.FLEET_SCREENSHOT_DIR;
+        if (dir) await page.screenshot({ path: `${dir}/minecraft-field-stream-${size.width}x${size.height}.png` });
+      }
+    } finally {
+      await admin("/mock/fault", { minecraft_hang: false, minecraft_down: false });
+    }
+  });
+
   test("a failed server on a tile too narrow for its buttons opens from its tile, and is reset from there", async ({ page }, info) => {
     // A dark tile's picture did not open its server, so a narrow failed tile had no Reset of its own.
     const phone = isPhone(info);
