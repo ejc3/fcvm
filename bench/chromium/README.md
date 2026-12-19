@@ -39,7 +39,7 @@ Fan-out phases add burst latency and marginal memory per concurrent request.
 | file | role |
 |---|---|
 | `../../Containerfile.chromium-bench` | the golden image: Debian chromium + python3 driver/pageserver, warm-point `/ready` health endpoint, and the `ENV VK_ICD_FILENAMES` pre-seed (see below) |
-| `entry.sh` | container entry: pageserver → warm Chromium via CDP → touch ready-file → hold. Carries the full write-up of the ANGLE setenv/getenv crash workaround |
+| `entry.sh` | container entry: pageserver, then warm Chromium via CDP, touch the ready-file and hold. Carries the full write-up of the ANGLE setenv/getenv crash workaround |
 | `pageserver.py` | in-guest fixture server (`Cache-Control: no-store`, `/ready` gate for `--health-check` golden snapshots) |
 | `render.py` | per-request CDP driver (stdlib-only WebSocket client); prints one machine-parsable `RENDER_OK` line with per-phase timings |
 | `bench.sh` | host-side harness: golden snapshots, egress matrix, fan-out, baselines (see phases below) |
@@ -50,12 +50,12 @@ Fan-out phases add burst latency and marginal memory per concurrent request.
 | `wddrive.py` / `entry-webkit.sh` | the WebKit engine's twin of the CDP drivers (W3C WebDriver on port 9515) and its container entry; `ENGINE=webkit` on reqbench, and the `bench-webkit-request-*` make targets |
 | `hostcdp.sh` | host-container direct-CDP baseline, no VM: same image, same `cdpdrive.py` (`make bench-chromium-hostcdp`) |
 | `corpus_capture.py` / `corpus_serve.py` / `corpus-live/` | the 14-URL corpus: a capture of every response body a live render fetched, and the replay server (DNS, HTTP, HTTPS) the guest renders it from |
-| `corpus_campaign.sh` / `corpus_extra.sh` / `campaign_summary.py` | the corpus campaign (`make bench-chromium-corpus`), its memory, host-control and Kitesurf phases (`make bench-chromium-corpus-extra PHASES=...`), and the campaign index |
+| `corpus_campaign.sh` / `corpus_extra.sh` / `campaign_summary.py` | the corpus campaign (`make bench-chromium-corpus`), its memory, `hostcdp` and Kitesurf phases (`make bench-chromium-corpus-extra PHASES=...`), and the campaign index |
 | `restore_ack.py` | reads fcvm's restore acknowledgement (ACK time, fc-agent's restore phases) out of a run's clone logs |
 | `analyze.py` / `charts.py` | statistics and SVG charts for a `bench.sh` run (`corrected.json`, `charts/*.svg`) |
 | `faultbench.py` / `faultanalyze.py` | guest page faults per render request for each memory backend: fault counts (userfaultfd events, the Firecracker process's minor faults, resident guest pages), faulted-page locality and overlap between clones, and the median UFFDIO ioctl time and memory-server CPU per fault, neither of which is the whole cost of a fault |
 | `hostserver.py` | host-side "simulated external site": dual-stack bind, optional self-signed TLS, same `pages/` bytes as the image |
-| `report.py` | `sample` (host memory + per-clone PSS one-liner) and `finalize` (requests/samples → `raw.json` + `report.md`) |
+| `report.py` | `sample` (host memory + per-clone PSS one-liner) and `finalize` (requests and samples to `raw.json` + `report.md`) |
 | `gen_images.py` | regenerates the deterministic PNG fixtures in `pages/` (stdlib only) |
 | `pages/` | fixture site: `minimal` / `medium` / `heavy` / `warmup` HTML + CSS + JS + five PNGs (`imgw.png` only for `warmup`), byte-identical whether served in-guest or from the host |
 | `kitesurf.sh` / `kitesurf_measure.py` | the Kitesurf arm (corpus_extra.sh `PHASES=kitesurf`): engine under `wrangler dev`, measured loop, summary; see "The Kitesurf arm" below |
@@ -117,19 +117,19 @@ re-run `phase0` first; reuse one results dir across invocations with
 | `bench.sh phase4` | memory density and burst latency in cells `file-4k`, `uffd-4k-copy`, `uffd-4k-minor` and, when the hugepage golden exists, `uffd-huge-minor` |
 | `bench.sh phase4b` | sustained request rates (`SUST_RATES`, `SUST_SECS` each) in cells `file-4k` and `uffd-4k-minor` |
 | `bench.sh phase5` | baselines: host podman cold/warm, fcvm cold boot, warm host-native pool contrast |
-| `bench.sh phase6` | `report.py finalize` → `raw.json` + `report.md` in the results dir |
+| `bench.sh phase6` | `report.py finalize`, which writes `raw.json` + `report.md` in the results dir |
 
-Env knobs (the variable block at the top of `bench.sh` has them all): `R` (reps,
-default 12), `R_CONTROL`, `R_COLD`, `REBUILD=1` (rebuild the image), `SKIP_SUDO=1`,
-`FANOUT_MODE`, `BURST_NS`, `SUST_RATES`, `SUST_SECS`, `HUGEPAGE_POOL`, `FCVM=` (the
-binary to measure). fcvm runs with `FCVM_LOG`, default `fcvm=debug`, because stage
-attribution needs the exec client's debug lines; serve and restore logs land in
-`results/<stamp>/logs/`.
+Env knobs (the header comment and the variable block at the top of `bench.sh` list
+them): `R` (reps, default 12), `R_CONTROL`, `R_COLD`, `REBUILD=1` (rebuild the image),
+`SKIP_SUDO=1`, `FANOUT_MODE`, `BURST_NS`, `SUST_RATES`, `SUST_SECS`, `HUGEPAGE_POOL`,
+`FCVM=` (the binary to measure). fcvm runs with `FCVM_LOG`, default `fcvm=debug`,
+because stage attribution needs the exec client's debug lines; serve and restore logs
+land in `results/<stamp>/logs/`.
 
 ## The request-optimized path (`reqbench.sh`)
 
 `bench.sh` measures the egress matrix with an in-guest driver started by `fcvm exec`
-per request. Its `exec up` stage (252 ms median, 95% CI 245–259, n=12; the
+per request. Its `exec up` stage (252 ms median, 95% CI 245-259, n=12; the
 "exec up" row of `results/20260808-corrected/tables.md`, raw records in
 `corrected.json`) runs from the restored clone to the driver's first output:
 the fcvm exec handshake (28.0 ms median) and the driver's start inside the
@@ -137,7 +137,7 @@ container (224.5 ms median). Python start-up is 26.4 ms of it, the difference
 between the run's interleaved Python and shell-only controls (280.5 against
 254.1 ms artifact), and `results/20260808-corrected/summary.md` attributes
 about 173 ms to fcvm's `--exec` podman entry. `reqbench.sh`'s CDP arms drive
-Chromium from the host with no exec, the request path a service would actually run:
+Chromium from the host with no exec, the request path a service would run:
 
 - **Direct CDP from the host.** Chromium binds CDP to guest loopback `127.0.0.1:9222`
   only (it ignores `--remote-debugging-address`; evidence in `entry.sh`), and fcvm
@@ -202,15 +202,15 @@ make bench-chromium-request-diag DIAG_EXPECT_IPS=127.0.0.1 DIAG_MAX_LOAD_MS=1500
 make bench-chromium-request-run BACKEND=uffd REPS=200 RESULTS=/mnt/fcvm-btrfs/reqbench-uffd-200
 ```
 
-`make bench-chromium-request-all` runs build, golden, verify and run under one
-seal. `AGENTS.md` ("Running the gated request benchmark end to end") lists the
-knobs (`TAG=`, `HUGEPAGES=1`, `NETMODE=`, `UFFD_MODE=`, `UFFD_PREFETCH=`, `ARMS=`,
-`RESOLVE_POLL_MS=` and others) and the seal rules. Arms are `cdp`, `cdp-fast`,
-`html`, `html-fast`, `noop`, `noop-fast` and `exec` (default
-`exec,cdp,cdp-fast,noop`). The WebKit twins (`make bench-webkit-request-*`) run the
-same harness with `ENGINE=webkit`. `make bench-chromium-corpus` runs golden,
-verify, diag and the measured run over the 14-URL corpus replay, which is what the
-report publishes; `make bench-chromium-scale` measures open-loop throughput over
+`make bench-chromium-request-all` runs build, golden, verify and run under one seal.
+`AGENTS.md` ("Running the gated request benchmark end to end") lists the knobs
+(`TAG=`, `HUGEPAGES=1`, `NETMODE=`, `UFFD_MODE=`, `UFFD_PREFETCH=`, `ARMS=`,
+`RESOLVE_POLL_MS=` and others) and the seal rules. Arms are `cdp`, `cdp-fast`, `html`,
+`html-fast`, `noop`, `noop-fast` and `exec` (default `exec,cdp,cdp-fast,noop`). The
+WebKit twins (`make bench-webkit-request-*`) run the same harness with
+`ENGINE=webkit`, whose default arms are `cdp,noop`. `make bench-chromium-corpus` runs
+golden, verify, diag and the measured run over the 14-URL corpus replay, which is what
+the report publishes; `make bench-chromium-scale` measures open-loop throughput over
 the same path.
 
 The measured run refuses to start when the 1-minute load is above 2.0 or a
@@ -285,13 +285,15 @@ python3 bench/chromium/browserrun.py \
   --out "/tmp/browserrun-$(date -u +%Y%m%d-%H%M%S)" --reps 28 --warmup 1
 ~~~
 
-The runner reads a Browser Run credential from AWS Secrets Manager through the
-host's instance role, or takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`
-from the environment (both or neither). Cloudflare accepts each token only from the
-addresses it is pinned to, so run it on a host that holds one, and run the hosted
-and local trials from the same host. The region and the client's load are recorded;
-`--client-location` overrides the region label. Each trial needs a new `--out`: the
-runner refuses an existing directory.
+The runner reads a Browser Run credential from AWS Secrets Manager through the host's
+instance role, or takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the
+environment (both or neither). With the environment credentials the runner refuses to
+start without `--client-location`. Otherwise the region label defaults to `us-east-2`
+on the benchmark worker and `us-west-1` elsewhere; it is a label, not a measurement,
+and `--client-location` overrides it. Cloudflare accepts each token only from the
+addresses it is pinned to, so run it on a host that holds one, and run the hosted and
+local trials from the same host. The client's load is recorded. Each trial needs a new
+`--out`: the runner refuses an existing directory.
 
 - **Live sites, not the replay.** Browser Run fetches each URL with Cloudflare's DNS;
   a Quick Action takes no resolver or proxy, so these arms cannot read the byte replay.
@@ -326,13 +328,15 @@ from one network location.
 
 ## Results conventions
 
-Run output goes to `results/<name>/`. `.gitignore` ignores everything there except
-the curated records it lists (`analysis.json`, `reqbench.jsonl`, `run.json`,
-`summary.json`, the DNS evidence, campaign summaries and the like). A `bench.sh`
-run writes `hostinfo.json`, `availability.json`, `requests/*.log` (timestamped
-harness lines; filenames encode `phase__mode__arm__url__rN`), `samples/*.jsonl`,
-`logs/`, then `raw.json` + `report.md` from phase6. Large raw records are kept in
-the repository `ejc3/fcvm-bench-records`, each listed with its size and sha256 in
+Run output goes to `results/<name>/`. `.gitignore` ignores everything there except the
+curated records it lists. What this tree holds is the `records-*.json` manifests,
+`run.json` and `summary.json` files, the DNS evidence, campaign summaries, and seven
+scale runs' `analysis.json`; the raw `analysis.json` and `reqbench.jsonl` of the
+request runs are in `ejc3/fcvm-bench-records`. A `bench.sh` run writes
+`hostinfo.json`, `availability.json`, `requests/*.log` (timestamped harness lines;
+filenames encode `phase__mode__arm__url__rN`), `samples/*.jsonl`, `logs/`, then
+`raw.json` + `report.md` from phase6. Large raw records are kept in the repository
+`ejc3/fcvm-bench-records`, each listed with its size and sha256 in
 `results/records-<campaign>.json` (`records.py`).
 
 A publishable `bench.sh` run commits a written `summary.md`, `charts/*.svg`
@@ -344,41 +348,45 @@ change. Never publish a number whose review verdict was refuted.
 
 The **2026-08-08 corrected run** is the current record for the exec-path harness, `bench.sh`:
 `results/20260808-corrected/` (`summary.md`, `charts/*.svg`, `corrected.json`). It fixes the six methodology defects (AGENTS.md defects 1 to 6) that
-sank the first run: matched per-clone cgroup accounting plus an independent whole-machine
+failed the first run: matched per-clone cgroup accounting plus an independent whole-machine
 `MemAvailable` basis, one seeded interleaved schedule with two control arms, the burst as the
 experimental unit with bootstrap CIs, `RUST_LOG=fcvm=debug` stage attribution, slopes reported
 with intercepts and req/GiB at concrete N, and uncertainty on every figure.
 
-Headlines: artifact **730 ms** (95% CI 708-741) end to end against a host-native warm floor of
-**218 ms** (202-229); `--uffd-mode minor` with hugepages at **34.7 +/- 0.4 MiB per concurrent
-request of NON-HUGETLB memory** (this host's cgroup2 mounts without `memory_hugetlb_accounting`
-and exposes no hugetlb controller, so neither the cgroup nor MemAvailable can see the guest's
-2 MiB pages at all; the pool was pre-allocated before the sample, so MemAvailable cannot move
-either). It is not the per-clone memory cost, and no basis in this run counts the guest's
-2 MiB pages. A later pool-consumption measurement that did count them is not retained and is
-no longer current evidence (REVIEW.md). Do not quote 34.7 as a memory win.
-The memory cells were measured at low load: the density phases' load record
-(results/20260808-corrected/corrected.json, load.by_phase dens1-dens16, 287-288 samples per
-phase over a request window of about 31 minutes, about 9 per minute) reads a 1-minute load
-average of median 0.56-0.64, p90 2.21, max 6.32 on 64 cores. The record holds load average
-only, which also counts tasks in uninterruptible sleep, so it gives no CPU utilization. The
-latency-vs-load regression (load.latency_vs_load) covers the 426 matrix requests, not the
-memory cells, and is flat (-27.9 +/- 25.7 ms per load unit, not significant).
-Routed's 1 s first-egress stall gone (3.0 ms on every mode). Two previously published
-Chromium figures are **refuted** by this run: JPEG q80 is -8.3% per request (not -21%), and
-site-isolation-off saves 3.6% on PSS (not 23% - that number was an RSS artifact).
+Headlines: artifact **730 ms** (95% CI 708-741) end to end against a host-native warm
+floor of **218 ms** (202-229); `--uffd-mode minor` with hugepages at **34.7 plus or
+minus 0.4 MiB per concurrent request of non-hugetlb memory** (this host's cgroup2
+mounts without `memory_hugetlb_accounting` and exposes no hugetlb controller, so
+neither the cgroup nor MemAvailable can see the guest's 2 MiB pages at all; the pool
+was pre-allocated before the sample, so MemAvailable cannot move either). It is not
+the per-clone memory cost, and no basis in this run counts the guest's 2 MiB pages. A
+later pool-consumption measurement that did count them is not retained and is no
+longer current evidence (REVIEW.md). Do not quote 34.7 as a memory win. The memory
+cells were measured at low load: the density phases' load record
+(results/20260808-corrected/corrected.json, load.by_phase dens1-dens16, 287-288
+samples per phase over a request window of about 31 minutes, about 9 per minute) reads
+a 1-minute load average of median 0.56-0.64, p90 2.21, max 6.32 on 64 cores. The
+record holds load average only, which also counts tasks in uninterruptible sleep, so
+it gives no CPU utilization. The latency-vs-load regression (load.latency_vs_load)
+covers the 426 matrix requests, not the memory cells, and is flat (-27.9 plus or minus
+25.7 ms per load unit, not significant). Routed's 1 s first-egress stall gone (3.0 ms
+on every mode). Two previously published Chromium figures are **refuted** by this run:
+JPEG q80 is -8.3% per request (not -21%), and site-isolation-off saves 3.6% on PSS
+(not 23% - that number was an RSS artifact).
 
-`REVIEW.md` is the ledger of what holds, what was refuted, and what remains unmeasured. Read it
-before quoting anything from this directory. The published report,
-`report/shared-nothing-renders.html`, quotes one `reqbench.sh` corpus campaign, `f3324aa0`
-(2026-11-14 to 2026-11-15), and nothing else; `report/README.md` lists its records.
+`REVIEW.md` is the ledger of what holds, what was refuted, and what remains
+unmeasured. Read it before quoting anything from this directory. The published report,
+`report/shared-nothing-renders.html`, quotes one `reqbench.sh` corpus campaign,
+`f3324aa0` (2026-11-14 to 2026-11-15), and, in its live-site section, one run outside
+it (`results/live-w3`), plus Cloudflare's published figures; `report/README.md` lists
+the records.
 
 The corrected run measured the **exec-path** request flow; its `exec up` stage does not exist on
 the `reqbench.sh` direct-CDP path above. A `reqbench.sh` run is publishable only when
 `reqanalyze.py`, which the harness runs last and which exits 5 otherwise, passes every gate:
 at least 200 measured non-warmup attempts per CDP arm; zero failures over every attempt of
 every arm, warmups included, quoted with exact per-arm denominators and two-sided
-Clopper–Pearson intervals for any reliability claim; the drift gate, which requires the 95%
+Clopper-Pearson intervals for any reliability claim; the drift gate, which requires the 95%
 confidence interval of the no-render arm's shift between its first and second halves to lie
 within 10 ms either way; confirmed teardown and on-disk cleanup of every clone; metadata that
 assigns every record to one complete cell; and, when `STALL_MAX_MS` arms it, the stall gate.
@@ -406,4 +414,4 @@ python3 bench/chromium/charts.py  bench/chromium/results/<stamp>
 
 `hostinfo.json` records the binary sha256, git commit, image id, and the load average at start;
 `samples/loadavg.jsonl` records load every 5 s so every phase can be reported with the
-contention it actually ran under.
+contention it ran under.

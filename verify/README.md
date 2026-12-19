@@ -86,10 +86,12 @@ make verify-harness   # the model's kernel rules against the kernel's own functi
 | `search-expected.sh quick` | the 19 small searches against `WakeVerify/search.expected` | about 2 min, 1.2 GB |
 | `lake exe gate-seq check ../fc-agent/src/snapshot_network.rs owed` | the boundary model's restore order against the order fc-agent's tests pin, naming this tree's rule book ([`GateVerify/README.md`](GateVerify/README.md), "The model against the code") | under 1 s |
 | `lake exe gate-breaks summary` | the boundary model's search of every default configuration and rule book against `GateVerify/search.expected` | about 10 s |
-| `lake exe resume-breaks` | the resume model's search of every configuration and rule book against `ResumeVerify/search.expected` ([`ResumeVerify/README.md`](ResumeVerify/README.md)) | not measured |
-| `lake exe resume-breaks mutants` | each of the resume model's mutants against `ResumeVerify/mutants.expected` | not measured |
-| `lake exe resume-breaks traces`, `gen-resume-breaks.py` | the shortest runs regenerated and compared with `ResumeVerify/Breaks.lean` | not measured |
-| `lake exe resume-breaks mutants traces`, `gen-resume-breaks.py mutants` | the same for the mutants, against `ResumeVerify/MutantBreaks.lean` | not measured |
+| `lake exe resume-breaks` | the resume model's search of every configuration and rule book against `ResumeVerify/search.expected` ([`ResumeVerify/README.md`](ResumeVerify/README.md)) | |
+| `lake exe resume-breaks mutants` | each of the resume model's mutants against `ResumeVerify/mutants.expected` | |
+| `lake exe resume-breaks traces`, `gen-resume-breaks.py` | the shortest runs regenerated and compared with `ResumeVerify/Breaks.lean` | |
+| `lake exe resume-breaks mutants traces`, `gen-resume-breaks.py mutants` | the same for the mutants, against `ResumeVerify/MutantBreaks.lean` | |
+
+The four `resume-breaks` steps have no cost recorded: they were not measured.
 
 The toolchain is pinned in `lean-toolchain` (`leanprover/lean4:v4.35.0`; elan installs it on first
 use). Lean's core only: no Mathlib, no other package. The costs are from a shared arm64 dev box

@@ -66,7 +66,9 @@ fn main() -> anyhow::Result<()> {
                 .block_on(drive::run(args))
         }
         Cmd::Instance(args) => {
-            // The same runtime shape `fcvm snapshot run` uses (two workers, #1995).
+            // Two workers, the shape `fcvm snapshot run` used when these pieces were measured
+            // (#1995). `fcvm snapshot run` now builds a current-thread runtime
+            // (`VM_COMMAND_WORKERS`, src/cli/mod.rs).
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()

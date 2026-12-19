@@ -10,13 +10,13 @@ The page has seven views, chosen by `?mode=` and linked from the same top row on
 
 | view | address | what it shows |
 |---|---|---|
-| Wall | `/` | one image tiled across every GPU, fcvm on the left and EC2 on the right, and the race when every GPU restarts |
+| Wall | `/` | one image tiled across every GPU, fcvm on the left and AWS (EC2, and Lambda tiles when the fleet has them) on the right, and the race when every GPU restarts |
 | Phones | `/?mode=phones` | Android phones in GPU VMs, as one picture or apart in bezels, one of them borrowable |
 | Potato | `/?mode=potato` | the hot potato game: a ring of CPU-only VMs that sleep and wake as the ball passes |
 | Windows | `/?mode=windows` | Windows sandboxes, each desktop from its own stream, reset with a click |
 | Minecraft | `/?mode=minecraft` | Minecraft servers drawn in 3D, forked, reset and driven by a viewer |
 | Pages | `/?mode=pages` | "One VM per page": the same pages rendered by fcvm and by Kitesurf, side by side |
-| Starts | `/?mode=starts` | a split-flap board where each flap change is a microVM start, verified by the guest |
+| Starts | `/?mode=starts` | a split-flap board where each flap change is a microVM start, proved by the guest's HMAC over the backend's nonce |
 
 `/boot-race` is separate: a static page of one recorded campaign from `bench/boot-race`
 (`app/boot-race/summary.json`), checked when the page is built (`core/boot-race.ts`).
@@ -76,8 +76,8 @@ worker.ts  the Worker entry: OpenNext, plus the coordinator forwarding on stagin
 Node 22.18 or later and pnpm (`package.json`, `engines` and `packageManager`).
 
 Ports come from the environment or a gitignored `.env.ports`; nothing uses a framework
-default. On a machine with the port registry, claim a block first
-(`ports claim fcvm-fleet-web "$PWD"`) and write it down:
+default. Pick free ports and write them to `.env.ports` (on a machine with a port registry,
+claim a block there first):
 
 ```
 FLEET_WEB_PORT=<block+0>
@@ -95,7 +95,7 @@ pnpm dev:mock                    # the page on the mock fleet, next dev
 pnpm build && pnpm start:mock    # the same with a production build
 pnpm lint && pnpm typecheck && pnpm test     # oxlint, tsc, vitest (core/test, mock/test, app/test)
 pnpm build && pnpm test:e2e      # every Playwright config, as the three CI shards run them
-pnpm build && pnpm exec playwright test -c playwright.<view>.config.ts   # one view's suite
+pnpm build && pnpm exec playwright test -c playwright.<view>.config.ts   # one view's suite (the wall's: playwright.config.ts)
 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm test:e2e   # also rewrites the pictures
 pnpm cf:build && scripts/worker-smoke.sh <port>   # serve the built Worker (uses <port> to <port>+4)
 pnpm build && pnpm measure [16 50 100]       # decode and draw cost
@@ -109,34 +109,40 @@ starts its own mock with the view's knobs. `playwright.topbar.config.ts` checks 
 top row on phone and desktop widths; `playwright.mirror.config.ts` replays a phone's captured
 GLES stream on WebGL2 and needs no server.
 
-The mock needs `ffmpeg` with libx264 (`FLEET_FFMPEG` names another binary). On a small
-machine, `FLEET_E2E_VIEW=960x600 FLEET_MOCK_FPS=10 FLEET_MOCK_THREADS=3` makes the mock's
-work fit; CI uses these on a 4-vCPU runner (`.github/workflows/ci.yml`, job `fleet-web`).
-Every mock knob (`FLEET_MOCK_*`) and its default is listed at the top of `mock/main.ts`. By
-default the mock restarts every GPU 20 s after start and every 5 minutes after that, holds
-"restart now" for 60 s after each restart, and a quarter of races wait 10 to 30 s for EC2
-spot capacity. Its fcvm restarts take 2.6 to 3.4 s and its EC2 restarts 35 to 70 s.
+The mock needs `ffmpeg` with libx264 (`FLEET_FFMPEG` names another binary; CI uses the one in
+the `ffmpeg-static` package). On a small machine,
+`FLEET_E2E_VIEW=960x600 FLEET_MOCK_FPS=10 FLEET_MOCK_THREADS=3` makes the mock's work fit; CI
+uses these on a 4-vCPU runner (`.github/workflows/ci.yml`, job `fleet-web`). The mock's knobs
+(`FLEET_MOCK_*`) and their defaults are listed at the top of `mock/main.ts`, but for three:
+`FLEET_MOCK_STARTS_RATE` (`mock/coordinator.ts`), `FLEET_MOCK_HOST_V4` (read inline in
+`mock/main.ts`) and `FLEET_MOCK_MIRROR_TAP` (`mock/mirror.ts`). By default the mock restarts
+every GPU 20 s after start and every 5 minutes after that, holds "restart now" for 60 s after
+each restart, and a quarter of races wait 10 to 30 s for EC2 spot capacity. Its fcvm restarts
+take 2.6 to 3.4 s and its EC2 restarts 35 to 70 s.
 
-CI runs the `fleet-web` job in `.github/workflows/ci.yml` on a change under `fleet/web`: the
-three shards above in Playwright's container, with lint, typecheck, unit tests, `pnpm cf:build`
-and `scripts/worker-smoke.sh` in the `phones-windows` shard. `fleet-web-reads` checks that a
-change to every file the unit tests and build open runs that job.
+CI runs the `fleet-web` job in `.github/workflows/ci.yml` on a change under `fleet/web`,
+`fleet/core` or `fleet/PROTOCOL.md`, among others (`scripts/ci-pr-scope.sh` decides): the three
+shards above in Playwright's container, with lint, typecheck, unit tests, `pnpm cf:build` and
+`scripts/worker-smoke.sh` in the `phones-windows` shard. `fleet-web-reads` checks that a change
+to every file the unit tests and build open runs that job.
 
 ## The views
 
-Each view starts with the same top row (the site's name, a link to each view, then the
-view's own controls) and has a caption at the bottom left with a "What is this?" panel
-(`app/_wall/Landing.tsx`, words in `core/landing.ts`). The mock serves a view only when its
-knob asks for it; the knobs below are in `mock/main.ts`.
+Each view starts with the same top row (the site's name, a link to each view, then the view's
+own controls). Wall, Phones, Potato, Windows and Minecraft have a caption at the bottom left
+with a "What is this?" panel (`app/_wall/Landing.tsx`, words in `core/landing.ts`); Pages draws
+its own line (`app/_wall/Pages.tsx`) and Starts has none. The mock serves a view only when its
+knob asks for it, except Starts, which it always serves; the knobs below are in `mock/main.ts`
+unless named elsewhere.
 
 **Wall** (the default). Described in detail under "How the wall works" below.
 
 **Phones** (PROTOCOL.md, "Phones mode"; ARCHITECTURE.md, "Phones mode"). The zoom between the
-seamless picture and the phones apart in bezels is the fleet's (`phones_zoom`), so every
-viewer sees it move; the phone a viewer has opened is that viewer's own. A viewer who takes a
-phone over sees its video, the GPU mirror (the phone's GL commands drawn by the browser's
-WebGL2; `app/_wall/mirror/`, `core/mirror/`) or both side by side (`core/phones.ts`). Mock: `FLEET_MOCK_PHONES=<n>` and the other
-`FLEET_MOCK_PHONE_*` knobs.
+one picture and the phones apart in bezels is the fleet's (`phones_zoom`), so every viewer sees
+it move; the phone a viewer has opened is that viewer's own. A viewer who takes a phone over
+sees its video, the GPU mirror (the phone's GL commands drawn by the browser's WebGL2;
+`app/_wall/mirror/`, `core/mirror/`) or both side by side (`core/phones.ts`). Mock:
+`FLEET_MOCK_PHONES=<n>` and the other `FLEET_MOCK_PHONE_*` knobs.
 
 **Windows** (PROTOCOL.md, "Windows mode"; `docs/fleet/windows-sandboxes.md`). Each sandbox's
 desktop from its own stream, labelled with its slot and "Desktop in X.XX s" (click to first
@@ -194,14 +200,15 @@ held unanswered), and `{"reset": true}`.
 **Starts**. A 40 x 25 split-flap board in three sub-modes: Ping (each flip is a microVM
 started, pinged and torn down), Remember (36 lineages that keep state across snapshot and
 restore) and Show (scenes in which each changed flap runs a microVM). A start counts only once
-the guest answers the page's nonce with an HMAC (`fleet/starts/src/lib.rs`). The backend is
-`fcvm fleet starts-demo` (`src/fleet/starts.rs`): a 20 Hz binary stream on `/starts/v1` and the
-receipts of any second as NDJSON on `/starts/audit`; the page checks each second's digest
-against the records it received. On a deployed fleet the view reads the backend's address
-from the coordinator's state (`starts.url`, `starts.v4_url`); `FLEET_STARTS_URL` names one
-instead, and the link is hidden when there is neither a coordinator nor that variable
-(`app/page.tsx`). The mock always runs a simulated feed, at `FLEET_MOCK_STARTS_RATE` starts a
-second (1000).
+the guest answers the backend's fresh nonce with an HMAC and the backend verifies it
+(`fleet/starts/src/lib.rs`; `next_nonce` and the verification in `src/fleet/starts.rs`). The
+backend is `fcvm fleet starts-demo` (`src/fleet/starts.rs`): a 20 Hz binary stream on
+`/starts/v1` and the receipts of any second as NDJSON on `/starts/audit`; the page checks each
+second's digest against the records it received. On a deployed fleet the view reads the
+backend's address from the coordinator's state (`starts.url`, `starts.v4_url`);
+`FLEET_STARTS_URL` names one instead, and the link is hidden when there is neither a
+coordinator nor that variable (`app/page.tsx`). The mock always runs a simulated feed, at
+`FLEET_MOCK_STARTS_RATE` starts a second (1000, `mock/coordinator.ts`).
 
 ## How it ships
 
@@ -214,7 +221,7 @@ second (1000).
   request with Access's login redirect, that every `/media` file the page asks for is served
   (`scripts/media-check.ts`), and runs the viewer-path smoke.
 - **Production** (`env.production`, `fcvm-fleet`, the page for fcvm.dev) is never deployed
-  from this directory. `.github/workflows/fleet-prod-promote.yml` promotes the web commit
+  by hand. `.github/workflows/fleet-prod-promote.yml` promotes the web commit
   staging smoked, together with the coordinator and the host images, once a staging smoke
   covered that set, with `wrangler versions upload` and `versions deploy --env production`.
   `fleet-prod-smoke.yml` then checks it, and a failed release or smoke rolls all three back
@@ -238,14 +245,15 @@ A view is up only when the viewer-path smoke passes for it from both families
 (ARCHITECTURE.md, "When a mode counts as working"); tiles the coordinator reports running are
 not enough. Pages is not in the smoke's modes (`MODES` in `fleet/coord/stage-smoke.py`).
 
-**Reaching the coordinator on staging.** Access gates the page host and the coordinator host
-as separate applications, and an Access session cookie belongs to one host, so a browser
-signed in to the page gets Access's login redirect on its `/live` upgrade to the coordinator.
-With the Worker secrets `FLEET_ACCESS_CLIENT_ID` and `FLEET_ACCESS_CLIENT_SECRET` (a service
-token the coordinator's application admits; the deploy uploads them from its environment)
-`worker.ts` forwards `/live` and `/poster.jpg`, and nothing else, to `FLEET_COORD_URL`'s host,
-and `/starts/v1` and `/starts/audit` to the Starts backend (`core/live-proxy.ts`). The page then
-tries `FLEET_DIRECT_COORD_URL` first, the coordinator's `/live` on a hostname in the page's own
+**Reaching the coordinator on staging.** Access gates the page host and the coordinator host as
+separate applications, and an Access session cookie belongs to one host, so a browser signed in
+to the page gets Access's login redirect on its `/live` upgrade to the coordinator. With the
+Worker secrets `FLEET_ACCESS_CLIENT_ID` and `FLEET_ACCESS_CLIENT_SECRET` (a service token the
+coordinator's application admits; the deploy uploads them from its environment) `worker.ts`
+forwards `/live` and `/poster.jpg`, and nothing else, to `FLEET_COORD_URL`'s host, and
+`/starts/v1` and `/starts/audit` to the Starts backend when `FLEET_STARTS_URL` is set or
+`FLEET_COORD_URL` is a loopback address (`core/live-proxy.ts`). The page then tries
+`FLEET_DIRECT_COORD_URL` first, the coordinator's `/live` on a hostname in the page's own
 Access application (the faster path), and its own origin next: a socket that fails before
 opening, or has not opened within `LIVE_OPEN_DEADLINE_MS` (2 s, `core/net.ts`), moves on at
 once, and a reconnect goes back to the URL that worked. Production has no Access secrets: the
@@ -474,9 +482,9 @@ grid.
 | 50 | 1440x900 | 164 | 1500 of 1500 | 4.9 / 6.4 ms | 16.7 / 16.8 ms | 7.9 Mbit/s | 39.8 Mbit/s | 0.59 cores | 0.39 ms |
 | 100 | 1440x900 | 82 | 3000 of 3000 | 7.5 / 9.6 ms | 16.7 / 16.9 ms | 10.3 Mbit/s | 60.0 Mbit/s | 0.97 cores | 0.33 ms |
 
-Direct mode, with the image letterboxed between the race and the button; the tallest stream
-is listed, which the encoder's 146 px minimum width (`MIN_STREAM_W`, `core/layout.ts`) can
-raise above the twelve heights. With the image filling the window, the same machine measured
+Direct mode, with the image letterboxed between the race and the button; the tallest stream is
+listed, which the encoder's 146 px minimum width (`MIN_STREAM_W`, `core/layout.ts`) can raise
+above the twelve heights. Earlier, with the image filling the window, the same machine measured
 16 tiles at 216p in 5.9 / 8.0 ms a draw and 100 tiles at 90p in 10.3 / 12.6 ms, and at
 2560x1440 the software canvas became the limit (19.5 / 21.6 ms a draw at 100 tiles).
 

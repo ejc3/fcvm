@@ -52,12 +52,12 @@ make bench-start-pieces-build
 make bench-start-pieces PIECE=rootless-net COUNT=1000 CONCURRENCY=128 ALIVE=1000 OUT=/mnt/fcvm-btrfs/pieces-out/net-c128-a1000
 ```
 
-`drive` (the parent) spawns one `instance` child process per op, as each clone is one fcvm
-process. The instance builds a 2-worker tokio runtime (`src/main.rs`), where `fcvm snapshot run`
-now builds a current-thread one (piece 1). A child prepares what its piece needs untimed (a holder
-for `fc-spawn`; a holder, the rootless network and the disk for `vmm`; a namespace with an HTTP
-responder for `health`), says `ready`, runs the piece when told `go`, says `done` with its own
-stage times, and then holds what it made until it is told `exit`, when it tears it down and
+`drive` (the parent) spawns one `instance` child process per op, as each clone is one fcvm process.
+The instance builds a 2-worker tokio runtime (`bench/start-rate/pieces/src/main.rs`), where
+`fcvm snapshot run` builds a current-thread one (piece 1). A child prepares what its piece needs
+untimed (a holder for `fc-spawn`; a holder, the rootless network and the disk for `vmm`; a namespace
+with an HTTP responder for `health`), says `ready`, runs the piece when told `go`, says `done` with
+its own stage times, and then holds what it made until it is told `exit`, when it tears it down and
 says `torn`. The driver:
 
 1. makes and starts ALIVE instances (untimed): the "already alive" load;
@@ -79,33 +79,41 @@ says `torn`. The driver:
 
 The run needs a cgroup of its own, so the Makefile target starts it with
 `systemd-run --user --scope`; `drive` refuses to run in a cgroup that holds other processes.
-`COLD=1` times each op from the instance's spawn, so its process start and preparation are
-part of the op; `noop` with `COLD=1` is the cost of an instance process. `--disk-shard-dir DIR`
-(in `ARGS=`) makes the disk piece reflink from one of the files in DIR instead of the snapshot's
-disk. `matrix.sh OUT_ROOT PIECE[,PIECE...]` runs pieces over a grid of C:COUNT rungs and ALIVE
-values (the cells of `RESULTS.md`), waiting for the host to be quiet before each cell and
-skipping a cell whose `summary.json` exists. `attribution.sh` runs one cell per piece under `kernel.bt` (rtnl_mutex hold and wait, RCU
-syncs and their stacks, netns cleanup, KVM VM create and destroy, copy-on-write and userfaultfd
-faults, KVM exits by class, execs); its timings are not measurements. The tracer stays until
-the kernel has destroyed the cell's namespaces, which it does after the driver has exited, and
-it traces `rtnl_mutex` as a mutex: a probe on `rtnl_lock()` misses every hold taken inside
-rtnetlink.c, where that function is inlined. `rtnl.py CELL.bt OPS` prints the hold per op by
-holder, with the `rcu_barrier()` time under it apart.
+`COLD=1` times each op from the instance's spawn, so its process start and preparation are part of
+the op; `noop` with `COLD=1` is the cost of an instance process. `--disk-shard-dir DIR` (in `ARGS=`)
+makes the disk piece reflink from one of the files in DIR instead of the snapshot's disk.
+
+`matrix.sh OUT_ROOT PIECE[,PIECE...]` runs pieces over a grid of C:COUNT rungs and ALIVE values (the
+cells of `RESULTS.md`), waiting for the host to be quiet before each cell and skipping a cell whose
+`summary.json` exists.
+
+`attribution.sh` runs one cell per piece under `kernel.bt` (rtnl_mutex hold and wait, RCU syncs and
+their stacks, netns cleanup, KVM VM create and destroy, copy-on-write and userfaultfd faults, KVM
+exits by class, execs); its timings are not measurements. The tracer stays until the kernel has
+destroyed the cell's namespaces, which it does after the driver has exited, and it traces
+`rtnl_mutex` as a mutex: a probe on `rtnl_lock()` misses every hold taken inside rtnetlink.c, where
+that function is inlined. `rtnl.py CELL.bt OPS` prints the hold per op by holder, with the
+`rcu_barrier()` time under it apart.
+
 `kernel.bt` uses fentry and fexit probes, which need the running kernel's BTF. fcvm's host kernels
 set no `CONFIG_DEBUG_INFO_BTF`, so on them `/sys/kernel/btf/vmlinux` is absent and `tracer.sh`
 (which `attribution.sh` and `netpool.sh` call, and which logs its choice) picks `kernel-kprobe.bt`
 instead. That file traces only the `rtnl_mutex` part, which is all `rtnl.py` reads; the RCU sync
 counts, namespace, KVM, fault and exec maps of `kernel.bt` are absent from its dumps. It matches an
-acquisition to its request by thread through a return probe, which the kernel can drop under
-load; the dropped return is left visible and `rtnl.py` refuses a dump whose requests and acquisitions differ by over 0.5%.
-`FCVM_BTF_PATH` overrides the BTF path `tracer.sh` checks. `attribution.sh` records the tracer in a cell's `.done` file and reruns a cell traced by the other one (so also a cell from before the marker named a tracer). `netpool.sh` does not record the tracer of its traced cells.
-`attribution.sh` marks a cell done (`CELL.done`) only after the tracer exited cleanly over it. `perftop.sh` writes each cell's top frames (both reports or neither), and `table.py` prints the table in `RESULTS.md`.
-The `kernel.bt` output of the first table's attribution pass (C=128, 1000 held, one file per
-piece; start, steady and teardown in one window) is in `traces/`.
-Those dumps were taken with the tracer stopped at the driver's exit and with probes on
-`rtnl_lock()`. For the pieces that make namespaces, `traces/rtnl/` holds what `rtnl.py` reads
-from complete dumps instead: `rootless-net` before and after changelog step 5 (three runs
-each), `holder` and `health`.
+acquisition to its request by thread through a return probe, which the kernel can drop under load;
+the dropped return is left visible and `rtnl.py` refuses a dump whose requests and acquisitions
+differ by over 0.5%. `FCVM_BTF_PATH` overrides the BTF path `tracer.sh` checks. `attribution.sh`
+records the tracer in a cell's `.done` file and reruns a cell traced by the other one (so also a
+cell from before the marker named a tracer). `netpool.sh` does not record the tracer of its traced
+cells. `attribution.sh` marks a cell done (`CELL.done`) only after the tracer exited cleanly over
+it. `perftop.sh` writes each cell's top frames (both reports or neither), and `table.py` prints the
+table in `RESULTS.md`.
+
+The `kernel.bt` output of the first table's attribution pass (C=128, 1000 held, one file per piece;
+start, steady and teardown in one window) is in `traces/`. Those dumps were taken with the tracer
+stopped at the driver's exit and with probes on `rtnl_lock()`. For the pieces that make namespaces,
+`traces/rtnl/` holds what `rtnl.py` reads from complete dumps instead: `rootless-net` before and
+after changelog step 5 (three runs each), `holder` and `health`.
 
 `PERF_FREQ=99` adds `perf record -a -g` over the timed phase (`perf.data`), and
 `PERF_EVENTS=...` adds `perf stat -a` over the timed and steady phases. Host-wide numbers mean

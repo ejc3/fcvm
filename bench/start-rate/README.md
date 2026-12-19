@@ -16,7 +16,7 @@ in its state file. A failing `fcvm ls` or a missing `pidstat` blocks the run bef
 committed records. Both were measured on a stock host kernel fcvm no longer uses, and say so. In
 the churn record there ("Real clones: churn") no rung is a sustained rate: the most starts a
 second over a 60 s window was 73.5, with 100 clones asked for. No committed record shows a
-higher sustained rate.
+sustained rate.
 
 ## Running
 
@@ -47,11 +47,11 @@ make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
 
 ## The store
 
-Measure with `/mnt/fcvm-btrfs` on local NVMe: btrfs on a RAID0 of the host's instance-store
-devices (a metal instance with local NVMe). A btrfs image on a loop device, even one
-whose file is in tmpfs, caps the store at the loop device's request queue (128 requests by
-default). Each clone's `rootfs.raw` is an
-inode of its own, so no clone finds another's reads of its disk in the page cache.
+Measure with `/mnt/fcvm-btrfs` on local NVMe: btrfs on a RAID0 of the host's instance-store devices
+(a metal instance with local NVMe). A btrfs image on a loop device, even one whose file is in tmpfs,
+caps the store at the loop device's request queue (128 requests by default). Each clone's
+`rootfs.raw` is an inode of its own, so no clone finds another's reads of its disk in the page
+cache.
 
 To compare stores, read the device's requests in flight (`/sys/block/<dev>/inflight`) and its read
 await (`iostat -x 1`) during a run. No comparison of the two stores on fcvm's host kernel is
@@ -96,19 +96,18 @@ make bench-start-rate-churn PREP=/mnt/fcvm-btrfs/sr/prep/prep.json OUT=/mnt/fcvm
 host that cannot start clones fast enough holds fewer than `ALIVE` up. The summary prints the
 clones up and starting beside `ALIVE`.
 
-The run warms up until a lifetime has passed and every start of the last 2 s, at least 20 of
-them, took a namespace another clone had before (`generation` 2 or more in the clone's "running
-in a pooled namespace" line; the stretch is longer for a run that starts fewer than 20 clones a
-second), measures a window of
-`DURATION` seconds between two samples of the pool's counters, then stops everything.
-`summary.json` has `ok`, one entry of `conditions` for each line below, the window's figures
-under `observed`, and the same figures under `sustained` only when every condition holds
-(`null` otherwise; the first line the run prints then starts with `NOT SUSTAINED`). It also
-has `failures` (in the window, still starting at its end, in warm-up), the pool samples'
-coverage, what was left after the drain, and the harness's own cost (`driver`: its CPU over
-the window and the spawn call's time; near one core, the harness is the limit, not the host).
-The run exits 1 unless every condition holds (`churn_verdict`, a test per condition in
-`test_startrate.py`). `report DIR` judges a churn directory again from its records.
+The run warms up until a lifetime has passed and every start of the last 2 s, at least 20 of them,
+took a namespace another clone had before (`generation` 2 or more in the clone's "running in a
+pooled namespace" line; the stretch is longer for a run that starts fewer than 20 clones a second),
+measures a window of `DURATION` seconds between two samples of the pool's counters, then stops
+everything. `summary.json` has `ok`, one entry of `conditions` for each line below, the window's
+figures under `observed`, and the same figures under `sustained` only when every condition holds
+(`null` otherwise; the first line the run prints then starts with `NOT SUSTAINED`). It also has
+`failures` (in the window, still starting at its end, in warm-up), the pool samples' coverage, what
+was left after the drain, and the harness's own cost (`driver`: its CPU over the window and the
+spawn call's time; near one core, the harness is the limit, not the host). The run exits 1 unless
+every condition holds (`churn_verdict`, a test per condition in `test_startrate.py`). `report DIR`
+judges a churn directory again from its records.
 
 | condition | what it refuses |
 |---|---|

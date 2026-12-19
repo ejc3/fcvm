@@ -1,4 +1,5 @@
-"""Smoke check against a running renderer: health, a scene post, frames at two heights."""
+"""Smoke check against a running renderer: health, 60 frames of a height-240 stream decoded,
+GET /still at height 360, and a refused GET /still at height 9 (400). It posts no scene."""
 import json
 import sys
 import time

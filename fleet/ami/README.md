@@ -4,7 +4,7 @@ The fleet's machine images: the GPU host and the EC2 tile, built and published a
 pages mode's arm64 renders host, built and published on a track of its own. They are built in the
 fcvm-fleet account in us-west-2 (the factory, and `build-ami.sh` by default) and copied to
 us-east-1, the staging fleet's region, when published. This README also covers
-`fleet/tools/gpubox.sh`, which leases a GPU host for one agent's work. Every G instance that is
+`fleet/tools/gpubox.sh`, which leases a GPU host for one task's work. Every G instance that is
 not the staging fleet's own runs in us-west-2, off staging's quota.
 
 ```
@@ -229,11 +229,10 @@ and 48), the frame socket's options (`RENDERS_FRAME_ARGS`), the paths and the sn
 
 ## Building by hand
 
-Images are built by the image factory only (owner, 2026-11-21). The hand build below is kept as
-the reference for the `host/build.sh` and `tile/build.sh` phases the factory runs; a dev box's
-`fcvm-fleet-terraform` role no longer launches builders, creates images or runs
-`measure-boot.sh` (ejc3/aws#922), because those ran under the fleet's certificate-reading host
-and tile roles.
+Images are built by the image factory only. The hand build below is kept as the reference for the
+`host/build.sh` and `tile/build.sh` phases the factory runs; a development machine's
+`fcvm-fleet-terraform` role no longer launches builders, creates images or runs `measure-boot.sh`
+(ejc3/aws#922), because those ran under the fleet's certificate-reading host and tile roles.
 
 ```bash
 H=$(fleet/ami/build-ami.sh launch host)                  # BASE_AMI=<ami> revises an earlier image, in its own region (REGION=)
@@ -283,7 +282,8 @@ The wildcard certificate in `fcvm-fleet/tls-wildcard` is issued by
 
 CI's `fleet-renderer` job (`.github/workflows/ci.yml`) runs the Python tests here
 (`test_ip_options.py`, `test_tile_nginx.py`, `test_log_ship.py`, `test_pipeline.py`,
-`test_request.py`, `test_release_gate.py`) on a change under `fleet/`. CI does not run
+`test_request.py`, `test_release_gate.py`) on a change under `fleet/` other than `fleet/web`, and
+on a change to a file its tests read (`scripts/ci-pr-scope.sh` lists them). CI does not run
 `bash fleet/ami/check.sh`, the offline checks of the recipes (`bash -n`, shellcheck, the
 phase-marker, security, factory and tile-readiness contracts); run it before changing a recipe.
 
@@ -291,10 +291,12 @@ phase-marker, security, factory and tile-readiness contracts); run it before cha
 
 One g4dn.metal from the released GPU host image: eight T4 on vfio-pci, fcvm built with the gpu
 profile set up, the renderer image warmed in the store. The image carries no Rust toolchain, so
-`up` and `wait` install the checkout's pinned one for `ubuntu` (skipped when
-`~/.cargo/bin/cargo` exists; a failed install fails the command). Ready about 165 s after `up`
-(measured 2026-10-23: SSM online at 113 s, store restored and GPUs bound at 159 s); a GPU VM
-then restores to the renderer's first frame in about 9 s.
+`up` and `wait` install the checkout's pinned one for `ubuntu`: the rustup bootstrap is skipped
+when `~/.cargo/bin/cargo` exists, `rustup toolchain install` always runs (a no-op when the
+toolchain is there), and a failed install fails the command. Ready about 165 s after `up`
+(measured 2026-10-23, before `up` waited for the toolchain install: SSM online at 113 s, store
+restored and GPUs bound at 159 s); a GPU VM then restores to the renderer's first frame in about
+9 s.
 
 ```bash
 id=$(fleet/tools/gpubox.sh up --hours 4 --owner my-task | cut -d' ' -f1)   # prints "<id> us-west-2"
@@ -307,8 +309,8 @@ fleet/tools/gpubox.sh down $id us-west-2   # the region is optional; without it 
 fleet/tools/gpubox.sh list              # every gpubox in both regions, owner, lease end
 ```
 
-- It assumes `fcvm-fleet-terraform` (the role named in SSM `/infra/fcvm-fleet`) from a dev box
-  whose instance role may assume it; nothing else to set up. That role drives gpuboxes and
+- It assumes `fcvm-fleet-terraform` (the role named in SSM `/infra/fcvm-fleet`) from a development
+  machine whose instance role may assume it; nothing else to set up. That role drives gpuboxes and
   nothing else, and a box runs as `fcvm-fleet-gpubox`, which reads no secret (ejc3/aws#922).
 - Access is SSM Run Command only. The fleet's security group admits TCP 443 and nothing
   else, and stays that way: no SSH. One `run` returns at most 24,000 characters of output;
@@ -317,9 +319,9 @@ fleet/tools/gpubox.sh list              # every gpubox in both regions, owner, l
 - The lease is enforced on the box: a systemd timer powers it off at the lease end (default
   4 h, at most 24), and powering off terminates it. Tested by moving a lease end 90 s ahead:
   the instance shut itself down (`Client.InstanceInitiatedShutdown`).
-- Region: us-west-2 unless `GPUBOX_REGION` says otherwise. The staging fleet runs in
-  us-east-1, and a box there takes the quota its GPU host and tiles need, so agents and the
-  nightly dogfood use us-west-2, where the image factory builds every host image (ejc3/aws
+- Region: us-west-2 unless `GPUBOX_REGION` says otherwise. The staging fleet runs in us-east-1,
+  and a box there takes the quota its GPU host and tiles need, so other users of `gpubox.sh`
+  default to us-west-2, where the image factory builds every host image (ejc3/aws
   `fcvm-fleet-ami-pipeline.tf`; the release's ids in both regions are in SSM
   `/fcvm-fleet/ami-release-copies`, us-east-1). `up` launches the release's host image for its
   region from that record (in us-east-1 also from the release itself), and refuses when neither
@@ -330,6 +332,6 @@ fleet/tools/gpubox.sh list              # every gpubox in both regions, owner, l
   (four). Only in us-east-1 does `up` go through the wall's reserve and admission lock
   (`fleet/tools/g-admission.sh`, which `build-ami.sh` and `measure-boot.sh` source too); us-west-2
   has no fleet host to leave room for.
-- It acts only on instances tagged `Purpose=fcvm-fleet-gpubox`; the fleet's hosts, groups
-  and services are never touched. The fcvm in the AMI is the commit in its name; build your
-  own commit on the box (`/home/ubuntu/fcvm`, `make build`) when you need another.
+- It acts only on instances tagged `Purpose=fcvm-fleet-gpubox`; the fleet's hosts, groups and
+  services are never touched. The fcvm in the AMI is the commit in its name; build your own commit
+  in the box's checkout of this repository (`make build`) when you need another.

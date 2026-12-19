@@ -46,7 +46,8 @@ page is the publication.
 ## Where the records are
 
 A run directory named below as `results/<run>` keeps its small records in this tree
-(DNS evidence, diag summary, `external-logs.json`). Its large records (`analysis.json`,
+(DNS evidence, diag summary, `external-logs.json`, and a scale run's `analysis.json`).
+Its large records (a request run's `analysis.json`,
 `reqbench.jsonl`, `restore-ack.jsonl`, `logs/serve.log`, memory samples, the replay
 logs) are in `ejc3/fcvm-bench-records` at the same path, each listed with its size and
 sha256 in `results/records-<campaign>.json`; `../records.py verify` checks them.
@@ -65,7 +66,13 @@ The 348.7 ms direct-CDP figure and the fixture latency/decomposition tables
 remain optimisation evidence only. They do not appear as corpus headlines or
 support CPU, memory or network-mode comparisons against Cloudflare.
 
-That leaves the corpus mix as the publishable headline. The page quotes the campaign f3324aa0 alone: its headline is the 8 vCPU rung, the median of three runs' request medians, each run on its own golden, indexed by `results/campaign-f3324aa0-summary.json`. The campaign 40657613 and the runs of 2026-08-30, 2026-09-02, 2026-10-22 and 2026-11-04 remain records of earlier builds and are not quoted. The page's live-site section cites one record outside the campaign, `results/live-w3`, and says so.
+That leaves the corpus mix as the publishable headline. The page quotes the campaign
+f3324aa0 alone: its headline is the 8 vCPU rung, the median of three runs' request
+medians, each run on its own golden, indexed by
+`results/campaign-f3324aa0-summary.json`. The campaign 40657613 and the runs of
+2026-08-30, 2026-09-02, 2026-10-22 and 2026-11-04 remain records of earlier builds and
+are not quoted. The page's live-site section cites one record outside the campaign,
+`results/live-w3`, and says so.
 
 Regeneration follows the same rule: anything intended for publication is a
 corpus run, not a fixture run.
@@ -211,7 +218,19 @@ rmtree on a symbolic link", so that rate is reported failed. The replay logs are
 
 ## The 2026-11-04 runs (history, not quoted)
 
-Four serial corpus runs of `make bench-chromium-corpus` on an AWS c8g.metal-48xl, on fcvm `0142e05e` (main after #1499, #1501 and #1503), with `ARMS=cdp,cdp-fast,html-fast,noop,noop-fast` and the default 5 ms target polling (#1495). fc-agent's restore work in them (the cdp arm's median `guest_phases.total_ms` in `restore-ack.jsonl`) is 12.7 to 18.8 ms per run, against 203.7 to 374.8 ms on 2026-10-22. They also differ from the 2026-10-22 runs in Chromium (156.0.8078.79), Firecracker (`3057dcb7`) and the poll interval, so their request medians do not isolate what the restore changes did to the request. c8 ran on a second boot of the instance type with its own image build: the first box was terminated by a spot reclaim during c8 (EC2's state reason, not in the run records), and that partial c8 is not kept. Each run is DNS-verified clean, with 0 failures in 230 attempts per arm. The replay logs are in `ejc3/fcvm-bench-records` at the same paths (`external-logs.json`). Index: `results/campaign-20261104-summary.json`.
+Four serial corpus runs of `make bench-chromium-corpus` on an AWS c8g.metal-48xl, on
+fcvm `0142e05e` (main after #1499, #1501 and #1503), with
+`ARMS=cdp,cdp-fast,html-fast,noop,noop-fast` and the default 5 ms target polling
+(#1495). fc-agent's restore work in them (the cdp arm's median `guest_phases.total_ms`
+in `restore-ack.jsonl`, over all 230 cdp rows of a run, warm-ups included) is 12.7 to
+18.8 ms per run, against 203.7 to 374.8 ms on 2026-10-22. They also differ from the
+2026-10-22 runs in Chromium (156.0.8078.79), Firecracker (`3057dcb7`) and the poll
+interval, so their request medians do not isolate what the restore changes did to the
+request. c8 ran on a second boot of the instance type with its own image build: the
+first box was terminated by a spot reclaim during c8 (EC2's state reason, not in the run
+records), and that partial c8 is not kept. Each run is DNS-verified clean, with 0
+failures in 230 attempts per arm. The replay logs are in `ejc3/fcvm-bench-records` at
+the same paths (`external-logs.json`). Index: `results/campaign-20261104-summary.json`.
 
 | run | configuration | fcvm source | record |
 |---|---|---|---|
@@ -280,28 +299,27 @@ current latency report; those measurements are follow-up research.
 
 ## The 2026-09-02 ladder and the 2026-08-16 withdrawal (history)
 
-A DNS-verified 2/4/8 vCPU ladder exists, measured 2026-09-02; it is below,
-under "The verified ladder". The 2026-08-16 ladder that used to stand here is
-withdrawn and stays withdrawn. Every run in that series (the ten gated
-campaign runs `results/reqbench-20260816-*-corpus`, the 2 vCPU rerun
-`results/reqbench-20260816-134130-corpus`, the three cpuprobe source runs, and
-the earlier `results/reqbench-20260814-042319-uffd`) has a source_revision that
-does not contain fcvm `90733b854e`. Before that commit pasta claimed the guest's
-port 53 and redirected it to the host's own resolver, so the guest resolved the
-corpus hostnames on the live internet instead of at the replay server;
-`scripts/probe-pasta-dns-gateway.sh` reproduces the redirect with the pinned
-pasta binary and no VM. Each directory carries a `WITHDRAWN` marker with the
-per-run evidence; `campaign_summary.py` refuses a marked run, and refuses the
-shape itself (hostname URLs with no recorded resolver) whether or not a marker
-is present. Each run's `analysis.json` is in `ejc3/fcvm-bench-records`
-(`results/records-20260816.json`) and names the sha256 of its inputs under
-`analysis_identity.inputs`. The runs' `reqbench.jsonl` files are in neither
-repository, so the per-record figures in the list below cannot be rechecked from
-committed records. Re-analysis does not rehabilitate the series: the current reqanalyze exits 5 on every
-record because the meta assigns no complete cell and the record names no
-resolver; on the 2026-08-16 runs the 15 s stall gate also fails, on 16 to 22
-elmundo load events per run, while the 2026-08-14 run has none over 15 s and
-passes it.
+A DNS-verified 2/4/8 vCPU ladder exists, measured 2026-09-02; it is below, under "The
+verified ladder". The 2026-08-16 ladder that used to stand here is withdrawn and stays
+withdrawn. Every run in that series (the ten gated campaign runs
+`results/reqbench-20260816-*-corpus`, the 2 vCPU rerun
+`results/reqbench-20260816-134130-corpus`, the three cpuprobe source runs, and the
+earlier `results/reqbench-20260814-042319-uffd`) has a source_revision that does not
+contain fcvm `90733b854e`. Before that commit pasta claimed the guest's port 53 and
+redirected it to the host's own resolver, so the guest resolved the corpus hostnames on
+the live internet instead of at the replay server; `scripts/probe-pasta-dns-gateway.sh`
+reproduces the redirect with the pinned pasta binary and no VM. Each directory carries a
+`WITHDRAWN` marker with the per-run evidence; `campaign_summary.py` refuses a marked
+run, and refuses the shape itself (hostname URLs with no recorded resolver) whether or
+not a marker is present. Each run's `analysis.json` is in `ejc3/fcvm-bench-records`
+(listed in `results/records-20260816.json`, and for `reqbench-20260814-042319-uffd` in
+`results/records-20260814.json`) and names the sha256 of its inputs under
+`analysis_identity.inputs`. The runs' `reqbench.jsonl` files are in neither repository,
+so the per-record figures in the list below cannot be rechecked from committed records.
+Re-analysis does not rehabilitate the series: the current reqanalyze exits 5 on every
+record because the meta assigns no complete cell and the record names no resolver; on
+the 2026-08-16 runs the 15 s stall gate also fails, on 16 to 22 elmundo load events per
+run, while the 2026-08-14 run has none over 15 s and passes it.
 
 What the records show, read from the same reqbench.jsonl files the figures
 came from:

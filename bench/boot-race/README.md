@@ -18,12 +18,13 @@ snapshot restores and for the AWS ways of starting the same workload, in one int
 
 t1 for every lane: a GET from the campaign host has read a complete `200` answer.
 
-The published campaign, `boot-race-20261114d`, ran eight lanes, every one but `ecs-fargate`, 30 samples each
-(`samples.jsonl` in ejc3/fcvm-bench-records, listed in `results/records-boot-race-20261114d.json`; the setup it ran
-in is `results/boot-race-20261114d/setup.json`). The AWS side (ejc3/aws `boot-race.tf`) keeps
-the Fargate lane off: a task without a public IP pulls its image through ECR interface endpoints, which bill by the
-hour and change ECR DNS for the whole VPC, and they have no reviewed teardown yet. boot-race-launcher refuses the lane
-while its subnet is unset. The page names it as not run, with that reason.
+The published campaign, `boot-race-20261114d`, ran eight lanes, every one but `ecs-fargate`, 30 rounds per lane;
+`ec2-hibernate` answered in 24 and failed in 6. Its samples are `samples.jsonl` in ejc3/fcvm-bench-records, listed
+in `results/records-boot-race-20261114d.json`, and the setup it ran in is `results/boot-race-20261114d/setup.json`.
+The AWS side (ejc3/aws `boot-race.tf`) keeps the Fargate lane off: a task without a public IP pulls its image
+through ECR interface endpoints, which bill by the hour and change ECR DNS for the whole VPC, and they have no
+reviewed teardown yet. boot-race-launcher refuses the lane while its subnet is unset. The page names it as not run,
+with that reason.
 
 The ECS lanes start through boot-race-launcher (ejc3/aws `boot-race/launcher.py`), the only caller of RunTask, which
 fixes the cluster, the task definitions and the Fargate network. It returns its wall-clock time just before and just
@@ -39,7 +40,7 @@ after RunTask; t0 is the time before, and the invoke's own cost is recorded besi
 - `fcvm-prep.sh`: boots the workload in a 1 vCPU, 2 GiB VM, snapshots it, starts the memory server.
 - `prepare.py`: pushes the image, uploads the Lambda code, makes the AMI, launches the stopped and hibernated
   instances and the ECS container instance, cleans up, and checks that nothing is left (`leftovers`).
-- `worker_aws.py`: assumes `boot-race-driver` from the worker’s own EC2 instance role, and refreshes both
+- `worker_aws.py`: assumes `boot-race-driver` from the worker's own EC2 instance role, and refreshes both
   roles in memory.
 - `race.py`: the campaign. Each round runs every lane once; the order rotates by one lane per round. Samples are
   appended to `samples.jsonl` as they are taken, failures included.
@@ -52,7 +53,7 @@ after RunTask; t0 is the time before, and the invoke's own cost is recorded besi
 
 ## Running a campaign
 
-A campaign is 30 rounds (30 samples per lane), run once, on one fresh campaign box, with the AWS side enabled
+A campaign is 30 rounds (30 samples per lane), run once, on one fresh benchmark worker, with the AWS side enabled
 (ejc3/aws `boot_race_enabled`). The AWS resources and the `boot-race-driver` role are in ejc3/aws
 `boot-race.tf`. The reaper there terminates any boot-race instance whose current run began more than 3 hours ago,
 so the ECS container instance (launched by `ecs-host`, never restarted) bounds the time from `ecs-host` to the end
@@ -72,7 +73,7 @@ runs after `ecs-host` and `run` starts right after it.
    lanes. Copy files to it by streaming a tar archive over `scripts/benchmark-worker.sh ssh`.
 2. Build the workload on an arm64 machine (`make build-boot-race-workload`) and copy the binary,
    `workload/Containerfile`, `workload/boot-race.service`, `box-setup.sh` and `scratch.py` to `~/boot-race/` on the
-   box, with the binary and Containerfile also in `~/boot-race/img/`. Run `box-setup.sh <fcvm commit>` there before
+   worker, with the binary and Containerfile also in `~/boot-race/img/`. Run `box-setup.sh <fcvm commit>` there before
    anything else. It verifies the exact mounted block device and all of its backing disks before installing
    anything, and converts only the empty worker ext4 filesystem labeled `local-nvme` to the benchmark Btrfs mount. An
    already prepared mount is reused only after the same storage checks. If the check fails, use a fresh
@@ -102,7 +103,8 @@ runs after `ecs-host` and `run` starts right after it.
    Copy `$RESULTS` off the worker while the run goes; it is on the worker's instance store.
 4. Stop `fcvm snapshot serve` and copy the results back. From the ejc3/aws checkout, run
    `scripts/benchmark-worker.sh down <instance id>` with the instance ID from step 1.
-5. On the machine that holds the fcvm and records checkouts, render the page and the scrubbed records, then move the raw records out of the repository:
+5. On the machine that holds the fcvm and records checkouts, render the page and the scrubbed records, then move
+   the raw records out of the repository:
 
    ```bash
    python3 bench/boot-race/render.py $RESULTS --records-out bench/boot-race/results/$CAMPAIGN  # page + scrubbed records

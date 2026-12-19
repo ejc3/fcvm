@@ -123,15 +123,16 @@ src/jpeg.cpp       the JPEG for GET /still
 src/gpustats.cpp   NVML (libnvidia-ml loaded at run time)
 tests/test_host.cpp  scene parsing, splines and holds, tile geometry, wire formats, TLS (no GPU)
 tests/test_gpu.cpp   the seam test, and a moving frame's error against a held reference (GPU)
-tools/             Python clients and measurement scripts (below), viewerload.cpp, scene JSON
-shots/             the images the sections below cite
+tools/             Python clients and measurement scripts ("Build and run"), viewerload.cpp, scene JSON
+shots/             the images the "Measurement log" cites
 ```
 
 ## Build and run
 
 The image builds everything in `nvidia/cuda:12.8.1-devel-ubuntu24.04` and ships the two
 binaries (`fleet-renderer`, `fleet-renderer-test`) on `ubuntu:24.04` with no NVIDIA libraries
-(CDI injects the driver's). It compiles `sm_75` (T4) SASS only (`GENCODE` in the `Makefile`).
+(CDI injects the driver's). It builds for x86_64 and compiles `sm_75` (T4) SASS only (`GENCODE`
+in the `Makefile`).
 The build runs the host tests, which read `fleet/core/tests/autopilot_lap.json` and
 `fleet/web/core/layout.ts`, so `make image` passes those directories as build contexts.
 
@@ -154,7 +155,7 @@ container user (`/home/ubuntu`, `/var/cache/apt/archives/partial`); fcvm fails w
 |---|---|---|
 | `PORT` | 8080 | plain HTTP and WebSocket |
 | `TLS_CERT_FILE`, `TLS_PORT` | unset, 443 | HTTPS and WSS from this certificate file, reloaded when it changes |
-| `SCENE_TOKEN_FILE` | unset | the scene token; with it or `TLS_CERT_FILE` set, the renderer runs in fleet mode (below) |
+| `SCENE_TOKEN_FILE` | unset | the scene token; with it or `TLS_CERT_FILE` set, the renderer runs in fleet mode (the limits after the tools list) |
 | `BUDGET` | 250000 | pixel-samples per frame until a `POST /budget` |
 | `FPS` | 30 | frame slots per second |
 | `MARGIN` | 16 | overlap pixels each stream carries around its tile |
@@ -179,7 +180,7 @@ Tools (Python 3 standard library, plus Pillow and the `ffmpeg` CLI for decoding;
 docstring has its arguments):
 
 ```bash
-python3 tools/smoke.py HOST 8080                     # health, a scene, 60 frames, GET /still
+python3 tools/smoke.py HOST 8080                     # health, 60 frames at h=240 decoded, GET /still, h=9 refused
 curl -o poster.jpg 'http://HOST:8080/still?h=540'    # this rectangle's next frame as JPEG
 TLS=1 python3 tools/smoke.py HOST 443               # the same over HTTPS/WSS (TLS_CA=... to verify)
 Q=lo python3 tools/mosaic.py ...                     # any tool: Q=hi|std|lo picks the stream quality
@@ -192,31 +193,37 @@ python3 tools/seam_metric.py out.png 4 2              # seam ratio at every tile
 python3 tools/budgetctl.py HOST1:8080 ...             # the grid budget controller
 ```
 
-`tools/retile.py`, `streamstart.py`, `rejoin.py` and `pathrun.py` drive four or eight
-renderers through a re-tile, fresh streams, a renderer rejoining and the directed camera (the
-round 10 records below). `tools/viewerload.cpp` (C++ and OpenSSL; `make -C fleet/renderer
-build/viewerload`) opens many frame streams as the page does and reports each stream's frame
-rate, frame delay, and frames dropped for a slow reader.
+`tools/retile.py`, `streamstart.py`, `rejoin.py` and `pathrun.py` drive four or eight renderers
+through a re-tile, fresh streams, a renderer rejoining and the directed camera (the round 10
+records in the "Measurement log"). `tools/viewerload.cpp` (C++ and OpenSSL;
+`make -C fleet/renderer build/viewerload`) opens many frame streams as the page does and reports
+each stream's frame rate, frame delay, and frames dropped for a slow reader.
 
 A fleet renderer (`SCENE_TOKEN_FILE` or `TLS_CERT_FILE` set) limits these tools (PROTOCOL.md,
-"Access" and "Stream limits"): `GET /still` and `GET /raw` need `Authorization: Bearer <scene
-token>`, a stream asks for at most `h=1080`, `q=hi` needs an aggregator's token once the scene
-brought `admit_keys`, and at most 512 streams run at once (`MAX_FLEET_STREAMS`,
-`src/access.h`). The EC2 tile's nginx passes only `/frames`, `/health`, `/scene` and
-`/budget` (`fleet/ami/tile/nginx-renderer.conf`). A local renderer has none of these limits.
-Connections that have not reached a stream are bounded on every server, local or not (next
-section).
+"Access" and "Stream limits"): `POST /scene`, `POST /budget`, `GET /still` and `GET /raw` need
+`Authorization: Bearer <scene token>` (the tools send `SCENE_TOKEN` from their environment), a
+stream asks for at most `h=1080`, `q=hi` needs an aggregator's token once the scene brought
+`admit_keys`, and at most 512 streams run at once (`MAX_FLEET_STREAMS`, `src/access.h`). The EC2
+tile's nginx passes only `/frames`, `/health`, `/scene` and `/budget`
+(`fleet/ami/tile/nginx-renderer.conf`). A local renderer has none of these limits. Connections
+that have not reached a stream are bounded on every server, local or not ("Connections that
+reach no stream").
 
-**Tests.** CI's `fleet-renderer` job (`.github/workflows/ci.yml`) runs `make -C
-fleet/renderer test-host` on a change under `fleet/`. The GPU seam test needs a T4 and runs
-by hand in a VM (the `test` command above), for example on a box from `fleet/tools/gpubox.sh`
-(`fleet/ami/README.md`).
+**Tests.** CI's `fleet-renderer` job (`.github/workflows/ci.yml`) runs
+`make -C fleet/renderer test-host`. `scripts/ci-pr-scope.sh` decides when: on a change under
+`fleet/` other than `fleet/web` (where only `core/layout.ts` and `scripts/` reach this job), and
+on a change to a file the job's tests read, among them the workspace's sources (`src/`, the
+other crates, `Cargo.toml`), `rootfs-config.toml`, the `Makefile` and every workflow. The GPU
+seam test needs a T4 and runs by hand in a VM (the `test` command under "Build and run"), for
+example on a box from `fleet/tools/gpubox.sh` (`fleet/ami/README.md`).
 
-**How it ships.** Nothing deploys this directory on its own. The fleet host image builds
-`localhost/fcvm-renderer:fleet` and warms a snapshot of it (`fleet/ami/host/build.sh`), the
+**How it ships.** `.github/workflows/fleet-lambda-image.yml` builds the Lambda tile's image from
+this directory on a push to main that touches `fleet/renderer/**` (or its other inputs) and
+pushes it to staging's lane repository; `fleet-coordinator-deploy.yml` releases it to staging
+when the repository variable `FLEET_LAMBDA_LANE` is on. The fleet host image builds
+`localhost/fcvm-renderer:fleet` and warms a snapshot of it (`fleet/ami/host/build.sh`), and the
 EC2 tile image runs that image as `fcvm-fleet-renderer.service` behind nginx
-(`fleet/ami/tile/`), and `.github/workflows/fleet-lambda-image.yml` builds it into the Lambda
-tile's image. The image pipeline that builds and releases those images is in
+(`fleet/ami/tile/`). The image pipeline that builds and releases those images is in
 `fleet/ami/README.md`.
 
 ## Connections that reach no stream (2026-11-19)
@@ -276,14 +283,14 @@ clocks", "Viewers per renderer", "Grid-wide budget"), so keep their headings.
 ### The trace's code size (round 21, 2026-11-05)
 
 Round 20 left the heavy terrain tiles 1.53 (432 lines) and 1.68 (540 lines) times short of one
-sample on every pixel at the owner's view. Nsight Compute on the trace kernel (`k_moving`) of
-the heaviest 432-line tile of a staging pose: 0.96 instructions issued per cycle per SM, 14.3
-cycles between a warp's issues, 10.0 of them waiting for the instruction itself
-(`no_instruction`). Every device function was inlined into every caller, so the kernel was
-42,336 SASS instructions, and warps at different points of the march, shading, water and
-clouds kept missing the instruction cache. With the changes below the source view puts 46% of
-the executed instructions in `noised` and 18% more in the octave loop of `terrain_from`: the
-terrain field is the work that is left.
+sample on every pixel at the reference view (the staging wall in direct mode at 3456 x 1944,
+round 20). Nsight Compute on the trace kernel (`k_moving`) of the heaviest 432-line tile of a
+staging pose: 0.96 instructions issued per cycle per SM, 14.3 cycles between a warp's issues,
+10.0 of them waiting for the instruction itself (`no_instruction`). Every device function was
+inlined into every caller, so the kernel was 42,336 SASS instructions, and warps at different
+points of the march, shading, water and clouds kept missing the instruction cache. With the
+changes below the source view puts 46% of the executed instructions in `noised` and 18% more in
+the octave loop of `terrain_from`: the terrain field is the work that is left.
 
 - **Out of line.** The terrain field (`terrain_h`, `terrain_hw`, `macro_smooth`), the marches
   (`march_terrain`, `terrain_shadow`, `march_clouds`), the cloud density and shadow, scatter,
@@ -350,7 +357,7 @@ each octave's texel two octaves ahead (2 to 7% slower), a half-precision noise t
 1.2% of converged pixels moved by more than 8 levels), `k_moving` at 96 or 80 registers
 (within 1%), and the water's glitter shadow only where the glitter shows (no change).
 
-### The grid budget at the owner's view (round 20, 2026-11-04)
+### The grid budget at the reference view (round 20, 2026-11-04)
 
 With rounds 18 and 19 deployed, the staging wall in direct mode at 3456 x 1944 held at a
 budget of 250,000 (`/health`, 16:55 to 16:58 UTC): the 432- and 540-line tiles drew a
@@ -418,8 +425,8 @@ A heavy staging pose served at 30 fps on one 432 stream: at budget 74,325 (strid
 
 ### GPU clocks (round 18, 2026-11-03)
 
-The owner, on the staging wall at full screen: "The rendering is still too dirty
-on the non phone version." What the page was showing (Chrome on the owner's Mac,
+A viewer, on the staging wall at full screen: "The rendering is still too dirty
+on the non phone version." What the page was showing (Chrome on a Mac,
 3456 x 1944 device pixels, direct streams, 14 tiles): every renderer drew at the
 grid budget of 176,777 pixel-samples, so the tiles drawn at 432 and 360 drew a
 stride-2 checkerboard (half the pixels a frame), 8 of 14 tiles drew at 180 for a
@@ -482,7 +489,7 @@ over 12 s), and so does a sky tile asked both (7.1 ms at 585 MHz). A heavy
 terrain pose whose 432 frames passed the overrun threshold still stepped down to
 180, as before.
 
-What the owner's view gains, by `quality --h 432 --cols 4 --rows 4 --encode 432`
+What the reference view gains, by `quality --h 432 --cols 4 --rows 4 --encode 432`
 (and `--h 180 --encode 432` for 180 scaled up) on three staging poses, the moving
 frame decoded at `std` against the same pose held to 1024 samples, FLIP (lower is
 closer):
@@ -494,13 +501,13 @@ closer):
 | 432, every pixel (budget 250,000) | 0.0815 | 0.0402 | 0.0462 |
 | 432, 2 samples a pixel (budget 1,000,000) | 0.0736 | 0.0372 | 0.0441 |
 
-Rendering every pixel needs the clocks of the section above; two samples a pixel
+Rendering every pixel needs the clocks of "GPU clocks"; two samples a pixel
 took 33 to 45 ms on the slowest tile and does not fit a slot.
 `shots/wall-clean-r18.jpg`: crops of the reference and the first three rows.
 
 ### The word's edges (round 17, 2026-10-30)
 
-The owner's staging screenshot showed the lockup word with a hard light outline,
+A viewer's staging screenshot showed the lockup word with a hard light outline,
 broken where a ridge cuts it. Two causes in `draw_type` and the overlay's
 occlusion (`src/render.cu`):
 
@@ -538,7 +545,7 @@ and left 69 of main's 80.
 
 ### Speckle at cloud and shading edges (round 16, 2026-10-30)
 
-The owner's staging screenshots (a 3460 x 1946 wall of 16 tiles) showed
+A viewer's staging screenshots (a 3460 x 1946 wall of 16 tiles) showed
 single-pixel speckle along cloud edges and along shading edges on snow and
 rock, which the encoder turned into blotches, and a flat, smeared look.
 Measured which stage makes them, on one g4dn.metal from the fleet host AMI
@@ -615,7 +622,7 @@ main's renderer. Its moving-flight check reads rmse 5.93 and grain 3.60
 
 ### Fluffier clouds and weather (round 15, 2026-10-27)
 
-Why the clouds read flat on the staging wall (the owner's phone video, and
+Why the clouds read flat on the staging wall (a viewer's phone video, and
 the same frames at 1024 samples): every lump was a hard surface lit in flat
 patches. Density reached its full 60 per km at a third of the remapped noise,
 so a ray became opaque inside one fine step and was lit at one point; the sun's

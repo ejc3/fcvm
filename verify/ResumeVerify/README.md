@@ -1,9 +1,10 @@
 # ResumeVerify: a vCPU's timer and interrupt state across a snapshot and a restore, on arm64
 
 A Lean 4 model of what happens to a guest vCPU's interrupt and timer state when a VM is paused,
-saved, resumed in place, or restored into a new VM, on arm64 KVM (Linux v7.3.3, the fcvm host
-kernel when the model was written; the host now pins 7.3.8 and was not read again), for the two VMMs fcvm drives: Cloud Hypervisor and fcvm's Firecracker fork. Namespace
-`Resume`, library `ResumeVerify`, search `lake exe resume-breaks`.
+saved, resumed in place, or restored into a new VM, on arm64 KVM (Linux v7.3.3, the fcvm host kernel
+when the model was written; the host now pins 7.3.8 and was not read again), for the two VMMs fcvm
+drives: Cloud Hypervisor and fcvm's Firecracker fork. Namespace `Resume`, library `ResumeVerify`,
+search `lake exe resume-breaks`.
 
 It was written for #2155 (a Cloud Hypervisor clone whose vCPU 1 used a full host CPU while guest
 CPU 1 took no interrupt). The other two models in this directory cover x86 wake-ups and the

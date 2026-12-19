@@ -373,12 +373,13 @@ Each abstraction, and whether it can hide a break:
    egress half stops a new agent the same way. What the new process does before its plan loop
    (resolv.conf, the boot command line's IPv6 address) and what a returning agent's boot path
    does to a guest a boundary still holds are not in the model.
-2. **Connection tracking.** Four states an entry, hooks attached per family "while a rule uses
-   the tracker and a little longer", entries for the modelled inbound tuples only, no timeouts.
-   The runs that reproduce #2106 depend on exactly these rules. The kernel functions are cited
-   and were read at v6.18.60; none was driven by a harness as the first model's were. The
-   faithfulness review compared the cited functions in 7.3.3 (the guest and host kernels now pin 7.3.8) and
-   found them the same in substance, with one timeout different (`BREAKS.md`, `reusedTuple`).
+2. **Connection tracking.** Four states an entry, hooks attached per family "while a rule uses the
+   tracker and a little longer", entries for the modelled inbound tuples only, no timeouts. The
+   runs that reproduce #2106 depend on exactly these rules. The kernel functions are cited and
+   were read at v6.18.60; none was driven by a harness as the first model's were. The faithfulness
+   review compared the cited functions in 7.3.3 (every kernel profile now pins 7.3.8 but the
+   mountinfo pair, which pins 6.16.1) and found them the same in substance, with one timeout
+   different (`BREAKS.md`, `reusedTuple`).
 3. **A clone of an image taken inside a restore** (`State.again`): the old restore goes on and
    the watcher then begins the new epoch's. Whether the old restore's completion acknowledges
    the host was not read. Today's rule books with `earlySnap` only.
@@ -436,16 +437,16 @@ published clone is a source for the next generation.
 
 ### fc-agent's and the host's steps and their source
 
-Cited in `Today.lean`, per commit. In short: `gate_chain_rules`, `UDP_GATE_INPUT`,
-`prepare_with`, `restore_boundary_with`, `publish_with`, `resume_source_network`,
-`sockets_leaving_the_guest`, `manifest_sockets`, `unlisted_sockets`, `refuse_syn_cookies` and
-`restore_syn_cookies` in fc-agent/src/snapshot_network.rs; `handle_clone_restore` in restore.rs;
-`apply_restore_epoch` and `watch_restore_epoch` in mmds.rs; the one-shots in main.rs;
-payload_freeze.rs; `loopback_client_snat_args` in network.rs; `setup_iptables_redirect_v4` and
-`setup_ip6tables_redirect` in proxy.rs (since replaced by `redirect_rules`, which the model has not
-followed); `agent::run` in agent.rs and `fetch_plan` in bootplan.rs
-(what a restarted agent does); `create_snapshot_core` and the restore's MMDS document in
-src/commands/common.rs; the unit file in src/setup/rootfs.rs.
+Cited in `Today.lean`, per commit. In short: `UDP_GATE_INPUT` in fc-agent/src/nftables.rs;
+`gate_chain_rules`, `prepare_with`, `restore_boundary_with`, `publish_with`,
+`resume_source_network`, `sockets_leaving_the_guest`, `manifest_sockets`, `unlisted_sockets`,
+`refuse_syn_cookies` and `restore_syn_cookies` in fc-agent/src/snapshot_network.rs;
+`handle_clone_restore` in restore.rs; `apply_restore_epoch` and `watch_restore_epoch` in mmds.rs;
+the one-shots in main.rs; payload_freeze.rs; `loopback_client_snat_args` in network.rs;
+`setup_iptables_redirect_v4` and `setup_ip6tables_redirect` in proxy.rs (since replaced by
+`redirect_rules`, which the model has not followed); `agent::run` in agent.rs and `fetch_plan` in
+bootplan.rs (what a restarted agent does); `create_snapshot_core` and the restore's MMDS document
+in src/commands/common.rs; the unit file in src/setup/rootfs.rs.
 
 ## The model against the code
 

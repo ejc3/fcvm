@@ -17,7 +17,7 @@ profile's content-addressed release; `--build-kernels` builds the selected profi
 | `btrfs` | arm64, amd64 | 7.3.8 | `btrfs.conf`, `btrfs-x86.conf` | `patches-7.3` | yes |
 | `gpu` | arm64, amd64 | 7.3.8 | `gpu.conf`, `gpu-x86.conf` | `patches-gpu-7.3` | no: `make setup-gpu` |
 | `phone` (gpu plus KVM) | amd64 | 7.3.8 | `phone-x86.conf` | `patches-phone-7.3` | no: `make setup-phone` |
-| `mountinfo-base`, `mountinfo-fix` (an A/B pair) | amd64 | 6.16.1 | `mountinfo.conf` | `patches-mountinfo-base`, `patches-mountinfo` | no |
+| `mountinfo-base`, `mountinfo-fix` (an A/B pair) | amd64 | 6.16.1 | `mountinfo.conf` | `patches-mountinfo-base`, `patches-mountinfo` | no: `./target/release/fcvm setup --kernel-profile mountinfo-base --build-kernels` (and the same with `mountinfo-fix`) |
 | `nested.<arch>.host_kernel` (the host) | arm64, amd64 | 7.3.8 | `host-arm64.conf`, `host-x86.conf` | `patches-arm64-host`, `patches-x86-host` | no: `make install-host-kernel` |
 
 ## What every guest config must enable
@@ -52,6 +52,15 @@ build skips `*.vm.patch` (`src/setup/kernel.rs`, the host build script). A table
 `patches_dir` applies `kernel/patches`, so every shipped table names its directory
 (`patches_dir_or_default`, `src/setup/kernel.rs`). `every_kernel_patch_is_applied_by_some_kernel`
 (`tests/test_kernel_patch_invariants.rs`) fails for a patch file that no kernel applies.
+The patch tests named in this file, the C harness tests such as
+`a_page_ready_completion_keeps_a_pending_pv_kick` among them, are in
+`tests/test_kernel_patch_invariants.rs`; the config and release tests are in
+`tests/test_default_kernel_release.rs`. Run them with:
+
+```bash
+make test-unit FILTER="-E 'binary(test_kernel_patch_invariants)'"
+make test-unit FILTER="-E 'binary(test_default_kernel_release)'"
+```
 
 Create, edit and check a patch with `make kernel-patch-create`, `make kernel-patch-edit` and
 `make kernel-patch-validate` (`PROFILE=nested` by default), which run `scripts/kernel-patch.sh`.
@@ -77,6 +86,7 @@ applies.
 | `patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch` | below | x86 host, nested amd64, phone; mountinfo carries its own 6.16.1 port |
 | `patches-gpu-7.3/0002-mm-let-MMU_NOTIFIER-be-enabled-without-an-in-tree-user.patch` | below | gpu, phone |
 | `patches-mountinfo/0003-fs-cache-dominating-id-per-peer-group.patch` | caches the peer-group scan of `/proc/<pid>/mountinfo` per group; the patch under test in the mountinfo A/B | mountinfo-fix |
+| `patches-mountinfo/0004-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch` | the 6.16.1 port of the x86 host's PV kick patch ("The PV kick across a page-ready completion (x86)") | mountinfo-base, mountinfo-fix |
 
 `kernel/patches-default` is also where an upstream fix the pinned release lacks goes. It holds
 no backport today: the 6.18 guests carried Linux commit 0d0eff39ceb3 from it, without which
@@ -249,12 +259,13 @@ Every job on our runners runs `scripts/check-runner-kernel.py` before it builds 
 six listed with their reasons in `tests/test_ci_workflow_coverage.rs` (`NO_RUNNER_KERNEL_CHECK`).
 The script computes the host kernel release the checkout's `host_kernel` table gives for the
 runner's architecture (`<kernel_version>-fcvm-<hash>`, the hash `fcvm setup` computes from the
-table's `kernel_version` and `build_inputs`) and compares it with `uname -r`, so a patch added
-to a host set changes what the script expects with no edit to it. The job fails on a kernel fcvm
-did not build, and on an fcvm build that is neither the checkout's nor one main's inputs gave in
-the last 24 hours (`ROLLOUT_HOURS`). A check that cannot evaluate (no readable config, no git,
-main's history not fetchable, any error the script does not expect) exits 2. The script needs
-Python 3.11; reading main's history also needs 3.11.4 and git 2.29, and exits 2 without them.
+table's `kernel_version` and `build_inputs`) and compares it with `uname -r`, so a patch added to
+a host set changes what the script expects with no edit to it. An x86-only patch changes the
+x86_64 release alone. The job fails on a kernel fcvm did not build, and on an fcvm build that is
+neither the checkout's nor one main's inputs gave in the last 24 hours (`ROLLOUT_HOURS`). A check
+that cannot evaluate (no readable config, no git, main's history not fetchable, any error the
+script does not expect) exits 2. The script needs Python 3.11; reading main's history also needs
+3.11.4 and git 2.29, and exits 2 without them.
 
 The 24 hours cover the image that follows a host kernel change: the change starts Build Kernels
 (it is under `kernel/` or in `rootfs-config.toml`), which starts Build Runner AMI, which waits
