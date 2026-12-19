@@ -1124,6 +1124,10 @@ PAGE_MIN_SIZE = (640, 360)
 PAGES_PROBE_SECONDS = 120
 # The most of one image the probe reads; the recorded campaign's were 17 to 160 KB.
 SHOT_LIMIT = 8 << 20
+# How long the probe reads the frame socket before each image fetch, so the fetch is of each
+# tile's latest render: the host queues one every 500 ms a tile while a fetch runs
+# (src/fleet/renders/frames.rs) and keeps four images a tile (shots.rs KEPT_PER_TILE).
+PAGES_DRAIN_SECONDS = 0.1
 
 
 def decode_picture(body):
@@ -1158,13 +1162,14 @@ def shot_fetcher(open_tls, host, port):
     return fetch
 
 
-def prove_pages(connection, deadline, probe, fetch, listed=None):
+def prove_pages(connection, deadline, probe, fetch, listed):
     """A renders host's frame socket (fleet/PROTOCOL.md, "The frame socket"): its hello, and for
     every page it lists on each side the page draws, a render made since the connection whose
     image (`fetch(path)`) is the one the render names and decodes to a picture of a page's size
-    that is not flat. A flat picture is followed by the tile's next render. `listed`, the
-    coordinator's pages, must be the host's. Failures name the page by its place in the host's
-    list."""
+    that is not flat. Like the page, it fetches a tile's latest render: before each fetch it reads
+    every message already sent. A flat picture, or a 404 (the tile has moved on), is followed by
+    the tile's next render. `listed`, the coordinator's pages, must be the host's. Failures name
+    the page by its place in the host's list."""
     probe.step = "frames hello"
     connection.send({"type": "want", "per_tile_ms": 500})
     hello = None
@@ -1184,46 +1189,71 @@ def prove_pages(connection, deadline, probe, fetch, listed=None):
         raise AssertionError("the renders host's page list is not a list of pages")
     if not ids:
         raise AssertionError("the renders host lists no pages")
-    if listed is not None and [p.get("id") for p in listed if isinstance(p, dict)] != ids:
+    if not isinstance(listed, list):
+        raise AssertionError("the coordinator lists no pages for the renders host")
+    if [p.get("id") if isinstance(p, dict) else None for p in listed] != ids:
         raise AssertionError("the renders host's pages are not the coordinator's")
     shot, at = hello.get("shot"), hello.get("at")
     if not isinstance(shot, str) or not shot.startswith("/") or any(k not in shot for k in ("{side}", "{page}", "{sha256}")):
         raise AssertionError("the frame socket's hello names no image path")
+    if type(at) not in (int, float):
+        raise AssertionError("the frame socket's hello carries no time")
     index = {page: i for i, page in enumerate(ids)}
     want = [(side, page) for side in PAGES_SIDES for page in ids]
-    shown, flat, rendered, kept = {}, {}, set(), 0
-    probe.step = "a picture of every page on each side"
-    while len(shown) < len(want) and time.monotonic() < deadline:
-        try:
-            opcode, payload = connection.message(deadline)
-        except TimeoutError:
-            break
+    # By tile not yet shown: the sha256 of its latest render made since the connection.
+    pending, shown, flat, rendered = {}, {}, {}, set()
+    kept = not_found = served = 0
+
+    def read(by):
+        nonlocal kept
+        opcode, payload = connection.message(by)
         if opcode != 1:
-            continue
+            return
         try:
             m = json.loads(payload)
         except ValueError:
             raise AssertionError("a frame socket message is not JSON")
         if not isinstance(m, dict) or m.get("type") != "render" or m.get("ok") is not True:
-            continue
+            return
         key = (m.get("side"), m.get("page"))
         if key[1] not in index or key[0] not in PAGES_SIDES or key in shown:
-            continue
+            return
         rendered.add(key[0])
         made = m.get("at")
-        if type(at) is int and (type(made) not in (int, float) or made < at - KEPT_BEFORE_HELLO_MS):
+        if type(made) not in (int, float) or made < at - KEPT_BEFORE_HELLO_MS:
             kept += 1
-            continue
+            return
         sha = m.get("sha256")
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
             raise AssertionError("a render names no image")
+        pending[key] = sha
+
+    probe.step = "a picture of every page on each side"
+    while len(shown) < len(want) and time.monotonic() < deadline:
+        if not pending:
+            try:
+                read(deadline)
+            except TimeoutError:
+                break
+        drain_by = min(deadline, time.monotonic() + PAGES_DRAIN_SECONDS)
+        while True:
+            try:
+                read(drain_by)
+            except TimeoutError:
+                break
+        if not pending:
+            continue
+        key = next(iter(pending))
+        sha = pending.pop(key)
         path = (shot.replace("{side}", urllib.parse.quote(key[0], safe=""))
                 .replace("{page}", urllib.parse.quote(key[1], safe="")).replace("{sha256}", sha))
         status, body = fetch(path)
         if status == 404:
+            not_found += 1
             continue  # the tile has moved on four images since: its next render is fetched instead
         if status != 200:
             raise AssertionError("the renders host did not serve an image its socket named")
+        served += 1
         if hashlib.sha256(body).hexdigest() != sha:
             raise AssertionError("an image is not the one its render names")
         width, height, picture = decode_picture(body)
@@ -1241,6 +1271,8 @@ def prove_pages(connection, deadline, probe, fetch, listed=None):
                   "lumaSpreadMin": min(s for _, _, s in shown.values())}
         if flat:
             detail["flatPictures"] = sum(len(v) for v in flat.values())
+        if not_found:
+            detail["notFound"] = not_found
         return detail
     for side in PAGES_SIDES:
         if side not in rendered:
@@ -1252,9 +1284,12 @@ def prove_pages(connection, deadline, probe, fetch, listed=None):
         probe.seen = {"page": index[page], "side": side, "flatPictures": len(flat[blank[0]]),
                       "lumaSpreadMax": max(flat[blank[0]]), "blankTiles": len(blank)}
         raise AssertionError("every picture a page's tile sent is flat: a blank tile")
+    if not_found and not served:
+        probe.seen = {"notFound": not_found, "shown": len(shown), "tiles": len(want)}
+        raise AssertionError("the renders host answered 404 for every image its socket named")
     missing = [k for k in want if k not in shown]
     probe.seen = {"missing": [{"page": index[p], "side": s} for s, p in missing[:10]],
-                  "shown": len(shown), "tiles": len(want), "keptRenders": kept}
+                  "shown": len(shown), "tiles": len(want), "keptRenders": kept, "notFound": not_found}
     raise TimeoutError("a page's tile sent no picture in time")
 
 

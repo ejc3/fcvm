@@ -1038,15 +1038,22 @@ def jpeg(source, size="640x360"):
 
 class FakeRendersHost:
     """A renders host's frame socket on loopback as a viewer meets it (fleet/PROTOCOL.md, "The frame
-    socket"): TLS with a throwaway CA, the WebSocket upgrade, the viewer's `want`, the hello and one
-    render per tile; and the images, over HTTPS on the same name and port. `images` maps (side,
-    page) to the JPEG the tile's render names; a tile without one sends no render."""
+    socket"): TLS with a throwaway CA, the WebSocket upgrade, the viewer's `want`, the hello and the
+    tiles' renders; and the images, over HTTPS on the same name and port. `images` maps (side, page)
+    to the JPEG, or the ordered list of JPEGs, the tile's renders name; a tile without one sends no
+    render. An image whose sha256 is in `not_found` answers 404. After a render whose image is in
+    `hold`, nothing more is sent until that image has been requested. `hello_at=False` leaves `at`
+    out of the hello."""
 
-    def __init__(self, test, family, pages, images, render_at=None):
+    def __init__(self, test, family, pages, images, render_at=None, not_found=(), hold=(), hello_at=True):
         import ssl as _ssl
-        self.pages, self.images, self.first, self.gets = pages, images, [], []
-        self.render_at = render_at
-        self.by_sha = {hashlib.sha256(body).hexdigest(): body for body in images.values()}
+        self.pages, self.first, self.gets = pages, [], []
+        self.images = {k: v if isinstance(v, list) else [v] for k, v in images.items()}
+        self.render_at, self.hello_at = render_at, hello_at
+        sha = lambda body: hashlib.sha256(body).hexdigest()
+        self.not_found, self.hold = {sha(b) for b in not_found}, {sha(b) for b in hold}
+        self.by_sha = {sha(body): body for bodies in self.images.values() for body in bodies}
+        self.requested, self.changed = set(), threading.Condition()
         af, host = (socket.AF_INET, "127.0.0.1") if family == "v4" else (socket.AF_INET6, "::1")
         self.listener = socket.socket(af, socket.SOCK_STREAM)
         self.listener.bind((host, 0))
@@ -1080,11 +1087,15 @@ class FakeRendersHost:
             path = head.split(b" ")[1].decode()
             self.gets.append(path)
             m = re.fullmatch(r"/shot/([a-z]+)/([^/]+)/([0-9a-f]{64})\.jpg", path)
-            body = self.by_sha.get(m[3]) if m else None
+            body = self.by_sha.get(m[3]) if m and m[3] not in self.not_found else None
             status = b"200 OK" if body is not None else b"404 Not Found"
             body = body if body is not None else b""
             s.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
                       + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            if m:
+                with self.changed:
+                    self.requested.add(m[3])
+                    self.changed.notify_all()
             return
         key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
         accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
@@ -1092,14 +1103,28 @@ class FakeRendersHost:
                   b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         self.first.append(read_client_message(s))
         now = int(time.time() * 1000)
-        send_server(s, {"type": "hello", "v": 1, "at": now, "sides": ["fcvm", "kitesurf"],
-                        "pages": [{"id": p, "url": f"https://{p}/"} for p in self.pages],
-                        "shot": "/shot/{side}/{page}/{sha256}.jpg"})
-        for (side, page), body in self.images.items():
-            send_server(s, {"type": "render", "side": side, "page": page, "seq": 1,
-                            "at": self.render_at if self.render_at is not None else now, "ms": 288.8,
-                            "ok": True, "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body),
-                            "level": 1, "skipped": 0})
+        hello = {"type": "hello", "v": 1, "at": now, "sides": ["fcvm", "kitesurf"],
+                 "pages": [{"id": p, "url": f"https://{p}/"} for p in self.pages],
+                 "shot": "/shot/{side}/{page}/{sha256}.jpg"}
+        if not self.hello_at:
+            del hello["at"]
+        send_server(s, hello)
+        # The renders go out in one write, so a viewer reading one finds the rest already there,
+        # until a held image: then nothing more until the viewer has asked for it.
+        batch = types.SimpleNamespace(data=[])
+        batch.sendall = batch.data.append
+        for seq, ((side, page), bodies) in enumerate(self.images.items()):
+            for n, body in enumerate(bodies):
+                sha = hashlib.sha256(body).hexdigest()
+                send_server(batch, {"type": "render", "side": side, "page": page, "seq": seq * 100 + n,
+                                    "at": self.render_at if self.render_at is not None else int(time.time() * 1000),
+                                    "ms": 288.8, "ok": True, "sha256": sha, "bytes": len(body), "level": 1, "skipped": 0})
+                if sha in self.hold:
+                    s.sendall(b"".join(batch.data))
+                    batch.data.clear()
+                    with self.changed:
+                        self.changed.wait_for(lambda: sha in self.requested, timeout=10)
+        s.sendall(b"".join(batch.data))
         time.sleep(5)
 
 
@@ -1115,6 +1140,8 @@ class PagesProbeTests(unittest.TestCase):
         cls.dir = tempfile.TemporaryDirectory()
         make_certs(cls.dir.name)
         cls.picture, cls.blank, cls.small = jpeg("testsrc"), jpeg("color=c=white"), jpeg("testsrc", "64x48")
+        # Another page's picture: an image a tile showed before its latest.
+        cls.earlier = jpeg("testsrc2")
 
     @classmethod
     def tearDownClass(cls):
@@ -1239,6 +1266,63 @@ class PagesProbeTests(unittest.TestCase):
         [(half, tile)] = smoke.tiles_of(self.state(v6, "v6"), "pages")
         p = smoke.probe_tile("pages", half, tile, "v4", None, "v-1", [])
         self.assertEqual((p.ok, p.error[1]), (False, "the coordinator publishes no URL for this tile in this family"))
+
+    def shot(self, side, page, body):
+        return f"/shot/{side}/{page}/{hashlib.sha256(body).hexdigest()}.jpg"
+
+    def test_a_tiles_latest_render_is_fetched_not_a_stale_one(self):
+        # Stand-in review of #2785, finding 1: the host queues a render per tile every 500 ms and
+        # keeps four images a tile, so a probe that fetches renders in arrival order can ask only
+        # for images already gone. The page fetches a tile's current image; so must the probe.
+        images = self.every_tile()
+        images[("fcvm", "example.com")] = [self.earlier, self.picture]
+        server = FakeRendersHost(self, "v4", self.PAGES, images, not_found=[self.earlier])
+        p = self.probe(server)
+        self.assertTrue(p.ok, p.line())
+        self.assertEqual([g for g in server.gets if g.startswith("/shot/fcvm/example.com/")],
+                         [self.shot("fcvm", "example.com", self.picture)])
+
+    def test_a_host_that_answers_404_for_every_image_says_so(self):
+        # Stand-in review of #2785, finding 1: an all-404 host is not "no picture in time".
+        server = FakeRendersHost(self, "v4", self.PAGES, self.every_tile(), not_found=[self.picture])
+        p = self.probe(server)
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "the renders host answered 404 for every image its socket named")
+        self.assertEqual(p.seen["notFound"], 4)
+
+    def test_a_404_is_followed_by_the_tiles_next_render(self):
+        # Stand-in review of #2785, finding 4: the tile moved on while its image was fetched.
+        images = self.every_tile()
+        images[("kitesurf", "example.org")] = [self.earlier, self.picture]
+        server = FakeRendersHost(self, "v4", self.PAGES, images, not_found=[self.earlier], hold=[self.earlier])
+        p = self.probe(server)
+        self.assertTrue(p.ok, p.line())
+        self.assertEqual(p.detail["notFound"], 1)
+        self.assertEqual([g for g in server.gets if g.startswith("/shot/kitesurf/example.org/")],
+                         [self.shot("kitesurf", "example.org", b) for b in (self.earlier, self.picture)])
+
+    def test_a_flat_picture_is_followed_by_the_tiles_next_render(self):
+        # Stand-in review of #2785, finding 4: a page drawn blank for a moment, then drawn.
+        images = self.every_tile()
+        images[("fcvm", "example.org")] = [self.blank, self.picture]
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, images, hold=[self.blank]))
+        self.assertTrue(p.ok, p.line())
+        self.assertEqual(p.detail["flatPictures"], 1)
+
+    def test_a_hello_without_its_time_fails(self):
+        # Stand-in review of #2785, finding 2: without `at` no render can be told from a kept one.
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, self.every_tile(), hello_at=False))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "the frame socket's hello carries no time")
+
+    def test_a_renders_host_the_coordinator_lists_no_pages_for_fails(self):
+        # Stand-in review of #2785, finding 3: /live carries `pages` whenever it carries a host.
+        server = FakeRendersHost(self, "v4", self.PAGES, self.every_tile())
+        state = self.state(server)
+        del state["renders"]["pages"]
+        p = self.probe(server, state=state)
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "the coordinator lists no pages for the renders host")
 
     def test_the_pages_constants_are_the_pages(self):
         source = (HERE.parent / "web" / "core" / "pages-frames.ts").read_text()
