@@ -257,6 +257,8 @@ class Worker:
                         "sanitized": True, "phone_clone": slot.startswith("host-"),
                         "windows_sandbox": slot.startswith("host-"), "viewer_path": "viewer-path" in args[3:]}
                     self.viewer_asks.append((slot, "viewer-path" in args[3:]))
+                    if "viewer-path" in args[3:]:
+                        value["viewer_reported"] = [{"mode": "starts", "ok": False}]
                     value.update(self.tls)
                     if self.bad_proof:
                         value[self.bad_proof] = False
@@ -1401,6 +1403,9 @@ print("warm-log-permissions-pass")
         result = self.run_driver()
         self.assertEqual({k: result["images"][k]["validation"]["viewer_path"] for k in ("host", "tile")},
                          {"host": True, "tile": False})
+        # A check that is only reported does not stop the image, and the record keeps it.
+        self.assertEqual({k: result["images"][k]["validation"].get("viewer_reported") for k in ("host", "tile")},
+                         {"host": [{"mode": "starts", "ok": False}], "tile": None})
         self.assertEqual(sorted(self.worker.viewer_asks),
                          sorted([("host-verify", True), ("host-verify", False), ("host-verify", False),
                                  ("tile-verify", False), ("tile-verify", False), ("tile-verify", False)]))
@@ -1948,6 +1953,10 @@ else:
                  {"mode": "wall", "tile": "fcvm:1", "family": "v6", "ok": True},
                  {"mode": "minecraft", "tile": "mc:1", "family": "v4", "ok": False, "step": "connect",
                   "error": "wss://mc-1-abcdefgh-v4.example/view?admit=secret"}]
+        # A mode the smoke only reports fails nothing, and the record keeps how it went.
+        starts = [{"mode": "starts", "tile": "starts", "family": "v4", "ok": False, "reported": True,
+                   "step": "starts verified tick", "error": "timed out"},
+                  {"mode": "starts", "tile": "starts", "family": "v6", "ok": True, "reported": True}]
         ran = []
         class Done:
             def __init__(self, code): self.returncode = code
@@ -1963,11 +1972,16 @@ else:
                 (1, {"v6": lines}, [{"mode": "windows", "tile": "win:1", "family": "v6", "step": "connect", "error": "timed out"},
                                     {"mode": "minecraft", "tile": "mc:1", "family": "v4", "step": "connect"}]),
                 (0, {"v4": lines[1:2], "v6": lines[1:2]}, []),
+                (0, {"v4": lines[1:2] + starts}, []),
                 (2, {}, [{"step": "the viewer-path acceptance could not run"}])):
             with self.subTest(code=code), real() as directory, \
                     patch.object(guest.tempfile, "TemporaryDirectory", lambda dir=None: real(dir=directory)), \
                     patch.object(guest.subprocess, "run", run(code, written)):
-                self.assertEqual(guest.viewer_proof(), expected)
+                failures, reported = guest.viewer_proof()
+                self.assertEqual(failures, expected)
+                self.assertEqual(reported, [
+                    {"mode": "starts", "tile": "starts", "family": "v4", "step": "starts verified tick", "error": "timed out", "ok": False},
+                    {"mode": "starts", "tile": "starts", "family": "v6", "ok": True}] if starts[0] in written.get("v4", []) else [])
         self.assertTrue(ran[0][0][1].endswith("fleet/tools/viewer-acceptance.sh"), ran)
         self.assertEqual({keep for _, keep in ran}, {"1"}, "the script keeps its results for the validator to read")
         one = [{"mode": "windows", "tile": "win:1", "family": "v6", "step": "connect", "error": "timed out"}]

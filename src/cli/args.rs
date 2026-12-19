@@ -245,7 +245,8 @@ pub struct FleetStartsDemoArgs {
     #[arg(long, default_value = "0.0.0.0:8090")]
     pub listen: String,
 
-    /// Target verified starts per second in Ping mode
+    /// Most starts per second. The demo begins at 10 a second (or here, if lower), starts more
+    /// only while every VM answers within half its lease, and fewer when VMs miss it
     #[arg(long, default_value_t = 1000)]
     pub rate: u32,
 
@@ -1174,7 +1175,8 @@ pub struct FleetAgentArgs {
     #[arg(long)]
     pub starts_image: Option<String>,
 
-    /// Starts mode: target verified starts/s on this shared host when a viewer is connected
+    /// Starts mode: most starts/s on this shared host while a viewer is connected
+    /// (`starts-demo --rate`, which begins at 10 and rises only while the VMs answer early)
     #[arg(long, default_value_t = 200)]
     pub starts_rate: u32,
 

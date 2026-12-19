@@ -126,6 +126,13 @@ published ports; the security group's range is checked by ejc3/aws's test agains
 `fleet/published-ports.json` and, end to end, by the staging smoke. On a gpubox:
 `sudo FCVM=<fcvm> fleet/tools/viewer-acceptance.sh`.
 
+**Starts is checked and only reported.** Its check asks for one VM whose program answers within
+5 s of its start. No fleet host has passed it yet, so its result is printed (`"reported": true`,
+and `viewer_reported` in the validation record) and changes neither the smoke's exit nor what the
+release gate decides (`REPORTED` in `fleet/coord/stage-smoke.py`). The demo starts 10 VMs a second
+at first. It starts more only while every VM answers within half of the 5 s, and fewer when VMs
+miss it, down to one every 5 s (`StartRate` in `src/fleet/starts.rs`).
+
 **The soak.** A dispatch of the smoke (`.github/workflows/fleet-viewer-smoke.yml`, and
 `fleet-prod-smoke.yml` for prod) with `hold_minutes` and `soak_servers` keeps the IPv4 viewer's
 seat that long and judges Minecraft mode by every server of every host, not the 16 the state

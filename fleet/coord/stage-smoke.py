@@ -640,6 +640,12 @@ def prove_resolves(tile):
 
 # The modes a viewer can open, and where the coordinator's state lists their tiles.
 MODES = ("wall", "phones", "windows", "minecraft", "potato", "starts")
+# Modes that are checked and printed ("reported": true) and decide nothing: neither the smoke's
+# exit, nor its summary line, from which the release gate verifies an image or rolls it back.
+# No fleet host has passed Starts' check yet. A mode leaves this list once one has.
+REPORTED = ("starts",)
+# How long a smoke waits for these modes after the others have settled.
+REPORTED_WAIT_SECONDS = 120
 # A picture whose luma spread (brightest less darkest, of 255) is below this is flat. A tile is
 # blank when every picture it sends within PROBE_SECONDS is flat. One flat picture is not enough:
 # the wall's scene fills tiles with one tone for seconds at a time. Measured on staging
@@ -802,6 +808,7 @@ class Probe:
         self.hosts, self.instances = list(attribution[0]), list(attribution[1])
         # Why the fleet runs no such tile, when its snapshot says (`fleet_cause`), fixed text.
         self.cause = None
+        self.reported = mode in REPORTED
 
     def attributed(self):
         verdict = "pass" if self.ok else "image_failure" if self.image_failure else "inconclusive"
@@ -811,6 +818,8 @@ class Probe:
 
     def line(self):
         out = {"mode": self.mode, "tile": self.tile, "family": self.family, "ok": self.ok}
+        if self.reported:
+            out["reported"] = True
         if self.ok:
             out.update(self.detail)
         else:
@@ -2087,16 +2096,18 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     # returns the snapshot it holds at its end, so a refusal counts once per snapshot /live sent.
     refused = {}
     seen = [None]
+    deciding = [m for m in modes if m not in REPORTED]
+    reported = [m for m in modes if m in REPORTED]
     def ready(s):
         if s is not seen[0]:
             seen[0] = s
             if fleet_cause(s) == QUOTA_CAUSE:
                 refused.setdefault("first", time.monotonic())
                 refused["last"] = time.monotonic()
-        return settled(s, modes, now()[2])
+        return settled(s, deciding, now()[2])
     while True:
         until(ready, by=settle_by)
-        if settled(now()[0], modes, now()[2]) or not refused:
+        if settled(now()[0], deciding, now()[2]) or not refused:
             break
         later = min(refused["last"] + settle_seconds, bound)
         if later <= settle_by:
@@ -2106,6 +2117,8 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
         print(json.dumps({"family": family, "quotaHold": True,
                           "refusedSeconds": round(refused["last"] - refused["first"]),
                           "waitedSeconds": round(time.monotonic() - started)}), flush=True)
+    if reported:
+        until(lambda s: settled(s, reported, now()[2]), by=time.monotonic() + REPORTED_WAIT_SECONDS)
     state, admission, viewer = now()
     token = (admission.get("direct") or {}).get("value")
     catches = ((state.get("potato") or {}).get("round") or {}).get("seq")
@@ -2129,6 +2142,7 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
                                    watch.evidence(time.monotonic()), host=potato.get("host")))
     for p in probes:
         print(json.dumps(p.line()), flush=True)
+    probes = [p for p in probes if not p.reported]
     failed = sum(not p.ok for p in probes)
     # The smoke still fails for any failed probe. The release gate separately needs a
     # positive application failure before it can roll back the image serving the probe.

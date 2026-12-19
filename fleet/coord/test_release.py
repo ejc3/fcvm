@@ -1765,6 +1765,57 @@ class AttributionTests(unittest.TestCase):
                                                    "instances": []}])
 
 
+class ReportedModeTests(unittest.TestCase):
+    """Starts is checked and reported, and decides nothing: its failure neither fails the smoke nor
+    reaches the summary, from which the release gate verifies an image or rolls it back."""
+
+    WALL = {"tiles": [{"id": "t:1", "half": "fcvm", "phase": "running", "host": "i-0example0host00b",
+                       "frame_url": "wss://t.fcvm.dev/frames"}]}
+    STARTS = {"starts": {"host": "i-0example0host00b", "url": "wss://starts.fcvm.dev/starts/v1", "v4_url": None}}
+
+    def run_path(self, modes, state, ok):
+        clock, waits, out = [0.0], [], io.StringIO()
+        def until(predicate, by=None):
+            waits.append((by - clock[0], predicate(state)))
+            clock[0] = clock[0] if waits[-1][1] else by
+            return state
+        def probe_all(jobs):
+            probes = []
+            for mode, _, tile, family, *_ in jobs:
+                p = smoke.Probe(mode, tile.get("id"), family, smoke.tile_attribution(tile))
+                p.ok, p.step, p.error = ok[mode], "starts verified tick", ("TimeoutError", "timed out")
+                probes.append(p)
+            return probes
+        with patch.object(smoke.time, "monotonic", lambda: clock[0]), patch.object(smoke, "probe_all", probe_all), \
+                contextlib.redirect_stdout(out):
+            failed = smoke.viewer_path("v6", modes, False, [], until, None, lambda: (state, {}, "v-1"))
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        return failed, lines, next(l for l in lines if "attribution" in l), waits
+
+    def test_a_failing_starts_is_printed_and_decides_nothing(self):
+        # As the image acceptance asks for it (a mode of its own) and as staging finds it (served,
+        # and not among the modes).
+        for modes in (("wall", "starts"), ("wall",)):
+            with self.subTest(modes=modes):
+                failed, lines, summary, _ = self.run_path(modes, {**self.WALL, **self.STARTS}, {"wall": True, "starts": False})
+                self.assertEqual(failed, 0)
+                self.assertEqual([(e["mode"], e["ok"]) for e in summary["attribution"]], [("wall", True)])
+                self.assertEqual((summary["probes"], summary["failed"]), (1, 0))
+                self.assertEqual([l for l in lines if l.get("mode") == "starts"],
+                                 [{"mode": "starts", "tile": "starts", "family": "v6", "ok": False, "reported": True,
+                                   "step": "starts verified tick", "errorType": "TimeoutError", "error": "timed out"}])
+
+    def test_a_starts_that_never_came_up_is_printed_after_a_short_wait(self):
+        failed, lines, summary, waits = self.run_path(("wall", "starts"), self.WALL, {"wall": True})
+        self.assertEqual((failed, summary["probes"]), (0, 1))
+        self.assertEqual([l["error"] for l in lines if l.get("reported")], ["the coordinator reports no tiles of this mode"])
+        self.assertEqual(waits, [(600, True), (smoke.REPORTED_WAIT_SECONDS, False)])
+
+    def test_every_other_mode_still_decides(self):
+        failed, _, summary, _ = self.run_path(("wall", "starts"), {**self.WALL, **self.STARTS}, {"wall": False, "starts": True})
+        self.assertEqual((failed, summary["failed"]), (1, 1))
+
+
 class HostLocalTests(unittest.TestCase):
     """The image factory's validator has a builder security group that admits no inbound port and
     lets out only 80, 443 and 53 over IPv4, so a host-image acceptance that went out through the

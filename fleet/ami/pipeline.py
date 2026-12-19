@@ -695,6 +695,9 @@ class Pipeline:
             require(kind != "host" or result.get("windows_sandbox") is True, "candidate Windows sandbox failed")
             require(not viewer or result.get("viewer_path") is True,
                     "candidate viewer path failed: " + viewer_summary(result.get("viewer_failures")))
+            if viewer:
+                reported = result.get("viewer_reported") or []
+                print(json.dumps({"viewerReported": reported}), flush=True)
             require(re.fullmatch(r"[0-9a-f-]{36}", result.get("boot_id", "")), "candidate has no boot identity")
             boots.append(result["boot_id"])
         require(len(set(boots)) == 3, "cold boot, reboot and stop/start did not produce three boots")
@@ -702,6 +705,8 @@ class Pipeline:
         # The validation record (the manifest the publisher reads) is the last boot's result; the
         # viewer path was proved on the cold boot.
         result["viewer_path"] = kind == "host"
+        if kind == "host":
+            result["viewer_reported"] = reported
         del result["boot_id"]
         return result
 

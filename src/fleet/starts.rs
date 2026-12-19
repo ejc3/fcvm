@@ -86,13 +86,124 @@ const MAX_PAINT_RETRIES: u8 = 3;
 /// Musical beat grid period for Beat Arm mode (120 BPM = 500 ms per beat, matching starts-audio).
 const BEAT_PERIOD_US: u64 = 500_000;
 
-/// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
-/// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
-fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
-    *frac_accum += rate;
-    let count = *frac_accum / 20;
-    *frac_accum %= 20;
+/// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick at `rate_milli`
+/// thousandths of a start per second. Most ticks of a low rate launch nothing.
+fn tick_dispatch_count(rate_milli: u32, frac_accum: &mut u32) -> u32 {
+    *frac_accum += rate_milli;
+    let count = *frac_accum / 20_000;
+    *frac_accum %= 20_000;
     count
+}
+
+/// Starts per second the demo begins with, in thousandths. `--rate` is the highest it may reach.
+const FIRST_RATE_MILLI: u32 = 10_000;
+/// The lowest rate the demo falls to: a start every 5 s, so with the default lease one VM at a time.
+const LOWEST_RATE_MILLI: u32 = 200;
+
+/// The rate Ping and Show start VMs at. A VM that answers after its lease is killed and shows
+/// nothing, so a rate above what the host can hold loses every VM. The rate rises only while
+/// every VM started at it answers within half the lease, and falls when VMs miss the lease.
+struct StartRate {
+    milli: u32,
+    most_milli: u32,
+    lease_ms: u64,
+    /// Counts the changes. A VM carries the count it was started under, and only VMs of the
+    /// present count are judged: those before it ran at another rate.
+    step: u64,
+    answered: u32,
+    missed: u32,
+    slowest_us: u64,
+    /// A start was left out because every store was at its in-flight limit, so the host was
+    /// not given this rate and its answers say nothing for a higher one.
+    held_back: bool,
+}
+
+impl StartRate {
+    fn new(most_per_s: u32, lease_ms: u64) -> Self {
+        let most_milli = most_per_s.max(1).saturating_mul(1000);
+        Self {
+            milli: FIRST_RATE_MILLI.min(most_milli),
+            most_milli,
+            lease_ms,
+            step: 0,
+            answered: 0,
+            missed: 0,
+            slowest_us: 0,
+            held_back: false,
+        }
+    }
+
+    /// The VMs that judge a rate: one second of starts, and at least three.
+    fn enough(&self) -> u32 {
+        (self.milli / 1000).max(3)
+    }
+
+    fn move_to(&mut self, milli: u32) {
+        let to = milli.clamp(LOWEST_RATE_MILLI, self.most_milli);
+        if to < self.milli {
+            info!(
+                from = self.milli as f64 / 1000.0,
+                to = to as f64 / 1000.0,
+                answered = self.answered,
+                missed = self.missed,
+                lease_ms = self.lease_ms,
+                "starts: VMs missed their lease, starting fewer a second"
+            );
+        } else if to > self.milli {
+            debug!(
+                to = to as f64 / 1000.0,
+                "starts: every VM answered early, starting more a second"
+            );
+        }
+        if to != self.milli {
+            self.step += 1;
+        }
+        self.milli = to;
+        self.answered = 0;
+        self.missed = 0;
+        self.slowest_us = 0;
+        self.held_back = false;
+    }
+
+    /// Take one finished VM: its start-to-PONG time, or `None` when it missed its lease.
+    fn finished(&mut self, step: u64, answer_us: Option<u64>) {
+        if step != self.step {
+            return;
+        }
+        match answer_us {
+            Some(us) => {
+                self.answered += 1;
+                self.slowest_us = self.slowest_us.max(us);
+            }
+            None => self.missed += 1,
+        }
+        // One lost VM can have a cause of its own; more than one in five is the rate.
+        if self.missed * 5 > self.enough() {
+            let to = if self.answered == 0 {
+                self.milli / 4
+            } else {
+                self.milli / 2
+            };
+            self.move_to(to);
+        } else if self.answered + self.missed >= self.enough() {
+            let early = self.missed == 0 && self.slowest_us <= self.lease_ms * 1000 / 2;
+            let to = if early && !self.held_back {
+                self.milli + (self.milli / 4).max(1)
+            } else {
+                self.milli
+            };
+            self.move_to(to);
+        }
+    }
+}
+
+/// A finished VM as [`StartRate::finished`] takes it.
+fn answer_us(done: &CompletedVm) -> Option<u64> {
+    let flags = done.rec.flags;
+    ((flags & REC_FLAG_VERIFIED_MAC) != 0 && (flags & REC_FLAG_FAILED) == 0).then(|| {
+        // An armed VM waits for its beat between ready and PING; that wait is not the host's.
+        u64::from(done.rec.d_ready_us) + u64::from(done.rec.d_pong_us)
+    })
 }
 
 /// Next beat-grid timestamp strictly after `now_us` for `period_us` beat spacing.
@@ -1377,17 +1488,17 @@ impl ShowSessionState {
     }
 }
 
-/// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
-/// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
-/// `RESTORE -> GET -> SET -> SNAPSHOT --stop` lineages in Remember mode.
+/// Paced launcher dispatching at most `most_per_s` starts/s ([`StartRate`]) across all configured
+/// stores in Ping and Show modes (acquiring admission credits BEFORE spawning tasks), and driving
+/// serialized stateful `RESTORE -> GET -> SET -> SNAPSHOT --stop` lineages in Remember mode.
 async fn run_launcher(
     engine: Arc<SharedEngine>,
     cfg: Arc<WorkerConfig>,
-    rate: u32,
+    most_per_s: u32,
     idle_pause: bool,
     tx: mpsc::Sender<CompletedVm>,
 ) {
-    let rate = rate.max(1);
+    let start_rate = Arc::new(Mutex::new(StartRate::new(most_per_s, cfg.lease_ms)));
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sweep_tile: u16 = 0;
@@ -1429,7 +1540,11 @@ async fn run_launcher(
             continue;
         }
         let (mode, scene_id, board_rev) = engine.mode_scene_rev();
-        let count = tick_dispatch_count(rate, &mut frac_accum);
+        let (rate_milli, rate_step) = {
+            let r = start_rate.lock().unwrap();
+            (r.milli, r.step)
+        };
+        let count = tick_dispatch_count(rate_milli, &mut frac_accum);
 
         match mode {
             StartsMode::Ping => {
@@ -1438,6 +1553,7 @@ async fn run_launcher(
                     // instead of building an unbounded queue of sleeping tasks.
                     let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
                     else {
+                        start_rate.lock().unwrap().held_back = true;
                         break;
                     };
                     let injected = engine.injected_tiles.lock().unwrap().pop_front();
@@ -1466,12 +1582,15 @@ async fn run_launcher(
                     let cfg_c = Arc::clone(&cfg);
                     let engine_c = Arc::clone(&engine);
                     let tx_c = tx.clone();
+                    let start_rate_c = Arc::clone(&start_rate);
                     tokio::spawn(async move {
                         let done = execute_real_vm_cycle(
                             &engine_c, &cfg_c, store_slot, permit, board_rev, target, vm_seq,
                             nonce, false,
                         )
                         .await;
+                        let answer = answer_us(&done);
+                        start_rate_c.lock().unwrap().finished(rate_step, answer);
                         let _ = tx_c.send(done).await;
                     });
                 }
@@ -1507,6 +1626,7 @@ async fn run_launcher(
                     // leave remaining scene deltas queued instead of spawning waiting tasks.
                     let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
                     else {
+                        start_rate.lock().unwrap().held_back = true;
                         break;
                     };
                     let Some(target) = show_state.pop_next(is_paint) else {
@@ -1518,12 +1638,15 @@ async fn run_launcher(
                     let cfg_c = Arc::clone(&cfg);
                     let engine_c = Arc::clone(&engine);
                     let tx_c = tx.clone();
+                    let start_rate_c = Arc::clone(&start_rate);
                     tokio::spawn(async move {
                         let done = execute_real_vm_cycle(
                             &engine_c, &cfg_c, store_slot, permit, board_rev, target, vm_seq,
                             nonce, armed,
                         )
                         .await;
+                        let answer = answer_us(&done);
+                        start_rate_c.lock().unwrap().finished(rate_step, answer);
                         if is_paint {
                             let ok = (done.rec.flags & REC_FLAG_VERIFIED_MAC) != 0
                                 && (done.rec.flags & REC_FLAG_FAILED) == 0;
@@ -3524,7 +3647,7 @@ mod tests {
             let mut total = 0u32;
             let mut zero_ticks = 0u32;
             for _ in 0..20 {
-                let c = tick_dispatch_count(rate, &mut accum);
+                let c = tick_dispatch_count(rate * 1000, &mut accum);
                 if c == 0 {
                     zero_ticks += 1;
                 }
@@ -3538,6 +3661,81 @@ mod tests {
                 assert!(zero_ticks > 0, "rate={rate} must emit zero-launch ticks");
             }
         }
+    }
+
+    /// Give `r` one judged batch of VMs that all end the same way.
+    fn batch(r: &mut StartRate, answer: Option<u64>) {
+        let step = r.step;
+        for _ in 0..r.enough() {
+            r.finished(step, answer);
+        }
+    }
+
+    #[test]
+    fn start_rate_begins_low_and_rises_only_while_vms_answer_early() {
+        let mut r = StartRate::new(200, 5_000);
+        assert_eq!(r.milli, 10_000);
+        batch(&mut r, Some(300_000));
+        assert_eq!(r.milli, 12_500);
+        // In time, but later than half the lease: the rate stays.
+        batch(&mut r, Some(3_000_000));
+        assert_eq!(r.milli, 12_500);
+        // The in-flight limit left starts out, so the host was not given this rate.
+        r.held_back = true;
+        batch(&mut r, Some(300_000));
+        assert_eq!(r.milli, 12_500);
+        for _ in 0..40 {
+            batch(&mut r, Some(300_000));
+        }
+        assert_eq!(r.milli, 200_000, "--rate is the most");
+        assert_eq!(StartRate::new(2, 5_000).milli, 2_000);
+    }
+
+    #[test]
+    fn start_rate_falls_until_vms_answer_again() {
+        // A host that holds 0.7 starts a second: above it every VM misses its lease.
+        let mut r = StartRate::new(200, 5_000);
+        let mut moves = 0;
+        while r.milli > 700 {
+            batch(&mut r, None);
+            moves += 1;
+            assert!(
+                moves < 4,
+                "{} starts/s after {moves} batches",
+                r.milli as f64 / 1000.0
+            );
+        }
+        batch(&mut r, Some(2_300_000));
+        assert!(r.milli >= LOWEST_RATE_MILLI && r.milli < 1_000);
+        // Some of the VMs miss it: half the rate.
+        let mut r = StartRate::new(200, 5_000);
+        r.finished(0, Some(300_000));
+        for _ in 0..3 {
+            r.finished(0, None);
+        }
+        assert_eq!(r.milli, 5_000);
+        // One lost VM of ten changes nothing.
+        let mut r = StartRate::new(200, 5_000);
+        r.finished(0, None);
+        for _ in 0..9 {
+            r.finished(0, Some(300_000));
+        }
+        assert_eq!(r.milli, 10_000);
+        for _ in 0..20 {
+            batch(&mut r, None);
+        }
+        assert_eq!(r.milli, LOWEST_RATE_MILLI);
+    }
+
+    #[test]
+    fn start_rate_ignores_vms_started_at_an_earlier_rate() {
+        let mut r = StartRate::new(200, 5_000);
+        batch(&mut r, None);
+        assert_eq!((r.milli, r.step), (2_500, 1));
+        for _ in 0..30 {
+            r.finished(0, None);
+        }
+        assert_eq!(r.milli, 2_500);
     }
 
     #[tokio::test]

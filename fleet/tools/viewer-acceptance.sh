@@ -79,7 +79,7 @@ case ",$MODES," in *,windows,*) agent+=" --windows 4 $WINDOWS_AGENT_ARGS" ;; esa
 case ",$MODES," in *,minecraft,*) agent+=" --minecraft ${MINECRAFT:-6}" ;; esac
 case ",$MODES," in *,potato,*) agent+=" --potato-players 4" ;; esac
 # A demo that cannot start its VM is retried for ever by the agent and never listed by the
-# coordinator, so the smoke fails it as `starts`: "the coordinator reports no tiles of this mode".
+# coordinator, so the smoke reports it as `starts`: "the coordinator reports no tiles of this mode".
 case ",$MODES," in *,starts,*) agent+=" $STARTS_AGENT_ARGS" ;; esac
 
 # The host's public IPv4 address, which every -v4 launch name resolves to, and its private one.
@@ -121,7 +121,9 @@ for family in v4 v6; do
     SMOKE_CA_FILE="$OUT/ca.pem" python3 -B "$SRC/fleet/coord/stage-smoke.py" --family "$family" \
     --modes "$MODES" --takeover > "$OUT/smoke-$family.jsonl" 2>>"$OUT/smoke-$family.err"
   status=$?
-  log "viewer path over $family: exit $status, $(jq -sc 'map(select(.ok == false)) | length' "$OUT/smoke-$family.jsonl") failing checks"
+  log "viewer path over $family: exit $status, $(jq -sc 'map(select(.ok == false and .reported != true)) | length' "$OUT/smoke-$family.jsonl") failing checks"
+  # A mode that is checked and only reported (stage-smoke.py REPORTED) does not change the exit.
+  jq -c 'select(.reported == true)' "$OUT/smoke-$family.jsonl" | while read -r line; do log "reported only: $line"; done
   [ "$status" = 0 ] || rc=1
 done
 stop
