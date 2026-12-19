@@ -3832,7 +3832,9 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     the file's holes (`SEEK_HOLE`) on a thread of its own and publishes the map when it is
     whole (`published the hole map` with `hole_mib` and `build_ms`). Until then every
     fault is served from the file, which reads a hole as zeros. The memory file is
-    flushed (`fdatasync`) first, on that thread. fuse-pipe with the writeback cache in a
+    flushed first, on that thread, with FIEMAP's sync flag, because `fdatasync` does
+    nothing on an overlay mounted `volatile`, as podman mounts a container's root with
+    `--rm`; with `fdatasync` where there is no FIEMAP. fuse-pipe with the writeback cache in a
     nested L1 answers `SEEK_HOLE` from what it has written back. btrfs looks at every
     dirty run of the file for each seek and holds a lock meanwhile that page reads and
     the writeback need: a restore right after an import, with 13 GB of the memory file

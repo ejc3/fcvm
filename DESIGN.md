@@ -4260,8 +4260,9 @@ reads no data and does not delay the bind (the walk costs about 1.7 us per data 
 btrfs, about 3.9 s for a file of 2.3 million runs). It publishes the map once, whole,
 through a `OnceLock`: a fault sees either no map or all of it. Until then every fault is
 served from the file, which reads a hole as zeros, so only the saving waits. A file without
-holes costs one branch per fault. The memory file is flushed with `fdatasync` before the
-walk, on the same thread: fuse-pipe forwards `SEEK_HOLE` to the host, so in a nested L1
+holes costs one branch per fault. The memory file is flushed before the walk, on the same
+thread, with FIEMAP's sync flag, and with `fdatasync` on a filesystem that has no FIEMAP
+(an overlay mounted `volatile` ignores `fdatasync`): fuse-pipe forwards `SEEK_HOLE` to the host, so in a nested L1
 with the writeback cache a page still dirty in the L1 would read as a hole. btrfs
 answers each seek under a lock on the rest of the file, and looks at every dirty run
 there, while page reads and the writeback wait for the lock: a file of 122,070 dirty
