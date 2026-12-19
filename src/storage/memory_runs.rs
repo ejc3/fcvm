@@ -17,6 +17,10 @@ pub const MEMORY_RUNS_FILE: &str = "memory.runs";
 /// A page of guest memory. Such a snapshot is not restored on huge pages.
 pub const PAGE: u64 = 4096;
 const MAGIC: &[u8; 8] = b"FCVMRUN1";
+/// The header of a list in an overlay (`crate::uffd::Overlay`). A page that such a list does not
+/// name is the held memory's, where in the list of an image it is zeros. So neither reader takes
+/// the other's list.
+const OVERLAY_MAGIC: &[u8; 8] = b"FCVMOVR1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryRuns {
@@ -27,12 +31,22 @@ pub struct MemoryRuns {
 
 impl MemoryRuns {
     pub fn read(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        Self::parse(&bytes).with_context(|| format!("{} is not a list of runs", path.display()))
+        Self::read_as(MAGIC, path)
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self> {
-        let rest = bytes.strip_prefix(MAGIC).context("it has another header")?;
+    /// Read one of an overlay's lists.
+    pub fn read_overlay(path: &Path) -> Result<Self> {
+        Self::read_as(OVERLAY_MAGIC, path)
+    }
+
+    fn read_as(magic: &[u8; 8], path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(magic, &bytes)
+            .with_context(|| format!("{} is not a list of runs", path.display()))
+    }
+
+    fn parse(magic: &[u8; 8], bytes: &[u8]) -> Result<Self> {
+        let rest = bytes.strip_prefix(magic).context("it has another header")?;
         let (words, []) = rest.as_chunks::<8>() else {
             bail!("it ends inside a number");
         };
@@ -99,8 +113,19 @@ pub fn beside(memory_path: &Path) -> Option<PathBuf> {
 /// The bytes of a list, for tests and for whoever makes one.
 #[cfg(test)]
 pub(crate) fn list_of(image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
+    list_with(MAGIC, image_len, runs)
+}
+
+/// The bytes of one of an overlay's lists.
+#[cfg(test)]
+pub(crate) fn overlay_list_of(image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
+    list_with(OVERLAY_MAGIC, image_len, runs)
+}
+
+#[cfg(test)]
+fn list_with(magic: &[u8; 8], image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
     let words = std::iter::once(image_len).chain(runs.iter().flat_map(|(at, len)| [*at, *len]));
-    let mut bytes = MAGIC.to_vec();
+    let mut bytes = magic.to_vec();
     bytes.extend(words.flat_map(u64::to_le_bytes));
     bytes
 }
@@ -113,7 +138,7 @@ mod tests {
 
     #[test]
     fn a_list_reads_back_and_says_what_it_covers() {
-        let list = MemoryRuns::parse(&list_of(16 * P, &[(P, 2 * P), (4 * P, P)])).unwrap();
+        let list = MemoryRuns::parse(MAGIC, &list_of(16 * P, &[(P, 2 * P), (4 * P, P)])).unwrap();
         assert_eq!((list.image_len(), list.data_len()), (16 * P, 3 * P));
         for (offset, len, covered) in [
             (P, 2 * P, true),
@@ -129,17 +154,19 @@ mod tests {
         ] {
             assert_eq!(list.covers(offset, len), covered, "{len} at {offset}");
         }
-        assert!(!MemoryRuns::parse(&list_of(P, &[])).unwrap().covers(0, 1));
+        assert!(!MemoryRuns::parse(MAGIC, &list_of(P, &[]))
+            .unwrap()
+            .covers(0, 1));
     }
 
     /// A list that was cut short, or that lost or doubled a run, would answer data with zeros.
     #[test]
     fn a_list_that_breaks_a_rule_is_refused() {
         let whole = list_of(8 * P, &[(0, P), (2 * P, P)]);
-        MemoryRuns::parse(&whole).unwrap();
+        MemoryRuns::parse(MAGIC, &whole).unwrap();
         for cut in 1..=16 {
             assert!(
-                MemoryRuns::parse(&whole[..whole.len() - cut]).is_err() == (cut != 16),
+                MemoryRuns::parse(MAGIC, &whole[..whole.len() - cut]).is_err() == (cut != 16),
                 "{cut} bytes cut"
             );
         }
@@ -160,7 +187,7 @@ mod tests {
                 list_of(8 * P, &[(P, 0u64.wrapping_sub(P))]),
             ),
         ] {
-            assert!(MemoryRuns::parse(&bytes).is_err(), "{why}");
+            assert!(MemoryRuns::parse(MAGIC, &bytes).is_err(), "{why}");
         }
     }
 

@@ -2093,6 +2093,8 @@ pub enum SnapshotCommands {
     Serve(SnapshotServeArgs),
     /// Run a clone from a snapshot
     Run(Box<SnapshotRunArgs>),
+    /// Keep the memory of a snapshot on this host, for `snapshot run --memory-base`
+    Hold(SnapshotHoldArgs),
     /// List running snapshot servers
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
@@ -2213,6 +2215,20 @@ pub struct SnapshotImportArgs {
     /// such a snapshot, and whoever unpacked the archive sends the memory while the VM starts.
     #[arg(long, requires = "input_dir")]
     pub memory_arrives: bool,
+}
+
+/// Take the memory of a snapshot that was imported with --memory-arrives and keep it until this
+/// command is ended. No VM runs for it. Once all of it is here, one line of JSON on stdout names
+/// it: {"memory_base":PATH}.
+#[derive(Args, Debug)]
+pub struct SnapshotHoldArgs {
+    /// The snapshot
+    pub snapshot: String,
+
+    /// Take its memory from whoever connects to the Unix socket SOCK, which must not exist
+    /// before. The sender does what it does for `snapshot run --memory-from`.
+    #[arg(long, value_name = "SOCK")]
+    pub memory_from: std::path::PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -2626,13 +2642,30 @@ pub struct SnapshotRunArgs {
     #[arg(long, value_name = "SOCK", requires = "snapshot")]
     pub memory_from: Option<std::path::PathBuf>,
 
+    /// Run on memory that `snapshot hold` keeps on this host: FILE is what it printed. The VM
+    /// maps it privately, so VMs share the pages none of them writes. The snapshot was imported
+    /// with --memory-arrives. It is the held one, or one that was made from it and brings an
+    /// overlay. --no-swap would not cover the held memory, which is not this VM's alone.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "snapshot",
+        conflicts_with_all = ["memory_from", "no_swap"]
+    )]
+    pub memory_base: Option<std::path::PathBuf>,
+
+    /// The pages in which the snapshot's memory differs from the held memory: DIR has
+    /// memory.runs, their places, and memory.data, their bytes in the same order.
+    #[arg(long, value_name = "DIR", requires = "memory_base")]
+    pub memory_overlay: Option<std::path::PathBuf>,
+
     /// Write to the new file FILE which 4 MiB pieces of its disks the VM uses, one line of JSON
     /// for each piece at its first use: the disk as an archive of the snapshot names it, the
     /// piece's offset and length in it, and the time in milliseconds since 1970. At most 8,192
     /// pieces of a disk are listed. Whoever sends the snapshot to another host can send these
     /// pieces first. A VM with an image disk cannot be snapshotted then, and any other not before it
     /// has used all of its disk.
-    #[arg(long, value_name = "FILE", conflicts_with = "memory_from")]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["memory_from", "memory_base"])]
     pub record_disk_reads: Option<std::path::PathBuf>,
 
     // ========================================================================
@@ -3532,6 +3565,16 @@ mod tests {
             "--write-set-probe"
         ])
         .is_err());
+    }
+
+    /// --no-swap says that no guest memory is swapped, and it covers the VM's own cgroup only.
+    #[test]
+    fn a_vm_on_held_memory_does_not_promise_no_swap() {
+        let run = ["fcvm", "snapshot", "run", "--snapshot", "s", "--no-swap"];
+        assert!(Cli::try_parse_from(run).is_ok());
+        let on_base = run.into_iter().chain(["--memory-base", "/proc/1/fd/3"]);
+        let refused = Cli::try_parse_from(on_base).unwrap_err();
+        assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// #1079: `snapshot run` takes the prefix a routed clone's address is derived from.
