@@ -107,9 +107,9 @@ struct StartRate {
     milli: u32,
     most_milli: u32,
     lease_ms: u64,
-    /// Counts the changes. A VM carries the count it was started under, and only VMs of the
-    /// present count are judged: those before it ran at another rate.
+    /// Counts the judgements. The first [`StartRate::enough`] VMs started after one are the next.
     step: u64,
+    started: u32,
     answered: u32,
     missed: u32,
     slowest_us: u64,
@@ -126,6 +126,7 @@ impl StartRate {
             most_milli,
             lease_ms,
             step: 0,
+            started: 0,
             answered: 0,
             missed: 0,
             slowest_us: 0,
@@ -155,19 +156,28 @@ impl StartRate {
                 "starts: every VM answered early, starting more a second"
             );
         }
-        if to != self.milli {
-            self.step += 1;
-        }
         self.milli = to;
+        self.step += 1;
+        self.started = 0;
         self.answered = 0;
         self.missed = 0;
         self.slowest_us = 0;
         self.held_back = false;
     }
 
-    /// Take one finished VM: its start-to-PONG time, or `None` when it missed its lease.
-    fn finished(&mut self, step: u64, answer_us: Option<u64>) {
-        if step != self.step {
+    /// Count one VM's start. It returns the judgement the VM belongs to, or `None` when enough
+    /// VMs were started before it. The judges are chosen by their start, and the rate rises only
+    /// once all of them have ended: chosen by their end, the VMs that answer first would raise
+    /// the rate before those that miss the lease are known.
+    fn begin(&mut self) -> Option<u64> {
+        self.started += 1;
+        (self.started <= self.enough()).then_some(self.step)
+    }
+
+    /// Take one ended VM: what [`StartRate::begin`] gave it, and its start-to-PONG time, or
+    /// `None` when it missed its lease.
+    fn finished(&mut self, judgement: Option<u64>, answer_us: Option<u64>) {
+        if judgement != Some(self.step) {
             return;
         }
         match answer_us {
@@ -1540,11 +1550,7 @@ async fn run_launcher(
             continue;
         }
         let (mode, scene_id, board_rev) = engine.mode_scene_rev();
-        let (rate_milli, rate_step) = {
-            let r = start_rate.lock().unwrap();
-            (r.milli, r.step)
-        };
-        let count = tick_dispatch_count(rate_milli, &mut frac_accum);
+        let count = tick_dispatch_count(start_rate.lock().unwrap().milli, &mut frac_accum);
 
         match mode {
             StartsMode::Ping => {
@@ -1583,6 +1589,7 @@ async fn run_launcher(
                     let engine_c = Arc::clone(&engine);
                     let tx_c = tx.clone();
                     let start_rate_c = Arc::clone(&start_rate);
+                    let judgement = start_rate.lock().unwrap().begin();
                     tokio::spawn(async move {
                         let done = execute_real_vm_cycle(
                             &engine_c, &cfg_c, store_slot, permit, board_rev, target, vm_seq,
@@ -1590,7 +1597,7 @@ async fn run_launcher(
                         )
                         .await;
                         let answer = answer_us(&done);
-                        start_rate_c.lock().unwrap().finished(rate_step, answer);
+                        start_rate_c.lock().unwrap().finished(judgement, answer);
                         let _ = tx_c.send(done).await;
                     });
                 }
@@ -1639,6 +1646,7 @@ async fn run_launcher(
                     let engine_c = Arc::clone(&engine);
                     let tx_c = tx.clone();
                     let start_rate_c = Arc::clone(&start_rate);
+                    let judgement = start_rate.lock().unwrap().begin();
                     tokio::spawn(async move {
                         let done = execute_real_vm_cycle(
                             &engine_c, &cfg_c, store_slot, permit, board_rev, target, vm_seq,
@@ -1646,7 +1654,7 @@ async fn run_launcher(
                         )
                         .await;
                         let answer = answer_us(&done);
-                        start_rate_c.lock().unwrap().finished(rate_step, answer);
+                        start_rate_c.lock().unwrap().finished(judgement, answer);
                         if is_paint {
                             let ok = (done.rec.flags & REC_FLAG_VERIFIED_MAC) != 0
                                 && (done.rec.flags & REC_FLAG_FAILED) == 0;
@@ -3663,11 +3671,14 @@ mod tests {
         }
     }
 
+    fn begin(r: &mut StartRate, vms: u32) -> Vec<Option<u64>> {
+        (0..vms).map(|_| r.begin()).collect()
+    }
+
     /// Give `r` one judged batch of VMs that all end the same way.
     fn batch(r: &mut StartRate, answer: Option<u64>) {
-        let step = r.step;
-        for _ in 0..r.enough() {
-            r.finished(step, answer);
+        for judgement in begin(r, r.enough()) {
+            r.finished(judgement, answer);
         }
     }
 
@@ -3709,16 +3720,14 @@ mod tests {
         assert!(r.milli >= LOWEST_RATE_MILLI && r.milli < 1_000);
         // Some of the VMs miss it: half the rate.
         let mut r = StartRate::new(200, 5_000);
-        r.finished(0, Some(300_000));
-        for _ in 0..3 {
-            r.finished(0, None);
+        for (i, judgement) in begin(&mut r, 10).into_iter().enumerate() {
+            r.finished(judgement, (i == 0).then_some(300_000));
         }
         assert_eq!(r.milli, 5_000);
         // One lost VM of ten changes nothing.
         let mut r = StartRate::new(200, 5_000);
-        r.finished(0, None);
-        for _ in 0..9 {
-            r.finished(0, Some(300_000));
+        for (i, judgement) in begin(&mut r, 10).into_iter().enumerate() {
+            r.finished(judgement, (i != 0).then_some(300_000));
         }
         assert_eq!(r.milli, 10_000);
         for _ in 0..20 {
@@ -3730,12 +3739,36 @@ mod tests {
     #[test]
     fn start_rate_ignores_vms_started_at_an_earlier_rate() {
         let mut r = StartRate::new(200, 5_000);
-        batch(&mut r, None);
-        assert_eq!((r.milli, r.step), (2_500, 1));
-        for _ in 0..30 {
-            r.finished(0, None);
+        let vms = begin(&mut r, 10);
+        for judgement in vms.iter().chain(&vms) {
+            r.finished(*judgement, None);
         }
         assert_eq!(r.milli, 2_500);
+    }
+
+    #[test]
+    fn start_rate_waits_for_the_slow_vms_before_it_rises() {
+        // Of every five VMs two miss the lease, and they end after the three that answer.
+        let mut r = StartRate::new(200, 5_000);
+        let vms = begin(&mut r, 50);
+        for judgement in vms
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 5 > 1)
+            .map(|(_, j)| j)
+        {
+            r.finished(*judgement, Some(300_000));
+        }
+        assert_eq!(r.milli, 10_000, "the missing VMs are not known yet");
+        for judgement in vms
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 5 < 2)
+            .map(|(_, j)| j)
+        {
+            r.finished(*judgement, None);
+        }
+        assert_eq!(r.milli, 5_000);
     }
 
     #[tokio::test]
