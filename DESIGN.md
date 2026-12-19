@@ -2376,6 +2376,11 @@ Once all of the memory is here, one line of JSON on stdout names it: `{"memory_b
 sender without a control connection 10 s after the last page is an error. The
 memfd is sealed: nothing can change it any more.
 
+Without `--memory-from`, `snapshot hold TAG` reads the memory image that TAG has on this host. The host
+that made an overlay can start a VM from it this way, before anybody else gets it. TAG's lock is held
+while the image is read, so no save with `--consume-parent` takes pages out of it meanwhile. TAG has to
+be a whole Firecracker snapshot on 4 KiB pages.
+
 `fcvm snapshot run --snapshot TAG --memory-base PATH` maps it privately into the VM. A page that
 the guest only reads is the memfd's own, so several VMs on one host share it, and a page it writes
 becomes the VM's own. The kernel answers every fault, and no memory server takes part

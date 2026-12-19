@@ -2255,18 +2255,20 @@ pub struct SnapshotImportArgs {
     pub tag: Option<String>,
 }
 
-/// Take the memory of a snapshot that was imported with --memory-arrives and keep it until this
-/// command is ended. No VM runs for it. Once all of it is here, one line of JSON on stdout names
-/// it: {"memory_base":PATH}.
+/// Keep the memory of a snapshot until this command is ended. No VM runs for it. It is read from the
+/// snapshot's memory image, or taken from a sender when the snapshot was imported with
+/// --memory-arrives. Once all of it is here, one line of JSON on stdout names it:
+/// {"memory_base":PATH}.
 #[derive(Args, Debug)]
 pub struct SnapshotHoldArgs {
     /// The snapshot
     pub snapshot: String,
 
-    /// Take its memory from whoever connects to the Unix socket SOCK, which must not exist
-    /// before. The sender does what it does for `snapshot run --memory-from`.
+    /// Take the memory of a snapshot that was imported with --memory-arrives from whoever connects
+    /// to the Unix socket SOCK, which must not exist before. The sender does what it does for
+    /// `snapshot run --memory-from`.
     #[arg(long, value_name = "SOCK")]
-    pub memory_from: std::path::PathBuf,
+    pub memory_from: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -2697,9 +2699,8 @@ pub struct SnapshotRunArgs {
 
     /// Run on memory that `snapshot hold` keeps on this host: FILE is what it printed. The VM
     /// maps it privately, so VMs share the pages none of them writes. The snapshot is the held
-    /// one, imported with --memory-arrives, or an overlay on it (`snapshot create --overlay`,
-    /// `snapshot import --overlay`). --no-swap would not cover the held memory, which is not
-    /// this VM's alone.
+    /// one, or an overlay on it (`snapshot create --overlay`, `snapshot import --overlay`).
+    /// --no-swap would not cover the held memory, which is not this VM's alone.
     #[arg(
         long,
         value_name = "FILE",

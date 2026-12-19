@@ -198,6 +198,38 @@
         "--stop",
         "--consume-parent"
       ]
+    },
+    "save_overlay": {
+      "args": [
+        "snapshot", "create",
+        "--pid", "{PID}",
+        "--tag", "{TAG}",
+        "--overlay",
+        "--stop"
+      ]
+    },
+    "hold": {
+      "args": ["snapshot", "hold", "{TAG}"]
+    },
+    "import_overlay": {
+      "args": [
+        "snapshot", "import",
+        "--overlay", "{DIR}",
+        "--on", "{BASE}",
+        "--tag", "{TAG}"
+      ]
+    },
+    "restore_on_held_memory": {
+      "args": [
+        "snapshot", "run",
+        "--snapshot", "{TAG}",
+        "--no-dirty-tracking",
+        "--memory-base", "{MEMORY}",
+        "--name", "{NAME}",
+        "--publish", "{PORT}:8080",
+        "--host-ipv6", "{HOST_IPV6}",
+        "--on-restore", "{HOOK}"
+      ]
     }
   }
 }
