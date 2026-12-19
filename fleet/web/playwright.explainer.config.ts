@@ -13,6 +13,9 @@ export default defineConfig({
   projects: [
     { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 } },
     { name: "iphone", use: { ...devices["iPhone 13"], defaultBrowserType: "chromium" } },
+    // WebKit (Playwright's Linux build, not Apple's Safari) runs the tests tagged @webkit: the ones
+    // whose result depends on how the engine treats [inert] and focus.
+    { name: "webkit", grep: /@webkit/, use: { ...devices["Desktop Safari"], viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 } },
   ],
   webServer: {
     ...mockServer,

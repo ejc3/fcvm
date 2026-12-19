@@ -39,6 +39,17 @@ smoke, publish = load("smoke", "stage-smoke.py"), load("publish", "publish.py")
 prod = load("prod_release", "prod_release.py")
 
 
+def _secure_explained(url, body, headers=None):
+    from email.message import Message
+    reply = Message()
+    reply["Set-Cookie"] = "fleet_explained_wall=1; Path=/; Max-Age=31536000; SameSite=Lax; Secure"
+    return 204, reply, b""
+
+
+# The tests that run `main` patch `get` and reach no network; its /explained check gets a good answer too.
+smoke.post = _secure_explained
+
+
 def ssl_context_raising(error):
     """A TLS context whose handshake raises `error`."""
     class Context:
@@ -1870,6 +1881,40 @@ class AccessCheckMessageTests(unittest.TestCase):
         self.assertIn("origin /", message)
         self.assertIn("503", message)
         self.assertNotIn("example.test", message)
+
+
+class ExplainedCookieTests(unittest.TestCase):
+    ORIGIN = "https://stage.example.test"
+
+    def answer(self, *cookies, code=204):
+        from email.message import Message
+        headers = Message()
+        for cookie in cookies:
+            headers["Set-Cookie"] = cookie
+        return lambda url, body, headers_=None: (code, headers, b"")
+
+    def failure(self, post):
+        with patch.object(smoke, "post", post):
+            with self.assertRaises(AssertionError) as caught:
+                smoke.prove_explained_cookie(self.ORIGIN, {})
+        return str(caught.exception)
+
+    def test_a_cookie_with_secure_passes(self):
+        cookie = "fleet_explained_wall=1; Path=/; Max-Age=31536000; SameSite=Lax; Secure"
+        with patch.object(smoke, "post", self.answer(cookie)):
+            smoke.prove_explained_cookie(self.ORIGIN, {})
+
+    def test_a_cookie_without_secure_fails(self):
+        message = self.failure(self.answer("fleet_explained_wall=1; Path=/; Max-Age=31536000; SameSite=Lax"))
+        self.assertIn("no Secure", message)
+
+    def test_a_secure_looking_value_is_not_the_attribute(self):
+        message = self.failure(self.answer("fleet_explained_wall=Secure; Path=/; SameSite=Lax"))
+        self.assertIn("no Secure", message)
+
+    def test_no_cookie_or_another_status_fails(self):
+        self.assertIn("no fleet_explained_wall cookie", self.failure(self.answer()))
+        self.assertIn("answered 400", self.failure(self.answer(code=400)))
 
 
 class SilentReleaseTests(unittest.TestCase):

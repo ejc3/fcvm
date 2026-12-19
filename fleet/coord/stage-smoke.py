@@ -1848,6 +1848,34 @@ def get(url, headers=None):
         return error.code, error.headers, b""
 
 
+def post(url, body, headers=None):
+    """A POST that follows no redirect: (status, headers, body) like `get`."""
+    opener = urllib.request.build_opener(NoRedirect)
+    request_headers = {"User-Agent": "fcvm-stage-smoke/1", "Content-Type": "text/plain", **(headers or {})}
+    request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.status, response.headers, response.read(65536)
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, b""
+
+
+def prove_explained_cookie(origin, headers):
+    """POST /explained answers with the mode's dismissal cookie, and the cookie carries Secure.
+    The route (fleet/web/app/explained/route.ts) leaves Secure off only when x-forwarded-proto
+    says http, so a hop that drops or rewrites that header would send a cookie a browser keeps
+    on plain HTTP; the page on staging is https, so the cookie must say Secure."""
+    code, response_headers, _ = post(origin + "/explained", b"wall", headers)
+    if code != 204:
+        raise AssertionError(f"POST /explained answered {code}, not 204")
+    values = response_headers.get_all("Set-Cookie") or []
+    cookies = [v for v in values if v.startswith("fleet_explained_wall=")]
+    if not cookies:
+        raise AssertionError("POST /explained set no fleet_explained_wall cookie")
+    if not all("secure" in {a.strip().lower() for a in c.split(";")[1:]} for c in cookies):
+        raise AssertionError("the dismissal cookie POST /explained sets has no Secure attribute")
+
+
 def commit_attribution(api, headers, run):
     """Which commit this smoke tests: the coordinator's GET /version (its image's commit), beside the run's
     commit. A coordinator that cannot say is reported as unknown; a smoke never assumes it tested its run."""
@@ -1939,6 +1967,9 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             code, _, _ = get(url, headers)
             if code != 200:
                 raise AssertionError(f"authenticated staging request failed: {role} {path} answered {code}")
+        if target != "prod":
+            step("explained cookie check")
+            prove_explained_cookie(origin, headers)
         step("agents-only endpoint check")
         # Prod's /agent is on its public hostname (the Access hostname answers 404 there).
         agents_url = (os.environ["PROD_PUBLIC_URL"].rstrip("/") if target == "prod" else api) + "/agent"
