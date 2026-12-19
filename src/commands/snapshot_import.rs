@@ -578,7 +578,7 @@ where
 /// whatever has the name since was made without the lock and is not this import's to
 /// remove. `atomic_replace_dir`, which a create publishes with, would move it aside and
 /// delete it.
-fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<()> {
+pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<()> {
     let root_dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
     let name = |path: &Path| {
         path.file_name()

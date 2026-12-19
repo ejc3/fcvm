@@ -1136,8 +1136,9 @@ pub fn ensure_memory_file_present(memory_path: &Path, name: &str) -> Result<()> 
     }
     anyhow::ensure!(
         super::memory_runs::beside(memory_path).is_none(),
-        "snapshot {name} was imported with --memory-arrives, so its memory is not on this host: \
-         only `snapshot run --snapshot {name} --memory-from` restores it"
+        "the memory of snapshot {name} is not on this host: it was imported with \
+         --memory-arrives, or it is an overlay. Only `snapshot run --snapshot {name}` with \
+         --memory-from or --memory-base restores it"
     );
     Ok(())
 }

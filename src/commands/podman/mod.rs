@@ -1286,7 +1286,6 @@ fn snapshot_restore_args(
         write_set_probe: false,
         memory_from: None,
         memory_base: None,
-        memory_overlay: None,
         record_disk_reads: None,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's

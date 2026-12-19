@@ -134,6 +134,15 @@ pub fn snapshot_disk_dir(snapshot_dir: &Path) -> PathBuf {
     snapshot_dir.join(SNAPSHOT_DISK_SUBDIR)
 }
 
+/// The snapshot that an overlay is on, and the overlay's own files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayOf {
+    pub generation: uuid::Uuid,
+    /// The digest of each file but `config.json` (`crate::storage::overlay::digest`), so that a
+    /// copy that lacks a part, or has one of another save, is not taken for the snapshot.
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
 /// Snapshot configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotConfig {
@@ -184,6 +193,10 @@ pub struct SnapshotConfig {
     /// restore-source to avoid memory corruption.
     #[serde(default)]
     pub parent_snapshot: Option<String>,
+    /// What this snapshot is an overlay on (`crate::commands::snapshot_overlay`). It has no memory
+    /// image, and `disk_path` is that snapshot's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_of: Option<OverlayOf>,
     /// Content-addressed cache key whose content this generation holds.
     ///
     /// Set for every snapshot the podman cache installs. A generation installed under
@@ -750,17 +763,40 @@ impl SnapshotManager {
         name: &str,
         expected: &SnapshotGeneration,
     ) -> Result<bool> {
-        self.delete_snapshot_if_generation_compacting(name, expected, None)
-            .await
+        self.delete_generation(name, expected, None).await
     }
 
-    /// [`Self::delete_snapshot_if_generation`], recording in `compaction` what its survivors
-    /// may keep of its memory file's extents, as [`Self::delete_snapshot_compacting`] does.
-    pub async fn delete_snapshot_if_generation_compacting(
+    /// [`Self::delete_snapshot_if_generation`] for `snapshots prune`: a snapshot that another one
+    /// is an overlay on is kept too. What its survivors may keep of its memory file's extents goes
+    /// into `compaction`, as [`Self::delete_snapshot_compacting`] does.
+    pub async fn prune_snapshot(
         &self,
         name: &str,
         expected: &SnapshotGeneration,
-        compaction: Option<&mut crate::storage::compact::Compaction>,
+        compaction: &mut crate::storage::compact::Compaction,
+    ) -> Result<bool> {
+        self.delete_generation(name, expected, Some(compaction))
+            .await
+    }
+
+    /// Whether a snapshot here is an overlay on the generation `base`.
+    async fn has_overlay(&self, base: uuid::Uuid) -> Result<bool> {
+        for name in self.list_snapshots().await? {
+            // One that cannot be read runs with or without a base.
+            let of = self.load_snapshot(&name).await.ok();
+            if of.and_then(|it| it.overlay_of).map(|it| it.generation) == Some(base) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `pruning` is what a prune deletes with, and nobody else gives.
+    async fn delete_generation(
+        &self,
+        name: &str,
+        expected: &SnapshotGeneration,
+        pruning: Option<&mut crate::storage::compact::Compaction>,
     ) -> Result<bool> {
         validate_snapshot_name(name)?;
         let snapshot_dir = self.snapshots_dir.join(name);
@@ -773,7 +809,7 @@ impl SnapshotManager {
             return Ok(false);
         }
 
-        let (_, current) = self
+        let (config, current) = self
             .load_snapshot_with_generation(name)
             .await
             .with_context(|| format!("revalidating snapshot '{}' before deletion", name))?;
@@ -785,7 +821,15 @@ impl SnapshotManager {
             return Ok(false);
         }
 
-        if let Some(compaction) = compaction {
+        if let Some(compaction) = pruning {
+            // Whoever makes or imports an overlay holds this lock shared until it is there.
+            if self.has_overlay(config.generation_id).await? {
+                info!(
+                    snapshot = name,
+                    "a snapshot is an overlay on this one; retaining it"
+                );
+                return Ok(false);
+            }
             compaction.before_removal(&self.snapshots_dir, name).await;
         }
         crate::storage::disk::remove_snapshot_dir(&snapshot_dir)
@@ -1244,6 +1288,7 @@ mod tests {
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
+            overlay_of: None,
             content_key: None,
             memory_path: PathBuf::from("/path/to/memory.bin"),
             vmstate_path: PathBuf::from("/path/to/vmstate.bin"),
@@ -1470,6 +1515,7 @@ mod tests {
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
+            overlay_of: None,
             content_key: None,
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
@@ -1579,6 +1625,7 @@ mod tests {
                 original_vsock_vm_id: None,
                 source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
                 parent_snapshot: None,
+                overlay_of: None,
                 content_key: None,
                 memory_path: PathBuf::from("/memory.bin"),
                 vmstate_path: PathBuf::from("/vmstate.bin"),
@@ -1675,6 +1722,7 @@ mod tests {
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
+            overlay_of: None,
             content_key: None,
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
@@ -1896,6 +1944,7 @@ mod tests {
             original_vsock_vm_id: None,
             source_vsock_socket_path: PathBuf::from("/source/vsock.sock"),
             parent_snapshot: None,
+            overlay_of: None,
             content_key: None,
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),

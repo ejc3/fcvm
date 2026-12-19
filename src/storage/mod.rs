@@ -10,6 +10,7 @@ pub mod disk_dir;
 pub mod disk_reads;
 pub mod extents;
 pub mod fs_handle;
+pub mod guest_memory;
 pub mod hugepage_spares;
 pub mod inherit;
 pub mod inode_flags;

@@ -13,7 +13,6 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,11 +36,6 @@ use crate::storage::overlay::Overlay;
 
 /// How the name of held memory begins. The snapshot generation follows.
 const HELD_NAME: &str = "fcvm-base-";
-/// The name of the memory in an overlay.
-pub const MEMORY_NAME: &str = "memory";
-/// How many threads put an overlay's pages into a VM, and how much each takes at a time.
-const OVERLAY_THREADS: usize = 8;
-const PIECE: u64 = 1 << 20;
 
 /// What the kernel calls the memory that `hold` keeps of the snapshot generation `of`. A process
 /// that opens it by its path in /proc reads this name, and no rename changes it.
@@ -113,27 +107,11 @@ pub async fn hold(
     Ok(Some(held))
 }
 
-/// Pages to put into the VMM at an address, all in one region.
+/// Pages of the image to put into the VMM.
 #[derive(Debug, Clone, Copy)]
 enum Piece<'a> {
     Data(u64, &'a [u8]),
     Zeros(u64, u64),
-}
-
-/// The overlay's pages, each piece where it belongs in the VMM.
-fn pieces<'a>(overlay: &'a Overlay, regions: &[GuestRegionUffdMapping]) -> Result<Vec<Piece<'a>>> {
-    let mut pieces = Vec::new();
-    let mut data = overlay.data.as_deref().unwrap_or_default();
-    for (at, len) in split(&overlay.runs, regions)? {
-        let (piece, rest) = data
-            .split_at_checked(len as usize)
-            .context("the overlay's data ends early")?;
-        pieces.push(Piece::Data(at, piece));
-        data = rest;
-    }
-    let zeros = split(&overlay.zeros, regions)?;
-    pieces.extend(zeros.into_iter().map(|(at, len)| Piece::Zeros(at, len)));
-    Ok(pieces)
 }
 
 /// Give `base` a page wherever the overlay has one. The VMM registers its memory for minor faults
@@ -158,20 +136,6 @@ fn cover_holes(base: &File, overlay: &Overlay) -> Result<()> {
     Ok(())
 }
 
-/// Where the runs are in the VMM, in pieces that one thread puts in at a time.
-fn split(runs: &MemoryRuns, regions: &[GuestRegionUffdMapping]) -> Result<Vec<(u64, u64)>> {
-    let mut pieces = Vec::new();
-    for (mut offset, mut len) in runs.runs().iter().copied() {
-        while len > 0 {
-            let (address, room) = place(regions, offset)?;
-            let take = len.min(room).min(PIECE);
-            pieces.push((address, take));
-            (offset, len) = (offset + take, len - take);
-        }
-    }
-    Ok(pieces)
-}
-
 /// Where the byte at `offset` of the image is in the VMM, and how many follow it there.
 fn place(regions: &[GuestRegionUffdMapping], offset: u64) -> Result<(u64, u64)> {
     regions
@@ -187,52 +151,33 @@ fn place(regions: &[GuestRegionUffdMapping], offset: u64) -> Result<(u64, u64)> 
 }
 
 /// Put a piece into the VMM, as pages of its own that hide the held memory's.
-fn put(uffd: &Uffd, piece: Piece<'_>) -> Result<()> {
+fn put(uffd: &Uffd, regions: &[GuestRegionUffdMapping], piece: Piece<'_>) -> Result<()> {
     let (start, len) = match piece {
-        Piece::Data(start, bytes) => (start, bytes.len()),
-        Piece::Zeros(start, len) => (start, len as usize),
+        Piece::Data(start, bytes) => (start, bytes.len() as u64),
+        Piece::Zeros(start, len) => (start, len),
     };
     let mut done = 0;
     while done < len {
-        let at = (start + done as u64) as *mut std::ffi::c_void;
+        let (address, room) = place(regions, start + done)?;
+        let take = room.min(len - done) as usize;
+        let at = address as *mut std::ffi::c_void;
         // SAFETY: the bytes are readable, and the range is guest memory that has no page yet:
         // the VMM's touches of it wait for this server.
         let put = unsafe {
             match piece {
                 Piece::Data(_, bytes) => {
-                    uffd.copy(bytes[done..].as_ptr().cast(), at, len - done, true)
+                    uffd.copy(bytes[done as usize..].as_ptr().cast(), at, take, true)
                 }
-                Piece::Zeros(..) => uffd.zeropage(at, len - done, true),
+                Piece::Zeros(..) => uffd.zeropage(at, take, true),
             }
         };
         done += match put {
-            Ok(put) => put,
-            Err(Error::PartiallyCopied(put)) if put as isize > 0 => put,
+            Ok(put) => put as u64,
+            Err(Error::PartiallyCopied(put)) if put as isize > 0 => put as u64,
             Err(error) => return Err(error).with_context(|| format!("a page at {at:p}")),
         };
     }
     Ok(())
-}
-
-fn put_all(uffd: &Uffd, pieces: &[Piece<'_>]) -> Result<()> {
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..OVERLAY_THREADS.min(pieces.len()))
-            .map(|_| {
-                scope.spawn(|| {
-                    while let Some(piece) = pieces.get(next.fetch_add(1, Relaxed)) {
-                        put(uffd, *piece)?;
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        threads.into_iter().try_for_each(|thread| {
-            thread
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("a thread panicked")))
-        })
-    })
 }
 
 /// The memory server of one restore on held memory.
@@ -245,9 +190,9 @@ pub struct MemoryBase {
 }
 
 impl MemoryBase {
-    /// Bind the VMM's socket in `data_dir`, for a snapshot of generation `of` with `len` bytes
-    /// of memory. `base` is a file that `hold` made: of this generation, or with an `overlay` of
-    /// the one that the snapshot was made from, which only the caller knows.
+    /// Bind the VMM's socket in `data_dir`, for a snapshot with `len` bytes of memory. `base` is
+    /// a file that `hold` made of the snapshot generation `of`: this snapshot's, or with an
+    /// `overlay` that of the snapshot it was made from.
     pub fn bind(
         data_dir: &Path,
         base: &Path,
@@ -276,7 +221,7 @@ impl MemoryBase {
         let name = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .context("reading the held memory's name")?;
         ensure!(
-            overlay.is_some() || name.to_string_lossy().contains(&name_of(of)),
+            name.to_string_lossy().contains(&name_of(of)),
             "{} is {}, the memory of another snapshot or of an earlier one with this name",
             base.display(),
             name.display()
@@ -359,8 +304,9 @@ impl MemoryBase {
         );
         // `snapshot run` has one thread for all of its tasks.
         let overlay = self.overlay.clone();
+        let base = self.base.try_clone().context("the held memory")?;
         let filled = tokio::task::spawn_blocking(move || {
-            fill(overlay.as_deref(), &uffd, &regions).map(|()| uffd)
+            fill(overlay.as_deref(), &base, &uffd, &regions).map(|()| uffd)
         });
         let uffd = filled.await.context("putting the memory in")??;
         info!(
@@ -379,10 +325,21 @@ impl MemoryBase {
     }
 }
 
-/// Put the overlay's pages in, and leave the rest to the kernel.
-fn fill(overlay: Option<&Overlay>, uffd: &Uffd, regions: &[GuestRegionUffdMapping]) -> Result<()> {
+/// Put the overlay's pages in, unpacked against `base`, and leave the rest to the kernel.
+fn fill(
+    overlay: Option<&Overlay>,
+    base: &File,
+    uffd: &Uffd,
+    regions: &[GuestRegionUffdMapping],
+) -> Result<()> {
     if let Some(overlay) = overlay {
-        put_all(uffd, &pieces(overlay, regions)?).context("putting the overlay's pages in")?;
+        overlay
+            .unpack(base, |at, bytes| put(uffd, regions, Piece::Data(at, bytes)))
+            .context("putting the overlay's pages in")?;
+        for (at, len) in overlay.zeros.runs() {
+            put(uffd, regions, Piece::Zeros(*at, *len))
+                .context("putting the overlay's zeros in")?;
+        }
     }
     for region in regions {
         handover::unregister(uffd, region.base_host_virt_addr as usize, region.size).map_err(
@@ -432,7 +389,9 @@ async fn wake_late_faults(uffd: &AsyncFd<Uffd>) -> anyhow::Error {
 mod tests {
     use super::*;
     use crate::storage::memory_runs::{list_of, overlay_list_of};
+    use crate::storage::overlay::{write, MEMORY_NAME};
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
 
     const P: usize = PAGE as usize;
@@ -522,16 +481,30 @@ mod tests {
         (at as usize, uffd, [half(0), half(1)])
     }
 
-    fn overlay(dir: &Path, data: &[(usize, usize)], zeros: &[(usize, usize)]) -> Result<Overlay> {
-        let write = |name: &str, bytes: Vec<u8>| std::fs::write(dir.join(name), bytes).unwrap();
-        write("memory.runs", overlay_list_of(LEN, &runs(data)));
-        write("memory.zero", overlay_list_of(LEN, &runs(zeros)));
-        let pages = data.iter().flat_map(|(at, n)| *at..at + n);
-        write(
-            "memory.data",
-            pages.flat_map(|number| page(number as u8 + 101)).collect(),
-        );
-        Overlay::open(dir, MEMORY_NAME)
+    /// The overlay of an image that has these pages of `base` changed: each to its number plus
+    /// 101, or to zeros.
+    fn overlay(
+        dir: &Path,
+        base: &File,
+        data: &[(usize, usize)],
+        zeros: &[(usize, usize)],
+    ) -> Overlay {
+        let mut image = vec![0; LEN as usize];
+        base.read_exact_at(&mut image, 0).unwrap();
+        for (list, is_zero) in [(data, false), (zeros, true)] {
+            for number in list.iter().flat_map(|(at, n)| *at..at + n) {
+                let byte = if is_zero { 0 } else { number as u8 + 101 };
+                image[number * P..][..P].copy_from_slice(&page(byte));
+            }
+        }
+        let changed = tempfile::tempfile().unwrap();
+        changed.write_all_at(&image, 0).unwrap();
+        let all = [(0, LEN)];
+        write(base, &changed, LEN, &all, &[1; 32], dir, MEMORY_NAME).unwrap();
+        let overlay = Overlay::open(dir, MEMORY_NAME).unwrap();
+        assert_eq!(overlay.runs.runs(), runs(data));
+        assert_eq!(overlay.zeros.runs(), runs(zeros));
+        overlay
     }
 
     /// What a VM with the overlay reads, a second VM on the same memory, and the held memory
@@ -541,7 +514,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = held(dir.path()).await;
         // It crosses the regions, covers a hole of the image and turns data into zeros.
-        let overlay = overlay(dir.path(), &[(2, 1), (4, 1), (7, 2)], &[(3, 1), (10, 1)]).unwrap();
+        let overlay = overlay(
+            dir.path(),
+            &base,
+            &[(2, 1), (4, 1), (7, 2)],
+            &[(3, 1), (10, 1)],
+        );
         let start = |overlay: Option<Overlay>, touched: &[usize]| {
             let dir = tempfile::tempdir().unwrap();
             let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
@@ -560,7 +538,7 @@ mod tests {
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(50));
             let there: Vec<_> = early.iter().map(|it| it.is_finished()).collect();
-            fill(server.overlay.as_deref(), &uffd, &regions).unwrap();
+            fill(server.overlay.as_deref(), &server.base, &uffd, &regions).unwrap();
             let early: Vec<_> = early.into_iter().map(|it| it.join().unwrap()).collect();
             assert!(
                 !there.contains(&true),
@@ -594,16 +572,23 @@ mod tests {
     fn an_overlay_that_does_not_fit_together_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let says = |result: Result<Overlay>| format!("{:#}", result.unwrap_err());
-        overlay(dir.path(), &[(2, 1)], &[(3, 1)]).unwrap();
-        let twice = says(overlay(dir.path(), &[(2, 3)], &[(4, 1)]));
+        let base = tempfile::tempfile().unwrap();
+        base.write_all_at(&page(1).repeat(PAGES), 0).unwrap();
+        overlay(dir.path(), &base, &[(2, 1)], &[(3, 1)]);
+        let list = |of: &str, list: &[(usize, usize)]| {
+            let path = dir.path().join(format!("memory.{of}"));
+            std::fs::write(path, overlay_list_of(LEN, &runs(list))).unwrap();
+        };
+        list("zero", &[(2, 1)]);
+        let twice = says(Overlay::open(dir.path(), MEMORY_NAME));
         assert!(
-            twice.contains("has the page at 16384 of memory twice"),
+            twice.contains("has the page at 8192 of memory twice"),
             "{twice}"
         );
-        overlay(dir.path(), &[(2, 1)], &[]).unwrap();
-        std::fs::write(dir.path().join("memory.data"), [0; 100]).unwrap();
-        let short = says(Overlay::open(dir.path(), MEMORY_NAME));
-        assert!(short.contains("has 100 bytes"), "{short}");
+        list("zero", &[]);
+        list("runs", &[(2, 2)]);
+        let other = says(Overlay::open(dir.path(), MEMORY_NAME));
+        assert!(other.contains("does not fit its list of runs"), "{other}");
         // The list of a whole image is not one of an overlay.
         std::fs::write(dir.path().join("memory.runs"), list_of(LEN, &[])).unwrap();
         let image = says(Overlay::open(dir.path(), MEMORY_NAME));
@@ -612,20 +597,24 @@ mod tests {
 
     /// A snapshot that took the held one's name has a VM state that does not go with its memory.
     #[tokio::test]
-    async fn the_memory_of_another_generation_needs_an_overlay() {
+    async fn the_memory_of_another_generation_is_refused_with_an_overlay_too() {
         let dir = tempfile::tempdir().unwrap();
         let base = held(dir.path()).await;
         let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
         let later = Uuid::from_u128(8);
-        let refused = MemoryBase::bind(dir.path(), &name, later, LEN, None)
-            .err()
-            .expect("memory of another generation");
-        assert!(
-            format!("{refused:#}").contains("the memory of another snapshot"),
-            "{refused:#}"
-        );
-        let overlay = overlay(dir.path(), &[(2, 1)], &[]).unwrap();
-        MemoryBase::bind(dir.path(), &name, later, LEN, Some(overlay)).unwrap();
+        let of_page_2 = |dir: &Path| overlay(dir, &base, &[(2, 1)], &[]);
+        let one = tempfile::tempdir().unwrap();
+        for overlay in [None, Some(of_page_2(one.path()))] {
+            let refused = MemoryBase::bind(dir.path(), &name, later, LEN, overlay)
+                .err()
+                .expect("memory of another generation");
+            assert!(
+                format!("{refused:#}").contains("the memory of another snapshot"),
+                "{refused:#}"
+            );
+        }
+        let overlay = of_page_2(dir.path());
+        MemoryBase::bind(dir.path(), &name, OF, LEN, Some(overlay)).unwrap();
     }
 
     #[tokio::test]
