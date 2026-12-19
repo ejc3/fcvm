@@ -674,6 +674,9 @@ impl SnapshotManager {
         let (config, generation) = self.load_snapshot_with_generation(name).await?;
         crate::storage::consume::ensure_not_consumed(name, &self.snapshots_dir.join(name))?;
         crate::guest_protocols::check(name, &config)?;
+        // Before a clone takes a disk that is still arriving, which writes the disk's taken
+        // marker: an extra disk at that name would be truncated (#2725).
+        check_extra_disk_names(&config, &format!("snapshot '{name}'"))?;
         Ok((config, generation))
     }
 

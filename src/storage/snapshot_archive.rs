@@ -89,7 +89,7 @@ use tar::{EntryType, Header};
 use tracing::info;
 
 use super::pmem_store::is_zero;
-use super::snapshot::SNAPSHOT_MEMORY_FILE;
+use super::snapshot::{SNAPSHOT_DISK_SUBDIR, SNAPSHOT_MEMORY_FILE};
 use super::SnapshotKind;
 use crate::hypervisor::Backend;
 
@@ -754,7 +754,20 @@ pub(super) fn parse_entry_name(name: &str) -> Result<EntryName> {
         );
     }
     if let Some(path) = name.strip_prefix(SNAPSHOT_PREFIX) {
-        return Ok(EntryName::Snapshot(PathBuf::from(path)));
+        let path = PathBuf::from(path);
+        // A clone that takes a disk while it is still arriving writes the disk's taken
+        // marker beside it, and nothing else is ever at that name (#2725).
+        let mut components = path.iter();
+        let marker = components.next() == Some(SNAPSHOT_DISK_SUBDIR.as_ref())
+            && components
+                .next()
+                .is_some_and(|disk| crate::storage::disk::is_taken_marker(Path::new(disk)));
+        ensure!(
+            !marker,
+            "archive entry name {name:?} is at or below the place of a disk's taken marker, \
+             which a clone writes when it takes a disk that is still arriving"
+        );
+        return Ok(EntryName::Snapshot(path));
     }
     if let Some(index) = name.strip_prefix(EXTERNAL_PREFIX) {
         let index = parse_decimal(index.as_bytes())
@@ -3158,6 +3171,28 @@ mod tests {
             .append_sparse(name.to_string(), file, ZeroPages::Data, None)
             .unwrap();
         writer.finish().unwrap()
+    }
+
+    /// A clone that takes a disk while it is still arriving writes `disk/<disk>.taken`. An
+    /// archive entry there, or below it as a directory, would stand in for that marker or keep
+    /// the clone from writing it (#2725).
+    #[test]
+    fn an_entry_at_or_below_a_disks_taken_marker_is_rejected() {
+        let dir = test_dir();
+        let file = sparse_file(dir.path(), "file", 100, &[(0, pattern(4, 100))]);
+        // Control: a `.taken` name outside the disk directory is an ordinary file.
+        let control = archive_with_entry_named(&file, "snapshot/notes.taken");
+        let (_, entries) = read_all(&control).unwrap();
+        assert_eq!(entries[0].0.name, EntryName::Snapshot("notes.taken".into()));
+
+        for name in [
+            "snapshot/disk/disk.raw.taken",
+            "snapshot/disk/disk.raw.taken/below",
+            "snapshot/disk/disk-dir-0.raw.taken",
+        ] {
+            let error = rejection(&archive_with_entry_named(&file, name));
+            assert!(error.contains("taken marker"), "{name:?}: {error}");
+        }
     }
 
     #[test]

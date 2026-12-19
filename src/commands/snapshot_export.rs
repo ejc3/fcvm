@@ -380,6 +380,9 @@ where
         .load_snapshot_with_generation(tag)
         .await
         .context("loading snapshot configuration")?;
+    // The walk of the directory leaves out a disk's taken marker, so an extra disk at such a
+    // name would be missing from an archive whose config names it (#2725).
+    crate::storage::snapshot::check_extra_disk_names(&config, &format!("snapshot '{tag}'"))?;
     ensure!(
         config.metadata.hypervisor == Backend::Firecracker,
         "snapshot '{tag}' was taken with Cloud Hypervisor; snapshot export carries Firecracker \
@@ -2582,6 +2585,24 @@ pub(crate) mod tests {
             !names.iter().any(|name| name.ends_with(".taken")),
             "{names:?}"
         );
+    }
+
+    /// A config whose extra disk has a disk's taken-marker name is refused: the walk of the
+    /// directory leaves such a file out, so the archive would lack a disk its config names
+    /// (#2725).
+    #[tokio::test]
+    async fn an_extra_disk_named_as_a_taken_marker_is_not_exported() {
+        let (fake, _externals) = fake_snapshot_with_externals();
+        std::fs::write(fake.dir().join("disk/disk.raw.taken"), "a small disk").unwrap();
+        fake.edit_config(|config| {
+            let mut disk = small_disk();
+            disk.filename = "disk.raw.taken".to_string();
+            config.metadata.extra_disks = vec![disk];
+        });
+        let out = SharedBuf::default();
+        let message = export_failure(&fake, out.clone()).await;
+        assert!(message.contains("taken"), "{message}");
+        assert!(out.bytes().is_empty());
     }
 
     /// A clone takes a disk that is still arriving out of the snapshot, table and all.
