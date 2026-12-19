@@ -3831,20 +3831,22 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     a private per-clone copy of the page. Once it has bound its socket, the server maps
     the file's holes (`SEEK_HOLE`) on a thread of its own and publishes the map when it is
     whole (`published the hole map` with `hole_mib` and `build_ms`). Until then every
-    fault is served from the file, which reads a hole as zeros. A memory file on FUSE is
-    flushed (`fdatasync`) first, because fuse-pipe with the writeback cache in a nested
-    L1 answers `SEEK_HOLE` from what it has written back. A local filesystem answers it
-    from the page cache and is not flushed. Once the map is published, a fault on a hole,
-    or on a page the clone's balloon gave back, is answered with zeros and the file is
-    not read. Long holes leave the userfaultfd at that moment (`src/uffd/handover.rs`), so
-    the kernel answers a touch of them, with 2 MiB pages for a clone without dirty
-    tracking. In what stays, a
-    read fault gets `UFFDIO_ZEROPAGE`: the kernel's shared zero page, read-only, so it
-    costs the clone no memory until the guest writes it, and that write is a
-    copy-on-write fault the server never sees. A write fault gets a private copy of
-    zeros, mapped writable, so the write does not fault again. So does every fault of an
-    NV2 clone, because on arm64 that copy-on-write drops every nested stage-2 mapping
-    (see "Copy-on-write on the File backend"), and every fault on hugetlb memory, which
+    fault is served from the file, which reads a hole as zeros. The memory file is
+    flushed (`fdatasync`) first, on that thread. fuse-pipe with the writeback cache in a
+    nested L1 answers `SEEK_HOLE` from what it has written back. btrfs looks at every
+    dirty run of the file for each seek and holds a lock meanwhile that page reads and
+    the writeback need: a restore right after an import, with 13 GB of the memory file
+    still dirty, served its clone nothing for 15 minutes. Once the map is published, a
+    fault on a hole, or on a page the clone's balloon gave back, is answered with zeros
+    and the file is not read. Long holes leave the userfaultfd at that moment
+    (`src/uffd/handover.rs`), so the kernel answers a touch of them, with 2 MiB pages
+    for a clone without dirty tracking. In what stays, a read fault gets
+    `UFFDIO_ZEROPAGE`: the kernel's shared zero page, read-only, so it costs the clone
+    no memory until the guest writes it, and that write is a copy-on-write fault the
+    server never sees. A write fault gets a private copy of zeros, mapped writable, so
+    the write does not fault again. So does every fault of an NV2 clone, because on
+    arm64 that copy-on-write drops every nested stage-2 mapping (see "Copy-on-write on
+    the File backend"), and every fault on hugetlb memory, which
     refuses `UFFDIO_ZEROPAGE`.
   - `minor`: at startup the server copies the snapshot into one memfd (all-zero 4 KiB
     pages stay holes), seals it, and passes a read-only descriptor to every clone's

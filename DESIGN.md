@@ -4210,16 +4210,18 @@ reads no data and does not delay the bind (the walk costs about 1.7 us per data 
 btrfs, about 3.9 s for a file of 2.3 million runs). It publishes the map once, whole,
 through a `OnceLock`: a fault sees either no map or all of it. Until then every fault is
 served from the file, which reads a hole as zeros, so only the saving waits. A file without
-holes costs one branch per fault. A memory file on FUSE is flushed with `fdatasync` before
-the walk: fuse-pipe forwards `SEEK_HOLE` to the host, so in a nested L1 with the writeback
-cache a page still dirty in the L1 would read as a hole. A local filesystem answers
-`SEEK_HOLE` from its page cache and is not flushed, which saves seconds on a file just
-written (3.27 s measured on btrfs). A fault on a hole is answered with zeros and recorded
-into the working set like any other fault. Replay maps a run of recorded holes to the
-kernel's zero page with one `UFFDIO_ZEROPAGE`, as a read fault on a hole is answered, and
-gives an NV2 clone and hugetlb memory private copies of zeros instead. Fault-around steps
-over holes, and still runs after a fault on one, since a page of zeros among data says
-nothing about its neighbours.
+holes costs one branch per fault. The memory file is flushed with `fdatasync` before the
+walk, on the same thread: fuse-pipe forwards `SEEK_HOLE` to the host, so in a nested L1
+with the writeback cache a page still dirty in the L1 would read as a hole. btrfs
+answers each seek under a lock on the rest of the file, and looks at every dirty run
+there, while page reads and the writeback wait for the lock: a file of 122,070 dirty
+runs answered 26 seeks a second, and written to disk first (4.1 s for its 8 GB) it was
+walked in 0.3 s. A fault on a hole is answered with zeros and recorded into the working
+set like any other fault. Replay maps a run of recorded holes to the kernel's zero page
+with one `UFFDIO_ZEROPAGE`, as a read fault on a hole is answered, and gives an NV2
+clone and hugetlb memory private copies of zeros instead. Fault-around steps over holes,
+and still runs after a fault on one, since a page of zeros among data says nothing about
+its neighbours.
 
 Long holes leave the userfaultfd as soon as the map is published (`src/uffd/handover.rs`,
 `UFFDIO_UNREGISTER`), before the first fault is answered when the map is there by then. The
