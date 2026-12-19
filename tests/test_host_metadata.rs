@@ -44,7 +44,10 @@ print("asked")
 
 /// Runs the probe in the VM and returns how many of its four connections fcvm refused.
 async fn refusals(pid: u32, log: &Path) -> Result<usize> {
-    let script = format!("python3 - <<'PROBE'\n{PROBE}\nPROBE");
+    // On a host without global IPv6 the guest has no default route, and its own kernel would
+    // refuse the address before fcvm saw it.
+    let route = "ip -6 route replace fd00:ec2::254 via fd00::2";
+    let script = format!("{route} && python3 - <<'PROBE'\n{PROBE}\nPROBE");
     let output = common::exec_in_vm(pid, &[&script]).await?;
     anyhow::ensure!(output.trim() == "asked", "{output}");
     let count = || -> Result<usize> {
