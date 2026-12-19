@@ -850,10 +850,10 @@ test-all: show-notes check-disk setup-fcvm _test-all
 # feature set (integration-fast and integration-slow): the snapshot clone and FUSE snapshot
 # matrix tests are integration-slow. Hugepage tests are privileged-tests, and a root start is
 # not confined yet, so they are not here.
-CONFINE_TEST_FILTER ?= -E 'test(/^test_confine_/) | test(=the_compiled_filter_traps_a_syscall_the_policy_does_not_list) | test(=firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported) | test(=firecracker::vm::tests::a_syscall_trapped_in_a_log_line_stops_the_vmm_and_is_reported) | test(=test_sanity_rootless) | test(=test_large_boot_plan_rootless) | test(=test_first_firecracker_log_line_from_the_api_thread_rootless) | test(=test_exec_rootless) | (test(/^test_pmem_/) & !test(/sudo/)) | test(/^test_fuse_snapshot_matrix_/) | test(/snapshot_clone/) | test(=test_clone_while_baseline_running_rootless)'
+CONFINE_TEST_FILTER ?= -E 'test(/^test_confine_/) | test(=the_compiled_filter_traps_a_syscall_the_policy_does_not_list) | test(=firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported) | test(=firecracker::vm::tests::a_syscall_trapped_in_a_log_line_stops_the_vmm_and_is_reported) | test(=test_sanity_rootless) | test(=test_large_boot_plan_rootless) | test(=test_first_firecracker_log_line_from_the_api_thread_rootless) | test(=test_exec_rootless) | (test(/^test_pmem_/) & !test(/sudo/)) | test(/^test_fuse_snapshot_matrix_/) | test(/snapshot_clone/) | test(=test_clone_while_baseline_running_rootless) | test(=test_vms_share_held_memory_and_one_brings_an_overlay)'
 # How many tests that filter matches. A filter that matches fewer fails the gate; raise it
 # with the filter.
-CONFINE_TEST_MIN ?= 40
+CONFINE_TEST_MIN ?= 41
 # The tests in the filter that start no VMM through the test helpers: one loads the compiled
 # filter in a child process, two run a Firecracker that serves no guest, and one starts a
 # VMM that fcvm has to kill.

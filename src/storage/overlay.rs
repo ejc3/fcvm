@@ -519,7 +519,11 @@ type Runs = Vec<(u64, u64)>;
 
 /// The pages of `ranges` in which `changed` differs from `base`: those with data, and those that
 /// are zeros now.
-fn differences(base: &File, changed: &dyn Bytes, ranges: &[(u64, u64)]) -> Result<(Runs, Runs)> {
+pub(super) fn differences(
+    base: &File,
+    changed: &dyn Bytes,
+    ranges: &[(u64, u64)],
+) -> Result<(Runs, Runs)> {
     let jobs: Vec<_> = ranges.chunks(RUNS_AT_ONCE).collect();
     let found = Mutex::new(Vec::with_capacity(jobs.len()));
     let buffers = || Ok((vec![0; PIECE as usize], vec![0; PIECE as usize]));

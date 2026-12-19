@@ -566,6 +566,8 @@ async fn restore(args: &PieceArgs, held: &mut Held, stages: &mut Stages) -> Resu
             }]),
             device_passthrough: None,
             huge_pages: None,
+            prefault_list_path: None,
+            prefault_list_map: None,
         })
         .await
         .context("loading snapshot")?;

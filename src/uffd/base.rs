@@ -29,7 +29,7 @@ use super::arriving::{Memory, Serving, LIMITS};
 use super::handover;
 use super::prefetch::errno_of;
 use super::server::{
-    handshake, kill_unpinned_peer, register_peer_pidfd, register_uffd, seal_read_only,
+    handshake, kill_unpinned_peer, register_peer_pidfd, register_uffd, seal_read_only, write_map,
     GuestRegionUffdMapping, PeerVmm, HANDSHAKE_TIMEOUT, PRIVATE_SOCKET_NAME,
 };
 use crate::storage::memory_runs::{MemoryRuns, PAGE};
@@ -361,7 +361,7 @@ impl MemoryBase {
                 let gone = async {
                     let _ = pidfd.readable().await;
                 };
-                self.serve(stream, gone).await
+                self.serve(stream, &peer, gone).await
             }
             Err(error) => Err(error),
         };
@@ -381,6 +381,7 @@ impl MemoryBase {
     async fn serve(
         &self,
         stream: tokio::net::UnixStream,
+        peer: &PeerVmm,
         gone: impl std::future::Future<Output = ()>,
     ) -> Result<()> {
         let started = Instant::now();
@@ -396,6 +397,7 @@ impl MemoryBase {
             regions.len(),
             self.len
         );
+        write_map(&self.data_dir, peer, &regions);
         // `snapshot run` has one thread for all of its tasks.
         let overlay = self.overlay.clone();
         let base = self.base.try_clone().context("the held memory")?;
@@ -641,7 +643,8 @@ mod tests {
         let uffd = UffdBuilder::new()
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(true)
+            // As Firecracker's: a copy made ahead faults in the kernel, and that fault waits too.
+            .user_mode_only(false)
             .create()
             .unwrap();
         // As Firecracker does for this backend: a touch of a hole in the file does not wait.
@@ -683,7 +686,8 @@ mod tests {
     }
 
     /// What a VM with the overlay reads, a second VM on the same memory, and the held memory
-    /// after the first has written all of its own.
+    /// after the first has written all of its own. A third VM has its copies made ahead of pages
+    /// that the overlay brings, as a list of pages asks for.
     #[tokio::test]
     async fn an_overlay_hides_the_held_pages_in_its_own_vm_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -695,7 +699,7 @@ mod tests {
             &[(2, 1), (4, 1), (7, 2)],
             &[(3, 1), (10, 1)],
         );
-        let start = |overlay: Option<Overlay>, touched: &[usize]| {
+        let start = |overlay: Option<Overlay>, touched: &[usize], copied: bool| {
             let dir = tempfile::tempdir().unwrap();
             let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
             let server = MemoryBase::bind(dir.path(), &name, OF, LEN, overlay).unwrap();
@@ -705,8 +709,12 @@ mod tests {
                 .iter()
                 .map(|number| {
                     let page = at + number * P;
-                    // SAFETY: a byte of the mapping.
+                    // SAFETY: a page of the mapping. The call changes none of its bytes.
                     std::thread::spawn(move || unsafe {
+                        if copied {
+                            let copy = libc::MADV_POPULATE_WRITE;
+                            assert_eq!(libc::madvise(page as *mut _, P, copy), 0);
+                        }
                         std::ptr::read_volatile(page as *const u8)
                     })
                 })
@@ -734,12 +742,16 @@ mod tests {
         };
         let whole = [0, 2, 3, 4, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0];
         let changed = [0, 2, 103, 0, 105, 0, 7, 108, 109, 10, 0, 12, 0, 0, 0, 0];
-        let (first, _keep, early) = start(Some(overlay), &[4, 7]);
+        let (first, _keep, early) = start(Some(overlay), &[4, 7], false);
         assert_eq!((read(first), early), (changed.to_vec(), vec![105, 108]));
         // SAFETY: the first VM's own mapping.
         unsafe { std::ptr::write_bytes(first as *mut u8, 0xee, PAGES * P) };
-        let (second, _keep, early) = start(None, &[7]);
+        let (second, _keep, early) = start(None, &[7], false);
         assert_eq!((read(second), early), (whole.to_vec(), vec![8]));
+        let overlay = Overlay::open(dir.path(), MEMORY_NAME).unwrap();
+        let (third, _keep, early) = start(Some(overlay), &[2, 3, 4, 7, 8, 10], true);
+        let brought = vec![103, 0, 105, 108, 109, 0];
+        assert_eq!((read(third), early), (changed.to_vec(), brought));
         assert_eq!(read(first), [0xee; PAGES]);
     }
 
