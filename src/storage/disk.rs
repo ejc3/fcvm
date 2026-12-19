@@ -2420,11 +2420,21 @@ pub(crate) fn is_taken_marker(path: &Path) -> bool {
 }
 
 fn taken_disk_message(base: &Path, marker: &Path) -> String {
+    taken_disk_says(base, marker, "has no disk for another clone")
+}
+
+/// Why the snapshot disk `base`, which a clone took while it was still arriving and marked
+/// with `marker`, is not there to `act` on (`arrival::ensure_whole`).
+pub(crate) fn taken_disk_refusal(base: &Path, marker: &Path, act: &str) -> String {
+    taken_disk_says(base, marker, &format!("has no disk, and cannot {act}"))
+}
+
+fn taken_disk_says(base: &Path, marker: &Path, so: &str) -> String {
     let by = std::fs::read_to_string(marker).unwrap_or_default();
     format!(
         "the disk {} of this snapshot was still arriving when an earlier clone took it (as {}), \
-         so the snapshot has no disk for another clone; create a new snapshot or wait for the \
-         disk to arrive and import it again",
+         so the snapshot {so}; create a new snapshot or wait for the disk to arrive and import \
+         it again",
         base.display(),
         if by.is_empty() {
             "its own disk"

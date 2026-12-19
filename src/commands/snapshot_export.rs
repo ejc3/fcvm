@@ -2621,6 +2621,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// A clone that took a disk while it was still arriving left its marker, naming the disk it
+    /// took the disk as. The export says so, as a second clone is told, and not only that the
+    /// file is missing (#2775).
+    #[tokio::test]
+    async fn an_export_says_a_clone_took_the_disk() {
+        for name in ["disk.raw", "disk-dir-0.raw"] {
+            let (fake, _externals) = fake_snapshot_with_externals();
+            std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
+            fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
+            let disk = fake.dir().join("disk").join(name);
+            std::fs::remove_file(&disk).unwrap();
+            let marker = crate::storage::disk::taken_marker_of(&disk);
+            std::fs::write(&marker, "/example/vm/rootfs.raw").unwrap();
+            let out = SharedBuf::default();
+            let message = export_failure(&fake, out.clone()).await;
+            assert!(
+                message.contains(&format!(
+                    "the disk {} of this snapshot was still arriving when an earlier clone took \
+                     it (as /example/vm/rootfs.raw), so the snapshot has no disk, and cannot \
+                     export the snapshot",
+                    disk.display()
+                )),
+                "{message}"
+            );
+            assert!(out.bytes().is_empty());
+        }
+    }
+
     /// The disk at the recorded path is another build than the snapshot recorded: the
     /// export fails once the disk is streamed, and what it wrote is no archive.
     #[tokio::test]

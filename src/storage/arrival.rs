@@ -88,7 +88,16 @@ pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
     if is_whole(path)? {
         return Ok(());
     }
-    std::fs::metadata(path).with_context(|| format!("looking for the disk {}", path.display()))?;
+    if let Err(error) = std::fs::metadata(path) {
+        // A clone took the disk while it was still arriving, and left its marker (#2775).
+        let marker = super::disk::taken_marker_of(path);
+        if error.kind() == std::io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(&marker).is_ok()
+        {
+            anyhow::bail!(super::disk::taken_disk_refusal(path, &marker, act));
+        }
+        return Err(error).with_context(|| format!("looking for the disk {}", path.display()));
+    }
     if std::fs::symlink_metadata(recording_mark_of(path)).is_ok() {
         anyhow::bail!(
             "the reads of the disk {} are being recorded (--record-disk-reads), so it counts as \
