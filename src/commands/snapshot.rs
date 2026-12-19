@@ -1316,13 +1316,62 @@ fn arriving_memory_runs(
     Ok(runs)
 }
 
-/// Refuse a snapshot that `--memory-base` cannot run: one that is not an overlay and was not
-/// imported with --memory-arrives.
+/// Refuse a snapshot that `--memory-base` cannot run: one that is not an overlay and whose memory
+/// `snapshot hold` cannot keep.
 fn check_memory_base(config: &crate::storage::SnapshotConfig, name: &str) -> Result<()> {
-    if config.overlay_of.is_none() {
+    if config.overlay_of.is_none() && !memory_is_here(config) {
         arriving_memory_runs(config, name, "--memory-base")?;
     }
     Ok(())
+}
+
+/// Whether the snapshot's memory image is on this host. An overlay has none, nor has a snapshot that
+/// was imported with --memory-arrives.
+fn memory_is_here(config: &crate::storage::SnapshotConfig) -> bool {
+    config.overlay_of.is_none() && config.memory_path.exists()
+}
+
+/// What `snapshot hold` reads when a snapshot's memory is on this host.
+struct ImageToHold {
+    image: std::fs::File,
+    len: u64,
+    of: uuid::Uuid,
+    /// The snapshot's lock, for as long as the image is read: a save with --consume-parent takes
+    /// pages out of its parent's image, and they would read as zeros.
+    _generation: std::fs::File,
+}
+
+/// The memory image of the snapshot `name` in `snapshots`, for `snapshot hold` without
+/// --memory-from.
+async fn image_to_hold(snapshots: PathBuf, name: &str) -> Result<ImageToHold> {
+    validate_snapshot_name(name)?;
+    let dir = snapshots.join(name);
+    let generation = super::common::acquire_snapshot_dir_lock(&dir, false).await?;
+    let (config, _) = SnapshotManager::new(snapshots)
+        .load_snapshot_for_restore(name)
+        .await
+        .context("loading snapshot configuration")?;
+    let about = &config.metadata;
+    crate::storage::disk::ensure_memory_file_present(&config.memory_path, name)?;
+    anyhow::ensure!(
+        config.kind == crate::storage::SnapshotKind::Full
+            && !about.hugepages
+            && about.guest.runs_fc_agent(),
+        "`snapshot hold` keeps the memory of a whole snapshot on 4 KiB pages whose guest runs \
+         fc-agent, and {name} is not one"
+    );
+    let image = std::fs::File::open(&config.memory_path)
+        .with_context(|| format!("opening {}", config.memory_path.display()))?;
+    // A server of another snapshot that starts meanwhile leaves its pages in the page cache.
+    crate::uffd::mark_in_use(&image)
+        .await
+        .context("marking the memory image in use")?;
+    Ok(ImageToHold {
+        image,
+        len: u64::from(about.memory_mib) << 20,
+        of: config.generation_id,
+        _generation: generation,
+    })
 }
 
 /// The disks that still arrive for the snapshot of `config`, to drop from the page cache later
@@ -1366,6 +1415,19 @@ async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
     Ok((config.generation_id, runs, arriving_disks_of(&config)))
 }
 
+/// What `waits` gives, or None when `cancel` comes first. `waits` is dropped then, so it only waits
+/// for something and leaves nothing half done.
+async fn unless_cancelled<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    waits: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        done = waits => done.map(Some),
+    }
+}
+
 /// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
 async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
     use std::os::fd::AsRawFd;
@@ -1380,13 +1442,32 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
         }
         stop.cancel();
     });
-    let (of, runs, disks) = memory_to_hold(paths::snapshot_dir(), &args.snapshot).await?;
-    // A VM may be asked for long after they are whole, and `snapshot run` drops only those that
-    // arrive then.
-    crate::storage::arrival::drop_from_cache(disks);
-    let owners = crate::reclaim::owner_dir()?;
-    let held = crate::uffd::hold(runs, of, &args.memory_from, &owners, &cancel);
-    let Some(held) = held.await? else {
+    let held = match &args.memory_from {
+        Some(from) => {
+            let to_hold = memory_to_hold(paths::snapshot_dir(), &args.snapshot);
+            let Some((of, runs, disks)) = unless_cancelled(&cancel, to_hold).await? else {
+                return Ok(());
+            };
+            // A VM may be asked for long after they are whole, and `snapshot run` drops only those
+            // that arrive then.
+            crate::storage::arrival::drop_from_cache(disks);
+            let owners = crate::reclaim::owner_dir()?;
+            crate::uffd::hold(runs, of, from, &owners, &cancel).await?
+        }
+        None => {
+            let to_hold = image_to_hold(paths::snapshot_dir(), &args.snapshot);
+            let Some(from) = unless_cancelled(&cancel, to_hold).await? else {
+                return Ok(());
+            };
+            let stop = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::uffd::hold_image(&from.image, from.len, from.of, &stop)
+            })
+            .await
+            .context("reading the memory image")??
+        }
+    };
+    let Some(held) = held else {
         return Ok(());
     };
     let path = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
@@ -8930,8 +9011,9 @@ mod tests {
         .unwrap();
     }
 
-    /// A snapshot imported without --memory-arrives, run with --memory-base, is refused by
-    /// naming --memory-base, the option given (#2774: it named --memory-from).
+    /// A snapshot with neither a memory image nor memory that arrives, run with --memory-base, is
+    /// refused by naming --memory-base, the option given (#2774: it named --memory-from). One with
+    /// its image on this host is what `snapshot hold` keeps, so it runs.
     #[test]
     fn a_memory_base_refusal_names_memory_base() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8939,16 +9021,18 @@ mod tests {
         write_set_generation(&dir, "plain", 1);
         let config = std::fs::read(dir.join("config.json")).unwrap();
         let config: crate::storage::SnapshotConfig = serde_json::from_slice(&config).unwrap();
-        let error = format!("{:#}", check_memory_base(&config, "plain").unwrap_err());
-        assert_eq!(
-            error,
-            "--memory-base is for a snapshot imported with --memory-arrives, and plain is not"
-        );
+        check_memory_base(&config, "plain").unwrap();
         let error = format!(
             "{:#}",
             arriving_memory_runs(&config, "plain", "--memory-from").unwrap_err()
         );
         assert!(error.starts_with("--memory-from is for"), "{error}");
+        std::fs::remove_file(dir.join("memory.bin")).unwrap();
+        let error = format!("{:#}", check_memory_base(&config, "plain").unwrap_err());
+        assert_eq!(
+            error,
+            "--memory-base is for a snapshot imported with --memory-arrives, and plain is not"
+        );
     }
 
     /// An overlay has no memory that could be sent, and is told from a snapshot whose memory is.
@@ -10467,6 +10551,42 @@ mod tests {
             format!("{error:#}").contains("loading snapshot configuration"),
             "{error:#}"
         );
+    }
+
+    /// Whoever writes the snapshot may keep its lock for minutes, or forever when it hangs.
+    #[tokio::test]
+    async fn a_hold_that_waits_for_the_snapshots_lock_can_be_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let _writer =
+            crate::commands::common::acquire_snapshot_dir_lock(&snapshots.join("base"), true)
+                .await
+                .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let ends = async {
+            let image = image_to_hold(snapshots.clone(), "base");
+            assert!(unless_cancelled(&cancel, image).await.unwrap().is_none());
+            let memory = memory_to_hold(snapshots, "base");
+            assert!(unless_cancelled(&cancel, memory).await.unwrap().is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(10), ends)
+            .await
+            .expect("the hold waits on after it was told to stop");
+
+        // Both ways to hold a snapshot wait for its lock that way.
+        let source = include_str!("snapshot.rs");
+        let hold = &source[source.find("async fn cmd_snapshot_hold(").unwrap()..];
+        let hold = &hold[..hold.find("cancel.cancelled().await").unwrap()];
+        for reads in ["memory_to_hold(", "image_to_hold("] {
+            let waits = &hold[hold.find(reads).unwrap()..];
+            let end = waits.find("unless_cancelled(&cancel, to_hold)").unwrap();
+            assert!(!waits[..end].contains(".await"), "{reads}");
+        }
     }
 
     /// Two creates that ask to consume one parent ask one after the other: the first one's

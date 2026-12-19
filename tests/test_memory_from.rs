@@ -363,9 +363,9 @@ fn vmm_of(pid: u32) -> Result<u32> {
 }
 
 /// Deletes the snapshots of these names when the test ends, however it ends.
-struct Delete<'a>([&'a str; 3]);
+struct Delete<'a, const N: usize>([&'a str; N]);
 
-impl Drop for Delete<'_> {
+impl<const N: usize> Drop for Delete<'_, N> {
     fn drop(&mut self) {
         let Ok(fcvm) = common::find_fcvm_binary() else {
             return;
@@ -540,5 +540,67 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     hold.wait().await?;
     let gone = refused(on_base(&snapshot, &clone)).await;
     assert!(gone.contains(held), "{gone}");
+    Ok(())
+}
+
+/// The host that saved an overlay starts a VM from it on the memory of the base's own image, with no
+/// archive and no sender. A VM of the base runs on that memory too.
+#[tokio::test]
+async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result<()> {
+    let (baseline, clone, snapshot, changed) = common::unique_names("memory-here");
+    let _delete = Delete([&snapshot, &changed]);
+    let start = async |args: &[&str], name: &str| -> Result<(tokio::process::Child, u32)> {
+        let started = common::spawn_fcvm_with_logs(args, name).await?;
+        common::poll_health_by_pid(started.1, 180).await?;
+        Ok(started)
+    };
+    let sum = "sha256sum < /dev/shm/big";
+    let run = ["podman", "run", "--name", &baseline, "--no-snapshot"];
+    let (_child, pid) = start(&[&run[..], &[common::TEST_IMAGE]].concat(), &baseline).await?;
+    let fill = format!("head -c 100000000 /dev/urandom > /dev/shm/big && {sum}");
+    let before = common::exec_in_vm(pid, &[&fill]).await?;
+    common::create_snapshot_by_pid(pid, &snapshot).await?;
+    common::kill_process(pid).await;
+
+    let run = ["snapshot", "run", "--snapshot", &snapshot, "--name", &clone];
+    let (_source, pid) = start(&run, &clone).await?;
+    let write = format!(
+        "head -c 5000000 /dev/urandom | dd of=/dev/shm/big conv=notrunc bs=1M 2> /dev/null && {sum}"
+    );
+    let after = common::exec_in_vm(pid, &[&write]).await?;
+    assert_ne!(after, before);
+    let by_pid = pid.to_string();
+    let save = ["snapshot", "create", "--pid", &by_pid, "--tag", &changed];
+    fcvm(&[&save[..], &["--overlay", "--stop"]].concat()).await?;
+
+    let refused = format!(
+        "{:#}",
+        fcvm(&["snapshot", "hold", &changed]).await.unwrap_err()
+    );
+    assert!(refused.contains("is not on this host"), "{refused}");
+    let mut hold = tokio::process::Command::new(common::find_fcvm_binary()?);
+    hold.args(["snapshot", "hold", &snapshot])
+        .stdout(std::process::Stdio::piped());
+    common::set_test_pdeathsig(&mut hold);
+    let mut hold = hold.spawn()?;
+    let mut said = String::new();
+    let mut stdout = tokio::io::BufReader::new(hold.stdout.take().context("its stdout")?);
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut said),
+    )
+    .await
+    .context("the memory is not held")??;
+    let said: serde_json::Value = serde_json::from_str(&said)?;
+    let held = said["memory_base"].as_str().context("no memory_base")?;
+    for (tag, expected) in [(&changed, &after), (&snapshot, &before)] {
+        let name = format!("{tag}-vm");
+        let run = ["snapshot", "run", "--snapshot", tag, "--name", &name];
+        let (_vm, pid) = start(&[&run[..], &["--memory-base", held]].concat(), &name).await?;
+        assert_eq!(&common::exec_in_vm(pid, &[sum]).await?, expected, "{tag}");
+        common::kill_process(pid).await;
+    }
+    common::kill_process(hold.id().context("the holder")?).await;
+    hold.wait().await?;
     Ok(())
 }
