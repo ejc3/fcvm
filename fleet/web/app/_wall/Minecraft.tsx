@@ -1009,7 +1009,10 @@ export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl
               ) : null}
               {!c.dark && c.stream ? (
                 <span className={`stream${c.streamFailed ? " failed" : ""}`} role="status" data-testid={`mc-stream-${c.slot}`}>
-                  <span className="text">{c.stream}</span>
+                  {/* a small tile shows `streamShort` in its place (minecraft.css); the whole text stays the one read out */}
+                  <span className="text" data-short={c.streamShort ?? undefined}>
+                    {c.stream}
+                  </span>
                   {c.streamFailed && c.socket ? (
                     <button type="button" className="btn mini" onClick={() => tiles.retryNow(c.id)} data-testid={`mc-stream-retry-${c.slot}`}>
                       Retry
