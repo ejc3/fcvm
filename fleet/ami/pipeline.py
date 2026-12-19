@@ -107,6 +107,18 @@ def renders_conf(root):
 # minutes over the host side's longest measured run plus its image creation.
 LEASE_MINUTES = 360
 
+# botocore's classes for a request that did not complete: ConnectionError (its connection and
+# endpoint errors) and HTTPClientError (timeouts and the like). Matched by name along the class
+# chain so that botocore is not imported (the tests run without it); OSError covers the sockets.
+TRANSPORT_ERROR_NAMES = frozenset({"ConnectionError", "HTTPClientError"})
+
+
+def is_transport_error(error):
+    return isinstance(error, OSError) or any(
+        cls.__name__ in TRANSPORT_ERROR_NAMES and cls.__module__.startswith("botocore")
+        for cls in type(error).__mro__)
+
+
 class BuilderCommandFailed(RuntimeError):
     """An assigned builder returned a terminal command failure."""
 
@@ -276,7 +288,7 @@ class Pipeline:
                     # FunctionError, a refusal, an AWS error code, a body that does not parse)
                     # is never asked again.
                     lost = (action in {"status", "command_status"} and code is None
-                            and not isinstance(error, (RuntimeError, ValueError, KeyError)))
+                            and is_transport_error(error))
                     if not (code == "TooManyRequestsException" or lost) or self.clock() >= retry_until:
                         raise
                     self.sleep(min(0.5, retry_until - self.clock()))
