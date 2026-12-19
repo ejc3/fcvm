@@ -2000,9 +2000,17 @@ async fn execute_remember_step(
             break;
         }
         if vsock_sock.exists() {
-            let rpc_budget = remaining.min(Duration::from_millis(500));
-            let attempt = tokio::time::timeout(rpc_budget, async {
-                let (mut reader, mut writer) = vsock_connect(&vsock_sock, GUEST_VSOCK_PORT).await?;
+            // The guest kernel accepts the connection before the restored program runs again, so
+            // only the connect is retried. The replies have until the lease ends, as in Ping: a
+            // GET or SET given up early may still reach the guest and move its state.
+            let connect_budget = remaining.min(Duration::from_millis(250));
+            let attempt = tokio::time::timeout(remaining, async {
+                let (mut reader, mut writer) = tokio::time::timeout(
+                    connect_budget,
+                    vsock_connect(&vsock_sock, GUEST_VSOCK_PORT),
+                )
+                .await
+                .context("connect to the restored guest")??;
                 let t_ping = Instant::now();
                 let get_reply = vsock_exchange(
                     &mut reader,
@@ -2157,6 +2165,9 @@ async fn execute_remember_step(
                     "--stop",
                     "--await-restore",
                     &await_secs,
+                    // One step restores this snapshot, once. The probe is a restore of its own,
+                    // for snapshots with many clones, and it would run within this lease.
+                    "--no-probe",
                 ])
                 .env("FCVM_DATA_DIR", &cfg.remember_store)
                 .stdin(std::process::Stdio::null())
@@ -4279,6 +4290,74 @@ mod tests {
 
         launcher.abort();
         guest_task.abort();
+    }
+
+    /// The guest kernel accepts at once and the restored program answers later: the step waits.
+    #[tokio::test]
+    async fn remember_waits_for_a_guest_program_that_answers_late() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let guest_sock = dir.path().join("guest.sock");
+        let listener = UnixListener::bind(&guest_sock).unwrap();
+        let guest_disk = dir.path().join("color");
+        let guest = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9001)));
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                let disk = guest_disk.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = BufReader::new(read);
+                    let mut connect = String::new();
+                    read.read_line(&mut connect).await.unwrap();
+                    write.write_all(b"OK 1\n").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    while read.read_exact(&mut buf).await.is_ok() {
+                        let req = GuestReq::decode(&buf).unwrap();
+                        let reply = state.lock().unwrap().handle(req, 100, Some(&disk));
+                        if write.write_all(&reply.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        // `snapshot run` puts the guest's socket where it was asked to. `snapshot create` succeeds,
+        // and with its probe it takes longer than the lease.
+        let fake_fcvm = dir.path().join("fake-fcvm.sh");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$2" != run ]; then
+  case " $* " in *" --no-probe "*) exit 0 ;; *) exec sleep 30 ;; esac
+fi
+while [ "$1" != --vsock-dir ]; do shift; done
+ln -s "{}" "$2/vsock.sock"
+exec sleep 30
+"#,
+            guest_sock.display()
+        );
+        std::fs::write(&fake_fcvm, script).unwrap();
+        std::fs::set_permissions(&fake_fcvm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = test_cfg(dir.path(), None, 1, 5_000);
+        {
+            let cfg = Arc::get_mut(&mut cfg).unwrap();
+            cfg.fcvm_bin = fake_fcvm;
+            cfg.remember_sem = Arc::new(Semaphore::new(1));
+        }
+        let engine = SharedEngine::new_with_simulated(1, false);
+        engine.set_mode(StartsMode::Remember);
+        let (rec_tx, mut rec_rx) = mpsc::channel(16);
+        let launcher = tokio::spawn(run_launcher(engine, cfg, 200, false, rec_tx));
+        let done = tokio::time::timeout(Duration::from_secs(20), rec_rx.recv())
+            .await
+            .expect("the first step ends")
+            .expect("rec channel closed");
+        launcher.abort();
+        guest.abort();
+        assert_ne!(done.rec.flags & REC_FLAG_REMEMBER_GET_OK, 0);
+        assert!(done.rec.d_pong_us >= 850_000, "{} us", done.rec.d_pong_us);
     }
 
     #[tokio::test]
