@@ -19,13 +19,18 @@
 //!   its check of the disk until the VMM has it open.
 
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nix::fcntl::{posix_fadvise, PosixFadviseAdvice};
+use tracing::{info, warn};
 
 /// The state of a piece that has arrived.
 pub const PRESENT: u32 = 1;
+/// The state of a piece that will not arrive.
+const FAILED: u32 = 2;
 
 /// The table of the file at `path`, whether it has one or not.
 pub fn table_of(path: &Path) -> PathBuf {
@@ -118,6 +123,18 @@ pub fn incomplete_in(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     found.sort();
+    Ok(found)
+}
+
+/// The disks of a snapshot or a VM that lack pieces: its root disk `root` and those beside it, and
+/// `image`, its image disk, which lies in the image cache because other VMs can use it too.
+pub fn incomplete_disks(root: &Path, image: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let mut found = incomplete_in(root.parent().context("a disk path has a directory")?)?;
+    if let Some(image) = image {
+        if is_incomplete(image)? {
+            found.push(image.to_path_buf());
+        }
+    }
     Ok(found)
 }
 
@@ -222,6 +239,110 @@ pub fn discard_incomplete(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// How often [`drop_from_cache`] looks whether the disks have all their pieces.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// After how long each it asks the kernel. A page that is not on the disk yet stays in the page
+/// cache, and the kernel writes it within 30 s by itself.
+const DROPS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+];
+
+/// A disk that lacked pieces when it was found. It is open with its table, because a clone moves
+/// both, and another import can put another disk and its table where an image disk was.
+#[derive(Debug)]
+pub struct ArrivingDisk {
+    found_at: PathBuf,
+    disk: File,
+    table: File,
+}
+
+impl ArrivingDisk {
+    fn open(path: PathBuf) -> Result<Self> {
+        let open =
+            |path: &Path| File::open(path).with_context(|| format!("opening {}", path.display()));
+        Ok(Self {
+            disk: open(&path)?,
+            table: open(&table_of(&path))?,
+            found_at: path,
+        })
+    }
+
+    /// Whether every piece is there. An error when one will not come.
+    fn is_whole(&self) -> Result<bool> {
+        let context = || format!("reading the table of {}", self.found_at.display());
+        let len = self.table.metadata().with_context(context)?.len();
+        let mut words = vec![0; usize::try_from(len)?];
+        self.table
+            .read_exact_at(&mut words, 0)
+            .with_context(context)?;
+        let has = |state: u32| {
+            let state = state.to_ne_bytes();
+            move |word: &[u8]| word == state
+        };
+        let mut states = words.chunks(4).skip(1);
+        anyhow::ensure!(
+            !states.clone().any(has(FAILED)),
+            "a piece of the disk {} did not arrive",
+            self.found_at.display()
+        );
+        Ok(states.all(has(PRESENT)))
+    }
+}
+
+/// [`incomplete_disks`], open. The caller holds the locks of the snapshot and of the image, so
+/// that nobody replaces a disk between its opening and that of its table.
+pub fn open_incomplete_disks(root: &Path, image: Option<&Path>) -> Result<Vec<ArrivingDisk>> {
+    incomplete_disks(root, image)?
+        .into_iter()
+        .map(ArrivingDisk::open)
+        .collect()
+}
+
+/// Have the kernel drop `disks`, which are arriving for a VM, from its page cache once they have
+/// all their pieces. Whoever filled them wrote all of each through the page cache, and the VM
+/// reads a small part of it, which its guest then has in a page cache of its own.
+///
+/// It runs on a thread that ends with this process. A failure only leaves the pages where they
+/// are, so it is logged.
+pub fn drop_from_cache(disks: Vec<ArrivingDisk>) {
+    if disks.is_empty() {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("fcvm-disk-cache".into())
+        .spawn(move || {
+            if let Err(error) = drop_once_whole(&disks, LOOK_EVERY, &DROPS) {
+                warn!(error = %format!("{error:#}"), "arrived disks stay in the page cache");
+            }
+        });
+    if let Err(error) = started {
+        warn!(%error, "arrived disks stay in the page cache");
+    }
+}
+
+fn drop_once_whole(disks: &[ArrivingDisk], every: Duration, drops: &[Duration]) -> Result<()> {
+    for disk in disks {
+        while !disk.is_whole()? {
+            std::thread::sleep(every);
+        }
+    }
+    for pause in drops {
+        std::thread::sleep(*pause);
+        for disk in disks {
+            posix_fadvise(&disk.disk, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED)
+                .context("asking the kernel to drop a disk")?;
+        }
+    }
+    info!(
+        disks = disks.len(),
+        "dropped the arrived disks from the page cache"
+    );
+    Ok(())
+}
+
 /// Move the table of the file at `from` to where the table of `to` belongs, before the file
 /// itself moves there: at a path that others look at, a file without its table would pass for a
 /// whole one. Whether there was a table.
@@ -291,6 +412,77 @@ mod tests {
         );
         assert!(discard_incomplete(&moved).unwrap());
         assert!(!moved.exists() && std::fs::symlink_metadata(table_of(&moved)).is_err());
+    }
+
+    /// The table of a disk of `len` bytes in two pieces, the second in `state`.
+    fn write_table(disk: &Path, len: u64, state: u32) {
+        let words = [(len / 2) as u32, PRESENT, state].map(u32::to_ne_bytes);
+        std::fs::write(table_of(disk), words.concat()).unwrap();
+    }
+
+    /// The second piece's state, in the table that is there: a reader never finds it cut short.
+    fn set_state(disk: &Path, state: u32) {
+        let table = File::options().write(true).open(table_of(disk)).unwrap();
+        table.write_all_at(&state.to_ne_bytes(), 8).unwrap();
+    }
+
+    /// By the time it is whole, a clone has moved the disk, and another one arrives at its path.
+    #[test]
+    fn a_disk_leaves_the_page_cache_once_it_has_all_its_pieces() {
+        const LEN: u64 = 8 << 20;
+        let dir = tempfile::tempdir_in(crate::uffd::warmup::testing::disk_dir()).unwrap();
+        let (found_at, disk) = (dir.path().join("found"), dir.path().join("taken"));
+        write_table(&found_at, LEN, 0);
+        std::fs::write(&found_at, vec![7; LEN as usize]).unwrap();
+        let disks = open_incomplete_disks(&found_at, None).unwrap();
+        assert_eq!(disks.len(), 1);
+        take(&found_at, &disk, |from, to| std::fs::rename(from, to)).unwrap();
+        write_table(&found_at, LEN, 0);
+        std::fs::write(&found_at, "another").unwrap();
+
+        let file = File::open(&disk).unwrap();
+        // SAFETY: nothing changes the file any more.
+        let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        let cached = || crate::uffd::warmup::testing::resident_pages(&map, 0, LEN);
+        let tick = Duration::from_millis(5);
+        let dropped = std::thread::spawn(move || drop_once_whole(&disks, tick, &[tick]));
+        std::thread::sleep(Duration::from_millis(100));
+        let pages = LEN / crate::uffd::warmup::host_page_size();
+        assert_eq!(cached(), pages, "dropped before its last piece came");
+        file.sync_all().unwrap();
+        set_state(&disk, PRESENT);
+        dropped.join().unwrap().unwrap();
+        assert_eq!(cached(), 0);
+    }
+
+    #[test]
+    fn a_disk_with_a_piece_that_failed_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        std::fs::write(&disk, "disk").unwrap();
+        write_table(&disk, 8 << 20, 0);
+        let disks = open_incomplete_disks(&disk, None).unwrap();
+        write_table(&disk, 8 << 20, FAILED);
+        let error = drop_once_whole(&disks, Duration::from_secs(600), &[]).unwrap_err();
+        assert!(error.to_string().contains("did not arrive"), "{error}");
+    }
+
+    #[test]
+    fn a_snapshots_arriving_disks_are_those_beside_its_root_disk_and_its_image_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("snapshot/disk/disk.raw");
+        let small = root.with_file_name("disk-dir-0.raw");
+        let image = dir.path().join("cache/image.img");
+        for disk in [&small, &image] {
+            std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+            std::fs::write(disk, "disk").unwrap();
+            write_table(disk, 8 << 20, 0);
+        }
+        let found = |image| incomplete_disks(&root, image).unwrap();
+        assert_eq!(found(None), std::slice::from_ref(&small));
+        assert_eq!(found(Some(&image)), [small.clone(), image.clone()]);
+        write_table(&image, 8 << 20, PRESENT);
+        assert_eq!(found(Some(&image)), [small]);
     }
 
     /// A look at the table that falls between the two halves of a replacement finds none.

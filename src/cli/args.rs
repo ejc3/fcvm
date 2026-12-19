@@ -2355,10 +2355,13 @@ pub struct SnapshotCreateArgs {
     /// what the parent gives back, and 8 GiB.
     ///
     /// Only with `--full` and `--stop`: the new snapshot then holds every page itself, and the VM
-    /// never asks its memory server for another one. The create refuses, and gives nothing back,
-    /// when another clone or a memory server reads the parent's memory file, when a separate
-    /// `snapshot serve` serves the VM, and where the memory file cannot be completed from the
-    /// parent's. It waits for an export of the parent.
+    /// never asks its memory server for another one. Only a VM restored through fcvm's own
+    /// memory server in copy mode can be consumed: `FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy fcvm
+    /// snapshot run --snapshot TAG`. A restore the default way maps the snapshot's file, and
+    /// is refused. The create refuses, gives nothing back and leaves the VM running when another
+    /// clone or a memory server reads the parent's memory file, when a separate `snapshot
+    /// serve` serves the VM, and where the memory file cannot be completed from the parent's;
+    /// the error says why. It waits for an export of the parent.
     #[arg(long, requires_all = ["full", "stop"], conflicts_with_all = ["disk_only", "gpu_warm", "memory_dir"])]
     pub consume_parent: bool,
 

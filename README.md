@@ -261,6 +261,22 @@ This is also the stop→start lifecycle: capture, shut the VM down, start again 
 from the captured disk. The sequence behaves identically to an in-place reboot —
 same guest path (preserve storage, restart container, regenerate identity).
 
+### Giving the Parent's Memory Back (`--consume-parent`)
+
+`snapshot create --full --stop --consume-parent` gives the parent snapshot's memory file
+back to the store while the new one is written, for a store without room for two memory
+files of a large VM. It works only for a VM restored through fcvm's own memory server in
+copy mode:
+
+```bash
+FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy ./fcvm snapshot run --snapshot big --name big1
+./fcvm snapshot create --pid <big1 pid> --tag big2 --full --stop --consume-parent
+```
+
+A clone restored the default way (`snapshot run --snapshot TAG`, whose memory maps the
+snapshot's file) and a clone of a separate `snapshot serve` are refused, with the reason,
+before anything is saved, and the VM is left running.
+
 ### In-Place Reboot
 
 A guest `reboot` does not terminate the VM. The host relaunches the configured hypervisor backend
