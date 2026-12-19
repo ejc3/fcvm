@@ -1029,6 +1029,227 @@ class ViewerPathTests(unittest.TestCase):
                           "error": "a tile failed the viewer path"})
 
 
+def jpeg(source, size="640x360"):
+    """One JPEG picture of an ffmpeg lavfi source, as a renders host serves a page's screenshot."""
+    return subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source + (":" if "=" in source else "=") + "size=" + size,
+                           "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"],
+                          check=True, capture_output=True).stdout
+
+
+class FakeRendersHost:
+    """A renders host's frame socket on loopback as a viewer meets it (fleet/PROTOCOL.md, "The frame
+    socket"): TLS with a throwaway CA, the WebSocket upgrade, the viewer's `want`, the hello and one
+    render per tile; and the images, over HTTPS on the same name and port. `images` maps (side,
+    page) to the JPEG the tile's render names; a tile without one sends no render."""
+
+    def __init__(self, test, family, pages, images, render_at=None):
+        import ssl as _ssl
+        self.pages, self.images, self.first, self.gets = pages, images, [], []
+        self.render_at = render_at
+        self.by_sha = {hashlib.sha256(body).hexdigest(): body for body in images.values()}
+        af, host = (socket.AF_INET, "127.0.0.1") if family == "v4" else (socket.AF_INET6, "::1")
+        self.listener = socket.socket(af, socket.SOCK_STREAM)
+        self.listener.bind((host, 0))
+        self.listener.listen(16)
+        self.port, self.host = self.listener.getsockname()[1], host
+        test.addCleanup(self.listener.close)
+        self.context = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(CERTS["cert"], CERTS["key"])
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                raw, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.one, args=(raw,), daemon=True).start()
+
+    def one(self, raw):
+        try:
+            with self.context.wrap_socket(raw, server_side=True) as s:
+                self.answer(s)
+        except OSError:
+            pass
+
+    def answer(self, s):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += s.recv(1)
+        if b"upgrade: websocket" not in head.lower():
+            path = head.split(b" ")[1].decode()
+            self.gets.append(path)
+            m = re.fullmatch(r"/shot/([a-z]+)/([^/]+)/([0-9a-f]{64})\.jpg", path)
+            body = self.by_sha.get(m[3]) if m else None
+            status = b"200 OK" if body is not None else b"404 Not Found"
+            body = body if body is not None else b""
+            s.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                      + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            return
+        key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        self.first.append(read_client_message(s))
+        now = int(time.time() * 1000)
+        send_server(s, {"type": "hello", "v": 1, "at": now, "sides": ["fcvm", "kitesurf"],
+                        "pages": [{"id": p, "url": f"https://{p}/"} for p in self.pages],
+                        "shot": "/shot/{side}/{page}/{sha256}.jpg"})
+        for (side, page), body in self.images.items():
+            send_server(s, {"type": "render", "side": side, "page": page, "seq": 1,
+                            "at": self.render_at if self.render_at is not None else now, "ms": 288.8,
+                            "ok": True, "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body),
+                            "level": 1, "skipped": 0})
+        time.sleep(5)
+
+
+class PagesProbeTests(unittest.TestCase):
+    """Pages mode (`?mode=pages`): from a viewer's side, every page the renders host lists, on
+    each side the page draws, is a decoded picture of a page's size that is not flat, over the
+    family checked."""
+
+    PAGES = ("example.com", "example.org")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        make_certs(cls.dir.name)
+        cls.picture, cls.blank, cls.small = jpeg("testsrc"), jpeg("color=c=white"), jpeg("testsrc", "64x48")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def every_tile(self, body=None):
+        return {(side, page): body or self.picture for side in ("fcvm", "kitesurf") for page in self.PAGES}
+
+    def state(self, server=None, family="v4", pages=PAGES):
+        port = f":{server.port}" if server else ""
+        renders = {"host": "i-0example0renders", "pages": [{"id": p, "url": f"https://{p}/"} for p in pages]}
+        if family == "v4":
+            renders["frame_url_v4"] = f"wss://renders-h1-abcd1234-v4.tiles.fcvm.dev{port}/frames"
+        else:
+            renders["frame_url"] = f"wss://renders-h1-abcd1234.tiles.fcvm.dev{port}/frames"
+        return {"renders": renders}
+
+    def probe(self, server, family="v4", state=None):
+        state = state or self.state(server, family)
+        [(half, tile)] = smoke.tiles_of(state, "pages")
+        addr = ipaddress.ip_address(server.host)
+        with patch.object(smoke, "lookup", lambda host, fam, r: [addr]), \
+                patch.dict(os.environ, {"SMOKE_CA_FILE": CERTS["ca"]}), \
+                patch.object(smoke, "declared_ports", lambda m, f, h="fcvm": {server.port}), \
+                patch.object(smoke, "PAGES_PROBE_SECONDS", 4):
+            return smoke.probe_tile("pages", half, tile, family, "v1.9.v-1.mac", "v-1", ["192.0.2.53"])
+
+    def test_pages_is_a_mode_the_smoke_can_be_asked_for(self):
+        self.assertIn("pages", smoke.MODES)
+        self.assertEqual(smoke.arguments(["--modes", "wall,pages"])["modes"], ("wall", "pages"))
+
+    def test_a_host_that_serves_every_page_passes_over_each_family(self):
+        for family in ("v4", "v6"):
+            with self.subTest(family=family):
+                server = FakeRendersHost(self, family, self.PAGES, self.every_tile())
+                p = self.probe(server, family)
+                self.assertTrue(p.ok, p.line())
+                self.assertEqual((p.detail["pages"], p.detail["tiles"]), (2, 4))
+                self.assertEqual((p.detail["width"], p.detail["height"]), (640, 360))
+                self.assertGreaterEqual(p.detail["lumaSpreadMin"], smoke.FLAT_SPREAD)
+                # What the page sends first, and no direct token: the frame socket takes none.
+                self.assertEqual(server.first, [{"type": "want", "per_tile_ms": 500}])
+                self.assertEqual(sorted(server.gets), sorted(
+                    f"/shot/{side}/{page}/{hashlib.sha256(self.picture).hexdigest()}.jpg"
+                    for side in ("fcvm", "kitesurf") for page in self.PAGES))
+
+    def test_no_renders_host_fails_the_mode(self):
+        for state in ({}, {"renders": {"host": "i-0example0renders", "pages": []}}):
+            with self.subTest(state=state):
+                self.assertIsNone(smoke.tiles_of(state, "pages"))
+                jobs, failed = smoke.sweep_jobs(state, ("pages",), "v4", None, "v-1", [])
+                self.assertEqual(jobs, [])
+                self.assertEqual([(f.mode, f.error[1]) for f in failed],
+                                 [("pages", "the coordinator reports no tiles of this mode")])
+
+    def test_an_empty_page_list_fails(self):
+        server = FakeRendersHost(self, "v4", (), {})
+        p = self.probe(server, state=self.state(server, pages=()))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "the renders host lists no pages")
+
+    def test_a_host_whose_pages_are_not_the_coordinators_fails(self):
+        server = FakeRendersHost(self, "v4", self.PAGES, self.every_tile())
+        p = self.probe(server, state=self.state(server, pages=self.PAGES + ("example.net",)))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "the renders host's pages are not the coordinator's")
+
+    def test_a_blank_picture_fails(self):
+        images = self.every_tile()
+        images[("kitesurf", "example.org")] = self.blank
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, images))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "every picture a page's tile sent is flat: a blank tile")
+        self.assertEqual((p.seen["page"], p.seen["side"], p.seen["flatPictures"]), (1, "kitesurf", 1))
+
+    def test_a_picture_smaller_than_a_page_fails(self):
+        images = self.every_tile()
+        images[("fcvm", "example.com")] = self.small
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, images))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "a page's picture is smaller than a rendered page")
+        self.assertEqual((p.seen["page"], p.seen["side"], p.seen["width"], p.seen["height"]), (0, "fcvm", 64, 48))
+
+    def test_a_missing_side_fails(self):
+        images = {k: v for k, v in self.every_tile().items() if k[0] == "fcvm"}
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, images))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "the renders host sent no picture of a side the page draws")
+        self.assertEqual(p.seen["side"], "kitesurf")
+
+    def test_a_missing_page_fails(self):
+        images = self.every_tile()
+        del images[("fcvm", "example.org")]
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, images))
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "a page's tile sent no picture in time")
+        self.assertEqual(p.seen["missing"], [{"page": 1, "side": "fcvm"}])
+
+    def test_a_render_kept_from_before_the_connection_is_not_news(self):
+        # The host sends a new connection the latest render of each tile, whatever its age: one
+        # made long before the hello says nothing of whether the host renders now.
+        server = FakeRendersHost(self, "v4", self.PAGES, self.every_tile(), render_at=1)
+        p = self.probe(server)
+        self.assertFalse(p.ok)
+        self.assertEqual(p.error[1], "a page's tile sent no picture in time")
+        self.assertEqual(p.seen["keptRenders"], 4)
+        self.assertEqual(server.gets, [])
+
+    def test_one_family_failing_fails_that_family(self):
+        # The host serves over IPv6, and nothing listens where its IPv4 name leads.
+        v6 = FakeRendersHost(self, "v6", self.PAGES, self.every_tile())
+        self.assertTrue(self.probe(v6, "v6").ok)
+        closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        dead = types.SimpleNamespace(host="127.0.0.1", port=port)
+        p = self.probe(dead, "v4")
+        self.assertFalse(p.ok)
+        self.assertEqual((p.step, p.error[1]), ("connect", "ECONNREFUSED"))
+        # A host that publishes no IPv4 name fails the IPv4 viewer before any connection.
+        [(half, tile)] = smoke.tiles_of(self.state(v6, "v6"), "pages")
+        p = smoke.probe_tile("pages", half, tile, "v4", None, "v-1", [])
+        self.assertEqual((p.ok, p.error[1]), (False, "the coordinator publishes no URL for this tile in this family"))
+
+    def test_the_pages_constants_are_the_pages(self):
+        source = (HERE.parent / "web" / "core" / "pages-frames.ts").read_text()
+        self.assertIn('export const SIDES = ["fcvm", "kitesurf"] as const;', source)
+        self.assertEqual(smoke.PAGES_SIDES, ("fcvm", "kitesurf"))
+        self.assertIn(f"export const KEPT_BEFORE_HELLO_MS = {smoke.KEPT_BEFORE_HELLO_MS};", source)
+        ports = json.loads((HERE.parent / "published-ports.json").read_text())
+        self.assertEqual(smoke.declared_ports("pages", "v4"), {ports["gpu_host_ipv4"]["sni_port"]})
+        self.assertEqual(smoke.declared_ports("pages", "v6"), {ports["ipv6_port"]})
+
+
 class ViewerPathFlowTests(unittest.TestCase):
     """main() with modes: it waits for every mode to settle, probes every tile, borrows a
     Minecraft server and gives it back, and needs a potato catch it saw."""
@@ -1046,7 +1267,9 @@ class ViewerPathFlowTests(unittest.TestCase):
         state = {"tiles": [tile(1)], "phones": {"tiles": [tile(2)]}, "windows": {"tiles": [tile(3, phase="restoring")]},
                  "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}},
                  "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
-                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}}
+                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"},
+                 "renders": {"host": "i-0example0renders", "pages": [{"id": "example.com", "url": "https://example.com/"}],
+                             "frame_url": "wss://renders-h1-abcd1234.tiles.fcvm.dev/frames"}}
         class Live:
             def __init__(self, *a, **k):
                 opened.append(self)
@@ -1138,7 +1361,7 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_every_mode_is_probed_after_it_settles_and_the_borrow_is_returned(self):
         failed, sent, probed, lines = self.run_flow()
         self.assertEqual(failed, 0, lines)
-        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["starts", "t:1", "t:2", "t:3", "t:4"])
+        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["renders", "starts", "t:1", "t:2", "t:3", "t:4"])
         self.assertEqual([(m, i, a) for m, i, a, t in probed if t], [("minecraft", "t:4", "tok")])
         self.assertEqual(sent, ["claim_minecraft", "release_minecraft"])
         self.assertTrue(any(l.get("mode") == "potato" and l.get("ok") for l in lines))
@@ -1688,13 +1911,15 @@ class AttributionTests(unittest.TestCase):
         # A mode left out is probed only when the coordinator happens to list it, so its absence
         # passes: Starts was dark on prod for two days behind green smokes (#2704).
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        # Pages joins the required set once a Pages host serves (every renders image build failed until #2770).
+        required = tuple(m for m in smoke.MODES if m != "pages")
         sites = {".github/workflows/fleet-viewer-smoke.yml": r"^\s+MODES: (\S+)$",
                  ".github/workflows/fleet-prod-smoke.yml": r"^\s+MODES: (\S+)$"}
         for path, pattern in sites.items():
             with open(os.path.join(root, path)) as f:
                 found = re.findall(pattern, f.read(), re.M)
             self.assertEqual(len(found), 1, path)
-            self.assertEqual(sorted(found[0].split(",")), sorted(smoke.MODES), path)
+            self.assertEqual(sorted(found[0].split(",")), sorted(required), path)
 
     def test_starts_mode_is_discovered_and_probed_over_both_families(self):
         self.assertIn("starts", smoke.MODES)
