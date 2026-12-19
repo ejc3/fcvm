@@ -1284,7 +1284,14 @@ async fn record_write_set_by_probe(
 /// The list of the data in the memory of a snapshot that `--memory-from` restores, or that
 /// `snapshot hold` keeps: what it has in place of its memory image when it was imported with
 /// --memory-arrives.
-fn arriving_memory_runs(config: &crate::storage::SnapshotConfig, name: &str) -> Result<MemoryRuns> {
+///
+/// `flag` is the option the user gave (`--memory-from` or `--memory-base`), which the refusals
+/// name.
+fn arriving_memory_runs(
+    config: &crate::storage::SnapshotConfig,
+    name: &str,
+    flag: &str,
+) -> Result<MemoryRuns> {
     use crate::storage::memory_runs::beside;
     anyhow::ensure!(
         config.overlay_of.is_none(),
@@ -1292,11 +1299,11 @@ fn arriving_memory_runs(config: &crate::storage::SnapshotConfig, name: &str) -> 
          {name} --memory-base FILE` runs it on that one's held memory"
     );
     let list = beside(&config.memory_path).with_context(|| {
-        format!("--memory-from is for a snapshot imported with --memory-arrives, and {name} is not")
+        format!("{flag} is for a snapshot imported with --memory-arrives, and {name} is not")
     })?;
     anyhow::ensure!(
         config.metadata.guest.runs_fc_agent(),
-        "--memory-from does not restore {name}, whose guest runs no fc-agent"
+        "{flag} does not restore {name}, whose guest runs no fc-agent"
     );
     let runs = MemoryRuns::read(&list)?;
     let memory = u64::from(config.metadata.memory_mib) << 20;
@@ -1307,6 +1314,15 @@ fn arriving_memory_runs(config: &crate::storage::SnapshotConfig, name: &str) -> 
         runs.image_len()
     );
     Ok(runs)
+}
+
+/// Refuse a snapshot that `--memory-base` cannot run: one that is not an overlay and was not
+/// imported with --memory-arrives.
+fn check_memory_base(config: &crate::storage::SnapshotConfig, name: &str) -> Result<()> {
+    if config.overlay_of.is_none() {
+        arriving_memory_runs(config, name, "--memory-base")?;
+    }
+    Ok(())
 }
 
 /// The disks that still arrive for the snapshot of `config`, to drop from the page cache later
@@ -1342,7 +1358,7 @@ async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
         .load_snapshot_for_restore(name)
         .await
         .context("loading snapshot configuration")?;
-    let runs = arriving_memory_runs(&config, name)?;
+    let runs = arriving_memory_runs(&config, name, "--memory-from")?;
     let image = config.metadata.image_disk_path.as_deref();
     let _image = image
         .map(super::podman::lock_incomplete_image_disk)
@@ -4084,12 +4100,10 @@ async fn cmd_snapshot_run_inner(
     let arriving_memory = match (&args.memory_from, &args.memory_base) {
         (Some(from), _) => Some((
             from.clone(),
-            arriving_memory_runs(&snapshot_config, &snapshot_name)?,
+            arriving_memory_runs(&snapshot_config, &snapshot_name, "--memory-from")?,
         )),
         (None, Some(_)) => {
-            if snapshot_config.overlay_of.is_none() {
-                arriving_memory_runs(&snapshot_config, &snapshot_name)?;
-            }
+            check_memory_base(&snapshot_config, &snapshot_name)?;
             None
         }
         (None, None) => {
@@ -8916,6 +8930,27 @@ mod tests {
         .unwrap();
     }
 
+    /// A snapshot imported without --memory-arrives, run with --memory-base, is refused by
+    /// naming --memory-base, the option given (#2774: it named --memory-from).
+    #[test]
+    fn a_memory_base_refusal_names_memory_base() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("plain");
+        write_set_generation(&dir, "plain", 1);
+        let config = std::fs::read(dir.join("config.json")).unwrap();
+        let config: crate::storage::SnapshotConfig = serde_json::from_slice(&config).unwrap();
+        let error = format!("{:#}", check_memory_base(&config, "plain").unwrap_err());
+        assert_eq!(
+            error,
+            "--memory-base is for a snapshot imported with --memory-arrives, and plain is not"
+        );
+        let error = format!(
+            "{:#}",
+            arriving_memory_runs(&config, "plain", "--memory-from").unwrap_err()
+        );
+        assert!(error.starts_with("--memory-from is for"), "{error}");
+    }
+
     /// An overlay has no memory that could be sent, and is told from a snapshot whose memory is.
     #[test]
     fn an_overlay_is_not_taken_for_a_snapshot_whose_memory_arrives() {
@@ -8927,12 +8962,12 @@ mod tests {
         std::fs::write(dir.join("memory.runs"), list_of(256 << 20, &[])).unwrap();
         let config = std::fs::read(dir.join("config.json")).unwrap();
         let mut config: crate::storage::SnapshotConfig = serde_json::from_slice(&config).unwrap();
-        arriving_memory_runs(&config, "changed").unwrap();
+        arriving_memory_runs(&config, "changed", "--memory-from").unwrap();
         config.overlay_of = Some(crate::storage::snapshot::OverlayOf {
             generation: uuid::Uuid::new_v4(),
             files: Default::default(),
         });
-        let refused = arriving_memory_runs(&config, "changed").unwrap_err();
+        let refused = arriving_memory_runs(&config, "changed", "--memory-from").unwrap_err();
         assert!(
             refused.to_string().contains("--memory-base FILE"),
             "{refused}"
