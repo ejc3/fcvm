@@ -33,7 +33,7 @@ permissions:
 
 # Every mode is public in prod (owner, 2026-11-19).
 env:
-  MODES: wall,phones,windows,minecraft,potato
+  MODES: wall,phones,windows,minecraft,potato,starts
 
 jobs:
   ipv4:

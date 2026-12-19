@@ -1656,6 +1656,18 @@ class AttributionTests(unittest.TestCase):
                      ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm"), ("starts", "fcvm")):
             self.assertIn(kind, seen)
 
+    def test_the_ci_smokes_require_every_mode(self):
+        # A mode left out is probed only when the coordinator happens to list it, so its absence
+        # passes: Starts was dark on prod for two days behind green smokes (#2704).
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        sites = {".github/workflows/fleet-viewer-smoke.yml": r"^\s+MODES: (\S+)$",
+                 ".github/workflows/fleet-prod-smoke.yml": r"^\s+MODES: (\S+)$"}
+        for path, pattern in sites.items():
+            with open(os.path.join(root, path)) as f:
+                found = re.findall(pattern, f.read(), re.M)
+            self.assertEqual(len(found), 1, path)
+            self.assertEqual(sorted(found[0].split(",")), sorted(smoke.MODES), path)
+
     def test_starts_mode_is_discovered_and_probed_over_both_families(self):
         self.assertIn("starts", smoke.MODES)
         state = {
