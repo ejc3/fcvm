@@ -600,6 +600,29 @@ class PipelineTests(unittest.TestCase):
                 self.assertLess(bake.index(step), pack)
         self.assertIn('app=$(sha256sum "$SRC/fleet/phone-app/Containerfile" | cut -c1-16)', bake)
 
+    def test_the_packs_hold_a_snapshots_disk_once(self):
+        # fcvm keeps eight reflinks of a snapshot's disk beside it, and the pack read each as a
+        # full disk: with six snapshots the packed store was 26.8 GiB instead of 8.0.
+        shards = re.search(r'SNAPSHOT_DISK_SHARDS_SUBDIR: &str = "([^"]+)"',
+                           (HERE.parents[1] / "src/storage/snapshot.rs").read_text())[1]
+        spec = importlib.util.spec_from_file_location("store_pack", HERE / "host/store-pack.py")
+        packer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packer)
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("disk/disk.raw", "memory.bin", *(f"{shards}/{i}.raw" for i in range(8))):
+                path = Path(root, "snapshots/warm", name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x")
+            for kind in ("host", "renders"):
+                with self.subTest(kind=kind):
+                    source = (HERE / kind / "build.sh").read_text().replace("\\\n", " ")
+                    call = re.search(r'^  python3 "\$HERE/\S*store-pack\.py" .*$', source, re.M)[0]
+                    excludes = [word.partition("=")[2] for word in shlex.split(call) if word.startswith("--exclude=")]
+                    dirs, groups = packer.walk(root, excludes)
+                    self.assertEqual({name for _, names in groups for name in names},
+                                     {"./snapshots/warm/disk/disk.raw", "./snapshots/warm/memory.bin"})
+                    self.assertNotIn("./snapshots/warm/" + shards, dirs)
+
     def test_windows_env_says_the_bridge_refuses_still_only_when_the_tree_does(self):
         # The host bootstrap (ejc3/aws modules/fcvm-fleet-region) starts Windows on an image that is
         # not on its allowlist only when windows.env says the bridge refuses /still on the public
