@@ -1,4 +1,4 @@
-"""Builds fcvm state layout 3 stores, and fake fcvm binaries that name them, for the
+"""Builds fcvm state stores of reqbench.STATE_LAYOUT, and fake fcvm binaries that name them, for the
 harness unit tests.
 
 Every fixture goes through reqbench's own path functions, so a test store and the
