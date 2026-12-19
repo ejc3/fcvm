@@ -572,6 +572,18 @@ class PipelineTests(unittest.TestCase):
         self.assertLess(build.index("make -C fleet/windows bridge-image TAG=fleet"), env)
         self.assertLess(build.index("rm -rf \"$d\""), image, "an aging installation is removed before the build reuses it")
 
+    def test_the_store_carries_only_the_windows_installation_the_host_runs(self):
+        # A build from a base image inherits its Windows installation; a new recipe installs
+        # another beside it. On 2026-12-19 both went into the store (87 GB against 41 GB), and
+        # every host would have restored the one windows.env does not name.
+        source = (HERE / "host/build.sh").read_text()
+        build = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["build"]
+        named = build.index('WIN_IMAGE=$(grep -E')
+        prune = build.index('[ "$d" = "$WIN_IMAGE" ] || {', named)
+        self.assertIn("for d in /mnt/fcvm-btrfs/windows/image-*; do", build[named:prune])
+        self.assertIn('rm -rf "$d"', build[prune:build.index("\n", prune)])
+        self.assertLess(prune, build.index("/etc/fcvm-fleet/windows.env"))
+
     def test_the_store_is_the_users_before_the_first_cargo_build_of_each_phase(self):
         # store.sh mounts the store as root's. A make build with the store still root's puts its
         # target beside the checkout (scripts/cargo-target-link.sh's fallback), and the next make

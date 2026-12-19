@@ -404,6 +404,13 @@ build)
   bg_wait fleet-ami-windows-image "$L/windows-image.log"
   WIN_IMAGE=$(grep -E '^/mnt/fcvm-btrfs/windows/image-[0-9a-f]+$' "$L/windows-image.log" | tail -n 1)
   [ -d "$WIN_IMAGE" ] || { echo "the Windows image build named no image directory"; exit 1; }
+  # The store carries the installation windows.env names and no other. A base image's
+  # installation of an earlier recipe stays beside a new one otherwise, and every host
+  # restores both: on 2026-12-19 the windows directory held 87 GB against 41 GB, and the
+  # packed store was 33.1 GB against 24.5 GB.
+  for d in /mnt/fcvm-btrfs/windows/image-*; do
+    [ "$d" = "$WIN_IMAGE" ] || { echo "removing the Windows installation $d, which windows.env does not name"; rm -rf "$d"; }
+  done
   step windows-bridge
   as_user "cd $SRC && make -C fleet/windows bridge-image TAG=fleet"
   # windows.env says the bridge refuses /still on the public ports (ejc3/fcvm#1839) only when the
