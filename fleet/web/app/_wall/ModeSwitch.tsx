@@ -3,10 +3,12 @@
 // (`?mode=pages`) and Starts (`?mode=starts`) are seven views of one page. Every page's top row
 // starts with this: the site's name and a plain link to each view, in the same place on every
 // view, so moving between them moves nothing. Each page puts its own controls at the row's other
-// end.
+// end. After the links, the control that opens the mode's explainer card again (ExplainerButton.tsx),
+// unless the page puts it elsewhere (`about={false}`: the wall's full row has no room for it).
 
 import { useSyncExternalStore } from "react";
 import { SITE } from "../../core/index.ts";
+import { ExplainerButton } from "./ExplainerButton.tsx";
 
 export type Mode = "wall" | "phones" | "potato" | "windows" | "minecraft" | "pages" | "starts";
 
@@ -21,7 +23,7 @@ export function modeHref(mode: Mode, search: string): string {
 
 const noSubscribe = () => () => {};
 
-export function ModeSwitch({ current, showStarts = true }: { current: Mode; showStarts?: boolean }) {
+export function ModeSwitch({ current, showStarts = true, about = true }: { current: Mode; showStarts?: boolean; about?: boolean }) {
   // The server renders the plain addresses; the client then adds the rest of its query.
   const search = useSyncExternalStore(noSubscribe, () => window.location.search, () => "");
   const item = (mode: Mode, label: string) => (
@@ -41,6 +43,7 @@ export function ModeSwitch({ current, showStarts = true }: { current: Mode; show
         {item("pages", "Pages")}
         {showStarts && item("starts", "Starts")}
       </nav>
+      {about ? <ExplainerButton /> : null}
     </div>
   );
 }

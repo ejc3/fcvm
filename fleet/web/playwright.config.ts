@@ -45,6 +45,9 @@ export const mockServer = {
     FLEET_MOCK_WAKE_MS: "6000",
     FLEET_MOCK_FPS: process.env.FLEET_MOCK_FPS ?? "15",
     FLEET_MOCK_THREADS: process.env.FLEET_MOCK_THREADS ?? "12",
+    // Every mode's explainer card stays closed until its control opens it, so each mode's suite
+    // finds its demo uncovered; playwright.explainer.config.ts runs the cards as a visitor gets them.
+    FLEET_EXPLAINERS: "closed",
   },
 };
 
@@ -65,7 +68,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts|pages)\.spec\.ts/,
+      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts|pages|explainer)\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport, deviceScaleFactor: 1 },
     },
     // WebKit (Playwright's Linux build, not Apple's Safari) runs the tests tagged
@@ -73,7 +76,7 @@ export default defineConfig({
     {
       name: "webkit",
       grep: /@engines/,
-      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts|pages)\.spec\.ts/,
+      testIgnore: /(screenshots|phones|potato(-[a-z-]+)?|windows|windows8|minecraft|mirror|topbar|starts|pages|explainer)\.spec\.ts/,
       dependencies: ["chromium"],
       use: {
         ...devices["Desktop Safari"],

@@ -84,6 +84,8 @@ for (const total of totals) {
     // Nothing restarts while it measures.
     FLEET_MOCK_RACE_EVERY_S: "0",
     FLEET_MOCK_THREADS: process.env.FLEET_MOCK_THREADS ?? "32",
+    // The explainer card stays closed: nothing covers the wall it measures.
+    FLEET_EXPLAINERS: "closed",
   };
   const server = spawn(process.execPath, ["scripts/dev-mock.ts", "--prod"], { env, stdio: ["ignore", "pipe", "inherit"], detached: true });
   await new Promise<void>((resolve) => {

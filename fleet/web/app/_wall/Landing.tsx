@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { landingPanelText, type LandingView, type LegendEntry } from "../../core/index.ts";
 import "./landing.css";
+import { ExplainerButton } from "./ExplainerButton.tsx";
 
 /**
  * The control and its panel keep their keys to themselves: a taken-over server's handlers listen on
@@ -114,7 +115,7 @@ export function Landing({ landing, colour, sheet = "bottom" }: { landing: Landin
     <div className="landing" data-testid="landing">
       <p className="landing-line" data-testid="landing-line" onKeyDown={keepKeys} onKeyUp={keepKeys} onFocus={releaseHeld}>
         <span data-testid="landing-text">{landing.line}</span>{" "}
-        <button ref={btnRef} type="button" className="landing-btn" aria-expanded={open} aria-controls={open ? panelId : undefined} data-testid="landing-button" onClick={() => {
+        <button ref={btnRef} type="button" className="landing-btn" aria-expanded={open} aria-controls={open ? panelId : undefined} data-testid="landing-button" data-explainer-return="" onClick={() => {
           const r = btnRef.current?.getBoundingClientRect();
           if (r) setAnchor({ x: r.left, y: window.innerHeight - r.top - 6 });
           releaseHeld();
@@ -136,6 +137,10 @@ export function Landing({ landing, colour, sheet = "bottom" }: { landing: Landin
             <p key={t}>{t}</p>
           ))}
           {landing.legend ? <PotatoLegend legend={landing.legend} colour={colour} /> : null}
+          {/* The mode's explainer card: this panel closes, and focus comes back to What is this? */}
+          <p>
+            <ExplainerButton as="text" before={() => { setOpen(false); return btnRef.current; }} />
+          </p>
         </div>
         </>,
         (btnRef.current?.closest("[data-landing-root]") as HTMLElement | null) ?? document.body,

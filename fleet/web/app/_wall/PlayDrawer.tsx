@@ -11,6 +11,7 @@
 import { useEffect, useRef } from "react";
 import { wordArgs, type WallView } from "../../core/index.ts";
 import { VerifyCard } from "./Turnstile.tsx";
+import { ExplainerButton } from "./ExplainerButton.tsx";
 import type { WallClient } from "./wall-client.ts";
 
 export function VerifyBox({ client, view }: { client: WallClient; view: WallView }) {
@@ -202,6 +203,9 @@ function AboutSection({ view }: { view: WallView }) {
   return (
     <section className="about" data-testid="about">
       <p data-testid="sentence">{view.landing.line} {view.landing.added[0]}</p>
+      <p>
+        <ExplainerButton as="text" />
+      </p>
       <p>
         <a href="/boot-race" data-testid="boot-race-link">Boot race: recorded results</a> of fcvm restores against EC2, ECS and Lambda.
       </p>
