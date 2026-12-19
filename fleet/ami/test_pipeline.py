@@ -172,6 +172,9 @@ class Worker:
         self.renders_drop = ()
         self.renders_kernel = RENDERS_RECORD["kernel_release"]
         self.renders_record = dict(RENDERS_RECORD)
+        # renders-boot-state's answers by mode: a builder from Canonical's image unless a test
+        # makes it a factory renders image.
+        self.renders_boot = {mode: {"reusable": False, "reasons": ["not-fcvm-kernel"]} for mode in ("booted", "next")}
         self.secret_writes = 0
 
     def invalidate(self):
@@ -298,6 +301,10 @@ class Worker:
                         value.pop(key, None)
                 elif action == "renders-record":
                     value = dict(self.renders_record)
+                elif action == "renders-boot-state":
+                    value = {"boot_id": identity, "boot_sha256": "b" * 64, **self.renders_boot[args[3]]}
+                elif action == "renders-store-reset":
+                    value = {"store": "reset"}
                 else:
                     value = {"ok": True}
             command_id = "00000000-0000-4000-8000-" + f"{len(self.commands):012d}"
@@ -2633,6 +2640,95 @@ class RendersTrackTests(unittest.TestCase):
                                "verify-renders"]})
         self.assertEqual(result["stages"], [[row["slot"], row["stage"], row["start"], row["seconds"]] for row in rows[:-1]])
 
+    def factory_base(self, **after):
+        """The builder booted a released renders image whose kernel and line a reboot would boot again."""
+        self.worker.renders_boot = {"booted": {"reusable": True, "reasons": []},
+                                    "next": {"reusable": True, "reasons": [], **after}}
+
+    def build_stages(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = self.run_driver()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        stages = [row["factoryStage"]["stage"] for row in rows
+                  if "factoryStage" in row and row["factoryStage"]["slot"] == "renders-build"]
+        boot = [row["rendersBoot"] for row in rows if "rendersBoot" in row]
+        return result, stages, boot
+
+    def test_a_factory_base_whose_next_boot_is_this_boot_does_not_reboot(self):
+        self.factory_base()
+        result, stages, boot = self.build_stages()
+        self.assertEqual(stages, ["launch", "install", "security-update", "prep", "archive", "renders-store-reset",
+                                  "build", "archive", "bake", "archive", "renders-record", "export-store",
+                                  "stage-store", "seal", "stop", "create-image"])
+        self.assertEqual(boot, [{"reuse": True, "security_reboot": False, "prep_reboot": False, "reasons": []}])
+        self.assertEqual(self.broker.slots["renders-build"]["boot"], 1)
+        commands = self.commands("renders-build")
+        def position(text):
+            return next(i for i, command in enumerate(commands) if text in command)
+        # the boot is read before the upgrade touches the root; the upgrade still runs, before prep;
+        # the boot is read again after prep, and the store reset comes after that and before build
+        self.assertLess(position("renders-boot-state booted"), position("--with-new-pkgs upgrade"))
+        self.assertLess(position("--with-new-pkgs upgrade"), position("/renders/build.sh prep"))
+        self.assertLess(position("/renders/build.sh prep"), position("renders-boot-state next"))
+        self.assertLess(position("renders-boot-state next"), position("renders-store-reset"))
+        self.assertLess(position("renders-store-reset"), position("/renders/build.sh build"))
+        self.assertEqual(result["images"]["renders"]["build"], RENDERS_RECORD)
+        # the validator still boots the candidate three times
+        self.assertEqual(len(set(result["images"]["renders"]["validation"]["boot_ids"])), 3)
+
+    def test_a_factory_base_whose_boot_set_prep_changed_reboots_once_after_prep(self):
+        for after, reason in (({"boot_sha256": "c" * 64}, "boot-set-changed"),
+                              ({"reusable": False, "reasons": ["grub-default"]}, "grub-default"),
+                              ({"reusable": False, "reasons": ["a word of its own"]}, "unlisted"),
+                              ({"boot_id": "00000000-0000-4000-8000-000000000009"}, "boot-changed")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.factory_base(**after)
+                _, stages, boot = self.build_stages()
+                self.assertEqual(stages[:7], ["launch", "install", "security-update", "prep", "archive", "reboot", "build"])
+                self.assertEqual(stages.count("reboot"), 1)
+                self.assertNotIn("renders-store-reset", stages)
+                self.assertEqual(boot, [{"reuse": True, "security_reboot": False, "prep_reboot": True, "reasons": [reason]}])
+
+    def test_a_store_that_cannot_be_reset_is_reset_by_the_reboot(self):
+        self.factory_base()
+        self.worker.fail_command = ("renders-build", "renders-store-reset")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = self.run_driver()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        stages = [(row["factoryStage"]["stage"], row["factoryStage"]["ok"]) for row in rows
+                  if "factoryStage" in row and row["factoryStage"]["slot"] == "renders-build"]
+        self.assertEqual(stages[:7], [("launch", True), ("install", True), ("security-update", True), ("prep", True),
+                                      ("archive", True), ("reboot", True), ("build", True)])
+        # the failed reset is timed too, and printed as failed when the build ends
+        self.assertEqual(stages[-1], ("renders-store-reset", False))
+        self.assertEqual([row["rendersBoot"]["reasons"] for row in rows if "rendersBoot" in row], [["store-reset-failed"]])
+        self.assertEqual(result["images"]["renders"]["build"], RENDERS_RECORD)
+
+    def test_a_boot_query_that_fails_proves_nothing_and_both_reboots_run(self):
+        for mode in ("booted", "next"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.factory_base()
+                self.worker.fail_command = ("renders-build", "renders-boot-state " + mode)
+                _, stages, boot = self.build_stages()
+                self.assertEqual(stages.count("reboot"), 2 if mode == "booted" else 1)
+                self.assertNotIn("renders-store-reset", stages)
+                self.assertEqual(boot[0]["reasons"], ["query-failed"])
+
+    def test_a_builder_from_canonicals_image_reboots_twice_as_before(self):
+        _, stages, boot = self.build_stages()
+        self.assertEqual(stages[:8], ["launch", "install", "security-update", "reboot", "prep", "archive", "reboot",
+                                      "build"])
+        self.assertEqual(boot, [{"reuse": False, "security_reboot": True, "prep_reboot": True,
+                                 "reasons": ["not-fcvm-kernel"]}])
+        self.assertFalse(any("renders-boot-state next" in text for text in self.commands("renders-build")))
+
+    def test_the_reasons_the_executor_prints_are_the_guests_and_its_own(self):
+        self.assertTrue(set(guest.BOOT_REASONS) <= pipeline.RENDERS_BOOT_REASONS)
+
     def test_the_renders_track_builds_validates_and_records_one_image(self):
         result = self.run_driver()
         self.assertEqual(set(self.broker.slots), {"renders-build", "renders-verify"})
@@ -2731,6 +2827,252 @@ class RendersTrackTests(unittest.TestCase):
         self.assertEqual(pipeline.read_config(env)["track"], "pair")
         source = (HERE / "pipeline.py").read_text().split("\ndef main():", 1)[1]
         self.assertIn("read_config(os.environ)", source)
+
+
+BOOT_R = "7.3.8-fcvm-0123456789ab"
+BOOT_LINE = "root=PARTUUID=example ro kvm-arm.mode=nested  console=tty1 console=ttyS0 kvm-arm.mode=nested numa=off arm64.nv2"
+
+
+def grub_cfg(release=BOOT_R, default=None, extra=""):
+    """grub.cfg as Ubuntu's arm64 cloud image writes it with GRUB_FORCE_PARTUUID: the next_entry
+    one-shot, the literal default, an initrdless entry with its initrd fallback, recovery entries
+    and an Ubuntu kernel's entry."""
+    default = default if default is not None else "Advanced options for Ubuntu>Ubuntu, with Linux " + release
+    def entry(title, version, args):
+        return (f"\tmenuentry '{title}' --class ubuntu $menuentry_id_option 'gnulinux-{version}' {{\n"
+                "\t\trecordfail\n\t\tsearch --no-floppy --fs-uuid --set=root example\n"
+                '\t\tif [ "${initrdfail}" = 1 ]; then\n'
+                f"\t\t\tlinux\t/vmlinuz-{version} {args}\n\t\t\tinitrd\t/initrd.img-{version}\n"
+                "\t\telse\n"
+                f"\t\t\tlinux\t/vmlinuz-{version} {args} panic=-1\n"
+                "\t\tfi\n\t\tinitrdfail\n\t}\n")
+    return ('if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\nelse\n'
+            f'   set default="{default}"\nfi\n'
+            "function initrdfail {\n    if [ -n \"${have_grubenv}\" ]; then save_env initrdfail; fi\n}\n"
+            "menuentry 'Ubuntu' --class ubuntu {\n\tlinux\t/vmlinuz-6.8.0-1024-aws root=x ro\n}\n"
+            "submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced' {\n"
+            + entry(f"Ubuntu, with Linux {release}", release, BOOT_LINE)
+            + entry(f"Ubuntu, with Linux {release} (recovery mode)", release, "root=x ro recovery")
+            + entry("Ubuntu, with Linux 6.8.0-1024-aws", "6.8.0-1024-aws", "root=x ro")
+            + extra + "}\n")
+
+
+class RendersBootStateTests(unittest.TestCase):
+    """renders-boot-state: whether a reboot of a renders builder would boot this boot again, and the
+    digest of the boot set that prep must leave unchanged for the reboot to be skipped."""
+
+    def setUp(self):
+        self.tmp = None
+        self.fresh()
+
+    def fresh(self):
+        """A factory builder's root as the image made it; the previous one, if any, goes."""
+        self.tearDown()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.btime = int(time.time())
+        files = {
+            "boot/grub/grub.cfg": grub_cfg(),
+            "boot/grub/grubenv": "# GRUB Environment Block\nsaved_entry=\ninitrdfail=\n" + "#" * 200,
+            f"boot/vmlinuz-{BOOT_R}": "kernel", f"boot/config-{BOOT_R}": "CONFIG_KVM=y\n",
+            f"lib/modules/{BOOT_R}/modules.dep": "kernel/ena.ko:\n",
+            "etc/fcvm-fleet/renders-kernel": BOOT_R + "\n", "etc/fcvm-fleet/renders.conf": "RENDERS_HUGEPAGES=34000\n",
+            "etc/systemd/system/fcvm-fleet-store.service": "[Service]\nExecStart=/usr/local/lib/fcvm-fleet/store.sh\n",
+            "usr/local/lib/fcvm-fleet/store.sh": "#!/bin/bash\n", "etc/sysctl.d/99-fcvm.conf": "vm.unprivileged_userfaultfd=1\n",
+            "var/lib/systemd/linger/ubuntu": "", "etc/group": "kvm:x:993:ubuntu\nubuntu:x:1000:\n",
+        }
+        for name, text in files.items():
+            self.write(name, text)
+        os.utime(self.root / "boot/grub/grub.cfg", (self.btime - 3600, self.btime - 3600))
+        wants = self.root / "etc/systemd/system/multi-user.target.wants"
+        wants.mkdir()
+        (wants / "fcvm-fleet-store.service").symlink_to("/etc/systemd/system/fcvm-fleet-store.service")
+
+    def tearDown(self):
+        if self.tmp is None:
+            return
+        os.chmod(self.root, 0o755)
+        for path in self.root.rglob("*"):
+            if not path.is_symlink():
+                os.chmod(path, 0o755)
+        self.tmp.cleanup()
+        self.tmp = None
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def state(self, mode="next", **facts):
+        values = {"release": BOOT_R, "boot_id": "00000000-0000-4000-8000-000000000001",
+                  "cmdline": f"BOOT_IMAGE=/vmlinuz-{BOOT_R} {BOOT_LINE} panic=-1\n", "btime": self.btime, "user": "ubuntu"}
+        return guest.boot_state(self.root, mode, **{**values, **facts})
+
+    def test_a_factory_boot_that_a_reboot_repeats_is_reusable_with_a_stable_digest(self):
+        for mode in ("booted", "next"):
+            with self.subTest(mode=mode):
+                state = self.state(mode)
+                self.assertEqual((state["reusable"], state["reasons"]), (True, []))
+                self.assertRegex(state["boot_sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(state["boot_sha256"], self.state(mode)["boot_sha256"])
+                self.assertEqual(state["boot_id"], "00000000-0000-4000-8000-000000000001")
+
+    def test_each_way_a_reboot_could_boot_something_else_is_named(self):
+        def ubuntu_kernel():
+            return {"release": "6.8.0-1024-aws"}
+        cases = {
+            "recorded-kernel": lambda: self.write("etc/fcvm-fleet/renders-kernel", "7.3.8-fcvm-ba9876543210\n"),
+            "two defaults": lambda: self.write("boot/grub/grub.cfg", grub_cfg() + 'set default="0"\n'),
+            "no default": lambda: self.write("boot/grub/grub.cfg", grub_cfg().replace("set default=\"Adv", "set x=\"Adv")),
+            "another kernel": lambda: self.write("boot/grub/grub.cfg", grub_cfg(
+                default="Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-1024-aws")),
+            "recovery": lambda: self.write("boot/grub/grub.cfg", grub_cfg(
+                default=f"Advanced options for Ubuntu>Ubuntu, with Linux {BOOT_R} (recovery mode)")),
+            "entry twice": lambda: self.write("boot/grub/grub.cfg", grub_cfg().replace(
+                "submenu 'Advanced", "submenu 'Advanced options for Ubuntu' {\n\tmenuentry 'Ubuntu, with Linux "
+                + BOOT_R + "' {\n\t\tlinux\t/vmlinuz-x\n\t}\n}\nsubmenu 'Advanced")),
+            "next_entry": lambda: self.write("boot/grub/grubenv", "next_entry=Ubuntu\n"),
+            "initrdfail": lambda: self.write("boot/grub/grubenv", "initrdfail=1\n"),
+            "fallback": lambda: self.write("boot/grub/grubenv", "initrdless_boot_fallback_triggered=2\n"),
+        }
+        expected = {"recorded-kernel": ["recorded-kernel"], "next_entry": ["grubenv"], "initrdfail": ["grubenv"],
+                    "fallback": ["grubenv"]}
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                self.fresh()
+                change()
+                os.utime(self.root / "boot/grub/grub.cfg", (self.btime - 3600, self.btime - 3600))
+                state = self.state()
+                self.assertFalse(state["reusable"])
+                self.assertEqual(state["reasons"], expected.get(name, ["grub-default"]))
+        with self.subTest(case="an Ubuntu kernel runs"):
+            self.fresh()
+            self.assertIn("not-fcvm-kernel", self.state(**ubuntu_kernel())["reasons"])
+        with self.subTest(case="this boot's line is not the entry's"):
+            self.fresh()
+            line = f"BOOT_IMAGE=/vmlinuz-{BOOT_R} {BOOT_LINE} panic=-1 quiet\n"
+            self.assertEqual(self.state(cmdline=line)["reasons"], ["grub-entry"])
+            self.assertEqual(self.state(cmdline=line.replace("BOOT_IMAGE=/vmlinuz", "BOOT_IMAGE=/boot/vmlinuz"))["reasons"],
+                             ["grub-entry"])
+            self.assertEqual(self.state(cmdline=f"{BOOT_LINE} panic=-1\n")["reasons"], ["grub-entry"])
+        with self.subTest(case="grub.cfg written this boot"):
+            self.fresh()
+            os.utime(self.root / "boot/grub/grub.cfg", (self.btime + 5, self.btime + 5))
+            self.assertEqual(self.state("booted")["reasons"], ["grub-written"])
+            # after prep's update-grub it is newer by design; its default entry is compared instead
+            self.assertEqual(self.state("next")["reasons"], [])
+        with self.subTest(case="unreadable"):
+            self.fresh()
+            os.chmod(self.root / "usr/local/lib/fcvm-fleet/store.sh", 0)
+            if os.access(self.root / "usr/local/lib/fcvm-fleet/store.sh", os.R_OK):
+                self.skipTest("root reads a file of mode 0")
+            self.assertEqual(self.state()["reasons"], ["unreadable"])
+        for state in (self.state(), self.state(release="6.8.0-1024-aws")):
+            self.assertTrue(set(state["reasons"]) <= set(guest.BOOT_REASONS))
+
+    def test_the_digest_moves_with_what_acts_at_boot_and_not_with_snapds_units(self):
+        before = self.state()["boot_sha256"]
+        moves = {
+            "unit": lambda: self.write("etc/systemd/system/fcvm-fleet-store.service", "[Service]\nExecStart=/bin/true\n"),
+            "enable": lambda: (self.root / "etc/systemd/system/multi-user.target.wants/irqbalance.service").symlink_to(
+                "/usr/lib/systemd/system/irqbalance.service"),
+            "drop-in": lambda: self.write("etc/systemd/system/cloud-init-local.service.d/10-fcvm-fleet-nic.conf", "[Unit]\n"),
+            "renders.conf": lambda: self.write("etc/fcvm-fleet/renders.conf", "RENDERS_HUGEPAGES=1\n"),
+            "kernel": lambda: self.write(f"boot/vmlinuz-{BOOT_R}", "rebuilt"),
+            "initrd": lambda: self.write(f"boot/initrd.img-{BOOT_R}", "initrd"),
+            "modules": lambda: self.write(f"lib/modules/{BOOT_R}/modules.dep", "kernel/other.ko:\n"),
+            "boot script": lambda: self.write("usr/local/lib/fcvm-fleet/hugepages.sh", "#!/bin/bash\n"),
+            "guard": lambda: self.write("usr/local/sbin/cve-2026-98432-mitigation", "guard"),
+            "sysctl": lambda: self.write("etc/sysctl.d/99-fcvm.conf", "vm.unprivileged_userfaultfd=0\n"),
+            "modprobe": lambda: self.write("etc/modprobe.d/ena.conf", "options ena async_probe=1\n"),
+            "udev": lambda: self.write("etc/udev/rules.d/70-fcvm-fleet.rules", 'KERNEL=="userfaultfd"\n'),
+            "limits": lambda: self.write("etc/security/limits.d/99-fcvm.conf", "* soft nofile 1\n"),
+            "modules-load": lambda: self.write("etc/modules-load.d/fcvm-fleet-nic.conf", "ena\n"),
+            "fuse": lambda: self.write("etc/fuse.conf", "user_allow_other\n"),
+            "linger": lambda: (self.root / "var/lib/systemd/linger/ubuntu").unlink(),
+            "groups": lambda: self.write("etc/group", "kvm:x:993:\nubuntu:x:1000:\n"),
+            "mode": lambda: os.chmod(self.root / "usr/local/lib/fcvm-fleet/store.sh", 0o755),
+            "entry": lambda: self.write("boot/grub/grub.cfg", grub_cfg().replace("numa=off", "numa=on", 1)),
+        }
+        for name, change in moves.items():
+            with self.subTest(moves=name):
+                self.fresh()
+                change()
+                self.assertNotEqual(self.state()["boot_sha256"], before)
+        stays = {
+            "snapd's units": lambda: (self.write("etc/systemd/system/snap-amazon-ssm-agent-11.mount", "[Mount]\n"),
+                                      (self.root / "etc/systemd/system/multi-user.target.wants/snap-amazon-ssm-agent-11.mount")
+                                      .symlink_to("/etc/systemd/system/snap-amazon-ssm-agent-11.mount"),
+                                      self.write("etc/systemd/system/snap.amazon-ssm-agent.amazon-ssm-agent.service", "")),
+            "another kernel's entry": lambda: self.write("boot/grub/grub.cfg", grub_cfg(
+                extra="\tmenuentry 'Ubuntu, with Linux 6.8.0-1030-aws' {\n\t\tlinux\t/vmlinuz-6.8.0-1030-aws\n\t}\n")),
+            "saved_entry": lambda: self.write("boot/grub/grubenv", "saved_entry=x\n"),
+            "another kernel's files": lambda: self.write("boot/vmlinuz-6.8.0-1030-aws", "ubuntu"),
+        }
+        for name, change in stays.items():
+            with self.subTest(stays=name):
+                self.fresh()
+                change()
+                state = self.state()
+                self.assertEqual((state["boot_sha256"], state["reasons"]), (before, []))
+
+    def test_the_store_reset_is_the_boots_format_and_restore_and_stops_when_the_store_is_held(self):
+        store = "36 25 0:61 / /mnt/fcvm-btrfs rw,noatime shared:300 - btrfs /dev/nvme1n1 rw\n"
+        rootfs = "25 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+        proc = self.root / "proc"
+        def namespaces(**tables):
+            shutil.rmtree(proc, ignore_errors=True)
+            for name, text in tables.items():
+                (proc / name).mkdir(parents=True)
+                (proc / name / "mountinfo").write_text(text)
+        calls = []
+        def run(codes, unmounted=True):
+            def call(args, **options):
+                calls.append(args)
+                if args[0] == "umount" and unmounted:
+                    (proc / "self/mountinfo").write_text(rootfs)
+                    (proc / "100/mountinfo").write_text(rootfs)
+                return SimpleNamespace(returncode=codes.get(args[0], 0))
+            return call
+        namespaces(self=rootfs + store, **{"100": rootfs + store, "200": rootfs})
+        self.assertEqual(guest.renders_store_reset(run({}), proc), {"store": "reset"})
+        self.assertEqual(calls, [["umount", "/mnt/fcvm-btrfs"], ["/usr/local/lib/fcvm-fleet/store.sh"],
+                                 ["mountpoint", "-q", "/mnt/fcvm-btrfs"]])
+        for failing in ("umount", "/usr/local/lib/fcvm-fleet/store.sh", "mountpoint"):
+            with self.subTest(failing=failing):
+                namespaces(self=rootfs + store, **{"100": rootfs + store})
+                calls.clear()
+                with self.assertRaises(RuntimeError):
+                    guest.renders_store_reset(run({failing: 32}), proc)
+                self.assertEqual(calls[-1][0], failing)
+        with self.subTest(case="another mount namespace still has the store"):
+            namespaces(self=rootfs + store, **{"100": rootfs + store})
+            calls.clear()
+            def held(args, **options):
+                calls.append(args)
+                if args[0] == "umount":
+                    (proc / "self/mountinfo").write_text(rootfs)
+                return SimpleNamespace(returncode=0)
+            with self.assertRaises(RuntimeError):
+                guest.renders_store_reset(held, proc)
+            self.assertEqual(calls, [["umount", "/mnt/fcvm-btrfs"]])
+        with self.subTest(case="the store is not mounted"):
+            namespaces(self=rootfs)
+            calls.clear()
+            with self.assertRaises(RuntimeError):
+                guest.renders_store_reset(run({}), proc)
+            self.assertEqual(calls, [])
+        # the unit store.sh runs as at boot is this recipe's, and the reset runs it, not a copy
+        self.assertIn("ExecStart=/usr/local/lib/fcvm-fleet/store.sh",
+                      (HERE / "host/fcvm-fleet-store.service").read_text())
+
+    def test_the_builder_runs_the_actions(self):
+        self.assertIn('"renders-boot-state": renders_boot_state', (HERE / "pipeline_guest.py").read_text())
+        self.assertIn('"renders-store-reset": renders_store_reset', (HERE / "pipeline_guest.py").read_text())
+        # the GRUB default prep writes is the form the state requires
+        self.assertIn('release=$(sed -n \'s/^GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux \\(.*\\)"$/\\1/p\' '
+                      "/etc/default/grub)", (RENDERS / "build.sh").read_text())
+        self.assertEqual(guest.GRUB_DEFAULT_FORM, "Advanced options for Ubuntu>Ubuntu, with Linux {R}")
 
 
 class RendersRecipeTests(unittest.TestCase):

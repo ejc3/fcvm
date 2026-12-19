@@ -999,11 +999,209 @@ def verify_renders(*proofs):
     return result
 
 
+# A renders builder launched from a released renders image (the broker's choice, ejc3/aws
+# dispatch.py renders_base_image) already runs fcvm's host kernel with the reference's boot line.
+# pipeline.py build_renders skips the security update's reboot and prep's reboot when a reboot
+# would boot exactly this boot again: renders-boot-state says whether it would, and
+# renders-store-reset does to the store what the reboot did. Why each check, and why the GPU host
+# keeps its reboots: fleet/ami/README.md, "The renders track".
+#
+# The files prep writes that act at boot. A directory stands for every entry beneath it.
+RENDERS_BOOT_PATHS = ("etc/systemd/system", "etc/fcvm-fleet", "usr/local/lib/fcvm-fleet",
+    "usr/local/sbin/cve-2026-98432-mitigation", "etc/sysctl.d", "etc/modules-load.d", "etc/modprobe.d",
+    "etc/udev/rules.d", "etc/security/limits.d", "etc/fuse.conf", "var/lib/systemd/linger")
+# The kernel's own files, for the running release R.
+RENDERS_KERNEL_FILES = ("boot/vmlinuz-{R}", "boot/initrd.img-{R}", "boot/config-{R}", "boot/System.map-{R}",
+                        "lib/modules/{R}/modules.dep", "lib/modules/{R}/modules.builtin")
+# GRUB state that makes a boot other than the default's: a one-shot entry, and the initrdless
+# boot's fallback (grub.cfg's initrdfail function, /etc/grub.d/01_track_initrdless_boot_fallback).
+GRUBENV_ONE_SHOT = ("next_entry", "initrdfail", "initrdless_boot_fallback_triggered")
+# What prep writes as GRUB_DEFAULT (renders/build.sh), for the running release.
+GRUB_DEFAULT_FORM = "Advanced options for Ubuntu>Ubuntu, with Linux {R}"
+# Why a boot is not one a reboot repeats: renders_boot_state's words, pipeline.py's
+# RENDERS_BOOT_REASONS.
+BOOT_REASONS = ("not-fcvm-kernel", "recorded-kernel", "grub-default", "grub-entry", "grubenv", "grub-written",
+                "unreadable")
+
+
+def grub_default_entry(text):
+    """(default, entry text) of grub.cfg: its one literal `set default="..."` (the `${next_entry}`
+    form is GRUB's one-shot, which grubenv_one_shot covers) and the one menuentry that path of
+    titles names, through its submenu. None when there is not exactly one of each."""
+    defaults = set(re.findall(r'^\s*set default="([^"$]*)"\s*$', text, re.M))
+    if len(defaults) != 1:
+        return None
+    default = defaults.pop()
+    titles = default.split(">")
+    if not all(titles):
+        return None
+    stack, found, lines = [], [], text.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        menu = re.match(r"(menuentry|submenu)\s+'([^']*)'.*\{$", stripped)
+        if menu:
+            stack.append((menu.group(2), index, menu.group(1)))
+        elif stripped.endswith("{"):
+            stack.append((None, index, "block"))
+        elif stripped == "}" and stack:
+            title, start, kind = stack.pop()
+            path = [item[0] for item in stack if item[2] != "block"] + [title]
+            if kind == "menuentry" and path == titles:
+                found.append("\n".join(lines[start:index + 1]))
+    return (default, found[0]) if len(found) == 1 and not stack else None
+
+
+def boots_this_line(entry, cmdline):
+    """Whether one of the entry's `linux` lines is this boot's command line: the kernel GRUB loaded
+    (BOOT_IMAGE) and every argument, in order."""
+    words = cmdline.split()
+    if not words or not words[0].startswith("BOOT_IMAGE="):
+        return False
+    booted = [words[0].split("=", 1)[1], *words[1:]]
+    return any(line.split()[1:] == booted for line in entry.splitlines() if line.split()[:1] == ["linux"])
+
+
+def grubenv_one_shot(text):
+    """The names in GRUBENV_ONE_SHOT that grubenv sets to anything."""
+    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line and not line.startswith("#"))
+    return [name for name in GRUBENV_ONE_SHOT if values.get(name)]
+
+
+def tree_digest(root, relative, digest):
+    """Feed one path of the boot set into digest: every entry, sorted, as its type, mode, link
+    target or content. snapd's own units (snap-<name>-<rev>.mount, snap.<name>.<app>.service) are
+    left out: snapd writes them when it refreshes a snap, which says nothing about this boot."""
+    top = root / relative
+    entries = [top]
+    if top.is_dir() and not top.is_symlink():
+        for base, dirs, files in os.walk(top):
+            dirs[:] = sorted(name for name in dirs if not name.startswith(("snap-", "snap.")))
+            entries += [Path(base, name) for name in dirs]
+            entries += [Path(base, name) for name in sorted(files) if not name.startswith(("snap-", "snap."))]
+    for path in sorted(entries):
+        name = str(path.relative_to(root)).encode()
+        if path.is_symlink():
+            value = b"L " + os.readlink(path).encode()
+        elif path.is_file():
+            value = b"F %o " % stat.S_IMODE(path.stat().st_mode) + hashlib.sha256(path.read_bytes()).hexdigest().encode()
+        elif path.is_dir():
+            value = b"D %o" % stat.S_IMODE(path.stat().st_mode)
+        else:
+            value = b"-"
+        digest.update(name + b"\0" + value + b"\0")
+
+
+def user_groups(text, user):
+    return sorted(line.split(":")[0] for line in text.splitlines()
+                  if line.count(":") >= 3 and user in line.split(":")[3].split(","))
+
+
+def boot_state(root, mode, *, release, boot_id, cmdline, btime, user):
+    """Whether a reboot of this builder now would boot this boot again, and a digest of the boot
+    set (the default GRUB entry and everything prep writes that acts at boot) to compare across
+    prep. `booted` is asked before anything changed the root (the boot as the image made it), and
+    adds that grub.cfg was written before this boot started, so its entry is the one GRUB read."""
+    need(mode in ("booted", "next"), "unknown boot state mode")
+    reasons = []
+    digest = hashlib.sha256(b"fcvm-renders-boot-set-v1\0")
+
+    def read(relative):
+        path = root / relative
+        return path.read_text() if path.is_file() else None
+
+    try:
+        module = renders_host_check()
+        if not module.RELEASE.fullmatch(release):
+            reasons.append("not-fcvm-kernel")
+        if (read("etc/fcvm-fleet/renders-kernel") or "").strip() != release:
+            reasons.append("recorded-kernel")
+        grub = read("boot/grub/grub.cfg") or ""
+        entry = grub_default_entry(grub)
+        if entry is None or entry[0] != GRUB_DEFAULT_FORM.format(R=release):
+            reasons.append("grub-default")
+        elif not boots_this_line(entry[1], cmdline):
+            reasons.append("grub-entry")
+        if grubenv_one_shot(read("boot/grub/grubenv") or ""):
+            reasons.append("grubenv")
+        if mode == "booted" and (root / "boot/grub/grub.cfg").exists() \
+                and (root / "boot/grub/grub.cfg").stat().st_mtime >= btime:
+            reasons.append("grub-written")
+        digest.update(canonical_json(entry))
+        for relative in (*(item.format(R=release) for item in RENDERS_KERNEL_FILES), *RENDERS_BOOT_PATHS):
+            tree_digest(root, relative, digest)
+        digest.update(canonical_json(user_groups(read("etc/group") or "", user)))
+    except Exception:
+        reasons.append("unreadable")
+    return {"boot_id": boot_id, "reusable": not reasons, "reasons": reasons, "boot_sha256": digest.hexdigest()}
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode() + b"\0"
+
+
+def renders_host_check():
+    spec = importlib.util.spec_from_file_location("renders_host_check", AMI / "renders/host-check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def renders_boot_state(mode):
+    """boot_state for this builder. Read-only."""
+    btime = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                 if line.startswith("btime "))
+    return boot_state(Path("/"), mode, release=os.uname().release, boot_id=boot()["boot_id"],
+                      cmdline=Path("/proc/cmdline").read_text(), btime=btime, user="ubuntu")
+
+
+STORE = Path("/mnt/fcvm-btrfs")
+STORE_SCRIPT = Path("/usr/local/lib/fcvm-fleet/store.sh")
+
+
+def mounts_of(text, path):
+    """The st_dev (major:minor) of each mount at path in one mountinfo."""
+    return [line.split()[2] for line in text.splitlines() if len(line.split()) > 4 and line.split()[4] == path]
+
+
+def superblock_held(device, proc=Path("/proc")):
+    """Whether any process's mount namespace still has the superblock device (a rootless podman
+    namespace copied the store's mount, say): an unmount here leaves it alive there, and a format
+    under it would be written over by it."""
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "mountinfo").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if any(line.split()[2] == device for line in text.splitlines() if len(line.split()) > 2):
+            return True
+    return False
+
+
+def renders_store_reset(run=subprocess.run, proc=Path("/proc")):
+    """What the reboot after prep does to the store: the instance-store NVMe formatted and the
+    store restored by store.sh from where store.env says, as fcvm-fleet-store.service does at boot.
+    Nothing is formatted while anything holds the old store: the unmount fails while a file on it
+    is open, and the format is refused while any mount namespace still has it. pipeline.py
+    reboots instead."""
+    devices = mounts_of((proc / "self/mountinfo").read_text(), str(STORE))
+    need(len(devices) == 1, "the store is not one mount")
+    for args, seconds, check in ((["umount", str(STORE)], 120, lambda: not superblock_held(devices[0], proc)),
+                                 ([str(STORE_SCRIPT)], 1800, lambda: True),
+                                 (["mountpoint", "-q", str(STORE)], 60, lambda: True)):
+        done = run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=seconds)
+        need(done.returncode == 0 and check(), "the store could not be reset")
+    return {"store": "reset"}
+
+
 def main():
     actions = {"boot": boot, "renderer": renderer, "export-renderer": export_renderer,
         "export-store": export_store, "export-diagnostics": export_diagnostics,
         "export-steps": export_steps, "tile-tls": tile_tls, "tile-ready": tile_ready,
-        "seal": seal, "verify": verify, "verify-renders": verify_renders, "renders-record": renders_record}
+        "seal": seal, "verify": verify, "verify-renders": verify_renders, "renders-record": renders_record,
+        "renders-boot-state": renders_boot_state, "renders-store-reset": renders_store_reset}
     try:
         need(len(sys.argv) >= 2 and sys.argv[1] in actions, "unknown image operation")
         result = actions[sys.argv[1]](*sys.argv[2:])
