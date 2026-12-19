@@ -51,8 +51,12 @@ bg_wait() {
     tail -n 40 "$2"; echo "$1 failed"; return 1
   fi
 }
+# The line of this script that runs, which names the failed step in the phase's last word
+# (host/build.sh has the reason).
+PHASE_LINE=0
+trap '[ "$LINENO" = 1 ] || PHASE_LINE=$LINENO' DEBUG
 # shellcheck disable=SC2154 # rc is assigned inside the trap string
-trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc)"; touch "$S/$PHASE.failed"; }' EXIT
+trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }' EXIT
 bg_stop
 rm -f "$S/$PHASE.done" "$S/$PHASE.failed"
 echo "== $PHASE start $(date -u +%FT%TZ)"
