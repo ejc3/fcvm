@@ -268,7 +268,7 @@ bake)
   # Bazel's output root, which stays whole.
   python3 "$HERE/../host/store-pack.py" /mnt/fcvm-btrfs /var/lib/fcvm-fleet/store "${STORE_PARTS:-16}" \
       --exclude=./vm-disks --exclude=./state --exclude=./cache --exclude='./cargo-target*' \
-      --exclude='./*.lock' --exclude=./renders \
+      --exclude='./*.lock' --exclude=./renders --exclude='./snapshots/*/disk-shards' \
       --exclude=./kitesurf/downloads --exclude=./kitesurf/npm-cache --exclude=./kitesurf/pnpm-store \
       --exclude=./kitesurf/cache --exclude=./kitesurf/bazelisk
   ls -la /var/lib/fcvm-fleet/store
