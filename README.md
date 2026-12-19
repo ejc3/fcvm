@@ -471,7 +471,8 @@ sudo apt-get update && sudo apt-get install -y \
     build-essential git pkg-config \
     fuse3 libfuse3-dev libclang-dev clang musl-tools \
     iproute2 iptables qemu-utils e2fsprogs btrfs-progs \
-    podman skopeo busybox-static cpio zstd uidmap jq \
+    podman skopeo busybox-static cpio zstd uidmap jq passt slirp4netns \
+    libseccomp-dev \
     flex bison bc libelf-dev libssl-dev   # a local kernel build, when a release is absent
 
 # Install Rust
