@@ -613,14 +613,13 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm balloon` | Print a VM's balloon target and size as one JSON line; with a MIB argument, set the target first |
 | `fcvm ls` | List running VMs (`--json` for JSON) |
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
-| `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that) |
+| `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that). `--overlay` saves only what a clone changed in its snapshot, packed, for a host that has that snapshot |
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
-| `fcvm snapshot overlay` | Write what a snapshot changed in the disks of the snapshot it was made from, for `snapshot run --memory-overlay` on a host that has that one |
 | `fcvm snapshot hold` | Keep the memory of an imported snapshot on this host, with no VM running, for `snapshot run --memory-base` |
 | `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs, `--memory-base <FILE>` runs on memory that `snapshot hold` keeps, `--record-disk-reads <FILE>` lists which parts of its disks the VM uses) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
 | `fcvm snapshot check` | Say whether this fcvm can restore a snapshot, from its `config.json` alone (`--config <FILE>`, or `-` for stdin), before anything else of it is fetched |
-| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>`, whose memory can follow later (`--memory-arrives`) |
+| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>`, whose memory can follow later (`--memory-arrives`). `--overlay <DIR> --on <SNAPSHOT> --tag <NAME>` installs what `snapshot create --overlay` saved |
 | `fcvm serve` | Start HTTP API server |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |

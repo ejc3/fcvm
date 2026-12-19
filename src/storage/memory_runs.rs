@@ -8,11 +8,9 @@
 //! (`crate::uffd::arriving`), so a list that lost a run would give the guest zeros for data:
 //! whatever breaks a rule here is refused.
 //!
-//! A snapshot that brings an overlay (`super::overlay`) has the overlay's own `memory.runs` there.
-//! It does not run without that overlay. An overlay also has such a list for each disk. A disk's
-//! last page can be short, and the last run then ends where the disk does.
+//! An overlay (`super::overlay`) has such lists for its memory and for each disk, with a header of
+//! their own. A disk's last page can be short, and the last run then ends where the disk does.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -37,22 +35,6 @@ pub struct MemoryRuns {
 impl MemoryRuns {
     pub fn read(path: &Path) -> Result<Self> {
         Self::read_as(MAGIC, path)
-    }
-
-    /// Read the list that a snapshot has in place of its memory image, and whether it is one of an
-    /// overlay. Then the snapshot is what changed in another one, and its disks are that one's.
-    pub fn read_of_snapshot(path: &Path) -> Result<(Self, bool)> {
-        let mut magic = [0; OVERLAY_MAGIC.len()];
-        std::fs::File::open(path)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .with_context(|| format!("reading the header of {}", path.display()))?;
-        let overlay = magic == *OVERLAY_MAGIC;
-        let list = if overlay {
-            Self::read_overlay(path)
-        } else {
-            Self::read(path)
-        };
-        Ok((list?, overlay))
     }
 
     /// Read one of an overlay's lists.
@@ -227,19 +209,6 @@ mod tests {
             assert_eq!(read.is_ok(), fits, "{runs:?}: {read:?}");
         }
         assert!(MemoryRuns::parse(MAGIC, &list_of(len, &[])).is_err());
-    }
-
-    /// The header says whether a snapshot has its whole memory or only what changed.
-    #[test]
-    fn a_snapshots_list_says_whether_it_is_an_overlays() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        for (list, overlay) in [(list_of(P, &[]), false), (overlay_list_of(P, &[]), true)] {
-            std::fs::write(file.path(), list).unwrap();
-            let (runs, is) = MemoryRuns::read_of_snapshot(file.path()).unwrap();
-            assert_eq!((runs.image_len(), is), (P, overlay));
-        }
-        std::fs::write(file.path(), "FCVMRUN2").unwrap();
-        MemoryRuns::read_of_snapshot(file.path()).unwrap_err();
     }
 
     /// Every command that opens a snapshot's memory asks `ensure_memory_file_present` first.
