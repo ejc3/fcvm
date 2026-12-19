@@ -250,6 +250,9 @@ class Worker:
                 elif action == "export-diagnostics":
                     value = {"sha256": "8" * 64, "version_id": "diagnostics-v1", "size": 123,
                         "unexpected_log": "private-log-canary"}
+                elif action == "export-steps":
+                    value = {"sha256": "9" * 64, "version_id": "steps-v1", "size": 45,
+                        "unexpected_log": "private-log-canary"}
                 elif action == "renderer":
                     value = {"image_id": "sha256:" + "5" * 64 if self.bad_renderer else IMAGE}
                 elif action == "verify":
@@ -448,7 +451,7 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(rebooted)
             actual = trace.replace("/etc/fcvm-fleet", str(config)).replace(
                 "/run/fcvm-fleet-prefetched", str(marker)).replace("/var/log/fcvm-fleet-first-frame.log", str(framed))
-            result = subprocess.run(["bash", "-c", "set -eu\n" + actual],
+            result = subprocess.run(["bash", "-c", "set -eu\nstep() { :; }\n" + actual],
                 env={"PATH": "/usr/bin:/bin", "HERE": str(root)}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(profile.read_text(), "fresh profile\n")
@@ -954,6 +957,7 @@ with tempfile.TemporaryDirectory(prefix="fleet-warm-log-permissions-") as direct
     preamble = preamble.replace("U=ubuntu;", "U=" + value["user"] + ";")
     # The CI identity's primary group need not have the same name as its user.
     preamble = preamble.replace('-g "$U"', '-g ' + str(gid))
+    preamble = preamble.replace('"$HERE/../common/steps.sh"', repr(value["steps"]))
     warm = value["warm"].replace('-g "$U"', '-g ' + str(gid))
     script = root / "fixture.sh"
     script.write_text("umask 077\n" + preamble + "\n" + warm + "\nexit 0\n")
@@ -980,7 +984,7 @@ with tempfile.TemporaryDirectory(prefix="fleet-warm-log-permissions-") as direct
 print("warm-log-permissions-pass")
 '''
         result = subprocess.run(["sudo", "-n", "--", sys.executable, "-I", "-c", fixture],
-            input=json.dumps({"preamble": preamble, "warm": warm[0], "user": user.pw_name,
+            input=json.dumps({"preamble": preamble, "warm": warm[0], "user": user.pw_name, "steps": str(HERE / "common/steps.sh"),
                 "uid": user.pw_uid, "gid": user.pw_gid, "other_uid": other.pw_uid, "other_gid": other.pw_gid}),
             cwd="/", env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1208,24 +1212,31 @@ print("warm-log-permissions-pass")
     def test_failed_phase_archives_metadata_before_cleanup_without_repeating_the_phase(self):
         self.worker.fail_phase = "host/build.sh build"
         original = self.driver.guest
-        def guest_call(slot, action, *arguments):
-            if action == "export-diagnostics":
+        def guest_call(slot, action, *arguments, **options):
+            if action == "export-diagnostics" and slot == "host-build":
                 self.assertEqual(self.broker.slots[slot]["state"], "running")
-                self.assertEqual(arguments, (CONFIG["bucket"], self.driver.builder_prefixes[slot],
-                    CONFIG["asset_region"], "host", "build"))
-            return original(slot, action, *arguments)
+                self.assertIn(arguments, [(CONFIG["bucket"], self.driver.builder_prefixes[slot],
+                    CONFIG["asset_region"], "host", phase) for phase in ("prep", "build")])
+                self.assertEqual(options, {"limit": pipeline.ARCHIVE_SECONDS})
+            return original(slot, action, *arguments, **options)
         output = io.StringIO()
         with patch.object(self.driver, "guest", side_effect=guest_call), contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(RuntimeError, "isolated builder command failed"):
                 self.run_driver()
-        commands = [item["Parameters"]["commands"][0] for item in self.worker.commands]
+        host = self.broker.slots["host-build"]["instance_id"]
+        commands = [item["Parameters"]["commands"][0] for item in self.worker.commands if item["InstanceIds"] == [host]]
         self.assertEqual(sum("host/build.sh build" in text for text in commands), 1)
-        self.assertEqual(sum("export-diagnostics" in text for text in commands), 1)
-        archived, failed = map(json.loads, output.getvalue().splitlines())
-        self.assertEqual(failed, {"factoryStepFailed": {"slot": "host-build", "step": "build"}})
-        row = archived["phaseDiagnostics"]
-        self.assertEqual(row, {"kind": "host", "phase": "build", "sha256": "8" * 64,
-            "version_id": "diagnostics-v1", "size": 123})
+        self.assertEqual(sum("export-diagnostics" in text for text in commands), 2)   # prep, then build
+        self.assertEqual(sum("export-steps" in text for text in commands), 2)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertIn({"factoryStepFailed": {"slot": "host-build", "step": "build"}}, rows)
+        rows = [row for row in rows if next(iter(row.values())).get("kind") == "host"]
+        self.assertEqual([next(iter(row)) for row in rows], ["phaseLog", "phaseSteps", "phaseDiagnostics", "phaseSteps"])
+        self.assertEqual(rows[-2:], [
+            {"phaseDiagnostics": {"kind": "host", "phase": "build", "sha256": "8" * 64, "version_id": "diagnostics-v1", "size": 123}},
+            {"phaseSteps": {"kind": "host", "phase": "build", "sha256": "9" * 64, "version_id": "steps-v1", "size": 45}}])
+        # Only the failed phase's log receipt is the row the factory's failure report reads.
+        self.assertEqual([row["phaseDiagnostics"]["phase"] for row in rows if "phaseDiagnostics" in row], ["build"])
         self.assertNotIn("private-log-canary", output.getvalue())
         self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
         self.no_manifest()
@@ -1306,9 +1317,10 @@ print("warm-log-permissions-pass")
             for way, command in ways.items():
                 with self.subTest(script=script, way=way), tempfile.TemporaryDirectory() as state:
                     source = "\n".join(["#!/bin/bash", "set -euo pipefail", "PHASE=build", "S=" + state, "bg_stop() { true; }",
+                        ". " + shlex.quote(str(HERE / "common/steps.sh")), "steps_start",
                         'as_user() { bash -c "$1"; }', "again() { while true; do break; done; [ 1 = 2 ] || { echo bad; return 1; }; }",
                         traps, "false || true", 'if as_user "exit 2"; then echo unexpected; fi', "case $PHASE in", "build)",
-                        '  as_user "true"', "  " + command, "  echo unreached ;;", "esac"]) + "\n"
+                        "  step store", '  as_user "true"', "  step compile", "  " + command, "  echo unreached ;;", "esac"]) + "\n"
                     path = Path(state) / "build.sh"
                     path.write_text(source)
                     ran = subprocess.run(["bash", str(path)], capture_output=True, text=True, timeout=30)
@@ -1317,6 +1329,64 @@ print("warm-log-permissions-pass")
                     want = source.splitlines().index("  " + command) + 1
                     self.assertEqual(ran.stdout.splitlines()[-1], f"PHASE build FAILED (exit {ran.returncode}) at line {want}")
                     self.assertTrue((Path(state) / "build.failed").exists())
+                    # The step open when the phase failed is written with its time so far, marked failed.
+                    data = (Path(state) / "build.steps").read_bytes()
+                    store, compile_, total = data.decode().splitlines()
+                    self.assertRegex(store, r"^STEP store start=\d+ seconds=\d+$")
+                    self.assertRegex(compile_, r"^STEP compile start=\d+ seconds=\d+ failed$")
+                    self.assertRegex(total, rf"^PHASE build start=\d+ seconds=\d+ exit={ran.returncode}$")
+                    self.assertEqual(guest.phase_steps("host", "build", data), data)
+
+    def test_a_phase_s_steps_cover_it_with_no_gaps(self):
+        # The real helper and each script's real traps, on a phase that succeeds.
+        for script in ("host", "renders", "tile"):
+            lines = (HERE / script / "build.sh").read_text().splitlines()
+            traps = "\n".join(line for line in lines if line.startswith("trap ") or line == "PHASE_LINE=0")
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as state:
+                (Path(state) / "build.steps").write_text("STEP stale start=1 seconds=1\n")
+                source = "\n".join(["#!/bin/bash", "set -euo pipefail", "PHASE=build", "S=" + state, "bg_stop() { true; }",
+                    ". " + shlex.quote(str(HERE / "common/steps.sh")), "steps_start", traps,
+                    "step store", "true", "step compile", "true", "step warm", "echo done"]) + "\n"
+                path = Path(state) / "build.sh"
+                path.write_text(source)
+                ran = subprocess.run(["bash", str(path)], capture_output=True, text=True, timeout=30)
+                self.assertEqual((ran.returncode, ran.stdout), (0, "done\n"), ran.stderr)
+                data = (Path(state) / "build.steps").read_bytes()
+                self.assertEqual(guest.phase_steps("host", "build", data), data)
+                *steps, total = [line.split() for line in data.decode().splitlines()]
+                self.assertEqual([row[1] for row in steps], ["store", "compile", "warm"])
+                number = lambda row, key: int(next(word for word in row if word.startswith(key + "="))[len(key) + 1:])
+                at = number(total, "start")
+                for row in steps:
+                    self.assertEqual(len(row), 4, "a step of a successful phase is not marked failed")
+                    self.assertEqual(number(row, "start"), at)
+                    at += number(row, "seconds")
+                self.assertEqual(at, number(total, "start") + number(total, "seconds"))
+                self.assertEqual(total[-1], "exit=0")
+
+    def test_every_build_phase_is_marked_by_its_named_steps(self):
+        """Each case arm opens with a step, so the steps cover the phase, and the names each phase
+        marks are exactly those pipeline_guest.py lets leave the builder for it."""
+        for kind in ("host", "renders", "tile"):
+            source = (HERE / kind / "build.sh").read_text()
+            self.assertIn('. "$HERE/../common/steps.sh"\nsteps_start\n', source)
+            self.assertIn("; steps_end $rc || true' EXIT", source)
+            body = source.split('\ncase "$PHASE" in\n', 1)[1].split("\nesac\n", 1)[0]
+            arms = re.findall(r"^([a-z]+)\)\n(.*?)^  ;;$", body, re.S | re.M)
+            self.assertEqual({name for name, _ in arms} >= guest.PHASES[kind], True)
+            marked = 0
+            for name, text in arms:
+                with self.subTest(kind=kind, phase=name):
+                    code = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+                    self.assertRegex(code[0], r"^  step [a-z][a-z0-9-]*$", "the arm's first command is not a step")
+                    steps = re.findall(r"^  step ([a-z][a-z0-9-]*)$", text, re.M)
+                    marked += len(steps)
+                    self.assertEqual(len(steps), len(set(steps)), "a step name is used twice in one phase")
+                    if name in guest.PHASES[kind]:
+                        self.assertEqual(set(steps), guest.PHASE_STEPS[kind, name])
+            self.assertEqual(marked, len(re.findall(r"^\s*step ", source, re.M)), "a step outside a phase's arm")
+        self.assertEqual({key[0] for key in guest.PHASE_STEPS}, set(guest.PHASES))
+        self.assertEqual(set(guest.PHASE_STEPS), {(kind, phase) for kind, phases in guest.PHASES.items() for phase in phases})
 
     def test_diagnostics_failure_preserves_the_original_phase_exception(self):
         error = getattr(pipeline, "BuilderCommandFailed", RuntimeError)("the isolated builder command failed")
@@ -1329,19 +1399,104 @@ print("warm-log-permissions-pass")
                 self.driver.phase("host-build", "host", "build")
         self.assertIs(caught.exception, error)
         self.assertNotIn("private-error-canary", output.getvalue())
-        self.assertEqual(json.loads(output.getvalue())["phaseDiagnostics"]["archived"], False)
-        self.assertEqual(export.call_count, 1)
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            [{"phaseDiagnostics": {"kind": "host", "phase": "build", "archived": False}},
+             {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
+        self.assertEqual(export.call_count, 2)
 
-    def test_successful_or_uncertain_phase_never_exports_diagnostics(self):
-        for error in (None, TimeoutError("unknown command delivery")):
-            with self.subTest(uncertain=error is not None), patch.object(self.driver, "shell", side_effect=error), \
-                 patch.object(self.driver, "guest") as export:
-                if error:
-                    with self.assertRaises(TimeoutError):
-                        self.driver.phase("host-build", "host", "build")
-                else:
-                    self.driver.phase("host-build", "host", "build")
-                export.assert_not_called()
+    def test_a_successful_phase_archives_its_whole_log_and_step_times(self):
+        prefix = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
+        self.driver.builder_prefixes["host-build"] = prefix
+        self.driver.deadline = 9100
+        receipts = {"export-diagnostics": {"sha256": "8" * 64, "size": 1024**3, "version_id": "log-v1"},
+                    "export-steps": {"sha256": "9" * 64, "size": 45, "version_id": "steps-v1"}}
+        output = io.StringIO()
+        with patch.object(self.driver, "shell") as shell, contextlib.redirect_stdout(output), \
+             patch.object(self.driver, "guest", side_effect=lambda slot, action, *arguments, limit: receipts[action]) as export:
+            self.driver.phase("host-build", "host", "build")
+        # The previous build's step file goes before the phase runs, so it cannot stand for this one.
+        # The log is emptied first, so whatever fails, the archived log is this phase's, never the last one's.
+        self.assertEqual(shell.call_args.args[1],
+            "{ rm -f /var/lib/fleet-ami/build.steps\nbash " + f"{pipeline.REMOTE}/fleet/ami/host/build.sh build; }} "
+            + "> /var/log/fleet-image-phase.log 2>&1")
+        self.assertEqual([item.args for item in export.call_args_list],
+            [("host-build", action, CONFIG["bucket"], prefix, CONFIG["asset_region"], "host", "build")
+             for action in ("export-diagnostics", "export-steps")])
+        # Not phaseDiagnostics: the factory's failure report takes the last such row as the failed phase.
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            [{"phaseLog": {"kind": "host", "phase": "build", **receipts["export-diagnostics"]}},
+             {"phaseSteps": {"kind": "host", "phase": "build", **receipts["export-steps"]}}])
+
+    def test_an_archive_failure_never_fails_a_successful_phase(self):
+        self.driver.builder_prefixes["host-build"] = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
+        self.driver.deadline = 9100
+        for failure in (RuntimeError("private-error-canary"), {"sha256": "8" * 64, "size": 1024**3 + 1, "version_id": "v"}):
+            attempted = []
+            def export(slot, action, *arguments, limit):
+                attempted.append(action)
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+            output = io.StringIO()
+            with self.subTest(failure=type(failure).__name__), patch.object(self.driver, "shell"), \
+                 patch.object(self.driver, "guest", side_effect=export), contextlib.redirect_stdout(output):
+                self.driver.phase("host-build", "host", "build")
+            # Both archives were tried, and each failure was reported without failing the phase.
+            self.assertEqual(attempted, ["export-diagnostics", "export-steps"])
+            self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+                [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
+                 {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
+
+    def hanging_archives(self):
+        """A builder whose phase command succeeds and whose archive commands stay InProgress."""
+        instance = "i-" + "a" * 17
+        self.broker.slots["host-build"] = {"instance_id": instance, "state": "running", "boot": 1}
+        self.driver.instances["host-build"] = instance
+        self.driver.builder_prefixes["host-build"] = "builders/arn:aws:ec2:us-east-1:111111111111:instance/" + instance + "/"
+        original = self.broker.invoke
+        def invoke(**arguments):
+            request = json.loads(arguments["Payload"])
+            response = original(**arguments)
+            if request["action"] == "command_status":
+                sent = self.worker.commands[int(request["command_id"].rsplit("-", 1)[1]) - 1]
+                if "export-" in sent["Parameters"]["commands"][0]:
+                    value = json.loads(response["Payload"].read())
+                    value["status"], value["response_code"] = "InProgress", None
+                    response["Payload"] = io.BytesIO(json.dumps(value).encode())
+            return response
+        return patch.object(self.broker, "invoke", side_effect=invoke)
+
+    def test_a_hung_archive_keeps_the_rest_of_the_build_s_time(self):
+        self.driver.deadline = 9100
+        output = io.StringIO()
+        with self.hanging_archives(), contextlib.redirect_stdout(output):
+            self.driver.phase("host-build", "host", "build")
+        # Each archive gives up after its own limit, not the build's: the build keeps its time.
+        self.assertLessEqual(self.now, 100 + 10 + 2 * pipeline.ARCHIVE_SECONDS + 20)
+        self.assertGreater(self.driver.remaining(), 9100 - 100 - 10 - 2 * pipeline.ARCHIVE_SECONDS - 20)
+        exports = [item for item in self.worker.commands if "export-" in item["Parameters"]["commands"][0]]
+        self.assertEqual([item["Parameters"]["executionTimeout"] for item in exports],
+                         [[str(pipeline.ARCHIVE_SECONDS)]] * 2)
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
+             {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
+
+    def test_a_successful_phase_skips_its_archive_without_time_for_it(self):
+        self.driver.deadline = self.now + pipeline.ARCHIVE_SECONDS  # the phase itself finishes at once here
+        output = io.StringIO()
+        with self.hanging_archives(), contextlib.redirect_stdout(output):
+            self.driver.phase("host-build", "host", "build")
+        self.assertFalse(any("export-" in item["Parameters"]["commands"][0] for item in self.worker.commands))
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
+             {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
+
+    def test_an_uncertain_phase_archives_nothing(self):
+        with patch.object(self.driver, "shell", side_effect=TimeoutError("unknown command delivery")), \
+             patch.object(self.driver, "guest") as export:
+            with self.assertRaises(TimeoutError):
+                self.driver.phase("host-build", "host", "build")
+            export.assert_not_called()
 
     def test_actual_ssm_cancellation_statuses_never_resubmit_or_archive_an_uncertain_phase(self):
         for statuses, succeeds in (([("Cancelling", -1), ("Success", 0)], True),
@@ -1371,19 +1526,24 @@ print("warm-log-permissions-pass")
                         self.driver.phase("host-build", "host", "build")
                     except Exception as caught:
                         error = caught
+                commands = [item["Parameters"]["commands"][0] for item in self.worker.commands]
                 if succeeds:
                     self.assertIsNone(error)
                     self.assertEqual(self.now, 110)
+                    # a definite end: the log and step times are archived after it
+                    self.assertEqual(len(commands), 3)
+                    self.assertIn("export-diagnostics", commands[1])
+                    self.assertIn("export-steps", commands[2])
                 else:
                     self.assertIsInstance(error, TimeoutError)
                     self.assertEqual(self.now, 100)
-                self.assertEqual(len(self.worker.commands), 1)
-                self.assertIn("host/build.sh build", self.worker.commands[0]["Parameters"]["commands"][0])
-                self.assertEqual(len(polls), len(statuses))
-                self.assertEqual(len(set(polls)), 1)
+                    self.assertEqual(len(commands), 1)
+                    self.assertEqual(output.getvalue(), "")
+                self.assertIn("host/build.sh build", commands[0])
+                self.assertEqual(polls.count(polls[0]), len(statuses))
+                self.assertEqual(len(polls), len(statuses) + len(commands) - 1)
                 self.assertFalse(any(call["action"] == "launch" for call in self.broker.calls))
                 self.assertEqual(self.driver.deadline, 9100)
-                self.assertEqual(output.getvalue(), "")
 
     def test_every_security_or_runtime_failure_prevents_pair_publication(self):
         for proof in ("guard", "frames", "launch_path", "tls_rotation", "sanitized", "phone_clone", "windows_sandbox", "viewer_path"):
@@ -1420,7 +1580,10 @@ print("warm-log-permissions-pass")
                     self.run_driver()
                 self.assertFalse(self.broker.candidates)
                 self.no_manifest()
-                self.assertEqual(sum(call["action"] == "launch" for call in self.broker.calls), 1)
+                # The tile builder may launch beside the host's before the host fails; no slot is relaunched.
+                launches = [call["slot"] for call in self.broker.calls if call["action"] == "launch"]
+                self.assertEqual(launches.count("host-build"), 1)
+                self.assertEqual(len(launches), len(set(launches)))
 
     def test_cleanup_requires_all_known_instance_ids_and_actual_termination(self):
         for field in ("hide_cleanup_slot", "change_cleanup_owner"):
@@ -1854,41 +2017,110 @@ else:
                 with self.assertRaisesRegex(RuntimeError, "encryption"):
                     guest.upload(good, "bucket", "key", path)
 
-    def test_private_diagnostics_export_reads_only_the_fixed_bounded_tail(self):
+    class S3:
+        def put_object(self, **arguments):
+            self.arguments = arguments
+            self.data = arguments["Body"].read()
+            self.digest = hashlib.sha256(self.data).hexdigest()
+            self.checksum = pipeline.base64.b64encode(bytes.fromhex(self.digest)).decode()
+            return {"VersionId": "private-diagnostics-v1"}
+        def head_object(self, **arguments):
+            self.head = arguments
+            return {"VersionId": "private-diagnostics-v1", "Metadata": {"sha256": self.digest},
+                "ContentLength": len(self.data), "ChecksumSHA256": self.checksum, "ServerSideEncryption": "AES256"}
+
+    def export_log(self, data, limit=None):
         prefix = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
-        class S3:
-            def put_object(self, **arguments):
-                self.arguments = arguments
-                self.data = arguments["Body"].read()
-                self.digest = hashlib.sha256(self.data).hexdigest()
-                self.checksum = pipeline.base64.b64encode(bytes.fromhex(self.digest)).decode()
-                return {"VersionId": "private-diagnostics-v1"}
-            def head_object(self, **arguments):
-                self.head = arguments
-                return {"VersionId": "private-diagnostics-v1", "Metadata": {"sha256": self.digest},
-                    "ContentLength": len(self.data), "ChecksumSHA256": self.checksum, "ServerSideEncryption": "AES256"}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "phase.log"
-            data = b"older-private-log\n" + b"tail-private-canary\n" * 60000
             path.write_bytes(data)
             original_fstat = guest.os.fstat
             def root_file(descriptor):
                 value = original_fstat(descriptor)
                 return SimpleNamespace(st_mode=value.st_mode, st_uid=0, st_size=value.st_size)
-            client, output = S3(), io.StringIO()
-            self.assertEqual(guest.DIAGNOSTIC_LOG, Path("/var/log/fleet-image-phase.log"))
+            client, output = self.S3(), io.StringIO()
             with patch.object(guest, "DIAGNOSTIC_LOG", path), patch.object(guest.os, "fstat", side_effect=root_file), \
+                 patch.object(guest, "DIAGNOSTIC_LIMIT", limit or guest.DIAGNOSTIC_LIMIT), \
                  patch.object(guest, "bucket_client", return_value=client) as selected, contextlib.redirect_stdout(output):
                 receipt = guest.export_diagnostics("example-images", prefix, "us-east-2", "host", "build")
             selected.assert_called_once_with("example-images", prefix, "us-east-2")
-            self.assertEqual(client.data, data[-1024 * 1024:])
             self.assertEqual(client.arguments["Key"], prefix + "diagnostics/host-build.log")
             self.assertEqual(client.arguments["ServerSideEncryption"], "AES256")
             self.assertEqual(client.arguments["ChecksumSHA256"], client.checksum)
             self.assertEqual(client.head["VersionId"], "private-diagnostics-v1")
-            self.assertEqual(receipt, {"sha256": client.digest, "size": 1024 * 1024, "version_id": "private-diagnostics-v1"})
+            self.assertEqual(receipt, {"sha256": client.digest, "size": len(client.data), "version_id": "private-diagnostics-v1"})
             self.assertEqual(output.getvalue(), "")
             self.assertFalse(Path(client.arguments["Body"].name).exists())
+            return client.data
+
+    def test_private_diagnostics_export_uploads_the_whole_phase_log(self):
+        # Longer than the old 1 MiB tail, and than one 8 MiB read.
+        data = b"first-private-line\n" + b"middle-private-canary\n" * 500000
+        self.assertEqual(self.export_log(data), data)
+        self.assertEqual(guest.DIAGNOSTIC_LOG, Path("/var/log/fleet-image-phase.log"))
+        self.assertEqual(guest.DIAGNOSTIC_LIMIT, 1024**3)
+        self.assertEqual(guest.DIAGNOSTIC_LIMIT, pipeline.LOG_LIMIT)
+
+    def test_a_log_over_the_limit_keeps_its_end(self):
+        data = b"older-private-log\n" + b"tail-private-canary\n" * 60000
+        self.assertEqual(self.export_log(data, limit=1024 * 1024), data[-1024 * 1024:])
+
+    STEPS = (b"STEP store start=1700000000 seconds=12\nSTEP compile start=1700000012 seconds=300 failed\n"
+             b"PHASE build start=1700000000 seconds=312 exit=2\n")
+
+    def export_steps(self, data, kind="host", phase="build"):
+        prefix = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / (phase + ".steps")).write_bytes(data)
+            original_fstat = guest.os.fstat
+            def root_file(descriptor):
+                value = original_fstat(descriptor)
+                return SimpleNamespace(st_mode=value.st_mode, st_uid=0, st_size=value.st_size)
+            client = self.S3()
+            with patch.object(guest, "STEPS_DIR", Path(directory)), patch.object(guest.os, "fstat", side_effect=root_file), \
+                 patch.object(guest, "bucket_client", return_value=client):
+                receipt = guest.export_steps("example-images", prefix, "us-east-2", kind, phase)
+            self.assertEqual(client.arguments["Key"], prefix + f"diagnostics/{kind}-{phase}.steps")
+            self.assertEqual(receipt["size"], len(data))
+            self.assertLessEqual(receipt["size"], pipeline.STEPS_LIMIT)
+            return client.data
+
+    def test_step_times_are_uploaded_as_written(self):
+        self.assertEqual(guest.STEPS_DIR, Path("/var/lib/fleet-ami"))
+        self.assertEqual(guest.STEPS_LIMIT, pipeline.STEPS_LIMIT)
+        self.assertEqual(self.export_steps(self.STEPS), self.STEPS)
+        done = b"STEP clean start=5 seconds=0\nPHASE bake start=5 seconds=0 exit=0\n"
+        self.assertEqual(self.export_steps(done, "tile", "bake"), done)
+        # A phase that failed before its first step has its total alone.
+        self.assertEqual(self.export_steps(b"PHASE prep start=5 seconds=1 exit=1\n", "renders", "prep"),
+                         b"PHASE prep start=5 seconds=1 exit=1\n")
+
+    def test_step_times_outside_the_grammar_never_leave_the_builder(self):
+        total = b"PHASE build start=1 seconds=2 exit=0\n"
+        bad = {"an unknown step": b"STEP private-canary start=1 seconds=2\n" + total,
+               "another phase's step": b"STEP pack start=1 seconds=2\n" + total,
+               "log text after a line": b"STEP compile start=1 seconds=2 error: private-canary\n" + total,
+               "log text as a line": b"error: private-canary\n" + total,
+               "a word for a number": b"STEP compile start=1 seconds=two\n" + total,
+               "a negative number": b"STEP compile start=1 seconds=-2\n" + total,
+               "no total": b"STEP compile start=1 seconds=2\n",
+               "another phase's total": b"STEP compile start=1 seconds=2\nPHASE bake start=1 seconds=2 exit=0\n",
+               "a line after the total": total + b"STEP compile start=1 seconds=2\n",
+               "an early failed step": b"STEP compile start=1 seconds=2 failed\nSTEP warm start=3 seconds=2\n" + total,
+               "an unterminated line": total[:-1],
+               "a carriage return": b"STEP compile start=1 seconds=2\r\n" + total,
+               "non-ASCII": "STEP compile start=1 seconds=2\n".replace("2", "\u0662").encode() + total,
+               "nothing": b"",
+               "too much": b"STEP compile start=1 seconds=2\n" * 3000 + total}
+        for name, data in bad.items():
+            with self.subTest(name), patch.object(guest, "upload") as upload, self.assertRaises(RuntimeError):
+                self.export_steps(data)
+            upload.assert_not_called()
+        for kind, phase in (("host", "../private"), ("tile", "build"), ("tile", "units"), ("unknown", "prep")):
+            with self.subTest(kind=kind, phase=phase), patch.object(guest, "bucket_client") as client, \
+                    self.assertRaises(RuntimeError):
+                guest.export_steps("example-images", "builders/x/", "us-east-2", kind, phase)
+            client.assert_not_called()
 
     def test_diagnostics_rejects_nonregular_symlink_and_untrusted_destinations(self):
         prefix = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
