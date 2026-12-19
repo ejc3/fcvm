@@ -56,9 +56,14 @@ bg_wait() {
     tail -n 40 "$2"; echo "$1 failed"; return 1
   fi
 }
+# The line of this script that runs, which names the failed step in the phase's last word: the build's log
+# stays private, and this line is public. Commands in a function keep their caller's line, and a trap
+# runs at line 1.
+PHASE_LINE=0
+trap '[ "$LINENO" = 1 ] || PHASE_LINE=$LINENO' DEBUG
 # EXIT, not ERR: an ERR trap does not fire for a failure inside a function under set -e.
 # shellcheck disable=SC2154 # rc is assigned inside the trap string
-trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc)"; touch "$S/$PHASE.failed"; }' EXIT
+trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }' EXIT
 # A phase retried after one that could not run its trap (a killed shell) stops what it left.
 bg_stop
 rm -f "$S/$PHASE.done" "$S/$PHASE.failed"

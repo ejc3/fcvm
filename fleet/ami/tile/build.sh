@@ -23,9 +23,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 S=/var/lib/fleet-ami; L=/var/log/fleet-ami; mkdir -p "$S" "$L"
 [ -f "$S/env" ] && . "$S/env"
 exec > >(tee -a "$L/$PHASE.log") 2>&1
+# The line of this script that runs, which names the failed step in the phase's last word
+# (host/build.sh has the reason).
+PHASE_LINE=0
+trap '[ "$LINENO" = 1 ] || PHASE_LINE=$LINENO' DEBUG
 # EXIT, not ERR: an ERR trap does not fire for a failure inside a function under set -e.
 # shellcheck disable=SC2154 # rc is assigned inside the trap string
-trap 'rc=$?; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc)"; touch "$S/$PHASE.failed"; }' EXIT
+trap 'rc=$?; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }' EXIT
 rm -f "$S/$PHASE.done" "$S/$PHASE.failed"
 echo "== $PHASE start $(date -u +%FT%TZ)"
 export DEBIAN_FRONTEND=noninteractive

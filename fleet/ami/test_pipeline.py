@@ -144,6 +144,7 @@ class Worker:
         self.regions = []
         self.uncertain = False
         self.fail_phase = False
+        self.fail_command = None
         self.bad_proof = None
         self.viewer_asks = []
         self.bad_renderer = False
@@ -229,6 +230,8 @@ class Worker:
             value = None
             status = "Failed" if self.fail_phase and "/build.sh" in command and \
                 (self.fail_phase is True or self.fail_phase in command) else "Success"
+            if self.fail_command and self.fail_command[0] == slot and self.fail_command[1] in command:
+                status = "Failed"
             if pipeline.GUEST in command:
                 import shlex
                 args = shlex.split(command.splitlines()[-1])
@@ -1195,12 +1198,59 @@ print("warm-log-permissions-pass")
         commands = [item["Parameters"]["commands"][0] for item in self.worker.commands]
         self.assertEqual(sum("host/build.sh build" in text for text in commands), 1)
         self.assertEqual(sum("export-diagnostics" in text for text in commands), 1)
-        row = json.loads(output.getvalue())["phaseDiagnostics"]
+        archived, failed = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(failed, {"factoryStepFailed": {"slot": "host-build", "step": "build"}})
+        row = archived["phaseDiagnostics"]
         self.assertEqual(row, {"kind": "host", "phase": "build", "sha256": "8" * 64,
             "version_id": "diagnostics-v1", "size": 123})
         self.assertNotIn("private-log-canary", output.getvalue())
         self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
         self.no_manifest()
+
+    def test_a_failure_names_its_slot_and_step_once(self):
+        for slot, command, step in (("host-build", "pip --isolated install", "install"),
+                                    ("tile-build", "--with-new-pkgs upgrade", "security-update"),
+                                    ("tile-build", "tile/build.sh prep", "prep"),
+                                    ("host-build", "pipeline_guest.py export-renderer", "export-renderer"),
+                                    ("host-build", "host/build.sh bake", "bake"),
+                                    ("host-build", "pipeline_guest.py export-store", "export-store"),
+                                    ("tile-build", "pipeline_guest.py seal", "seal"),
+                                    ("host-verify", "pipeline_guest.py verify", "verify")):
+            with self.subTest(slot=slot, step=step):
+                self.setUp()
+                self.worker.fail_command = (slot, command)
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "isolated builder command failed"):
+                    self.run_driver()
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row for row in rows if "factoryStepFailed" in row],
+                                 [{"factoryStepFailed": {"slot": slot, "step": step}}])
+
+    def test_a_build_scripts_last_word_names_the_line_that_failed(self):
+        # The factory's report (ejc3/aws dispatch.py PHASE_FAILED) reads the exit status and the line. Each
+        # script's own traps run here on each way a phase ends early.
+        ways = {"a function": 'as_user "exit 3"', "a command": "false", "an exit": '[ -d /nonexistent ] || { echo gone; exit 4; }',
+                "an assignment": 'X=$(as_user "exit 5"); echo "$X"', "a pipeline": "echo x | grep -q y | cat",
+                "a loop's return": "again", "a missing program": 'bash /nonexistent.sh "$(as_user "echo hi")"',
+                "an unset name": 'echo "$NOT_SET_ANYWHERE"', "a killed child": "bash -c 'kill -9 $$'"}
+        for script in ("host", "renders", "tile"):
+            lines = (HERE / script / "build.sh").read_text().splitlines()
+            traps = "\n".join(line for line in lines if line.startswith("trap ") or line == "PHASE_LINE=0")
+            self.assertEqual(traps.count("trap "), 2, traps)
+            for way, command in ways.items():
+                with self.subTest(script=script, way=way), tempfile.TemporaryDirectory() as state:
+                    source = "\n".join(["#!/bin/bash", "set -euo pipefail", "PHASE=build", "S=" + state, "bg_stop() { true; }",
+                        'as_user() { bash -c "$1"; }', "again() { while true; do break; done; [ 1 = 2 ] || { echo bad; return 1; }; }",
+                        traps, "false || true", 'if as_user "exit 2"; then echo unexpected; fi', "case $PHASE in", "build)",
+                        '  as_user "true"', "  " + command, "  echo unreached ;;", "esac"]) + "\n"
+                    path = Path(state) / "build.sh"
+                    path.write_text(source)
+                    ran = subprocess.run(["bash", str(path)], capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(ran.returncode, 0)
+                    self.assertNotIn("unreached", ran.stdout)
+                    want = source.splitlines().index("  " + command) + 1
+                    self.assertEqual(ran.stdout.splitlines()[-1], f"PHASE build FAILED (exit {ran.returncode}) at line {want}")
+                    self.assertTrue((Path(state) / "build.failed").exists())
 
     def test_diagnostics_failure_preserves_the_original_phase_exception(self):
         error = getattr(pipeline, "BuilderCommandFailed", RuntimeError)("the isolated builder command failed")

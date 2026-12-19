@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parents[2]
 REMOTE = "/opt/fcvm-image-source"
 GUEST = REMOTE + "/fleet/ami/pipeline_guest.py"
 GUEST_PYTHON = "/opt/fcvm-image-sdk/bin/python"
+# The steps outside a build script's phases that a failure is named by, with the phases: the factory's
+# report takes these words and no others (ejc3/aws fcvm-fleet-ami-pipeline/dispatch.py EXECUTOR_STEPS).
+GUEST_STEPS = {"export-renderer": "export-renderer", "seal": "seal", "verify": "verify", "verify-renders": "verify"}
 
 
 def viewer_summary(failures):
@@ -159,6 +162,15 @@ class Pipeline:
         # validators through the complete invocation, including its response body.
         self.call_lock = threading.Lock()
         self.cancelled = threading.Event()
+        self.steps = {}         # each slot's current step
+        self.reported = False   # one failure is reported: the first, which the others follow from
+
+    def report_failure(self, slot):
+        """Name the step a slot failed at, in fixed words, for the factory's failure report. The log
+        text stays private; the failing phase's own line is in its archived log."""
+        if not self.reported:
+            self.reported = True
+            print(json.dumps({"factoryStepFailed": {"slot": slot, "step": self.steps.get(slot, "launch")}}), flush=True)
 
     def remaining(self, *, cleanup=False):
         require(cleanup or not self.cancelled.is_set(), "a parallel build or validation failed")
@@ -237,9 +249,12 @@ class Pipeline:
         return json.loads(output) if json_result else None
 
     def guest(self, slot, action, *arguments):
+        if action in GUEST_STEPS:
+            self.steps[slot] = GUEST_STEPS[action]
         return self.shell(slot, shlex.join([GUEST_PYTHON, GUEST, action, *arguments]), json_result=True)
 
     def install(self, slot):
+        self.steps[slot] = "install"
         key = self.prefix + "source.tar"
         url = self.worker.client("s3", self.config["asset_region"]).generate_presigned_url("get_object",
             Params={"Bucket": self.config["bucket"], "Key": key}, ExpiresIn=min(3600, self.remaining()))
@@ -289,6 +304,7 @@ class Pipeline:
             + lines + "FLEET_BUILD_ENV\n")
 
     def launch(self, slot):
+        self.steps[slot] = "launch"
         value = self.call("launch", slot)
         instance = value.get("instance_id", "")
         require(re.fullmatch(r"i-[0-9a-f]{17}", instance), "broker returned an invalid instance")
@@ -311,6 +327,7 @@ class Pipeline:
         return len(values) == 1 and values[0].get("PingStatus") == "Online"
 
     def phase(self, slot, kind, phase):
+        self.steps[slot] = phase
         path = f"{REMOTE}/fleet/ami/{kind}/build.sh"
         # Raw logs stay private. Archive a bounded tail before cleanup deletes the root.
         try:
@@ -332,6 +349,7 @@ class Pipeline:
     def security_update(self, slot):
         # Only disposable factory instances. Upgrade before the NVIDIA module is
         # built, then boot the installed kernel before either image recipe runs.
+        self.steps[slot] = "security-update"
         self.shell(slot, "\n".join([
             "export DEBIAN_FRONTEND=noninteractive",
             "systemctl stop apt-daily.timer apt-daily-upgrade.timer",
@@ -341,6 +359,7 @@ class Pipeline:
         self.reboot(slot)
 
     def reboot(self, slot, *, stop_start=False):
+        self.steps[slot] = "reboot"
         old = self.guest(slot, "boot")["boot_id"]
         if stop_start:
             self.call("stop", slot)
@@ -388,6 +407,7 @@ class Pipeline:
         return "factory/" + self.input_sha + ("/renders/store/" if kind == "renders" else "/store/")
 
     def export_store(self, slot, kind):
+        self.steps[slot] = "export-store"
         exported = self.guest(slot, "export-store", self.config["bucket"], self.builder_prefixes[slot], self.config["asset_region"])
         expected = {f"part-{index:02d}.tar.zst" for index in range(16)} | {"dirs.tar.zst", "parts", "sha256.json"}
         require(set(exported.get("objects", {})) == expected, "factory store export is incomplete")
@@ -459,11 +479,16 @@ class Pipeline:
         return result
 
     def run_renders(self):
-        record, image = self.build_renders()
+        try:
+            record, image = self.build_renders()
+        except BaseException:
+            self.report_failure("renders-build")
+            raise
         self.cleanup()
         try:
             validation = self.verify_renders(record)
         except BaseException:
+            self.report_failure("renders-verify")
             self.cancelled.set()
             self.cleanup()
             raise
@@ -491,16 +516,17 @@ class Pipeline:
         renderer_ready = concurrent.futures.Future()
         first = []   # the first failure; the other side then fails on the cancellation it caused
         lock = threading.Lock()
-        def failed(error):
+        def failed(error, slot):
             with lock:
                 if not first:
                     first.append(error)
+                    self.report_failure(slot)
             self.cancelled.set()
         def host():
             try:
                 return self.build_host(renderer_ready)
             except BaseException as error:
-                failed(error)
+                failed(error, "host-build")
                 if not renderer_ready.done():
                     renderer_ready.set_exception(error)
                 raise
@@ -511,7 +537,7 @@ class Pipeline:
                 renderer = renderer_ready.result(timeout=self.remaining())
                 return self.build_tile_finish(renderer)
             except BaseException as error:
-                failed(error)
+                failed(error, "tile-build")
                 raise
         # Daemon threads, not an executor: a side stalled in a call past the deadline must not
         # hold run() from its cleanup, at its end or at the interpreter's exit.
@@ -718,6 +744,8 @@ class Pipeline:
                 try:
                     return self.verify(kind, renderer)
                 except BaseException:
+                    if not self.cancelled.is_set():
+                        self.report_failure(kind + "-verify")
                     self.cancelled.set()
                     raise
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
