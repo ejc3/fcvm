@@ -1149,9 +1149,14 @@ print("warm-log-permissions-pass")
                         raise RuntimeError("the second validator never reached the broker boundary")
                 owner = self
                 class Payload:
+                    # A stream: the body once, then the end.
+                    body = b'{"ok":true}'
                     def read(self, limit):
+                        if not self.body:
+                            return b""
+                        body, self.body = self.body, b""
                         owner.active.release()
-                        return b'{"ok":true}'
+                        return body
                 return {"Payload": Payload()}
 
         broker = Broker()
@@ -1333,6 +1338,40 @@ print("warm-log-permissions-pass")
         self.driver.broker = SimpleNamespace(invoke=invoke)
         self.assertEqual(self.driver.call("status"), {"ok": True})
         self.assertEqual(len(calls), 2)
+
+    def test_a_status_body_cut_short_is_asked_again(self):
+        # A body cut short after some bytes: botocore's StreamingBody returns the bytes it has and
+        # raises IncompleteReadError only on the read that finds the end.
+        IncompleteRead = botocore_error("IncompleteReadError", response=None)
+        class ShortBody:
+            def __init__(self):
+                self.parts = [b'{"ok":tr']
+            def read(self, amount=None):
+                if self.parts:
+                    return self.parts.pop()
+                raise IncompleteRead("Expected 100 bytes, got 8")
+        calls = []
+        def invoke(**arguments):
+            calls.append(arguments)
+            return {"Payload": ShortBody() if len(calls) == 1 else io.BytesIO(b'{"ok":true}')}
+        self.driver.broker = SimpleNamespace(invoke=invoke)
+        self.assertEqual(self.driver.call("status"), {"ok": True})
+        self.assertEqual(len(calls), 2)
+
+    def test_a_slow_first_failure_after_the_build_deadline_is_not_asked_again(self):
+        # The window is min(first failure + 60 s, the build deadline): a read that times out past
+        # the deadline is raised, not retried.
+        ReadTimeout = botocore_error("ReadTimeoutError", BotocoreHTTPClientError)
+        calls = []
+        def invoke(**arguments):
+            calls.append(arguments)
+            self.now += 60
+            raise ReadTimeout("Read timeout on endpoint URL")
+        self.driver.broker = SimpleNamespace(invoke=invoke)
+        self.driver.deadline = self.now + 30
+        with self.assertRaises(ReadTimeout):
+            self.driver.call("status")
+        self.assertEqual(len(calls), 1)
 
     def test_a_status_reply_without_a_payload_is_invoked_once(self):
         # KeyError is an answer (a malformed reply), not a lost connection.
