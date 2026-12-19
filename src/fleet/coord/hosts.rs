@@ -77,6 +77,18 @@
 //! `CONSOLE_LINES` lines are logged at warn, each cut to `CONSOLE_LINE_CHARS` characters, as
 //! GPU hosts ship no logs; a read that fails or gets no answer within `REQUEST_TIMEOUT` is
 //! logged and the host is terminated anyway.
+//!
+//! With `console_probe`, the console of a running host not heard from is also read every
+//! `console_probe` before its deadline, each read on a task of its own. A host whose console
+//! shows cloud-init finding no network interface ([`NO_NIC`]) never runs its user data, so
+//! its agent can never say hello (#2766): it is terminated when a read shows it, and the
+//! shortfall replaces it on the next pass. At most `awake_hosts` hosts go this way in one
+//! wake; a later one waits for its deadline as every host did before. A host whose console
+//! does not show it keeps the whole deadline. When a host is given up on, the console lines
+//! that name its network device (the cloud-init line, `ena`, PCI network device and `pciehp`
+//! lines) are logged before its last lines, from the deadline's read and from its first read
+//! before the deadline, which still holds the early boot that later retries push out of the
+//! 64 KB of console EC2 keeps.
 
 use super::aws::{set_items, signed, xml_tag, CredentialChain};
 use super::sigv4::uri_encode;
@@ -273,6 +285,12 @@ pub struct HostConfig {
     /// How long a host may run, from this process first listing it running, before its
     /// agent says hello; past it the host is terminated and replaced. `None`: no deadline.
     pub agent_deadline: Option<Duration>,
+    /// How often the console of a running host whose agent has not said hello is read
+    /// before its agent deadline. A host whose console shows cloud-init finding no network
+    /// interface ([`NO_NIC`]) never gets its user data, so it is replaced then rather than at
+    /// the deadline, once per awake host in a wake (#2766). `None`: the console is read only
+    /// at the deadline.
+    pub console_probe: Option<Duration>,
     /// The listing failures of the agent hello checks of this group's hosts.
     pub hello_failures: HelloListingFailures,
 }
@@ -316,6 +334,56 @@ struct Unheard {
     /// Its console was read before its terminate: not read again for a retried terminate.
     /// Cleared when the host is deferred, so its console is read again when it is due.
     console_read: bool,
+    /// When its console is next read before its deadline (`console_probe`).
+    next_probe: Instant,
+    /// A console read before its deadline is in flight.
+    probing: bool,
+    /// A console read showed [`NO_NIC`].
+    no_nic: bool,
+    /// Logged that it is kept until its deadline as the wake's early replacements are spent.
+    kept_logged: bool,
+    /// An early terminate of it was sent, so it holds one of the wake's early replacements
+    /// whatever the answer was: a retry is not charged again.
+    charged: bool,
+    /// The device lines ([`names_the_nic`]) of its first console read before its deadline,
+    /// with how long after its clock started that read was asked: logged when it is given up
+    /// on, as by then cloud-init's retries can have pushed them out of the console.
+    first_read: Option<(Duration, Vec<String>)>,
+}
+
+impl Unheard {
+    fn new(region: String, since: Instant, probe: Option<Duration>) -> Self {
+        Unheard {
+            region,
+            since,
+            terminated: false,
+            console_read: false,
+            next_probe: since + probe.unwrap_or_default(),
+            probing: false,
+            no_nic: false,
+            kept_logged: false,
+            charged: false,
+            first_read: None,
+        }
+    }
+}
+
+/// A host past its agent deadline, or one whose console showed [`NO_NIC`] before it.
+#[derive(Debug, Clone, PartialEq)]
+struct Late {
+    id: String,
+    /// How long it has run unheard.
+    waited: Duration,
+    /// Chosen before it was due because its console showed [`NO_NIC`]. Whether its
+    /// terminate is early, and so charged to the wake, is decided when it is sent.
+    no_nic: bool,
+}
+
+/// A console read made before a host's deadline: `None` when it failed or got no answer.
+struct ConsoleRead {
+    id: String,
+    asked: Instant,
+    text: Option<String>,
 }
 
 /// How long the AWS driver waits for each EC2 request, and for a console read.
@@ -335,6 +403,11 @@ const CONSOLE_LINES: usize = 40;
 /// How many characters of one console line are logged.
 const CONSOLE_LINE_CHARS: usize = 1000;
 
+/// What cloud-init's EC2 datasource logs when it starts with no network interface: it then
+/// falls back to no datasource, so the host's user data never runs and its agent is never
+/// configured (#2766, and #2174 for the same fallback after a late driver).
+pub const NO_NIC: &str = "The instance must have at least one eligible NIC";
+
 /// When a host is late: `deadline` after its clock started, or [`HELLO_RETRY`] after its
 /// region's latest failed listing since then (`failed`) if that is later, but no more than
 /// `HELLO_RETRY` past the deadline.
@@ -349,7 +422,9 @@ fn due(u: &Unheard, failed: Option<Instant>, deadline: Duration) -> Instant {
 /// The running hosts of `hosts` that are [`due`] at `now`, each with how long it has run
 /// unheard: not draining, never heard from, not already terminated for it, and not in `ids`
 /// (terminated by this pass for another reason). `failed` holds each region's latest failed
-/// listing.
+/// listing. A host not due whose console showed [`NO_NIC`] is late too while `no_nic_left`
+/// (the wake's early replacements left) allows, and takes one of them, or when an early
+/// terminate of it was already sent (`charged`).
 #[allow(clippy::too_many_arguments)]
 fn late_agents(
     hosts: &[Host],
@@ -360,7 +435,8 @@ fn late_agents(
     ids: &[String],
     deadline: Duration,
     now: Instant,
-) -> Vec<(String, Duration)> {
+    no_nic_left: &mut u32,
+) -> Vec<Late> {
     hosts
         .iter()
         .filter(|h| {
@@ -371,8 +447,21 @@ fn late_agents(
         })
         .filter_map(|h| {
             let u = unheard.get(&h.id).filter(|u| !u.terminated)?;
-            (now >= due(u, failed.get(&u.region).copied(), deadline))
-                .then(|| (h.id.clone(), now.saturating_duration_since(u.since)))
+            let no_nic = if now >= due(u, failed.get(&u.region).copied(), deadline) {
+                false
+            } else if u.no_nic && (u.charged || *no_nic_left > 0) {
+                if !u.charged {
+                    *no_nic_left -= 1;
+                }
+                true
+            } else {
+                return None;
+            };
+            Some(Late {
+                id: h.id.clone(),
+                waited: now.saturating_duration_since(u.since),
+                no_nic,
+            })
         })
         .collect()
 }
@@ -409,6 +498,10 @@ struct Watch {
     /// pass, including the polls between attempts, until an attempt is refused for something
     /// else or the listed regions hold the awake hosts.
     quota: Option<String>,
+    /// Hosts terminated before their agent deadline because their console showed
+    /// [`NO_NIC`]: at most `awake_hosts` in a wake, so a fault that every host shows costs
+    /// the deadline per host again rather than a launch every console read.
+    no_nic_replaced: u32,
 }
 
 /// The hosts of `listed` plus the instances `recent` launched in `region` that this list
@@ -615,6 +708,10 @@ pub async fn run(
     let mut failed: HashMap<String, Instant> = HashMap::new();
     let hello_failures = cfg.hello_failures.clone();
     let hello_memory = cfg.agent_deadline.unwrap_or(LIST_GRACE);
+    // The answers of console reads made before a host's deadline (`console_probe`), each
+    // read on a task of its own so that one that hangs holds up no pass.
+    let (read_tx, mut read_rx) = tokio::sync::mpsc::unbounded_channel::<ConsoleRead>();
+    let noun = cfg.class.noun();
     loop {
         let state = power.borrow_and_update().clone();
         while let Ok(id) = draining.try_recv() {
@@ -622,6 +719,9 @@ pub async fn run(
         }
         while let Ok(id) = hellos.try_recv() {
             heard.insert(id, Instant::now());
+        }
+        while let Ok(read) = read_rx.try_recv() {
+            take_read(&mut unheard, &heard, read, noun);
         }
         hello_failures.drain_into(&mut failed);
         let want = if state == "asleep" {
@@ -631,11 +731,19 @@ pub async fn run(
         };
         let changed = last_want != Some(want);
         if changed {
+            // A process that starts while the fleet is awake cannot know how many early
+            // replacements the wake has spent, so it allows none until the next wake.
+            let started_awake = last_want.is_none() && want > 0;
+            if started_awake && cfg.console_probe.is_some() {
+                tracing::info!(class = cfg.class.noun(),
+                    "the fleet was awake when this process started: no host is replaced before its hello deadline until the next wake");
+            }
             watch = Watch {
                 coming_up: want > 0,
                 since: (want > 0).then_some(unix_ms()),
                 next_launch: None,
                 quota: None,
+                no_nic_replaced: if started_awake { cfg.awake_hosts } else { 0 },
             };
             last_want = Some(want);
             tracing::info!(power = %state, hosts = want, regions = ?cfg.regions, class = cfg.class.noun(), "hosts set for the power state");
@@ -757,7 +865,8 @@ pub async fn run(
         let mut report = Vec::new();
         let mut busy = false;
         // Each region's hosts past their agent deadline, terminated after the region loop.
-        let mut late_by_region: Vec<(String, Vec<(String, Duration)>)> = Vec::new();
+        let mut late_by_region: Vec<(String, Vec<Late>)> = Vec::new();
+        let mut no_nic_left = cfg.awake_hosts.saturating_sub(watch.no_nic_replaced);
         for (i, region) in cfg.regions.iter().enumerate() {
             let Some(hosts) = &listed[i] else {
                 busy = true;
@@ -798,11 +907,8 @@ pub async fn run(
                 u.region != *region || hosts.iter().any(|h| h.id == *id && h.state == "running")
             });
             for h in hosts.iter().filter(|h| clocks && h.state == "running") {
-                unheard.entry(h.id.clone()).or_insert_with(|| Unheard {
-                    region: region.clone(),
-                    since: listed_at[i],
-                    terminated: false,
-                    console_read: false,
+                unheard.entry(h.id.clone()).or_insert_with(|| {
+                    Unheard::new(region.clone(), listed_at[i], cfg.console_probe)
                 });
             }
             // Stopped or stopping hosts serve nothing: terminate them, as everything when
@@ -849,6 +955,9 @@ pub async fn run(
                     heard.insert(id, Instant::now());
                 }
                 hello_failures.drain_into(&mut failed);
+                while let Ok(read) = read_rx.try_recv() {
+                    take_read(&mut unheard, &heard, read, noun);
+                }
                 let late = late_agents(
                     hosts,
                     &unheard,
@@ -858,7 +967,24 @@ pub async fn run(
                     &ids,
                     deadline,
                     Instant::now(),
+                    &mut no_nic_left,
                 );
+                // A host whose console showed no NIC after the wake's early replacements
+                // were spent waits for its deadline, as every host did before.
+                for (id, u) in unheard.iter_mut().filter(|(id, u)| {
+                    u.region == *region
+                        && u.no_nic
+                        && !u.terminated
+                        && !u.kept_logged
+                        && !heard.contains_key(*id)
+                        && !drained.contains(*id)
+                        && !ids.contains(*id)
+                        && !late.iter().any(|l| l.id == **id)
+                }) {
+                    tracing::warn!(%region, instance = %id, replaced = watch.no_nic_replaced,
+                        "the console of a {noun} shows it booted with no network interface, and the early replacements of this wake are spent; keeping it until its hello deadline");
+                    u.kept_logged = true;
+                }
                 if !late.is_empty() {
                     busy = true;
                     late_by_region.push((region.clone(), late));
@@ -1020,12 +1146,13 @@ pub async fn run(
             }
         }
         if let Some(deadline) = cfg.agent_deadline {
-            terminate_late(
+            watch.no_nic_replaced += terminate_late(
                 &cfg,
                 late_by_region,
                 &mut unheard,
                 &mut heard,
                 &mut hellos,
+                &mut read_rx,
                 &mut failed,
                 &hello_failures,
                 deadline,
@@ -1037,6 +1164,9 @@ pub async fn run(
                 cached.retain(|id| !gone(id));
             }
             recent.retain(|id, _| !gone(id));
+            if let (true, true, Some(every)) = (want > 0, clocks, cfg.console_probe) {
+                start_reads(&cfg, every, &mut unheard, &heard, &drained, &read_tx);
+            }
         }
         let ended = Instant::now();
         for (region, hosts) in cfg.regions.iter().zip(&listed) {
@@ -1100,6 +1230,24 @@ pub async fn run(
             if let Some(t) = next {
                 wait = wait.min(t.saturating_duration_since(Instant::now()));
             }
+            // So does the next console read before a deadline.
+            let next = unheard
+                .iter()
+                .filter(|(id, u)| {
+                    cfg.console_probe.is_some()
+                        && clocks
+                        && !u.terminated
+                        && !u.no_nic
+                        && !u.probing
+                        && !heard.contains_key(*id)
+                        && !drained.contains(*id)
+                })
+                .map(|(_, u)| u.next_probe)
+                .filter(|t| *t > now)
+                .min();
+            if let Some(t) = next {
+                wait = wait.min(t.saturating_duration_since(Instant::now()));
+            }
         }
         // A hello only spares a host, so it is recorded without starting a pass.
         let until = Instant::now() + wait;
@@ -1115,10 +1263,97 @@ pub async fn run(
                     None => return,
                 },
                 _ = hello_failures.wake.notified() => hello_failures.drain_into(&mut failed),
+                // A console that shows no NIC starts a pass, which replaces the host.
+                Some(read) = read_rx.recv() => {
+                    if take_read(&mut unheard, &heard, read, noun) { break }
+                },
                 _ = tokio::time::sleep_until(until) => break,
             }
         }
     }
+}
+
+/// Read the console of every host of `unheard` whose read before its deadline is due (one
+/// task each, bounded by [`REQUEST_TIMEOUT`], answering on `tx`), and set its next read
+/// `every` later: not terminated, not heard from, not draining, not already showing
+/// [`NO_NIC`], and with no read in flight.
+fn start_reads(
+    cfg: &HostConfig,
+    every: Duration,
+    unheard: &mut HashMap<String, Unheard>,
+    heard: &HashMap<String, Instant>,
+    drained: &BTreeSet<String>,
+    tx: &tokio::sync::mpsc::UnboundedSender<ConsoleRead>,
+) {
+    let now = Instant::now();
+    for (id, u) in unheard.iter_mut().filter(|(id, u)| {
+        !u.terminated
+            && !u.no_nic
+            && !u.probing
+            && now >= u.next_probe
+            && !heard.contains_key(*id)
+            && !drained.contains(*id)
+    }) {
+        u.probing = true;
+        u.next_probe = now + every;
+        let (driver, tx, region, id) =
+            (cfg.driver.clone(), tx.clone(), u.region.clone(), id.clone());
+        tokio::spawn(async move {
+            let text = match tokio::time::timeout(REQUEST_TIMEOUT, driver.console(&region, &id))
+                .await
+            {
+                Ok(Ok(text)) => Some(text),
+                Ok(Err(e)) => {
+                    tracing::debug!(%region, instance = %id, error = %format!("{e:#}"),
+                        "reading the console of a host not heard from yet failed");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(%region, instance = %id, timeout_s = REQUEST_TIMEOUT.as_secs(),
+                        "reading the console of a host not heard from yet got no answer");
+                    None
+                }
+            };
+            let _ = tx.send(ConsoleRead {
+                id,
+                asked: now,
+                text,
+            });
+        });
+    }
+}
+
+/// Take in a console read made before a host's deadline: keep the device lines of its first
+/// answer, and mark the host when the console shows [`NO_NIC`]. True when it newly shows it
+/// for a host still waited on (not terminated, not heard from).
+fn take_read(
+    unheard: &mut HashMap<String, Unheard>,
+    heard: &HashMap<String, Instant>,
+    read: ConsoleRead,
+    noun: &str,
+) -> bool {
+    let Some(u) = unheard.get_mut(&read.id) else {
+        return false;
+    };
+    u.probing = false;
+    let Some(text) = read.text else {
+        return false;
+    };
+    if u.first_read.is_none() && !text.is_empty() {
+        let lines = device_lines(&text)
+            .into_iter()
+            .map(|l| cut_line(l).0.to_string())
+            .collect();
+        u.first_read = Some((read.asked.saturating_duration_since(u.since), lines));
+    }
+    if u.no_nic || u.terminated || heard.contains_key(&read.id) || !text.contains(NO_NIC) {
+        return false;
+    }
+    u.no_nic = true;
+    tracing::warn!(region = %u.region, instance = %read.id,
+        waited_s = read.asked.saturating_duration_since(u.since).as_secs(), cause = NO_NIC,
+        "the console of a {noun} whose agent has not said hello shows it booted with no network interface");
+    true
 }
 
 /// Record a failed listing of `region` at `at`, keeping the latest.
@@ -1135,30 +1370,51 @@ fn note_failure(failed: &mut HashMap<String, Instant>, region: String, at: Insta
 /// arrived meanwhile are taken in: a host heard from is kept, and so is one whose region's
 /// listing failed so that it is no longer [`due`]. What remains is the window of a request's
 /// own setup (credentials, signing, the round trip), and a hello lost in it costs one
-/// replacement boot, for a host silent for the whole deadline.
+/// replacement boot, for a host silent for the whole deadline. A host whose console showed
+/// [`NO_NIC`] is not deferred for a failed listing, as its agent cannot dial at all. Its
+/// terminate is early only if it is sent before the host is due; each host terminated early
+/// is charged to the wake once, before the request, and stays charged whatever the answer,
+/// as a request whose answer is lost may have taken effect. Returns how many it charged.
+/// The device lines of each host's first console read before its deadline are logged after
+/// the deadline's reads, and after the reads that answered meanwhile are taken in.
 #[allow(clippy::too_many_arguments)]
 async fn terminate_late(
     cfg: &HostConfig,
-    late: Vec<(String, Vec<(String, Duration)>)>,
+    late: Vec<(String, Vec<Late>)>,
     unheard: &mut HashMap<String, Unheard>,
     heard: &mut HashMap<String, Instant>,
     hellos: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    reads: &mut tokio::sync::mpsc::UnboundedReceiver<ConsoleRead>,
     failed: &mut HashMap<String, Instant>,
     hello_failures: &HelloListingFailures,
     deadline: Duration,
     errors: &mut Vec<String>,
-) {
+) -> u32 {
+    let mut early = 0;
     if late.is_empty() {
-        return;
+        return early;
     }
     let noun = cfg.class.noun();
     let unread: Vec<(String, String)> = late
         .iter()
-        .flat_map(|(region, hosts)| hosts.iter().map(move |(id, _)| (region, id)))
+        .flat_map(|(region, hosts)| hosts.iter().map(move |l| (region, &l.id)))
         .filter(|(_, id)| unheard.get(*id).is_some_and(|u| !u.console_read))
         .map(|(region, id)| (region.clone(), id.clone()))
         .collect();
     log_consoles(&*cfg.driver, &unread, noun).await;
+    // A first read before the deadline can answer while the deadline's reads run.
+    while let Ok(read) = reads.try_recv() {
+        take_read(unheard, heard, read, noun);
+    }
+    for (region, id) in &unread {
+        if let Some((after, lines)) = unheard.get(id).and_then(|u| u.first_read.as_ref()) {
+            for line in lines {
+                tracing::warn!(%region, instance = %id, read_after_s = after.as_secs(),
+                    console = ?line,
+                    "a line of an earlier console read names the network device of a {noun} whose agent never said hello");
+            }
+        }
+    }
     for (_, id) in &unread {
         if let Some(u) = unheard.get_mut(id) {
             u.console_read = true;
@@ -1171,12 +1427,13 @@ async fn terminate_late(
         hello_failures.drain_into(failed);
         let now = Instant::now();
         let failed_at = failed.get(&region).copied();
-        let (hosts, deferred): (Vec<_>, Vec<_>) = hosts.into_iter().partition(|(id, _)| {
-            unheard
-                .get(id)
-                .is_none_or(|u| now >= due(u, failed_at, deadline))
+        let (hosts, deferred): (Vec<_>, Vec<_>) = hosts.into_iter().partition(|l| {
+            l.no_nic
+                || unheard
+                    .get(&l.id)
+                    .is_none_or(|u| now >= due(u, failed_at, deadline))
         });
-        for (id, _) in &deferred {
+        for Late { id, .. } in &deferred {
             // Its console is read again when it is terminated, so the log holds what it
             // printed during the redial it was kept for.
             if let Some(u) = unheard.get_mut(id) {
@@ -1185,23 +1442,43 @@ async fn terminate_late(
             tracing::info!(%region, instance = %id,
                 "a listing of its region failed while a {noun}'s deadline terminate was prepared; keeping it until its agent can dial again");
         }
-        let (hosts, spared): (Vec<_>, Vec<_>) = hosts
-            .into_iter()
-            .partition(|(id, _)| !heard.contains_key(id));
-        for (id, _) in &spared {
+        let (hosts, spared): (Vec<_>, Vec<_>) =
+            hosts.into_iter().partition(|l| !heard.contains_key(&l.id));
+        for Late { id, .. } in &spared {
             tracing::info!(%region, instance = %id,
                 "the agent of a {noun} said hello just before its deadline terminate; keeping it");
         }
         if hosts.is_empty() {
             continue;
         }
-        let ids: Vec<String> = hosts.iter().map(|(id, _)| id.clone()).collect();
+        let ids: Vec<String> = hosts.iter().map(|l| l.id.clone()).collect();
+        // Early is decided now, against the deadline: a host chosen early whose deadline
+        // passed while its console was read goes as a deadline terminate.
+        let mut sent_early: Vec<&str> = Vec::new();
+        for l in hosts.iter().filter(|l| l.no_nic) {
+            let Some(u) = unheard.get_mut(&l.id) else {
+                continue;
+            };
+            if u.charged || now < due(u, failed_at, deadline) {
+                sent_early.push(&l.id);
+                if !u.charged {
+                    u.charged = true;
+                    early += 1;
+                }
+            }
+        }
         match cfg.driver.terminate(&region, &ids).await {
             Ok(()) => {
-                for (id, waited) in &hosts {
-                    tracing::warn!(%region, instance = %id, waited_s = waited.as_secs(),
-                        deadline_s = deadline.as_secs(),
-                        "terminating a {noun} whose agent never said hello");
+                for Late { id, waited, .. } in &hosts {
+                    if sent_early.contains(&id.as_str()) {
+                        tracing::warn!(%region, instance = %id, waited_s = waited.as_secs(),
+                            deadline_s = deadline.as_secs(), cause = NO_NIC,
+                            "terminating a {noun} whose agent never said hello before its deadline: its console shows it booted with no network interface");
+                    } else {
+                        tracing::warn!(%region, instance = %id, waited_s = waited.as_secs(),
+                            deadline_s = deadline.as_secs(),
+                            "terminating a {noun} whose agent never said hello");
+                    }
                     if let Some(u) = unheard.get_mut(id) {
                         u.terminated = true;
                     }
@@ -1214,13 +1491,17 @@ async fn terminate_late(
             }
         }
     }
+    early
 }
 
 /// Read the console of each (region, instance) of `hosts` (one call each, all at the same
 /// time, each bounded by [`REQUEST_TIMEOUT`]) and log its last [`CONSOLE_LINES`] lines at
 /// warn, one event per line naming the instance, so each survives a log pipeline that splits
 /// on newlines; a line longer than [`CONSOLE_LINE_CHARS`] characters is cut there and says
-/// so. A read that fails or gets no answer is logged once; the caller terminates regardless.
+/// so. Before them, the first [`CONSOLE_LINES`] lines anywhere in the console that name the
+/// network device ([`names_the_nic`]) are logged the same way, or that none does: when a
+/// host booted with no NIC its last lines are all cloud-init's retries. A read that fails or
+/// gets no answer is logged once; the caller terminates regardless.
 async fn log_consoles(driver: &dyn HostDriver, hosts: &[(String, String)], noun: &str) {
     let reads = hosts.iter().map(|(region, id)| async move {
         (
@@ -1243,6 +1524,20 @@ async fn log_consoles(driver: &dyn HostDriver, hosts: &[(String, String)], noun:
                 continue;
             }
         };
+        let devices = device_lines(&text);
+        if devices.is_empty() && !text.is_empty() {
+            tracing::warn!(%region, instance = %id,
+                "the console of a {noun} whose agent never said hello names no network device (no eligible NIC, ena, PCI network device or pciehp line)");
+        }
+        for line in devices {
+            match cut_line(line) {
+                (line, None) => tracing::warn!(%region, instance = %id, console = ?line,
+                    "a console line names the network device of a {noun} whose agent never said hello"),
+                (line, Some(chars)) => tracing::warn!(%region, instance = %id, console = ?line,
+                    truncated_from_chars = chars,
+                    "a console line names the network device of a {noun} whose agent never said hello"),
+            }
+        }
         let lines = last_lines(&text, CONSOLE_LINES);
         if lines.is_empty() {
             tracing::warn!(%region, instance = %id, "the console of a {noun} whose agent never said hello is empty");
@@ -1258,6 +1553,44 @@ async fn log_consoles(driver: &dyn HostDriver, hosts: &[(String, String)], noun:
             }
         }
     }
+}
+
+/// `line` cut to [`CONSOLE_LINE_CHARS`] characters on a character boundary, with its length
+/// in characters when it was cut.
+fn cut_line(line: &str) -> (&str, Option<usize>) {
+    match line.char_indices().nth(CONSOLE_LINE_CHARS) {
+        None => (line, None),
+        Some((cut, _)) => (&line[..cut], Some(line.chars().count())),
+    }
+}
+
+/// Whether a console line says whether the host's network device came up: cloud-init's
+/// [`NO_NIC`], the ENA driver (an `ena` line, "Elastic Network Adapter"), the PCI
+/// enumeration of an Amazon network device (`1d0f:ec20`, `1d0f:ec21`, `1d0f:0ec2`,
+/// `1d0f:1ec2`) or of any Ethernet controller (class `0x0200`), and PCIe hotplug (`pciehp`).
+fn names_the_nic(line: &str) -> bool {
+    const MARKS: [&str; 8] = [
+        NO_NIC,
+        "Elastic Network Adapter",
+        "pciehp",
+        "1d0f:ec20",
+        "1d0f:ec21",
+        "1d0f:0ec2",
+        "1d0f:1ec2",
+        "class 0x0200",
+    ];
+    MARKS.iter().any(|m| line.contains(m))
+        || line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w == "ena")
+}
+
+/// The first [`CONSOLE_LINES`] lines of `text` that [`names_the_nic`], oldest first.
+fn device_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| names_the_nic(l))
+        .take(CONSOLE_LINES)
+        .collect()
 }
 
 /// The last `n` lines of `text`, oldest first.
@@ -2473,7 +2806,8 @@ impl HostDriver for AwsHosts {
 /// availability zones: a launch places each instance in the first of the zones it may use
 /// (the request's, or every zone of the region) that `zone_capacity` (region, zone, market;
 /// unlimited when absent) still has room in, and records ` in <zones>` when it named zones.
-/// A console read records `console <region> <id>` and answers `console_text`, waiting
+/// A console read records `console <region> <id>` and answers the host's `console_of`, or
+/// `console_text` when it has none, waiting
 /// `console_delay` first and failing with `fail_console` when set.
 #[derive(Default)]
 pub struct FakeHosts {
@@ -2496,6 +2830,9 @@ pub struct FakeHosts {
     pub fail_launch: Mutex<Option<String>>,
     /// That many next terminates fail and change nothing.
     pub fail_terminate: Mutex<u32>,
+    /// That many next terminates take effect and then fail, as a request whose answer is
+    /// lost.
+    pub lost_terminate: Mutex<u32>,
     /// Every terminate waits for this lock after recording its call: a test that holds it
     /// keeps the launcher inside a terminate request.
     pub hold_terminates: Arc<tokio::sync::Mutex<()>>,
@@ -2504,6 +2841,8 @@ pub struct FakeHosts {
     /// Per region (n, count): every nth list of the region fails, counted from when set.
     pub fail_every: Mutex<HashMap<String, (u32, u32)>>,
     pub console_text: Mutex<String>,
+    /// A host's own console, answered instead of `console_text` for that host.
+    pub console_of: Mutex<HashMap<String, String>>,
     pub fail_console: Mutex<Option<String>>,
     pub console_delay: Mutex<Option<Duration>>,
     stuck_tokens: Mutex<std::collections::HashSet<String>>,
@@ -2775,6 +3114,11 @@ impl HostDriver for FakeHosts {
                 h.state = "shutting-down".into();
             }
         }
+        let mut lost = self.lost_terminate.lock().unwrap();
+        if *lost > 0 {
+            *lost -= 1;
+            bail!("injected: the terminate's answer was lost");
+        }
         Ok(())
     }
 
@@ -2789,6 +3133,9 @@ impl HostDriver for FakeHosts {
         }
         if let Some(why) = self.fail_console.lock().unwrap().clone() {
             bail!("{why}");
+        }
+        if let Some(text) = self.console_of.lock().unwrap().get(id) {
+            return Ok(text.clone());
         }
         Ok(self.console_text.lock().unwrap().clone())
     }
@@ -2926,6 +3273,7 @@ mod tests {
             capacity_retry: Duration::from_millis(50),
             lost_launch_ttl: Duration::from_secs(120),
             agent_deadline: None,
+            console_probe: None,
             hello_failures: Default::default(),
         };
         let (mut on_demand, mut recent, mut tokens, mut errors, mut quota) =
@@ -3039,6 +3387,7 @@ mod tests {
             capacity_retry: Duration::from_millis(50),
             lost_launch_ttl: Duration::from_secs(120),
             agent_deadline: None,
+            console_probe: None,
             hello_failures: Default::default(),
         };
         let (mut on_demand, mut recent, mut tokens, mut errors, mut quota) =
@@ -3591,6 +3940,7 @@ mod tests {
                 capacity_retry: Duration::from_secs(10),
                 lost_launch_ttl: Duration::from_secs(120),
                 agent_deadline: Some(DEADLINE),
+                console_probe: None,
                 hello_failures: Default::default(),
             };
             let mut cfg = cfg;
@@ -4481,5 +4831,306 @@ mod tests {
             .filter(|c| **c == format!("console r {a}"))
             .count();
         assert_eq!(reads, 1, "the console is read once: {calls:?}");
+    }
+
+    /// A group whose launches come up running at once, reading the console of an unheard
+    /// host every 30 s as the GPU hosts do, started asleep and woken 1 ms later: a wake this
+    /// process saw begin.
+    async fn probing() -> DeadlineRun {
+        probing_with(|_| {}).await
+    }
+
+    /// [`probing`] with its config changed by `edit`.
+    async fn probing_with(edit: impl FnOnce(&mut HostConfig)) -> DeadlineRun {
+        let fake = Arc::new(FakeHosts::default());
+        *fake.launch_state.lock().unwrap() = Some("running".into());
+        let r = DeadlineRun::start_cfg(fake, "asleep", &["r"], true, |c| {
+            c.console_probe = Some(Duration::from_secs(30));
+            edit(c)
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        r._power.send("awake".into()).unwrap();
+        r
+    }
+
+    /// A console as the hosts of #2766 printed it: the boot, cloud-init finding no network
+    /// interface, then `retries` failed metadata requests.
+    fn no_nic_console(retries: usize) -> String {
+        let mut text = String::from(
+            "[    3.300000] pciehp 0000:00:1f.0:pcie004: Slot #31 AttnBtn- PwrCtrl+ MRL- AttnInd-\r\n\
+             [    3.310000] pci 0000:00:05.0: [1d0f:ec20] type 00 class 0x020000 PCIe Endpoint\r\n\
+             [    3.320000] systemd[1]: Starting cloud-init-local.service\r\n",
+        );
+        text.push_str(&format!(
+            "[    6.150000] cloud-init[700]: DataSourceEc2.py[ERROR]: {NO_NIC}\r\n"
+        ));
+        for i in 0..retries {
+            text.push_str(&format!(
+                "[   {}.000000] cloud-init[700]: url_helper.py[WARNING]: Calling 'http://169.254.169.254/latest/api/token' failed [{i}/240s]: [Errno 101] Network is unreachable\r\n",
+                7 + i
+            ));
+        }
+        text
+    }
+
+    /// A host whose console shows cloud-init finding no network interface (#2766) is
+    /// terminated as soon as a console read shows it, not at its hello deadline, and the
+    /// shortfall launches its replacement in the same wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_whose_console_shows_no_nic_is_replaced_before_its_deadline() {
+        let r = probing().await;
+        r.until(10).await;
+        let a = r.first_host();
+        r.fake
+            .console_of
+            .lock()
+            .unwrap()
+            .insert(a.clone(), no_nic_console(20));
+        // First listed running at 2 s; its console is first read at 32 s.
+        r.until(60).await;
+        let calls = r.fake.calls();
+        let at = calls
+            .iter()
+            .position(|c| *c == format!("terminate r {a}"))
+            .unwrap_or_else(|| panic!("terminated at the first console read: {calls:?}"));
+        assert!(
+            calls[at..].iter().any(|c| c.starts_with("launch r spot 1")),
+            "a replacement follows: {calls:?}"
+        );
+        let live: Vec<String> = r.fake.live_zones("r").into_keys().collect();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_ne!(live[0], a);
+        let logs = r.logs.text();
+        let line = logs
+            .lines()
+            .find(|l| l.contains("booted with no network interface") && l.contains("terminating"))
+            .unwrap_or_else(|| panic!("{logs}"));
+        assert!(line.contains("WARN") && line.contains(&a), "{line}");
+        // The replacement's console is clean: it is kept.
+        r.until(250).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// A host whose console never shows the signature keeps the whole hello deadline,
+    /// though its console is read on the way.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_whose_console_shows_a_nic_keeps_its_hello_deadline() {
+        let r = probing().await;
+        *r.fake.console_text.lock().unwrap() =
+            "[    3.970000] ena 0000:00:05.0: Elastic Network Adapter (ENA) found\r\n".into();
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(300).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        let reads = r
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("console r {a}"))
+            .count();
+        assert!(
+            reads >= 5,
+            "the console is read before the deadline: {reads}"
+        );
+        r.until(320).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// Early replacements are bounded at one per awake host in a wake: when every host
+    /// boots with no network interface, the first is replaced early and the next is kept
+    /// until its hello deadline, then terminated and replaced as before.
+    #[tokio::test(start_paused = true)]
+    async fn no_nic_replacements_are_one_per_awake_host_per_wake() {
+        let r = probing().await;
+        *r.fake.console_text.lock().unwrap() = no_nic_console(20);
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(60).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        let b = r
+            .fake
+            .live_zones("r")
+            .into_keys()
+            .next()
+            .expect("a replacement");
+        // b runs from about 34 s, so its deadline is near 334 s.
+        r.until(330).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        let logs = r.logs.text();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains(&b) && l.contains("early replacements of this wake are spent")),
+            "{logs}"
+        );
+        r.until(360).await;
+        assert_eq!(
+            r.terminates(),
+            vec![format!("terminate r {a}"), format!("terminate r {b}")]
+        );
+        assert_eq!(r.fake.live_zones("r").len(), 1);
+    }
+
+    /// The console lines that name the network device are logged when a host is given up
+    /// on, wherever they are in the console, as well as its last lines (all cloud-init
+    /// retries when it booted with no network interface).
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_logs_the_console_lines_that_name_the_nic() {
+        let r = DeadlineRun::awake();
+        *r.fake.console_text.lock().unwrap() = no_nic_console(100);
+        r.until(10).await;
+        r.until(320).await;
+        let logs = r.logs.text();
+        for want in [NO_NIC, "pciehp 0000:00:1f.0", "[1d0f:ec20]"] {
+            assert!(
+                logs.lines()
+                    .any(|l| l.contains(want) && l.contains("names the network device")),
+                "{want}: {logs}"
+            );
+        }
+    }
+
+    /// The device lines of a host's first console read are logged when it is given up on,
+    /// since by its deadline cloud-init's retries may have pushed them out of the 64 KB EC2
+    /// keeps.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_logs_the_device_lines_of_the_first_console_read() {
+        let r = probing().await;
+        let early = "[    3.310000] pci 0000:00:05.0: [1d0f:ec20] type 00 class 0x020000\r\n\
+                     [    5.000000] systemd[1]: Started cloud-init-local.service\r\n";
+        *r.fake.console_text.lock().unwrap() = early.into();
+        r.until(40).await;
+        *r.fake.console_text.lock().unwrap() =
+            "[  290.000000] cloud-init[700]: Network is unreachable\r\n".into();
+        r.until(320).await;
+        assert_eq!(r.terminates().len(), 1, "{:?}", r.fake.calls());
+        let logs = r.logs.text();
+        let line = logs
+            .lines()
+            .find(|l| l.contains("[1d0f:ec20]"))
+            .unwrap_or_else(|| panic!("{logs}"));
+        assert!(
+            line.contains("WARN") && line.contains("read_after_s=30"),
+            "{line}"
+        );
+    }
+
+    /// A console read before the deadline that never answers holds up no pass: a host
+    /// that stops meanwhile is terminated at the next pass as without it.
+    #[tokio::test(start_paused = true)]
+    async fn a_console_read_that_hangs_holds_up_no_pass() {
+        let r = probing().await;
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(3600));
+        r.until(10).await;
+        let a = r.first_host();
+        // Its console is read at 32 s; the next pass is at 47 s.
+        r.until(40).await;
+        assert!(r.fake.calls().contains(&format!("console r {a}")));
+        r.fake.set_state("r", "running", "stopped");
+        r.until(50).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// The first console read before the deadline that shows the device lines can finish
+    /// while the deadline's own read is in flight: its lines are logged for the host it
+    /// terminated, not left queued after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_console_read_that_lands_during_the_deadline_read_is_logged() {
+        // Running from 2 s: reads at 50 s, 98 s, ... 290 s, each answering 15 s later, and the
+        // deadline at 302 s, whose read answers at 317 s.
+        let r = probing_with(|c| c.console_probe = Some(Duration::from_secs(48))).await;
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(15));
+        r.until(296).await;
+        // The read asked at 290 s answers at 305 s with the early boot.
+        *r.fake.console_text.lock().unwrap() =
+            "[    3.310000] pci 0000:00:05.0: [1d0f:ec20] type 00 class 0x020000\r\n".into();
+        r.until(310).await;
+        // The deadline's read answers at 317 s with retries only.
+        *r.fake.console_text.lock().unwrap() =
+            "[  290.000000] cloud-init[700]: Network is unreachable\r\n".into();
+        r.until(340).await;
+        assert_eq!(r.terminates().len(), 1, "{:?}", r.fake.calls());
+        let logs = r.logs.text();
+        let line = logs
+            .lines()
+            .find(|l| l.contains("[1d0f:ec20]"))
+            .unwrap_or_else(|| panic!("{logs}"));
+        assert!(
+            line.contains("WARN") && line.contains("read_after_s=288"),
+            "{line}"
+        );
+    }
+
+    /// A host chosen early whose terminate is sent after its deadline passed anyway (its
+    /// console read took that long) is a deadline terminate: it does not spend the wake's
+    /// early replacement, so the next host that boots with no NIC is still replaced early.
+    #[tokio::test(start_paused = true)]
+    async fn a_no_nic_terminate_sent_after_the_deadline_is_not_charged_to_the_wake() {
+        // Running from 2 s: reads at 51 s, 100 s, ... 296 s, each answering 5 s later; the
+        // deadline is at 302 s.
+        let r = probing_with(|c| c.console_probe = Some(Duration::from_secs(49))).await;
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(5));
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(290).await;
+        *r.fake.console_text.lock().unwrap() = no_nic_console(5);
+        // The read asked at 296 s shows it at 301 s; the deadline's read ends at 306 s.
+        r.until(310).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        let b = r
+            .fake
+            .live_zones("r")
+            .into_keys()
+            .next()
+            .expect("a replacement");
+        r.until(400).await;
+        assert_eq!(
+            r.terminates(),
+            vec![format!("terminate r {a}"), format!("terminate r {b}")],
+            "{}",
+            r.logs.text()
+        );
+    }
+
+    /// An early terminate whose answer is lost may have taken effect, so it spends the
+    /// wake's early replacement: the next host that boots with no NIC waits for its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_no_nic_terminate_whose_answer_is_lost_is_charged_to_the_wake() {
+        let r = probing().await;
+        *r.fake.console_text.lock().unwrap() = no_nic_console(5);
+        r.until(10).await;
+        let a = r.first_host();
+        *r.fake.lost_terminate.lock().unwrap() = 1;
+        r.until(150).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        let b = r
+            .fake
+            .live_zones("r")
+            .into_keys()
+            .next()
+            .expect("a replacement");
+        let logs = r.logs.text();
+        assert!(
+            logs.lines()
+                .any(|l| l.contains(&b) && l.contains("early replacements of this wake are spent")),
+            "{logs}"
+        );
+    }
+
+    /// A coordinator that starts while the fleet is awake cannot know what the wake has
+    /// spent, so it replaces no host early until the next wake; the deadline still holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_coordinator_started_into_a_wake_replaces_no_host_early() {
+        let fake = Arc::new(FakeHosts::default());
+        *fake.launch_state.lock().unwrap() = Some("running".into());
+        *fake.console_text.lock().unwrap() = no_nic_console(5);
+        let r = DeadlineRun::start_cfg(fake, "awake", &["r"], true, |c| {
+            c.console_probe = Some(Duration::from_secs(30))
+        });
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(250).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(320).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
     }
 }

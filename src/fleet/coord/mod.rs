@@ -1551,6 +1551,8 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             lost_launch_ttl: Duration::from_secs(120),
             // About five times the 58 s from boot to hello measured on good wakes.
             agent_deadline: Some(Duration::from_secs(300)),
+            // A host that boots with no NIC shows it at about 6 s of its boot (#2766).
+            console_probe: Some(Duration::from_secs(30)),
             hello_failures: Default::default(),
         });
     }
@@ -1580,6 +1582,7 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             lost_launch_ttl: Duration::from_secs(120),
             // No boot-to-hello time is measured for pages mode's host.
             agent_deadline: None,
+            console_probe: None,
             hello_failures: Default::default(),
         });
     }
