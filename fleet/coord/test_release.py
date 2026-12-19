@@ -1855,7 +1855,7 @@ class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
     class Stop(Exception):
         pass
 
-    def run_main(self, target, env):
+    def run_main(self, target, env, agents=False):
         posts = []
         def get(url, headers=None):
             if url.endswith("/agent"):
@@ -1869,7 +1869,7 @@ class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(smoke, "get", get), patch.object(smoke, "post", post), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(self.Stop):
-                smoke.main(family="v4", modes=(), relaunch=False, target=target)
+                smoke.main(family="v4", modes=(), relaunch=False, target=target, agents=agents)
         return posts
 
     def test_staging_posts_the_wall_dismissal_once(self):
@@ -1878,6 +1878,13 @@ class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
                                         "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"})
         self.assertEqual([(url, body) for url, body, _ in posts], [("https://stage.example.test/explained", b"wall")])
         self.assertEqual(posts[0][2]["CF-Access-Client-Id"], "synthetic-id")
+
+    def test_the_release_gates_agents_read_posts_nothing(self):
+        posts = self.run_main("stage", {"STAGING_API_URL": "https://api.example.test",
+                                        "STAGING_ORIGIN": "https://stage.example.test",
+                                        "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"},
+                              agents=True)
+        self.assertEqual(posts, [])
 
     def test_prod_posts_nothing(self):
         posts = self.run_main("prod", {"PROD_API_URL": "https://api.prod.example.test",
@@ -1948,8 +1955,25 @@ class ExplainedCookieTests(unittest.TestCase):
         self.assertIn("no Secure", message)
 
     def test_a_secure_looking_value_is_not_the_attribute(self):
-        message = self.failure(self.answer("fleet_explained_wall=Secure; Path=/; SameSite=Lax"))
+        message = self.failure(self.answer("fleet_explained_wall=1; Path=/Secure; Max-Age=31536000; SameSite=Lax"))
         self.assertIn("no Secure", message)
+
+    def test_a_value_other_than_1_or_a_cookie_that_does_not_last_fails(self):
+        self.assertIn("does not say 1", self.failure(self.answer("fleet_explained_wall=0; Path=/; Max-Age=31536000; Secure")))
+        for cookie in ("fleet_explained_wall=1; Path=/; Max-Age=0; Secure",
+                       "fleet_explained_wall=1; Path=/; Secure",
+                       "fleet_explained_wall=1; Path=/; Max-Age=31536000; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"):
+            with self.subTest(cookie=cookie):
+                self.assertIn("does not last", self.failure(self.answer(cookie)))
+
+    def test_the_status_failure_is_printed(self):
+        for code in (400, 503):
+            with self.subTest(code=code):
+                with patch.object(smoke, "post", self.answer(code=code)):
+                    with self.assertRaises(AssertionError) as caught:
+                        smoke.prove_explained_cookie(self.ORIGIN, {})
+                self.assertEqual(smoke.describe(caught.exception), f"POST /explained answered {code}, not 204")
+        self.assertIsNone(smoke.describe(AssertionError("POST /explained answered 503, not 204 https://x.example")))
 
     def test_no_cookie_or_another_status_fails(self):
         self.assertIn("no fleet_explained_wall cookie", self.failure(self.answer()))

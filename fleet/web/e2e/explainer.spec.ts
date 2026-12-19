@@ -292,21 +292,22 @@ test("Join's Escape stands down under an inert ancestor: the panel stays open an
   await page.getByTestId("mc-join").filter({ visible: true }).first().click();
   const panel = page.getByTestId("mc-join-panel");
   await expect(panel).toBeVisible();
-  // Inert without the card's context saying so: the page is inert in the render before the effect
+  // Inert where the app sets it (Explainer.tsx's .explainer-page), without the card's context saying
+  // so: the page is inert in the render before the effect
   // that closes the panel runs, and a key can arrive in that gap. A later listener, as the card's
   // is, must still get the key.
   await panel.evaluate((el) => {
     const w = window as unknown as { escapes: number };
     w.escapes = 0;
     document.addEventListener("keydown", (e) => { if (e.code === "Escape") w.escapes++; });
-    el.parentElement!.setAttribute("inert", "");
+    el.closest(".explainer-page")!.setAttribute("inert", "");
     document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", bubbles: true }));
   });
   expect(await page.evaluate(() => (window as unknown as { escapes: number }).escapes)).toBe(1);
   await expect(panel).toBeVisible();
   // Not inert, the panel takes the Escape and the key goes no further.
   await panel.evaluate((el) => {
-    el.parentElement!.removeAttribute("inert");
+    el.closest(".explainer-page")!.removeAttribute("inert");
     document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", bubbles: true }));
   });
   await expect(panel).toHaveCount(0);
