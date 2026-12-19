@@ -63,6 +63,18 @@ and the executor names the slot and the step a build failed at (`factoryStepFail
 words and numbers the public tree fixes, so the factory can report them without any text of the
 log.
 
+The executor also times its own stages: each builder's launch, install, security update, reboots,
+phases, archives, exports and staging copies, the wait for the renderer export, the guest seal,
+the stop and the image creation, each validation boot, and the build's own (the wait for the
+broker, the source upload, the TLS canaries, cleanup and the manifest). Each prints one
+`{"factoryStage": {"slot", "stage", "start", "seconds", "ok"}}` row as it ends, under a fixed
+name (`STAGES`, `pipeline.py`; slot `factory` for the build's own); a stage a failure ended is
+printed with `"ok": false` once the build has stopped, after its `factoryStepFailed` row. The
+manifest carries the list (`stages`, `[slot, stage, start, seconds]` of each stage that ended
+before it was written) unless it would pass the publisher's 32 KiB bound, which a
+`factoryStagesOmitted` row then says. The copies to other regions and the release are the
+publisher's, in ejc3/aws.
+
 The factory uses isolated build/test certificates and its own instance profile.
 Production images and warm caches that may contain production TLS material are not
 CI build inputs. A pair publishes only after real GPU frames, a restored phone, every mode's
