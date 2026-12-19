@@ -17,14 +17,16 @@
 //! before any of them is read, so what it says of a file's bytes is what the snapshot's
 //! config already records: the image disk identity (the SHA-256 of its bytes, where the
 //! snapshot recorded one) and a pmem entry's name. No external file is read to write the
-//! manifest, and each is read once, to be streamed.
+//! manifest.
 //!
 //! - Where the snapshot recorded an identity for the image disk (an overlay storage image
-//!   has one, a Docker archive disk has none), the disk's SHA-256 is computed from the
-//!   bytes as they are streamed, and the export fails unless it is the recorded identity:
-//!   the disk at that path is then another build than the one the snapshot's container was
-//!   provisioned against. An identity that is not `sha256:` and 64 lowercase hex digits is
-//!   refused before anything is written.
+//!   has one, a Docker archive disk has none), a thread computes the disk's SHA-256 from the
+//!   start of the export on, and the export fails unless it is the recorded identity: the
+//!   disk at that path is then another build than the one the snapshot's container was
+//!   provisioned against. It fails too if that thread read other bytes than were streamed. By
+//!   then the disk is in the archive, which gets no trailer, so no reader accepts it. An
+//!   identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
+//!   written.
 //! - A pmem entry is immutable and is recorded by inode, length and modification time, so
 //!   the export runs the check a restore runs (`check_snapshot_pmem_images`) before the
 //!   first entry is opened and again after the last one is streamed.
@@ -57,29 +59,31 @@
 //! so. The temporary has a reclaim record (`crate::reclaim`), so one a killed export leaves
 //! is removed by the next VM launch or the next export to a file by the same user.
 //!
-//! While the memory image is streamed the export holds the in-use mark on it
-//! (`uffd::release`), so a memory server that starts for another snapshot does not drop the
-//! pages the export has read ahead. When the image's entry has been written, or has failed
-//! after data was read, the export gives the file back the way a release pass would: it
-//! asks the kernel to drop it from the page cache unless another reader holds the mark.
-//! Every other file is dropped from the page cache once its entry is written, with nothing
-//! to ask: no reader keeps a snapshot's disk, VM state or sidecar in the page cache (a clone
-//! snapshots or reflinks the disk into a file of its own), and the request drops clean pages
-//! only. The disks sort before `memory.bin`, so without this a disk stays in the page
-//! cache while the memory image is read. An external file does have readers, the running
-//! VMs of its image, so its page cache is left as the export found it: the file is dropped
-//! once its entry is written only if none of it was cached before the export read it, and
-//! it is left alone when the kernel cannot be asked, or has no answer for the file because
-//! the exporting user neither owns it nor can write it.
+//! While the memory image is read the export holds the in-use mark on it (`uffd::release`), so a
+//! memory server that starts for another snapshot does not drop the pages the export has read
+//! ahead. When the image's entry has been written, or the export has failed after data was read,
+//! the export gives the file back the way a release pass would: it asks the kernel to drop it
+//! from the page cache unless another reader holds the mark. Every other file is dropped from
+//! the page cache once its entry is written, with nothing to ask: no reader keeps a snapshot's
+//! disk, VM state or sidecar in the page cache (a clone snapshots or reflinks the disk into a
+//! file of its own), and the request drops clean pages only. An external file does have readers,
+//! the running VMs of its image, so its page cache is left as the export found it: the file is
+//! dropped once its entry is written only if none of it was cached before the export read it, and
+//! it is left alone when the kernel cannot be asked, or has no answer for the file because the
+//! exporting user neither owns it nor can write it. One thread does all of this beside the
+//! archive, and the export ends when that thread has.
 
 use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use nix::fcntl::{posix_fadvise, PosixFadviseAdvice};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -88,10 +92,11 @@ use crate::cli::SnapshotExportArgs;
 use crate::hypervisor::Backend;
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
+use crate::storage::pmem_store::is_open_elsewhere;
 use crate::storage::snapshot::{snapshot_disk_dir, SNAPSHOT_DISK_FILE, SNAPSHOT_MEMORY_FILE};
 use crate::storage::snapshot_archive::{
-    ArchiveManifest, ArchiveWriter, ContentSha256, EntryRecord, ExternalRole, ManifestExternal,
-    ManifestFirecracker, ManifestMemory, ARCHIVE_VERSION,
+    ArchiveManifest, ArchiveWriter, ContentSha256, EntryRecord, ExternalRole, FileRuns,
+    ManifestExternal, ManifestFirecracker, ManifestMemory, ShowPiece, ARCHIVE_VERSION,
 };
 use crate::storage::{
     validate_snapshot_name, SnapshotConfig, SnapshotGeneration, SnapshotKind, SnapshotManager,
@@ -112,6 +117,8 @@ pub(crate) struct ExportHost {
     pub data_dir: PathBuf,
     /// Where a launch on this host keeps image disks, the one place an import takes one in.
     pub image_cache_dir: PathBuf,
+    /// How many processors the export may run on.
+    pub processors: usize,
 }
 
 impl ExportHost {
@@ -120,6 +127,7 @@ impl ExportHost {
             snapshots_dir: paths::snapshot_dir(),
             data_dir: paths::data_dir(),
             image_cache_dir: paths::image_cache_dir(),
+            processors: std::thread::available_parallelism().map_or(1, usize::from),
         }
     }
 }
@@ -396,7 +404,13 @@ where
             crate::uffd::mark_in_use(&file)
                 .await
                 .context("marking the memory image in use")?;
-            Some(MarkedMemory { file, read: false })
+            let len = file.metadata().context("stat-ing the memory image")?.len();
+            Some(MarkedMemory {
+                cold: any_page_cached(&file, len) == Some(false),
+                file,
+                read: AtomicU64::new(0),
+                in_archive: AtomicBool::new(false),
+            })
         }
         SnapshotKind::DiskOnly => None,
     };
@@ -453,19 +467,23 @@ fn ensure_memory_is_the_directorys(
 }
 
 /// The memory image, marked in use (`uffd::release`) from before its first byte is read.
-/// Dropping it ends the mark. If the export has read any of the image's data by then, the
-/// drop also gives the file back as a release pass would: the kernel is asked to drop it
-/// from the page cache unless another reader holds the mark. An export that fails before it
-/// reads any of the image's data leaves the image's pages as it found them.
+/// Dropping it ends the mark. If the export has begun the image's entry by then, the drop also
+/// gives the file back as a release pass would: the kernel is asked to drop it from the page
+/// cache unless another reader holds the mark. An export that fails before leaves the image's
+/// pages as it found them: it gives back what it read of an image that had none.
 struct MarkedMemory {
     file: File,
-    /// Whether the export has read any of the image's data.
-    read: bool,
+    /// Whether no page of it was in the page cache before the export read it.
+    cold: bool,
+    /// The bytes of the image's data that were read before its entry.
+    read: AtomicU64,
+    in_archive: AtomicBool,
 }
 
 impl Drop for MarkedMemory {
     fn drop(&mut self) {
-        if !self.read {
+        let read = *self.read.get_mut() > 0;
+        if !(*self.in_archive.get_mut() || self.cold && read) {
             return;
         }
         match crate::uffd::release_unless_in_use(&self.file) {
@@ -481,7 +499,41 @@ impl Drop for MarkedMemory {
     }
 }
 
+/// Ends the threads that read ahead of the archive, when the export is over or has failed.
+struct StopReaders<'a>(&'a AtomicBool);
+
+impl Drop for StopReaders<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A file that the export has read. Dropping it drops the file from the page cache.
+struct ReadFile {
+    file: File,
+    path: PathBuf,
+    /// Whether VMs may read the file too. It stays cached then if anybody else has it open.
+    has_readers: bool,
+}
+
+impl Drop for ReadFile {
+    fn drop(&mut self) {
+        if !(self.has_readers && is_open_elsewhere(&self.file)) {
+            drop_from_page_cache(&self.file, &self.path);
+        }
+    }
+}
+
 /// Write the archive of the snapshot in `dir`, under the tag's shared lock.
+///
+/// Three things would each keep the archive waiting for seconds or minutes, and run beside it: the
+/// look through the memory image for zero pages, the SHA-256 of the image disk, which one processor
+/// computes, and the dropping of what was read from the page cache.
+///
+/// The first two begin with the export only where the host has the memory to keep both files until
+/// they are sent, else the archive would read them from the disk a second time, and more than two
+/// processors, since the image disk then gets a second digest of its entry. Elsewhere the image is
+/// looked through when its entry begins, and the SHA-256 is computed of the bytes as they are sent.
 #[allow(clippy::too_many_arguments)]
 fn write_archive<W: Write>(
     host: &ExportHost,
@@ -489,7 +541,7 @@ fn write_archive<W: Write>(
     dir: &Path,
     config: &SnapshotConfig,
     generation: &SnapshotGeneration,
-    mut memory: Option<MarkedMemory>,
+    memory: Option<MarkedMemory>,
     out: W,
     replaces: Option<FileId>,
 ) -> Result<(W, Vec<EntryRecord>)> {
@@ -531,57 +583,159 @@ fn write_archive<W: Write>(
         )?;
     }
 
-    let out = BufWriter::with_capacity(OUTPUT_BUFFER, out);
-    let mut writer = ArchiveWriter::new(out, &manifest)?;
-    let mut entries = Vec::with_capacity(files.len() + externals.len());
-    for relative in &files {
-        let is_memory = relative == Path::new(SNAPSHOT_MEMORY_FILE);
-        // What the writer has read of this file once the append returns, failed or not. An
-        // append that fails in the file's headers has read none of it, except of the memory
-        // image, which is looked through for zero pages before its headers are written.
-        let read_before = writer.data_bytes_read();
-        let record = if let Some(mut memory) = memory.take_if(|_| is_memory) {
-            let appended = writer.append_memory_image(relative, &memory.file);
-            memory.read = writer.data_bytes_read() > read_before;
-            // `memory` is dropped at the end of this block, which ends the mark and gives
-            // the file back now, not when the files that sort after it are written.
-            appended?
-        } else {
-            let path = dir.join(relative);
-            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            let appended = writer.append_snapshot_file(relative, &file);
-            if writer.data_bytes_read() > read_before {
-                drop_from_page_cache(&file, &path);
-            }
-            appended?
+    // Those of these that the archive does not get are dropped behind the threads that read them.
+    let mut memory = memory.map(Arc::new);
+    let image_disk = externals.first().filter(|disk| disk.identity().is_some());
+    let mut cold_image_disk = image_disk.map(cold).transpose()?.flatten();
+    let ahead = memory.iter().map(|memory| &memory.file);
+    let ahead =
+        host.processors > 2 && has_room_for(ahead.chain(image_disk.map(|disk| &disk.file)))?;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _stop = StopReaders(&stop);
+        let stop = &stop;
+        let (done_with, read) = channel::<Box<dyn Send>>();
+        thread("export-uncache")
+            .spawn_scoped(scope, || read.into_iter().for_each(drop))
+            .context("starting the thread that drops files from the page cache")?;
+        let give_back = |file: Box<dyn Send>| {
+            // Without its thread, the file is dropped here.
+            let _ = done_with.send(file);
         };
-        entries.push(record);
+        let look_through = |memory: Arc<MarkedMemory>| {
+            thread("export-zeros")
+                .spawn_scoped(scope, move || {
+                    let MarkedMemory { file, read, .. } = &*memory;
+                    FileRuns::of(file)?.without_zero_pages(file, read, stop)
+                })
+                .context("starting the thread that looks through the memory image")
+        };
+        let hash = |disk: &'_ External| {
+            let runs = FileRuns::of(&disk.file).context("finding the data of the image disk")?;
+            let (file, manifest, same) = (disk.file.try_clone()?, &manifest, runs.clone());
+            let bytes = thread("export-image")
+                .spawn_scoped(scope, move || read_image_disk(&file, same, manifest, stop))
+                .context("starting the thread that hashes the image disk")?;
+            anyhow::Ok((runs, bytes))
+        };
+        let mut image = memory
+            .clone()
+            .filter(|_| ahead)
+            .map(look_through)
+            .transpose()?;
+        let mut hashed = image_disk.filter(|_| ahead).map(hash).transpose()?;
+
+        let out = BufWriter::with_capacity(OUTPUT_BUFFER, out);
+        let mut writer = ArchiveWriter::new(out, &manifest)?;
+        let mut entries = Vec::with_capacity(files.len() + externals.len());
+        for relative in &files {
+            let is_memory = relative == Path::new(SNAPSHOT_MEMORY_FILE);
+            let record = if let Some(memory) = memory.take_if(|_| is_memory) {
+                memory.in_archive.store(true, Ordering::Relaxed);
+                let image = match image.take() {
+                    Some(image) => image,
+                    None => look_through(memory.clone())?,
+                };
+                let runs = joined(image).context("looking through the memory image")?;
+                let appended = writer.append_snapshot_runs(relative, &memory.file, runs);
+                // This ends the mark and gives the file back now, not when the files that sort
+                // after it are written.
+                give_back(Box::new(memory));
+                appended?
+            } else {
+                let path = dir.join(relative);
+                let file =
+                    File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+                // What the writer has read of this file once the append returns, failed or not. An
+                // append that fails in the file's headers has read none of it.
+                let read_before = writer.data_bytes_read();
+                let appended = writer.append_snapshot_file(relative, &file);
+                if writer.data_bytes_read() > read_before {
+                    give_back(Box::new(ReadFile {
+                        file,
+                        path,
+                        has_readers: false,
+                    }));
+                }
+                appended?
+            };
+            entries.push(record);
+        }
+
+        for external in &externals {
+            let (cold, record) = match (external.identity(), hashed.take()) {
+                (None, _) => {
+                    let cold = cold(external)?;
+                    (cold, append_external(&mut writer, external, None, None)?)
+                }
+                (Some(recorded), Some((runs, bytes))) => {
+                    let sent = append_external(&mut writer, external, Some(runs), None)?;
+                    let bytes = joined(bytes)?;
+                    ensure_same_bytes(tag, external, &sent, &bytes.record)?;
+                    ensure_is_the_recorded_build(tag, external, recorded, &bytes.sha256)?;
+                    (cold_image_disk.take(), sent)
+                }
+                (Some(recorded), None) => {
+                    let mut content = ContentSha256::new();
+                    let mut show = |offset, bytes: &[u8]| content.piece(offset, bytes);
+                    let sent = append_external(&mut writer, external, None, Some(&mut show))?;
+                    let sha256 = content.finish(sent.len)?;
+                    ensure_is_the_recorded_build(tag, external, recorded, &sha256)?;
+                    (cold_image_disk.take(), sent)
+                }
+            };
+            if let Some(file) = cold {
+                give_back(Box::new(file));
+            }
+            entries.push(record);
+        }
+        crate::storage::pmem::check_snapshot_pmem_images(data_dir, pmem_devices).with_context(
+            || format!("checking the pmem images of snapshot '{tag}' after they were exported"),
+        )?;
+
+        // The files were read under the shared lock, which keeps creates and deletes out. This
+        // catches a config rewritten in place by something that does not take the lock.
+        let config_path = dir.join(CONFIG_FILE);
+        let now = sha256_hex(&config_path)?;
+        ensure!(
+            now == manifest.config_sha256,
+            "{} changed while snapshot '{tag}' was exported, so the archive would not be one \
+             generation of the snapshot",
+            config_path.display()
+        );
+
+        let out = writer.finish()?;
+        let out = out
+            .into_inner()
+            .map_err(|error| error.into_error())
+            .context("flushing the archive")?;
+        Ok((out, entries))
+    })
+}
+
+/// Whether the host has the memory to keep all of `files` in the page cache.
+fn has_room_for<'a>(files: impl Iterator<Item = &'a File>) -> Result<bool> {
+    let mut bytes = 0;
+    for file in files {
+        bytes += 512
+            * file
+                .metadata()
+                .context("stat-ing an exported file")?
+                .blocks();
     }
+    let available = crate::storage::hugepage_spares::meminfo_kib("MemAvailable")? << 10;
+    Ok(bytes < available)
+}
 
-    for external in &externals {
-        entries.push(append_external(&mut writer, tag, external)?);
-    }
-    crate::storage::pmem::check_snapshot_pmem_images(data_dir, pmem_devices).with_context(
-        || format!("checking the pmem images of snapshot '{tag}' after they were exported"),
-    )?;
+fn thread(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new().name(name.into())
+}
 
-    // The files were read under the shared lock, which keeps creates and deletes out. This
-    // catches a config rewritten in place by something that does not take the lock.
-    let config_path = dir.join(CONFIG_FILE);
-    let now = sha256_hex(&config_path)?;
-    ensure!(
-        now == manifest.config_sha256,
-        "{} changed while snapshot '{tag}' was exported, so the archive would not be one \
-         generation of the snapshot",
-        config_path.display()
-    );
-
-    let out = writer.finish()?;
-    let out = out
-        .into_inner()
-        .map_err(|error| error.into_error())
-        .context("flushing the archive")?;
-    Ok((out, entries))
+/// What a thread of the export found.
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+    thread
+        .join()
+        .map_err(|_| anyhow!("a thread of the export panicked"))?
 }
 
 /// Refuse to export into the file `replaces` when it is one the export reads: a file of the
@@ -639,6 +793,81 @@ fn ensure_not_read(
 struct External {
     manifest: ManifestExternal,
     file: File,
+}
+
+impl External {
+    /// The SHA-256 that the bytes of an image disk must have. The name of a pmem store entry does
+    /// not give that of its bytes, and an entry is never rewritten: the two checks of the pmem
+    /// images stand for it.
+    fn identity(&self) -> Option<&str> {
+        match self.manifest.role {
+            ExternalRole::ImageDisk => self.manifest.sha256.as_deref(),
+            ExternalRole::Pmem => None,
+        }
+    }
+}
+
+/// What the image disk has, read beside the archive.
+struct ImageDiskBytes {
+    /// The disk's entry in an archive of these bytes.
+    record: EntryRecord,
+    /// Their SHA-256, which is what a snapshot records.
+    sha256: String,
+}
+
+/// Read the image disk `file`, which is the first external file of `manifest`. The archive sends the
+/// same bytes at several times the speed of the one processor that computes this SHA-256, so this
+/// has a thread. An archive that goes nowhere gives the record.
+fn read_image_disk(
+    file: &File,
+    runs: FileRuns,
+    manifest: &ArchiveManifest,
+    stop: &AtomicBool,
+) -> Result<ImageDiskBytes> {
+    let mut content = ContentSha256::new();
+    let record = ArchiveWriter::new(std::io::sink(), manifest)?
+        .append_external_with(file, Some(runs), |offset, bytes| {
+            ensure!(!stop.load(Ordering::Relaxed), "the export has ended");
+            content.piece(offset, bytes)
+        })
+        .context("hashing the image disk")?;
+    let sha256 = content.finish(record.len)?;
+    Ok(ImageDiskBytes { record, sha256 })
+}
+
+/// Refuse the archive unless the bytes of the image disk that were `sent` are those that were `read`
+/// for its SHA-256. Both records are of the same runs and have a digest of all bytes, so equal records
+/// are of equal bytes.
+fn ensure_same_bytes(
+    tag: &str,
+    disk: &External,
+    sent: &EntryRecord,
+    read: &EntryRecord,
+) -> Result<()> {
+    ensure!(
+        sent == read,
+        "the image disk {} changed while snapshot '{tag}' was exported",
+        disk.manifest.path.display()
+    );
+    Ok(())
+}
+
+/// Refuse the archive unless the image disk in it, with the SHA-256 `sent`, is the build that the
+/// snapshot `recorded`.
+fn ensure_is_the_recorded_build(
+    tag: &str,
+    disk: &External,
+    recorded: &str,
+    sent: &str,
+) -> Result<()> {
+    ensure!(
+        sent == recorded,
+        "the image disk {} is not the build snapshot '{tag}' was taken against: the bytes the \
+         export read have the SHA-256 {sent} and the snapshot records {recorded}, so a restore of \
+         the snapshot is refused here too (image disk build changed)",
+        disk.manifest.path.display()
+    );
+    Ok(())
 }
 
 /// The files outside its directory that the snapshot's config names and an archive carries,
@@ -790,40 +1019,35 @@ fn open_externals(
         .collect()
 }
 
-/// Stream one external file as the next `external/<n>`, and leave its page cache as it
-/// was: the file is dropped from the page cache once it is written only if none of it was
-/// cached before the export read it ([`any_page_cached`], which has no answer for a file
-/// the exporting user neither owns nor can write, so such a file is left alone). An image
-/// disk and a pmem store entry are read by every running VM of the image, and what those
-/// have cached is theirs. The image disk's bytes are hashed as they are streamed and have
-/// to be the build the snapshot recorded.
+/// An external file that has no page in the page cache ([`any_page_cached`]), asked before its first
+/// read. Only such a file is dropped from the page cache when the export is done with it: every
+/// running VM of the image reads the image disk and a pmem store entry, and what those have cached is
+/// theirs. Unknown counts as cached, which it is for a file that the exporting user neither owns nor
+/// can write.
+fn cold(external: &External) -> Result<Option<ReadFile>> {
+    if any_page_cached(&external.file, external.manifest.len) != Some(false) {
+        return Ok(None);
+    }
+    let file = external.file.try_clone();
+    Ok(Some(ReadFile {
+        file: file.context("keeping an external file open")?,
+        path: external.manifest.path.clone(),
+        has_readers: true,
+    }))
+}
+
+/// Stream one external file as the next `external/<n>`.
 fn append_external<W: Write>(
     writer: &mut ArchiveWriter<W>,
-    tag: &str,
     external: &External,
+    runs: Option<FileRuns>,
+    piece: Option<ShowPiece<'_>>,
 ) -> Result<EntryRecord> {
     let described = &external.manifest;
     let path = &described.path;
-    let recorded = match described.role {
-        ExternalRole::ImageDisk => described.sha256.as_deref(),
-        // An entry's name does not give the SHA-256 of its bytes, and an entry is never
-        // rewritten: the two checks of the pmem images stand for it.
-        ExternalRole::Pmem => None,
-    };
-    let mut content = recorded.map(|_| ContentSha256::new());
-    // Asked before the first read. Unknown counts as cached: the file is then left alone.
-    let was_cold = any_page_cached(&external.file, described.len) == Some(false);
-    let read_before = writer.data_bytes_read();
-    let appended = writer.append_external_with(&external.file, |offset, bytes| {
-        content
-            .as_mut()
-            .map_or(Ok(()), |content| content.piece(offset, bytes))
-    });
-    if was_cold && writer.data_bytes_read() > read_before {
-        drop_from_page_cache(&external.file, path);
-    }
-    let record =
-        appended.with_context(|| format!("exporting the {} {}", described.role, path.display()))?;
+    let record = writer
+        .append_external_showing(&external.file, runs, piece)
+        .with_context(|| format!("exporting the {} {}", described.role, path.display()))?;
     ensure!(
         record.len == described.len,
         "the {} {} was {} bytes when the manifest was written and {} when it was exported",
@@ -832,16 +1056,6 @@ fn append_external<W: Write>(
         described.len,
         record.len
     );
-    if let (Some(recorded), Some(content)) = (recorded, content) {
-        let streamed = content.finish(record.len)?;
-        ensure!(
-            streamed == recorded,
-            "the image disk {} is not the build snapshot '{tag}' was taken against: the bytes \
-             the export read have the SHA-256 {streamed} and the snapshot records {recorded}, \
-             so a restore of the snapshot is refused here too (image disk build changed)",
-            path.display()
-        );
-    }
     Ok(record)
 }
 
@@ -849,10 +1063,10 @@ fn append_external<W: Write>(
 /// page cache. The files of a snapshot's directory have no in-use mark to ask: no reader
 /// keeps a snapshot's disk, VM state or sidecar cached (a clone works on its own snapshot
 /// or reflink of the disk). An external file does have readers, the running VMs of its
-/// image, so [`append_external`] calls this only for one that was not cached before the
-/// export read it. `POSIX_FADV_DONTNEED` drops clean pages that no process has mapped, so
-/// a page with a write still to reach the disk stays. The disks sort before `memory.bin`:
-/// left cached, a disk stays in the page cache while the memory image is read.
+/// image, so this is called only for one that was not cached before the export read it
+/// ([`cold`]). `POSIX_FADV_DONTNEED` drops clean pages that no process has mapped, so
+/// a page with a write still to reach the disk stays. Left cached, a disk
+/// takes the page cache from the files that follow it.
 fn drop_from_page_cache(file: &File, path: &Path) {
     if let Err(error) = posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED) {
         warn!(
@@ -1305,6 +1519,7 @@ pub(crate) mod tests {
             snapshots_dir: root.path().join("snapshots"),
             data_dir: root.path().join("data"),
             image_cache_dir: root.path().join("assets/image-cache"),
+            processors: 8,
         };
         let fake = Fake {
             root,
@@ -1996,8 +2211,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The memory image carries the in-use mark while its data is written, loses it once it
-    /// is written, and is then gone from the page cache.
+    /// The memory image carries the in-use mark while its data is written, and has lost it and is
+    /// gone from the page cache when the export ends.
     #[tokio::test]
     async fn the_memory_image_is_in_use_while_it_is_written_and_leaves_the_page_cache_after() {
         let fake = fake_snapshot();
@@ -2035,11 +2250,7 @@ pub(crate) mod tests {
             [true, true],
             "the memory image was not marked in use while its two full buffers were written"
         );
-        assert_eq!(
-            probes.last().map(|(_, held)| *held),
-            Some(false),
-            "the mark outlived the memory image's entry"
-        );
+        assert!(!in_use(&memory), "the mark outlived the export");
         assert_eq!(
             resident_pages(&mapped, 0, MEMORY_LEN),
             0,
@@ -2299,9 +2510,37 @@ pub(crate) mod tests {
         assert!(!in_use(&fake.memory()), "the failed export kept its mark");
     }
 
-    /// Every file but the memory image leaves the page cache once its entry is written: the
-    /// disk, which sorts before the memory image, is out of it while the image's data is
-    /// written, and the VM state after the export.
+    /// The image is looked through while the disk is written. An export that fails in the disk has
+    /// no reason to make the next restore of the snapshot read the image from the disk.
+    #[tokio::test]
+    async fn a_failure_before_the_memory_images_entry_leaves_a_cached_image_alone() {
+        const DISK_NAME: &[u8] = b"GNU.sparse.name=snapshot/disk/disk.raw\n";
+        let fake = fake_snapshot();
+        // More than the export's buffer holds, so the disk's entry reaches the output.
+        let disk = fake.dir().join("disk/disk.raw");
+        std::fs::remove_file(&disk).unwrap();
+        let disk_len = 2 * OUTPUT_BUFFER as u64;
+        sparse(&disk, disk_len, &[(0, pattern(8, disk_len))]);
+        let memory = File::open(fake.memory()).unwrap();
+        // SAFETY: the file is private to this test and is not written again.
+        let mapped = unsafe { MmapOptions::new().len(MEMORY_LEN as usize).map(&memory) }.unwrap();
+        std::fs::read(fake.memory()).unwrap();
+        let cached = resident_pages(&mapped, 0, MEMORY_LEN);
+        assert!(cached > 0, "control: a file that was just read is cached");
+        let out = Refusing {
+            out: SharedBuf::default(),
+            refuse: |buf: &[u8]| find(buf, DISK_NAME).is_some(),
+            refused: Default::default(),
+        };
+
+        let message = export_failure(&fake, out).await;
+
+        assert!(message.contains("writing the archive"), "{message}");
+        assert_eq!(resident_pages(&mapped, 0, MEMORY_LEN), cached);
+        assert!(!in_use(&fake.memory()), "the failed export kept its mark");
+    }
+
+    /// Every file but the memory image leaves the page cache once its entry is written.
     #[tokio::test]
     async fn the_other_files_leave_the_page_cache_once_their_entries_are_written() {
         const DISK_LEN: u64 = 4 * MIB;
@@ -2325,29 +2564,12 @@ pub(crate) mod tests {
             "control: files that were just read are in the page cache"
         );
 
-        // Each write of a full copy buffer is memory data: no other file here is that long.
-        let during = Arc::new(Mutex::new(Vec::new()));
-        let hooked = Hooked {
-            out: SharedBuf::default(),
-            before: {
-                let during = during.clone();
-                move |buf: &[u8]| {
-                    if buf.len() == CHUNK {
-                        during
-                            .lock()
-                            .unwrap()
-                            .push(resident_pages(&disk, 0, DISK_LEN));
-                    }
-                }
-            },
-        };
-        export_snapshot(&fake.host, TAG, hooked).await.unwrap();
+        export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
 
         assert_eq!(
-            *during.lock().unwrap(),
-            [0, 0],
-            "pages of the disk in the page cache while the memory image's two full buffers \
-             were written"
+            resident_pages(&disk, 0, DISK_LEN),
+            0,
+            "the exported disk is still in the page cache"
         );
         assert_eq!(
             resident_pages(&state, 0, STATE_LEN),
@@ -2604,7 +2826,15 @@ pub(crate) mod tests {
     /// export fails once the disk is streamed, and what it wrote is no archive.
     #[tokio::test]
     async fn an_image_disk_that_is_not_the_recorded_build_fails_the_export() {
-        let (fake, externals) = fake_snapshot_with_externals();
+        // Hashed ahead of the archive, and as it is sent.
+        for processors in [8, 1] {
+            refuses_another_build(processors).await;
+        }
+    }
+
+    async fn refuses_another_build(processors: usize) {
+        let (mut fake, externals) = fake_snapshot_with_externals();
+        fake.host.processors = processors;
         let recorded = std::fs::read(&externals.image_disk).unwrap();
         // The same length and the same data runs, with other bytes in them.
         let mut rebuilt = recorded.clone();
@@ -2633,6 +2863,37 @@ pub(crate) mod tests {
         std::fs::write(&externals.image_disk, &recorded).unwrap();
         let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
         read_archive(&archive).unwrap();
+    }
+
+    /// The bytes whose SHA-256 is checked are read apart from those that are sent, so a disk that
+    /// changed between the two reads has to fail too, also with the recorded bytes in one of them.
+    #[tokio::test]
+    async fn an_image_disk_that_changed_between_its_two_reads_is_refused() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        let (config, generation) = SnapshotManager::new(fake.host.snapshots_dir.clone())
+            .load_snapshot_with_generation(TAG)
+            .await
+            .unwrap();
+        let files = open_externals(TAG, &fake.host.image_cache_dir, &config).unwrap();
+        let data_dir = &fake.host.data_dir;
+        let manifest = build_manifest(data_dir, TAG, &config, &generation, None, &files).unwrap();
+        let (disk, go_on) = (&files[0], AtomicBool::new(false));
+        let runs = || FileRuns::of(&disk.file).unwrap();
+        let read = || read_image_disk(&disk.file, runs(), &manifest, &go_on).unwrap();
+        let recorded = read();
+        ensure_same_bytes(TAG, disk, &recorded.record, &read().record).unwrap();
+
+        let mut other = std::fs::read(&externals.image_disk).unwrap();
+        other[MIB as usize + 5] ^= 0x01;
+        std::fs::write(&externals.image_disk, &other).unwrap();
+        let sent = read().record;
+
+        let refused = ensure_same_bytes(TAG, disk, &sent, &recorded.record).unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("changed while snapshot 'example-tag'"),
+            "{refused}"
+        );
     }
 
     /// An identity that is not a SHA-256 (inode, size and modification time, as snapshots
@@ -2819,7 +3080,7 @@ pub(crate) mod tests {
             File::open(&externals.image_disk).unwrap(),
             File::open(&entry).unwrap(),
         );
-        // The image disk is in use: cached. The pmem entry is not: written out and dropped.
+        // The image disk is cached. The pmem entry is not: written out and dropped.
         std::fs::read(&externals.image_disk).unwrap();
         pmem.sync_all().unwrap();
         posix_fadvise(&pmem, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED).unwrap();
@@ -2834,8 +3095,8 @@ pub(crate) mod tests {
         // SAFETY: the files are private to this test and are not written again. The mappings
         // are for mincore only: no page is touched through them, so none is mapped.
         let disk = unsafe { MmapOptions::new().len(IMAGE_DISK_LEN as usize).map(&disk) }.unwrap();
-        let pmem = unsafe { MmapOptions::new().len(PMEM_LEN as usize).map(&pmem) }.unwrap();
         let cached_before = resident_pages(&disk, 0, IMAGE_DISK_LEN);
+        drop(pmem);
 
         let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
 
@@ -2853,11 +3114,34 @@ pub(crate) mod tests {
             cached_before,
             "the export dropped an image disk that was cached before it read it"
         );
+        let pmem = File::open(&entry).unwrap();
         assert_eq!(
-            resident_pages(&pmem, 0, PMEM_LEN),
-            0,
+            any_page_cached(&pmem, PMEM_LEN),
+            Some(false),
             "the export left a pmem entry cached that was not cached before it read it"
         );
+    }
+
+    /// A VM of the image that started during the export has the disk open and may have read some of
+    /// it, so a disk that was not cached before stays in the page cache too.
+    #[tokio::test]
+    async fn an_image_disk_that_a_vm_has_open_stays_in_the_page_cache() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        for with_a_vm in [true, false] {
+            let disk = File::open(&externals.image_disk).unwrap();
+            disk.sync_all().unwrap();
+            posix_fadvise(&disk, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED).unwrap();
+            let cached = any_page_cached(&disk, IMAGE_DISK_LEN);
+            assert_eq!(cached, Some(false), "control: it is not cached");
+            let vm = with_a_vm.then_some(disk);
+
+            export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+
+            drop(vm);
+            let disk = File::open(&externals.image_disk).unwrap();
+            let cached = any_page_cached(&disk, IMAGE_DISK_LEN);
+            assert_eq!(cached, Some(with_a_vm));
+        }
     }
 
     /// One sentence, with the path, for each thing a restore reads that the archive does

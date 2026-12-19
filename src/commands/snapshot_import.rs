@@ -2190,7 +2190,7 @@ mod tests {
                     .externals
                     .get(index)
                     .map_or(&b"external"[..], Vec::as_slice);
-                writer.append_external(&file_of(bytes)).unwrap();
+                writer.append_external(&file_of(bytes), None).unwrap();
             }
             writer.finish().unwrap()
         }
