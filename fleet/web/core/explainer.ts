@@ -163,42 +163,40 @@ export function explainerText(mode: ExplainerMode): string[] {
 // ---- the cookie ------------------------------------------------------------------------------
 
 /**
- * One first-party cookie holds the modes whose card a visitor dismissed: their names joined by
- * ".", in EXPLAINER_MODES order (`phones.minecraft`). It carries nothing else and is read only by
- * page.tsx, which leaves a dismissed mode's card out of the server's HTML.
+ * A dismissed mode is remembered in a first-party cookie of its own, `fleet_explained_<mode>=1`
+ * (`fleet_explained_phones=1`). Writing one mode's cookie never rewrites another's, so two
+ * dismissals whose writes arrive out of order cannot undo each other. The cookies carry nothing
+ * else and are read only by page.tsx, which leaves a dismissed mode's card out of the server's HTML.
  */
-export const EXPLAINER_COOKIE = "fleet_explained";
+export const EXPLAINER_COOKIE_PREFIX = "fleet_explained_";
 export const EXPLAINER_COOKIE_MAX_AGE_S = 365 * 24 * 60 * 60;
-/** Longer than seven names and their dots can be: anything longer is not a value this page wrote. */
-const MAX_VALUE_LEN = 64;
+/** The one value the page writes. Any other value is not a dismissal. */
+const DISMISSED = "1";
 
-/** The dismissed modes in a cookie value. A value this page did not write (another shape, an unknown name) gives no mode for its unknown parts and nothing at all when malformed. */
-export function parseExplained(value: string | undefined | null): Set<ExplainerMode> {
-  const out = new Set<ExplainerMode>();
-  if (typeof value !== "string" || value.length === 0 || value.length > MAX_VALUE_LEN || !/^[a-z]+(?:\.[a-z]+)*$/.test(value)) return out;
-  for (const part of value.split(".")) if (isExplainerMode(part)) out.add(part);
-  return out;
+export function explainerCookieName(mode: ExplainerMode): string {
+  return `${EXPLAINER_COOKIE_PREFIX}${mode}`;
 }
 
-/** The cookie's value for a set of dismissed modes, in a fixed order so equal sets write equal values. */
-export function explainedValue(modes: Iterable<ExplainerMode>): string {
-  const set = new Set(modes);
-  return EXPLAINER_MODES.filter((m) => set.has(m)).join(".");
+/** The cookie that remembers `mode`, as the server's Set-Cookie and as `document.cookie` is assigned it: first-party, the whole site, a year, Lax, and Secure over HTTPS. */
+export function explainedCookie(mode: ExplainerMode, opts: { secure: boolean }): string {
+  return `${explainerCookieName(mode)}=${DISMISSED}; Path=/; Max-Age=${EXPLAINER_COOKIE_MAX_AGE_S}; SameSite=Lax${opts.secure ? "; Secure" : ""}`;
 }
 
-/** The cookie that remembers `modes`, as the server's Set-Cookie and as `document.cookie` is assigned it: first-party, the whole site, a year, Lax, and Secure over HTTPS. */
-export function explainedCookie(modes: Iterable<ExplainerMode>, opts: { secure: boolean }): string {
-  return `${EXPLAINER_COOKIE}=${explainedValue(modes)}; Path=/; Max-Age=${EXPLAINER_COOKIE_MAX_AGE_S}; SameSite=Lax${opts.secure ? "; Secure" : ""}`;
+/** The dismissed modes, given a lookup of a cookie's value by name (Next's `cookies()`). */
+export function explainedFrom(get: (name: string) => string | undefined): Set<ExplainerMode> {
+  return new Set(EXPLAINER_MODES.filter((m) => get(explainerCookieName(m)) === DISMISSED));
 }
 
-/** The explainer cookie's value in a `Cookie` header or `document.cookie` string, or null. */
-export function explainedFromCookieHeader(header: string): string | null {
+/** The dismissed modes in a `Cookie` header or `document.cookie` string. */
+export function explainedFromCookieHeader(header: string): Set<ExplainerMode> {
+  const jar = new Map<string, string>();
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq < 0) continue;
-    if (part.slice(0, eq).trim() === EXPLAINER_COOKIE) return part.slice(eq + 1).trim();
+    const name = part.slice(0, eq).trim();
+    if (!jar.has(name)) jar.set(name, part.slice(eq + 1).trim());
   }
-  return null;
+  return explainedFrom((name) => jar.get(name));
 }
 
 /**

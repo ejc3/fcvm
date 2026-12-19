@@ -1,6 +1,8 @@
 /* The card over a demo on its first visit (Explainer.tsx). A plain translucent scrim: a backdrop
    filter would be recomputed under the card every time the demo's canvas draws. Centred on a wide
    screen, a sheet from the bottom on a phone. Text at 14 px or more at 4.5:1 or better. */
+/* The demo's wrapper (ExplainerProvider) takes no box of its own, so the page lays out as without it. */
+.explainer-page { display: contents; }
 .explainer { position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; padding: 16px; }
 .explainer-scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.55); }
 .explainer-card {

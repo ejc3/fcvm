@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { chromium } from "@playwright/test";
 import { HIDE_CSS } from "./reel-overlays.ts";
-import { EXPLAINER_COOKIE, EXPLAINER_MODES, explainedValue } from "../core/explainer.ts";
+import { EXPLAINER_MODES, explainerCookieName } from "../core/explainer.ts";
 
 const DURATION_S = 26;
 const SETTLE_S = 5; // after the overlays are hidden, before the clip starts
@@ -39,7 +39,7 @@ await ctx.route(`${origin}/**`, async (route) => {
 });
 // The wall's explainer card is the page's, drawn over the scene: the reel's browser has dismissed
 // every card, so the page's HTML holds none (app/_wall/Explainer.tsx).
-await ctx.addCookies([{ name: EXPLAINER_COOKIE, value: explainedValue(EXPLAINER_MODES), url: origin, sameSite: "Lax" }]);
+await ctx.addCookies(EXPLAINER_MODES.map((m) => ({ name: explainerCookieName(m), value: "1", url: origin, sameSite: "Lax" as const })));
 const t0 = Date.now(); // Playwright starts the video inside newPage
 /** A refusal: close the browser (it would keep the process alive), remove the work files, exit 1. */
 async function die(message: string): Promise<never> {

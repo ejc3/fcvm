@@ -1,16 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
-  EXPLAINER_COOKIE,
   EXPLAINER_COOKIE_MAX_AGE_S,
   EXPLAINER_MODES,
   EXPLAINERS,
   explainedCookie,
+  explainedFrom,
   explainedFromCookieHeader,
-  explainedValue,
+  explainerCookieName,
   explainerModeOf,
   explainerOpensItself,
   explainerText,
-  parseExplained,
   type ExplainerMode,
 } from "../explainer.ts";
 
@@ -67,45 +66,31 @@ describe("the explainer cards", () => {
   });
 });
 
-describe("the dismissal cookie", () => {
-  it("reads the modes this page writes, in any order, and drops unknown names", () => {
-    expect([...parseExplained("phones.minecraft")].sort()).toEqual(["minecraft", "phones"]);
-    expect([...parseExplained("minecraft.phones.phones")].sort()).toEqual(["minecraft", "phones"]);
-    expect([...parseExplained("wall.tv.starts")].sort()).toEqual(["starts", "wall"]);
-    expect([...parseExplained("toString.valueOf")]).toEqual([]);
+describe("the dismissal cookies", () => {
+  it("one cookie per mode, named for it", () => {
+    expect(EXPLAINER_MODES.map(explainerCookieName)).toEqual(EXPLAINER_MODES.map((m) => `fleet_explained_${m}`));
   });
 
-  it("refuses a value it did not write", () => {
-    for (const v of [undefined, null, "", ".", "phones.", ".phones", "phones..wall", "Phones", "phones,wall", "phones wall", "phones%2Ewall", "\"phones\"", "phones;wall", "a".repeat(65), `${EXPLAINER_MODES.join(".")}.x`.repeat(2)]) {
-      expect([...parseExplained(v)], String(v)).toEqual([]);
+  it("reads the modes whose cookie this page wrote, and nothing else", () => {
+    expect([...explainedFromCookieHeader("a=1; fleet_explained_phones=1; fleet_explained_minecraft=1; b=2")]).toEqual(["phones", "minecraft"]);
+    expect([...explainedFromCookieHeader("fleet_explained_wall=1")]).toEqual(["wall"]);
+    for (const h of ["", "fleet_explained_wall=0", "fleet_explained_wall=", "fleet_explained_wall=true", "fleet_explained_wall=1x", "xfleet_explained_wall=1", "fleet_explained_tv=1", "fleet_explained_constructor=1", "fleet_explained_toString=1", "fleet_explained=wall", "fleet_explained_wall"]) {
+      expect([...explainedFromCookieHeader(h)], h).toEqual([]);
     }
-  });
-
-  it("writes a canonical value that reads back as the same set", () => {
-    expect(explainedValue(["starts", "phones", "phones", "wall"])).toBe("wall.phones.starts");
-    expect(explainedValue([])).toBe("");
-    const all = explainedValue(EXPLAINER_MODES);
-    expect(all.length).toBeLessThanOrEqual(64);
-    expect([...parseExplained(all)]).toEqual([...EXPLAINER_MODES]);
-    for (const m of EXPLAINER_MODES) expect([...parseExplained(explainedValue([m]))]).toEqual([m]);
+    const jar: Record<string, string> = { fleet_explained_starts: "1", fleet_explained_pages: "2" };
+    expect([...explainedFrom((n) => jar[n])]).toEqual(["starts"]);
   });
 
   it("is first-party, for the whole site, kept a year, Lax, and Secure over HTTPS", () => {
-    expect(explainedCookie(["potato", "wall"], { secure: true })).toBe(`${EXPLAINER_COOKIE}=wall.potato; Path=/; Max-Age=31536000; SameSite=Lax; Secure`);
-    expect(explainedCookie(["potato"], { secure: false })).toBe(`${EXPLAINER_COOKIE}=potato; Path=/; Max-Age=31536000; SameSite=Lax`);
+    expect(explainedCookie("potato", { secure: true })).toBe("fleet_explained_potato=1; Path=/; Max-Age=31536000; SameSite=Lax; Secure");
+    expect(explainedCookie("potato", { secure: false })).toBe("fleet_explained_potato=1; Path=/; Max-Age=31536000; SameSite=Lax");
     expect(EXPLAINER_COOKIE_MAX_AGE_S).toBe(365 * 24 * 3600);
-    expect(explainedCookie(["wall"], { secure: true })).not.toMatch(/Domain=/i);
-  });
-
-  it("finds its value in a cookie string among others", () => {
-    expect(explainedFromCookieHeader(`a=1; ${EXPLAINER_COOKIE}=phones.wall; b=2`)).toBe("phones.wall");
-    expect(explainedFromCookieHeader(`${EXPLAINER_COOKIE}=wall`)).toBe("wall");
-    expect(explainedFromCookieHeader(`x${EXPLAINER_COOKIE}=wall; other=1`)).toBeNull();
-    expect(explainedFromCookieHeader("")).toBeNull();
+    expect(explainedCookie("wall", { secure: true })).not.toMatch(/Domain=/i);
+    for (const m of EXPLAINER_MODES) expect([...explainedFromCookieHeader(explainedCookie(m, { secure: true }).split(";")[0]!)]).toEqual([m]);
   });
 
   it("a dismissed mode's card stays closed; another mode's still opens; the deployment setting can keep all closed", () => {
-    const d = parseExplained("phones");
+    const d = explainedFromCookieHeader("fleet_explained_phones=1");
     expect(explainerOpensItself("phones", d, undefined)).toBe(false);
     expect(explainerOpensItself("minecraft", d, undefined)).toBe(true);
     expect(explainerOpensItself("minecraft", d, "closed")).toBe(false);

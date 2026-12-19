@@ -201,13 +201,13 @@ running there, what to try and what is notable (`core/explainer.ts`, `app/_wall/
 Close or Escape dismisses it, and "About this demo" opens it again. That control is an icon after
 the mode links, and a line of text in the "What is this?" panel and in the wall's About drawer.
 The wall's desktop row has no room for the icon, and neither has potato's row at 320 px. The
-dismissed modes are kept in one first-party cookie, `fleet_explained` (the modes' names joined by
-`.`, `Path=/`, a year, `SameSite=Lax`, `Secure` over HTTPS), which `page.tsx` reads, so a
-dismissed card is never in the server's HTML. Close writes it from script and posts the mode to
+dismissed modes are kept in first-party cookies, one per mode (`fleet_explained_<mode>=1`, `Path=/`,
+a year, `SameSite=Lax`, `Secure` over HTTPS), which `page.tsx` reads, so a dismissed card is
+never in the server's HTML. Close writes the mode's cookie from script and posts the mode to
 `/explained` (`app/explained/route.ts`), whose `Set-Cookie` sets it again: Safari keeps a cookie
-written by script for 7 days at most. `FLEET_EXPLAINERS=closed` keeps every card closed
-until its control opens it; the mock suites run that way, and `playwright.explainer.config.ts`
-runs the cards as a first visit gets them.
+written by script for 7 days at most. While a card is open the demo under it is `inert`.
+`FLEET_EXPLAINERS=closed` keeps every card closed until its control opens it; the mock suites run
+that way, and `playwright.explainer.config.ts` runs the cards as a first visit gets them.
 
 ## Production
 

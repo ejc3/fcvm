@@ -5,7 +5,8 @@
 
 import { expect, test, type Page, type Response } from "@playwright/test";
 import { mkdirSync } from "node:fs";
-import { EXPLAINER_COOKIE, EXPLAINER_MODES, EXPLAINERS, LEAD, REOPEN, type ExplainerMode } from "../core/explainer.ts";
+import { admin, mockState } from "./helpers.ts";
+import { EXPLAINER_MODES, EXPLAINERS, LEAD, REOPEN, explainedFrom, explainerCookieName, type ExplainerMode } from "../core/explainer.ts";
 
 const href = (m: ExplainerMode) => (m === "wall" ? "/" : `/?mode=${m}`);
 const card = (page: Page) => page.getByTestId("explainer");
@@ -28,9 +29,10 @@ const explainedPost = (page: Page): Promise<Response> =>
  */
 const hydrated = (page: Page) => expect(dialog(page)).toBeFocused();
 
-async function cookieValue(page: Page): Promise<string | null> {
-  const c = (await page.context().cookies()).find((x) => x.name === EXPLAINER_COOKIE);
-  return c?.value ?? null;
+/** The modes the browser's cookies dismiss, as page.tsx reads them. */
+async function dismissed(page: Page): Promise<ExplainerMode[]> {
+  const jar = await page.context().cookies();
+  return [...explainedFrom((name) => jar.find((c) => c.name === name)?.value)];
 }
 
 test("a first visit gets the card in the server's HTML, as a labelled dialog that takes focus", async ({ page }) => {
@@ -56,8 +58,8 @@ test("Close hides it and remembers it: a reload's HTML has no card", async ({ pa
   await hydrated(page);
   await page.getByTestId("explainer-close").click();
   await expect(card(page)).toHaveCount(0);
-  expect(await cookieValue(page)).toBe("minecraft");
-  const cookie = (await page.context().cookies()).find((x) => x.name === EXPLAINER_COOKIE)!;
+  expect(await dismissed(page)).toEqual(["minecraft"]);
+  const cookie = (await page.context().cookies()).find((x) => x.name === explainerCookieName("minecraft"))!;
   expect(cookie.path).toBe("/");
   expect(cookie.sameSite).toBe("Lax");
   expect(cookie.expires - Date.now() / 1000).toBeGreaterThan(364 * 24 * 3600);
@@ -70,20 +72,21 @@ test("Close hides it and remembers it: a reload's HTML has no card", async ({ pa
   expect(await card(page).count()).toBe(0);
 });
 
-test("the server sets the dismissal cookie as well, for a year, adding to the modes already dismissed", async ({ page }) => {
+test("the server sets the mode's dismissal cookie as well, for a year, and the other modes' stay", async ({ page }) => {
   await page.goto(href("phones"));
   await hydrated(page);
   let posted = explainedPost(page);
   await page.getByTestId("explainer-close").click();
   let r = await posted;
   expect(r.status()).toBe(204);
-  expect(await r.headerValue("set-cookie")).toBe(`${EXPLAINER_COOKIE}=phones; Path=/; Max-Age=31536000; SameSite=Lax`);
+  expect(await r.headerValue("set-cookie")).toBe("fleet_explained_phones=1; Path=/; Max-Age=31536000; SameSite=Lax");
   await page.goto(href("windows"));
   await expect(dialog(page)).toBeFocused();
   posted = explainedPost(page);
   await page.keyboard.press("Escape");
   r = await posted;
-  expect(await r.headerValue("set-cookie")).toBe(`${EXPLAINER_COOKIE}=phones.windows; Path=/; Max-Age=31536000; SameSite=Lax`);
+  expect(await r.headerValue("set-cookie")).toBe("fleet_explained_windows=1; Path=/; Max-Age=31536000; SameSite=Lax");
+  expect(await dismissed(page)).toEqual(["phones", "windows"]);
 });
 
 test("while the card is open nothing behind it takes focus or sees a key", async ({ page }) => {
@@ -105,6 +108,30 @@ test("while the card is open nothing behind it takes focus or sees a key", async
   await page.keyboard.press("p");
   await expect(dialog(page)).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { seen: string[] }).seen)).toEqual([]);
+});
+
+test("what the demo mounts while the card is open is behind it too: a sleeping fleet's Wake takes no focus and no Enter", async ({ page }) => {
+  const power = async () => ((await mockState()).state as unknown as { fleet: { power: { state: string } } }).fleet.power.state;
+  await page.goto(href("phones"));
+  await hydrated(page);
+  // The fleet falls asleep with the card open, so the sleep card and its Wake button mount after it.
+  await admin("/mock/power", { sleep: true, hold: true });
+  try {
+    const wake = page.getByTestId("wake");
+    await expect(wake).toBeAttached();
+    await wake.evaluate((el) => {
+      (window as unknown as { wakes: number }).wakes = 0;
+      el.addEventListener("click", () => (window as unknown as { wakes: number }).wakes++);
+    });
+    expect(await wake.evaluate((el) => { (el as HTMLElement).focus(); return document.activeElement === el; })).toBe(false);
+    // Enter's click, if the button had focus, fires while the key is handled, before press() returns.
+    await page.keyboard.press("Enter");
+    expect(await page.evaluate(() => (window as unknown as { wakes: number }).wakes)).toBe(0);
+    await expect(dialog(page)).toBeVisible();
+  } finally {
+    await admin("/mock/power", { wake: true });
+    await expect.poll(power, { timeout: 30_000 }).toBe("awake");
+  }
 });
 
 test("closing a first-visit card leaves focus on a control where the row has no About icon", async ({ page }) => {
@@ -129,7 +156,7 @@ test("Escape closes it, focus goes to the top row's control, and nothing of the 
   await hydrated(page);
   await page.keyboard.press("Escape");
   await expect(card(page)).toHaveCount(0);
-  expect(await cookieValue(page)).toBe("potato");
+  expect(await dismissed(page)).toEqual(["potato"]);
   const open = page.getByTestId("explainer-open").filter({ visible: true }).first();
   await expect(open).toBeFocused();
   const atCentre = await page.evaluate(() => document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2)?.closest(".explainer") ?? null);
@@ -148,7 +175,7 @@ test("dismissing one mode leaves the other modes' cards", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: EXPLAINERS.minecraft.title })).toBeVisible();
   await hydrated(page);
   await page.keyboard.press("Escape");
-  expect(await cookieValue(page)).toBe("phones.minecraft");
+  expect(await dismissed(page)).toEqual(["phones", "minecraft"]);
   await page.goto(href("phones"));
   await expect(page.getByTestId("explainer-open").filter({ visible: true }).first()).toBeVisible();
   expect(await card(page).count()).toBe(0);
@@ -172,7 +199,7 @@ test("the top row's control opens a dismissed card again, and closing it returns
   await page.getByTestId("explainer-scrim").click({ position: { x: 5, y: 5 } });
   await expect(card(page)).toHaveCount(0);
   await expect(open).toBeFocused();
-  expect(await cookieValue(page)).toBe("windows");
+  expect(await dismissed(page)).toEqual(["windows"]);
 });
 
 test("every card fits the screen, scrolls nothing sideways and keeps its text and button readable", async ({ page }, info) => {
