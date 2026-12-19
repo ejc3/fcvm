@@ -31,10 +31,10 @@ The host kernel is built from the running kernel's config, `kernel/host-arm64.co
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-    fuse3 libfuse3-dev libclang-dev clang musl-tools \
-    iproute2 iptables passt qemu-utils e2fsprogs uidmap jq \
-    build-essential bc bison flex libssl-dev libelf-dev libdw-dev \
-    debhelper rsync kmod cpio patch
+    git jq qemu-utils busybox-static pkg-config libssl-dev clang libclang-dev make \
+    podman skopeo uidmap slirp4netns fuse3 libfuse3-dev passt btrfs-progs musl-tools \
+    iproute2 iptables e2fsprogs libseccomp-dev zstd \
+    build-essential bc bison flex libelf-dev libdw-dev debhelper rsync kmod cpio patch
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
 git clone https://github.com/ejc3/fcvm.git && cd fcvm
 make install-host-kernel   # builds fcvm, then the kernel; writes kvm-arm.mode=nested arm64.nv2 to GRUB
@@ -58,9 +58,9 @@ ls -la /dev/kvm
 
 ## Getting the Nested Kernel
 
-If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it does not, or you need the features fcvm's host patches provide, install fcvm's host kernel (Step 2) and reboot before installing the nested kernel:
-
 Build fcvm first if you skipped Step 2 (`make build` in a checkout, with the packages from Step 2) and set `FCVM` as above.
+
+If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it does not, or you need the features fcvm's host patches provide, install fcvm's host kernel (Step 2) and reboot before installing the nested kernel:
 
 ```bash
 uname -r   # must be a 7.3 release

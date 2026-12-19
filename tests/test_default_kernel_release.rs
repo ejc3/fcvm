@@ -1,10 +1,10 @@
 //! Release invariants for the guest kernels that `kernels.yml` builds and publishes.
 
-use fcvm::setup::KernelProfile;
 use fcvm::setup::kernel::{
     compute_profile_kernel_sha_at_root, custom_kernel_filename, custom_kernel_release_tag,
     vm_kernel_patches_dir,
 };
+use fcvm::setup::KernelProfile;
 use serde_norway::Value as YamlValue;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1832,19 +1832,22 @@ fn the_x86_64_nested_notes_describe_the_flow_that_works() {
 
     // What both rest on: the profile runs the [firecracker] build, which saves KVM's nested
     // state. A Firecracker pinned for this profile alone could lack it.
+    // A profile without one takes kernel_profiles.default's, so that one counts too.
     let config = rootfs_config();
-    let profile = &config["kernel_profiles"]["nested"]["amd64"];
-    for key in [
-        "firecracker_repo",
-        "firecracker_branch",
-        "firecracker_commit",
-        "firecracker_bin",
-    ] {
-        assert!(
-            profile.get(key).is_none(),
-            "kernel_profiles.nested.amd64 sets {key}: the notes and NESTED.md say it runs the \
-             [firecracker] build, which saves KVM's nested state"
-        );
+    for name in ["nested", "default"] {
+        let profile = &config["kernel_profiles"][name]["amd64"];
+        for key in [
+            "firecracker_repo",
+            "firecracker_branch",
+            "firecracker_commit",
+            "firecracker_bin",
+        ] {
+            assert!(
+                profile.get(key).is_none(),
+                "kernel_profiles.{name}.amd64 sets {key}: the notes and NESTED.md say nested \
+                 x86_64 runs the [firecracker] build, which saves KVM's nested state"
+            );
+        }
     }
 }
 
