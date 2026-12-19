@@ -1468,6 +1468,20 @@ impl PastaNetwork {
         Ok(kept.get_or_init(|| answer).clone())
     }
 
+    /// Whether this host reaches IPv6 addresses beyond its own links. A global address says
+    /// so. Without one, the route table does not: a container on slirp4netns and a host
+    /// that was given a prefix and no address both have a link-local address and a default
+    /// route over it, and only the container's leads anywhere. So a name server of the host
+    /// with a global IPv6 address is asked, and its answer is the evidence.
+    fn ipv6_reaches_out(host_ipv6: Option<&str>, name_servers: &[String]) -> bool {
+        host_ipv6.is_some() || {
+            let global = name_servers.iter().filter_map(|server| {
+                Self::first_global_ipv6(server.parse::<std::net::Ipv6Addr>().ok())
+            });
+            super::silent_nameservers::one_answers(global.map(std::net::IpAddr::V6))
+        }
+    }
+
     /// The first global-scope IPv6 address of this network namespace's interfaces that is
     /// not a unique local one (fd00::/8), from one netlink dump of the IPv6 addresses: no
     /// process is started. Only addresses are asked for. A dump of the links as well, which
@@ -1651,9 +1665,11 @@ impl PastaNetwork {
             push("--no-ra");
             push("--no-dhcpv6");
         } else {
-            // No host IPv6: pasta runs IPv6 in local mode, with no outbound address, so
-            // the guest reaches the gateway and nothing beyond it. The gateway is mapped
-            // to the host's ::1 explicitly: local mode maps nothing by itself, and the
+            // No global address on the host, so none is named for pasta to send from.
+            // On a host with an IPv6 route the kernel picks the address, and a guest that
+            // is given a default route (`ipv6_reaches_out`) uses it. Without one pasta runs
+            // IPv6 in local mode and the guest reaches the gateway alone. The gateway is
+            // mapped to the host's ::1 explicitly: local mode maps nothing by itself, and the
             // IPv4 gateway keeps its default mapping to 127.0.0.1. A host service that
             // listens on ::1 alone is then reachable (#1026).
             push("-a");
@@ -2502,14 +2518,20 @@ impl NetworkManager for PastaNetwork {
         let guest_mac = generate_mac();
 
         // The guest always gets IPv6 to its gateway, which pasta maps to the host's ::1.
-        // Beyond the gateway only when the host has a global IPv6 address; without one
-        // pasta runs IPv6 in local mode and the guest gets no default route
-        // (`build_pasta_args`).
+        // Beyond the gateway only when the host itself gets there (`ipv6_reaches_out`);
+        // the guest of a host that does not gets no default route.
         let (guest_ipv6, host_ipv6) = (
             Some(self.guest_ipv6.clone()),
             Some(GUEST_IPV6_GATEWAY.to_string()),
         );
-        let guest_ipv6_local_only = self.host_ipv6().is_none();
+        let found = self.host_ipv6();
+        // Off the runtime's thread: it can wait for a name server's answer.
+        let guest_ipv6_local_only = !tokio::task::spawn_blocking(move || {
+            let servers = super::host_name_servers();
+            Self::ipv6_reaches_out(found.as_deref(), &servers)
+        })
+        .await
+        .context("asking whether the host reaches IPv6 addresses")?;
 
         // Each scheme gets its own proxy; one without a variable uses the other's, as
         // the guest's single URL did before they could differ.
@@ -5321,6 +5343,107 @@ mod tests {
                     .stdin(Stdio::null())
                     .output()
                     .unwrap_or_else(|e| panic!("running {argv:?} beside PID {}: {e}", self.pid))
+            }
+        }
+
+        /// Two hosts have the same link-local address and the same default route over it.
+        /// Behind the first one's route a name server answers, as in a container on
+        /// slirp4netns: its guest gets a default route, without which it reaches no name
+        /// server. Behind the second one's nothing does, as on a host that was given an IPv6
+        /// prefix and no address: its guest gets none, and a connection fails at once.
+        #[test]
+        fn a_link_local_host_reaches_out_only_when_a_server_beyond_the_link_answers() {
+            const PART: &str = "FCVM_TEST_LINK_LOCAL_HOST";
+            const SERVER: &str = "2001:db8::53";
+            match std::env::var(PART).as_deref() {
+                Ok("host") => {
+                    let reaches = PastaNetwork::ipv6_reaches_out(None, &[SERVER.to_string()]);
+                    println!("reaches out: {reaches}");
+                    return;
+                }
+                Ok("server") => {
+                    let socket = std::net::UdpSocket::bind((SERVER, 53)).unwrap();
+                    println!("the server listens");
+                    let mut question = [0; 512];
+                    while let Ok((length, from)) = socket.recv_from(&mut question) {
+                        question[2] |= 0x80;
+                        let _ = socket.send_to(&question[..length], from);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let test = std::env::current_exe().expect("finding this test binary");
+            let test = test.to_str().expect("the test binary's path is UTF-8");
+            let name = std::thread::current().name().expect("test name").to_owned();
+            // This test again, as `part`, inside `namespaces`.
+            let again = |namespaces: &Holder, part: &str| {
+                let mut command = Command::new(&namespaces.enter[0]);
+                command
+                    .args(&namespaces.enter[1..])
+                    .args([test, "--exact", &name, "--nocapture"])
+                    .env(PART, part)
+                    .stdin(Stdio::null());
+                command
+            };
+            for answered in [true, false] {
+                let host = Holder::start(&[]);
+                let beyond = Holder::start(&host.enter);
+                let run = |namespaces: &Holder, script: &str| {
+                    let ran = namespaces.run(&["sh", "-c", script]);
+                    assert!(
+                        ran.status.success(),
+                        "`{script}`: {}",
+                        String::from_utf8_lossy(&ran.stderr)
+                    );
+                };
+                run(
+                    &host,
+                    &format!(
+                        "ip link add up0 type veth peer name down0 netns {} \
+                         && ip -6 addr add fe80::1/64 dev up0 nodad && ip link set up0 up",
+                        beyond.pid
+                    ),
+                );
+                run(
+                    &beyond,
+                    &format!(
+                        "ip -6 addr add fe80::2/64 dev down0 nodad && ip link set down0 up \
+                         && ip link set lo up && ip -6 addr add {SERVER}/128 dev lo nodad"
+                    ),
+                );
+                run(&host, "ip -6 route add default via fe80::2 dev up0");
+                // Each end of a new link drops what it sends until the kernel has marked it
+                // up, which takes up to a second. The question waits for 300 ms only.
+                for (namespaces, link) in [(&host, "up0"), (&beyond, "down0")] {
+                    run(
+                        namespaces,
+                        &format!(
+                            "for i in $(seq 1 500); do ip link show {link} \
+                             | grep -q 'state UP' && exit 0; sleep 0.02; done; exit 1"
+                        ),
+                    );
+                }
+                let _server = answered.then(|| {
+                    let mut server = spawn(again(&beyond, "server").stdout(Stdio::piped()));
+                    let said = std::io::BufReader::new(server.stdout.take().unwrap());
+                    let listens = |line: std::io::Result<String>| {
+                        line.is_ok_and(|line| line.contains("the server listens"))
+                    };
+                    assert!(said.lines().any(listens), "the server did not start");
+                    server
+                });
+                let ran = again(&host, "host")
+                    .output()
+                    .expect("running the host's part");
+                let said = String::from_utf8_lossy(&ran.stdout);
+                assert!(
+                    said.contains(&format!("reaches out: {answered}")),
+                    "with a server that {} the host left with {}, printing {said:?} and {:?}",
+                    if answered { "answers" } else { "is not there" },
+                    ran.status,
+                    String::from_utf8_lossy(&ran.stderr)
+                );
             }
         }
 

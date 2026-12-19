@@ -237,6 +237,23 @@ pub fn silent_nameservers(servers: &[String]) -> Vec<String> {
     silent_within(servers, DNS_PORT, FIRST_ANSWER, THE_OTHERS)
 }
 
+/// Whether one of `servers` answers. They are asked at the same time, and with none to ask
+/// this is false at once.
+pub(super) fn one_answers(servers: impl Iterator<Item = IpAddr>) -> bool {
+    let (say, said) = mpsc::channel();
+    for server in servers {
+        let say = say.clone();
+        std::thread::spawn(move || {
+            if answers(SocketAddr::new(server, DNS_PORT), FIRST_ANSWER).unwrap_or(false) {
+                let _ = say.send(());
+            }
+        });
+    }
+    // Every thread ends within the wait, and the last one's end closes the channel.
+    drop(say);
+    said.recv().is_ok()
+}
+
 fn silent_within(
     servers: &[String],
     port: u16,
