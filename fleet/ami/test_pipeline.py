@@ -825,6 +825,15 @@ class PipelineTests(unittest.TestCase):
         self.assertGreaterEqual(int(re.search(r"pub const NEIGH_PER_VM: u64 = (\d+);", agent).group(1)), 20)
         self.assertGreaterEqual(int(re.search(r"pub const NEIGH_PER_VM_V4: u64 = (\d+);", agent).group(1)), 3)
 
+    def test_host_image_forwards_ipv4_for_the_bridged_starts_vms(self):
+        # The Starts demo's base VM is bridged when the agent is root, and fcvm refuses bridged
+        # networking on a host with net.ipv4.ip_forward off (require_ip_forwarding,
+        # src/network/portmap.rs). podman turns it on with its first bridge container, so without
+        # the image's own setting the demo waited for a Windows sandbox (#2780).
+        source = (HERE / "host/build.sh").read_text()
+        conf = re.search(r"cat > /etc/sysctl\.d/99-fcvm\.conf <<'X'\n(.*?)\nX\n", source, re.S).group(1)
+        self.assertIn("net.ipv4.ip_forward=1", conf.splitlines())
+
     def test_the_agent_starts_after_the_sysctls_are_applied(self):
         # The agent reads the neighbour limits when it starts. /etc/sysctl.d is applied by
         # systemd-sysctl before sysinit.target, and a unit with systemd's default dependencies
