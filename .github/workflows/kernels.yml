@@ -405,15 +405,15 @@ jobs:
           - **Host**: x86_64 with Intel VT-x or AMD-V (AWS: c5.metal or another bare-metal instance)
           - **Host KVM**: nested virtualization enabled (\`nested=1\` for \`kvm_intel\` or \`kvm_amd\`)
 
-          ## Known limitation
+          ## Snapshots
 
-          x86 nested KVM does not survive a snapshot restore of the outer VM (#664). An outer VM that fcvm restores from its snapshot cache has no usable VMX, and an inner VM started in it times out. Start the outer VM with \`--no-snapshot\` so it cold boots, as below. The inner-VM tests run on arm64 only, so CI does not cover this flow on x86_64.
+          An outer VM restored from fcvm's snapshot cache can run inner VMs: the Firecracker build this profile runs saves and restores KVM's nested state (\`KVM_GET_NESTED_STATE\`). Before it did, a restored outer VM had no usable VMX and had to be started with \`--no-snapshot\` (#664). CI's x64 SnapshotEnabled lane runs \`test_nested_l2_nfs\` and \`test_nested_run_fcvm_inside_vm\` in a restored outer VM.
 
           ## Usage
 
           \`\`\`bash
           fcvm setup --kernel-profile nested
-          fcvm podman run --kernel-profile nested --privileged --no-snapshot --name outer alpine:latest
+          fcvm podman run --kernel-profile nested --privileged --name outer alpine:latest
           # Inside VM: fcvm podman run --name inner alpine:latest
           \`\`\`
           "

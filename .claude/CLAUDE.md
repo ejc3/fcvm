@@ -1855,8 +1855,8 @@ host-only KVM exit patches.
 
 ### How It Works
 
-1. Set `FCVM_NV2=1` environment variable (auto-set when `--kernel-profile nested` is used)
-2. fcvm passes `--enable-nv2` to Firecracker, which enables `HAS_EL2` vCPU feature
+1. The nested profile sets `firecracker_args = "--enable-nv2"` (`rootfs-config.toml`)
+2. fcvm passes `--enable-nv2` to Firecracker, which enables the `HAS_EL2` vCPU feature
 3. vCPU boots at EL2h in VHE mode (E2H=1) so guest kernel sees HYP mode available
 4. EL2 registers are initialized: HCR_EL2, VMPIDR_EL2, VPIDR_EL2
 5. Guest kernel initializes KVM: "VHE mode initialized successfully"
