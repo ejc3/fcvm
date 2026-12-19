@@ -1212,12 +1212,13 @@ print("warm-log-permissions-pass")
     def test_failed_phase_archives_metadata_before_cleanup_without_repeating_the_phase(self):
         self.worker.fail_phase = "host/build.sh build"
         original = self.driver.guest
-        def guest_call(slot, action, *arguments):
+        def guest_call(slot, action, *arguments, **options):
             if action == "export-diagnostics" and slot == "host-build":
                 self.assertEqual(self.broker.slots[slot]["state"], "running")
                 self.assertIn(arguments, [(CONFIG["bucket"], self.driver.builder_prefixes[slot],
                     CONFIG["asset_region"], "host", phase) for phase in ("prep", "build")])
-            return original(slot, action, *arguments)
+                self.assertEqual(options, {"limit": pipeline.ARCHIVE_SECONDS})
+            return original(slot, action, *arguments, **options)
         output = io.StringIO()
         with patch.object(self.driver, "guest", side_effect=guest_call), contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(RuntimeError, "isolated builder command failed"):
@@ -1406,14 +1407,18 @@ print("warm-log-permissions-pass")
     def test_a_successful_phase_archives_its_whole_log_and_step_times(self):
         prefix = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
         self.driver.builder_prefixes["host-build"] = prefix
+        self.driver.deadline = 9100
         receipts = {"export-diagnostics": {"sha256": "8" * 64, "size": 1024**3, "version_id": "log-v1"},
                     "export-steps": {"sha256": "9" * 64, "size": 45, "version_id": "steps-v1"}}
         output = io.StringIO()
         with patch.object(self.driver, "shell") as shell, contextlib.redirect_stdout(output), \
-             patch.object(self.driver, "guest", side_effect=lambda slot, action, *arguments: receipts[action]) as export:
+             patch.object(self.driver, "guest", side_effect=lambda slot, action, *arguments, limit: receipts[action]) as export:
             self.driver.phase("host-build", "host", "build")
         # The previous build's step file goes before the phase runs, so it cannot stand for this one.
-        self.assertTrue(shell.call_args.args[1].startswith("rm -f /var/lib/fleet-ami/build.steps\nbash "))
+        # The log is emptied first, so whatever fails, the archived log is this phase's, never the last one's.
+        self.assertEqual(shell.call_args.args[1],
+            "{ rm -f /var/lib/fleet-ami/build.steps\nbash " + f"{pipeline.REMOTE}/fleet/ami/host/build.sh build; }} "
+            + "> /var/log/fleet-image-phase.log 2>&1")
         self.assertEqual([item.args for item in export.call_args_list],
             [("host-build", action, CONFIG["bucket"], prefix, CONFIG["asset_region"], "host", "build")
              for action in ("export-diagnostics", "export-steps")])
@@ -1424,15 +1429,67 @@ print("warm-log-permissions-pass")
 
     def test_an_archive_failure_never_fails_a_successful_phase(self):
         self.driver.builder_prefixes["host-build"] = "builders/arn:aws:ec2:us-east-1:111111111111:instance/i-" + "a" * 17 + "/"
+        self.driver.deadline = 9100
         for failure in (RuntimeError("private-error-canary"), {"sha256": "8" * 64, "size": 1024**3 + 1, "version_id": "v"}):
+            attempted = []
+            def export(slot, action, *arguments, limit):
+                attempted.append(action)
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
             output = io.StringIO()
             with self.subTest(failure=type(failure).__name__), patch.object(self.driver, "shell"), \
-                 patch.object(self.driver, "guest", side_effect=failure if isinstance(failure, Exception) else lambda *a: failure), \
-                 contextlib.redirect_stdout(output):
+                 patch.object(self.driver, "guest", side_effect=export), contextlib.redirect_stdout(output):
                 self.driver.phase("host-build", "host", "build")
+            # Both archives were tried, and each failure was reported without failing the phase.
+            self.assertEqual(attempted, ["export-diagnostics", "export-steps"])
             self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
                 [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
                  {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
+
+    def hanging_archives(self):
+        """A builder whose phase command succeeds and whose archive commands stay InProgress."""
+        instance = "i-" + "a" * 17
+        self.broker.slots["host-build"] = {"instance_id": instance, "state": "running", "boot": 1}
+        self.driver.instances["host-build"] = instance
+        self.driver.builder_prefixes["host-build"] = "builders/arn:aws:ec2:us-east-1:111111111111:instance/" + instance + "/"
+        original = self.broker.invoke
+        def invoke(**arguments):
+            request = json.loads(arguments["Payload"])
+            response = original(**arguments)
+            if request["action"] == "command_status":
+                sent = self.worker.commands[int(request["command_id"].rsplit("-", 1)[1]) - 1]
+                if "export-" in sent["Parameters"]["commands"][0]:
+                    value = json.loads(response["Payload"].read())
+                    value["status"], value["response_code"] = "InProgress", None
+                    response["Payload"] = io.BytesIO(json.dumps(value).encode())
+            return response
+        return patch.object(self.broker, "invoke", side_effect=invoke)
+
+    def test_a_hung_archive_keeps_the_rest_of_the_build_s_time(self):
+        self.driver.deadline = 9100
+        output = io.StringIO()
+        with self.hanging_archives(), contextlib.redirect_stdout(output):
+            self.driver.phase("host-build", "host", "build")
+        # Each archive gives up after its own limit, not the build's: the build keeps its time.
+        self.assertLessEqual(self.now, 100 + 10 + 2 * pipeline.ARCHIVE_SECONDS + 20)
+        self.assertGreater(self.driver.remaining(), 9100 - 100 - 10 - 2 * pipeline.ARCHIVE_SECONDS - 20)
+        exports = [item for item in self.worker.commands if "export-" in item["Parameters"]["commands"][0]]
+        self.assertEqual([item["Parameters"]["executionTimeout"] for item in exports],
+                         [[str(pipeline.ARCHIVE_SECONDS)]] * 2)
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
+             {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
+
+    def test_a_successful_phase_skips_its_archive_without_time_for_it(self):
+        self.driver.deadline = self.now + pipeline.ARCHIVE_SECONDS  # the phase itself finishes at once here
+        output = io.StringIO()
+        with self.hanging_archives(), contextlib.redirect_stdout(output):
+            self.driver.phase("host-build", "host", "build")
+        self.assertFalse(any("export-" in item["Parameters"]["commands"][0] for item in self.worker.commands))
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
+             {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
 
     def test_an_uncertain_phase_archives_nothing(self):
         with patch.object(self.driver, "shell", side_effect=TimeoutError("unknown command delivery")), \

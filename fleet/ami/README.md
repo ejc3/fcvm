@@ -36,7 +36,9 @@ any other line or name (`pipeline_guest.py` `PHASE_STEPS`). SSM and CI receive o
 metadata: `phaseDiagnostics` for a failed phase's log, the row the factory's failure report reads,
 `phaseLog` for a successful one's, and `phaseSteps`. A failed archive is printed as
 `"archived": false` and fails nothing: cleanup still runs and a failed phase's own error is
-preserved. An unreachable builder or uncertain command delivery may leave no archive. A failed
+preserved. Each archive command runs and is waited for at most `ARCHIVE_SECONDS` (300 s,
+`pipeline.py`), not the rest of the build's deadline, and a successful phase with no more than
+that left archives nothing, so archiving never takes the time a later step needs. An unreachable builder or uncertain command delivery may leave no archive. A failed
 phase's last line is `PHASE <phase> FAILED (exit <n>) at line <n>`, the line of its `build.sh`,
 and the executor names the slot and the step a build failed at (`factoryStepFailed`): both are
 words and numbers the public tree fixes, so the factory can report them without any text of the

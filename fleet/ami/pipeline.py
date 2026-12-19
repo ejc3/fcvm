@@ -43,6 +43,9 @@ GUEST_STEPS = {"export-renderer": "export-renderer", "seal": "seal", "verify": "
 # STEPS_LIMIT).
 LOG_LIMIT = 1024**3
 STEPS_LIMIT = 64 * 1024
+# How long archiving one phase's log or step times may take. A hung archive gives up after this, so it
+# cannot spend the build's own time; a successful phase with less time than this left archives nothing.
+ARCHIVE_SECONDS = 300
 
 
 def viewer_summary(failures):
@@ -223,18 +226,25 @@ class Pipeline:
                         raise
                     self.sleep(min(0.5, retry_until - self.clock()))
 
-    def wait(self, predicate, *, cleanup=False):
+    def wait(self, predicate, *, cleanup=False, until=None):
         while True:
             self.remaining(cleanup=cleanup)
             value = predicate()
             if value:
                 return value
-            self.sleep(min(10, self.remaining(cleanup=cleanup)))
+            left = self.remaining(cleanup=cleanup)
+            if until is not None:
+                left = min(left, int(until - self.clock()))
+                if left <= 0:
+                    raise TimeoutError("the builder command did not finish within its own limit")
+            self.sleep(min(10, left))
 
-    def shell(self, slot, command, *, json_result=False):
-        """Submit once. An uncertain send never replays a phase or launches a replacement."""
+    def shell(self, slot, command, *, json_result=False, limit=None):
+        """Submit once. An uncertain send never replays a phase or launches a replacement. With a limit, the
+        command runs and is waited for at most that many seconds, not the rest of the build's time."""
         require(slot in self.instances, "the broker has not assigned this slot")
-        seconds = min(9000, self.remaining())
+        seconds = min(9000, self.remaining(), limit or 9000)
+        until = self.clock() + seconds if limit else None
         ssm = self.worker.client("ssm")
         result = ssm.send_command(InstanceIds=[self.instances[slot]],
             DocumentName=self.config["document"], TimeoutSeconds=min(600, seconds),
@@ -254,13 +264,13 @@ class Pipeline:
             require(len(output.encode()) <= 24000, "builder receipt is too large")
             return {"output": output}
 
-        output = self.wait(complete)["output"]
+        output = self.wait(complete, until=until)["output"]
         return json.loads(output) if json_result else None
 
-    def guest(self, slot, action, *arguments):
+    def guest(self, slot, action, *arguments, limit=None):
         if action in GUEST_STEPS:
             self.steps[slot] = GUEST_STEPS[action]
-        return self.shell(slot, shlex.join([GUEST_PYTHON, GUEST, action, *arguments]), json_result=True)
+        return self.shell(slot, shlex.join([GUEST_PYTHON, GUEST, action, *arguments]), json_result=True, limit=limit)
 
     def install(self, slot):
         self.steps[slot] = "install"
@@ -342,8 +352,10 @@ class Pipeline:
         # after every phase whose end is known. A builder from a base image keeps that image's step
         # file, which must not stand for this phase's should the phase end before writing its own.
         try:
-            self.shell(slot, "rm -f " + shlex.quote(f"/var/lib/fleet-ami/{phase}.steps") + "\n"
-                       + "bash " + shlex.join([path, phase]) + " > /var/log/fleet-image-phase.log 2>&1")
+            # One redirect over both: the log is emptied before anything runs, so a failed removal is this
+            # phase's evidence too, and the previous phase's log can never be archived under this phase.
+            self.shell(slot, "{ rm -f " + shlex.quote(f"/var/lib/fleet-ami/{phase}.steps") + "\n"
+                       + "bash " + shlex.join([path, phase]) + "; } > /var/log/fleet-image-phase.log 2>&1")
         except BuilderCommandFailed:
             self.archive_phase(slot, kind, phase, failed=True)
             raise
@@ -357,8 +369,10 @@ class Pipeline:
         for action, row, limit in (("export-diagnostics", "phaseDiagnostics" if failed else "phaseLog", LOG_LIMIT),
                                    ("export-steps", "phaseSteps", STEPS_LIMIT)):
             try:
+                # A successful phase leaves the rest of the build its time: no archive without room for it.
+                require(failed or self.remaining() > ARCHIVE_SECONDS, "no time left to archive the phase")
                 receipt = self.guest(slot, action, self.config["bucket"], self.builder_prefixes[slot],
-                                     self.config["asset_region"], kind, phase)
+                                     self.config["asset_region"], kind, phase, limit=ARCHIVE_SECONDS)
                 require(re.fullmatch(r"[0-9a-f]{64}", receipt.get("sha256", ""))
                         and type(receipt.get("size")) is int and 0 < receipt["size"] <= limit
                         and isinstance(receipt.get("version_id"), str) and 0 < len(receipt["version_id"]) <= 1024
