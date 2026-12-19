@@ -1343,12 +1343,32 @@ fn memory_list(config: &crate::storage::SnapshotConfig, name: &str) -> Result<(M
     Ok((runs, overlay))
 }
 
-/// The generation of the snapshot `name` in `snapshots`, and the list of its memory's data. The
-/// snapshot's lock is held while both are read, so they are of one generation.
-async fn memory_to_hold(
-    snapshots: PathBuf,
-    name: &str,
-) -> Result<(uuid::Uuid, crate::storage::memory_runs::MemoryRuns)> {
+/// The disks that still arrive for the snapshot of `config`, to drop from the page cache later
+/// ([`crate::storage::arrival::open_incomplete_disks`]). Without them only their pages stay, so a
+/// failure is logged.
+fn arriving_disks_of(
+    config: &crate::storage::SnapshotConfig,
+) -> Vec<crate::storage::arrival::ArrivingDisk> {
+    let image = config.metadata.image_disk_path.as_deref();
+    crate::storage::arrival::open_incomplete_disks(&config.disk_path, image).unwrap_or_else(
+        |error| {
+            warn!(error = %format!("{error:#}"), "arrived disks stay in the page cache");
+            Vec::new()
+        },
+    )
+}
+
+/// What `snapshot hold` needs of the snapshot `name`: its generation, the list of its memory's
+/// data, and the disks that arrive with it.
+type ToHold = (
+    uuid::Uuid,
+    crate::storage::memory_runs::MemoryRuns,
+    Vec<crate::storage::arrival::ArrivingDisk>,
+);
+
+/// Reads what `snapshot hold` needs of the snapshot `name` in `snapshots`. The snapshot's lock is
+/// held meanwhile, so all of it is of one generation, and that of an image disk that arrives.
+async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
     validate_snapshot_name(name)?;
     let _generation =
         super::common::acquire_snapshot_dir_lock(&snapshots.join(name), false).await?;
@@ -1357,7 +1377,11 @@ async fn memory_to_hold(
         .await
         .context("loading snapshot configuration")?;
     let runs = arriving_memory_runs(&config, name)?;
-    Ok((config.generation_id, runs))
+    let image = config.metadata.image_disk_path.as_deref();
+    let _image = image
+        .map(super::podman::lock_incomplete_image_disk)
+        .transpose()?;
+    Ok((config.generation_id, runs, arriving_disks_of(&config)))
 }
 
 /// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
@@ -1374,7 +1398,10 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
         }
         stop.cancel();
     });
-    let (of, runs) = memory_to_hold(paths::snapshot_dir(), &args.snapshot).await?;
+    let (of, runs, disks) = memory_to_hold(paths::snapshot_dir(), &args.snapshot).await?;
+    // A VM may be asked for long after they are whole, and `snapshot run` drops only those that
+    // arrive then.
+    crate::storage::arrival::drop_from_cache(disks);
     let owners = crate::reclaim::owner_dir()?;
     let held = crate::uffd::hold(runs, of, &args.memory_from, &owners, &cancel);
     let Some(held) = held.await? else {
@@ -5517,6 +5544,8 @@ async fn cmd_snapshot_run_inner(
         }
         None => None,
     };
+    // Before the clone takes them, and while the locks of the snapshot and of the image are held.
+    let arriving_disks = arriving_disks_of(&snapshot_config);
     // Host-observed end-to-end restore clock: from the start of the restore
     // call through the guest's ACK, and from the prefill when guest memory was
     // prefilled, since that copy is part of loading it. Published as ack_ms in
@@ -5742,6 +5771,7 @@ async fn cmd_snapshot_run_inner(
             warn!(%error, "could not write the restored record to stdout");
         }
     }
+    crate::storage::arrival::drop_from_cache(arriving_disks);
     // The clone is acknowledged; replace the spare it used (once: a later failure finds
     // nothing to give back).
     if let Some(gate) = prefilled_restore.take() {
@@ -10387,6 +10417,28 @@ mod tests {
             error.contains("0.0.0.0:8080:80/tcp and 8080:443/tcp"),
             "{error}"
         );
+    }
+
+    /// A disk that is whole by the time the guest answers went through the page cache as well, and
+    /// the locks that keep a disk and its table together are given back after the restore.
+    #[test]
+    fn a_clones_arriving_disks_are_found_before_it_runs() {
+        let source = include_str!("snapshot.rs");
+        let body = &source[source.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("no {text}"));
+        let found = at("arriving_disks_of(");
+        assert!(at("lock_incomplete_image_disk(") < found);
+        assert!(found < at("super::common::restore_from_snapshot("));
+        assert!(at("drop(image_disk_lock)") < at("drop_from_cache("));
+        let holds = &source[source.find("async fn memory_to_hold(").unwrap()..];
+        let holds = &holds[..holds.find("cancel.cancelled().await").unwrap()];
+        let at = |text: &str| {
+            holds
+                .find(text)
+                .unwrap_or_else(|| panic!("no {text} in hold"))
+        };
+        assert!(at("lock_incomplete_image_disk") < at("arriving_disks_of("));
+        assert!(at("arriving_disks_of(") < at("drop_from_cache("));
     }
 
     /// While a tag is replaced, its config and its list of memory can be of two generations.

@@ -2224,15 +2224,7 @@ fn arriving_disk_needs_a_vmm_that_waits(
     if waits {
         return Ok(());
     }
-    let disks = disk
-        .parent()
-        .context("the snapshot's disk has no directory")?;
-    let mut arriving = crate::storage::arrival::incomplete_in(disks)?;
-    if let Some(image) = image_disk {
-        if crate::storage::arrival::is_incomplete(image)? {
-            arriving.push(image.to_path_buf());
-        }
-    }
+    let arriving = crate::storage::arrival::incomplete_disks(disk, image_disk)?;
     if let Some(disk) = arriving.first() {
         bail!(
             "the disk {} is still arriving, and only a Firecracker whose --version says \
