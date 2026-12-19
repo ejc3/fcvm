@@ -525,7 +525,8 @@ class Pipeline:
             with lock:
                 if not first:
                     first.append(error)
-            self.report_failure(slot)
+                    # under the lock: the side whose error is raised is the side that is reported
+                    self.report_failure(slot)
         def host():
             try:
                 return self.build_host(renderer_ready)
