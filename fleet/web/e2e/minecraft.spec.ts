@@ -1030,58 +1030,97 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
   });
 
   test("a 3D tile's message while its view is not there fits inside the tile, on a short phone too", async ({ page }, info) => {
-    test.setTimeout(600_000);
     // 2026-12-19, staging at 390 px wide: a 58 px tile read "onnectin" over "to mc-35.", both
-    // ends of each line cut off by the tile's edge.
-    const sizes = isPhone(info) ? [page.viewportSize()!, { width: 390, height: 664 }] : [page.viewportSize()!, { width: 720, height: 640 }];
-    const outside = () =>
+    // ends of each line cut off by the tile's edge. At 360x600 the tiles are 47 px.
+    test.setTimeout(600_000);
+    const sizes = isPhone(info)
+      ? [page.viewportSize()!, { width: 390, height: 664 }, { width: 360, height: 600 }]
+      : [page.viewportSize()!, { width: 720, height: 640 }];
+    // What each tile shows: the words a viewer sees (the short form in a small tile, drawn as
+    // generated content) and every box of them or of Retry that leaves the tile.
+    const look = () =>
       page.evaluate(() => {
         const bad: string[] = [];
+        const seen: { tile: string; full: string; shown: string }[] = [];
         for (const tile of document.querySelectorAll<HTMLElement>(".mc-tile")) {
           const box = tile.getBoundingClientRect();
+          const inside = (r: DOMRect) => r.left >= box.left - 0.5 && r.right <= box.right + 0.5 && r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5;
+          const name = tile.dataset.testid!;
           for (const el of tile.querySelectorAll<HTMLElement>(".stream .text, .stream .btn")) {
+            const r = el.getBoundingClientRect();
             const range = document.createRange();
             range.selectNodeContents(el);
-            for (const r of [el.getBoundingClientRect(), range.getBoundingClientRect()]) {
-              if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5)
-                bad.push(`${tile.dataset.testid} "${el.textContent}" is ${Math.round(r.width)}x${Math.round(r.height)} px in a ${Math.round(box.width)}x${Math.round(box.height)} px tile`);
+            const small = box.width < 160 || box.height < 160;
+            const after = getComputedStyle(el, "::after").content;
+            if (el.classList.contains("text")) {
+              const shown = small && el.dataset.short ? el.dataset.short : el.textContent!;
+              seen.push({ tile: name, full: el.textContent!, shown });
+              // the short form is what is drawn, at a size that can be read
+              if (small && !after.startsWith(`"${el.dataset.short}"`)) bad.push(`${name} draws ${after} for "${el.textContent}" in a ${Math.round(box.width)} px tile`);
+              if (r.width < 1 || r.height < 1) bad.push(`${name} "${shown}" is drawn ${Math.round(r.width)}x${Math.round(r.height)} px`);
             }
+            for (const q of [r, range.getBoundingClientRect()])
+              if (!inside(q)) bad.push(`${name} "${el.textContent}" is ${Math.round(q.width)}x${Math.round(q.height)} px in a ${Math.round(box.width)}x${Math.round(box.height)} px tile`);
           }
         }
-        return [...new Set(bad)];
+        return { bad, seen };
       });
-    // While every handshake is left unanswered each tile says it is connecting; once the view
-    // server is down, each says it cannot reach its view, with a Retry. Every message is measured
-    // as it is shown.
-    const watch = async (cut: Set<string>, said: Set<string>, count: () => Promise<number>) => {
-      await expect
-        .poll(
-          async () => {
-            for (const b of await outside()) cut.add(b);
-            for (const t of await page.locator(".mc-tile .stream .text").allTextContents()) said.add(t.replace(/mc-\d+/, "mc-N"));
-            return count();
-          },
-          // a hang guard: after many failed connects Chromium holds a tile's next handshake back for seconds
-          { timeout: 120_000, intervals: [100] },
-        )
-        .toBe(6);
-      for (const b of await outside()) cut.add(b);
+    const cut = new Set<string>();
+    const shown = new Set<string>();
+    const note = async () => {
+      const { bad, seen } = await look();
+      for (const b of bad) cut.add(b);
+      for (const x of seen) shown.add(x.shown.replace(/mc-\d+/, "mc-N"));
+      return seen;
     };
+    // Nothing on the stage moves by itself, so the six tiles stay the same six servers.
+    await page.emulateMedia({ reducedMotion: "reduce" });
     try {
       for (const size of sizes) {
+        cut.clear();
+        shown.clear();
+        // Every handshake is held: each tile says it is connecting. Then the view server is
+        // down: each says it cannot reach its view, with a Retry.
         await admin("/mock/fault", { minecraft_down: false, minecraft_hang: true });
         await page.setViewportSize(size);
         await openField(page, 512);
         await expect(page.locator(".mc-tile")).toHaveCount(6);
-        const cut = new Set<string>();
-        const said = new Set<string>();
-        await watch(cut, said, () => page.locator(".mc-tile .stream .text").count());
+        const connecting = new Set<string>();
+        // a hang guard: after many failed connects Chromium holds a tile's next handshake back for seconds
+        await expect
+          .poll(
+            async () => {
+              for (const x of await note()) if (x.full.startsWith("Connecting to ")) connecting.add(x.tile);
+              return connecting.size;
+            },
+            { timeout: 120_000, intervals: [100] },
+          )
+          .toBe(6);
         await admin("/mock/fault", { minecraft_hang: false, minecraft_down: true });
-        await watch(cut, said, () => page.locator(".mc-tile .stream .btn").count());
-        expect([...said], `${size.width}x${size.height}`).toEqual(expect.arrayContaining(["Connecting to mc-N.", "Cannot reach mc-N's view. Trying again."]));
-        expect([...cut], `${size.width}x${size.height}`).toEqual([]);
+        await expect
+          .poll(
+            async () => {
+              await note();
+              return page.locator(".mc-tile .stream .btn").count();
+            },
+            { timeout: 120_000, intervals: [100] },
+          )
+          .toBe(6);
+        const failed = await note();
+        const at = `${size.width}x${size.height}`;
+        expect([...cut], at).toEqual([]);
+        const tile = (await page.locator(".mc-tile").first().boundingBox())!;
+        const small = tile.width < 160 || tile.height < 160;
+        expect([...shown], at).toEqual(expect.arrayContaining(small ? ["Opening", "No view"] : ["Connecting to mc-N.", "Cannot reach mc-N's view. Trying again."]));
+        // the whole sentence is what a screen reader reads, in a small tile too
+        const cdp = await page.context().newCDPSession(page);
+        const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as { nodes: { ignored: boolean; role?: { value: string }; name?: { value: string } }[] };
+        const read = new Set(nodes.filter((n) => !n.ignored && n.role?.value === "StaticText").map((n) => n.name?.value));
+        for (const x of failed) expect(read.has(x.full), `${at} ${x.tile}: "${x.full}" read out`).toBe(true);
+        expect(read.has("No view"), at).toBe(false);
+        await cdp.detach();
         const dir = process.env.FLEET_SCREENSHOT_DIR;
-        if (dir) await page.screenshot({ path: `${dir}/minecraft-field-stream-${size.width}x${size.height}.png` });
+        if (dir) await page.screenshot({ path: `${dir}/minecraft-field-stream-${at}.png` });
       }
     } finally {
       await admin("/mock/fault", { minecraft_hang: false, minecraft_down: false });

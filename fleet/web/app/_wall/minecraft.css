@@ -52,19 +52,20 @@
 .mc-tile .stream { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 12px; text-align: center; font: 400 14px/1.35 var(--sans); color: var(--muted); }
 .mc-tile .stream.failed .text { color: var(--refused); }
 .mc-tile .stream .btn.mini { min-height: 32px; padding: 0 14px; font-size: 13px; pointer-events: auto; }
-/* A tile too small for the sentence (a phone's six are 58 px across) says it in a word or two,
-   its caption naming the server; the sentence stays in the page, at no size, for a screen reader. */
+/* A tile too small for the sentence (a phone's six are 47 to 106 px across) says it in a word,
+   its caption naming the server; the sentence stays in the page, at no size, for a screen reader.
+   The first `content` is for a browser without generated-content alt text, which drops the second. */
 .mc-tile { container-type: size; }
 @container (max-width: 159px) or (max-height: 159px) {
   .mc-tile .stream { gap: 4px; padding: 4px; }
   .mc-tile .stream .text[data-short] { font-size: 0; line-height: 0; }
-  .mc-tile .stream .text[data-short]::after { content: attr(data-short) / ""; font-size: 12px; line-height: 1.2; }
+  .mc-tile .stream .text[data-short]::after { content: attr(data-short); content: attr(data-short) / ""; font-size: 12px; line-height: 1.2; white-space: nowrap; }
   .mc-tile .stream .btn.mini { min-height: 24px; padding: 0 8px; font-size: 12px; }
 }
 @container (max-width: 79px) or (max-height: 79px) {
   .mc-tile .stream { gap: 2px; padding: 2px; }
   .mc-tile .stream .text[data-short]::after { font-size: 10px; }
-  .mc-tile .stream .btn.mini { min-height: 20px; padding: 0 5px; font-size: 11px; }
+  .mc-tile .stream .btn.mini { padding: 0 5px; font-size: 11px; }
 }
 .mc-tile .timer { font: 500 18px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
 .mc-tile .error { font: 400 13px/1.3 var(--sans); color: var(--refused); overflow-wrap: anywhere; text-align: center; }

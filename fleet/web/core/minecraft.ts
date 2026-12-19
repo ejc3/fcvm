@@ -906,7 +906,7 @@ export interface MinecraftCard {
   socket: { url: string; first: string; key: string } | null;
   /** What the tile shows over its canvas while its world is not coming in; null once it is. */
   stream: string | null;
-  /** `stream` in a few words, for a tile too small to hold it; the caption under the tile names the server. */
+  /** `stream` in at most 8 letters, for a tile too small to hold it (a phone's can be 47 px); the caption under the tile names the server. */
   streamShort: string | null;
   /** The stream failed: the tile offers to try again now. */
   streamFailed: boolean;
@@ -1306,12 +1306,12 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       if (first === null)
         return s.admission?.locked === true ? { text: NO_VIDEO_TILE, short: "No video", failed: false } : { text: `Waiting for the fleet to admit this page.`, short: "Waiting", failed: false };
       if (s.net.family === null) return { text: "Finding the way to the servers.", short: "Waiting", failed: false };
-      return { text: `${slot} has no ${s.net.family === "v6" ? "IPv6" : "IPv4"} address yet.`, short: "No address", failed: false };
+      return { text: `${slot} has no ${s.net.family === "v6" ? "IPv6" : "IPv4"} address yet.`, short: "No IP yet", failed: false };
     }
     const since = live?.connectingSince ?? null;
     const late = since !== null && inp.now - since >= MC_CONNECT_DEADLINE_MS;
     if ((live?.failures ?? 0) > 0 || late) return { text: `Cannot reach ${slot}'s view. Trying again.`, short: "No view", failed: true };
-    return { text: `Connecting to ${slot}.`, short: "Connecting", failed: false };
+    return { text: `Connecting to ${slot}.`, short: "Opening", failed: false };
   };
   const pinnedNow = new Set((inp.pins ?? []).filter((x) => inp.now - x.at < PIN_MS).map((x) => `mc-${x.n}`));
   const cards: MinecraftCard[] = m.tiles.map((t) => {
