@@ -411,11 +411,18 @@ fn resident_run(
 /// offset to its end and looks at every dirty run there. Reads that miss the page cache, and
 /// the writeback that would end it, wait for the same lock. A file of 122,070 dirty runs
 /// answered 26 seeks a second, which is hours for the walk, and its dirty pages stayed dirty.
-/// Written to disk first (4.1 s for its 8 GB), the walk took 0.3 s. Not `sync_file_range`,
-/// which does nothing on overlayfs, where the store of a container can be.
+/// Written to disk first (4.1 s for its 8 GB), the walk took 0.3 s.
+///
+/// The store of a container can be on overlayfs. There `sync_file_range` does nothing, and on one
+/// mounted `volatile`, as podman mounts the root of a container it removes at its end, neither do
+/// `fsync` and `fdatasync`. FIEMAP goes to the file underneath
+/// ([`crate::storage::disk::write_back_dirty_pages`]). FUSE has none, and takes the `fdatasync`.
 pub(crate) fn flush_for_hole_walk(file: &File) -> Result<()> {
-    file.sync_data()
-        .context("flushing a file before walking its holes")
+    match crate::storage::disk::write_back_dirty_pages(file) {
+        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => file.sync_data(),
+        written => written,
+    }
+    .context("flushing a file before walking its holes")
 }
 
 /// Call `each(start, end)` for every data run of the first `len` bytes of `file`, in order,
@@ -824,9 +831,9 @@ mod tests {
         position(plain, "for_each_data_run", "try_for_each_data_run(");
 
         let flush = function_body(source, "pub(crate) fn flush_for_hole_walk(");
-        position(flush, "flush_for_hole_walk", "file.sync_data()");
         assert!(
-            !flush.contains("if "),
+            position(flush, "flush_for_hole_walk", "write_back_dirty_pages(file)")
+                < position(flush, "flush_for_hole_walk", "file.sync_data()"),
             "every file is flushed, whatever its filesystem"
         );
 
