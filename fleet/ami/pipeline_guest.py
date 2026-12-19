@@ -46,7 +46,7 @@ STEPS_LIMIT = 64 * 1024
 # The steps each phase marks (`step <name>` in its build.sh): its step file may name these and no
 # others, so only words the public tree fixes, and numbers, leave the builder.
 PHASE_STEPS = {
-    ("host", "prep"): {"packages", "settings", "units", "checkout", "host-kernel"},
+    ("host", "prep"): {"packages", "settings", "units", "checkout", "compile", "host-kernel", "carry"},
     ("host", "build"): {"store", "checkout", "compile", "setup-gpu", "renderer-image", "warm", "warm-root",
                         "potato-image", "starts-image", "minecraft-image", "phone-profile", "phone-emulator",
                         "phone-system", "phone-apps", "phone-image", "phone-warm", "cloud-hypervisor",
@@ -56,7 +56,7 @@ PHASE_STEPS = {
     ("tile", "image"): {"load", "first-frame"},
     ("tile", "trace"): {"trace"},
     ("tile", "bake"): {"clean"},
-    ("renders", "prep"): {"packages", "settings", "units", "checkout", "host-kernel"},
+    ("renders", "prep"): {"packages", "settings", "units", "checkout", "compile", "host-kernel", "carry"},
     ("renders", "build"): {"store", "checkout", "compile", "setup-default", "bench-image", "kitesurf",
                            "agent-env", "agent-check"},
     ("renders", "bake"): {"units", "prune", "pack", "clean"},

@@ -96,6 +96,14 @@ as_user() {
     XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" bash -c "$1"
 }
 
+# carry save|restore: prep's cargo target across the reboot to the build phase (common/cargo-carry.sh).
+# A key or target that cannot be read is passed empty, which the script takes as a miss.
+carry() {
+  local target key
+  target=$(as_user "cd $SRC && make -s cargo-target-link >&2 && readlink -f target") || target=
+  key=$(as_user "cd $SRC && bash $HERE/../common/cargo-carry.sh key") || key=
+  bash "$HERE/../common/cargo-carry.sh" "$1" "$S/cargo-carry" "$target" "$key"
+}
 case "$PHASE" in
 prep)
   step packages
@@ -192,6 +200,8 @@ X
   [ -d "$SRC/.git" ] || as_user "git clone -q https://github.com/ejc3/fcvm.git $SRC"
   as_user "cd $SRC && git fetch -q origin && git checkout -q -f --detach $FCVM_COMMIT && git clean -q -fd && git log --oneline -1"
   as_user "cd $SRC && make setup-btrfs"
+  step compile
+  as_user "cd $SRC && make build"
   step host-kernel
   as_user "cd $SRC && make install-host-kernel"
   printf '# fcvm renders host: the recorded campaign'"'"'s boot line (renders.conf)\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' \
@@ -202,6 +212,10 @@ X
   case "$release" in *-fcvm-*) ;; *) echo "GRUB's default is not fcvm's host kernel: '$release'"; exit 1 ;; esac
   echo "$release" > /etc/fcvm-fleet/renders-kernel
   echo "next boot: $release"
+  step carry
+  # The reboot formats the store and the cargo target on it: the compile above goes to the root
+  # volume, for the build phase's compile of the same commit (common/cargo-carry.sh).
+  carry save
   ;;
 build)
   step store
@@ -228,6 +242,9 @@ build)
   bg_start fleet-ami-kitesurf "$L/kitesurf.log" -- sudo -u "$U" -H env PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     bash "$HERE/kitesurf-dist.sh" "$SRC" "$RENDERS_KITESURF" "$RENDERS_DIST" "$RENDERS_KITESURF_REV"
   step compile
+  # The reboot formatted the store and the cargo target on it; prep's compile of this commit
+  # comes back from the root volume when its key matches, and make build finds it fresh.
+  carry restore
   as_user "cd $SRC && make build"
   step setup-default
   as_user "cd $SRC && make setup-default"
@@ -299,6 +316,7 @@ bake)
   # The image's pieces are all still in place once the build-only state is gone.
   rm -rf "$UH/.cargo" "$UH/.rustup"
   rm -f "$SRC/target"
+  rm -rf "$S/cargo-carry" "$S/cargo-carry.tmp"
   python3 "$HERE/host-check.py" host
   journalctl --rotate >/dev/null 2>&1 || true
   journalctl --vacuum-time=1s >/dev/null 2>&1 || true

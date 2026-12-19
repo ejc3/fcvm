@@ -111,6 +111,14 @@ as_user() {
     XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus bash -c "$1"
 }
 
+# carry save|restore: prep's cargo target across the reboot to the build phase (common/cargo-carry.sh).
+# A key or target that cannot be read is passed empty, which the script takes as a miss.
+carry() {
+  local target key
+  target=$(as_user "cd $SRC && make -s cargo-target-link >&2 && readlink -f target") || target=
+  key=$(as_user "cd $SRC && bash $HERE/../common/cargo-carry.sh key") || key=
+  bash "$HERE/../common/cargo-carry.sh" "$1" "$S/cargo-carry" "$target" "$key"
+}
 case "$PHASE" in
 prep)
   step packages
@@ -228,8 +236,14 @@ X
   # store.sh mounted the store as root's: hand it to the user before the first cargo build,
   # or the build falls back to a target beside the checkout (see the build phase).
   as_user "cd $SRC && make setup-btrfs"
+  step compile
+  as_user "cd $SRC && make build"
   step host-kernel
   as_user "cd $SRC && make install-host-kernel"
+  step carry
+  # The reboot formats the store and the cargo target on it: the compile above goes to the root
+  # volume, for the build phase's compile of the same commit (common/cargo-carry.sh).
+  carry save
   ;;
 build)
   step store
@@ -304,6 +318,9 @@ build)
   bg_start fleet-ami-minecraft-image "$L/minecraft-image.log" -- sudo -u "$U" -H env PATH="$UH/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     bash -c "cd $SRC && make minecraft-image MINECRAFT_IMAGE=localhost/fcvm-minecraft:fleet MINECRAFT_PODMAN='sudo podman'"
   step compile
+  # The reboot formatted the store and the cargo target on it; prep's compile of this commit
+  # comes back from the root volume when its key matches, and make build finds it fresh.
+  carry restore
   as_user "cd $SRC && make build"
   step setup-gpu
   as_user "cd $SRC && make setup-gpu"
@@ -508,6 +525,7 @@ bake)
   journalctl --rotate >/dev/null 2>&1 || true
   journalctl --vacuum-time=1s >/dev/null 2>&1 || true
   rm -f "$SRC/target"
+  rm -rf "$S/cargo-carry" "$S/cargo-carry.tmp"
   $APT clean
   cloud-init clean --logs --seed
   rm -f /var/lib/fcvm-fleet/log-ship.json
