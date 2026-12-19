@@ -235,6 +235,29 @@ fn put_all(uffd: &Uffd, pieces: &[Piece<'_>]) -> Result<()> {
     })
 }
 
+/// Why `base` did not open. `snapshot hold` prints `/proc/<its pid>/fd/<n>`, which is gone once
+/// that process has ended.
+fn open_failure(base: &Path, error: std::io::Error) -> anyhow::Error {
+    let held_by = base.strip_prefix("/proc").ok().and_then(|rest| {
+        let mut parts = rest.iter();
+        let pid = parts.next()?.to_str()?.parse::<u32>().ok()?;
+        (parts.next()? == "fd" && parts.next().is_some() && parts.next().is_none()).then_some(pid)
+    });
+    match held_by {
+        Some(pid)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !Path::new(&format!("/proc/{pid}")).exists() =>
+        {
+            anyhow::anyhow!(
+                "{}: process {pid} has ended, so the `snapshot hold` that printed this path no \
+                 longer holds the memory; start `snapshot hold` again and use the path it prints",
+                base.display()
+            )
+        }
+        _ => anyhow::Error::new(error).context(format!("opening {}", base.display())),
+    }
+}
+
 /// The memory server of one restore on held memory.
 pub struct MemoryBase {
     vmm: UnixListener,
@@ -255,15 +278,23 @@ impl MemoryBase {
         len: u64,
         overlay: Option<Overlay>,
     ) -> Result<Self> {
-        let file = File::open(base).with_context(|| format!("opening {}", base.display()))?;
+        let file = File::open(base).map_err(|error| open_failure(base, error))?;
         let about = file.metadata().context("reading the held memory's size")?;
         ensure!(
-            about.len() == len && overlay.as_ref().is_none_or(|it| it.image_len() == len),
-            "the snapshot has {len} bytes of memory, {} has {}, and its overlay is of {:?}",
+            about.len() == len,
+            "the snapshot has {len} bytes of memory and {} has {}, so it is not memory that \
+             `snapshot hold` holds for this snapshot",
             base.display(),
-            about.len(),
-            overlay.as_ref().map(Overlay::image_len)
+            about.len()
         );
+        if let Some(overlay) = &overlay {
+            ensure!(
+                overlay.image_len() == len,
+                "the snapshot has {len} bytes of memory and its overlay is of an image of {} \
+                 bytes",
+                overlay.image_len()
+            );
+        }
         let sealed = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK;
         // SAFETY: a call that only reads the seals of an open descriptor.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
@@ -448,6 +479,54 @@ mod tests {
     fn runs(list: &[(usize, usize)]) -> Vec<(u64, u64)> {
         let bytes = |pages: usize| (pages * P) as u64;
         list.iter().map(|(at, n)| (bytes(*at), bytes(*n))).collect()
+    }
+
+    /// A file of another length is refused by saying it is not held memory, and with no
+    /// overlay the message says nothing of one (#2774: it printed "its overlay is of None").
+    #[test]
+    fn a_file_of_another_length_is_not_held_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hostname");
+        std::fs::write(&file, b"example-name\n").unwrap();
+        let error = MemoryBase::bind(dir.path(), &file, OF, LEN, None)
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap();
+        assert_eq!(
+            error,
+            format!(
+                "the snapshot has {LEN} bytes of memory and {} has 13, so it is not memory \
+                 that `snapshot hold` holds for this snapshot",
+                file.display()
+            )
+        );
+    }
+
+    /// The path a `snapshot hold` printed, once that process has ended, is refused by saying so
+    /// (#2774: it was a bare ENOENT on the /proc path).
+    #[test]
+    fn the_path_of_a_hold_that_ended_says_the_hold_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let gone = PathBuf::from(format!("/proc/{pid}/fd/3"));
+        let error = MemoryBase::bind(dir.path(), &gone, OF, LEN, None)
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap();
+        assert!(
+            error.contains(&format!("process {pid} has ended"))
+                && error.contains("start `snapshot hold` again"),
+            "{error}"
+        );
+        // Any other path that is not there keeps the system's reason.
+        let missing = dir.path().join("missing");
+        let error = MemoryBase::bind(dir.path(), &missing, OF, LEN, None)
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap();
+        assert!(error.starts_with("opening "), "{error}");
     }
 
     /// Held memory with pages 1 to 3 and 6 to 11 of data, each filled with its number plus 1.

@@ -1276,9 +1276,14 @@ async fn record_write_set_by_probe(
     }
 }
 
-/// The list of the data in the memory of a snapshot that `--memory-from` restores.
-fn arriving_memory_runs(config: &crate::storage::SnapshotConfig, name: &str) -> Result<MemoryRuns> {
-    let (runs, overlay) = memory_list(config, name)?;
+/// The list of the data in the memory of a snapshot that `--memory-from` restores. `flag` is
+/// the option the user gave, which the refusals name.
+fn arriving_memory_runs(
+    config: &crate::storage::SnapshotConfig,
+    name: &str,
+    flag: &str,
+) -> Result<MemoryRuns> {
+    let (runs, overlay) = memory_list(config, name, flag)?;
     anyhow::ensure!(
         !overlay,
         "{name} is only what changed in the snapshot it was made from: `snapshot run --snapshot \
@@ -1296,9 +1301,9 @@ fn check_overlay(
     dir: Option<&Path>,
 ) -> Result<()> {
     let Some(dir) = dir else {
-        return arriving_memory_runs(config, name).map(drop);
+        return arriving_memory_runs(config, name, "--memory-base").map(drop);
     };
-    let (runs, overlay) = memory_list(config, name)?;
+    let (runs, overlay) = memory_list(config, name, "--memory-base")?;
     let path = dir.join(crate::storage::memory_runs::MEMORY_RUNS_FILE);
     anyhow::ensure!(
         overlay && runs == MemoryRuns::read_overlay(&path)?,
@@ -1322,15 +1327,20 @@ fn snapshot_disks(config: &crate::storage::SnapshotConfig) -> Result<Vec<(String
 }
 
 /// The list that a snapshot imported with --memory-arrives has in place of its memory image, and
-/// whether it is one of an overlay.
-fn memory_list(config: &crate::storage::SnapshotConfig, name: &str) -> Result<(MemoryRuns, bool)> {
+/// whether it is one of an overlay. `flag` is the option the user gave (`--memory-from` or
+/// `--memory-base`), which the refusals name.
+fn memory_list(
+    config: &crate::storage::SnapshotConfig,
+    name: &str,
+    flag: &str,
+) -> Result<(MemoryRuns, bool)> {
     use crate::storage::memory_runs::beside;
     let list = beside(&config.memory_path).with_context(|| {
-        format!("--memory-from is for a snapshot imported with --memory-arrives, and {name} is not")
+        format!("{flag} is for a snapshot imported with --memory-arrives, and {name} is not")
     })?;
     anyhow::ensure!(
         config.metadata.guest.runs_fc_agent(),
-        "--memory-from does not restore {name}, whose guest runs no fc-agent"
+        "{flag} does not restore {name}, whose guest runs no fc-agent"
     );
     let (runs, overlay) = MemoryRuns::read_of_snapshot(&list)?;
     let memory = u64::from(config.metadata.memory_mib) << 20;
@@ -1376,7 +1386,7 @@ async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
         .load_snapshot_for_restore(name)
         .await
         .context("loading snapshot configuration")?;
-    let runs = arriving_memory_runs(&config, name)?;
+    let runs = arriving_memory_runs(&config, name, "--memory-from")?;
     let image = config.metadata.image_disk_path.as_deref();
     let _image = image
         .map(super::podman::lock_incomplete_image_disk)
@@ -4158,7 +4168,7 @@ async fn cmd_snapshot_run_inner(
     let arriving_memory = match (&args.memory_from, &args.memory_base) {
         (Some(from), _) => Some((
             from.clone(),
-            arriving_memory_runs(&snapshot_config, &snapshot_name)?,
+            arriving_memory_runs(&snapshot_config, &snapshot_name, "--memory-from")?,
         )),
         (None, Some(_)) => {
             check_overlay(
@@ -8973,6 +8983,27 @@ mod tests {
             serde_json::to_vec_pretty(&config).unwrap(),
         )
         .unwrap();
+    }
+
+    /// A snapshot imported without --memory-arrives, run with --memory-base, is refused by
+    /// naming --memory-base, the option given (#2774: it named --memory-from).
+    #[test]
+    fn a_memory_base_refusal_names_memory_base() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("plain");
+        write_set_generation(&dir, "plain", 1);
+        let config = std::fs::read(dir.join("config.json")).unwrap();
+        let config: crate::storage::SnapshotConfig = serde_json::from_slice(&config).unwrap();
+        let error = format!("{:#}", check_overlay(&config, "plain", None).unwrap_err());
+        assert_eq!(
+            error,
+            "--memory-base is for a snapshot imported with --memory-arrives, and plain is not"
+        );
+        let error = format!(
+            "{:#}",
+            arriving_memory_runs(&config, "plain", "--memory-from").unwrap_err()
+        );
+        assert!(error.starts_with("--memory-from is for"), "{error}");
     }
 
     /// A disk that is still arriving goes to the one VM that asks for it first. The overlay is
