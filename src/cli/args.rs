@@ -2095,6 +2095,8 @@ pub enum SnapshotCommands {
     Run(Box<SnapshotRunArgs>),
     /// Keep the memory of a snapshot on this host, for `snapshot run --memory-base`
     Hold(SnapshotHoldArgs),
+    /// Write what a snapshot changed in the disks of the snapshot its VM was started from
+    Overlay(SnapshotOverlayArgs),
     /// List running snapshot servers
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
@@ -2229,6 +2231,23 @@ pub struct SnapshotHoldArgs {
     /// before. The sender does what it does for `snapshot run --memory-from`.
     #[arg(long, value_name = "SOCK")]
     pub memory_from: std::path::PathBuf,
+}
+
+/// Write how the disks of the snapshot CHANGED differ from those of BASE into a new directory,
+/// for `snapshot run --memory-overlay` on a host that has BASE. CHANGED was made from a VM that
+/// started from BASE, on this host. Only the blocks that the two no longer share are read. One
+/// line of JSON on stdout says how many bytes each disk has there.
+#[derive(Args, Debug)]
+pub struct SnapshotOverlayArgs {
+    /// The snapshot that the other host has
+    pub base: String,
+
+    /// The snapshot that was made from it
+    pub changed: String,
+
+    /// The directory to make
+    #[arg(long, value_name = "DIR")]
+    pub output: std::path::PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -2543,7 +2562,7 @@ pub struct SnapshotRunArgs {
     /// another user owns the disk, or where the store cannot exchange the two files (btrfs
     /// with the snapshot in a subvolume of its own, where fcvm puts it when it can; overlayfs
     /// has none).
-    #[arg(long, conflicts_with = "pid")]
+    #[arg(long, conflicts_with_all = ["pid", "memory_overlay"])]
     pub take_cached_disk: bool,
 
     /// Disable swap for this VM: memory.swap.max=0 on the VM's own cgroup, which fcvm
@@ -2654,8 +2673,11 @@ pub struct SnapshotRunArgs {
     )]
     pub memory_base: Option<std::path::PathBuf>,
 
-    /// The pages in which the snapshot's memory differs from the held memory: DIR has
-    /// memory.runs, their places, and memory.data, their bytes in the same order.
+    /// What the snapshot changed in the held one. For the memory and each disk NAME, DIR has
+    /// NAME.runs, the places of the changed pages, NAME.data, their bytes in the same order, and
+    /// NAME.zero, the pages that are zeros now (`snapshot overlay` writes the disks'). The
+    /// snapshot was imported with the disks of the held one, which must be whole, and with DIR's
+    /// memory.runs. It runs with this overlay only.
     #[arg(long, value_name = "DIR", requires = "memory_base")]
     pub memory_overlay: Option<std::path::PathBuf>,
 
@@ -3215,6 +3237,20 @@ mod tests {
             panic!("expected podman prepare command");
         };
         args
+    }
+
+    /// The snapshot's own disk is the other snapshot's, and only the VM's copy has the overlay.
+    #[test]
+    fn an_overlay_is_not_run_on_the_snapshots_own_disk() {
+        let run = ["fcvm", "snapshot", "run", "--snapshot", "s"];
+        let overlay = ["--memory-base", "/m", "--memory-overlay", "/d"];
+        let args = [&run[..], &overlay].concat();
+        Cli::try_parse_from(&args).unwrap();
+        let refused = Cli::try_parse_from([&args[..], &["--take-cached-disk"]].concat());
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     /// `--health-check https://...` is refused when the command is parsed: the probe is plain

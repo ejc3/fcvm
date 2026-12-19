@@ -3287,6 +3287,9 @@ pub struct SnapshotRestoreConfig {
     pub snapshot_dir: Option<PathBuf>,
     /// Run the VM on the snapshot's own disk file (`--take-cached-disk`).
     pub cached_disk: Option<Arc<crate::storage::cached_disk::CachedDisk>>,
+    /// The overlay whose pages go into the VM's disks (`crate::storage::overlay`), when the
+    /// snapshot's own disks are the ones of the snapshot it was made from.
+    pub overlay: Option<PathBuf>,
     /// The Cloud Hypervisor build that wrote the snapshot, as its metadata records it
     /// (`SnapshotMetadata::cloud_hypervisor_version`). A Cloud Hypervisor restore refuses a
     /// snapshot another build wrote; a Firecracker restore does not read it.
@@ -4961,6 +4964,32 @@ async fn prepare_clone_substrate(
         cleanup_failed_clone_holder(&mut holder_child, "copying clone extra disks").await;
         return Err(error);
     }
+    if let Some(overlay) = &restore_config.overlay {
+        // Before the VMM opens the disks, so the guest never reads the base's page.
+        let (overlay, rootfs, vm_dir) = (overlay.clone(), rootfs_path.clone(), vm_dir.to_owned());
+        let extra: Vec<_> = restore_config
+            .extra_disks
+            .iter()
+            .map(|disk| disk.filename.clone())
+            .collect();
+        let put = tokio::task::spawn_blocking(move || {
+            let extra = extra.iter().map(|name| vm_dir.join(name));
+            for (name, disk) in overlay_disks(rootfs, extra)? {
+                let changed = crate::storage::overlay::put_disk(&disk, &overlay, &name)
+                    .with_context(|| format!("putting the overlay on the disk {name}"))?;
+                info!(disk = %name, ?changed, "the overlay is on the VM's disk");
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the thread that puts the overlay on the disks ended")
+        .and_then(|put| put);
+        if let Err(error) = put {
+            cleanup_failed_clone_holder(&mut holder_child, "putting the overlay on the disks")
+                .await;
+            return Err(error);
+        }
+    }
     if let Some(cached_disk) = &restore_config.cached_disk {
         let (cached_disk, base) = (
             Arc::clone(cached_disk),
@@ -4983,6 +5012,24 @@ async fn prepare_clone_substrate(
         holder_pid_for_post_start,
         namespace,
     })
+}
+
+/// The disks of a snapshot or of a VM, each with its name in an overlay: the root disk is `disk`,
+/// and an extra disk has its file's name without the ending.
+pub(crate) fn overlay_disks(
+    root: PathBuf,
+    extra: impl IntoIterator<Item = PathBuf>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let named = extra.into_iter().map(|path| {
+        let stem = path.file_stem().and_then(std::ffi::OsStr::to_str);
+        let name = stem
+            .filter(|name| !["disk", crate::uffd::MEMORY_NAME].contains(name))
+            .with_context(|| format!("{} has no name for an overlay", path.display()))?;
+        Ok((name.to_string(), path))
+    });
+    std::iter::once(Ok(("disk".to_string(), root)))
+        .chain(named)
+        .collect()
 }
 
 /// The store of VM disks that `disk_dir` is VM `vm_id`'s directory in, opened for this
@@ -6947,6 +6994,18 @@ pub async fn acquire_snapshot_dir_lock(
 /// file each time.
 fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
     crate::utils::open_shared_lock_file(lock_path)
+}
+
+/// Take the directory locks of several snapshots shared, to read them together, in the order
+/// of [`acquire_snapshot_create_generation_locks`].
+pub async fn acquire_snapshot_dirs_shared(dirs: &[PathBuf]) -> Result<Vec<std::fs::File>> {
+    let mut dirs: Vec<_> = dirs.iter().collect();
+    dirs.sort();
+    let mut locks = Vec::new();
+    for dir in dirs {
+        locks.push(acquire_snapshot_dir_lock(dir, false).await?);
+    }
+    Ok(locks)
 }
 
 /// Take an flock on `lock_path`, created if missing, waiting for it.
@@ -12209,6 +12268,24 @@ mod tests {
             original_vsock.unwrap_or(vm_id)
         )));
         state
+    }
+
+    /// While one of the two is held elsewhere, the other is not kept from a create that wants
+    /// both in the order of their paths.
+    #[tokio::test]
+    async fn two_snapshots_that_are_read_together_are_locked_in_path_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+        let held = acquire_snapshot_dir_lock(&a, true).await.unwrap();
+        let both = tokio::spawn({
+            let dirs = [b.clone(), a.clone()];
+            async move { acquire_snapshot_dirs_shared(&dirs).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let other = open_lock_file(&snapshot_sibling(&b, "lock")).unwrap();
+        other.try_lock().expect("b is held while a is waited for");
+        drop((held, other));
+        assert_eq!(both.await.unwrap().unwrap().len(), 2);
     }
 
     #[test]

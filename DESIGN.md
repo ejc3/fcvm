@@ -2109,8 +2109,8 @@ the guest only reads is the memfd's own, so several VMs on one host share it, an
 becomes the VM's own. The kernel answers every fault, and no memory server takes part
 (`src/uffd/base.rs`).
 
-TAG can also be a snapshot that was made later from the held one. It has its own VM state and its
-own disks, and `--memory-overlay DIR` has the pages in which its memory differs:
+TAG can also be a snapshot that was made later from the held one. It has its own VM state, and
+`--memory-overlay DIR` has the pages in which its memory and its disks differ. For the memory:
 
 - `memory.runs`: the runs of pages with other data, in the format above but with the header
   `FCVMOVR1`. A page that no list names is the held memory's, where in the list of a whole image
@@ -2125,6 +2125,27 @@ memory belongs to the command that holds it. fcvm checks that the lists and the 
 long as the snapshot's memory. Without an overlay it also checks that the held memory is of the same
 generation of TAG: a snapshot that was imported again under that name since is refused. That an
 overlay was made from this held memory is for the caller to know.
+
+DIR has three such files for each disk too: `disk.runs`, `disk.data` and `disk.zero` for the root
+disk, and for an extra disk its file's name without the ending (`disk-dir-0.runs`). A disk need
+not be whole pages: a run that has its last page ends where the disk does. A disk that
+did not change has empty lists. One without lists is an error, since lists that were lost would
+otherwise leave the VM with the held snapshot's disk. TAG was imported with the held snapshot's
+disks and with the overlay's `memory.runs` in the place of the image's list. Its header marks TAG
+as an overlay: fcvm does not run it without `--memory-overlay`, or with a DIR that has another
+`memory.runs`, since the VM would have the wrong disk and nobody would notice. fcvm writes the pages into the VM's own copies before Firecracker opens them
+(`src/storage/overlay.rs`). It refuses a disk that is still arriving: a piece that came after the
+overlay's pages would put the old ones back. So the held snapshot's disks have to be whole on the
+host first.
+
+`fcvm snapshot overlay BASE CHANGED --output DIR` writes the disks' files, on the host where both
+snapshots are. CHANGED was made from a VM that started from BASE, so its disks share BASE's blocks
+wherever the guest wrote nothing. The command asks the filesystem for the extents of both
+(FIEMAP), reads only the pages whose blocks differ, and leaves out those that hold the same bytes
+again. Disks that share no block are an error. It prints one line of JSON with the bytes of each
+disk: `{"disk":{"data":N,"zeros":N}}`. Of a compressed extent btrfs tells where the whole starts
+and not which part a file has, so do not run a block deduplicator on the store: fcvm reads the
+pages where one has left its usual trace, two touching parts of one extent, and could miss others.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive

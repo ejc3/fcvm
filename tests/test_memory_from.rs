@@ -200,7 +200,7 @@ fn list(magic: &[u8; 8], image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
 }
 
 /// Import the archive that is unpacked in `unpacked` without its memory image.
-async fn import(unpacked: &Path, work: &Path, runs: &[(u64, u64)], image_len: u64) -> Result<()> {
+async fn import(unpacked: &Path, work: &Path, memory_runs: Vec<u8>) -> Result<()> {
     let dir = work.join("import");
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
@@ -211,10 +211,7 @@ async fn import(unpacked: &Path, work: &Path, runs: &[(u64, u64)], image_len: u6
         .status()
         .await?;
     ensure!(copied.success(), "copying the unpacked archive");
-    std::fs::write(
-        dir.join("snapshot/memory.runs"),
-        list(b"FCVMRUN1", image_len, runs),
-    )?;
+    std::fs::write(dir.join("snapshot/memory.runs"), memory_runs)?;
     let words = [("DIR", dir.to_str().context("a path in UTF-8")?)];
     let import = listed("import_before_memory", &words)?;
     fcvm(&import.iter().map(String::as_str).collect::<Vec<_>>()).await?;
@@ -281,7 +278,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     };
 
     // A killed run leaves its socket to the next one, which takes the same path.
-    import(&unpacked, work, &runs, image_len).await?;
+    import(&unpacked, work, list(b"FCVMRUN1", image_len, &runs)).await?;
     let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
     command.args(&run);
     common::set_test_pdeathsig(&mut command);
@@ -304,7 +301,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
         (End::Last, "a data connection closed inside a frame"),
         (End::WrongChecksum, "a part has another SHA-256"),
     ] {
-        import(&unpacked, work, &runs, image_len).await?;
+        import(&unpacked, work, list(b"FCVMRUN1", image_len, &runs)).await?;
         let sent = sender(end);
         let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
         command.args(&run).env(fcvm::sweep::EVERY_ENV, "reclaim=0");
@@ -326,7 +323,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
         fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
     }
 
-    import(&unpacked, work, &runs, image_len).await?;
+    import(&unpacked, work, list(b"FCVMRUN1", image_len, &runs)).await?;
     let refused = fcvm(&["snapshot", "run", "--snapshot", &snapshot, "--name", &clone]).await;
     let refused = format!("{:#}", refused.unwrap_err());
     assert!(refused.contains("--memory-from"), "{refused}");
@@ -447,11 +444,27 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
                  sha256sum < /dev/shm/big";
     let after = common::exec_in_vm(pid, &[write]).await?;
     assert_ne!(after, before);
+    // The root disk has a file that it had not when the first snapshot was made.
+    let file = "head -c 3000000 /dev/urandom > /root/new && sync && sha256sum < /root/new";
+    let on_disk = common::exec_in_vm(pid, &[file]).await?;
     common::create_snapshot_by_pid(pid, &changed).await?;
     common::kill_process(pid).await;
+    let pages = work.join("overlay");
+    let pages = pages.to_str().context("a path in UTF-8")?;
+    let wrote = fcvm(&[
+        "snapshot", "overlay", &snapshot, &changed, "--output", pages,
+    ])
+    .await?;
+    let wrote: serde_json::Value = serde_json::from_slice(&wrote.stdout)?;
+    println!("the overlay of the disks: {wrote}");
+    let bytes = wrote["disk"]["data"]
+        .as_u64()
+        .context("no bytes of the root disk")?;
+    assert!((3_000_000..300_000_000).contains(&bytes), "{wrote}");
     let base = archived(&snapshot, work).await?;
     let next = archived(&changed, work).await?;
-    import(&base.unpacked, work, &base.runs, base.image_len).await?;
+    let whole = list(b"FCVMRUN1", base.image_len, &base.runs);
+    import(&base.unpacked, work, whole).await?;
 
     let socket = work.join("sender.sock");
     let from = socket.to_str().context("a path in UTF-8")?;
@@ -504,16 +517,22 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
 
     common::kill_process(first_pid).await;
     common::kill_process(second_pid).await;
-    let pages = work.join("overlay");
-    std::fs::create_dir(&pages)?;
-    let brought = overlay(&pages, &base.image, &next.image)?;
-    println!("the overlay has {brought} bytes");
-    import(&next.unpacked, work, &next.runs, next.image_len).await?;
+    let brought = overlay(Path::new(pages), &base.image, &next.image)?;
+    println!("the overlay has {brought} bytes of memory");
+    // The host has the first snapshot's disk, and only the overlay brings what changed on it.
+    let disk = "snapshot/disk/disk.raw";
+    std::fs::copy(base.unpacked.join(disk), next.unpacked.join(disk))?;
+    let marked = std::fs::read(Path::new(pages).join("memory.runs"))?;
+    import(&next.unpacked, work, marked).await?;
     let mut run = on_base(&changed, &clone);
-    let pages = pages.to_str().context("a path in UTF-8")?;
+    let alone: Vec<&str> = run.iter().map(String::as_str).collect();
+    let refused = format!("{:#}", fcvm(&alone).await.unwrap_err());
+    assert!(refused.contains("--memory-overlay DIR"), "{refused}");
     run.extend(["--memory-overlay", pages].map(String::from));
     let (_third, third_pid) = start(run, &clone).await?;
     assert_eq!(common::exec_in_vm(third_pid, &[sum]).await?, after);
+    let read = "echo 3 > /proc/sys/vm/drop_caches && sha256sum < /root/new";
+    assert_eq!(common::exec_in_vm(third_pid, &[read]).await?, on_disk);
     common::kill_process(third_pid).await;
 
     // Memory that nobody holds any more is no memory to run on.
