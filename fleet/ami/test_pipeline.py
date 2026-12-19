@@ -12,6 +12,7 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -3702,6 +3703,165 @@ class KernelPurgeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertEqual(len(list((root / "boot").iterdir())), 17)
 
+
+
+class CargoCarryTests(unittest.TestCase):
+    """Prep's cargo target crosses the reboot to the build phase (common/cargo-carry.sh). The store,
+    and the target on it, is formatted at every boot, so the build phase compiled the commit prep had
+    just compiled: 677 to 693 s on the GPU host and 450 to 455 s on the renders host (2026-12-19)."""
+
+    SCRIPT = HERE / "common/cargo-carry.sh"
+    KEY = "tree=" + "a" * 40 + " machine=x86_64 toolchain=" + "b" * 64
+
+    def run_carry(self, *args, env=None):
+        result = subprocess.run(["bash", str(self.SCRIPT), *map(str, args)], capture_output=True, text=True,
+                                timeout=120, env={**os.environ, **(env or {})})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def target(self, root):
+        target = root / "cargo-target" / "fcvm-0123abcd"
+        (target / "release" / "deps").mkdir(parents=True)
+        (target / "release" / "fcvm").write_bytes(b"\x7fELF" + os.urandom(4096))
+        # Incompressible and over zstd's 128 KiB block, so a cut archive still extracts its first files.
+        for i in range(4):
+            (target / "release" / "deps" / f"libdep{i}.rlib").write_bytes(os.urandom(256 * 1024))
+        (target / "release" / "deps" / "fcvm-0123.d").write_text("fcvm: src/main.rs\n")
+        (target / "release" / ".fingerprint").mkdir()
+        (target / "release" / ".fingerprint" / "lib-fcvm").write_text("0123456789abcdef")
+        os.symlink("deps/fcvm-0123.d", target / "release" / "dep-link")
+        # Cargo compares mtimes to the nanosecond: a tar that keeps whole seconds can order an
+        # output before its input.
+        for i, path in enumerate(sorted(target.rglob("*"))):
+            os.utime(path, ns=(1_797_000_000_123_456_789 + i, 1_797_000_000_123_456_789 + i), follow_symlinks=False)
+        return target
+
+    @staticmethod
+    def snapshot(target):
+        return {str(path.relative_to(target)): (path.lstat().st_mtime_ns, path.lstat().st_mode,
+                os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
+                for path in target.rglob("*")}
+
+    @staticmethod
+    def reboot(target):
+        shutil.rmtree(target)
+        target.mkdir()
+
+    def test_a_carried_target_comes_back_whole_for_the_same_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); state = root / "state" / "cargo-carry"; state.parent.mkdir()
+            target = self.target(root)
+            before = self.snapshot(target)
+            self.assertIn("saved", self.run_carry("save", state, target, self.KEY, env={"CARRY_ROOM_GIB": "0"}))
+            self.assertEqual(sorted(p.name for p in state.parent.iterdir()), ["cargo-carry"])
+            self.reboot(target)
+            self.assertIn("restored", self.run_carry("restore", state, target, self.KEY))
+            self.assertEqual(self.snapshot(target), before)
+            self.assertFalse(state.exists(), "the carry is used once")
+
+    def test_every_miss_leaves_the_target_to_cargo_and_drops_the_carry(self):
+        def corrupt(state, target):
+            data = bytearray((state / "target.tar.zst").read_bytes()); data[len(data) // 2] ^= 0xFF
+            (state / "target.tar.zst").write_bytes(bytes(data))
+
+        def truncated(state, target):
+            # A digest that matches an archive cut short: the extraction fails part way.
+            data = (state / "target.tar.zst").read_bytes()
+            data = data[:len(data) // 2]
+            (state / "target.tar.zst").write_bytes(data)
+            key = (state / "key").read_text().splitlines()
+            key[2] = "sha256 " + hashlib.sha256(data).hexdigest()
+            (state / "key").write_text("\n".join(key) + "\n")
+
+        def occupied(state, target):
+            (target / "release").mkdir()
+            (target / "release" / "fcvm").write_text("compiled since")
+
+        cases = {
+            "another tree": (lambda s, t: None, {"key": self.KEY.replace("a" * 40, "c" * 40)}, "other inputs"),
+            "another toolchain": (lambda s, t: None, {"key": self.KEY.replace("b" * 64, "d" * 64)}, "other inputs"),
+            "another target": (lambda s, t: None, {"target": "elsewhere"}, "other inputs"),
+            "no key": (lambda s, t: None, {"key": ""}, "no key"),
+            "a corrupt archive": (corrupt, {}, "digest"),
+            "a truncated archive": (truncated, {}, "failed"),
+            "a target cargo already wrote": (occupied, {}, "not empty"),
+            "no carry": (lambda s, t: shutil.rmtree(s), {}, "nothing carried"),
+        }
+        for name, (damage, change, said) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); state = root / "state" / "cargo-carry"; state.parent.mkdir()
+                target = self.target(root)
+                self.run_carry("save", state, target, self.KEY, env={"CARRY_ROOM_GIB": "0"})
+                self.reboot(target)
+                damage(state, target)
+                after = self.snapshot(target)
+                restore_target = target
+                if change.get("target"):
+                    restore_target = root / "cargo-target" / change["target"]; restore_target.mkdir()
+                out = self.run_carry("restore", state, restore_target, change.get("key", self.KEY))
+                self.assertIn(said, out)
+                self.assertEqual(self.snapshot(target), after, "a miss restores nothing and keeps what cargo wrote")
+                self.assertEqual(list(restore_target.iterdir()) if restore_target != target else [], [])
+                self.assertEqual(list(state.parent.iterdir()), [], "a miss drops the carry")
+
+    def test_save_skips_a_target_the_root_has_no_room_for_and_a_bad_key(self):
+        for name, key, env in (("no room", self.KEY, {"CARRY_ROOM_GIB": str(1 << 30)}),
+                               ("no key", "", {"CARRY_ROOM_GIB": "0"}),
+                               ("an odd key", "tree=HEAD", {"CARRY_ROOM_GIB": "0"})):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); state = root / "state" / "cargo-carry"; state.parent.mkdir()
+                target = self.target(root)
+                self.assertIn("nothing saved", self.run_carry("save", state, target, key, env=env))
+                self.assertEqual(list(state.parent.iterdir()), [])
+
+    def test_the_key_names_the_tree_the_machine_and_the_toolchain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); repo = root / "repo"; bin_dir = root / "bin"; bin_dir.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+            repo.mkdir(); git("init", "-q"); (repo / "a").write_text("1")
+            git("add", "a"); git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "a")
+
+            def key(rustc="rustc 1.92.0"):
+                for tool, text in (("rustc", rustc), ("cargo", "cargo 1.92.0")):
+                    (bin_dir / tool).write_text(f"#!/bin/sh\necho '{text}'\n"); (bin_dir / tool).chmod(0o755)
+                result = subprocess.run(["bash", str(self.SCRIPT), "key"], cwd=repo, capture_output=True, text=True,
+                                        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+
+            first = key()
+            self.assertRegex(first, r"^tree=[0-9a-f]{40} machine=[a-z0-9_]+ toolchain=[0-9a-f]{64}$")
+            self.assertEqual(key(), first)
+            self.assertNotEqual(key("rustc 1.93.0"), first)
+            (repo / "a").write_text("2"); git("commit", "-qam", "b")
+            self.assertNotEqual(key(), first)
+
+    def test_prep_carries_its_compile_and_the_build_phase_restores_it_before_make_build(self):
+        for kind in ("host", "renders"):
+            with self.subTest(kind=kind):
+                source = (HERE / kind / "build.sh").read_text()
+                phases = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))
+                prep, build, bake = phases["prep"], phases["build"], phases["bake"]
+                helper = source[source.index("\ncarry() {"):source.index('\ncase "$PHASE" in')]
+                self.assertLess(helper.index("make -s cargo-target-link"), helper.index("readlink -f target"))
+                self.assertIn('"$S/cargo-carry"', helper)
+                # prep: fcvm's compile is a step of its own, and the carry is saved once the phase's
+                # last cargo build is done.
+                compile_at = prep.index("  step compile\n")
+                self.assertLess(prep.index('as_user "cd $SRC && make setup-btrfs"'), compile_at)
+                self.assertLess(compile_at, prep.index('as_user "cd $SRC && make build"'))
+                self.assertLess(prep.index('as_user "cd $SRC && make build"'), prep.index("make install-host-kernel"))
+                self.assertEqual(re.findall(r"^  step ([a-z-]+)$", prep, re.M)[-1], "carry", "the carry is prep's last step")
+                self.assertEqual(prep.splitlines()[-1].strip(), "carry save")
+                self.assertLess(prep.index("make install-host-kernel"), prep.index("carry save"))
+                # build: restored inside the compile step, after the store is the user's, before make build.
+                step = build.split("  step compile\n", 1)[1].split("\n  step ", 1)[0]
+                code = [line.strip() for line in step.splitlines() if not line.strip().startswith("#")]
+                self.assertEqual(code[:2], ["carry restore", 'as_user "cd $SRC && make build"'])
+                self.assertLess(build.index('as_user "cd $SRC && make setup-btrfs"'), build.index("carry restore"))
+                self.assertEqual(re.findall(r"^ *carry \w+$", build, re.M), ["  carry restore"])
+                # bake: nothing carried reaches the image.
+                self.assertIn('rm -rf "$S/cargo-carry" "$S/cargo-carry.tmp"', bake.split("  step clean\n", 1)[1])
 
 
 class HostBootPrefetchTests(unittest.TestCase):
