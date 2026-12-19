@@ -2360,6 +2360,20 @@ run_case "findings in the status block are not outvoted by the clean line in the
   "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(st_edit 'sub("No actionable comments were generated in the recent review."; "Actionable comments posted: 1") | sub("<!-- recent_review_start -->"; "<!-- recent_review_start -->\nNo actionable comments were generated in the recent review.\n")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
 run_case "a clean status block does not cover over a recent-review block that reports findings" \
   "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(st_edit 'sub("<!-- recent_review_start -->"; "<!-- recent_review_start -->\n**Actionable comments posted: 2**")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+# On #2697 and #2789 the walkthrough held a marker of its own around its related PRs. It is the
+# one marker allowed beside the summarize marker. A notice blocks inside the walkthrough too.
+RELATED='sub("\\*\\*Possibly related PRs\\*\\*"; "<!-- This is an auto-generated comment: fix attribution related PRs by coderabbit.ai -->\n**Possibly related PRs**")'
+wt_marker() { st_edit "$RELATED | sub(\"<!-- walkthrough_start -->\"; \"$1\")"; }
+run_case "the related-PRs marker in the walkthrough does not take its coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(st_edit "$RELATED")" 2026-01-02T01:00:00Z)]")" 0 "HEAD COVERED"
+run_case "the related-PRs marker in the walkthrough costs no disposition" \
+  "$(wrap9 "$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(st_edit "$RELATED")" 2026-01-02T01:00:00Z)")" 0 "CLEAR"
+run_case "a review in progress inside the walkthrough takes its coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(wt_marker '<!-- walkthrough_start -->\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n> [!NOTE]\n> Currently processing new changes in this PR.')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+run_case "a marker the gate does not know takes the coverage inside the walkthrough" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(wt_marker '<!-- walkthrough_start -->\n<!-- This is an auto-generated comment: something new by coderabbit.ai -->')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
+run_case "a rate-limited marker outside the walkthrough takes the coverage" \
+  "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(wt_marker '<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n<!-- walkthrough_start -->')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
 run_case "a status block quoted in the walkthrough is not the status block" \
   "$(wrap7 "[$(cmt coderabbitai Bot 2026-01-01T00:00:00Z "$(st_edit 'sub("<!-- recent_review_status_start -->(.|\n)*?<!-- recent_review_status_end -->\n"; "") | sub("<!-- walkthrough_start -->"; "<!-- walkthrough_start -->\n```\n<!-- recent_review_status_start -->\nNo actionable comments were generated in the recent review.\n<!-- recent_review_status_end -->\n```")')" 2026-01-02T01:00:00Z)]")" 1 "carry no disposition" "UNREVIEWED HEAD"
 run_case "a reviewed range quoted in the walkthrough covers nothing" \

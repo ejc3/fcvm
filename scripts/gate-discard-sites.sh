@@ -81,7 +81,7 @@ END {
   ok[norm("select(startswith(\"|\"))")] = "keep table rows (coverage side; every kept row is parsed)"
   ok[norm("select((((.[0] // \"\") == \"Review\") and ((.[1] // \"\") == \"Status\")) | not)")] = "drop the table header row"
   ok[norm("select(((length > 0) and all(.[]; test(\"^:?-{3,}:?$\"))) | not)")] = "drop the table separator row"
-  ok[norm("select([scan(cr_marker_re)] == [cr_summarize_marker])")] = "whole-comment guard: the summarize marker is the only marker"
+  ok[norm("select(cr_no_notice_marker)")] = "whole-comment guard: no marker but the summarize and the related-PRs one"
   ok[norm("select(test(\"(?m)^>[[:space:]]*##\") | not)")] = "whole-comment guard: no blockquoted notice heading"
   ok[norm("select(cr_no_findings)")] = "whole-comment guard: the review finished clean"
   ok[norm("select(.name == \"f\")")] = "pick a named capture out of a match; no body text is touched"
