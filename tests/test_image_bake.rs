@@ -372,6 +372,26 @@ fn serve_archive(archive: &Path, socket: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A user's run on a CI machine left the lock in /tmp, and every image build of root's run after it
+/// failed: with fs.protected_regular the kernel refuses root an open with O_CREAT of another
+/// user's file there.
+#[test]
+fn the_image_build_lock_opens_for_root_and_for_other_users() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    // As /tmp.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777))?;
+    let lock = dir.path().join("build.lock");
+    drop(common::podman_build_lock_at(&lock)?);
+    let mode = lock.metadata()?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o666, "another user cannot open it: {mode:o}");
+    if nix::unistd::geteuid().is_root() {
+        std::os::unix::fs::chown(&lock, Some(65534), None)?;
+        common::podman_build_lock_at(&lock).context("with another user's lock file")?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Result<()> {
     fcvm::utils::ensure_sbin_on_path();
