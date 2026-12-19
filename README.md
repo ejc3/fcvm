@@ -274,8 +274,8 @@ FCVM_FORCE_UFFD=1 FCVM_UFFD_MODE=copy ./fcvm snapshot run --snapshot big --name 
 ```
 
 A clone restored the default way (`snapshot run --snapshot TAG`, whose memory maps the
-snapshot's file) is refused, with the reason, before anything is saved, and the VM is left
-running.
+snapshot's file) and a clone of a separate `snapshot serve` are refused, with the reason,
+before anything is saved, and the VM is left running.
 
 ### In-Place Reboot
 
