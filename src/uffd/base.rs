@@ -1,7 +1,8 @@
 //! Guest memory that is on this host before a VM asks for it, and that several VMs share.
 //!
 //! `snapshot hold` takes a snapshot's memory from a sender (`super::arriving` has the protocol)
-//! into a memfd and keeps it. No VMM runs for it, so nothing of the snapshot runs either.
+//! into a memfd and keeps it, or reads it from the snapshot's memory image when that is on this host.
+//! No VMM runs for it, so nothing of the snapshot runs either.
 //! `snapshot run --memory-base` maps that memfd privately into a VM: a page the guest only reads
 //! is the memfd's own, and a page it writes becomes the VM's. A snapshot that was made from the
 //! held one brings only the pages in which its memory differs, its overlay. They are put into the
@@ -11,7 +12,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -43,17 +44,10 @@ fn name_of(of: Uuid) -> String {
     format!("{HELD_NAME}{of}")
 }
 
-/// Take the memory that `runs` lists from the sender that connects to `from`, and return it as a
-/// file that nothing can change. It is the memory of the snapshot generation `of`. `from` is recorded in `owners` for the next launch to remove if
-/// this process is killed. Returns None when `cancel` came first.
-pub async fn hold(
-    runs: MemoryRuns,
-    of: Uuid,
-    from: &Path,
-    owners: &Path,
-    cancel: &CancellationToken,
-) -> Result<Option<File>> {
-    let len = usize::try_from(runs.image_len()).context("an image larger than an address")?;
+/// An empty memfd of `len` bytes that `hold` or `hold_image` fills, for the memory of the snapshot
+/// generation `of`.
+fn new_memfd(of: Uuid, len: u64) -> Result<(File, memmap2::MmapMut)> {
+    let mapped = usize::try_from(len).context("an image larger than an address")?;
     let name = CString::new(name_of(of)).context("naming the memfd")?;
     // SAFETY: the name is a string that ends in a NUL.
     let fd =
@@ -65,10 +59,79 @@ pub async fn hold(
     );
     // SAFETY: a new descriptor that nothing else owns.
     let backing = unsafe { File::from_raw_fd(fd) };
-    backing.set_len(len as u64).context("sizing the memfd")?;
-    // SAFETY: the memfd is new, and nothing but the userfaultfd below writes it.
-    let map = unsafe { memmap2::MmapOptions::new().len(len).map_mut(&backing) }
+    backing.set_len(len).context("sizing the memfd")?;
+    // SAFETY: the memfd is new, and only the caller has it.
+    let map = unsafe { memmap2::MmapOptions::new().len(mapped).map_mut(&backing) }
         .context("mapping the memfd")?;
+    Ok((backing, map))
+}
+
+/// How much of an image is read between two looks at `cancel`.
+const READ_BYTES: usize = 8 << 20;
+
+/// Read the `len` bytes of the memory image `image`, which is on this host, into a file that nothing
+/// can change. It is the memory of the snapshot generation `of`. Pages of zeros stay holes, as in
+/// memory that arrived. Returns None when `cancel` came first.
+pub fn hold_image(
+    image: &File,
+    len: u64,
+    of: Uuid,
+    cancel: &CancellationToken,
+) -> Result<Option<File>> {
+    let there = image.metadata().context("reading the image's size")?.len();
+    ensure!(
+        there == len,
+        "the memory image has {there} bytes, and the snapshot has {len} of memory"
+    );
+    let started = Instant::now();
+    let (backing, mut map) = new_memfd(of, len)?;
+    let mut buffer = vec![0; READ_BYTES];
+    let mut data = 0u64;
+    let mut runs = Vec::new();
+    super::for_each_data_run(image, len, |start, end| runs.push((start, end)))?;
+    for (start, end) in runs {
+        for at in (start..end).step_by(READ_BYTES) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let bytes = &mut buffer[..READ_BYTES.min((end - at) as usize)];
+            image
+                .read_exact_at(bytes, at)
+                .with_context(|| format!("reading the memory image at {at}"))?;
+            // A page that is not touched here takes no memory.
+            for (index, page) in bytes.chunks(PAGE as usize).enumerate() {
+                if page.iter().any(|byte| *byte != 0) {
+                    let to = at as usize + index * PAGE as usize;
+                    map[to..to + page.len()].copy_from_slice(page);
+                    data += page.len() as u64;
+                }
+            }
+        }
+    }
+    // Sealing refuses while a writable mapping is left.
+    drop(map);
+    let held = seal_read_only(backing)?;
+    info!(
+        target: "uffd",
+        data_mib = data >> 20,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "holding the memory of a snapshot that is on this host"
+    );
+    Ok(Some(held))
+}
+
+/// Take the memory that `runs` lists from the sender that connects to `from`, and return it as a
+/// file that nothing can change. It is the memory of the snapshot generation `of`. `from` is recorded in `owners` for the next launch to remove if
+/// this process is killed. Returns None when `cancel` came first.
+pub async fn hold(
+    runs: MemoryRuns,
+    of: Uuid,
+    from: &Path,
+    owners: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<File>> {
+    let (backing, map) = new_memfd(of, runs.image_len())?;
+    let len = map.len();
     let uffd = UffdBuilder::new()
         .close_on_exec(true)
         .non_blocking(true)
@@ -422,7 +485,6 @@ mod tests {
     use crate::storage::memory_runs::{list_of, overlay_list_of};
     use crate::storage::overlay::{write, MEMORY_NAME};
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
 
     const P: usize = PAGE as usize;
@@ -438,6 +500,40 @@ mod tests {
     fn runs(list: &[(usize, usize)]) -> Vec<(u64, u64)> {
         let bytes = |pages: usize| (pages * P) as u64;
         list.iter().map(|(at, n)| (bytes(*at), bytes(*n))).collect()
+    }
+
+    /// An image on this host is held as the same bytes. Its pages of zeros take no memory, whether
+    /// the image stores them or not, and an image of another length is refused.
+    #[tokio::test]
+    async fn an_image_on_this_host_is_held_without_its_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.bin");
+        let image = File::create_new(&path).unwrap();
+        image.set_len(LEN).unwrap();
+        for (at, byte) in [(1, 0xAB), (2, 0), (3, 0xCD), (PAGES - 1, 0xEF)] {
+            image.write_all_at(&page(byte), (at * P) as u64).unwrap();
+        }
+        let image = File::open(&path).unwrap();
+        let go_on = CancellationToken::new();
+        let held = hold_image(&image, LEN, OF, &go_on).unwrap().unwrap();
+        let mut bytes = vec![1; LEN as usize];
+        held.read_exact_at(&mut bytes, 0).unwrap();
+        assert!(bytes == std::fs::read(&path).unwrap());
+        let mut data = Vec::new();
+        crate::uffd::for_each_data_run(&held, LEN, |start, end| data.push((start, end))).unwrap();
+        let ends = |at: usize| ((at * P) as u64, ((at + 1) * P) as u64);
+        assert_eq!(data, [ends(1), ends(3), ends(PAGES - 1)]);
+
+        let path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+        MemoryBase::bind(dir.path(), &path, OF, LEN, None).unwrap();
+
+        let error = hold_image(&image, LEN + PAGE, OF, &go_on).unwrap_err();
+        assert!(
+            error.to_string().contains("the memory image has"),
+            "{error}"
+        );
+        go_on.cancel();
+        assert!(hold_image(&image, LEN, OF, &go_on).unwrap().is_none());
     }
 
     /// A file of another length is refused by saying it is not held memory, and with no
