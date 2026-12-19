@@ -2021,6 +2021,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             (false, false, false, false, false);
         let (mut disk_arrival, mut save_base, mut prefault, mut mem_map) =
             (false, false, false, false);
+        let (mut prefault_list, mut prefault_map) = (false, false);
         if is_fcvm {
             for tag in build {
                 match tag {
@@ -2033,6 +2034,8 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
                     "save-base" => save_base = true,
                     "prefault" => prefault = true,
                     "mem-map" => mem_map = true,
+                    "prefault-list" => prefault_list = true,
+                    "prefault-map" => prefault_map = true,
                     _ => {}
                 }
             }
@@ -2049,6 +2052,8 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
             save_base,
             prefault,
             mem_map,
+            prefault_list,
+            prefault_map,
         });
     }
 
@@ -2087,6 +2092,48 @@ pub(crate) struct FirecrackerVersion {
     pub prefault: bool,
     /// Whether a snapshot create takes `mem_map_path` (`mem-map` after `+fcvm.`).
     pub mem_map: bool,
+    /// Whether a snapshot load takes `prefault_list_path` (`prefault-list` after `+fcvm.`).
+    pub prefault_list: bool,
+    /// Whether that load also takes `prefault_list_map` (`prefault-map` after `+fcvm.`).
+    pub prefault_map: bool,
+}
+
+/// The pages that Firecracker puts in before a VM on held memory runs
+/// (`crate::storage::prefault_list`).
+#[derive(Debug, Clone)]
+pub struct Prefault {
+    pub list: PathBuf,
+    /// Whether KVM maps all of them then, also those that were only read.
+    pub map: bool,
+    /// How long that may take, on top of a load's usual time.
+    pub within: std::time::Duration,
+    /// The command's shutdown request, which ends the load.
+    pub stop: tokio_util::sync::CancellationToken,
+}
+
+/// What a load is given as `prefault_list_path` and `prefault_list_map`. A Firecracker that does not
+/// take them runs the VM without: its guest then waits for the pages one by one.
+fn prefault_to_send(
+    prefault: Option<&Prefault>,
+    vmm: FirecrackerVersion,
+) -> (Option<String>, Option<bool>) {
+    let Some(Prefault { list, map, .. }) = prefault else {
+        return (None, None);
+    };
+    if !vmm.prefault_list || (*map && !vmm.prefault_map) {
+        info!(
+            list = %list.display(),
+            takes_a_list = vmm.prefault_list,
+            maps_it = vmm.prefault_map,
+            "the snapshot's Firecracker does not do all that is asked for with the list of pages"
+        );
+    }
+    if !vmm.prefault_list {
+        return (None, None);
+    }
+    info!(list = %list.display(), "putting the pages in that an earlier VM used");
+    let map = (*map && vmm.prefault_map).then_some(true);
+    (Some(list.display().to_string()), map)
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -3132,7 +3179,10 @@ pub enum MemoryBackend {
     /// server, maps it MAP_PRIVATE, and the server resolves minor faults with
     /// UFFDIO_CONTINUE. Lazy *and* shared — clean pages have exactly one physical copy
     /// across all clones, writes CoW into private memory.
-    UffdMinor { socket_path: PathBuf },
+    UffdMinor {
+        socket_path: PathBuf,
+        prefault: Option<Prefault>,
+    },
     /// `Uffd` with a server whose memory arrives while the VM runs (`snapshot run
     /// --memory-from`, `crate::uffd::ArrivingMemory`): the load waits for that server
     /// ([`load_timeout`]), unless `stop` (the command's shutdown request) ends it first
@@ -3261,23 +3311,36 @@ fn load_huge_pages(
 /// [`crate::uffd::ArrivingMemory::GIVES_UP_WITHIN`] has passed. With the client's usual 30 s
 /// the load ended first and the error named only the timeout (#2726), so that load waits the
 /// server's bound on top of the usual time.
+///
+/// With a list of pages the load also copies up to a quarter of the VM's memory. A slow host must not
+/// lose a start to that, so the load has [`Prefault::within`] for it.
 fn load_timeout(backend: &MemoryBackend) -> std::time::Duration {
     let usual = crate::firecracker::api::DEFAULT_REQUEST_TIMEOUT;
     match backend {
         MemoryBackend::Arriving { .. } => crate::uffd::ArrivingMemory::GIVES_UP_WITHIN + usual,
+        MemoryBackend::UffdMinor {
+            prefault: Some(prefault),
+            ..
+        } => usual + prefault.within,
         _ => usual,
     }
 }
 
 /// The load, or an error once the command is asked to stop while a load of arriving memory
-/// waits. That load can wait the memory server's bound ([`load_timeout`]); a SIGTERM must not
-/// wait it out. The error leaves the restore through its failure path, which kills the VMM.
+/// waits, or one that puts a list of pages in. Both can take longer than any other
+/// ([`load_timeout`]); a SIGTERM must not wait that out. The error leaves the restore through its
+/// failure path, which kills the VMM.
 async fn until_stopped<T>(
     load: impl std::future::Future<Output = Result<T>>,
     backend: &MemoryBackend,
 ) -> Result<T> {
-    let MemoryBackend::Arriving { stop, .. } = backend else {
-        return load.await;
+    let stop = match backend {
+        MemoryBackend::Arriving { stop, .. } => stop,
+        MemoryBackend::UffdMinor {
+            prefault: Some(prefault),
+            ..
+        } => &prefault.stop,
+        _ => return load.await,
     };
     tokio::select! {
         loaded = load => loaded,
@@ -5295,6 +5358,7 @@ pub async fn restore_from_snapshot(
     };
     let holder_pid_for_post_start = substrate.holder_pid_for_post_start;
 
+    let firecracker_log_path = firecracker_log.path.clone();
     let mut vm_manager = VmManager::with_log(
         vm_id.to_string(),
         socket_path.to_path_buf(),
@@ -5430,7 +5494,7 @@ pub async fn restore_from_snapshot(
                     write_set_path: None,
                 }
             }
-            MemoryBackend::UffdMinor { socket_path } => {
+            MemoryBackend::UffdMinor { socket_path, .. } => {
                 info!(
                     uffd_socket = %socket_path.display(),
                     "loading snapshot with UFFD MINOR backend (shared memfd + UFFDIO_CONTINUE)"
@@ -5453,6 +5517,13 @@ pub async fn restore_from_snapshot(
                 }
             }
         };
+
+        let prefault = match &restore_config.memory_backend {
+            MemoryBackend::UffdMinor { prefault, .. } => prefault.as_ref(),
+            _ => None,
+        };
+        let (prefault_list, prefault_map) = prefault_to_send(prefault, firecracker_version);
+        let with_list = prefault_list.is_some();
 
         // Failpoint: the VMM runs in its mount namespace, its own directory bound over
         // the source VM's, and has not opened the disks the snapshot names. A harness
@@ -5502,6 +5573,8 @@ pub async fn restore_from_snapshot(
             drive_overrides: drive_overrides.clone(),
             device_passthrough: crate::firecracker::api::DevicePassthrough::for_gpus(gpus),
             huge_pages,
+            prefault_list_path: prefault_list,
+            prefault_list_map: prefault_map,
         });
         until_stopped(load, &restore_config.memory_backend)
             .await
@@ -5530,6 +5603,9 @@ pub async fn restore_from_snapshot(
             duration_ms = load_duration.as_millis(),
             track_dirty_pages, "snapshot load completed"
         );
+        if with_list {
+            super::snapshot_prefault::report(&firecracker_log_path).await;
+        }
         // A load without drive overrides opened the rootfs at the snapshot's path; point
         // the drive at the clone's file by name, so the state and a later snapshot of
         // this clone name its own path.
@@ -13688,10 +13764,17 @@ mod tests {
             arriving > server,
             "the load gives up after {arriving:?}, the memory server after {server:?}"
         );
-        assert_eq!(
-            load_timeout(&MemoryBackend::Uffd { socket_path }),
-            crate::firecracker::api::DEFAULT_REQUEST_TIMEOUT
-        );
+        let usual = crate::firecracker::api::DEFAULT_REQUEST_TIMEOUT;
+        let prefault = prefault_of(false);
+        let within = prefault.within;
+        for (prefault, expected) in [(None, usual), (Some(prefault), usual + within)] {
+            let held = MemoryBackend::UffdMinor {
+                socket_path: socket_path.clone(),
+                prefault,
+            };
+            assert_eq!(load_timeout(&held), expected);
+        }
+        assert_eq!(load_timeout(&MemoryBackend::Uffd { socket_path }), usual);
 
         let source = include_str!("common.rs");
         let start = source
@@ -13721,25 +13804,45 @@ mod tests {
         );
     }
 
+    fn prefault_of(map: bool) -> Prefault {
+        Prefault {
+            list: PathBuf::from("/snapshots/base/memory.bin.prefault"),
+            map,
+            within: std::time::Duration::from_secs(600),
+            stop: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
     /// A SIGTERM while a load of arriving memory waits ends the load at once: that load may
-    /// wait the memory server's bound, longer than any other load (#2738 review).
+    /// wait the memory server's bound, longer than any other load (#2738 review). So may one that
+    /// puts a list of pages in.
     #[tokio::test(start_paused = true)]
     async fn a_stop_ends_a_load_that_waits_for_arriving_memory() {
-        let stop = tokio_util::sync::CancellationToken::new();
-        let backend = MemoryBackend::Arriving {
-            socket_path: PathBuf::from("uffd.sock"),
-            stop: stop.clone(),
-        };
+        let prefault = prefault_of(false);
+        let stop = prefault.stop.clone();
+        let socket_path = PathBuf::from("uffd.sock");
+        let backends = [
+            MemoryBackend::Arriving {
+                socket_path: socket_path.clone(),
+                stop: stop.clone(),
+            },
+            MemoryBackend::UffdMinor {
+                socket_path,
+                prefault: Some(prefault),
+            },
+        ];
         stop.cancel();
-        let never = std::future::pending::<Result<()>>();
-        let ended = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            until_stopped(never, &backend),
-        )
-        .await
-        .expect("the load went on after the stop");
-        let error = format!("{:#}", ended.unwrap_err());
-        assert_eq!(error, "stopped while the load waited for the VM's memory");
+        for backend in &backends {
+            let never = std::future::pending::<Result<()>>();
+            let ended = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                until_stopped(never, backend),
+            )
+            .await
+            .expect("the load went on after the stop");
+            let error = format!("{:#}", ended.unwrap_err());
+            assert_eq!(error, "stopped while the load waited for the VM's memory");
+        }
     }
 
     #[test]
@@ -17033,6 +17136,30 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
     }
 
+    /// A Firecracker that does not know the field refuses the whole load for it, and the VM starts
+    /// without the list as well.
+    #[test]
+    fn a_list_of_pages_goes_only_to_a_firecracker_that_takes_one() {
+        let sent = |prefault: Option<&Prefault>, version| {
+            prefault_to_send(prefault, parse_firecracker_version(version).unwrap())
+        };
+        let (copy, map) = (prefault_of(false), prefault_of(true));
+        let list = Some(copy.list.display().to_string());
+        let takes = "Firecracker v1.19.0-dev+fcvm.prefault.mem-map.prefault-list";
+        let maps = &format!("{takes}.prefault-map");
+        assert_eq!(sent(Some(&copy), takes), (list.clone(), None));
+        assert_eq!(sent(Some(&map), takes), (list.clone(), None));
+        assert_eq!(sent(Some(&copy), maps), (list.clone(), None));
+        assert_eq!(sent(Some(&map), maps), (list, Some(true)));
+        assert_eq!(sent(None, maps), (None, None));
+        for other in [
+            "Firecracker v1.19.0-dev+fcvm.prefault.mem-map",
+            "Firecracker v1.19.0",
+        ] {
+            assert_eq!(sent(Some(&map), other), (None, None), "{other}");
+        }
+    }
+
     #[tokio::test]
     async fn api_socket_peer_pid_names_the_listening_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -17144,6 +17271,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 save_base: build.first() == Some(&"fcvm") && build.contains(&"save-base"),
                 prefault: build.first() == Some(&"fcvm") && build.contains(&"prefault"),
                 mem_map: build.first() == Some(&"fcvm") && build.contains(&"mem-map"),
+                prefault_list: build.first() == Some(&"fcvm") && build.contains(&"prefault-list"),
+                prefault_map: build.first() == Some(&"fcvm") && build.contains(&"prefault-map"),
             })
         };
 
@@ -17660,6 +17789,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             save_base: false,
             prefault: false,
             mem_map: false,
+            prefault_list: false,
+            prefault_map: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];
@@ -17948,6 +18079,8 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             drive_overrides: None,
             device_passthrough: None,
             huge_pages: None,
+            prefault_list_path: None,
+            prefault_list_map: None,
         };
         assert!(!serde_json::to_string(&load)
             .unwrap()
@@ -17955,6 +18088,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(!serde_json::to_string(&load)
             .unwrap()
             .contains("drive_overrides"));
+        assert!(!serde_json::to_string(&load).unwrap().contains("prefault"));
         load.drive_overrides = Some(vec![crate::firecracker::api::DriveOverride {
             drive_id: "rootfs".to_string(),
             path_on_host: "/clone/disks/rootfs.raw".to_string(),

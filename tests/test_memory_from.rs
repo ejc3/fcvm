@@ -453,6 +453,23 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     println!("the overlay has {size} bytes");
     assert!((8_000_000..500_000_000).contains(&size), "{size}");
     fcvm(&["snapshots", "delete", &changed, "--force"]).await?;
+
+    // The snapshot takes along which pages one of its VMs used: this one writes most of the file.
+    let used = format!("{clone}-used");
+    let args = run_of(&snapshot, &used);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let server = [("FCVM_FORCE_UFFD", "1"), ("FCVM_UFFD_MODE", "copy")];
+    let (_used, pid) = common::spawn_fcvm_with_env(&args, &server).await?;
+    common::poll_health_by_pid(pid, 180).await?;
+    let most = "head -c 90000000 /dev/urandom | dd of=/dev/shm/big conv=notrunc bs=1M 2> /dev/null";
+    common::exec_in_vm(pid, &[most]).await?;
+    let said = fcvm(&["snapshot", "prefault-list", "--pid", &pid.to_string()]).await?;
+    common::kill_process(pid).await;
+    let said: serde_json::Value = serde_json::from_slice(&said.stdout)?;
+    println!("a VM used of the snapshot {said}");
+    let written = said["prefault_list"]["written"].as_u64();
+    assert!(written.is_some_and(|bytes| bytes >= 90_000_000), "{said}");
+
     let base = archived(&snapshot, work).await?;
     let whole = list(b"FCVMRUN1", base.image_len, &base.runs);
     import(&base.unpacked, work, whole).await?;
@@ -486,16 +503,30 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
         args
     };
     let second = format!("{clone}-2");
+    // A VM starts with a damaged list as without one. With the list it has the pages for itself
+    // before it writes them, and they hold what the snapshot has.
+    let list_of_pages = fcvm::paths::snapshot_dir()
+        .join(&snapshot)
+        .join(fcvm::storage::prefault_list::FILE);
+    let good = std::fs::read(&list_of_pages)?;
+    std::fs::write(&list_of_pages, &good[..good.len() - 1])?;
     let (_first, first_pid) = start(on_base(&snapshot, &clone), &clone).await?;
+    std::fs::write(&list_of_pages, &good)?;
     let (_second, second_pid) = start(on_base(&snapshot, &second), &second).await?;
+    let [without, private] = [first_pid, second_pid].map(|pid| private_kib(vmm_of(pid)?));
+    let (without, private) = (without? << 10, private? << 10);
+    println!("a VM has {private} bytes of its own with the list, and {without} without");
+    assert!(
+        private >= without + 70_000_000,
+        "the pages of the list are not the VM's own: {private} bytes with it, {without} without"
+    );
     common::exec_in_vm(first_pid, &[write]).await?;
     assert_eq!(common::exec_in_vm(second_pid, &[sum]).await?, before);
-    let private = private_kib(vmm_of(second_pid)?)? << 10;
     let data: u64 = base.runs.iter().map(|(_, len)| len).sum();
-    println!("the image has {data} bytes of data, and the second VM {private} of its own");
+    println!("the image has {data} bytes of data, and a VM without a list {without} of its own");
     assert!(
-        private < data / 2,
-        "{private} of {data} bytes are the VM's own"
+        without < data / 2,
+        "{without} of {data} bytes are the VM's own"
     );
     common::kill_process(first_pid).await;
     common::kill_process(second_pid).await;
@@ -522,7 +553,19 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     };
     let alone = refused(run_of(&changed, &clone)).await;
     assert!(alone.contains("--memory-base"), "{alone}");
-    let (_third, third_pid) = start(on_base(&changed, &clone), &clone).await?;
+    // The base's list names pages that the overlay brings: the VM has the overlay's bytes.
+    let mapped = [
+        on_base(&changed, &clone),
+        vec!["--prefault-map".to_string()],
+    ]
+    .concat();
+    let (_third, third_pid) = start(mapped, &clone).await?;
+    let own = private_kib(vmm_of(third_pid)?)? << 10;
+    println!("a VM of the overlay has {own} bytes of its own");
+    assert!(
+        own >= without + 70_000_000,
+        "{own}, {without} without a list"
+    );
     assert_eq!(common::exec_in_vm(third_pid, &[sum]).await?, after);
     let read = "echo 3 > /proc/sys/vm/drop_caches && sha256sum < /root/new";
     assert_eq!(common::exec_in_vm(third_pid, &[read]).await?, on_disk);

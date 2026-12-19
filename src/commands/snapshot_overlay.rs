@@ -90,7 +90,7 @@ fn digests(dir: &Path, files: Vec<String>) -> Result<BTreeMap<String, String>> {
 }
 
 /// The directory of the snapshot whose disk is at `disk`.
-fn snapshot_of(disk: &Path) -> Result<&Path> {
+pub(crate) fn snapshot_of(disk: &Path) -> Result<&Path> {
     disk.parent()
         .and_then(Path::parent)
         .context("a snapshot's disk has a directory")
