@@ -69,7 +69,16 @@ fetch() { # url sha256 name: prints the cached path
   local url=$1 sum=$2 f=$SRC/$2-$3
   if [ -s "$f" ] && echo "$sum  $f" | sha256sum -c --quiet 2>/dev/null; then echo "$f"; return; fi
   say "downloading $3"
-  curl -fsSL --retry 3 -o "$f.part.$$" "$url"
+  # The media is 6 GB, and curl's --retry does not repeat a transfer that a reset cut short: take it
+  # up again where it stopped. A failure says so here, not as a checksum of the part that arrived.
+  local try rc
+  for try in 1 2 3 4 5; do
+    rc=0; curl -fsSL --retry 3 --connect-timeout 30 -C - -o "$f.part.$$" "$url" || rc=$?
+    [ "$rc" != 0 ] || break
+    say "$3: curl exit $rc on try $try, $(stat -c %s "$f.part.$$" 2>/dev/null || echo 0) bytes so far"
+    [ "$try" -lt 5 ] || { rm -f "$f.part.$$"; die "$3: the download failed (curl exit $rc)"; }
+    sleep "${FETCH_RETRY_SECS:-10}"
+  done
   echo "$sum  $f.part.$$" | sha256sum -c --quiet || { rm -f "$f.part.$$"; die "$3: SHA-256 mismatch"; }
   mv "$f.part.$$" "$f"
   echo "$f"
