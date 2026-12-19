@@ -24,11 +24,23 @@ validation. It does not retry uncertain launches or replace failed builders. An
 independent expiry reaper handles a lost or cancelled job. The compute envelope is
 bounded separately from EBS, snapshot storage and transfer charges.
 
-After a definite phase failure, the factory attempts to save at most the final 1 MiB
-of its log under the exact builder prefix at `diagnostics/<kind>-<phase>.log` in
-private, versioned, encrypted staging storage with seven-day retention. SSM and CI
-receive only archive metadata; cleanup still runs and the original phase error is
-preserved. An unreachable builder or uncertain command delivery may leave no archive. A failed phase's last line is `PHASE <phase> FAILED (exit <n>) at line <n>`, the line of its `build.sh`, and the executor names the slot and the step a build failed at (`factoryStepFailed`): both are words and numbers the public tree fixes, so the factory can report them without any text of the log.
+After every phase whose end is known, success or failure, the factory attempts to save the
+phase's whole log under the exact builder prefix at `diagnostics/<kind>-<phase>.log` in private,
+versioned, encrypted staging storage with seven-day retention. A log over 1 GiB loses its start:
+the last 1 GiB is saved. Beside it, `diagnostics/<kind>-<phase>.steps` holds the phase's step
+times, which `common/steps.sh` writes: one `STEP <name> start=<unix s> seconds=<n>` line per step
+the phase reached, the step open at a failure marked ` failed`, then `PHASE <phase> start=<unix s>
+seconds=<n> exit=<n>`. The step names are fixed in each `build.sh` (`step <name>`; each case arm
+opens with one, so the steps add up to the phase), and the builder refuses to upload a file with
+any other line or name (`pipeline_guest.py` `PHASE_STEPS`). SSM and CI receive only the archives'
+metadata: `phaseDiagnostics` for a failed phase's log, the row the factory's failure report reads,
+`phaseLog` for a successful one's, and `phaseSteps`. A failed archive is printed as
+`"archived": false` and fails nothing: cleanup still runs and a failed phase's own error is
+preserved. An unreachable builder or uncertain command delivery may leave no archive. A failed
+phase's last line is `PHASE <phase> FAILED (exit <n>) at line <n>`, the line of its `build.sh`,
+and the executor names the slot and the step a build failed at (`factoryStepFailed`): both are
+words and numbers the public tree fixes, so the factory can report them without any text of the
+log.
 
 The factory uses isolated build/test certificates and its own instance profile.
 Production images and warm caches that may contain production TLS material are not

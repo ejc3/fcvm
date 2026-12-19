@@ -28,6 +28,9 @@ install -d -m 0700 "$S"
 install -d -o root -g "$U" -m 0710 "$L"
 [ -f "$S/env" ] && . "$S/env"
 exec > >(tee -a "$L/$PHASE.log") 2>&1
+# shellcheck source=../common/steps.sh
+. "$HERE/../common/steps.sh"
+steps_start
 # The build phase's background jobs run as transient systemd units of fixed names (bg_start):
 # stopping one stops its whole cgroup (sudo, make, podman, QEMU), waits for it, and escalates
 # to SIGKILL after TimeoutStopSec, and a name is never another process's. Every way out of
@@ -63,7 +66,7 @@ PHASE_LINE=0
 trap '[ "$LINENO" = 1 ] || PHASE_LINE=$LINENO' DEBUG
 # EXIT, not ERR: an ERR trap does not fire for a failure inside a function under set -e.
 # shellcheck disable=SC2154 # rc is assigned inside the trap string
-trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }' EXIT
+trap 'rc=$?; bg_stop; [ $rc = 0 ] || { echo "PHASE $PHASE FAILED (exit $rc) at line $PHASE_LINE"; touch "$S/$PHASE.failed"; }; steps_end $rc || true' EXIT
 # A phase retried after one that could not run its trap (a killed shell) stops what it left.
 bg_stop
 rm -f "$S/$PHASE.done" "$S/$PHASE.failed"
@@ -110,6 +113,7 @@ as_user() {
 
 case "$PHASE" in
 prep)
+  step packages
   bash "$HERE/../common/install-ip-options.sh"
   # The AMI's kernel must not move under the store and the NVIDIA-free host: no unattended upgrades.
   systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
@@ -118,6 +122,7 @@ prep)
     podman skopeo uidmap slirp4netns fuse3 passt btrfs-progs bc bison flex libelf-dev libseccomp-dev \
     curl zstd ffmpeg python3-pil python3-boto3 strace openjdk-17-jdk-headless \
     qemu-system-x86 ovmf genisoimage
+  step settings
   # AGENTS.md "Fresh Bare-Metal Box Quickstart", steps 1, 1b, 1c and 4, made persistent.
   usermod -aG kvm "$U"
   loginctl enable-linger "$U"
@@ -164,6 +169,7 @@ X
   # The base image holds the kernels of earlier builds; they filled /boot (ejc3/aws#1315).
   bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"
   update-initramfs -u
+  step units
   install -d /usr/local/lib/fcvm-fleet /var/lib/fcvm-fleet /etc/fcvm-fleet
   # The boot's prefetch starts from init= (boot-init.c), the first program the kernel runs
   # from the root: the host boots without an initramfs. The kernel panics when init= cannot be
@@ -209,6 +215,7 @@ X
   # and stalled every namespace creation (#1563, kernel/README.md). It is built on the instance
   # store (store.sh mounts it empty), installed to /boot as GRUB's default, and booted by the
   # reboot after prep, so the build phase builds and warms everything on it.
+  step checkout
   $APT install -y libdw-dev debhelper rsync kmod cpio patch
   store_settled
   [ -x "$UH/.cargo/bin/cargo" ] || as_user 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
@@ -217,9 +224,11 @@ X
   # store.sh mounted the store as root's: hand it to the user before the first cargo build,
   # or the build falls back to a target beside the checkout (see the build phase).
   as_user "cd $SRC && make setup-btrfs"
+  step host-kernel
   as_user "cd $SRC && make install-host-kernel"
   ;;
 build)
+  step store
   # prep installed fcvm's host kernel; a build on any other kernel would bake the wrong one
   case "$(uname -r)" in
     *-fcvm-*) echo "host kernel $(uname -r)" ;;
@@ -244,6 +253,7 @@ build)
   # stay, so a reboot before bake still restores the store from S3.
   # A builder from Ubuntu has no store directory; a deletion that fails stops the phase.
   if [ -d /var/lib/fcvm-fleet/store ]; then find /var/lib/fcvm-fleet/store -maxdepth 1 -name '*.tar.zst' -delete; fi
+  step checkout
   # VFIO maps all guest memory for DMA, which counts against the caller's memlock limit;
   # children inherit it through sudo.
   prlimit --pid $$ --memlock=unlimited:unlimited
@@ -289,12 +299,16 @@ build)
   # root: the build user's make runs the recipe with MINECRAFT_PODMAN="sudo podman".
   bg_start fleet-ami-minecraft-image "$L/minecraft-image.log" -- sudo -u "$U" -H env PATH="$UH/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     bash -c "cd $SRC && make minecraft-image MINECRAFT_IMAGE=localhost/fcvm-minecraft:fleet MINECRAFT_PODMAN='sudo podman'"
+  step compile
   as_user "cd $SRC && make build"
+  step setup-gpu
   as_user "cd $SRC && make setup-gpu"
+  step renderer-image
   as_user "cd $SRC && make -C fleet/renderer image TAG=fleet"
   # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
   # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
   bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
+  step warm
   # One GPU VM to first frame, as fleet/tools/gpurun.sh warms a host: exports the renderer
   # image into the store and leaves the pre-start snapshot that later starts restore from.
   G0=
@@ -304,6 +318,7 @@ build)
   # revision would carry them unused and grow the archive: start the snapshot cache empty.
   rm -rf /mnt/fcvm-btrfs/snapshots/*
   as_user "bash $HERE/warm.sh $G0 $L/warm.log"
+  step warm-root
   # The tile AMI loads this export; build-ami.sh uploads it with a fresh presigned URL.
   as_user "podman save --format oci-archive localhost/fcvm-renderer:fleet -o /mnt/fcvm-btrfs/renderer.oci.tar"
   # The agent runs as root (routed VMs): root's podman store needs the image. Its fcvm, the one
@@ -313,12 +328,14 @@ build)
   # agent's restores hit, and the list of root volume files the launch read, which bake adds to
   # the boot's prefetch list.
   bash "$HERE/warm-root.sh" "$G0" "$S/launch-files.list"
+  step potato-image
   # Potato mode (docs/fleet/ARCHITECTURE.md, "Potato mode"): the player image, in root's store
   # for the agent (--potato-players). The agent makes its player snapshot when it starts.
   as_user "cd $SRC && make potato-image POTATO_IMAGE=localhost/fcvm-potato:fleet"
   as_user "podman save --format oci-archive localhost/fcvm-potato:fleet -o /mnt/fcvm-btrfs/potato.oci.tar"
   podman load -q -i /mnt/fcvm-btrfs/potato.oci.tar
   rm -f /mnt/fcvm-btrfs/potato.oci.tar
+  step starts-image
   # Starts mode: the vsock ping/state guest image, in root's store for the agent (--starts-image).
   # The starts-demo child makes its base snapshot when it starts.
   as_user "cd $SRC && make starts-image STARTS_IMAGE=localhost/fcvm-starts:fleet"
@@ -326,6 +343,7 @@ build)
   podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar
   rm -f /mnt/fcvm-btrfs/starts.oci.tar
   printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet"\n' > /etc/fcvm-fleet/starts.env
+  step minecraft-image
   # Minecraft mode: the tile image, in root's store for the agent (--minecraft), started after
   # the checkout. The agent makes its gold snapshot when it starts.
   bg_wait fleet-ami-minecraft-image "$L/minecraft-image.log"
@@ -348,30 +366,41 @@ build)
   servers=$(jq -r '[.gpu_host_ipv4.ranges[] | select(.mode == "minecraft" and .published == false) | .count] | first // empty' "$SRC/fleet/published-ports.json")
   [ -z "$servers" ] || limits="${limits}MINECRAFT_SERVERS_MAX=$servers\n"
   printf "$limits" > /etc/fcvm-fleet/minecraft.env
+  step phone-profile
   # Phones (docs/fleet/ARCHITECTURE.md, "Phones mode"): the phone profile, the emulator and the
   # system image built from source, and Robot Park, built with the AOSP build's tools.
-  as_user "cd $SRC && make setup-phone && make phone-emulator && ./scripts/phone/aosp.sh"
+  as_user "cd $SRC && make setup-phone"
+  step phone-emulator
+  as_user "cd $SRC && make phone-emulator"
+  step phone-system
+  as_user "cd $SRC && ./scripts/phone/aosp.sh"
+  step phone-apps
   as_user "cd $SRC && ./scripts/phone/app.sh"
   # the phones' web browser (scripts/phone/browser.sh: a pinned release, checked by SHA-256)
   as_user "cd $SRC && ./scripts/phone/browser.sh"
+  step phone-image
   as_user "cd $SRC && make -C fleet/phone image TAG=fleet"
   as_user "podman save --format oci-archive localhost/fcvm-phone:fleet -o /mnt/fcvm-btrfs/phone.oci.tar"
   podman load -q -i /mnt/fcvm-btrfs/phone.oci.tar
   rm -f /mnt/fcvm-btrfs/phone.oci.tar
+  step phone-warm
   G1=
   for d in /sys/bus/pci/drivers/vfio-pci/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do [ "${d##*/}" = "$G0" ] || { G1=${d##*/}; break; }; done
   bash "$HERE/warm-phone.sh" "$G0" "$G1" "$(as_user "cd $SRC && ./scripts/phone/aosp.sh --root-path")" \
     "$(as_user "cd $SRC && ./scripts/phone/emulator.sh --path")" "$(as_user "cd $SRC && ./scripts/phone/app.sh --apk-path")" \
     /etc/fcvm-fleet/phone.env "$(as_user "cd $SRC && ./scripts/phone/browser.sh --apk-path")"
+  step cloud-hypervisor
   # Windows sandboxes (docs/fleet/windows-sandboxes.md): Cloud Hypervisor, the image and the
   # bridge. The image is installed here, from Microsoft's evaluation media, so every host image
   # carries a new installation and its 180-day evaluation starts at this build; it is built as
   # root, the user the agent runs fcvm as, and its files are root's alone (mode 0600).
   as_user "cd $SRC && make setup-cloud-hypervisor"
+  step windows-image
   # The Windows image started after the checkout.
   bg_wait fleet-ami-windows-image "$L/windows-image.log"
   WIN_IMAGE=$(grep -E '^/mnt/fcvm-btrfs/windows/image-[0-9a-f]+$' "$L/windows-image.log" | tail -n 1)
   [ -d "$WIN_IMAGE" ] || { echo "the Windows image build named no image directory"; exit 1; }
+  step windows-bridge
   as_user "cd $SRC && make -C fleet/windows bridge-image TAG=fleet"
   # windows.env says the bridge refuses /still on the public ports (ejc3/fcvm#1839) only when the
   # tree the bridge image was built from carries both halves: the bridge's override and the
@@ -390,11 +419,13 @@ build)
   printf 'WINDOWS_AGENT_ARGS="--windows-image %s --windows-bridge-image localhost/fcvm-windows-bridge:fleet"\n'"$still" "$WIN_IMAGE" \
     > /etc/fcvm-fleet/windows.env
   cat /etc/fcvm-fleet/windows.env
+  step renderer-export
   zstd -q -T0 -f --rm /mnt/fcvm-btrfs/renderer.oci.tar -o /mnt/fcvm-btrfs/renderer.oci.tar.zst
   sha256sum /mnt/fcvm-btrfs/renderer.oci.tar.zst | tee "$S/renderer.sha256"
   as_user "podman image inspect localhost/fcvm-renderer:fleet --format '{{.Id}}'" | tee "$S/renderer.id"
   ;;
 bake)
+  step units
   bash "$HERE/../common/install-ip-options.sh"
   pkill -TERM -x fcvm || true; sleep 2
   install -m 0755 "$HERE/warm.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" "$HERE/log-ship.py" /usr/local/lib/fcvm-fleet/
@@ -410,6 +441,7 @@ bake)
     { echo "this boot did not start from /usr/local/lib/fcvm-fleet/boot-init (prep installs it)"; exit 1; }
   [ -s /etc/fcvm-fleet/phone.env ] || { echo "no /etc/fcvm-fleet/phone.env: run the build phase (warm-phone.sh)"; exit 1; }
   [ -s /etc/fcvm-fleet/windows.env ] || { echo "no /etc/fcvm-fleet/windows.env: run the build phase (the Windows image)"; exit 1; }
+  step prune
   # Where the store's parts are fetched at boot (<prefix><part>.tar.zst); they are uploaded
   # there after bake (fleet/ami/README.md).
   if [ -n "${STORE_S3_PREFIX:-}" ]; then
@@ -439,6 +471,7 @@ bake)
   app=$(sha256sum "$SRC/fleet/phone-app/Containerfile" | cut -c1-16)
   as_user "podman images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/fcvm-phone-app-build:' | grep -vx 'localhost/fcvm-phone-app-build:$app' | xargs -r podman rmi >/dev/null"
   df -h / | tee "$S/root-before-pack.txt"
+  step pack
   rm -rf /var/lib/fcvm-fleet/store
   # A snapshot's disk-shards/ holds eight reflinks of its disk.raw (src/storage/disk.rs). They
   # share its blocks here, but a pack reads each as a disk of its own and a host would restore
@@ -455,6 +488,7 @@ bake)
   for f in /var/lib/fcvm-fleet/store/*.tar.zst; do
     [ "$(stat -c %s "$f")" -lt $((5 * 1024 * 1024 * 1024)) ] || { echo "$f is 5 GiB or more: one PUT cannot upload it"; exit 1; }
   done
+  step clean
   # The user's rootless podman storage keeps the renderer image (the store holds its export).
   # The Rust toolchain only builds (2.9 GB with ~/.cargo); no host runs cargo, and prep and
   # build install it again when a builder's base image has none. Nor does a host read the

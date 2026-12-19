@@ -35,10 +35,34 @@ AMI = Path(__file__).resolve().parent
 TLS = Path("/run/fcvm-fleet/tls")
 GUARD = "cve-2026-98432-mitigation.service"
 DIAGNOSTIC_LOG = Path("/var/log/fleet-image-phase.log")
-DIAGNOSTIC_LIMIT = 1024 * 1024
+# A phase's log is archived whole up to this size; a longer one loses its start.
+DIAGNOSTIC_LIMIT = 1024**3
 # The build phases of each kind, for the private diagnostics archive.
 PHASES = {"host": {"prep", "build", "bake"}, "tile": {"prep", "image", "trace", "bake"},
           "renders": {"prep", "build", "bake"}}
+# Each phase's step times, as fleet/ami/common/steps.sh writes them.
+STEPS_DIR = Path("/var/lib/fleet-ami")
+STEPS_LIMIT = 64 * 1024
+# The steps each phase marks (`step <name>` in its build.sh): its step file may name these and no
+# others, so only words the public tree fixes, and numbers, leave the builder.
+PHASE_STEPS = {
+    ("host", "prep"): {"packages", "settings", "units", "checkout", "host-kernel"},
+    ("host", "build"): {"store", "checkout", "compile", "setup-gpu", "renderer-image", "warm", "warm-root",
+                        "potato-image", "starts-image", "minecraft-image", "phone-profile", "phone-emulator",
+                        "phone-system", "phone-apps", "phone-image", "phone-warm", "cloud-hypervisor",
+                        "windows-image", "windows-bridge", "renderer-export"},
+    ("host", "bake"): {"units", "prune", "pack", "clean"},
+    ("tile", "prep"): {"packages", "driver", "cdi", "units"},
+    ("tile", "image"): {"load", "first-frame"},
+    ("tile", "trace"): {"trace"},
+    ("tile", "bake"): {"clean"},
+    ("renders", "prep"): {"packages", "settings", "units", "checkout", "host-kernel"},
+    ("renders", "build"): {"store", "checkout", "compile", "setup-default", "bench-image", "kitesurf",
+                           "agent-env", "agent-check"},
+    ("renders", "bake"): {"units", "prune", "pack", "clean"},
+}
+STEP_LINE = re.compile(r"STEP ([a-z][a-z0-9-]{0,31}) start=(\d{1,12}) seconds=(\d{1,9})( failed)?")
+STEP_TOTAL = re.compile(r"PHASE ([a-z]{1,16}) start=(\d{1,12}) seconds=(\d{1,9}) exit=(\d{1,3})")
 # The units each kind's image starts for the fleet, with the recipe file each must be byte for
 # byte (build-ami.sh's guard proof). The renders host shares the GPU host's store unit.
 GUARDED_UNITS = {"fcvm-fleet-agent.service": "host", "fcvm-fleet-store.service": "host",
@@ -147,21 +171,76 @@ def upload(client, bucket, key, path):
     return {"sha256": digest, "size": metadata["ContentLength"], "version_id": version}
 
 
-def export_diagnostics(bucket, prefix, region, kind, phase):
-    need(phase in PHASES.get(kind, ()), "invalid diagnostics phase")
-    client = bucket_client(bucket, prefix, region)
-    descriptor = os.open(DIAGNOSTIC_LOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def root_file(path):
+    """A descriptor of a regular file root owns at PATH, not followed through a link."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         metadata = os.fstat(descriptor)
         need(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0, "unsafe phase diagnostics file")
-        os.lseek(descriptor, max(0, metadata.st_size - DIAGNOSTIC_LIMIT), os.SEEK_SET)
-        data = os.read(descriptor, DIAGNOSTIC_LIMIT)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, metadata
+
+
+def export_diagnostics(bucket, prefix, region, kind, phase):
+    """The phase's whole log, or its last DIAGNOSTIC_LIMIT bytes when it is longer."""
+    need(phase in PHASES.get(kind, ()), "invalid diagnostics phase")
+    client = bucket_client(bucket, prefix, region)
+    descriptor, metadata = root_file(DIAGNOSTIC_LOG)
+    try:
+        with tempfile.NamedTemporaryFile(prefix="fleet-phase-diagnostics-", dir="/var/tmp") as archive:
+            start = max(0, metadata.st_size - DIAGNOSTIC_LIMIT)
+            left = metadata.st_size - start
+            os.lseek(descriptor, start, os.SEEK_SET)
+            while left > 0:
+                chunk = os.read(descriptor, min(left, 8 * 1024 * 1024))
+                if not chunk:
+                    break
+                archive.write(chunk)
+                left -= len(chunk)
+            archive.flush()
+            return upload(client, bucket, prefix + f"diagnostics/{kind}-{phase}.log", Path(archive.name))
     finally:
         os.close(descriptor)
-    with tempfile.NamedTemporaryFile(prefix="fleet-phase-diagnostics-", dir="/var/tmp") as archive:
+
+
+def phase_steps(kind, phase, data):
+    """DATA if it is a step file of KIND's PHASE in common/steps.sh's grammar: one STEP line for
+    each step the phase reached, named from PHASE_STEPS, the last of them alone marked failed, and
+    the PHASE line last. Anything else is refused, so no other text can leave the builder."""
+    names = PHASE_STEPS.get((kind, phase))
+    need(names is not None, "invalid step times phase")
+    need(0 < len(data) <= STEPS_LIMIT and data.endswith(b"\n"), "step times file is empty, oversized or unterminated")
+    try:
+        lines = data.decode("ascii").split("\n")[:-1]
+    except UnicodeDecodeError:
+        lines = []
+    need(lines, "step times file is not ASCII")
+    *steps, total = lines
+    match = STEP_TOTAL.fullmatch(total)
+    need(match and match[1] == phase, "step times file does not end with its phase's total")
+    for index, line in enumerate(steps):
+        match = STEP_LINE.fullmatch(line)
+        need(match and match[1] in names, "step times file has a line outside its grammar or names")
+        need(not match[4] or index == len(steps) - 1, "only a phase's last step can be its failed one")
+    return data
+
+
+def export_steps(bucket, prefix, region, kind, phase):
+    """The phase's step times (common/steps.sh), checked by phase_steps before they are uploaded."""
+    need(phase in PHASES.get(kind, ()), "invalid step times phase")
+    client = bucket_client(bucket, prefix, region)
+    descriptor, metadata = root_file(STEPS_DIR / (phase + ".steps"))
+    try:
+        need(metadata.st_size <= STEPS_LIMIT, "step times file is oversized")
+        data = phase_steps(kind, phase, os.read(descriptor, STEPS_LIMIT + 1))
+    finally:
+        os.close(descriptor)
+    with tempfile.NamedTemporaryFile(prefix="fleet-phase-steps-", dir="/var/tmp") as archive:
         archive.write(data)
         archive.flush()
-        return upload(client, bucket, prefix + f"diagnostics/{kind}-{phase}.log", Path(archive.name))
+        return upload(client, bucket, prefix + f"diagnostics/{kind}-{phase}.steps", Path(archive.name))
 
 
 def export_renderer(bucket, prefix, region):
@@ -922,7 +1001,8 @@ def verify_renders(*proofs):
 
 def main():
     actions = {"boot": boot, "renderer": renderer, "export-renderer": export_renderer,
-        "export-store": export_store, "export-diagnostics": export_diagnostics, "tile-tls": tile_tls, "tile-ready": tile_ready,
+        "export-store": export_store, "export-diagnostics": export_diagnostics,
+        "export-steps": export_steps, "tile-tls": tile_tls, "tile-ready": tile_ready,
         "seal": seal, "verify": verify, "verify-renders": verify_renders, "renders-record": renders_record}
     try:
         need(len(sys.argv) >= 2 and sys.argv[1] in actions, "unknown image operation")
