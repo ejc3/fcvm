@@ -11,6 +11,7 @@ shares no renderer, slot or manifest field with the pair, so a failure of either
 publishes nothing of the other and holds nothing of it.
 """
 import concurrent.futures
+import contextlib
 import base64
 import hashlib
 import json
@@ -39,6 +40,21 @@ GUEST_PYTHON = "/opt/fcvm-image-sdk/bin/python"
 # The steps outside a build script's phases that a failure is named by, with the phases: the factory's
 # report takes these words and no others (ejc3/aws fcvm-fleet-ami-pipeline/dispatch.py EXECUTOR_STEPS).
 GUEST_STEPS = {"export-renderer": "export-renderer", "seal": "seal", "verify": "verify", "verify-renders": "verify"}
+# The executor's own stages, timed and reported under these fixed names and no others: one
+# `factoryStage` row in the build's log as each ends, and the list in the manifest. A slot's stages,
+# then the build's own under FACTORY: the source upload, the TLS canaries, cleanup and the manifest.
+FACTORY = "factory"
+STAGES = frozenset({
+    "launch", "install", "security-update", "reboot", "stop-start", "prep", "build", "image", "trace", "bake",
+    "archive", "export-renderer", "stage-renderer", "wait-renderer", "export-store", "stage-store", "tile-tls",
+    "tile-ready", "renderer", "renders-record", "seal", "stop", "create-image", "verify", "verify-renders",
+    "await-ready", "source", "tls", "cleanup", "manifest"})
+# The guest actions timed as stages of their own; `boot` and the archive's exports are parts of others.
+GUEST_STAGES = {"export-renderer", "export-store", "tile-tls", "tile-ready", "renderer", "renders-record", "seal",
+                "verify", "verify-renders"}
+# The publisher refuses a larger manifest (ejc3/aws fcvm-fleet-ami-pipeline/publish.py); the stages
+# are left out of one they would push past it, and stay in the log rows.
+MANIFEST_LIMIT = 32768
 # The largest phase log and step times file the builder archives (pipeline_guest.py DIAGNOSTIC_LIMIT,
 # STEPS_LIMIT).
 LOG_LIMIT = 1024**3
@@ -170,6 +186,9 @@ class Pipeline:
         self.call_lock = threading.Lock()
         self.cancelled = threading.Event()
         self.steps = {}         # each slot's current step
+        self.stages = []        # [slot, stage, start, seconds] of every stage that ended, in order
+        self.failed_stages = []  # the same, of the stages a failure ended, reported once run() ends
+        self.stage_lock = threading.Lock()
         self.report_lock = threading.Lock()
         self.reported = False   # one failure is reported: the first, which the others follow from
 
@@ -183,6 +202,36 @@ class Pipeline:
         self.cancelled.set()
         if first:
             print(json.dumps({"factoryStepFailed": {"slot": slot, "step": self.steps.get(slot, "launch")}}), flush=True)
+
+    @contextlib.contextmanager
+    def timed(self, slot, stage):
+        """Time one stage of a slot, or of the build (FACTORY). Only the fixed names, the start (unix
+        seconds) and whole seconds leave, as a `factoryStage` row. A stage that ends is reported at once;
+        one a failure ended is reported when run() ends, so that nothing is printed between a failure
+        and the cancellation of the other side (report_failure)."""
+        require(stage in STAGES and (slot == FACTORY or slot in self.slots), "unknown factory stage")
+        start = self.clock()
+        try:
+            yield
+        except BaseException:
+            with self.stage_lock:
+                self.failed_stages.append([slot, stage, int(start), int(round(self.clock() - start))])
+            raise
+        row = [slot, stage, int(start), int(round(self.clock() - start))]
+        with self.stage_lock:
+            self.stages.append(row)
+            self.print_stage(row, True)
+
+    @staticmethod
+    def print_stage(row, ok):
+        print(json.dumps({"factoryStage": {"slot": row[0], "stage": row[1], "start": row[2], "seconds": row[3],
+                                           "ok": ok}}), flush=True)
+
+    def print_failed_stages(self):
+        with self.stage_lock:
+            rows, self.failed_stages = self.failed_stages, []
+            for row in rows:
+                self.print_stage(row, False)
 
     def remaining(self, *, cleanup=False):
         require(cleanup or not self.cancelled.is_set(), "a parallel build or validation failed")
@@ -276,10 +325,18 @@ class Pipeline:
     def guest(self, slot, action, *arguments, limit=None):
         if action in GUEST_STEPS:
             self.steps[slot] = GUEST_STEPS[action]
-        return self.shell(slot, shlex.join([GUEST_PYTHON, GUEST, action, *arguments]), json_result=True, limit=limit)
+        command = shlex.join([GUEST_PYTHON, GUEST, action, *arguments])
+        if action not in GUEST_STAGES:
+            return self.shell(slot, command, json_result=True, limit=limit)
+        with self.timed(slot, action):
+            return self.shell(slot, command, json_result=True, limit=limit)
 
     def install(self, slot):
         self.steps[slot] = "install"
+        with self.timed(slot, "install"):
+            self.install_source(slot)
+
+    def install_source(self, slot):
         key = self.prefix + "source.tar"
         url = self.worker.client("s3", self.config["asset_region"]).generate_presigned_url("get_object",
             Params={"Bucket": self.config["bucket"], "Key": key}, ExpiresIn=min(3600, self.remaining()))
@@ -330,6 +387,11 @@ class Pipeline:
 
     def launch(self, slot):
         self.steps[slot] = "launch"
+        with self.timed(slot, "launch"):
+            self.launch_instance(slot)
+        self.install(slot)
+
+    def launch_instance(self, slot):
         value = self.call("launch", slot)
         instance = value.get("instance_id", "")
         require(re.fullmatch(r"i-[0-9a-f]{17}", instance), "broker returned an invalid instance")
@@ -344,7 +406,6 @@ class Pipeline:
         self.worker.invalidate()
         self.wait(lambda: self.call("status", slot).get("state") == "running")
         self.wait(lambda: self.online(slot))
-        self.install(slot)
 
     def online(self, slot):
         values = self.worker.client("ssm").describe_instance_information(
@@ -360,12 +421,15 @@ class Pipeline:
         try:
             # One redirect over both: the log is emptied before anything runs, so a failed removal is this
             # phase's evidence too, and the previous phase's log can never be archived under this phase.
-            self.shell(slot, "{ rm -f " + shlex.quote(f"/var/lib/fleet-ami/{phase}.steps") + "\n"
-                       + "bash " + shlex.join([path, phase]) + "; } > /var/log/fleet-image-phase.log 2>&1")
+            with self.timed(slot, phase):
+                self.shell(slot, "{ rm -f " + shlex.quote(f"/var/lib/fleet-ami/{phase}.steps") + "\n"
+                           + "bash " + shlex.join([path, phase]) + "; } > /var/log/fleet-image-phase.log 2>&1")
         except BuilderCommandFailed:
-            self.archive_phase(slot, kind, phase, failed=True)
+            with self.timed(slot, "archive"):
+                self.archive_phase(slot, kind, phase, failed=True)
             raise
-        self.archive_phase(slot, kind, phase, failed=False)
+        with self.timed(slot, "archive"):
+            self.archive_phase(slot, kind, phase, failed=False)
 
     def archive_phase(self, slot, kind, phase, *, failed):
         """Archive the phase's log and step times; print only their receipts. Observability only: a
@@ -392,16 +456,24 @@ class Pipeline:
         # Only disposable factory instances. Upgrade before the NVIDIA module is
         # built, then boot the installed kernel before either image recipe runs.
         self.steps[slot] = "security-update"
+        with self.timed(slot, "security-update"):
+            self.upgrade(slot)
+        self.reboot(slot)
+
+    def upgrade(self, slot):
         self.shell(slot, "\n".join([
             "export DEBIAN_FRONTEND=noninteractive",
             "systemctl stop apt-daily.timer apt-daily-upgrade.timer",
             "apt-get -o DPkg::Lock::Timeout=120 update > /var/log/fleet-image-security-update.log 2>&1",
             "apt-get -o DPkg::Lock::Timeout=120 -y --with-new-pkgs upgrade >> /var/log/fleet-image-security-update.log 2>&1",
         ]))
-        self.reboot(slot)
 
     def reboot(self, slot, *, stop_start=False):
         self.steps[slot] = "reboot"
+        with self.timed(slot, "stop-start" if stop_start else "reboot"):
+            return self.restart(slot, stop_start)
+
+    def restart(self, slot, stop_start):
         old = self.guest(slot, "boot")["boot_id"]
         if stop_start:
             self.call("stop", slot)
@@ -434,7 +506,8 @@ class Pipeline:
                               self.config["asset_region"])
         require(re.fullmatch(r"[0-9a-f]{64}", renderer.get("sha256", "")), "renderer export has no digest")
         require(re.fullmatch(r"sha256:[0-9a-f]{64}", renderer.get("image_id", "")), "renderer image has no identity")
-        renderer["staged"] = self.stage(slot, "renderer.oci.tar.zst", renderer)
+        with self.timed(slot, "stage-renderer"):
+            renderer["staged"] = self.stage(slot, "renderer.oci.tar.zst", renderer)
         if renderer_ready is not None:
             # The tile build's image phase needs only this export: it goes on beside the bake.
             renderer_ready.set_result(renderer)
@@ -453,7 +526,8 @@ class Pipeline:
         exported = self.guest(slot, "export-store", self.config["bucket"], self.builder_prefixes[slot], self.config["asset_region"])
         expected = {f"part-{index:02d}.tar.zst" for index in range(16)} | {"dirs.tar.zst", "parts", "sha256.json"}
         require(set(exported.get("objects", {})) == expected, "factory store export is incomplete")
-        objects = {name: self.stage(slot, "store/" + name, receipt) for name, receipt in exported["objects"].items()}
+        with self.timed(slot, "stage-store"):
+            objects = {name: self.stage(slot, "store/" + name, receipt) for name, receipt in exported["objects"].items()}
         self.store = {"bucket": self.config["bucket"], "region": self.config["asset_region"],
             "prefix": self.prefix + "store/", "objects": objects,
             "destination": {"bucket": self.config["final_store_bucket"], "region": self.config["final_store_region"],
@@ -544,10 +618,24 @@ class Pipeline:
             "images": {"renders": {"image_id": image["image_id"], "architecture": "arm64",
                 "build": record, "validation": validation}}}
         self.remaining()
-        self.worker.client("s3", self.config["asset_region"]).put_object(Bucket=self.config["bucket"],
-            Key=self.prefix + "manifest.json", Body=canonical(manifest), ContentType="application/json", IfNoneMatch="*")
+        self.put_manifest(manifest)
         self.cleanup(wait=False)
         return manifest
+
+    def put_manifest(self, manifest):
+        """Write the build's manifest, with its stages when they fit under the publisher's bound. The
+        manifest stage is the last one; its own time is in its log row only."""
+        with self.timed(FACTORY, "manifest"):
+            with self.stage_lock:
+                stages = [list(row) for row in self.stages]
+            body = canonical({**manifest, "stages": stages})
+            if len(body) > MANIFEST_LIMIT:
+                print(json.dumps({"factoryStagesOmitted": {"bytes": len(body), "limit": MANIFEST_LIMIT}}), flush=True)
+                body = canonical(manifest)
+            else:
+                manifest["stages"] = stages
+            self.worker.client("s3", self.config["asset_region"]).put_object(Bucket=self.config["bucket"],
+                Key=self.prefix + "manifest.json", Body=body, ContentType="application/json", IfNoneMatch="*")
 
     def build_pair(self):
         """The host and tile builds side by side. The tile's launch, prep and reboot need nothing
@@ -576,7 +664,8 @@ class Pipeline:
             try:
                 self.build_tile_prep()
                 # bounded by the deadline: a host build that stalls past it cannot hold the tile
-                renderer = renderer_ready.result(timeout=self.remaining())
+                with self.timed("tile-build", "wait-renderer"):
+                    renderer = renderer_ready.result(timeout=self.remaining())
                 return self.build_tile_finish(renderer)
             except BaseException as error:
                 failed(error, "tile-build")
@@ -645,11 +734,13 @@ class Pipeline:
         return {"sha256": receipt["sha256"], "size": receipt["size"], "version_id": version}
 
     def seal(self, slot):
-        self.call("stop", slot)
-        self.wait(lambda: self.call("status", slot).get("state") == "stopped")
-        image = self.call("seal", slot)
-        require(re.fullmatch(r"ami-[0-9a-f]{17}", image.get("image_id", "")), "broker returned an invalid image")
-        self.wait(lambda: self.call("status", slot).get("image_state") == "available")
+        with self.timed(slot, "stop"):
+            self.call("stop", slot)
+            self.wait(lambda: self.call("status", slot).get("state") == "stopped")
+        with self.timed(slot, "create-image"):
+            image = self.call("seal", slot)
+            require(re.fullmatch(r"ami-[0-9a-f]{17}", image.get("image_id", "")), "broker returned an invalid image")
+            self.wait(lambda: self.call("status", slot).get("image_state") == "available")
         return image
 
     def build_tile(self, renderer):
@@ -691,9 +782,14 @@ class Pipeline:
         return self.seal(slot)
 
     def cleanup(self, *, wait=True):
-        self.call("cleanup")
         if not wait:
+            self.call("cleanup")
             return
+        with self.timed(FACTORY, "cleanup"):
+            self.cleanup_and_wait()
+
+    def cleanup_and_wait(self):
+        self.call("cleanup")
         def gone():
             values = self.call("status").get("slots", {})
             require(set(values) <= set(self.slots), "broker returned unknown slots")
@@ -768,17 +864,26 @@ class Pipeline:
             current = self.call("status")
 
     def run(self):
+        try:
+            return self.run_build()
+        finally:
+            self.print_failed_stages()
+
+    def run_build(self):
         # Cleanup also runs for ordinary exceptions, SSM ambiguity and failed validation.
         started = False
         try:
-            self.await_ready()
+            with self.timed(FACTORY, "await-ready"):
+                self.await_ready()
             started = True
-            self.source_tree_sha, self.archive = input_digest(self.root, self.config["source_commit"])
-            self.worker.client("s3", self.config["asset_region"]).put_object(Bucket=self.config["bucket"], Key=self.prefix + "source.tar",
-                Body=self.archive, ContentType="application/x-tar", IfNoneMatch="*")
+            with self.timed(FACTORY, "source"):
+                self.source_tree_sha, self.archive = input_digest(self.root, self.config["source_commit"])
+                self.worker.client("s3", self.config["asset_region"]).put_object(Bucket=self.config["bucket"], Key=self.prefix + "source.tar",
+                    Body=self.archive, ContentType="application/x-tar", IfNoneMatch="*")
             if self.track == "renders":
                 return self.run_renders()
-            self.initialize_tls()
+            with self.timed(FACTORY, "tls"):
+                self.initialize_tls()
             renderer, host, tile = self.build_pair()
             require(host.get("image_id") != tile.get("image_id"), "host and tile images are not distinct")
             self.cleanup()
@@ -810,8 +915,7 @@ class Pipeline:
             # Preserve completed validation before EC2's final shutdown transition.
             # The publisher independently requires every actual termination receipt.
             self.remaining()
-            self.worker.client("s3", self.config["asset_region"]).put_object(Bucket=self.config["bucket"],
-                Key=self.prefix + "manifest.json", Body=canonical(manifest), ContentType="application/json", IfNoneMatch="*")
+            self.put_manifest(manifest)
             self.cleanup(wait=False)
             return manifest
         finally:

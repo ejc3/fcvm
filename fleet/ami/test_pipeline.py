@@ -52,6 +52,11 @@ CONFIG = {"build_id": "fleet-images:example", "source_commit": SOURCE, "capabili
     "document": "fcvm-fleet-ami-build"}
 
 
+def phase_rows(text):
+    """The executor's JSON rows other than its stage times (factoryStage, which every stage prints)."""
+    return [row for row in map(json.loads, text.splitlines()) if "factoryStage" not in row]
+
+
 class Broker:
     def __init__(self):
         self.lock = threading.RLock()
@@ -354,6 +359,70 @@ class PipelineTests(unittest.TestCase):
             prep = next(index for index, text in enumerate(commands) if "/build.sh prep" in text)
             self.assertLess(upgrade, prep)
 
+    def stage_rows(self, text):
+        return [row["factoryStage"] for row in map(json.loads, text.splitlines()) if "factoryStage" in row]
+
+    def test_every_stage_of_the_pair_is_timed_under_a_fixed_name(self):
+        # aws#1396: nothing the fcvm side could read said how long the factory's own stages took.
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = self.run_driver()
+        rows = self.stage_rows(output.getvalue())
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertEqual(set(row), {"slot", "stage", "start", "seconds", "ok"})
+            self.assertIn(row["stage"], pipeline.STAGES)
+            self.assertIn(row["slot"], {pipeline.FACTORY, *pipeline.SLOTS})
+            self.assertTrue(type(row["start"]) is int and type(row["seconds"]) is int and row["seconds"] >= 0 and row["ok"] is True)
+        by_slot = {}
+        for row in rows:
+            by_slot.setdefault(row["slot"], []).append(row["stage"])
+        build = ["launch", "install", "security-update", "reboot", "prep", "archive", "reboot"]
+        sealed = ["seal", "stop", "create-image"]
+        self.assertEqual(by_slot, {
+            pipeline.FACTORY: ["await-ready", "source", "tls", "cleanup", "manifest"],
+            "host-build": build + ["build", "archive", "export-renderer", "stage-renderer", "bake", "archive",
+                                   "export-store", "stage-store"] + sealed,
+            "tile-build": build + ["wait-renderer", "tile-tls", "image", "archive", "tile-ready", "renderer", "trace",
+                                   "archive", "bake", "archive"] + sealed,
+            "host-verify": ["launch", "install", "verify", "reboot", "verify", "stop-start", "verify"],
+            "tile-verify": ["launch", "install", "tile-tls", "tile-ready", "verify", "reboot", "verify", "stop-start", "verify"]})
+        # The manifest carries every stage that ended before it was written, in the order they ended.
+        self.assertEqual(result["stages"], [[row["slot"], row["stage"], row["start"], row["seconds"]] for row in rows[:-1]])
+        stored = json.loads(self.worker.objects[self.driver.prefix + "manifest.json"])
+        self.assertEqual(stored["stages"], result["stages"])
+        with self.assertRaisesRegex(RuntimeError, "unknown factory stage"):
+            with self.driver.timed("host-build", "free text"):
+                pass
+
+    def test_a_failed_stage_is_reported_after_the_failure_report(self):
+        # The failed stage's row comes last: printing it between the failure and report_failure's
+        # cancellation would give the other side time to launch.
+        self.worker.fail_phase = "host/build.sh build"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "isolated builder command failed"):
+            self.run_driver()
+        rows = list(map(json.loads, output.getvalue().splitlines()))
+        failed = [index for index, row in enumerate(rows) if row.get("factoryStage", {}).get("ok") is False]
+        reported = [index for index, row in enumerate(rows) if "factoryStepFailed" in row]
+        self.assertEqual(len(reported), 1)
+        self.assertTrue(failed and min(failed) > reported[0])
+        self.assertIn({"slot": "host-build", "stage": "build", "ok": False},
+                      [{key: rows[index]["factoryStage"][key] for key in ("slot", "stage", "ok")} for index in failed])
+        self.no_manifest()
+
+    def test_stages_that_would_pass_the_publishers_bound_are_left_out_of_the_manifest(self):
+        self.assertEqual(pipeline.MANIFEST_LIMIT, 32768)   # ejc3/aws publish.py's bound on the manifest
+        output = io.StringIO()
+        with patch.object(pipeline, "MANIFEST_LIMIT", 2048), contextlib.redirect_stdout(output):
+            result = self.run_driver()
+        self.assertNotIn("stages", result)
+        stored = json.loads(self.worker.objects[self.driver.prefix + "manifest.json"])
+        self.assertNotIn("stages", stored)
+        rows = [row for row in map(json.loads, output.getvalue().splitlines()) if "factoryStagesOmitted" in row]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["factoryStagesOmitted"]["limit"], 2048)
+
     def test_validated_manifest_survives_final_shutdown_past_the_compute_deadline(self):
         self.broker.slow_final_cleanup = True
         try:
@@ -529,12 +598,21 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result.stdout, "recipe-readable\n")
 
     def test_uncertain_ssm_send_is_not_replayed_and_always_cleans_up(self):
+        # The tile build runs beside the host build, so whether its first send happens before the
+        # host's failure stops it depends on the threads' schedule: 8 of 30 runs sent it once the
+        # executor printed its stage times. What must hold either way is that no slot's send is
+        # replayed and no slot is launched twice or replaced.
         self.worker.uncertain = True
         with self.assertRaises(TimeoutError):
             self.run_driver()
-        self.assertEqual(len(self.worker.commands), 1)
-        self.assertEqual(sum(call["action"] == "launch" for call in self.broker.calls), 1)
-        self.assertEqual(self.broker.slots["host-build"]["state"], "terminated")
+        sent = [command["InstanceIds"][0] for command in self.worker.commands]
+        self.assertIn(self.broker.slots["host-build"]["instance_id"], sent)
+        self.assertEqual(len(sent), len(set(sent)), "an uncertain send was replayed")
+        launches = [call["slot"] for call in self.broker.calls if call["action"] == "launch"]
+        self.assertIn("host-build", launches)
+        self.assertEqual(len(launches), len(set(launches)))
+        self.assertLessEqual(set(launches), {"host-build", "tile-build"})
+        self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
         self.no_manifest()
 
     def test_host_prep_installs_fcvms_host_kernel_and_build_refuses_another(self):
@@ -1336,7 +1414,7 @@ print("warm-log-permissions-pass")
         self.assertEqual(sum("host/build.sh build" in text for text in commands), 1)
         self.assertEqual(sum("export-diagnostics" in text for text in commands), 2)   # prep, then build
         self.assertEqual(sum("export-steps" in text for text in commands), 2)
-        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        rows = phase_rows(output.getvalue())
         self.assertIn({"factoryStepFailed": {"slot": "host-build", "step": "build"}}, rows)
         rows = [row for row in rows if next(iter(row.values())).get("kind") == "host"]
         self.assertEqual([next(iter(row)) for row in rows], ["phaseLog", "phaseSteps", "phaseDiagnostics", "phaseSteps"])
@@ -1364,7 +1442,7 @@ print("warm-log-permissions-pass")
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "isolated builder command failed"):
                     self.run_driver()
-                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                rows = phase_rows(output.getvalue())
                 self.assertEqual([row for row in rows if "factoryStepFailed" in row],
                                  [{"factoryStepFailed": {"slot": slot, "step": step}}])
 
@@ -1383,7 +1461,7 @@ print("warm-log-permissions-pass")
                 self.worker.fail_command = (slot, command)
                 with contextlib.redirect_stdout(output), self.assertRaises(RuntimeError):
                     self.run_driver()
-                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                rows = phase_rows(output.getvalue())
                 self.assertEqual([row["factoryStepFailed"]["slot"] for row in rows if "factoryStepFailed" in row], [slot])
                 self.assertTrue(stopped[-1])
 
@@ -1507,7 +1585,7 @@ print("warm-log-permissions-pass")
                 self.driver.phase("host-build", "host", "build")
         self.assertIs(caught.exception, error)
         self.assertNotIn("private-error-canary", output.getvalue())
-        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+        self.assertEqual(phase_rows(output.getvalue()),
             [{"phaseDiagnostics": {"kind": "host", "phase": "build", "archived": False}},
              {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
         self.assertEqual(export.call_count, 2)
@@ -1531,7 +1609,7 @@ print("warm-log-permissions-pass")
             [("host-build", action, CONFIG["bucket"], prefix, CONFIG["asset_region"], "host", "build")
              for action in ("export-diagnostics", "export-steps")])
         # Not phaseDiagnostics: the factory's failure report takes the last such row as the failed phase.
-        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+        self.assertEqual(phase_rows(output.getvalue()),
             [{"phaseLog": {"kind": "host", "phase": "build", **receipts["export-diagnostics"]}},
              {"phaseSteps": {"kind": "host", "phase": "build", **receipts["export-steps"]}}])
 
@@ -1551,7 +1629,7 @@ print("warm-log-permissions-pass")
                 self.driver.phase("host-build", "host", "build")
             # Both archives were tried, and each failure was reported without failing the phase.
             self.assertEqual(attempted, ["export-diagnostics", "export-steps"])
-            self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+            self.assertEqual(phase_rows(output.getvalue()),
                 [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
                  {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
 
@@ -1585,7 +1663,7 @@ print("warm-log-permissions-pass")
         exports = [item for item in self.worker.commands if "export-" in item["Parameters"]["commands"][0]]
         self.assertEqual([item["Parameters"]["executionTimeout"] for item in exports],
                          [[str(pipeline.ARCHIVE_SECONDS)]] * 2)
-        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+        self.assertEqual(phase_rows(output.getvalue()),
             [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
              {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
 
@@ -1595,7 +1673,7 @@ print("warm-log-permissions-pass")
         with self.hanging_archives(), contextlib.redirect_stdout(output):
             self.driver.phase("host-build", "host", "build")
         self.assertFalse(any("export-" in item["Parameters"]["commands"][0] for item in self.worker.commands))
-        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+        self.assertEqual(phase_rows(output.getvalue()),
             [{"phaseLog": {"kind": "host", "phase": "build", "archived": False}},
              {"phaseSteps": {"kind": "host", "phase": "build", "archived": False}}])
 
@@ -2430,6 +2508,24 @@ class RendersTrackTests(unittest.TestCase):
     def commands(self, slot):
         identifier = self.broker.slots[slot]["instance_id"]
         return [entry["Parameters"]["commands"][0] for entry in self.worker.commands if entry["InstanceIds"] == [identifier]]
+
+    def test_every_stage_of_the_renders_track_is_timed_under_a_fixed_name(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = self.run_driver()
+        rows = [row["factoryStage"] for row in map(json.loads, output.getvalue().splitlines()) if "factoryStage" in row]
+        by_slot = {}
+        for row in rows:
+            self.assertIn(row["stage"], pipeline.STAGES)
+            by_slot.setdefault(row["slot"], []).append(row["stage"])
+        self.assertEqual(by_slot, {
+            pipeline.FACTORY: ["await-ready", "source", "cleanup", "manifest"],
+            "renders-build": ["launch", "install", "security-update", "reboot", "prep", "archive", "reboot", "build",
+                              "archive", "bake", "archive", "renders-record", "export-store", "stage-store", "seal",
+                              "stop", "create-image"],
+            "renders-verify": ["launch", "install", "verify-renders", "reboot", "verify-renders", "stop-start",
+                               "verify-renders"]})
+        self.assertEqual(result["stages"], [[row["slot"], row["stage"], row["start"], row["seconds"]] for row in rows[:-1]])
 
     def test_the_renders_track_builds_validates_and_records_one_image(self):
         result = self.run_driver()
@@ -3833,7 +3929,7 @@ class CargoCarryTests(unittest.TestCase):
             self.assertRegex(first, r"^tree=[0-9a-f]{40} machine=[a-z0-9_]+ toolchain=[0-9a-f]{64}$")
             self.assertEqual(key(), first)
             self.assertNotEqual(key("rustc 1.93.0"), first)
-            (repo / "a").write_text("2"); git("commit", "-qam", "b")
+            (repo / "a").write_text("2"); git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "b")
             self.assertNotEqual(key(), first)
 
     def test_prep_carries_its_compile_and_the_build_phase_restores_it_before_make_build(self):
