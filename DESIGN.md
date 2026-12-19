@@ -2381,6 +2381,13 @@ that made an overlay can start a VM from it this way, before anybody else gets i
 while the image is read, so no save with `--consume-parent` takes pages out of it meanwhile. TAG has to
 be a whole Firecracker snapshot on 4 KiB pages.
 
+While it runs, `snapshot hold` also keeps one copy of TAG's root disk ready, where the store makes no
+subvolume snapshots and a VM's disk is a reflink (`src/storage/vm_disks/ready.rs`). A VM on the held
+memory takes it with one rename, so two starts never get the same one, and the hold makes the next. A
+start that finds none waits for one that is being made, or makes its own. The copy is made once
+the disk is whole, and gets the name it is taken by when it is finished. It goes with the hold, and
+after a SIGKILL with the next sweep.
+
 `fcvm snapshot run --snapshot TAG --memory-base PATH` maps it privately into the VM. A page that
 the guest only reads is the memfd's own, so several VMs on one host share it, and a page it writes
 becomes the VM's own. The kernel answers every fault, and no memory server takes part

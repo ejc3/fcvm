@@ -590,6 +590,54 @@ async fn a_sigkilled_export_leaves_its_temporary_to_the_next_export() -> Result<
     Ok(())
 }
 
+/// `snapshot hold` keeps a copy of its snapshot's disk ready for the next VM. A hold that is
+/// killed leaves it, and the next export, which sweeps, removes it.
+#[tokio::test]
+async fn a_sigkilled_hold_leaves_its_ready_disk_to_the_next_export() -> Result<()> {
+    let data = tempfile::tempdir_in(fcvm::paths::data_dir())?;
+    let tag = "reclaim-hold";
+    snapshot_without_a_vm(data.path(), tag)?;
+    let command = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
+        command
+            .args(["snapshot"])
+            .args(args)
+            .env("FCVM_DATA_DIR", data.path());
+        common::set_test_pdeathsig(&mut command);
+        command
+    };
+    let pool = data.path().join("vm-disks").join(".pool");
+    let ready = || -> Option<PathBuf> {
+        let user = std::fs::read_dir(&pool).ok()?.next()?.ok()?.path();
+        let name = names_in(&user).ok()?.pop()?;
+        name.ends_with(".raw").then(|| user.join(name))
+    };
+
+    let mut hold = command(&["hold", tag])
+        .spawn()
+        .context("spawning the hold to kill")?;
+    let pid = hold.id().context("the hold has no pid")?;
+    let found = wait_for(
+        "the hold made no copy of the disk",
+        Duration::from_secs(60),
+        ready,
+    )
+    .await;
+    sigkill(&mut hold, pid).await?;
+    let copy = found?;
+    assert_eq!(std::fs::read(&copy)?, vec![3u8; 8192]);
+
+    let out = tempfile::tempdir()?;
+    let output = out.path().join("snapshot.archive");
+    let output = output.to_str().context("a path in UTF-8")?;
+    let status = command(&["export", tag, "--output", output])
+        .status()
+        .await?;
+    anyhow::ensure!(status.success(), "the next export failed: {status}");
+    assert!(!copy.exists(), "the killed hold's copy survived the sweep");
+    Ok(())
+}
+
 /// Every fcvm start `test_confine.rs` spawns by hand carries the parent-death signal
 /// (CLAUDE.md, "PROCESS TEARDOWN IS PER-HOP"). A refused confined start launches a VMM
 /// before fcvm kills it, so an fcvm that outlived a test nextest killed would keep that VMM
