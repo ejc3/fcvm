@@ -294,7 +294,7 @@ impl AsRawFd for PidfdRef<'_> {
 }
 
 /// Register an owned userfaultfd with tokio's reactor.
-fn register_uffd(uffd: Uffd) -> std::io::Result<AsyncFd<Uffd>> {
+pub(super) fn register_uffd(uffd: Uffd) -> std::io::Result<AsyncFd<Uffd>> {
     // SAFETY: `Uffd` owns its descriptor, closes it only on drop, and returns the same one
     // from every `as_raw_fd`. Nothing replaces it through `AsyncFd::get_mut`.
     Ok(unsafe { AsyncFd::register(uffd) }?)
@@ -7453,26 +7453,7 @@ fn create_backing_memfd(
     // mappings exist.
     drop(dest);
 
-    // Seal the inode so nothing — not this fd, not any /proc/self/fd reopen of it in a
-    // clone — can ever modify the populated snapshot again.
-    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-    // SAFETY: fcntl(F_ADD_SEALS) on an owned memfd created with MFD_ALLOW_SEALING; the
-    // only writable mapping was just dropped.
-    if unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("sealing backing memfd (F_ADD_SEALS)");
-    }
-    // SAFETY: fcntl(F_GET_SEALS) on an owned fd.
-    let got = unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_GET_SEALS) };
-    anyhow::ensure!(
-        got >= 0 && (got & seals) == seals,
-        "backing memfd seals did not stick (want {seals:#x}, got {got:#x}) — refusing to hand \
-         a writable snapshot fd to clones"
-    );
-
-    // Hand out an O_RDONLY reopen of the sealed inode, not the O_RDWR original.
-    let backing_ro = File::open(format!("/proc/self/fd/{}", backing.as_raw_fd()))
-        .context("reopening sealed backing memfd read-only")?;
-    drop(backing);
+    let backing_ro = seal_read_only(backing)?;
 
     // The snapshot file's page cache is dead weight now: every clone reads the memfd.
     // SAFETY: fadvise on a valid fd with a whole-file range.
@@ -7493,6 +7474,32 @@ fn create_backing_memfd(
     );
 
     Ok((backing_ro, holes))
+}
+
+/// Seal a memfd so that nothing can change it any more, and reopen it read-only. The caller has
+/// dropped every writable mapping of it.
+pub(super) fn seal_read_only(backing: File) -> Result<File> {
+    // Seal the inode so nothing — not this fd, not any /proc/self/fd reopen of it in a
+    // clone — can ever modify the populated snapshot again.
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: fcntl(F_ADD_SEALS) on an owned memfd created with MFD_ALLOW_SEALING; the
+    // only writable mapping was just dropped.
+    if unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("sealing backing memfd (F_ADD_SEALS)");
+    }
+    // SAFETY: fcntl(F_GET_SEALS) on an owned fd.
+    let got = unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_GET_SEALS) };
+    anyhow::ensure!(
+        got >= 0 && (got & seals) == seals,
+        "backing memfd seals did not stick (want {seals:#x}, got {got:#x}) — refusing to hand \
+         a writable snapshot fd to clones"
+    );
+
+    // Hand out an O_RDONLY reopen of the sealed inode, not the O_RDWR original.
+    let backing_ro = File::open(format!("/proc/self/fd/{}", backing.as_raw_fd()))
+        .context("reopening sealed backing memfd read-only")?;
+    drop(backing);
+    Ok(backing_ro)
 }
 
 /// Refuse an allocation the host hugepage pool cannot hold.

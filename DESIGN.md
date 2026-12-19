@@ -2093,9 +2093,38 @@ above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm
 and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
 sender may close everything.
 
-`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` refuse such a
-snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
+`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` or `--memory-base`
+refuse such a snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
 pages, without nested virtualization and without GPUs.
+
+**Memory that waits.** `fcvm snapshot hold TAG --memory-from SOCK` takes the memory of such a
+snapshot into a memfd and keeps it until the command is ended. The sender does what it does for a
+VM. No Firecracker runs meanwhile, so nothing in the snapshot runs, connects or gets a credential.
+Once all of the memory is here, one line of JSON on stdout names it: `{"memory_base":PATH}`. A
+sender without a control connection 10 s after the last page is an error. The
+memfd is sealed: nothing can change it any more.
+
+`fcvm snapshot run --snapshot TAG --memory-base PATH` maps it privately into the VM. A page that
+the guest only reads is the memfd's own, so several VMs on one host share it, and a page it writes
+becomes the VM's own. The kernel answers every fault, and no memory server takes part
+(`src/uffd/base.rs`).
+
+TAG can also be a snapshot that was made later from the held one. It has its own VM state and its
+own disks, and `--memory-overlay DIR` has the pages in which its memory differs:
+
+- `memory.runs`: the runs of pages with other data, in the format above but with the header
+  `FCVMOVR1`. A page that no list names is the held memory's, where in the list of a whole image
+  it is zeros. With another header neither reader takes the other's list.
+- `memory.data`: the bytes of those runs, in the same order.
+- `memory.zero`: the runs of pages that became zeros, with the same header.
+
+No page is in both lists. fcvm puts these pages into the VM as pages of its own before Firecracker
+reads any guest memory: whoever touches a page earlier waits. The restrictions of `--memory-from`
+hold here too, and `--no-swap` is refused: it keeps a VM's own cgroup out of swap, and the held
+memory belongs to the command that holds it. fcvm checks that the lists and the held memory are as
+long as the snapshot's memory. Without an overlay it also checks that the held memory is of the same
+generation of TAG: a snapshot that was imported again under that name since is refused. That an
+overlay was made from this held memory is for the caller to know.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
