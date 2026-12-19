@@ -8,7 +8,7 @@
 # It makes a throwaway CA and a certificate for the launch names of a test zone, starts a
 # coordinator on loopback that names every launch in that zone and serves the zone's DNS itself,
 # with this host's agent as its agent: the image's renderer, phones, Windows sandboxes, Minecraft
-# servers and potato players, the TLS ports published on the host from fleet/published-ports.json
+# servers, potato players and Starts demo, the TLS ports published on the host from fleet/published-ports.json
 # (--tls-publish-base) behind its IPv4 front on 443, and each place's own IPv6 address on 443. Then
 # fleet/coord/stage-smoke.py checks every tile through the coordinator's names, once per family,
 # trusting only the throwaway CA. The viewer is this host, and it reaches the host's public IPv4
@@ -24,7 +24,7 @@
 set -uo pipefail
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
 F=${FCVM:-$(command -v fcvm)}
-MODES=${MODES:-wall,phones,windows,minecraft,potato}
+MODES=${MODES:-wall,phones,windows,minecraft,potato,starts}
 ZONE=${ZONE:-fleet.test}
 SUB=tiles.$ZONE
 OUT=${1:-$(mktemp -d /mnt/fcvm-btrfs/viewer-acceptance.XXXXXX)}
@@ -59,11 +59,13 @@ rm -f "$OUT/ca.key" "$OUT/leaf.csr"
 
 # The host's agent arguments, as the fleet's launch template writes them (ejc3/aws
 # fcvm_fleet_host_agent_args), with the throwaway certificate and stdio to a local coordinator.
-PHONE_AGENT_ARGS="" WINDOWS_AGENT_ARGS=""
+PHONE_AGENT_ARGS="" WINDOWS_AGENT_ARGS="" STARTS_AGENT_ARGS=""
 # shellcheck disable=SC1091
 [ -r /etc/fcvm-fleet/phone.env ] && . /etc/fcvm-fleet/phone.env
 # shellcheck disable=SC1091
 [ -r /etc/fcvm-fleet/windows.env ] && . /etc/fcvm-fleet/windows.env
+# shellcheck disable=SC1091
+[ -r /etc/fcvm-fleet/starts.env ] && . /etc/fcvm-fleet/starts.env
 BASE=$(jq -r .gpu_host_ipv4.base "$SRC/fleet/published-ports.json")
 agent="$F fleet agent --stdio --host viewer-acceptance --image localhost/fcvm-renderer:fleet --base-port 20100"
 agent+=" --publish-ip 0.0.0.0 --tls-file $OUT/tls.json --ipv6-prefix-from-imds"
@@ -76,6 +78,9 @@ case ",$MODES," in *,windows,*) agent+=" --windows 4 $WINDOWS_AGENT_ARGS" ;; esa
 # admits: that is the aws test's and the staging smoke's.
 case ",$MODES," in *,minecraft,*) agent+=" --minecraft ${MINECRAFT:-6}" ;; esac
 case ",$MODES," in *,potato,*) agent+=" --potato-players 4" ;; esac
+# A demo that cannot start its VM is retried for ever by the agent and never listed by the
+# coordinator, so the smoke fails it as `starts`: "the coordinator reports no tiles of this mode".
+case ",$MODES," in *,starts,*) agent+=" $STARTS_AGENT_ARGS" ;; esac
 
 # The host's public IPv4 address, which every -v4 launch name resolves to, and its private one.
 imds() {

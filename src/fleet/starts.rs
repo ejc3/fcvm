@@ -2560,11 +2560,6 @@ async fn ensure_base_snapshot(
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
-    let net_mode = if nix::unistd::geteuid().is_root() {
-        "bridged"
-    } else {
-        "rootless"
-    };
     let vsock_tmp = tempfile::tempdir().context("create tempdir for base snapshot vsock")?;
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-base-{run_id}");
@@ -2572,10 +2567,13 @@ async fn ensure_base_snapshot(
         store = %store_dir.display(),
         %image,
         %tag,
-        %net_mode,
         "booting starts base VM to create snapshot"
     );
 
+    // The guest speaks only vsock (fleet/starts/src/bin/starts-guest.rs), so it takes the
+    // network that needs nothing of the host. A clone keeps the base's. Bridged networking
+    // refuses to start on a host with IPv4 forwarding off (src/network/portmap.rs), and a fleet
+    // host has it off: its image turns on IPv6 forwarding only (fleet/ami/host/build.sh).
     let mut cmd = Command::new(fcvm_bin);
     cmd.args([
         "podman",
@@ -2583,7 +2581,7 @@ async fn ensure_base_snapshot(
         "--name",
         &vm_name,
         "--network",
-        net_mode,
+        "rootless",
         "--mem",
         "128",
         "--cpu",
@@ -4294,7 +4292,9 @@ mod tests {
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir`, writes 256 KiB to stderr (exceeding Linux's 64 KiB
         //   pipe buffer so an undrained stderr pipe deadlocks), then touches `stderr-flushed` and
-        //   sleeps until stopped.
+        //   sleeps until stopped. It refuses any network but rootless, because a fleet host has
+        //   IPv4 forwarding off and refuses bridged. Only a run as root (the container tests) can
+        //   catch a choice made by euid.
         // - `snapshot create`: writes `<FCVM_DATA_DIR>/snapshots/<tag>/config.json` and exits 0.
         let script = format!(
             r#"#!/usr/bin/env bash
@@ -4307,6 +4307,9 @@ if [ "$sub" = "podman" ]; then
     if [ "$1" = "--vsock-dir" ]; then
       vdir="$2"
       shift 2
+    elif [ "$1" = "--network" ] && [ "$2" != rootless ]; then
+      echo "IP forwarding is disabled. Bridged networking requires net.ipv4.ip_forward=1." >&2
+      exit 1
     else
       shift
     fi

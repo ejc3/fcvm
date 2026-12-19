@@ -1974,6 +1974,21 @@ else:
         self.assertEqual(pipeline.viewer_summary(one), "windows win:1 v6 connect timed out")
         self.assertEqual(pipeline.viewer_summary(None), "no failing check reported")
 
+    def test_the_viewer_acceptance_runs_every_mode_a_viewer_can_open(self):
+        # Starts was built into the image and named in the agent's unit, and nothing checked it: its
+        # VM could not start on a host with IPv4 forwarding off, and the acceptance passed.
+        script = (HERE.parent / "tools/viewer-acceptance.sh").read_text()
+        smoke = (HERE.parent / "coord/stage-smoke.py").read_text()
+        default = re.search(r"^MODES=\$\{MODES:-([a-z,]+)\}$", script, re.M)[1].split(",")
+        self.assertEqual(default, re.findall(r'"(\w+)"', re.search(r"^MODES = \((.*)\)$", smoke, re.M)[1]))
+        unit = (HERE / "host/fcvm-fleet-agent.service").read_text()
+        for name in re.findall(r"\$([A-Z]+)_AGENT_ARGS", unit):
+            if name == "FLEET":
+                continue  # the launch template's own arguments, which the script writes out
+            with self.subTest(arguments=name):
+                self.assertRegex(script, r'agent\+=" .*\$' + name + "_AGENT_ARGS")
+                self.assertIn(f". /etc/fcvm-fleet/{name.lower()}.env", script)
+
     def test_frame_bound_accepts_real_binary_header_and_rejects_oversize(self):
         for wire, expected in ((b"\x82\x03abc", (2, b"abc")),
                                (b"\x82\x7f" + struct.pack("!Q", 1048577), None),
