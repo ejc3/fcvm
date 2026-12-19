@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Request an immutable main build. AWS owns batching, deadlines and promotion."""
+"""Request an immutable main build. AWS owns batching, deadlines and promotion.
+
+    request.py --sha SHA --priority PRIORITY   (fleet-ami-pipeline.yml)
+    request.py --state                         (fleet-release-gate.yml: what became of the newest requests)
+"""
 import argparse
 import datetime as dt
 import hashlib
@@ -107,7 +111,7 @@ def request_digest(content, priority, run_id, now):
     return hashlib.sha256(("fcvm-fleet-ami-request-v1\0" + content + "\0" + refresh).encode()).hexdigest()
 
 
-def invoke(function, payload, run=subprocess.run):
+def call(function, payload, run=subprocess.run):
     need(re.fullmatch(r"arn:aws:lambda:us-west-1:[0-9]{12}:function:[A-Za-z0-9_-]+:request", function),
          "Expected the fixed request alias")
     with tempfile.TemporaryDirectory(prefix="fcvm-image-request-") as directory:
@@ -123,7 +127,11 @@ def invoke(function, payload, run=subprocess.run):
         transport = json.loads(result.stdout)
         need(transport.get("StatusCode") == 200 and not transport.get("FunctionError"), "Image request failed")
         need(target.stat().st_size <= 65536, "Image response is too large")
-        response = json.loads(target.read_text())
+        return json.loads(target.read_text())
+
+
+def invoke(function, payload, run=subprocess.run):
+    response = call(function, payload, run)
     if isinstance(response, dict) and response.get("status") == "refused":
         message = response.get("message")
         need(isinstance(message, str) and len(message) <= 200, "Invalid image request refusal")
@@ -138,12 +146,164 @@ def invoke(function, payload, run=subprocess.run):
     return response
 
 
+# A build that failed was silent: generation 36 stayed live while its successors' builds failed, and
+# nothing public said so until someone asked how old the image was. --state asks the factory what
+# became of the newest requests.
+REQUEST_WORKFLOW = "fleet-ami-pipeline.yml"
+STATE_RUNS = 15
+ISSUE_LABEL = "fleet-image-build"
+ISSUE_TITLE = "The fleet image build fails"
+WORD = re.compile(r"[a-z][a-z0-9_-]{0,60}")
+TRAIL = re.compile(r"[A-Za-z0-9 ():_-]{1,120}")
+
+
+def requests(runs, log):
+    """The requests the newest runs of the request workflow made, newest first: each run's own
+    record (main's JSON line), with when the run started and its id. A run that skipped made none."""
+    seen = set()
+    for run in runs:
+        for line in reversed(log(run["id"]).splitlines()):
+            at = line.find('{"build_source_sha"')
+            if at < 0:
+                continue
+            record = json.loads(line[at:])
+            if record["request_id"] not in seen:
+                seen.add(record["request_id"])
+                asked = dt.datetime.fromisoformat(run["created_at"])
+                yield {"request_id": record["request_id"], "source_sha": record["build_source_sha"],
+                       "priority": record["priority"], "asked": asked, "run_id": run["id"]}
+            break
+
+
+def ago(then, now):
+    minutes = max(0, int((now - then).total_seconds() // 60))
+    return f"{minutes // 60} h {minutes % 60} min ago" if minutes >= 60 else f"{minutes} min ago"
+
+
+def failure_words(failure):
+    """The factory's fixed-word account of a failure (ejc3/aws dispatch.py publish_failure) as list
+    items. Anything that has not the form of its words is left out: the issue is public."""
+    if not isinstance(failure, dict):
+        return []
+    out = []
+    step, phase, script = failure.get("step"), failure.get("phase"), failure.get("script")
+    if isinstance(step, dict) and all(isinstance(step.get(k), str) and WORD.fullmatch(step[k]) for k in ("slot", "step")):
+        out.append(f"step: {step['slot']}, {step['step']}")
+    if (isinstance(phase, dict) and phase.get("kind") in ("host", "tile", "renders") and isinstance(script, dict)
+            and type(script.get("line")) is int and type(script.get("exit")) is int
+            and re.fullmatch(r"[0-9a-f]{40}", str(failure.get("source_sha")))):
+        path = f"fleet/ami/{phase['kind']}/build.sh"
+        out.append(f"script: [{path} line {script['line']}](https://github.com/ejc3/fcvm/blob/{failure['source_sha']}/{path}"
+                   f"#L{script['line']}), exit {script['exit']}")
+    for key in ("reason", "executor_error"):
+        if isinstance(failure.get(key), str) and WORD.fullmatch(failure[key]):
+            out.append(f"{key.replace('_', ' ')}: {failure[key]}")
+    codes = failure.get("diagnostic_codes")
+    if isinstance(codes, list) and codes and all(isinstance(c, str) and WORD.fullmatch(c) for c in codes):
+        out.append("found in the log: " + ", ".join(codes))
+    trail = failure.get("trail")
+    if isinstance(trail, list):
+        out += ["log: " + line for line in trail[:20] if isinstance(line, str) and TRAIL.fullmatch(line)]
+    return out
+
+
+def describe(entry, answer, now):
+    """One request in a sentence, and whether it needs a person."""
+    status = answer.get("status")
+    head = (f"{entry['source_sha'][:9]}, requested {ago(entry['asked'], now)} "
+            f"({entry['priority']}, run {entry['run_id']}): ")
+    if status == "promoted":
+        return head + "its image is released", False
+    if status == "building":
+        end = answer.get("deadline_unix")
+        late = type(end) is int and now.timestamp() > end
+        until = dt.datetime.fromtimestamp(end, dt.timezone.utc).strftime("%H:%M UTC") if type(end) is int else "an unknown time"
+        return head + ("its build is past its deadline of " if late else "being built, until at most ") + until, late
+    if status == "failed":
+        message = answer.get("message")
+        return head + "NO IMAGE, the build failed" + (f" ({message})" if isinstance(message, str) and len(message) <= 200 else ""), True
+    words = {"queued": "waiting to be built", "awaiting-publish": "built, being released",
+             "superseded": "not built, a newer request replaced it"}
+    return head + words.get(status, "the factory gives no state for it"), status not in words
+
+
+def report_failure(entry, answer, run=subprocess.run):
+    """One open issue for the failing build: a comment for each further request that fails."""
+    def gh(*arguments):
+        return run(["gh", *arguments], check=True, capture_output=True, text=True, timeout=60).stdout
+    issues = json.loads(gh("issue", "list", "--label", ISSUE_LABEL, "--state", "all", "--limit", "20",
+                           "--json", "number,state,body,comments"))
+    if any(entry["request_id"] in text for issue in issues
+           for text in (issue["body"], *(comment["body"] for comment in issue["comments"]))):
+        return False
+    message = answer.get("message")
+    lines = [f"The image build of {entry['source_sha']} failed, so the fleet keeps its previous image.", "",
+             f"- factory's answer: {message if isinstance(message, str) and len(message) <= 200 else 'no reason given'}",
+             *("- " + words for words in failure_words(answer.get("failure"))),
+             f"- requested {entry['asked'].strftime('%Y-%m-%d %H:%M UTC')} ({entry['priority']}): "
+             f"https://github.com/ejc3/fcvm/actions/runs/{entry['run_id']}",
+             f"- request: `{entry['request_id']}`", "",
+             "The build's full log stays private. Close this issue when a later request's image is released."]
+    body = "\n".join(lines)
+    standing = next((issue["number"] for issue in issues if issue["state"] == "OPEN"), None)
+    if standing is not None:
+        gh("issue", "comment", str(standing), "--body", body)
+    else:
+        gh("label", "create", ISSUE_LABEL, "--force", "--color", "B60205", "--description", "A fleet image build failed")
+        gh("issue", "create", "--title", ISSUE_TITLE, "--label", ISSUE_LABEL, "--body", body)
+    return True
+
+
+def state(function, token, now, fetch=github_json, run=subprocess.run):
+    """Print the newest request and the ones before it back to the newest that ended, with an image
+    or without: their age and what became of them. A request that a newer one replaced says nothing,
+    unless it is the newest. A failed build is a warning on the run and an issue; the run itself
+    passes, since the live release is as good as before."""
+    runs = fetch("actions/workflows/" + REQUEST_WORKFLOW + "/runs?branch=main&status=success&per_page="
+                 + str(STATE_RUNS), token).get("workflow_runs")
+    need(isinstance(runs, list), "Invalid request runs")
+
+    def log(run_id):
+        need(type(run_id) is int, "Invalid run id")
+        return run(["gh", "run", "view", str(run_id), "--log"], check=True, capture_output=True, text=True, timeout=120).stdout
+
+    lines = []
+    for entry in requests(runs, log):
+        answer = call(function, {"action": "status", "request_id": entry["request_id"]}, run)
+        need(isinstance(answer, dict), "Invalid image request status")
+        status = answer.get("status")
+        if lines and status == "superseded":
+            continue
+        text, alarm = describe(entry, answer, now)
+        lines.append(("Newest image request: " if not lines else "Before it: ") + text)
+        print(("::warning title=Fleet image::" if alarm else "") + lines[-1])
+        if status == "failed":
+            for words in failure_words(answer.get("failure")):
+                print("  " + words)
+            report_failure(entry, answer, run)
+        if status in ("failed", "promoted"):
+            break
+    if not lines:
+        lines.append(f"The newest {STATE_RUNS} runs of the image request workflow requested no image")
+        print("::warning title=Fleet image::" + lines[-1])
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as stream:
+            stream.write("".join("- " + line + "\n" for line in lines))
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sha", required=True)
-    parser.add_argument("--priority", choices=("auto", "normal", "critical"), required=True)
+    parser.add_argument("--sha")
+    parser.add_argument("--priority", choices=("auto", "normal", "critical"))
+    parser.add_argument("--state", action="store_true")
     args = parser.parse_args()
     need(os.environ.get("GITHUB_REPOSITORY") == "ejc3/fcvm", "Unexpected repository")
+    if args.state:
+        state(os.environ["AMI_PIPELINE_DISPATCH"], os.environ["GH_TOKEN"], dt.datetime.now(dt.timezone.utc))
+        return
+    need(args.sha and args.priority, "A request needs --sha and --priority")
     need(re.fullmatch(r"[0-9a-f]{40}", args.sha), "Invalid source commit")
     skip = not_requestable(args.sha, os.environ["GH_TOKEN"])
     if skip:

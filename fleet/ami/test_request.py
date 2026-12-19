@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Offline tests for priority, immutable inputs and the restricted request boundary."""
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -172,6 +174,99 @@ class RequestTests(unittest.TestCase):
             request.invoke("arn:aws:lambda:us-west-1:123456789012:function:fleet-images:build", {},
                            lambda *a, **k: self.fail("AWS must not run"))
 
+
+    # What became of the newest requests: the request runs' own log lines (main's record), the factory's
+    # status answers and gh's issue list, each in the form the real one has.
+    NOW = dt.datetime(2026, 12, 19, 1, 0, tzinfo=dt.timezone.utc)
+    FAILURE = {"version": 1, "source_sha": "a" * 40, "status": "failed", "reason": "build_failed_or_expired",
+               "executor_error": "builder_command_failed", "step": {"slot": "host-build", "step": "build"},
+               "phase": {"kind": "host", "phase": "build"}, "script": {"exit": 2, "line": 331},
+               "trail": ["make starts-image (line 742): exit 2", "phase build failed: exit 2 at line 331"],
+               "diagnostic_codes": ["disk_full"], "unavailable": []}
+
+    def state(self, requests, issues=()):
+        """`requests`: newest first, (commit letter, hours ago, status answer) or None for a run that skipped."""
+        runs, logs, answers, calls = [], {}, {}, []
+        for number, item in enumerate(requests, 100):
+            hours = item[1] if item else 1
+            runs.append({"id": number, "created_at": (self.NOW - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")})
+            record = {"requested_source_sha": "f" * 40, "skipped": "main CI is still running"}
+            if item:
+                record = {"request_id": item[0] * 64, "status": "queued", "requested_source_sha": item[0] * 40,
+                          "build_source_sha": item[0] * 40, "source_tree_sha256": "9" * 64, "priority": "normal"}
+                answers[item[0] * 64] = item[2]
+            logs[str(number)] = ("request\tRequest the immutable main image build\t2026-12-18T18:48:07.1Z ##[group]Run python3\n"
+                                 "request\tRequest the immutable main image build\t2026-12-18T18:48:09.1Z "
+                                 + json.dumps(record, sort_keys=True) + "\n")
+
+        def run(arguments, **kwargs):
+            if arguments[0] == "aws":
+                asked = json.loads(arguments[arguments.index("--payload") + 1])
+                self.assertEqual(set(asked), {"action", "request_id"})
+                self.assertEqual(asked["action"], "status")
+                Path(arguments[-1]).write_text(json.dumps(answers[asked["request_id"]]))
+                return SimpleNamespace(stdout=json.dumps({"StatusCode": 200}))
+            self.assertEqual(arguments[0], "gh")
+            if arguments[1:3] == ["run", "view"]:
+                return SimpleNamespace(stdout=logs[arguments[3]])
+            calls.append(arguments[1:])
+            return SimpleNamespace(stdout=json.dumps(list(issues)) if arguments[1:3] == ["issue", "list"] else "")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            request.state("arn:aws:lambda:us-west-1:123456789012:function:fleet-images:request", "t", self.NOW,
+                          lambda path, token: {"workflow_runs": runs}, run)
+        return printed.getvalue().splitlines(), calls
+
+    def test_the_state_names_the_newest_request_and_goes_back_to_the_last_build_that_ended(self):
+        end = int(self.NOW.timestamp()) + 3600
+        lines, calls = self.state([None, ("c", 0.5, {"status": "queued"}), ("b", 3, {"status": "building", "deadline_unix": end}),
+                                   ("d", 4, {"status": "superseded"}), ("a", 30, {"status": "promoted"}), ("e", 40, {"status": "failed"})])
+        self.assertEqual(lines, [
+            "Newest image request: ccccccccc, requested 30 min ago (normal, run 101): waiting to be built",
+            "Before it: bbbbbbbbb, requested 3 h 0 min ago (normal, run 102): being built, until at most 02:00 UTC",
+            "Before it: aaaaaaaaa, requested 30 h 0 min ago (normal, run 104): its image is released"])
+        self.assertEqual(calls, [])
+
+    def test_a_failed_build_is_a_warning_and_one_issue(self):
+        failed = {"status": "failed", "message": "factory stopped or reached its fixed deadline", "failure": self.FAILURE}
+        requests = [("b", 1, {"status": "queued"}), ("a", 8, failed)]
+        lines, calls = self.state(requests)
+        self.assertEqual(lines[1], "::warning title=Fleet image::Before it: aaaaaaaaa, requested 8 h 0 min ago (normal, run 101): "
+                                   "NO IMAGE, the build failed (factory stopped or reached its fixed deadline)")
+        self.assertEqual([call[:2] for call in calls], [["issue", "list"], ["label", "create"], ["issue", "create"]])
+        body = calls[2][-1]
+        for words in ("- step: host-build, build", "- found in the log: disk_full", "- log: make starts-image (line 742): exit 2",
+                      "[fleet/ami/host/build.sh line 331](https://github.com/ejc3/fcvm/blob/" + "a" * 40 + "/fleet/ami/host/build.sh#L331), exit 2",
+                      "actions/runs/101", "a" * 64):
+            self.assertIn(words, body)
+        # The next run finds the request in the issue, or in one of its comments, open or closed, and adds nothing.
+        for issue in ({"number": 7, "state": "CLOSED", "body": body, "comments": []},
+                      {"number": 7, "state": "OPEN", "body": "an earlier one", "comments": [{"body": body}]}):
+            self.assertEqual([call[:2] for call in self.state(requests, [issue])[1]], [["issue", "list"]])
+        # Another request's failure is a comment on the open issue.
+        _, calls = self.state(requests, [{"number": 7, "state": "OPEN", "body": "an earlier one", "comments": []}])
+        self.assertEqual([call[:3] for call in calls[1:]], [["issue", "comment", "7"]])
+
+    def test_a_build_past_its_deadline_and_no_request_at_all_are_warnings(self):
+        late = {"status": "building", "deadline_unix": int(self.NOW.timestamp()) - 60}
+        self.assertIn("::warning title=Fleet image::Newest image request: aaaaaaaaa", self.state([("a", 7, late)])[0][0])
+        self.assertIn("requested no image", self.state([None, None])[0][0])
+
+    def test_an_issue_takes_only_the_factorys_own_words(self):
+        private = "https://private.invalid/?token=abc"
+        self.assertEqual(request.failure_words({"step": {"slot": private, "step": "build"}, "reason": private, "executor_error": 7,
+            "phase": {"kind": "host"}, "script": {"line": private, "exit": 1}, "source_sha": "a" * 40, "diagnostic_codes": [private],
+            "trail": [private, "a" * 200, "curl: exit 22"]}), ["log: curl: exit 22"])
+        self.assertEqual(request.failure_words(None), [])
+
+    def test_the_release_check_asks_for_the_state_with_the_requests_role(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows/fleet-release-gate.yml").read_text()
+        job = workflow.split("\n  image-request:\n", 1)[1]
+        for line in ("environment: fleet-ami-publish", "actions: read", "issues: write", "id-token: write",
+                     "sparse-checkout: fleet/ami/request.py", "run: python3 -B fleet/ami/request.py --state",
+                     "AMI_PIPELINE_DISPATCH: ${{ secrets.AMI_PIPELINE_DISPATCH }}", "github.event_name == 'schedule'"):
+            self.assertIn(line, job)
+        self.assertNotIn("needs:", job, "a smoke never delays it")
 
     def test_the_request_workflow_refuses_a_source_without_the_boot_fix_and_launch_gate(self):
         # ejc3/aws#823: generation twelve booted without its user data. Until a source has ENA
