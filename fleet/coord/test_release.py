@@ -1773,10 +1773,12 @@ class ReportedModeTests(unittest.TestCase):
                        "frame_url": "wss://t.fcvm.dev/frames"}]}
     STARTS = {"starts": {"host": "i-0example0host00b", "url": "wss://starts.fcvm.dev/starts/v1", "v4_url": None}}
 
-    def run_path(self, modes, state, ok):
+    def run_path(self, modes, state, ok, reported_wait=None):
         clock, waits, out = [0.0], [], io.StringIO()
         def until(predicate, by=None):
             waits.append((by - clock[0], predicate(state)))
+            if reported_wait is not None and by - clock[0] == smoke.REPORTED_WAIT_SECONDS:
+                raise reported_wait
             clock[0] = clock[0] if waits[-1][1] else by
             return state
         def probe_all(jobs):
@@ -1810,6 +1812,11 @@ class ReportedModeTests(unittest.TestCase):
         self.assertEqual((failed, summary["probes"]), (0, 1))
         self.assertEqual([l["error"] for l in lines if l.get("reported")], ["the coordinator reports no tiles of this mode"])
         self.assertEqual(waits, [(600, True), (smoke.REPORTED_WAIT_SECONDS, False)])
+
+    def test_live_lost_in_the_reported_wait_leaves_the_verdict_to_the_others(self):
+        lost = smoke.WebSocketClosed("closed")
+        failed, _, summary, waits = self.run_path(("wall", "starts"), self.WALL, {"wall": True}, reported_wait=lost)
+        self.assertEqual((failed, summary["probes"], len(waits)), (0, 1, 2))
 
     def test_every_other_mode_still_decides(self):
         failed, _, summary, _ = self.run_path(("wall", "starts"), {**self.WALL, **self.STARTS}, {"wall": False, "starts": True})

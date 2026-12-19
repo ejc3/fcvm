@@ -2118,7 +2118,10 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
                           "refusedSeconds": round(refused["last"] - refused["first"]),
                           "waitedSeconds": round(time.monotonic() - started)}), flush=True)
     if reported:
-        until(lambda s: settled(s, reported, now()[2]), by=time.monotonic() + REPORTED_WAIT_SECONDS)
+        try:
+            until(lambda s: settled(s, reported, now()[2]), by=time.monotonic() + REPORTED_WAIT_SECONDS)
+        except LOST:
+            pass  # /live is lost and was not opened again: the deciding modes are probed from the state as it is
     state, admission, viewer = now()
     token = (admission.get("direct") or {}).get("value")
     catches = ((state.get("potato") or {}).get("round") or {}).get("seq")
