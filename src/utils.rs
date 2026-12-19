@@ -141,6 +141,25 @@ pub(crate) mod lock_open_hook {
             HOOK.with(|h| *h.borrow_mut() = None);
         }
     }
+    thread_local!(static PUBLISHED: RefCell<Option<Hook>> = const { RefCell::new(None) });
+    /// Run `step` right after a new lock's name appears, before the opener does anything
+    /// else, until the guard drops.
+    pub(crate) fn set_published(step: impl FnMut(&Path) + 'static) -> PublishedGuard {
+        PUBLISHED.with(|h| *h.borrow_mut() = Some(Box::new(step)));
+        PublishedGuard
+    }
+    pub(crate) struct PublishedGuard;
+    impl Drop for PublishedGuard {
+        fn drop(&mut self) {
+            PUBLISHED.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    pub(super) fn run_published(path: &Path) {
+        let hook = PUBLISHED.with(|h| h.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(path);
+        }
+    }
     pub(super) fn run(path: &Path) {
         let hook = HOOK.with(|h| h.borrow_mut().take());
         if let Some(mut hook) = hook {
@@ -202,12 +221,11 @@ const LOCK_OPEN_ATTEMPTS: usize = 64;
 /// Makes the lock `path`, which does not exist, with mode 0666 from the moment it has its
 /// name. A file created at `path` has the creator's umask mode until an fchmod, and a
 /// second user opening it in between gets EACCES. So the file is made under a private name
-/// in the same directory, given its mode, and linked to `path` (`link` fails with
-/// EEXIST when another process was first, and replaces nothing); the private name is
-/// unlinked before returning, so the caller's link-count check sees one link. Where the
-/// filesystem takes no hard link, `renameat2(RENAME_NOREPLACE)` puts it in place the same
-/// way, and where that is refused too the file is created at `path` and given its mode
-/// after, as before.
+/// in the same directory, given its mode, and renamed to `path` with
+/// `renameat2(RENAME_NOREPLACE)` (EEXIST when another process was first; nothing is
+/// replaced), so the file never has two names. Where that flag is unsupported it is
+/// hard-linked and the private name unlinked after, and where that fails too the file is
+/// created at `path` and given its mode after, as before.
 fn create_lock_file_with_mode(
     path: &std::path::Path,
     flags: i32,
@@ -237,16 +255,26 @@ fn create_lock_file_with_mode(
         .mode(0o600)
         .custom_flags(flags)
         .open(&temp)?;
+    // The private name leaves in the same step the lock's name appears, so no opener sees
+    // the file with two links (`check_opened_lock_file` refuses one).
     let placed = file
         .set_permissions(std::fs::Permissions::from_mode(0o666))
-        .and_then(|()| match std::fs::hard_link(&temp, path) {
-            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-                // No hard links here: rename without replacing.
-                rename_noreplace(&temp, path).map_err(|_| error)
+        .and_then(|()| match rename_noreplace(&temp, path) {
+            // The filesystem or kernel has no RENAME_NOREPLACE: link, and unlink after.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
+                ) =>
+            {
+                std::fs::hard_link(&temp, path)
             }
-            linked => linked,
+            renamed => renamed,
         });
-    // After a rename the private name is already gone.
+    #[cfg(test)]
+    if placed.is_ok() {
+        lock_open_hook::run_published(path);
+    }
     let _ = std::fs::remove_file(&temp);
     match placed {
         Ok(()) => Ok(file),
@@ -2102,6 +2130,24 @@ mod lock_file_for_all_users_tests {
             vec![std::ffi::OsString::from("a.lock")],
             "private name left behind"
         );
+    }
+
+    /// No opener sees a new lock with two links: the private name is gone in the step the
+    /// lock's name appears.
+    /// RED BEFORE THE FIX (Codex on #2773): the lock was hard-linked and the private name
+    /// unlinked after, so an opener in between got "not a lock file".
+    #[test]
+    fn a_new_lock_has_one_link_when_its_name_first_appears() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("a.lock");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen2 = seen.clone();
+        let _hook = lock_open_hook::set_published(move |p: &std::path::Path| {
+            seen2.set(Some(std::fs::metadata(p).unwrap().nlink()));
+        });
+        drop(open_lock_file_for_all_users(&lock).unwrap());
+        assert_eq!(seen.get(), Some(1), "links when the name appeared");
     }
 
     /// A missing lock is created 0666, and an existing one is opened as it is.
