@@ -134,6 +134,10 @@ vm.unprivileged_userfaultfd=1
 # kernel forwards IPv6 only with this set. systemd-networkd handles the uplink's router
 # advertisements itself (the kernel's accept_ra is 0 there), so its default route stays.
 net.ipv6.conf.all.forwarding=1
+# The Starts demo's VMs are on fcvm's bridged network, which refuses to start with this off
+# (src/network/portmap.rs). podman turns it on with its first bridge container, a Windows
+# sandbox here, but the demo must not wait for one.
+net.ipv4.ip_forward=1
 # The kernel keeps one IPv6 and one IPv4 neighbour table for every network namespace on the
 # host, and every routed VM adds to both: 512 Minecraft servers held 8,513 IPv6 entries and
 # 1,026 IPv4 ones (docs/fleet/minecraft.md, "What the host needs for hundreds of servers"). At
