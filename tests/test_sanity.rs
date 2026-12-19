@@ -2216,3 +2216,60 @@ async fn test_firecracker_log_at_info_is_in_the_runtime_dir_rootless() -> Result
 async fn test_firecracker_log_at_debug_is_on_the_store_rootless() -> Result<()> {
     firecracker_log_is_placed_and_kept("Debug", true).await
 }
+
+/// The number behind `key` in /proc/<pid>/`file`.
+fn proc_number(pid: u32, file: &str, key: &str) -> Result<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/{file}"))?;
+    let line = text.lines().find_map(|line| line.strip_prefix(key));
+    let number = line.and_then(|rest| rest.split_whitespace().next());
+    number
+        .with_context(|| format!("no {key} in {text}"))?
+        .parse()
+        .context("a number")
+}
+
+/// Firecracker makes its table of open files as large as its limit when it starts. fcvm's own
+/// limit is the hard one, 524,288 on many hosts. A table for that is 4 MiB, which the kernel
+/// takes in pages of 2 MiB, and on a host without free ones that kept Firecracker from starting
+/// for more than 5 s. So Firecracker gets at most 65,536. The namespace holder and pasta keep
+/// fcvm's limit, and none of the processes has a large table.
+#[tokio::test]
+async fn test_only_the_vmm_gets_a_lower_limit_of_open_files_rootless() -> Result<()> {
+    let (name, _, _, _) = common::unique_names("open-files");
+    let args = ["podman", "run", "--name", &name, common::TEST_IMAGE];
+    let (_child, pid) = common::spawn_fcvm_with_logs(&args, &name).await?;
+    common::poll_health_by_pid(pid, 180).await?;
+
+    let limit = |pid| proc_number(pid, "limits", "Max open files");
+    let own = limit(pid)?;
+    let vmm = common::firecracker_child_of(pid).context("fcvm has no Firecracker")?;
+    let mut others = Vec::new();
+    for child in common::descendants_of(pid) {
+        let read = || -> Result<(String, u64, u64)> {
+            let comm = std::fs::read_to_string(format!("/proc/{child}/comm"))?;
+            let table = proc_number(child, "status", "FDSize:")?;
+            Ok((comm.trim().to_string(), limit(child)?, table))
+        };
+        let (comm, limit, table) = match read() {
+            Ok(read) => read,
+            // A health check's process, which has ended.
+            Err(_) if !std::path::Path::new(&format!("/proc/{child}")).exists() => continue,
+            Err(error) => return Err(error),
+        };
+        println!("{comm:?} {child}: limit {limit}, table {table}");
+        assert!(table <= 65536, "{comm:?} has a table for {table} files");
+        if child == vmm {
+            assert_eq!(limit, own.min(65536), "{comm:?}, fcvm has {own}");
+        } else {
+            assert_eq!(limit, own, "{comm:?}");
+            others.push(comm);
+        }
+    }
+    let holder = fcvm::network::netns_agent::COMM.to_str()?;
+    for helper in [holder, "pasta"] {
+        let found = others.iter().any(|comm| comm.starts_with(helper));
+        assert!(found, "no {helper} among {others:?}");
+    }
+    common::kill_process(pid).await;
+    Ok(())
+}
