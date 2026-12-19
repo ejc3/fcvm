@@ -22,7 +22,7 @@ pub mod udp_publish;
 pub mod veth;
 
 pub use bridged::BridgedNetwork;
-pub use host_access::HostLoopbackPorts;
+pub use host_access::{HostLoopbackPorts, HostReach};
 pub use pasta::PastaNetwork;
 pub use routed::{require_routed_for_address, RoutedNetwork};
 pub use silent_nameservers::{lookup_everywhere, silent_nameservers, DNS_PORT};

@@ -920,6 +920,18 @@ fcvm podman run --name ci --rootless-stack tun --host-loopback-ports 8080,9000 a
 - this host itself, at a public address that a NAT outside it maps back to it;
 - wherever a NAT rule or a BPF `connect` program on the host sends a connection, because that runs after the check.
 
+#### The host's instance metadata service (`--allow-host-metadata`)
+
+On a cloud machine, `169.254.169.254` and `fd00:ec2::254` are the instance metadata service, which gives whoever asks the credentials of the machine's role. fcvm's egress proxy, which carries a rootless guest's TCP, refuses to connect to either address. It judges the address it is about to dial, so a host name that resolves to one of them is refused too. `--allow-host-metadata` on `podman run` or `snapshot run` allows them; a snapshot does not record it, so give it to each clone that needs it.
+
+The refusal covers what goes through the proxy. It does not cover:
+
+- the packets pasta carries: `169.254.169.254` from a Cloud Hypervisor guest, and whatever the guest's root sends past the redirect to the proxy;
+- UDP and ICMP echo on the TUN stack. The metadata service hands out credentials over TCP, which that stack carries through the proxy alone;
+- bridged and routed networking, where the host's kernel forwards the guest's packets.
+
+In a Firecracker guest `169.254.169.254` is Firecracker's own metadata service, with the option or without it. IMDSv2 with a hop limit of 1 keeps its tokens from bridged and routed guests, whose packets the host forwards. It does not stop a rootless guest's connection, which a process of the host makes, so give a host whose guests you do not trust a role with only what it needs.
+
 #### Recycled namespaces (`fcvm netpool serve`)
 
 Building and destroying a rootless namespace holds the kernel's `rtnl_mutex`, one lock for the whole host, for milliseconds. A host that starts and stops many clones can keep a pool of namespaces instead: a clone's start then takes a namespace in under a millisecond, and the cleaning happens after the clone has stopped. The pool cleans 114 to 120 namespaces a second (`bench/start-rate/pieces/RESULTS.md`, changelog 7), so that is the rate of starts and stops it sustains; it does not yet raise the rate above building namespaces afresh.

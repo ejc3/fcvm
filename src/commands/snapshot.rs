@@ -4670,10 +4670,13 @@ async fn cmd_snapshot_run_inner(
     // Start egress proxy for rootless mode only
     if matches!(network_mode, FcNetworkMode::Rootless) {
         let socket_path = clone_vsock_base.clone();
-        let limit = args.host_loopback_ports.clone();
+        let reach = crate::network::HostReach {
+            loopback_ports: args.host_loopback_ports.clone(),
+            metadata: args.allow_host_metadata,
+        };
         setup.egress_proxy_handle =
             Some(crate::companion::spawn_task("egress proxy", async move {
-                crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
+                crate::network::egress_proxy::run_egress_proxy(&socket_path, reach).await
             }));
     }
 
@@ -7306,6 +7309,8 @@ fn run_args_from_snapshot_metadata(
         forward_localhost: meta.forward_localhost.clone(),
         // `snapshot run` sets the clone's own (`clone_host_loopback_ports`).
         host_loopback_ports: meta.host_loopback_ports.clone(),
+        // `snapshot run` sets the clone's own.
+        allow_host_metadata: false,
         hugepages: meta.hugepages,
         portable_volumes: meta.volumes.iter().any(|v| v.portable),
         // Recorded delivery mode so the MMDS plan tells fc-agent how to re-attach
@@ -7767,6 +7772,7 @@ async fn cmd_snapshot_run_disk_only(
         // restores it.
         rootless_stack: args.rootless_stack,
         host_loopback_ports: args.host_loopback_ports.clone(),
+        allow_host_metadata: args.allow_host_metadata,
         ..run_args
     };
 
@@ -10696,6 +10702,7 @@ mod tests {
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
             host_loopback_ports: None,
+            allow_host_metadata: false,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -11464,6 +11471,7 @@ mod tests {
             name: Some("clone".to_string()),
             rootless_stack: crate::cli::RootlessStack::Pasta,
             host_loopback_ports: None,
+            allow_host_metadata: false,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,

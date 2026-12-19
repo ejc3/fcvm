@@ -395,10 +395,11 @@ Uses [pasta](https://passt.top/) (from the passt project) with a Linux bridge fo
 
 Host services are reachable from VMs via pasta gateways: `10.0.2.2` (IPv4) and `fd00::2` (IPv6).
 
-DESIGN.md covers three rootless options:
+DESIGN.md covers four rootless options:
 
 - [`--rootless-stack tun`](DESIGN.md#without-pasta---rootless-stack-tun) runs a rootless VM with no pasta process, with fcvm carrying the guest's traffic.
 - [`--host-loopback-ports`](DESIGN.md#limiting-which-host-ports-a-guest-reaches---host-loopback-ports) limits the host ports a guest reaches to the ones listed.
+- [`--allow-host-metadata`](DESIGN.md#the-hosts-instance-metadata-service---allow-host-metadata) lets a guest connect to the host's cloud metadata service, which fcvm's egress proxy refuses otherwise.
 - [`fcvm netpool serve`](DESIGN.md#recycled-namespaces-fcvm-netpool-serve) keeps a pool of rootless namespaces that restored clones take and give back.
 
 ### Routed Architecture

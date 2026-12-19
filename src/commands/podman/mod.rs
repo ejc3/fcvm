@@ -1245,6 +1245,7 @@ fn snapshot_restore_args(
         // This run's own: the pre-start key does not hold it, so the snapshot's recorded
         // limit may be another run's.
         host_loopback_ports: args.host_loopback_ports.clone(),
+        allow_host_metadata: args.allow_host_metadata,
         exec: None,
         take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
@@ -2973,9 +2974,12 @@ async fn prepare_vm_for_lifecycle(
     // Services use mutual TLS with client certs, not source IP matching.
     let egress_proxy_handle = if matches!(args.network, NetworkMode::Rootless) {
         let socket_path = vsock_socket_path.clone();
-        let limit = args.host_loopback_ports.clone();
+        let reach = crate::network::HostReach {
+            loopback_ports: args.host_loopback_ports.clone(),
+            metadata: args.allow_host_metadata,
+        };
         Some(crate::companion::spawn_task("egress proxy", async move {
-            crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
+            crate::network::egress_proxy::run_egress_proxy(&socket_path, reach).await
         }))
     } else {
         None
@@ -5052,6 +5056,7 @@ mod tests {
             user: None,
             forward_localhost: vec![],
             host_loopback_ports: None,
+            allow_host_metadata: false,
             hugepages: false,
             portable_volumes: false,
             image_mode: None,

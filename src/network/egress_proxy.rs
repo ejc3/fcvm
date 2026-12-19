@@ -38,7 +38,7 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 
-use super::HostLoopbackPorts;
+use super::HostReach;
 
 /// Vsock port for egress proxy (must match fc-agent/src/vsock.rs EGRESS_PROXY_PORT).
 pub const VSOCK_EGRESS_PROXY_PORT: u32 = 52000;
@@ -273,13 +273,10 @@ type StreamSender = mpsc::Sender<(u8, Vec<u8>)>;
 ///
 /// Listens on the Firecracker vsock Unix socket path for the guest's
 /// single multiplexed connection. Each accepted connection runs a
-/// multiplexed session handling many TCP streams. `limit` is the VM's
-/// `--host-loopback-ports`, asked before each connection is opened.
-pub async fn run_egress_proxy(
-    vsock_socket_path: &Path,
-    limit: Option<HostLoopbackPorts>,
-) -> Result<()> {
-    let limit = limit.map(Arc::new);
+/// multiplexed session handling many TCP streams. `reach` is asked before
+/// each connection is opened.
+pub async fn run_egress_proxy(vsock_socket_path: &Path, reach: HostReach) -> Result<()> {
+    let reach = Arc::new(reach);
     let socket_path = format!("{}_{VSOCK_EGRESS_PROXY_PORT}", vsock_socket_path.display());
 
     // Remove stale socket if it exists
@@ -294,9 +291,9 @@ pub async fn run_egress_proxy(
         match listener.accept().await {
             Ok((stream, _)) => {
                 info!("egress proxy: new multiplexed session");
-                let limit = limit.clone();
+                let reach = reach.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_mux_session(stream, limit).await {
+                    if let Err(e) = handle_mux_session(stream, reach).await {
                         debug!(error = %e, "egress proxy session ended");
                     }
                 });
@@ -342,10 +339,7 @@ fn parse_open_payload(payload: &[u8]) -> Option<(IpAddr, u16)> {
 
 /// Handle a single multiplexed vsock session.
 /// Reads frames, dispatches to per-stream handlers, relays to real TCP destinations.
-async fn handle_mux_session(
-    vsock_stream: UnixStream,
-    limit: Option<Arc<HostLoopbackPorts>>,
-) -> Result<()> {
+async fn handle_mux_session(vsock_stream: UnixStream, reach: Arc<HostReach>) -> Result<()> {
     let registry = ActivityRegistry::default();
     let scan_registry = registry.clone();
     let stall_scan = tokio::spawn(async move {
@@ -361,7 +355,7 @@ async fn handle_mux_session(
             }
         }
     });
-    let result = relay_mux_session(vsock_stream, registry, limit).await;
+    let result = relay_mux_session(vsock_stream, registry, reach).await;
     stall_scan.abort();
     result
 }
@@ -371,7 +365,7 @@ async fn handle_mux_session(
 async fn relay_mux_session(
     vsock_stream: UnixStream,
     registry: ActivityRegistry,
-    limit: Option<Arc<HostLoopbackPorts>>,
+    reach: Arc<HostReach>,
 ) -> Result<()> {
     let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
 
@@ -449,11 +443,10 @@ async fn relay_mux_session(
                 ));
                 registry.lock().unwrap().insert(stream_id, activity.clone());
                 let registry = registry.clone();
-                let limit = limit.clone();
+                let reach = reach.clone();
                 tokio::spawn(async move {
                     let dest = SocketAddr::new(dest_ip, dest_port);
-                    let limit = limit.as_deref();
-                    handle_stream(stream_id, dest, limit, stream_rx, wtx, &activity).await;
+                    handle_stream(stream_id, dest, &reach, stream_rx, wtx, &activity).await;
                     let mut open = registry.lock().unwrap();
                     // A stream id the guest has reused since names another stream.
                     if open
@@ -541,17 +534,11 @@ impl Dials {
 /// guest cannot see a refusal and retry the IPv6 gateway itself, as fc-agent's
 /// `--forward-localhost` relay does under pasta. The IPv6 gateway is ::1 alone.
 ///
-/// A destination `limit` refuses is not dialed. Every dial but one to the IPv4 gateway, which does
+/// A destination `reach` refuses is not dialed. Every dial but one to the IPv4 gateway, which does
 /// not leave this host, waits for its turn ([`DIALS_AT_ONCE`]).
-async fn connect_destination(
-    dest: SocketAddr,
-    limit: Option<&HostLoopbackPorts>,
-) -> Result<TcpStream> {
+async fn connect_destination(dest: SocketAddr, reach: &HostReach) -> Result<TcpStream> {
     let (dest_ip, dest_port) = (dest.ip(), dest.port());
-    let allowed = || match limit.map(|limit| limit.check(dest_ip, Some(dest_port))) {
-        Some(Err(why)) => anyhow::bail!("refused by --host-loopback-ports: {why}"),
-        _ => Ok(()),
-    };
+    let allowed = || reach.check(dest_ip, dest_port);
     if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {
         allowed()?;
         return super::tcp_proxy::connect_host_loopback(dest_port).await;
@@ -578,7 +565,7 @@ async fn connect_in_turn(
 async fn handle_stream(
     stream_id: u32,
     dest: SocketAddr,
-    limit: Option<&HostLoopbackPorts>,
+    reach: &HostReach,
     mut stream_rx: mpsc::Receiver<(u8, Vec<u8>)>,
     writer_tx: mpsc::Sender<Vec<u8>>,
     activity: &Arc<StreamActivity>,
@@ -590,7 +577,7 @@ async fn handle_stream(
     // has closed the connection. Dropping the connect closes the socket, which would
     // otherwise send SYNs until the kernel gave up. The end of the session does the same.
     let connected = tokio::select! {
-        connected = connect_destination(dest, limit) => connected,
+        connected = connect_destination(dest, reach) => connected,
         _ = stream_rx.recv() => {
             debug!(stream_id, "egress proxy: the guest ended the stream during the connect");
             return;
@@ -804,7 +791,11 @@ mod tests {
             let limited = limit.is_some();
             let (mut guest, host) = UnixStream::pair().unwrap();
             let registry = ActivityRegistry::default();
-            let session = tokio::spawn(relay_mux_session(host, registry, limit.map(Arc::new)));
+            let reach = Arc::new(HostReach {
+                loopback_ports: limit,
+                ..HostReach::default()
+            });
+            let session = tokio::spawn(relay_mux_session(host, registry, reach));
             for (id, dest) in refused.iter().chain([&gateway]).enumerate() {
                 let open = frame(id as u32, FRAME_OPEN, &open_payload(*dest));
                 guest.write_all(&open).await.unwrap();
@@ -821,6 +812,22 @@ mod tests {
             }
             drop(guest);
             let _ = session.await;
+        }
+    }
+
+    /// The dial itself asks about the metadata service, so no way of naming it gets past.
+    #[tokio::test]
+    async fn the_metadata_service_is_not_dialed() {
+        let reach = HostReach::default();
+        for address in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] {
+            let dest = SocketAddr::new(address.parse().unwrap(), 80);
+            let dial = connect_destination(dest, &reach);
+            let error = tokio::time::timeout(Duration::from_secs(5), dial)
+                .await
+                .expect("the address was dialed")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--allow-host-metadata"), "{dest}: {error}");
         }
     }
 
@@ -908,7 +915,11 @@ mod tests {
         let full = socket.listen(1).unwrap();
         let open = open_payload(full.local_addr().unwrap());
         let (mut guest, host) = UnixStream::pair().unwrap();
-        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default(), None));
+        let session = tokio::spawn(relay_mux_session(
+            host,
+            ActivityRegistry::default(),
+            Arc::default(),
+        ));
         for id in 0..2 * DIALS_AT_ONCE as u32 {
             guest
                 .write_all(&frame(id, FRAME_OPEN, &open))
@@ -936,7 +947,11 @@ mod tests {
         let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
-        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default(), None));
+        let session = tokio::spawn(relay_mux_session(
+            host,
+            ActivityRegistry::default(),
+            Arc::default(),
+        ));
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());
         guest.write_all(&frame(9, FRAME_OPEN, &open)).await.unwrap();
@@ -987,7 +1002,7 @@ mod tests {
         }
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), Arc::default()));
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(addr.port().to_be_bytes());
         guest.write_all(&frame(5, FRAME_OPEN, &open)).await.unwrap();
@@ -1019,7 +1034,7 @@ mod tests {
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), Arc::default()));
 
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());
@@ -1115,7 +1130,7 @@ mod tests {
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), Arc::default()));
 
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());

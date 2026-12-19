@@ -1941,6 +1941,12 @@ pub struct RunArgs {
     #[arg(long, value_name = "PORTS")]
     pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
 
+    /// Let a rootless guest connect to this host's instance metadata service (169.254.169.254
+    /// and fd00:ec2::254) through fcvm's egress proxy, which refuses it otherwise. The service
+    /// gives whoever asks the credentials of the host's role.
+    #[arg(long)]
+    pub allow_host_metadata: bool,
+
     /// Run container in privileged mode (allows mknod, device access, etc.)
     /// Use for POSIX compliance tests that need full filesystem capabilities
     #[arg(long)]
@@ -2558,6 +2564,11 @@ pub struct SnapshotRunArgs {
     /// lifted. Needs --rootless-stack tun, for a recorded limit too.
     #[arg(long, value_name = "PORTS")]
     pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
+
+    /// Let a rootless clone connect to this host's instance metadata service, as `podman run
+    /// --allow-host-metadata` does. The snapshot does not record it.
+    #[arg(long)]
+    pub allow_host_metadata: bool,
 
     /// Execute command in container after clone is healthy (like fcvm exec -c)
     #[arg(long)]
