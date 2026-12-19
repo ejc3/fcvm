@@ -14,6 +14,7 @@ pub mod snapshot_export;
 pub mod snapshot_guard;
 pub mod snapshot_import;
 pub mod snapshot_overlay;
+pub mod snapshot_prefault;
 pub mod snapshots;
 pub mod tty;
 pub mod vm;

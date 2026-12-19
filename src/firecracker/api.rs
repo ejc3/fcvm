@@ -550,6 +550,14 @@ pub struct SnapshotLoad {
     /// it (ejc3/firecracker agent/vfio-uffd-populate has it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huge_pages: Option<String>,
+    /// The pages of guest memory to put in before the load answers
+    /// (`crate::storage::prefault_list`). Only a build whose version says `prefault-list` takes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefault_list_path: Option<String>,
+    /// Whether KVM maps every page of that list for the VM before the load answers. Only a build
+    /// whose version says `prefault-map` takes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefault_list_map: Option<bool>,
 }
 
 /// One passthrough device in a snapshot load.

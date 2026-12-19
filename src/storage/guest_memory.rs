@@ -1,8 +1,9 @@
-//! The memory of a paused VM, read from the process of its Firecracker.
+//! The memory of a VM, read from the process of its Firecracker.
 //!
 //! Firecracker writes where that memory is when it saves the VM's state alone (`mem_map_path` of
-//! `PUT /snapshot/create`). Nobody writes a memory file then, and the reader takes only the pages
-//! that it wants.
+//! `PUT /snapshot/create`), and a memory server of the VM's own when the VM connects
+//! ([`super::prefault_list::map_file`]). Nobody writes a memory file then, and the reader takes only
+//! the pages that it wants.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -42,7 +43,7 @@ impl VmmMemory {
     }
 }
 
-/// The memory of a VM. The VM has to stay paused for as long as this is read.
+/// The memory of a VM. Whoever wants the bytes of one moment keeps the VM paused while it reads.
 #[derive(Debug)]
 pub struct GuestMemory {
     memory: File,

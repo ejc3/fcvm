@@ -2095,6 +2095,13 @@ pub enum SnapshotCommands {
     Run(Box<SnapshotRunArgs>),
     /// Keep the memory of a snapshot on this host, for `snapshot run --memory-base`
     Hold(SnapshotHoldArgs),
+    /// Write down which pages of its snapshot's memory a running VM used
+    ///
+    /// The list is kept in the snapshot's directory, and an archive of the snapshot carries it. A VM
+    /// that `snapshot run --memory-base` starts on the snapshot, or on an overlay on it, then has the
+    /// pages that this one wrote before it runs, which costs it their size in memory of its own.
+    /// Record it once, when the VM has done what the next ones do first. Prints one line of JSON.
+    PrefaultList(SnapshotPrefaultListArgs),
     /// List running snapshot servers
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
@@ -2170,6 +2177,17 @@ pub struct SnapshotExportArgs {
     /// this the archive goes to stdout, which must not be a terminal.
     #[arg(long, value_name = "FILE")]
     pub output: Option<std::path::PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotPrefaultListArgs {
+    /// The VM's name
+    #[arg(conflicts_with = "pid", required_unless_present = "pid")]
+    pub name: Option<String>,
+
+    /// The PID of the VM's fcvm
+    #[arg(long)]
+    pub pid: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -2689,6 +2707,13 @@ pub struct SnapshotRunArgs {
         conflicts_with_all = ["memory_from", "no_swap"]
     )]
     pub memory_base: Option<std::path::PathBuf>,
+
+    /// Have KVM map every page of the snapshot's list (`snapshot prefault-list`) for the VM before
+    /// it runs, also those that were only read. Without this option the VM gets its copies of the
+    /// pages that were written, and maps all pages itself. Where the host cannot do it (it takes
+    /// x86_64 and KVM_PRE_FAULT_MEMORY, Linux 6.11), the VM starts as without the option.
+    #[arg(long, requires = "memory_base")]
+    pub prefault_map: bool,
 
     /// Write to the new file FILE which 4 MiB pieces of its disks the VM uses, one line of JSON
     /// for each piece at its first use: the disk as an archive of the snapshot names it, the

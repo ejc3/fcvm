@@ -274,8 +274,9 @@ pub(super) fn kill_unpinned_peer(stream: &UnixStream, vm_id: &str) {
 /// has since been recycled.
 #[derive(Debug)]
 pub(super) struct PeerVmm {
-    /// The peer's PID, read back from the pidfd itself — for LOGS ONLY. Every decision uses
-    /// the pidfd, so a PID that has since been recycled cannot misdirect anything.
+    /// The peer's PID, read back from the pidfd itself — for logs and for the name of the file that
+    /// [`write_map`] writes. Every decision uses the pidfd, so a PID that has since been recycled
+    /// cannot misdirect anything.
     pid: u32,
     pub(super) pidfd: OwnedFd,
 }
@@ -1503,6 +1504,14 @@ pub enum SocketAt<'a> {
 pub const PRIVATE_SOCKET_NAME: &str = "uffd.sock";
 
 impl UffdServer {
+    /// The runtime directory of the VM that this server is for, if it is for one
+    /// ([`SocketAt::Private`]).
+    fn vm_dir(&self) -> Option<PathBuf> {
+        let private = self.socket_path.file_name() == Some(PRIVATE_SOCKET_NAME.as_ref());
+        let dir = self.socket_path.parent().filter(|_| private)?;
+        Some(dir.to_path_buf())
+    }
+
     /// The socket path the server run by `(pid, pid_start_time)` binds inside `dir`.
     ///
     /// The server-instance identity is IN the path. It used to be derived from the snapshot
@@ -2005,6 +2014,7 @@ impl UffdServer {
                             let source = Arc::clone(&self.source);
                             let working_set = self.clone_working_set();
                             let mem_size = self.mem_size;
+                            let vm_dir = self.vm_dir();
                             let admitted_slot = Arc::clone(&admitted);
 
                             info!(
@@ -2039,6 +2049,7 @@ impl UffdServer {
                                     source,
                                     working_set,
                                     mem_size,
+                                    vm_dir.as_deref(),
                                     peer_guard.peer(),
                                 )
                                 .await;
@@ -2164,9 +2175,10 @@ async fn serve_clone_fail_closed(
     source: Arc<PageSource>,
     working_set: CloneWorkingSet,
     mem_size: usize,
+    vm_dir: Option<&Path>,
     peer: &PeerVmm,
 ) {
-    match serve_clone(vm_id, stream, source, working_set, mem_size, peer).await {
+    match serve_clone(vm_id, stream, source, working_set, mem_size, vm_dir, peer).await {
         Ok(()) => info!(
             target: "uffd",
             vm_id = %vm_id,
@@ -2207,6 +2219,7 @@ async fn serve_clone(
     source: Arc<PageSource>,
     working_set: CloneWorkingSet,
     mem_size: usize,
+    vm_dir: Option<&Path>,
     peer: &PeerVmm,
 ) -> Result<()> {
     let backing = match &*source {
@@ -2218,6 +2231,10 @@ async fn serve_clone(
             .await
             .map_err(|_| anyhow!("UFFD handshake did not complete within {HANDSHAKE_TIMEOUT:?}"))?
             .context("UFFD handshake failed")?;
+
+    if let Some(dir) = vm_dir {
+        write_map(dir, peer, &mappings);
+    }
 
     info!(
         target: "uffd",
@@ -7090,7 +7107,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
 /// - 16384 (16KB): ARM64 with CONFIG_ARM64_16K_PAGES (future)
 ///
 /// The `page_size` field is required — our Firecracker fork always sends it.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct GuestRegionUffdMapping {
     pub(crate) base_host_virt_addr: u64,
     pub(crate) size: usize,
@@ -7249,6 +7266,18 @@ fn receive_handshake(
     // The handshake carries one descriptor; any other is closed here.
     descriptors.truncate(1);
     Ok((read, descriptors.pop()))
+}
+
+/// Say in the VM's runtime directory `dir` where its memory is in its VMM, for `snapshot
+/// prefault-list`. A VM without the file runs as well, so a failure is logged.
+pub(super) fn write_map(dir: &Path, vmm: &PeerVmm, regions: &[GuestRegionUffdMapping]) {
+    let path = dir.join(crate::storage::prefault_list::map_file(vmm.pid));
+    let written = serde_json::to_vec(regions)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| Ok(std::fs::write(&path, json)?));
+    if let Err(error) = written {
+        warn!(target: "uffd", path = %path.display(), %error, "could not say where the VM's memory is");
+    }
 }
 
 /// Complete the handshake with a newly connected Firecracker.
@@ -7551,6 +7580,19 @@ pub fn preflight_clone_hugepages(memory_mib: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A guest that reboots gets another Firecracker in the same directory, whose memory is elsewhere.
+    #[tokio::test]
+    async fn the_map_of_a_vms_memory_names_the_process_it_is_of() {
+        use crate::storage::prefault_list::map_file;
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
+        let peer = PeerVmm::from_stream(&ours).unwrap();
+        write_map(dir.path(), &peer, &[]);
+        let this = std::process::id();
+        assert!(dir.path().join(map_file(this)).exists());
+        assert!(!dir.path().join(map_file(this + 1)).exists());
+    }
+
     /// #1007: the fail-closed path records the failure for the clone before it signals the
     /// VMM, so a clone that reaps a VMM this server killed always finds the record.
     #[test]
@@ -10730,6 +10772,7 @@ mod tests {
             source,
             CloneWorkingSet::default(),
             4096,
+            None,
             &peer,
         )
         .await;
@@ -10790,6 +10833,7 @@ mod tests {
             source,
             CloneWorkingSet::default(),
             mem_size,
+            None,
             &peer,
         )
         .await;
