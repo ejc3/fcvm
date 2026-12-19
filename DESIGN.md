@@ -653,8 +653,12 @@ which shows the `[firecracker]` build ran the step, not that the kick lasted.
 
 ### Cloud Hypervisor: the build and its snapshots
 
-fcvm's Cloud Hypervisor is upstream's main branch at the commit `[cloud_hypervisor]` in
-`rootfs-config.toml` names, with no patch of fcvm's own. Until 2026-11 it was a fork branch
+fcvm's Cloud Hypervisor is the commit `[cloud_hypervisor]` in `rootfs-config.toml` names:
+upstream's main branch at a42bc5231d44 with two arm64 patches of fcvm's own on the branch
+`fcvm-vgic-level-info` of ejc3/cloud-hypervisor (#2173). One sets the guest's counter back to
+its value at a pause when the VM resumes in place, so a snapshot's source does not count the
+pause. The other saves the input line of every SPI (`KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO`), so a
+level-triggered interrupt pending at the pause is pending in the clone. Until 2026-11 it was a fork branch
 49 commits past v52.0 carrying a restore mode of fcvm's (`memory_restore_mode=map`). Upstream
 has had the same mechanism since v54.0 as `copyonwrite`, and in the 2,412 commits between
 the two it fixed three defects in arm64 snapshot and restore that fcvm hit on the fork
