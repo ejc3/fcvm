@@ -583,6 +583,19 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("for d in /mnt/fcvm-btrfs/windows/image-*; do", build[named:prune])
         self.assertIn('rm -rf "$d"', build[prune:build.index("\n", prune)])
         self.assertLess(prune, build.index("/etc/fcvm-fleet/windows.env"))
+        # After the job ended and named a directory that exists: an empty WIN_IMAGE would
+        # remove every installation.
+        self.assertLess(build.index("bg_wait fleet-ami-windows-image"), prune)
+        self.assertLess(build.index('[ -d "$WIN_IMAGE" ] ||'), prune)
+        loop = build[build.rindex("\n", 0, build.index("for d in /mnt/fcvm-btrfs/windows/image-*; do", named)) + 1:
+                     build.index("\n  done", prune) + len("\n  done")]
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("image-aaa", "image-bbb", "src"):
+                os.makedirs(os.path.join(root, "windows", name))
+            subprocess.run(["bash", "-euc", loop.replace("/mnt/fcvm-btrfs", root)], check=True,
+                           env={**os.environ, "WIN_IMAGE": os.path.join(root, "windows", "image-bbb")},
+                           stdout=subprocess.DEVNULL)
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "windows"))), ["image-bbb", "src"])
 
     def test_the_store_is_the_users_before_the_first_cargo_build_of_each_phase(self):
         # store.sh mounts the store as root's. A make build with the store still root's puts its
@@ -1198,14 +1211,47 @@ print("warm-log-permissions-pass")
     def test_a_lost_connection_on_an_action_raises_itself_once(self):
         class ConnectionClosed(Exception):
             response = None
+        for action in ("launch", "reboot", "stop", "start", "seal", "cleanup", "credentials"):
+            with self.subTest(action=action):
+                self.setUp()
+                calls = []
+                def invoke(**arguments):
+                    calls.append(arguments)
+                    raise ConnectionClosed("Connection was closed before we received a valid response")
+                self.driver.broker = SimpleNamespace(invoke=invoke)
+                with self.assertRaises(ConnectionClosed):
+                    self.driver.call(action, None if action == "cleanup" else "host-build")
+                self.assertEqual(len(calls), 1)
+
+    def test_a_status_read_refused_or_unreadable_is_not_asked_again(self):
+        class Denied(Exception):
+            response = {"Error": {"Code": "AccessDeniedException"}}
+        for failure in ("denied", "unparsable", "refused"):
+            with self.subTest(failure=failure):
+                self.setUp()
+                calls = []
+                def invoke(**arguments):
+                    calls.append(arguments)
+                    if failure == "denied":
+                        raise Denied()
+                    return {"Payload": io.BytesIO(b"not json" if failure == "unparsable" else b'{"status":"refused"}')}
+                self.driver.broker = SimpleNamespace(invoke=invoke)
+                with self.assertRaises((Denied, ValueError, RuntimeError)):
+                    self.driver.call("status")
+                self.assertEqual(len(calls), 1)
+
+    def test_a_status_answer_lost_while_reading_it_is_asked_again(self):
         calls = []
         def invoke(**arguments):
             calls.append(arguments)
-            raise ConnectionClosed("Connection was closed before we received a valid response")
+            if len(calls) <= 2:
+                def read(limit):
+                    raise ConnectionResetError("response body lost")
+                return {"Payload": SimpleNamespace(read=read)}
+            return {"Payload": io.BytesIO(b'{"ok":true}')}
         self.driver.broker = SimpleNamespace(invoke=invoke)
-        with self.assertRaises(ConnectionClosed):
-            self.driver.call("seal", "host-build")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.driver.call("status"), {"ok": True})
+        self.assertEqual(len(calls), 3)
 
     def test_unknown_transport_and_executed_function_errors_are_never_replayed(self):
         for failure in ("transport", "function", "payload"):
