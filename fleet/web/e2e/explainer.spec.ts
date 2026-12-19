@@ -253,8 +253,13 @@ test("the wall's card opens again from its About panel, where its full top row h
 test("before the first snapshot the wall's dismissed card can still be opened again", async ({ page, baseURL }) => {
   await page.context().addCookies([{ name: explainerCookieName("wall"), value: "1", url: baseURL!, sameSite: "Lax" }]);
   // The coordinator's socket opens and sends nothing: no snapshot, so no Play panel and no About drawer.
-  await page.routeWebSocket(/\/live$/, () => {});
+  // The client opens it from an effect, which runs only once the page has hydrated: the icon is in
+  // the server's HTML, and a click before hydration would reach no handler.
+  let opened!: () => void;
+  const live = new Promise<void>((resolve) => (opened = resolve));
+  await page.routeWebSocket(/\/live$/, () => opened());
   await page.goto(href("wall"));
+  await live;
   await expect(card(page)).toHaveCount(0);
   const again = page.getByRole("button", { name: REOPEN }).filter({ visible: true }).first();
   await expect(again).toBeVisible();
