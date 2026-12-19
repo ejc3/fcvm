@@ -155,7 +155,7 @@ books: no NV2 configuration has an offline CPU.
 no longer have it: they save and restore `KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO` (#2173), the rule
 `levelInfo` that `forkChain_repaired` adds. The rows keep the commits they name. Every pin in
 `rootfs-config.toml` has moved on since: the `[firecracker]` chain is now rebuilt on upstream
-9b58cc993 (pin b79c86e5b306), and the model has not been read against it.
+9b58cc993 (pin 811bbd7a66be), and the model has not been read against it.
 
 [a] For a guest hypervisor every cell is about the model's guest hypervisor, which is an
 ordinary guest with its tick on the physical counter and one mask of its nested guest: see
