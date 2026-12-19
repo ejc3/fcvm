@@ -221,7 +221,7 @@ is not repeated. A run that does not ask also does not restore a startup snapsho
 run left under the same key. `fcvm serve` passes `--startup-snapshot`, since its sandboxes of
 one image are identical by design.
 
-With `--balloon`, the startup snapshot is kept per target ([DESIGN.md](DESIGN.md#disk-only-clone--reboot-edge-cases)).
+With `--balloon`, the startup snapshot is kept per target ([DESIGN.md](DESIGN.md#fcvm-balloon)).
 
 ### Working-Set Replay
 

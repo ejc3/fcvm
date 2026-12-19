@@ -706,7 +706,7 @@ the two it fixed three defects in arm64 snapshot and restore that fcvm hit on th
 - **A source resumed in place keeps the host's time.** `snapshot create` without `--stop`
   pauses the VM, saves it and resumes it. On x86_64 the fork set the guest's clock back to
   its value at the pause, so the guest fell behind by every pause; upstream sets it with
-  the wall time that passed. On arm64 the counter runs through the pause on both (#2173).
+  the wall time that passed. On arm64 the counter ran through the pause on both; fcvm's build carries a patch that sets it back to its value at the pause (#2173).
   Measured in docs/fleet/windows-sandboxes.md, "The fork against upstream".
 - **A snapshot of a clone** is written by cloning the extents of the memory file the clone
   maps (FICLONERANGE) and then writing the pages the clone changed. The result holds every
