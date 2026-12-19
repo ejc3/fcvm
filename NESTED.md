@@ -1,13 +1,13 @@
 # Nested Virtualization Guide
 
-fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. Host → L1 → L2 nesting works. This guide covers ARM64; for x86_64 see [x86_64](#x86_64). L3+ is blocked by FUSE-over-FUSE latency (~5x per level).
+fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. Host → L1 → L2 → L3 → L4 nesting works; each level is slower than the one above it ([Performance](#performance)). This guide covers ARM64; for x86_64 see [x86_64](#x86_64).
 
 ## Requirements
 
 | Requirement | Details |
 |-------------|---------|
 | **Hardware** | ARM64 with FEAT_NV2 (Graviton3+: c7g.metal, c7gn.metal, r7g.metal) |
-| **Host kernel** | The nested guest kernel's Linux series (7.3; fcvm's host kernel is 7.3.8), with `kvm-arm.mode=nested` boot parameter. An arm64 guest of a newer series than its host wedges L2 (#659) |
+| **Host kernel** | The nested guest kernel's Linux series (7.3; fcvm's host kernel is 7.3.8), booted with `kvm-arm.mode=nested`. An arm64 guest of a newer series than its host wedges L2 (#659). fcvm's host kernel adds patches some nested features need (Step 2) |
 | **Nested kernel** | Pre-built from releases or `fcvm setup --kernel-profile nested --build-kernels` |
 | **Hypervisor** | Firecracker fork with NV2 support, configured via kernel profile (Cloud Hypervisor does not support nested ARM64) |
 
@@ -17,67 +17,60 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. Host → L1 → L2 ne
 
 ```bash
 # Must be a metal instance for FEAT_NV2 hardware support
+# The host kernel build needs 40 GiB free, so give the root volume room.
 aws ec2 run-instances \
     --instance-type c7g.metal \
-    --image-id ami-0xyz...  # Ubuntu 24.04 ARM64
+    --image-id ami-0xyz... \
+    --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=100}'
+# --image-id: Ubuntu 24.04 ARM64
 ```
 
-**Step 2: Install fcvm and set up host kernel**
+**Step 2: Build and install the host kernel**
+
+The host kernel is built from the running kernel's config, `kernel/host-arm64.conf`, and fcvm's host patches in `kernel/patches-arm64-host/` (KVM nested virtualization, FUSE, memory management), which a stock kernel does not have. For example, `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` needs `nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`. The build needs a checkout of this repository, the packages and Rust toolchain fcvm builds with (see [Prerequisites](README.md#prerequisites)), the kernel build packages below, and 40 GiB free where it builds (`scripts/check-host-kernel-build.sh` checks the last two). It takes 15 to 30 minutes.
 
 ```bash
-cargo install fcvm
-
-# Download nested kernel profile and install as host kernel
-# Configures GRUB with kvm-arm.mode=nested
-sudo ./fcvm setup --kernel-profile nested --install-host-kernel
+sudo apt-get update && sudo apt-get install -y \
+    git jq qemu-utils busybox-static pkg-config libssl-dev clang libclang-dev make \
+    podman skopeo uidmap slirp4netns fuse3 libfuse3-dev passt btrfs-progs musl-tools \
+    iproute2 iptables e2fsprogs libseccomp-dev zstd \
+    build-essential bc bison flex libelf-dev libdw-dev debhelper rsync kmod cpio patch
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+git clone https://github.com/ejc3/fcvm.git && cd fcvm
+make install-host-kernel   # builds fcvm, then the kernel; writes kvm-arm.mode=nested arm64.nv2 to GRUB
 sudo reboot
+```
+
+The installer writes `arm64.nv2` too; only the guest kernel acts on it. The build leaves the fcvm binary at `target/release/fcvm` in the checkout. After the reboot, the commands below use it through `FCVM`:
+
+```bash
+FCVM="$HOME/fcvm/target/release/fcvm"
 ```
 
 **Step 3: Verify nested KVM is enabled**
 
 ```bash
-uname -r                                  # Should show 6.18-nested
-cat /sys/module/kvm/parameters/mode       # Should show "nested"
+uname -r                                  # 7.3.8-fcvm-<sha>
+grep -o 'kvm-arm.mode=[a-z]*' /proc/cmdline   # kvm-arm.mode=nested
+sudo dmesg | grep 'kvm \['                # ... VHE+NV2 mode initialized successfully
 ls -la /dev/kvm
 ```
 
-<details>
-<summary>Manual kernel build (alternative)</summary>
-
-```bash
-sudo apt-get install -y build-essential flex bison bc libelf-dev libssl-dev
-
-cd /tmp
-wget https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.2.tar.xz
-tar xf linux-6.18.2.tar.xz && cd linux-6.18.2
-
-make defconfig
-./scripts/config --enable VIRTUALIZATION
-./scripts/config --enable KVM
-./scripts/config --enable CONFIG_FUSE_FS
-
-make -j$(nproc)
-sudo make modules_install && sudo make install
-
-sudo sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="/GRUB_CMDLINE_LINUX_DEFAULT="kvm-arm.mode=nested /' /etc/default/grub
-sudo update-grub && sudo reboot
-```
-
-</details>
-
 ## Getting the Nested Kernel
 
-If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it is older, install fcvm's host kernel and reboot before installing the nested kernel:
+Build fcvm first if you skipped Step 2 (`make build` in a checkout, with the packages from Step 2) and set `FCVM` as above.
+
+If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it does not, or you need the features fcvm's host patches provide, install fcvm's host kernel (Step 2) and reboot before installing the nested kernel:
 
 ```bash
-uname -r   # must be 7.3.8 or a later 7.3 release
-sudo ./fcvm setup --kernel-profile nested --install-host-kernel   # only if older; then reboot
+uname -r   # must be a 7.3 release
+make install-host-kernel   # only if not, from a checkout; then reboot
 
 # Download pre-built kernel (~20MB)
-./fcvm setup --kernel-profile nested
+"$FCVM" setup --kernel-profile nested
 
 # Or build locally (~10-20 minutes)
-./fcvm setup --kernel-profile nested --build-kernels
+"$FCVM" setup --kernel-profile nested --build-kernels
 ```
 
 The nested kernel (7.3.8) includes CONFIG_KVM=y, EL2 support, the MMFR4 patch that lets `arm64.nv2` tell the guest it has NV2 (ID_AA64MMFR4_EL1.NV_frac = 1, NV2_ONLY; 2 would claim FEAT_NV2p1), FUSE, and TUN/VETH/netfilter for nested networking.
@@ -85,42 +78,44 @@ The nested kernel (7.3.8) includes CONFIG_KVM=y, EL2 support, the MMFR4 patch th
 ## Running Nested VMs
 
 ```bash
-# Start outer VM with nested kernel profile
-sudo ./fcvm podman run \
+# Start outer VM with nested kernel profile. The second --map gives the outer VM the
+# directory that holds the fcvm binary, so it can run /opt/fcvm/fcvm.
+sudo "$FCVM" podman run \
     --name outer-vm \
     --network bridged \
     --kernel-profile nested \
     --privileged \
     --map /mnt/fcvm-btrfs:/mnt/fcvm-btrfs \
-    # Map the directory containing the fcvm binary so the inner VM can run /opt/fcvm/fcvm
-    --map "$(dirname "$(command -v fcvm)")":/opt/fcvm \
+    --map "$(dirname "$FCVM")":/opt/fcvm \
     nginx:alpine
 
 # Verify nested KVM works
-./fcvm exec --pid <outer_pid> --vm -- dmesg | grep -i kvm
-# Should show: "kvm [1]: VHE mode initialized successfully"
+sudo "$FCVM" exec --pid <outer_pid> --vm -- dmesg | grep -i kvm
+# Should show a line ending in "mode initialized successfully"
 
 # Run inner VM
-./fcvm exec --pid <outer_pid> --vm -- \
+sudo "$FCVM" exec --pid <outer_pid> --vm -- \
     /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"
 ```
 
 ## How It Works
 
-1. `FCVM_NV2=1` (auto-set with `--kernel-profile nested`) passes `--enable-nv2` to Firecracker
-2. HAS_EL2 + HAS_EL2_E2H0 vCPU features enabled (virtual EL2, nVHE mode)
-3. vCPU boots at EL2h — guest kernel sees `is_hyp_mode_available() == true`
-4. EL2 registers initialized: HCR_EL2, CNTHCTL_EL2, VMPIDR_EL2, VPIDR_EL2
+1. The nested profile's `firecracker_args = "--enable-nv2"` (`rootfs-config.toml`) is passed to Firecracker
+2. The HAS_EL2 vCPU feature is enabled without HAS_EL2_E2H0, so the guest gets a virtual EL2 in VHE mode (E2H=1)
+3. vCPU boots at EL2h, so the guest kernel sees `is_hyp_mode_available() == true`
+4. EL2 registers initialized: HCR_EL2 (with E2H set), VMPIDR_EL2, VPIDR_EL2
 5. Guest kernel initializes KVM, nested fcvm creates VMs using guest's KVM
 
 ## Performance
 
 See [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization) for full benchmarks. Summary:
 
-- ~5-7x FUSE overhead at L2 due to FUSE-over-FUSE chaining
-- Local disk ~4-7x overhead (virtio block only)
-- L1: 40-53 Gbps network, L2: 8-13 Gbps (~4-5x overhead)
+- FUSE at L2 is 2.2x to 7.0x slower than at L1 (sync writes worst), because each request crosses two FUSE layers
+- Local disk at L2 is 1.4x (write) to 2.5x (read) slower than at L1
+- Network: L1 33 to 53 Gbit/s, L2 8.4 to 12.8 Gbit/s, 2.7x to 5.8x slower (iperf3 table in PERFORMANCE.md)
 - L2 runs at the default 2 vCPUs; at 1 vCPU, L2 egress was 2.9 Gbit/s against 7.4 Gbit/s at 2 (median, one stream, #659)
+- L3, measured on one c8gd.metal-24xl (host and nested guest kernel 7.3.6, main a9ba4fc0e, #2250), five runs of `test_nested_l3` and one of `test_nested_l3_network_fuse`: L2 cold-boots L3, and L3 reached its container's first output 68.1 to 76.1 s after L2 started it. `test_nested_l3` took 115.6 to 128.9 s with L1 restored from its pre-start snapshot, and 212.2 s on the run that built that snapshot. In the network run, one stream between L2 and L3 moved 164 Mbit/s out of L3 and 1008 Mbit/s into it.
+- On a c8g.metal-24xl (host kernel 7.3.6, guest kernel 7.3.8), the three L3 tests take 97 to 225 s and `test_nested_l4` takes 1227 to 1424 s, most of it L4's guest booting. Graviton4 has no FEAT_FGT, so KVM traps every debug register access a guest hypervisor makes at virtual EL2; `kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` keeps those traps from compounding at each level, and without it L4 had not come up 54 minutes after L3 started it.
 
 ## Testing
 
@@ -129,18 +124,23 @@ make test-root FILTER="-E 'test(=test_kvm_available_in_vm) | test(=test_nested_r
   test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested) | \
   test(=test_nested_l2_user_space_reads_the_kernels_counter)'"
 
-# - test_kvm_available_in_vm: Verifies /dev/kvm in guest
-# - test_nested_run_fcvm_inside_vm: Full fcvm-in-fcvm test
-# - the other four: the nested tests CI keeps (CI_ROOT_BASE in the Makefile)
+# - test_kvm_available_in_vm: verifies /dev/kvm in the guest
+# - the other five are the nested tests CI runs on arm64 (CI_ROOT_BASE in the Makefile):
+#   test_nested_run_fcvm_inside_vm, test_nested_l2_with_large_files, test_nested_l2_nfs,
+#   test_vsock_integrity_nested, test_nested_l2_user_space_reads_the_kernels_counter
+
+# The deeper levels, which CI does not run (on a c8g.metal-24xl: 97 to 225 s each for L3, 1227 to 1424 s for L4):
+make test-root FILTER="-E 'test(=test_nested_l3) | test(=test_nested_l3_network_fuse) | \
+  test(=test_nested_l3_network_nfs) | test(=test_nested_l4)'"
 ```
 
 `FILTER=kvm` is a substring match on test names: it selects `test_kvm_available_in_vm` and some unit tests, and none of the nested VM tests above.
 
 ## Limitations
 
-- This guide and the L2 tests cover ARM64. x86_64 nests through Intel VT-x or AMD-V and has the restriction under [x86_64](#x86_64).
-- Requires bare-metal instance (c7g.metal)
-- Depth: on a c8g.metal-24xl (host kernel 7.3.6, guest kernel 7.3.8) the three L3 tests take 97 to 225 s and `test_nested_l4` takes 1227 to 1424 s, most of it L4's guest booting. Graviton4 has no FEAT_FGT, so KVM traps every debug register access a guest hypervisor makes at virtual EL2; `kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` keeps those traps from compounding at each level, and without it L4 had not come up 54 minutes after L3 started it
+- This guide covers ARM64. x86_64 nests through Intel VT-x or AMD-V; see [x86_64](#x86_64).
+- Requires a bare-metal instance (for example c7g.metal).
+- Each level is slower than the one above it: L4 takes over 20 minutes to run its test, most of it L4's guest booting ([Performance](#performance)).
 
 ## x86_64
 
@@ -149,16 +149,14 @@ The `nested` profile also has an x86_64 kernel, built with `CONFIG_KVM_INTEL` an
 What the repo's own evidence supports (#664, commit fc81ab1c):
 
 - `/dev/kvm` is present in an x86_64 guest. `test_kvm_available_in_vm` runs on both architectures and checks that the node exists, is a character device, and is readable and writable from the guest and from the container. It does not open KVM or start an inner VM, and it does not pass `--no-snapshot`, so it says nothing about whether KVM is usable there.
-- Running fcvm inside that guest works only when the outer VM cold booted. In CI run 27323861536 the five L2 tests passed on the x64 runner with the snapshot cache disabled and failed with it enabled: an outer VM restored from the snapshot cache has no usable VMX, and the inner VM's start times out.
-- Start the outer VM with `--no-snapshot` (or `FCVM_NO_SNAPSHOT=1`) so it never restores from the cache.
-- The cause was Firecracker not saving KVM's nested state: Linux executes VMXON when kvm_intel loads, and a restore without that state leaves the guest's next VMX instruction faulting (its kernel oopses in `kvm_spurious_fault`). The `phone` profile's Firecracker (ejc3/firecracker#23, merged into `agent/vfio-uffd-populate`) saves and restores it, and `make phone-test` runs a VM inside a restored phone VM (docs/fleet/ARCHITECTURE.md, "Phones mode"). The `nested` profile's x86 Firecracker does not have the change yet.
-- The L2 tests are compiled for aarch64 only, so CI does not cover the x86_64 inner-VM flow.
+- Running fcvm inside an outer VM restored from its snapshot works. Until the `nested` profile's x86 Firecracker saved KVM's nested state, it did not: Linux executes VMXON when kvm_intel loads, and a restore without that state left the guest's next VMX instruction faulting (its kernel oopsed in `kvm_spurious_fault`). In CI run 27323861536 the five L2 tests passed with the snapshot cache disabled and failed with it enabled, and the workaround was to start the outer VM with `--no-snapshot`. The `nested` profile's x86_64 kernel now runs the `[firecracker]` build (`rootfs-config.toml`), which saves and restores that state (`KVM_GET_NESTED_STATE`). In main run 50502901579 (4cdcc80a6), the Host-Root-x64-SnapshotEnabled job restored the outer VM from the snapshot cache and both `test_nested_l2_nfs` and `test_nested_run_fcvm_inside_vm` passed.
+- The L2, L3 and L4 tests compile on both architectures. `test_nested_l2_user_space_reads_the_kernels_counter`, `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` and `test_vsock_integrity_nested` are arm64 only, so x64 CI runs three of the five CI nested tests, and its SnapshotEnabled lane two.
 
 ## Known Issues
 
-- **Nested tests disabled in CI**: L2/L3 tests pass individually but are slow (~5 min each) and occasionally timeout. Run manually with `make test-root FILTER=nested`.
+- **CI runs a subset**: CI runs the five nested tests listed under [Testing](#testing) on arm64 (three on x64) and leaves the others out; the SnapshotEnabled lane also leaves out `test_nested_l2_with_large_files` (`CI_NESTED_FILTER`). The comment above `CI_ROOT_BASE` in the Makefile lists most of the skipped tests, with a reason for some; for the three L3 tests and `test_nested_l4` it is their run time. `make test-root FILTER=nested` runs every test whose name contains "nested" except the ignored `test_nested_l2_with_benchmarks`, one at a time; with L4 it takes more than half an hour.
 
 ## Related
 
-- [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization) — Nested benchmarks
-- [.claude/CLAUDE.md](.claude/CLAUDE.md) — NV2 technical details, cache coherency fixes, kernel patches
+- [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization): nested benchmarks
+- [.claude/CLAUDE.md](.claude/CLAUDE.md): NV2 technical details, cache coherency fixes, kernel patches
