@@ -2,10 +2,11 @@
 """The viewer-path smoke: what a viewer's browser gets from every tile of every mode.
 
 Proves Access, fresh launch names that resolve at once, and, for each mode (the wall's
-renderers, phones, Windows sandboxes, Minecraft servers, the potato game), that every tile the
-coordinator reports running answers a viewer over the address family checked: through public
-DNS and the published port to a decoded, non-flat frame (or a Minecraft map, or a verified potato
-catch), with one take-over round trip where staging allows it. The tiles, their URLs and their
+renderers, phones, Windows sandboxes, Minecraft servers, the potato game, Starts, the renders
+host's pages), that every tile the coordinator reports running answers a viewer over the address
+family checked: through public DNS and the published port to a decoded, non-flat frame (or a
+Minecraft map, a verified potato catch, a verified Starts receipt, or every page's screenshot on
+each side), with one take-over round trip where staging allows it. The tiles, their URLs and their
 ports come from the coordinator's own state; each port must be one fleet/published-ports.json
 declares for its mode and family. A tile that does not answer, or a family it has no URL for,
 fails the check, and a check that cannot run (no ffmpeg, a viewer that does not have the family)
@@ -275,7 +276,7 @@ def published_ports():
 # The range of fleet/published-ports.json each mode's GPU-host IPv4 port is in, and the path of
 # its viewer socket.
 RANGE_OF = {"wall": "slot", "phones": "slot", "windows": "windows", "minecraft": "minecraft",
-            "aggregate": "aggregate", "starts": "starts"}
+            "aggregate": "aggregate", "starts": "starts", "pages": "renders"}
 PATH_OF = {"minecraft": "/view", "starts": "/starts/v1"}
 
 
@@ -639,7 +640,7 @@ def prove_resolves(tile):
 # ---- The viewer path: every mode, every tile, one address family ---------------------------
 
 # The modes a viewer can open, and where the coordinator's state lists their tiles.
-MODES = ("wall", "phones", "windows", "minecraft", "potato", "starts")
+MODES = ("wall", "phones", "windows", "minecraft", "potato", "starts", "pages")
 # A picture whose luma spread (brightest less darkest, of 255) is below this is flat. A tile is
 # blank when every picture it sends within PROBE_SECONDS is flat. One flat picture is not enough:
 # the wall's scene fills tiles with one tone for seconds at a time. Measured on staging
@@ -709,6 +710,21 @@ def tiles_of(state, mode):
             "host": view.get("host"),
             "frame_url": view.get("url"),
             "frame_url_v4": view.get("v4_url"),
+        })]
+    if mode == "pages":
+        # One renders host serves every page's tiles on one frame socket (fleet/PROTOCOL.md,
+        # "Pages mode"); the host is the probe's one tile.
+        view = state.get("renders")
+        if not isinstance(view, dict) or not (view.get("frame_url") or view.get("frame_url_v4")):
+            return None
+        return [("fcvm", {
+            "id": "renders",
+            "half": "fcvm",
+            "phase": "running",
+            "host": view.get("host"),
+            "pages": view.get("pages"),
+            "frame_url": view.get("frame_url"),
+            "frame_url_v4": view.get("frame_url_v4"),
         })]
     view = state.get(mode)
     if not isinstance(view, dict) or not view.get("tiles"):
@@ -1096,6 +1112,194 @@ def prove_starts(connection, deadline, probe):
     raise TimeoutError("the starts stream sent no verified VM receipt in time")
 
 
+# The two halves Pages mode draws, each a tile per page (SIDES in fleet/web/core/pages-frames.ts).
+PAGES_SIDES = ("fcvm", "kitesurf")
+# A render made more than this before the frame socket's hello is one the host kept, not news
+# (KEPT_BEFORE_HELLO_MS in fleet/web/core/pages-frames.ts): it does not show the host renders now.
+KEPT_BEFORE_HELLO_MS = 5000
+# The least size of a page's screenshot: the renderer's is 1280x720 (fleet/PROTOCOL.md, "The frame
+# socket"), and anything under half that each way is not a rendered page.
+PAGE_MIN_SIZE = (640, 360)
+# How long one renders host has to show every tile: one socket, and an image fetch per tile.
+PAGES_PROBE_SECONDS = 120
+# The most of one image the probe reads; the recorded campaign's were 17 to 160 KB.
+SHOT_LIMIT = 8 << 20
+# How long the probe reads the frame socket before each image fetch, so the fetch is of each
+# tile's latest render: the host queues one every 500 ms a tile while a fetch runs
+# (src/fleet/renders/frames.rs) and keeps four images a tile (shots.rs KEPT_PER_TILE).
+PAGES_DRAIN_SECONDS = 0.1
+
+
+def decode_picture(body):
+    """A JPEG's first picture as 8-bit luma, through ffmpeg: (width, height, bytes)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("ffmpeg is not installed: frames cannot be decoded")
+    out = subprocess.run([ffmpeg, "-v", "error", "-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe",
+                          "-c:v", "pgm", "-pix_fmt", "gray", "pipe:1"], input=body, capture_output=True, timeout=30)
+    head = re.match(rb"P5\s+(\d+)\s+(\d+)\s+255\s", out.stdout)
+    if out.returncode != 0 or head is None:
+        raise AssertionError("a page's image did not decode to a picture")
+    width, height = int(head[1]), int(head[2])
+    picture = out.stdout[head.end():head.end() + width * height]
+    if not width or not height or len(picture) < width * height:
+        raise AssertionError("a page's image did not decode to a picture")
+    return width, height, picture
+
+
+def shot_fetcher(open_tls, host, port):
+    """GET a frame socket's image as the page does: over HTTPS from the socket's own name and
+    port (`open_tls`, in the probe's family); its status and body."""
+    def fetch(path):
+        connection = http.client.HTTPSConnection(host, port, timeout=CONNECT_SECONDS)
+        connection.sock = open_tls(host, port)
+        try:
+            connection.request("GET", path, headers={"User-Agent": "fcvm-stage-smoke/1"})
+            response = connection.getresponse()
+            return response.status, response.read(SHOT_LIMIT)
+        finally:
+            connection.close()
+    return fetch
+
+
+def prove_pages(connection, deadline, probe, fetch, listed):
+    """A renders host's frame socket (fleet/PROTOCOL.md, "The frame socket"): its hello, and for
+    every page it lists on each side the page draws, a render made since the connection whose
+    image (`fetch(path)`) is the one the render names and decodes to a picture of a page's size
+    that is not flat. Like the page, it fetches a tile's latest render: before each fetch it reads
+    every message already sent. A flat picture, or a 404 (the tile has moved on), is followed by
+    the tile's next render. `listed`, the coordinator's pages, must be the host's. Failures name
+    the page by its place in the host's list."""
+    probe.step = "frames hello"
+    connection.send({"type": "want", "per_tile_ms": 500})
+    hello = None
+    while hello is None:
+        opcode, payload = connection.message(deadline)
+        if opcode != 1:
+            continue
+        try:
+            hello = json.loads(payload)
+        except ValueError:
+            raise AssertionError("the frame socket's first message is not its hello")
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
+            raise AssertionError("the frame socket's first message is not its hello")
+    pages = hello.get("pages")
+    ids = [p.get("id") for p in pages] if isinstance(pages, list) and all(isinstance(p, dict) for p in pages) else None
+    if ids is None or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        raise AssertionError("the renders host's page list is not a list of pages")
+    if not ids:
+        raise AssertionError("the renders host lists no pages")
+    if not isinstance(listed, list):
+        raise AssertionError("the coordinator lists no pages for the renders host")
+    if [p.get("id") if isinstance(p, dict) else None for p in listed] != ids:
+        raise AssertionError("the renders host's pages are not the coordinator's")
+    shot, at = hello.get("shot"), hello.get("at")
+    if not isinstance(shot, str) or not shot.startswith("/") or any(k not in shot for k in ("{side}", "{page}", "{sha256}")):
+        raise AssertionError("the frame socket's hello names no image path")
+    if type(at) not in (int, float):
+        raise AssertionError("the frame socket's hello carries no time")
+    index = {page: i for i, page in enumerate(ids)}
+    want = [(side, page) for side in PAGES_SIDES for page in ids]
+    # By tile not yet shown: the sha256 of its latest render made since the connection.
+    pending, shown, flat, rendered = {}, {}, {}, set()
+    kept = not_found = served = 0
+
+    def read(by):
+        nonlocal kept
+        opcode, payload = connection.message(by)
+        if opcode != 1:
+            return
+        try:
+            m = json.loads(payload)
+        except ValueError:
+            raise AssertionError("a frame socket message is not JSON")
+        if not isinstance(m, dict) or m.get("type") != "render" or m.get("ok") is not True:
+            return
+        key = (m.get("side"), m.get("page"))
+        if key[1] not in index or key[0] not in PAGES_SIDES or key in shown:
+            return
+        rendered.add(key[0])
+        made = m.get("at")
+        if type(made) not in (int, float) or made < at - KEPT_BEFORE_HELLO_MS:
+            kept += 1
+            return
+        sha = m.get("sha256")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            probe.seen = {"page": index[key[1]], "side": key[0]}
+            raise AssertionError("a render names no image")
+        pending[key] = sha
+
+    probe.step = "a picture of every page on each side"
+    while len(shown) < len(want) and time.monotonic() < deadline:
+        if not pending:
+            try:
+                read(deadline)
+            except TimeoutError:
+                break
+        drain_by = min(deadline, time.monotonic() + PAGES_DRAIN_SECONDS)
+        while True:
+            try:
+                read(drain_by)
+            except TimeoutError:
+                break
+        if not pending:
+            continue
+        key = next(iter(pending))
+        sha = pending.pop(key)
+        # A fetch, hash or decode failure below names this tile; a 404, a flat picture or a pass
+        # clears it, so a later failure of something else does not name it.
+        probe.seen = {"page": index[key[1]], "side": key[0]}
+        path = (shot.replace("{side}", urllib.parse.quote(key[0], safe=""))
+                .replace("{page}", urllib.parse.quote(key[1], safe="")).replace("{sha256}", sha))
+        status, body = fetch(path)
+        if status == 404:
+            not_found += 1
+            probe.seen = None
+            continue  # the tile has moved on four images since: its next render is fetched instead
+        if status != 200:
+            raise AssertionError("the renders host did not serve an image its socket named")
+        served += 1
+        if hashlib.sha256(body).hexdigest() != sha:
+            raise AssertionError("an image is not the one its render names")
+        width, height, picture = decode_picture(body)
+        if width < PAGE_MIN_SIZE[0] or height < PAGE_MIN_SIZE[1]:
+            probe.seen = {"page": index[key[1]], "side": key[0], "width": width, "height": height}
+            raise AssertionError("a page's picture is smaller than a rendered page")
+        spread = max(picture) - min(picture)
+        if spread < FLAT_SPREAD:
+            flat.setdefault(key, []).append(spread)
+            probe.seen = None
+            continue
+        shown[key] = (width, height, spread)
+        probe.seen = None
+    if len(shown) == len(want):
+        detail = {"pages": len(ids), "tiles": len(want), "width": min(w for w, _, _ in shown.values()),
+                  "height": min(h for _, h, _ in shown.values()),
+                  "lumaSpreadMin": min(s for _, _, s in shown.values())}
+        if flat:
+            detail["flatPictures"] = sum(len(v) for v in flat.values())
+        if not_found:
+            detail["notFound"] = not_found
+        return detail
+    for side in PAGES_SIDES:
+        if side not in rendered:
+            probe.seen = {"side": side, "shown": len(shown), "tiles": len(want)}
+            raise AssertionError("the renders host sent no picture of a side the page draws")
+    blank = [k for k in want if k not in shown and k in flat]
+    if blank:
+        side, page = blank[0]
+        probe.seen = {"page": index[page], "side": side, "flatPictures": len(flat[blank[0]]),
+                      "lumaSpreadMax": max(flat[blank[0]]), "blankTiles": len(blank)}
+        raise AssertionError("every picture a page's tile sent is flat: a blank tile")
+    if not_found and not served:
+        probe.seen = {"notFound": not_found, "shown": len(shown), "tiles": len(want)}
+        raise AssertionError("the renders host answered 404 for every image its socket named")
+    missing = [k for k in want if k not in shown]
+    probe.seen = {"missing": [{"page": index[p], "side": s} for s, p in missing[:10]],
+                  "shown": len(shown), "tiles": len(want), "keptRenders": kept, "notFound": not_found}
+    raise TimeoutError("a page's tile sent no picture in time")
+
+
 def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
     viewer has borrowed."""
@@ -1105,17 +1309,22 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         url = tile.get(FAMILIES[family][2])
         if not url:
             raise AssertionError("the coordinator publishes no URL for this tile in this family")
-        endpoint(url, mode, family, half)
+        host, port = endpoint(url, mode, family, half)
         probe.step = "connect"
-        socket_url = url if mode in ("minecraft", "starts") else url + "?h=180"
-        connection = Socket(socket_url, opener=opener(family, resolvers))
+        socket_url = url if mode in ("minecraft", "starts", "pages") else url + "?h=180"
+        open_tls = opener(family, resolvers)
+        connection = Socket(socket_url, opener=open_tls)
         try:
             deadline = time.monotonic() + PROBE_SECONDS
-            if admit is not None:
+            # The frame socket of Pages mode takes no direct token: the page sends it none.
+            if admit is not None and mode != "pages":
                 connection.send({"admit": admit})
             elif mode == "minecraft":
                 connection.send({"viewer": viewer})
-            if mode == "starts":
+            if mode == "pages":
+                probe.detail = prove_pages(connection, time.monotonic() + PAGES_PROBE_SECONDS, probe,
+                                           shot_fetcher(open_tls, host, port), tile.get("pages"))
+            elif mode == "starts":
                 probe.detail = prove_starts(connection, deadline, probe)
             elif mode == "minecraft":
                 probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)

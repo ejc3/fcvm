@@ -1,187 +1,230 @@
 # fleet/renderer
 
-The program in every GPU VM of the fleet wall: it path-traces its rectangle of
-one shared procedural planet with CUDA, encodes it with NVENC and streams it
-over WebSocket. The interface (`POST /scene`, `GET /frames`, `GET /still`,
-`GET /health`) is
-in [`../PROTOCOL.md`](../PROTOCOL.md); the design is in
-[`../../docs/fleet/ARCHITECTURE.md`](../../docs/fleet/ARCHITECTURE.md).
+The program in every GPU VM of the fleet wall, and on the wall's EC2 tiles: it path-traces
+its rectangle of one shared procedural planet with CUDA, encodes it with NVENC and streams it
+over WebSocket. Tiles drawn by different renderers stitch without seams, because every pixel is
+a function of the scene, `t` and its whole-image coordinates. The interface is in
+[`../PROTOCOL.md`](../PROTOCOL.md), "Renderer": `POST /scene`, `POST /budget`, `GET /frames`
+(the WebSocket stream), `GET /still`, `GET /health` and the debug route `GET /raw`
+(`src/server.cpp`). The design is in
+[`../../docs/fleet/ARCHITECTURE.md`](../../docs/fleet/ARCHITECTURE.md), "Renderer (the
+workload)". The phone streamer (`fleet/phone/streamer`) and the Windows bridge
+(`fleet/windows/bridge`) build on this directory's server code.
 
 ## The scene
 
-A planet seen from a few hundred metres to 100 km up, every pixel a pure
-function of `t`, the scene and its whole-image coordinates. The built-in
-scene is at golden hour (sun about 7 degrees up):
+A planet seen from a few hundred metres to 100 km up, every pixel a pure function of `t`, the
+scene and its whole-image coordinates. The built-in scene is at golden hour (sun about 7
+degrees up):
 
-- **Terrain**, ray marched: continents and seas, mountain massifs of eroded
-  fbm (octaves damped by the accumulated slope) with domain-warped ridges,
-  more octaves for shading normals as the pixel footprint shrinks. The
-  large-scale fields (land, massif, warp) are baked once at start into a
-  filtered 2048 x 2048 texture over +-512 km, which halves the cost of a march
-  step; outside it they are computed directly. Shading reads the same fields
-  through a quadratic B-spline, because the hardware's bilinear filter is not
-  smooth enough for normals. Bare rock gets ridged detail normals (gullies a
-  few tens of metres across), faded out where a pixel is larger than them.
-- **Materials** by height, slope and noise: two rock colours in strata, scree
-  below cliffs, meadow, heath and dry grass, mottled forest canopy, beach, and
-  snow on flatter high ground, with albedo detail down to tens of metres;
-  Lambert plus GGX.
-- **Water**: the sea at altitude 0 and lakes in mountain basins (the basin
-  floor carved a few tens of metres down, the lake's surface a few metres
-  below the floor's level). Animated wave normals with gusts (patches a few
-  hundred metres across of rough and of mirror-calm water), ripples below the
-  pixel turned into a blurred reflection, Fresnel reflection of terrain, sky
-  and clouds, sun glitter, depth-tinted bed, and a shore line that widens with
-  distance so it stays a pixel or so wide.
-- **Atmosphere**: Rayleigh, Mie and ozone single scattering over a precomputed
-  transmittance table, a cheap multiple-scattering term, aerial perspective on
-  everything (a denser haze than before, so distant ranges fade into it), the
-  sun's disc with limb darkening, stars at night. From above 60 km the march
-  starts where the view ray enters the atmosphere, so the planet's limb and
-  its blue rim are drawn against black space.
-- **The orbital ring**: a band 120 km wide, 420 km up, around an axis through
-  the planet's centre. Across it: two rails, lattice lanes at the edges, two
-  open gaps crossed by trusses every half degree, dark solar lanes and plated
-  lanes; along it, plates with seams and lights. It is lit by the sun and by
-  the planet's day side, dark in the planet's shadow, hides the sun and stars
-  where it is opaque, and shades the ground where it crosses the sun.
-- **Clouds**: a cumulus layer (2.7 to 5.6 km) ray marched through a tileable
-  Perlin-Worley volume (128^3, generated at start), its lookup warped by a
-  ground-fixed noise and its second octave rotated, so the 14 km tile does not
-  repeat visibly from high up: two octaves for the body,
-  two finer ones eroding the edges (billows on top, wisps below), flat bases,
-  denser cores rising higher, and a soft fringe where the eroded edge thins
-  out. The march takes coarse steps through empty air and steps of 2% of the
-  distance (120 to 800 m) inside clouds, from a jittered start, and never
-  over what it already walked in small steps; lit by a
-  four-step light march toward the sun with four scattering orders, each a
-  dual-lobe Henyey-Greenstein phase (a strong forward lobe for the silver
-  lining, a weak back lobe), the later orders reaching deeper so the inside of
-  a cloud keeps a gradient; a powder term on rims facing the sun; sky light
-  through the cloud above each point (two samples straight up), which darkens
-  the underside of every lump against its top. They drift with the wind and
-  cast shadows on the ground.
-- **Weather** (the scene's `weather` keys, PROTOCOL.md "Weather"): cloud
-  cover, towering cumulus (the cells of strongest coverage grow to 9.6 km),
-  crepuscular rays (haze below the cloud base lit by the sun only through the
-  gaps, 12 jittered steps over the first 40 km) and the snow line, eased
-  between keys.
-- **Light transport**: per sample a soft sun shadow (a random point of the
-  sun's disc), cloud shadow (from the first 8 km of the sun ray's crossing of
-  the cloud layer, letting 14% through as diffuse light), and one bounce of
-  sky or ground light; viewers' lights add point lighting.
-- **The clock and the newest word**: Inter from a signed distance atlas.
-  The clock (Pacific time, PDT or PST) is warm white type in the upper left,
-  never occluded, over a soft shade that holds bright cloud behind it down.
-  The word is drawn in its own `text_style`: lockup type above the clock,
-  smoke puffs written across the sky, or solid letters standing on a ridge
-  that cast shadows on the terrain. Viewers' lights are glowing spheres. All
-  drawn exactly (no sampling) every frame; the landmark's shadows are in the
-  path-traced samples.
-- The sun's glare: three exponential lobes around the sun's direction, scaled
-  by how much of the sun the camera sees (a terrain and cloud shadow ray from
-  the camera, one per frame).
-- A lift of the deepest shadows (up to 1.5x below about 4% of the exposed
-  range), then ACES tone mapping (the fitted RRT and ODT), a warm-highlight, cool-shadow
-  split tone, a vignette over the whole image, sRGB, a dither seeded by the
-  whole-image pixel.
+- **Terrain**, ray marched: continents and seas, mountain massifs of eroded fbm (octaves
+  damped by the accumulated slope) with domain-warped ridges, more octaves for shading normals
+  as the pixel footprint shrinks. The large-scale fields (land, massif, warp) are baked once at
+  start into a filtered 2048 x 2048 texture over +-512 km (`MACRO_N`, `MACRO_KM`,
+  `src/world.h`), which halves the cost of a march step; outside it they are computed directly.
+  Shading reads the same fields through a quadratic B-spline, because the hardware's bilinear
+  filter is not smooth enough for normals. Bare rock gets ridged detail normals (gullies a few
+  tens of metres across), faded out where a pixel is larger than them.
+- **Materials** by height, slope and noise: two rock colours in strata, scree below cliffs,
+  meadow, heath and dry grass, mottled forest canopy, beach, and snow on flatter high ground,
+  with albedo detail down to tens of metres; Lambert plus GGX.
+- **Water**: the sea at altitude 0 and lakes in mountain basins (the basin floor carved a few
+  tens of metres down, the lake's surface a few metres below the floor's level). Animated wave
+  normals with gusts (patches a few hundred metres across of rough and of mirror-calm water),
+  ripples below the pixel turned into a blurred reflection, Fresnel reflection of terrain, sky
+  and clouds, sun glitter, depth-tinted bed, and a shore line that widens with distance so it
+  stays a pixel or so wide.
+- **Atmosphere**: Rayleigh, Mie and ozone single scattering over a precomputed transmittance
+  table, a cheap multiple-scattering term, aerial perspective on everything, the sun's disc
+  with limb darkening, stars at night. From above 60 km the march starts where the view ray
+  enters the atmosphere, so the planet's limb and its blue rim are drawn against black space.
+- **The orbital ring**: a band 120 km wide, 420 km up (`RING_W`, `RING_R`, `src/render.cu`),
+  around an axis through the planet's centre. Across it: two rails, lattice lanes at the
+  edges, two open gaps crossed by trusses every half degree, dark solar lanes and plated
+  lanes; along it, plates with seams and lights. It is lit by the sun and by the planet's day
+  side, dark in the planet's shadow, hides the sun and stars where it is opaque, and shades the
+  ground where it crosses the sun.
+- **Clouds**: a cumulus layer (2.7 to 5.6 km, `src/clouds.h`) ray marched through a tileable
+  Perlin-Worley volume (128^3, generated at start), its lookup warped by a ground-fixed noise
+  and its second octave rotated, so the 14 km tile (`CLOUD_TILE_KM`, `src/params.h`) does not
+  repeat visibly from high up: two octaves for the body, two finer ones eroding the edges
+  (billows on top, wisps below), flat bases, denser cores rising higher, and a soft fringe
+  where the eroded edge thins out. The march takes coarse steps through empty air and steps of
+  2% of the distance (120 to 800 m) inside clouds, from a jittered start, and never over what
+  it already walked in small steps; lit by a four-step light march toward the sun with four
+  scattering orders, each a dual-lobe Henyey-Greenstein phase (a strong forward lobe for the
+  silver lining, a weak back lobe), the later orders reaching deeper so the inside of a cloud
+  keeps a gradient; a powder term on rims facing the sun; sky light through the cloud above
+  each point (two samples straight up), which darkens the underside of every lump against its
+  top. They drift with the wind and cast shadows on the ground.
+- **Weather** (the scene's `weather` keys, PROTOCOL.md "Weather"): cloud cover, towering
+  cumulus (the cells of strongest coverage grow to 9.6 km), crepuscular rays (haze below the
+  cloud base lit by the sun only through the gaps, 12 jittered steps over the first 40 km) and
+  the snow line, eased between keys.
+- **Light transport**: per sample a soft sun shadow (a random point of the sun's disc), cloud
+  shadow (from the first 8 km of the sun ray's crossing of the cloud layer, letting 14% through
+  as diffuse light), and one bounce of sky or ground light; viewers' lights add point
+  lighting.
+- **The clock and the newest word**: Inter from a signed distance atlas (`src/font_sdf.h`,
+  generated by `tools/make_font_sdf.py`; licence in `fonts/OFL.txt`). The clock (Pacific time,
+  PDT or PST) is warm white type in the upper left, never occluded, over a soft shade that
+  holds bright cloud behind it down. The word is drawn in its own `text_style`: lockup type
+  above the clock, smoke puffs written across the sky, or solid letters standing on a ridge
+  that cast shadows on the terrain. Viewers' lights are glowing spheres. All drawn exactly (no
+  sampling) every frame; the landmark's shadows are in the path-traced samples.
+- **The sun's glare**: three exponential lobes around the sun's direction, scaled by how much
+  of the sun the camera sees (a terrain and cloud shadow ray from the camera, one per frame).
+- **Tone**: a lift of the deepest shadows (up to 1.5x below about 4% of the exposed range),
+  then ACES tone mapping (the fitted RRT and ODT), a warm-highlight, cool-shadow split tone, a
+  vignette over the whole image, sRGB, and a dither seeded by the whole-image pixel.
 
-Convergence: exact accumulation while the camera holds; while it moves, each
-frame averages itself with its last 7 frames reprojected through a guard band
-the renderer draws around its rect (over the sky, clamped to the frame's own
-colors around each pixel, so a near cloud leaves no trail), and pixels with
-few samples are denoised by an edge-aware a-trous filter over the radiance
-divided by an albedo guide, guided by the first hit's distance and normal,
-over pixels drawn under the same rules, so moving frames also match across
-tile edges. Views that would get under half a sample
-per pixel (720p and 1080p at the default budget) draw a checkerboard, half or
-a quarter of the pixels per frame, and fill the rest along the edge through
-each gap. A cloud covering most of a pixel is reprojected at its own distance,
-so near clouds keep their shape while the camera moves fast. Each stream encodes its tile plus 16
-pixels of overlap and the client crops them, so a tile edge is never the edge
-of an encoded picture. The rules are in PROTOCOL.md, "Sampling, accumulation
-and determinism", and "crop".
+Convergence: exact accumulation while the camera holds; while it moves, each frame averages
+itself with its last 7 frames reprojected through a guard band the renderer draws around its
+rect (over the sky, clamped to the frame's own colours around each pixel, so a near cloud
+leaves no trail), and pixels with few samples are denoised by an edge-aware a-trous filter
+over the radiance divided by an albedo guide, guided by the first hit's distance and normal,
+over pixels drawn under the same rules, so moving frames also match across tile edges. Views
+that would get under half a sample per pixel (720p and 1080p at the default budget) draw a
+checkerboard, half or a quarter of the pixels per frame, and fill the rest along the edge
+through each gap. A cloud covering most of a pixel is reprojected at its own distance, so near
+clouds keep their shape while the camera moves fast. Each stream encodes its tile plus 16
+pixels of overlap (`MARGIN`) and the client crops them, so a tile edge is never the edge of an
+encoded picture. The rules are in PROTOCOL.md, "Sampling, accumulation and determinism", and
+"crop".
+
+How much each frame draws is set by its budget in pixel-samples (`BUDGET`, then `POST
+/budget`): the coordinator raises or lowers one budget for the whole grid from the tiles'
+reported fits, so the slowest tile still fits its slot (PROTOCOL.md, "Grid budget";
+`tools/budgetctl.py` is the reference controller). A renderer draws one frame per slot at
+the tallest height its streams ask whose frame fits the slot, and scales it to the other
+heights (`HeightGuard`, `src/budget.h`).
 
 ## Layout
 
 ```
-src/render.cu      kernels: tables, path tracer, accumulation, tone map, NV12
+src/main.cpp       commands and the serve process's environment
+src/render.cu      kernels: tables, path tracer, accumulation, denoiser, tone map, NV12
 src/clouds.h       the clouds' shape and the march through them, shared by GPU and host tests
 src/world.h        terrain and noise, shared by GPU and host (host keeps the eye above ground)
+src/params.h       the scene's per-frame constants and tuning
+src/checker.h      which pixels a checkerboard frame draws
+src/budget.h       the budget's fit, the cost model and the height guard
 src/scene.cpp      scene JSON, camera splines and holds, tile geometry, per-frame parameters
 src/pipeline.cpp   frame clock, subscribers, per-height encoders, sample budget, /health
 src/subscriber.cpp a subscriber's queue: header and keyframe rules, a slow reader dropped to the next keyframe
-src/server.cpp     HTTP/1.1 and WebSocket
+src/server.cpp     HTTP/1.1 and WebSocket routes
+src/access.cpp     the scene token, stream and connection limits
+src/admit.cpp      stream admission tokens (`admit_keys`)
+src/tls.cpp        HTTPS and WSS from a certificate file, reloaded when it changes
 src/threads.h      starting a connection's threads when the system has none to give
 src/nvenc.cpp      NVENC (libnvidia-encode loaded at run time; header from nv-codec-headers, MIT)
 src/h264.cpp       an SPS's reordering and codec string, quality names (no encoder)
+src/jpeg.cpp       the JPEG for GET /still
 src/gpustats.cpp   NVML (libnvidia-ml loaded at run time)
-tests/test_host.cpp  scene parsing, splines and holds, tile geometry, wire formats (no GPU)
+tests/test_host.cpp  scene parsing, splines and holds, tile geometry, wire formats, TLS (no GPU)
 tests/test_gpu.cpp   the seam test, and a moving frame's error against a held reference (GPU)
-tools/             Python clients: smoke, measure, relaunch, mosaic, rawmosaic, seam_metric
+tools/             Python clients and measurement scripts ("Build and run"), viewerload.cpp, scene JSON
+shots/             the images the "Measurement log" cites
 ```
 
 ## Build and run
 
-The image builds everything in `nvidia/cuda:12.8.1-devel-ubuntu24.04` and
-ships the two binaries on `ubuntu:24.04` with no NVIDIA libraries (CDI injects
-the driver's). x86_64, `sm_75` (T4) SASS only.
+The image builds everything in `nvidia/cuda:12.8.1-devel-ubuntu24.04` and ships the two
+binaries (`fleet-renderer`, `fleet-renderer-test`) on `ubuntu:24.04` with no NVIDIA libraries
+(CDI injects the driver's). It is built and run on x86_64 hosts (g4dn, `fleet-lambda-image.yml`); the build itself pins only the GPU target, `sm_75` (T4) SASS (`GENCODE`
+in the `Makefile`).
+The build runs the host tests, which read `fleet/core/tests/autopilot_lap.json` and
+`fleet/web/core/layout.ts`, so `make image` passes those directories as build contexts.
 
 ```bash
 make -C fleet/renderer image TAG=dev            # podman build --squash-all -> localhost/fcvm-renderer:dev
 fcvm podman run --name r1 --kernel-profile gpu --gpu <sbdf> --publish 8080:8080 localhost/fcvm-renderer:dev
 fcvm podman run --name t1 --kernel-profile gpu --gpu <sbdf> localhost/fcvm-renderer:dev test   # seam test
-make -C fleet/renderer test-host                # host tests, needs only g++ and the NVENC header (NVCH=)
+make -C fleet/renderer test-host                # host tests and viewerload's self-test: g++, OpenSSL, the NVENC header (NVCH=)
 ```
 
-`--squash-all` and the `chown` in the Containerfile are there because rootless
-fcvm exports an image's layers as the invoking user, which cannot read a
-directory private to another container user (`/home/ubuntu`,
-`/var/cache/apt/archives/partial`); fcvm fails with
+`--squash-all` and the `chown` in the Containerfile are there because rootless fcvm exports
+an image's layers as the invoking user, which cannot read a directory private to another
+container user (`/home/ubuntu`, `/var/cache/apt/archives/partial`); fcvm fails with
 `mkfs.ext4 -d failed: ... Permission denied`.
 
-Other commands of the binary: `still OUT.ppm [--t T] [--h H] [--scene FILE]
-[--spp N] [--frames N]` renders one frame (or a hold of N frames) to a file;
-`bench` times render and encode per height. `quality OUTDIR --t T [--scene
-FILE] [--h H] [--cols C --rows R]` draws a moving frame of a C x R grid, each
-tile in a fresh renderer with its history, against the same pose held to 1024
-samples, and prints each tile's samples per pixel, render ms and RMSE
-(`BUDGET`, `MARGIN` as for `serve`); it writes the stitched frame and
-reference as PPM. With `--encode SH` every moving frame also goes through the
-stream path at height SH, as `serve` sends it (the tile plus its overlap, scaled
-from the drawn frame), into `tile<I>-lo.h264`, `-std` and `-hi`, and the log
-gives each stream's crop and the bit rate it used over the second half of the
-frames; `tile<I>-samples.pgm` holds the samples each pixel resolved, history
-included (capped at 255).
+`fleet-renderer` with no argument, or `serve`, runs the server. Its environment
+(`src/main.cpp`, `src/access.cpp`, `src/nvenc.cpp`):
 
-Tools (Python 3 standard library, plus Pillow and the `ffmpeg` CLI for
-decoding):
+| variable | default | |
+|---|---|---|
+| `PORT` | 8080 | plain HTTP and WebSocket |
+| `TLS_CERT_FILE`, `TLS_PORT` | unset, 443 | HTTPS and WSS from this certificate file, reloaded when it changes |
+| `SCENE_TOKEN_FILE` | unset | the scene token; with it or `TLS_CERT_FILE` set, the renderer runs in fleet mode (the limits after the tools list) |
+| `BUDGET` | 250000 | pixel-samples per frame until a `POST /budget` |
+| `FPS` | 30 | frame slots per second |
+| `MARGIN` | 16 | overlap pixels each stream carries around its tile |
+| `ADAPT`, `ACCUMULATE`, `FIT_SCALE` | 1, 1, 1.0 | test switches: a whole-image renderer adapting its own budget, sample accumulation, a factor on the reported fit |
+| `ENC_BPP` | 0.8 | bits per pixel of a `std` stream (`lo` is 0.25, `hi` 4; `src/nvenc.cpp`) |
+
+Other commands: `still OUT.ppm [--t T] [--h H] [--scene FILE] [--spp N] [--frames N] [--seq
+N]` renders one frame (or a hold of N frames, or a sequence) to a file; `bench [--h H ...]`
+times render and encode per height; `startup [H]` times process start to the first encoded
+frame; `test` runs the seam test (`fleet-renderer-test`); `sleep` holds the container open
+without touching the GPU. `quality OUTDIR --t T [--scene FILE] [--h H] [--cols C --rows R]`
+draws a moving frame of a C x R grid, each tile in a fresh renderer with its history, against
+the same pose held to 1024 samples, and prints each tile's samples per pixel, render ms and
+RMSE (`BUDGET`, `MARGIN` as for `serve`); it writes the stitched frame and reference as PPM.
+With `--encode SH` every moving frame also goes through the stream path at height SH, as
+`serve` sends it (the tile plus its overlap, scaled from the drawn frame), into
+`tile<I>-lo.h264`, `-std` and `-hi`, and the log gives each stream's crop and the bit rate it
+used over the second half of the frames; `tile<I>-samples.pgm` holds the samples each pixel
+resolved, history included (capped at 255).
+
+Tools (Python 3 standard library, plus Pillow and the `ffmpeg` CLI for decoding; each file's
+docstring has its arguments):
 
 ```bash
-python3 tools/smoke.py HOST 8080                     # health, 60 frames, decode, GET /still
+python3 tools/smoke.py HOST 8080                     # health, 60 frames at h=240 decoded, GET /still, h=9 refused
 curl -o poster.jpg 'http://HOST:8080/still?h=540'    # this rectangle's next frame as JPEG
 TLS=1 python3 tools/smoke.py HOST 443               # the same over HTTPS/WSS (TLS_CA=... to verify)
-python3 tools/tlscost.py HOST 8080 443 8 540 hi 10   # CPU and delay per stream, plain vs TLS
 Q=lo python3 tools/mosaic.py ...                     # any tool: Q=hi|std|lo picks the stream quality
 python3 tools/measure.py HOST 8080 8 136 240 1080    # fps per height, moving camera
+python3 tools/tlscost.py HOST 8080 443 8 540 hi 10   # CPU and delay per stream, plain vs TLS
 python3 tools/relaunch.py FCVM r1 <sbdf> TAG 5       # stop/start the VM, time to first frame
 python3 tools/mosaic.py out 4 2 540 25 tools/scene-hold.json HOST1:8080 ... HOST8:8080
 python3 tools/rawmosaic.py out 4 2 540 tools/scene-move.json HOST1:8080 ...   # unencoded tiles of one frame (GET /raw)
 python3 tools/seam_metric.py out.png 4 2              # seam ratio at every tile boundary
+python3 tools/budgetctl.py HOST1:8080 ...             # the grid budget controller
 ```
 
-`tools/viewerload.cpp` (C++ and OpenSSL, built with the `g++` line in
-"Viewers per renderer") opens many frame streams as the page does and reports
+`tools/retile.py`, `streamstart.py`, `rejoin.py` and `pathrun.py` drive four or eight renderers
+through a re-tile, fresh streams, a renderer rejoining and the directed camera (the round 10
+records in the "Measurement log"). `tools/viewerload.cpp` (C++ and OpenSSL;
+`make -C fleet/renderer build/viewerload`) opens many frame streams as the page does and reports
 each stream's frame rate, frame delay, and frames dropped for a slow reader.
 
-A fleet renderer (`SCENE_TOKEN_FILE` or `TLS_CERT_FILE` set) limits these tools
-(PROTOCOL.md, "Access" and "Stream limits"): `GET /still` and `GET /raw` need
-`Authorization: Bearer <scene token>`, a stream asks for at most `h=1080`, `q=hi`
-needs an aggregator's token once the scene brought `admit_keys`, and at most 512
-streams run at once (one per viewer a token names). The EC2 tile's nginx passes
-only `/frames`, `/health`, `/scene` and `/budget` (`fleet/ami/tile/nginx-renderer.conf`).
-A local renderer has none of these limits. Connections that have not reached a stream
-are bounded on every server, local or not (next section).
+A fleet renderer (`SCENE_TOKEN_FILE` or `TLS_CERT_FILE` set) limits these tools (PROTOCOL.md,
+"Access" and "Stream limits"): `POST /scene`, `POST /budget`, `GET /still` and `GET /raw` need
+`Authorization: Bearer <scene token>` (the tools send `SCENE_TOKEN` from their environment), a
+stream asks for at most `h=1080`, `q=hi` needs an aggregator's token once the scene brought
+`admit_keys`, and at most 512 streams run at once (`MAX_FLEET_STREAMS`, `src/access.h`). The EC2
+tile's nginx passes only `/frames`, `/health`, `/scene` and `/budget`
+(`fleet/ami/tile/nginx-renderer.conf`). A local renderer has none of these limits. Connections
+that have not reached a stream are bounded on every server, local or not ("Connections that
+reach no stream").
+
+**Tests.** CI's `fleet-renderer` job (`.github/workflows/ci.yml`) runs
+`make -C fleet/renderer test-host`. `scripts/ci-pr-scope.sh` decides when: on a change under
+`fleet/` other than `fleet/web` (where only `core/layout.ts` and `scripts/` reach this job), and
+on a change to a file the job's tests read, among them the workspace's sources (`src/`, the
+other crates, `Cargo.toml`), `rootfs-config.toml`, the `Makefile` and every workflow. The GPU
+seam test needs a T4 and runs by hand in a VM (the `test` command under "Build and run"), for
+example on a box from `fleet/tools/gpubox.sh` (`fleet/ami/README.md`).
+
+**How it ships.** `.github/workflows/fleet-lambda-image.yml` builds the Lambda tile's image from
+this directory on a push to main that touches `fleet/renderer/**` (or its other inputs) and
+pushes it to staging's lane repository; `fleet-coordinator-deploy.yml` releases it to staging
+when the repository variable `FLEET_LAMBDA_LANE` is on. The fleet host image builds
+`localhost/fcvm-renderer:fleet` and warms a snapshot of it (`fleet/ami/host/build.sh`), and the
+EC2 tile image runs that image as `fcvm-fleet-renderer.service` behind nginx
+(`fleet/ami/tile/`). The image pipeline that builds and releases those images is in
+`fleet/ami/README.md`.
 
 ## Connections that reach no stream (2026-11-19)
 
@@ -230,17 +273,24 @@ in `fleet/web/core/net.ts`), so one 10 s deadline lets a link that slow connect 
 its second try. A shorter one would change little against an attacker, who is
 bounded by the caps, and would cut more lossy viewers.
 
-## The trace's code size (round 21, 2026-11-05)
+## Measurement log
+
+Dated records of what was measured and changed, newest first. In each, "main" is the tree
+before that round's change and "this round" or "here" the tree with it; figures are from the
+hardware and the command the record names. Code cites some of these sections by name ("GPU
+clocks", "Viewers per renderer", "Grid-wide budget"), so keep their headings.
+
+### The trace's code size (round 21, 2026-11-05)
 
 Round 20 left the heavy terrain tiles 1.53 (432 lines) and 1.68 (540 lines) times short of one
-sample on every pixel at the owner's view. Nsight Compute on the trace kernel (`k_moving`) of
-the heaviest 432-line tile of a staging pose: 0.96 instructions issued per cycle per SM, 14.3
-cycles between a warp's issues, 10.0 of them waiting for the instruction itself
-(`no_instruction`). Every device function was inlined into every caller, so the kernel was
-42,336 SASS instructions, and warps at different points of the march, shading, water and
-clouds kept missing the instruction cache. With the changes below the source view puts 46% of
-the executed instructions in `noised` and 18% more in the octave loop of `terrain_from`: the
-terrain field is the work that is left.
+sample on every pixel at the reference view (the staging wall in direct mode at 3456 x 1944,
+round 20). Nsight Compute on the trace kernel (`k_moving`) of the heaviest 432-line tile of a
+staging pose: 0.96 instructions issued per cycle per SM, 14.3 cycles between a warp's issues,
+10.0 of them waiting for the instruction itself (`no_instruction`). Every device function was
+inlined into every caller, so the kernel was 42,336 SASS instructions, and warps at different
+points of the march, shading, water and clouds kept missing the instruction cache. With the
+changes below the source view puts 46% of the executed instructions in `noised` and 18% more in
+the octave loop of `terrain_from`: the terrain field is the work that is left.
 
 - **Out of line.** The terrain field (`terrain_h`, `terrain_hw`, `macro_smooth`), the marches
   (`march_terrain`, `terrain_shadow`, `march_clouds`), the cloud density and shadow, scatter,
@@ -307,7 +357,7 @@ each octave's texel two octaves ahead (2 to 7% slower), a half-precision noise t
 1.2% of converged pixels moved by more than 8 levels), `k_moving` at 96 or 80 registers
 (within 1%), and the water's glitter shadow only where the glitter shows (no change).
 
-## The grid budget at the owner's view (round 20, 2026-11-04)
+### The grid budget at the reference view (round 20, 2026-11-04)
 
 With rounds 18 and 19 deployed, the staging wall in direct mode at 3456 x 1944 held at a
 budget of 250,000 (`/health`, 16:55 to 16:58 UTC): the 432- and 540-line tiles drew a
@@ -346,7 +396,7 @@ Every tile at one sample a pixel at this view needs the trace of a heavy terrain
 1.7 times faster: these tiles traced at 38 to 46 ns a sample in the frames read, and their fits
 (the 95th percentile over 180 s) imply about 60.
 
-## The checkerboard (round 19, 2026-11-04)
+### The checkerboard (round 19, 2026-11-04)
 
 With the GPU clocks and the height guard of round 18 deployed, the staging wall at dusk
 (terrain under most tiles) sat at the lowest budget rung, 74,325 pixel-samples: every tile
@@ -373,10 +423,10 @@ A heavy staging pose served at 30 fps on one 432 stream: at budget 74,325 (strid
 19.7 to 20.8 ms on main and 8.4 to 9.4 ms here, `budget_fit_now` 158,888 against 389,511; at
 176,777 (stride 2) 22.7 to 24.2 ms against 14.2 to 15.7 ms.
 
-## GPU clocks (round 18, 2026-11-03)
+### GPU clocks (round 18, 2026-11-03)
 
-The owner, on the staging wall at full screen: "The rendering is still too dirty
-on the non phone version." What the page was showing (Chrome on the owner's Mac,
+A viewer, on the staging wall at full screen: "The rendering is still too dirty
+on the non phone version." What the page was showing (Chrome on a Mac,
 3456 x 1944 device pixels, direct streams, 14 tiles): every renderer drew at the
 grid budget of 176,777 pixel-samples, so the tiles drawn at 432 and 360 drew a
 stride-2 checkerboard (half the pixels a frame), 8 of 14 tiles drew at 180 for a
@@ -418,7 +468,7 @@ The grid controller then raises the budget toward its target of 70% of a slot
 for the slowest tile, so the slowest tile's render time, which is the wall's,
 moves from what the slow clock made it toward that target (23.3 ms), at most.
 
-## The height a tile draws, at the grid budget (round 18, 2026-11-03)
+### The height a tile draws, at the grid budget (round 18, 2026-11-03)
 
 On the same staging wall, 8 of 14 tiles drew at 180 (`drawn_h`) for a 432 or 540
 stream, and the page scaled them up 2.4 to 3 times: stair-stepped edges and
@@ -439,7 +489,7 @@ over 12 s), and so does a sky tile asked both (7.1 ms at 585 MHz). A heavy
 terrain pose whose 432 frames passed the overrun threshold still stepped down to
 180, as before.
 
-What the owner's view gains, by `quality --h 432 --cols 4 --rows 4 --encode 432`
+What the reference view gains, by `quality --h 432 --cols 4 --rows 4 --encode 432`
 (and `--h 180 --encode 432` for 180 scaled up) on three staging poses, the moving
 frame decoded at `std` against the same pose held to 1024 samples, FLIP (lower is
 closer):
@@ -451,13 +501,13 @@ closer):
 | 432, every pixel (budget 250,000) | 0.0815 | 0.0402 | 0.0462 |
 | 432, 2 samples a pixel (budget 1,000,000) | 0.0736 | 0.0372 | 0.0441 |
 
-Rendering every pixel needs the clocks of the section above; two samples a pixel
+Rendering every pixel needs the clocks of "GPU clocks"; two samples a pixel
 took 33 to 45 ms on the slowest tile and does not fit a slot.
 `shots/wall-clean-r18.jpg`: crops of the reference and the first three rows.
 
-## The word's edges (round 17, 2026-10-30)
+### The word's edges (round 17, 2026-10-30)
 
-The owner's staging screenshot showed the lockup word with a hard light outline,
+A viewer's staging screenshot showed the lockup word with a hard light outline,
 broken where a ridge cuts it. Two causes in `draw_type` and the overlay's
 occlusion (`src/render.cu`):
 
@@ -493,9 +543,9 @@ and left 69 of main's 80.
 
 `shots/text-cut-glow-r17.jpg`: before and after, unencoded.
 
-## Speckle at cloud and shading edges (round 16, 2026-10-30)
+### Speckle at cloud and shading edges (round 16, 2026-10-30)
 
-The owner's staging screenshots (a 3460 x 1946 wall of 16 tiles) showed
+A viewer's staging screenshots (a 3460 x 1946 wall of 16 tiles) showed
 single-pixel speckle along cloud edges and along shading edges on snow and
 rock, which the encoder turned into blotches, and a flat, smeared look.
 Measured which stage makes them, on one g4dn.metal from the fleet host AMI
@@ -570,9 +620,9 @@ than its frame (0.70 nearest, 0.44 bilinear, bound 0.6); the three fail on
 main's renderer. Its moving-flight check reads rmse 5.93 and grain 3.60
 (5.95 and 3.95 before).
 
-## Fluffier clouds and weather (round 15, 2026-10-27)
+### Fluffier clouds and weather (round 15, 2026-10-27)
 
-Why the clouds read flat on the staging wall (the owner's phone video, and
+Why the clouds read flat on the staging wall (a viewer's phone video, and
 the same frames at 1024 samples): every lump was a hard surface lit in flat
 patches. Density reached its full 60 per km at a third of the remapped noise,
 so a ray became opaque inside one fine step and was lit at one point; the sun's
@@ -643,7 +693,7 @@ different batches, and requires every tile to match the whole image and the
 weather to change more than a quarter of the pixels. Its moving-flight check
 reads rmse 5.95 and grain 3.95 (6.10 and 4.45 before).
 
-## Viewers per renderer (round 14, 2026-10-27)
+### Viewers per renderer (round 14, 2026-10-27)
 
 Every viewer subscribes to every tile, so the wall serves as many viewers as
 its weakest tile. Measured in isolation, not on staging:
@@ -810,7 +860,7 @@ Memory binds first: about 160 KB per connection, so the 1 GiB task, which
 serves. CPU averaged 11% of a core over the 5,008 run (the quota is 50%). Connecting 5,008 viewers at
 once took up to 29 s (every join is a new version sent to everyone).
 
-## Moving frames at the wall's size (round 13, 2026-10-26)
+### Moving frames at the wall's size (round 13, 2026-10-26)
 
 One g4dn.metal, each run in an fcvm VM on its own T4. The staging wall is a
 4 x 4 grid of 640 x 360 tiles (a 2560 x 1440 image, `h=360`); its grid
@@ -846,7 +896,7 @@ flight at 960 x 540, 1 sample per pixel, rmse 15.34 and grain 7.02 before,
 6.10 and 4.45 after (bounds 9.0 and 5.5; without the clamp rmse is 14.21,
 without the denoiser grain is 9.94).
 
-## Measured (2026-10-23, g4dn.metal from the fleet host AMI, one T4 per fcvm VM)
+### Measured (2026-10-23, g4dn.metal from the fleet host AMI, one T4 per fcvm VM)
 
 The fps table, seams and shots are from round 7 (round 10's fps runs and
 seam hashes match round 9's); the TLS numbers from round 6; the
@@ -879,7 +929,7 @@ inside clouds, and shortens the sun shadow march (32 steps), the bounce ray
 measure scene's 720p frame the trace went from 29.6 to 27.2 ms, and on the
 1080 detail tile from 95.2 to 82.8 ms (`still --seq 12`, per-kernel events).
 
-### Grid-wide budget (round 8)
+#### Grid-wide budget (round 8)
 
 Eight VMs, one T4 each; `tools/budgetctl.py` (period 1 s) driving all eight;
 the shots' JSON records `/health` read while streaming.

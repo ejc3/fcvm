@@ -13,7 +13,7 @@ restore.
 
 Axes:
 
-- **Egress path** — all six distinct paths a clone can use to reach the outside
+- **Egress path**: all six distinct paths a clone can use to reach the outside
   world (`rootless-proxy`, `rootless-pasta`, `rootless-proxy6`,
   `rootless-pasta6`, `bridged`, `routed`), against a host-served fixture site,
   plus an in-guest control arm that renders the same bytes with no external
@@ -26,10 +26,10 @@ Axes:
   (`uffd-huge-minor`); there is no file-backed hugepage cell, because
   Firecracker rejects the File backend for hugepage snapshots. The 2026-08-08
   run predates prefetch (commit 2bf96f41, 2026-08-10).
-- **Baselines** — host-native podman cold and warm-pool renders (the physics
-  floor), and fcvm cold boot (no snapshot).
+- **Baselines**: host-native podman cold and warm-pool renders (the floor),
+  and fcvm cold boot (no snapshot).
 
-Outputs per request: `artifact` latency (t(RENDER_OK) − t0, i.e. when a reply
+Outputs per request: `artifact` latency (t(RENDER_OK) - t0, when a reply
 could have been sent) and `total` (including destroy), decomposed into
 restore / exec / egress-ready / in-guest Navigation Timing / screenshot stages.
 Fan-out phases add burst latency and marginal memory per concurrent request.
@@ -39,7 +39,7 @@ Fan-out phases add burst latency and marginal memory per concurrent request.
 | file | role |
 |---|---|
 | `../../Containerfile.chromium-bench` | the golden image: Debian chromium + python3 driver/pageserver, warm-point `/ready` health endpoint, and the `ENV VK_ICD_FILENAMES` pre-seed (see below) |
-| `entry.sh` | container entry: pageserver → warm Chromium via CDP → touch ready-file → hold. Carries the full write-up of the ANGLE setenv/getenv crash workaround |
+| `entry.sh` | container entry: pageserver, then warm Chromium via CDP, touch the ready-file and hold. Carries the full write-up of the ANGLE setenv/getenv crash workaround |
 | `pageserver.py` | in-guest fixture server (`Cache-Control: no-store`, `/ready` gate for `--health-check` golden snapshots) |
 | `render.py` | per-request CDP driver (stdlib-only WebSocket client); prints one machine-parsable `RENDER_OK` line with per-phase timings |
 | `bench.sh` | host-side harness: golden snapshots, egress matrix, fan-out, baselines (see phases below) |
@@ -47,32 +47,39 @@ Fan-out phases add burst latency and marginal memory per concurrent request.
 | `cdpdrive.py` | host-side CDP driver for reqbench (stdlib WebSocket); nothing of ours is resident in the guest |
 | `reqbench.py` / `reqanalyze.py` / `reqstages.py` | per-request record schema, analysis, and stage decomposition for reqbench runs |
 | `reqscale.py` / `reqscale_analyze.py` / `faulttrace.bt` | concurrency scaling arms over the request path; `faulttrace.bt` is reqscale's optional bpftrace probe of `handle_mm_fault` count and latency in the Firecracker process |
+| `wddrive.py` / `entry-webkit.sh` | the WebKit engine's twin of the CDP drivers (W3C WebDriver on port 9515) and its container entry; `ENGINE=webkit` on reqbench, and the `bench-webkit-request-*` make targets |
+| `hostcdp.sh` | host-container direct-CDP baseline, no VM: same image, same `cdpdrive.py` (`make bench-chromium-hostcdp`) |
+| `corpus_capture.py` / `corpus_serve.py` / `corpus-live/` | the 14-URL corpus: a capture of every response body a live render fetched, and the replay server (DNS, HTTP, HTTPS) the guest renders it from |
+| `corpus_campaign.sh` / `corpus_extra.sh` / `campaign_summary.py` | the corpus campaign (`make bench-chromium-corpus`), its memory, `hostcdp` and Kitesurf phases (`make bench-chromium-corpus-extra PHASES=...`), and the campaign index |
+| `restore_ack.py` | reads fcvm's restore acknowledgement (ACK time, fc-agent's restore phases) out of a run's clone logs |
+| `analyze.py` / `charts.py` | statistics and SVG charts for a `bench.sh` run (`corrected.json`, `charts/*.svg`) |
 | `faultbench.py` / `faultanalyze.py` | guest page faults per render request for each memory backend: fault counts (userfaultfd events, the Firecracker process's minor faults, resident guest pages), faulted-page locality and overlap between clones, and the median UFFDIO ioctl time and memory-server CPU per fault, neither of which is the whole cost of a fault |
 | `hostserver.py` | host-side "simulated external site": dual-stack bind, optional self-signed TLS, same `pages/` bytes as the image |
-| `report.py` | `sample` (host memory + per-clone PSS one-liner) and `finalize` (requests/samples → `raw.json` + `report.md`) |
+| `report.py` | `sample` (host memory + per-clone PSS one-liner) and `finalize` (requests and samples to `raw.json` + `report.md`) |
 | `gen_images.py` | regenerates the deterministic PNG fixtures in `pages/` (stdlib only) |
-| `pages/` | fixture site: `minimal` / `medium` / `heavy` / `warmup` HTML + CSS + JS + 4 PNGs, byte-identical whether served in-guest or from the host |
+| `pages/` | fixture site: `minimal` / `medium` / `heavy` / `warmup` HTML + CSS + JS + five PNGs (`imgw.png` only for `warmup`), byte-identical whether served in-guest or from the host |
 | `kitesurf.sh` / `kitesurf_measure.py` | the Kitesurf arm (corpus_extra.sh `PHASES=kitesurf`): engine under `wrangler dev`, measured loop, summary; see "The Kitesurf arm" below |
 | `kitesurf_build.sh` / `kitesurf_pins.sh` / `kitesurf_seal.py` | pinned Kitesurf build outside the checkout and its seal |
 | `render_check.py` | untimed per-page correctness pass over any CDP engine: PNG screenshot, HTML, blank detection |
+| `browserrun.py` / `live_campaign.sh` | Cloudflare's hosted Browser Run as measured arms, and the live-site campaign; see "The hosted arms" |
+| `renders_*.py` / `renders_bench.sh` | the fleet's pages-mode host module (`fcvm fleet renders-bench`) run as a systemd unit, with its teardown and agent checks (`make fleet-renders-bench`, `test-fleet-renders-teardown`, `test-fleet-renders-agent`) |
+| `report/` | the published report page and its source-of-record notes (`report/README.md`) |
+| `AGENTS.md` / `REVIEW.md` | how to run and change the harness without repeating past mistakes; the ledger of which results hold |
 | `upstream/` | ready-to-file upstream report + patch for the ANGLE `setenv(VK_ICD_FILENAMES)` vs `getenv()` startup SIGSEGV (see `upstream/ANGLE-setenv-race.md`) |
 
 ## Build the golden image
 
 ```bash
-# repo root context (.dockerignore excludes target/)
-# --format docker is LOAD-BEARING: podman's default OCI format drops the image's
-# HEALTHCHECK with only a warning, and fcvm treats a MISSING healthcheck as a
-# pass — so the golden snapshot would fire on a COLD browser.
+# From the repo root (.dockerignore excludes target/).
+# --format docker is required: podman's default OCI format drops the image's
+# HEALTHCHECK with only a warning, and fcvm treats a missing healthcheck as a
+# pass (src/health.rs), so the golden snapshot would be taken of a cold browser.
 podman build --format docker -t localhost/chromium-bench -f Containerfile.chromium-bench .
 
-# ...and verify it survived — this FAILS (exit 1) if the OCI format dropped it.
-# It must FAIL, not print a warning: fcvm treats a MISSING healthcheck as a PASS
-# (src/health.rs AND-logic), so a dropped HEALTHCHECK means the golden snapshot
-# fires on a COLD browser and silently inflates page load, screenshot, artifact
-# and total for every restore in the run. `bench.sh` — the harness
-# `make bench-chromium` actually runs — has no build step and no healthcheck
-# check, so on that route this line is the ENTIRE verification.
+# Fails (exit 1) if the HEALTHCHECK was dropped. `bench.sh`, which
+# `make bench-chromium` runs, has no build step and does not check this, so on
+# that route this line is the only check. (`reqbench.sh build` builds the image
+# itself.)
 podman image inspect localhost/chromium-bench --format '{{json .HealthCheck}}' \
   | grep -q health_state || { echo 'FATAL: image has no HEALTHCHECK (OCI format drop?)'; exit 1; }
 
@@ -98,30 +105,31 @@ make bench-chromium          # everything: build fcvm, then bench.sh run
 bench/chromium/bench.sh run
 ```
 
-Phases (each runnable alone; `phase1`/`phase3`/`phase4`/`phase5` re-run
-`phase0` first; reuse one results dir across invocations with
+Phases (each runnable alone; `phase1`, `phase3`, `phase4`, `phase4b` and `phase5`
+re-run `phase0` first; reuse one results dir across invocations with
 `RESULTS=bench/chromium/results/<stamp>`; there is no phase 2):
 
 | command | what it does |
 |---|---|
 | `bench.sh phase0` | probe mode availability (sudo, host IPv6, hugepage pool), write `hostinfo.json` / `availability.json`, sync the image into root podman for sudo modes |
-| `bench.sh phase1` | boot + warm golden VMs and take the golden snapshots (rootless, REDIRECT-flushed "noredir" for the pasta arms, bridged/routed, hugepages) |
+| `bench.sh phase1` | boot + warm golden VMs and take the golden snapshots (rootless, REDIRECT-flushed "noredir" for the pasta arms, site isolation off, bridged/routed, hugepages) |
 | `bench.sh phase3` | per-request matrix: every egress mode x every fixture page, UFFD arm + file-backed arm + in-guest control |
-| `bench.sh phase4` | fan-out: burst latency and sustained-rate memory density over the 2x2 {uffd,file} x {4K,huge} matrix |
+| `bench.sh phase4` | memory density and burst latency in cells `file-4k`, `uffd-4k-copy`, `uffd-4k-minor` and, when the hugepage golden exists, `uffd-huge-minor` |
+| `bench.sh phase4b` | sustained request rates (`SUST_RATES`, `SUST_SECS` each) in cells `file-4k` and `uffd-4k-minor` |
 | `bench.sh phase5` | baselines: host podman cold/warm, fcvm cold boot, warm host-native pool contrast |
-| `bench.sh phase6` | `report.py finalize` → `raw.json` + `report.md` in the results dir |
+| `bench.sh phase6` | `report.py finalize`, which writes `raw.json` + `report.md` in the results dir |
 
-Env knobs (see `bench.sh` header for the full list): `R` (reps, default 12),
-`R_CONTROL`, `R_COLD`, `REBUILD=1` (rebuild the image), `SKIP_SUDO=1`,
-`FANOUT_MODE`, `BURST_NS`, `SUST_RATES`, `SUST_SECS`, `HUGEPAGE_POOL`.
-Run the harness with `RUST_LOG=fcvm=debug` in the environment when the run is
-meant to be analyzed for stage attribution (serve/restore logs land in
-`results/<stamp>/logs/`).
+Env knobs (the header comment and the variable block at the top of `bench.sh` list
+them): `R` (reps, default 12), `R_CONTROL`, `R_COLD`, `REBUILD=1` (rebuild the image),
+`SKIP_SUDO=1`, `FANOUT_MODE`, `BURST_NS`, `SUST_RATES`, `SUST_SECS`, `HUGEPAGE_POOL`,
+`FCVM=` (the binary to measure). fcvm runs with `FCVM_LOG`, default `fcvm=debug`,
+because stage attribution needs the exec client's debug lines; serve and restore logs
+land in `results/<stamp>/logs/`.
 
 ## The request-optimized path (`reqbench.sh`)
 
 `bench.sh` measures the egress matrix with an in-guest driver started by `fcvm exec`
-per request. Its `exec up` stage (252 ms median, 95% CI 245–259, n=12; the
+per request. Its `exec up` stage (252 ms median, 95% CI 245-259, n=12; the
 "exec up" row of `results/20260808-corrected/tables.md`, raw records in
 `corrected.json`) runs from the restored clone to the driver's first output:
 the fcvm exec handshake (28.0 ms median) and the driver's start inside the
@@ -129,23 +137,22 @@ container (224.5 ms median). Python start-up is 26.4 ms of it, the difference
 between the run's interleaved Python and shell-only controls (280.5 against
 254.1 ms artifact), and `results/20260808-corrected/summary.md` attributes
 about 173 ms to fcvm's `--exec` podman entry. `reqbench.sh`'s CDP arms drive
-Chromium from the host with no exec, the request path a service would actually run:
+Chromium from the host with no exec, the request path a service would run:
 
 - **Direct CDP from the host.** Chromium binds CDP to guest loopback `127.0.0.1:9222`
   only (it ignores `--remote-debugging-address`; evidence in `entry.sh`), and fcvm
   DNATs each eligible published TCP port to guest loopback
   (`fc-agent/src/network.rs::publish_to_loopback`, DESIGN.md "Eligible published TCP
-  ports reach guest loopback") — so `--publish 9222:9222` reaches it with no relay,
+  ports reach guest loopback"), so `--publish 9222:9222` reaches it with no relay,
   no exec, and no benchmark-owned process in the byte path. The former per-clone
   `socat` relay is deleted; the socat-era availability A/B was withdrawn as
   non-comparable and is not evidence about the relay.
-- **Goldens via `fcvm podman prepare`** snapshotted at the image health gate —
-  which requires BOTH the warm marker file and a live CDP round trip that finds
+- **Goldens via `fcvm podman prepare`**, snapshotted at the image health gate,
+  which requires both the warm marker file and a live CDP round trip that finds
   a page target (`entry.sh` + `cdp_health.py`; rootless guests must have
-  healthcheck scheduling active for the gate to fire), and
-  clones inherit `port_mappings` from snapshot metadata — which is why
-  `./reqbench.sh verify` proves every hop **on a restored clone** before `run`
-  measures anything.
+  healthcheck scheduling active for the gate to fire). Clones inherit
+  `port_mappings` from snapshot metadata, which is why `verify` proves every hop
+  **on a restored clone** before `run` measures anything.
 - **Each request's timing includes the wait for a page target and the CDP
   connection.** `cdpdrive.py` records the target wait (`resolve_ms`: it polls
   `/json/list` every 5 ms (`RESOLVE_POLL_MS=`; 50 ms before 2026-11) until the
@@ -157,6 +164,10 @@ Chromium from the host with no exec, the request path a service would actually r
   (`upgrade_ms`), and `Page.enable` (`enable_ms`), rolled up as
   `connect_total_ms`. These stages run serially within a request, and no
   connection is reused across requests, so every request proves the whole path.
+  `PREWIRE=1` looks the page target up once, on the first successful `cdp` rep,
+  and passes its WebSocket URL to every later request (`cdpdrive.py --ws-url`),
+  skipping the lookup; `verify` checks that the target id is the same on two
+  clones.
 - **Teardown differs per arm, deliberately**: `cdp-fast`, `html-fast` and
   `noop-fast` use the one-SIGKILL teardown (the kernel fans it out to
   Firecracker, the namespace holder and pasta via `PR_SET_PDEATHSIG`), which
@@ -180,16 +191,32 @@ Chromium from the host with no exec, the request path a service would actually r
   files record a Firecracker binary hash, and no earlier record keeps the
   Chromium version or the Firecracker commit.
 
-Prerequisites: `make build && make setup-fcvm` from the repo root first — the
-script stages the `fcvm`/`fc-agent` binaries and `golden` needs the
-content-addressed fc-agent initrd that only `make setup-fcvm` creates (its own
-`build` subcommand builds just the Podman image; a fresh checkout that skips
-setup fails exactly there).
+Drive it through make, which holds the dependency graph (the golden needs the
+fcvm build, the image and `setup-default`; the measured phases have no build
+dependency, so a rebuild cannot swap the binary under a golden):
 
-Phases: `./reqbench.sh build` → `golden` → `verify` → `run` (or `all`). Preflight
-`uptime` and `pgrep -c firecracker` yourself; the harness refuses to start a
-measured run when the 1-minute load is above 2.0 or a firecracker, fcvm or
-cloud-hypervisor process is running. It checks only at start: the three
+```bash
+make bench-chromium-request-golden       # fcvm build -> image build -> setup-default -> golden
+make bench-chromium-request-verify       # every hop on a restored clone
+make bench-chromium-request-diag DIAG_EXPECT_IPS=127.0.0.1 DIAG_MAX_LOAD_MS=15000
+make bench-chromium-request-run BACKEND=uffd REPS=200 RESULTS=/mnt/fcvm-btrfs/reqbench-uffd-200
+```
+
+`make bench-chromium-request-all` runs build, golden, verify and run under one seal.
+`AGENTS.md` ("Running the gated request benchmark end to end") lists the knobs
+(`TAG=`, `HUGEPAGES=1`, `NETMODE=`, `UFFD_MODE=`, `UFFD_PREFETCH=`, `ARMS=`,
+`RESOLVE_POLL_MS=` and others) and the seal rules. Arms are `cdp`, `cdp-fast`, `html`,
+`html-fast`, `noop`, `noop-fast` and `exec` (default `exec,cdp,cdp-fast,noop`). The
+WebKit twins (`make bench-webkit-request-*`) run the same harness with
+`ENGINE=webkit`, whose default arms are `cdp,noop`. `make bench-chromium-corpus` runs
+golden, verify, diag and the measured run over the 14-URL corpus replay, which is what
+the report publishes; `make bench-chromium-scale` measures open-loop throughput over
+the same path.
+
+The measured run refuses to start when the 1-minute load is above 2.0 or a
+firecracker, fcvm or cloud-hypervisor process is running. `SETTLE_WAIT_SECS=N`
+re-samples for up to N seconds before refusing (`-all` defaults it to 120). The
+check is made only at start: the three
 2026-09-02 ladder runs passed it and then reached a 1-minute load of 2.62, 18.3
 and 16.97 (`load_max_1min` in
 `results/campaign-20260902-box2-ladder-summary.json`). Every request record
@@ -213,19 +240,18 @@ make bench-chromium-corpus-extra PHASES=kitesurf STAMP=ks REPS=202 WARMUP=28
 - **Build.** `kitesurf_build.sh` clones the commit `kitesurf_pins.sh` names, installs
   the pinned Node.js, pnpm and Bazelisk (sha256-checked), runs `pnpm install
   --frozen-lockfile` and `bazel run //packages/engine:dev_build`, all under
-  `KITESURF_DIR`, outside this checkout. On a c8g.metal-48xl the first build took
-  4.5 minutes. `kitesurf_seal.py` hashes every file `wrangler dev` reads (the staged
+  `KITESURF_DIR`, outside this checkout. `kitesurf_seal.py` hashes every file `wrangler dev` reads (the staged
   WebAssembly and bundles, the npm graph, workerd's binary) into `BUILD.json`; the
   run refuses a tree that differs from it, before the engine starts and after the
   last request. Nothing in the build needs x86; arm64 builds and runs it.
-- **Engine.** The command `pnpm run dev` runs after its Bazel prebuild: `wrangler dev
-  --env local` over workerd, CDP on 127.0.0.1, in a systemd user scope of its own.
+- **Engine.** The command `pnpm run dev` runs after its Bazel prebuild, `wrangler dev
+  --env local`, over workerd, CDP on 127.0.0.1, in a systemd user scope of its own.
   Names resolve from a namespace `/etc/hosts` that maps every host the capture holds
   to the replay on 127.0.0.1, with no DNS, so nothing reaches the live web. The
   replay for this phase serves a certificate naming those hosts, signed by a CA it
   writes for the run (`corpus_serve.py --tls-ca-out`, trusted through
   `NODE_EXTRA_CA_CERTS`), and sends `Connection: close` (`--connection-close`):
-  workerd reused the replay's HTTP/1.0 connections and failed half its requests
+  workerd reuses the replay's HTTP/1.0 connections, and pages failed to complete
   without it. The phase therefore runs alone.
 - **Requests.** Arms `cdp` (navigate + JPEG q80 screenshot) and `html` (navigate +
   outerHTML), both with navigation timing, as the fcvm arm's driver arguments are.
@@ -242,7 +268,7 @@ make bench-chromium-corpus-extra PHASES=kitesurf STAMP=ks REPS=202 WARMUP=28
   per request (memory.current also counts the page cache wrangler's file reads leave
   there) and `memory.peak`, which includes start-up.
 - **What it is not.** This is `wrangler dev` on one host: no network hop between client
-  and engine, subresources from the local replay, every page isolate on this box's
+  and engine, subresources from the local replay, every page isolate on this host's
   cores, and the open-source workerd that wrangler ships. Cloudflare's published
   Kitesurf figures come from its hosted Browser Run, which places isolates across
   its network and fetches the live sites. The two are not the same measurement.
@@ -254,21 +280,20 @@ through the same Quick Actions its published Kitesurf table measured. The runner
 drives `/screenshot` (JPEG q80, as the fcvm arm's driver asks) and `/content` against
 both, over the corpus's 14 URLs, one request at a time.
 
-Run this on the dedicated Ohio benchmark worker or the primary fcvm-arm host:
-
 ~~~bash
 python3 bench/chromium/browserrun.py \
   --out "/tmp/browserrun-$(date -u +%Y%m%d-%H%M%S)" --reps 28 --warmup 1
 ~~~
 
-The runner retrieves the matching Secrets Manager credential and connects to
-Cloudflare directly. On the Ohio worker, use the same checkout and machine for
-the hosted and local trials. Its network path is measured directly, and only
-the worker's reserved addresses can use its token. There is no credential to
-copy. The region and the client's load are recorded automatically; set
-`--client-location` only to override the label. Regular pboxes cannot read the
-credential. Pass a new `--out` directory for each trial; the runner refuses to
-reuse an old trial's output.
+The runner reads a Browser Run credential from AWS Secrets Manager through the host's
+instance role, or takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the
+environment (both or neither). With the environment credentials the runner refuses to
+start without `--client-location`. Otherwise the region label defaults to `us-east-2`
+on the benchmark worker and `us-west-1` elsewhere; it is a label, not a measurement,
+and `--client-location` overrides it. Cloudflare accepts each token only from the
+addresses it is pinned to, so run it on a host that holds one, and run the hosted and
+local trials from the same host. The client's load is recorded. Each trial needs a new
+`--out`: the runner refuses an existing directory.
 
 - **Live sites, not the replay.** Browser Run fetches each URL with Cloudflare's DNS;
   a Quick Action takes no resolver or proxy, so these arms cannot read the byte replay.
@@ -297,78 +322,87 @@ same live pages in the same window, on the same host: a golden whose guest resol
 1.1.1.1 (`LIVE_DNS`, baked as `GUEST_DNS`, so reqanalyze can name the resolver), reqbench's `cdp`, `html-fast` and
 `noop` arms over the 14 corpus URLs, and Browser Run batches (`browserrun.py`) running
 beside it until reqbench finishes. The two streams overlap in time; they are not
-interleaved request by request. `live.json` records each stream's window. Run it on the
-Ohio benchmark worker, whose own Browser Run credential is pinned to its addresses, so
-both arms leave from one network location.
+interleaved request by request. `live.json` records each stream's window. Run it on a
+host whose Browser Run credential is pinned to its own addresses, so both arms leave
+from one network location.
 
 ## Results conventions
 
-Raw run output goes to `results/<timestamp>/` — **git-ignored** (see
-`.gitignore`): `hostinfo.json`, `availability.json`, `requests/*.log`
-(timestamped harness lines, filenames encode `phase__mode__arm__url__rN`),
-`samples/*.jsonl`, `logs/`, then `raw.json` + `report.md` from phase6.
+Run output goes to `results/<name>/`. `.gitignore` ignores everything there except the
+curated records it lists. What this tree holds is the `records-*.json` manifests,
+`run.json` and `summary.json` files, the DNS evidence, campaign summaries, and seven
+scale runs' `analysis.json`; the raw `analysis.json` and `reqbench.jsonl` of the
+request runs are in `ejc3/fcvm-bench-records`. A `bench.sh` run writes
+`hostinfo.json`, `availability.json`, `requests/*.log` (timestamped harness lines;
+filenames encode `phase__mode__arm__url__rN`), `samples/*.jsonl`, `logs/`, then
+`raw.json` + `report.md` from phase6. Large raw records are kept in the repository
+`ejc3/fcvm-bench-records`, each listed with its size and sha256 in
+`results/records-<campaign>.json` (`records.py`).
 
-A publishable run follows the editor-loop-bench style: commit a curated
-`summary.md` (the writeup), `charts/*.svg` (rendered from `raw.json`), the
-bench json itself, and a `REVIEW.md` recording the adversarial-review verdicts
-against the numbers — what survived, what was refuted, and what a rerun must
-change. Never publish numbers whose review verdicts were refuted; see
-`REVIEW.md` in this directory for the current state.
+A publishable `bench.sh` run commits a written `summary.md`, `charts/*.svg`
+(rendered from the run's json), the json itself, and the review verdicts against
+its numbers in `REVIEW.md`: what survived, what was refuted, and what a rerun must
+change. Never publish a number whose review verdict was refuted.
 
 ## Current status
 
 The **2026-08-08 corrected run** is the current record for the exec-path harness, `bench.sh`:
 `results/20260808-corrected/` (`summary.md`, `charts/*.svg`, `corrected.json`). It fixes the six methodology defects (AGENTS.md defects 1 to 6) that
-sank the first run — matched per-clone cgroup accounting plus an independent whole-machine
+failed the first run: matched per-clone cgroup accounting plus an independent whole-machine
 `MemAvailable` basis, one seeded interleaved schedule with two control arms, the burst as the
 experimental unit with bootstrap CIs, `RUST_LOG=fcvm=debug` stage attribution, slopes reported
 with intercepts and req/GiB at concrete N, and uncertainty on every figure.
 
-Headlines: artifact **730 ms** (95% CI 708-741) end to end against a host-native warm floor of
-**218 ms** (202-229); `--uffd-mode minor` with hugepages at **34.7 +/- 0.4 MiB per concurrent
-request of NON-HUGETLB memory** (this host's cgroup2 mounts without `memory_hugetlb_accounting`
-and exposes no hugetlb controller, so neither the cgroup nor MemAvailable can see the guest's
-2 MiB pages at all; the pool was pre-allocated before the sample, so MemAvailable cannot move
-either). It is not the per-clone memory cost, and no basis in this run counts the guest's
-2 MiB pages. A later pool-consumption measurement that did count them is not retained and is
-no longer current evidence (REVIEW.md). Do not quote 34.7 as a memory win.
-The memory cells were measured at low load: the density phases' load record
-(results/20260808-corrected/corrected.json, load.by_phase dens1-dens16, 287-288 samples per
-phase over a request window of about 31 minutes, about 9 per minute) reads a 1-minute load
-average of median 0.56-0.64, p90 2.21, max 6.32 on 64 cores. The record holds load average
-only, which also counts tasks in uninterruptible sleep, so it gives no CPU utilization. The
-latency-vs-load regression (load.latency_vs_load) covers the 426 matrix requests, not the
-memory cells, and is flat (-27.9 +/- 25.7 ms per load unit, not significant).
-Routed's 1 s first-egress stall gone (3.0 ms on every mode). Two previously published
-Chromium figures are **refuted** by this run: JPEG q80 is -8.3% per request (not -21%), and
-site-isolation-off saves 3.6% on PSS (not 23% - that number was an RSS artifact).
+Headlines: artifact **730 ms** (95% CI 708-741) end to end against a host-native warm
+floor of **218 ms** (202-229); `--uffd-mode minor` with hugepages at **34.7 plus or
+minus 0.4 MiB per concurrent request of non-hugetlb memory** (this host's cgroup2
+mounts without `memory_hugetlb_accounting` and exposes no hugetlb controller, so
+neither the cgroup nor MemAvailable can see the guest's 2 MiB pages at all; the pool
+was pre-allocated before the sample, so MemAvailable cannot move either). It is not
+the per-clone memory cost, and no basis in this run counts the guest's 2 MiB pages. A
+later pool-consumption measurement that did count them is not retained and is no
+longer current evidence (REVIEW.md). Do not quote 34.7 as a memory win. The memory
+cells were measured at low load: the density phases' load record
+(results/20260808-corrected/corrected.json, load.by_phase dens1-dens16, 287-288
+samples per phase over a request window of about 31 minutes, about 9 per minute) reads
+a 1-minute load average of median 0.56-0.64, p90 2.21, max 6.32 on 64 cores. The
+record holds load average only, which also counts tasks in uninterruptible sleep, so
+it gives no CPU utilization. The latency-vs-load regression (load.latency_vs_load)
+covers the 426 matrix requests, not the memory cells, and is flat (-27.9 plus or minus
+25.7 ms per load unit, not significant). Routed's 1 s first-egress stall gone (3.0 ms
+on every mode). Two previously published Chromium figures are **refuted** by this run:
+JPEG q80 is -8.3% per request (not -21%), and site-isolation-off saves 3.6% on PSS
+(not 23% - that number was an RSS artifact).
 
-`REVIEW.md` is the ledger of what holds, what was refuted, and what remains unmeasured. Read it
-before quoting anything from this directory. The request-path (`reqbench.sh`) results, the
-DNS-verified 14-URL corpus runs of 2026-08-30 and 2026-09-02 and the synthetic-page fixture
-runs, are published in `report/shared-nothing-renders.html`.
+`REVIEW.md` is the ledger of what holds, what was refuted, and what remains
+unmeasured. Read it before quoting anything from this directory. The published report,
+`report/shared-nothing-renders.html`, quotes one `reqbench.sh` corpus campaign,
+`f3324aa0` (2026-11-14 to 2026-11-15), and, in its live-site section, one run outside
+it (`results/live-w3`), plus Cloudflare's published figures; `report/README.md` lists
+the records.
 
 The corrected run measured the **exec-path** request flow; its `exec up` stage does not exist on
 the `reqbench.sh` direct-CDP path above. A `reqbench.sh` run is publishable only when
 `reqanalyze.py`, which the harness runs last and which exits 5 otherwise, passes every gate:
 at least 200 measured non-warmup attempts per CDP arm; zero failures over every attempt of
 every arm, warmups included, quoted with exact per-arm denominators and two-sided
-Clopper–Pearson intervals for any reliability claim; the drift gate, which requires the 95%
+Clopper-Pearson intervals for any reliability claim; the drift gate, which requires the 95%
 confidence interval of the no-render arm's shift between its first and second halves to lie
 within 10 ms either way; confirmed teardown and on-disk cleanup of every clone; metadata that
 assigns every record to one complete cell; and, when `STALL_MAX_MS` arms it, the stall gate.
-Seven committed fixture runs passed the sample and failure gates and failed the drift gate,
-none with a significant shift: `results/reqbench-182aaea3710b4d7e83ca59b08efb67b6`,
-`results/reqbench-20260813-234548-uffd`, `results/reqbench-20260813-235446-uffd`,
-`results/reqbench-20260814-014504-uffd`, `results/reqbench-20260814-020246-uffd`,
-`results/reqbench-20260814-021258-uffd` and `results/reqbench-20260814-022254-uffd`, each
-with `publishable`, `drift.passed` and `drift.significant` false and `n_failed` 0 in its
-`analysis.json`.
+Seven fixture runs passed the sample and failure gates and failed the drift gate, none with
+a significant shift: `reqbench-182aaea3710b4d7e83ca59b08efb67b6`,
+`reqbench-20260813-234548-uffd`, `reqbench-20260813-235446-uffd`,
+`reqbench-20260814-014504-uffd`, `reqbench-20260814-020246-uffd`,
+`reqbench-20260814-021258-uffd` and `reqbench-20260814-022254-uffd`, each with `publishable`,
+`drift.passed` and `drift.significant` false and `n_failed` 0 in its `analysis.json`. Their
+records are in `ejc3/fcvm-bench-records` under `bench/chromium/results/`, indexed by
+`results/records-20260813.json`, `records-20260814.json` and `records-undated.json`.
 
 ### Running it reproducibly
 
-Pin the binary: this is a shared box, and a concurrent workload rebuilding
-`target/release/fcvm` from its own uncommitted changes will silently swap the thing under test.
+Pin the binary: on a shared host another workload rebuilding `target/release/fcvm` from its
+own uncommitted changes swaps the binary under test without any error.
 
 ```bash
 git worktree add /tmp/pristine --detach origin/main && (cd /tmp/pristine && make build)
@@ -380,4 +414,4 @@ python3 bench/chromium/charts.py  bench/chromium/results/<stamp>
 
 `hostinfo.json` records the binary sha256, git commit, image id, and the load average at start;
 `samples/loadavg.jsonl` records load every 5 s so every phase can be reported with the
-contention it actually ran under.
+contention it ran under.

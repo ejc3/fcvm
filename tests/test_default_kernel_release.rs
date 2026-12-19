@@ -1757,13 +1757,14 @@ fn every_source_built_table_names_its_patches_dir() {
 }
 
 /// What a release tells its users has to be true for the architecture it is
-/// for. On x86_64, nested KVM does not survive a snapshot restore of the outer
-/// VM (#664, commit fc81ab1c): an outer VM restored from the snapshot cache has
-/// no usable VMX and its inner VM's start times out, while the same tests pass
-/// with snapshots disabled. The inner-VM tests are gated to aarch64 for that
-/// reason. The x86_64 notes published the fcvm-inside-fcvm flow with no caveat.
+/// for. On x86_64, nested KVM once did not survive a snapshot restore of the
+/// outer VM (#664, commit fc81ab1c), and the notes told users to cold boot it
+/// with --no-snapshot. The nested profile's x86_64 kernel now runs the
+/// [firecracker] build, which saves KVM's nested state, and CI's x64
+/// SnapshotEnabled lane runs the inner-VM tests in a restored outer VM. The
+/// notes must show the flow that works and not repeat the old limitation.
 #[test]
-fn the_x86_64_nested_notes_say_the_outer_vm_must_cold_boot() {
+fn the_x86_64_nested_notes_describe_the_flow_that_works() {
     let workflow = kernels_workflow();
     let scratch = tempfile::tempdir().unwrap();
     let (name, job) = kernel_build_jobs(&workflow)
@@ -1799,32 +1800,54 @@ fn the_x86_64_nested_notes_say_the_outer_vm_must_cold_boot() {
         )),
         "the release step did not create the release at the commit it built:\n{notes}"
     );
-    for required in ["--no-snapshot", "#664"] {
-        assert!(
-            notes.contains(required),
-            "the x86_64 nested release notes do not mention `{required}`:\n{notes}"
-        );
-    }
-    // The usage the notes print has to be the flow that works.
+    assert!(
+        notes.contains("#664"),
+        "the x86_64 nested release notes do not mention `#664`:\n{notes}"
+    );
+    assert!(
+        !notes.contains("does not survive a snapshot restore"),
+        "the x86_64 notes still say nested KVM does not survive a restore:\n{notes}"
+    );
+    // The usage the notes print has to be the flow that works: an outer VM
+    // started the ordinary way, snapshot cache included.
     assert!(
         notes.lines().any(|line| line.contains("fcvm podman run")
             && line.contains("--kernel-profile nested")
-            && line.contains("--no-snapshot")),
-        "the x86_64 notes show an outer VM started without --no-snapshot:\n{notes}"
+            && !line.contains("--no-snapshot")),
+        "the x86_64 notes show the outer VM only with --no-snapshot:\n{notes}"
     );
 
-    // The flag the notes name has to exist, and the guide has to agree.
-    let args = std::fs::read_to_string(repo_root().join("src/cli/args.rs")).unwrap();
-    assert!(
-        args.contains("pub no_snapshot: bool"),
-        "src/cli/args.rs no longer defines --no-snapshot, which the release notes name"
-    );
+    // The guide has to tell the same story.
     let guide = std::fs::read_to_string(repo_root().join("NESTED.md")).unwrap();
-    for required in ["x86_64", "--no-snapshot", "#664"] {
+    for required in ["x86_64", "#664"] {
         assert!(
             guide.contains(required),
             "NESTED.md does not mention `{required}`"
         );
+    }
+    assert!(
+        !guide.contains("works only when the outer VM cold booted"),
+        "NESTED.md still says x86_64 nesting works only in a cold-booted outer VM"
+    );
+
+    // What both rest on: the profile runs the [firecracker] build, which saves KVM's nested
+    // state. A Firecracker pinned for this profile alone could lack it.
+    // A profile without one takes kernel_profiles.default's, so that one counts too.
+    let config = rootfs_config();
+    for name in ["nested", "default"] {
+        let profile = &config["kernel_profiles"][name]["amd64"];
+        for key in [
+            "firecracker_repo",
+            "firecracker_branch",
+            "firecracker_commit",
+            "firecracker_bin",
+        ] {
+            assert!(
+                profile.get(key).is_none(),
+                "kernel_profiles.{name}.amd64 sets {key}: the notes and NESTED.md say nested \
+                 x86_64 runs the [firecracker] build, which saves KVM's nested state"
+            );
+        }
     }
 }
 

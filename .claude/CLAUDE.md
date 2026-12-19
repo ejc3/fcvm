@@ -1855,8 +1855,8 @@ host-only KVM exit patches.
 
 ### How It Works
 
-1. Set `FCVM_NV2=1` environment variable (auto-set when `--kernel-profile nested` is used)
-2. fcvm passes `--enable-nv2` to Firecracker, which enables `HAS_EL2` vCPU feature
+1. The nested profile sets `firecracker_args = "--enable-nv2"` (`rootfs-config.toml`)
+2. fcvm passes `--enable-nv2` to Firecracker, which enables the `HAS_EL2` vCPU feature
 3. vCPU boots at EL2h in VHE mode (E2H=1) so guest kernel sees HYP mode available
 4. EL2 registers are initialized: HCR_EL2, VMPIDR_EL2, VPIDR_EL2
 5. Guest kernel initializes KVM: "VHE mode initialized successfully"
@@ -3561,7 +3561,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 - Guest uses pasta network (10.0.2.100)
 - Port forwarding via pasta CLI flags (-t/-u)
 - The holder builds every link over netlink in one `build` request from fcvm (`netns_agent::build`, `src/network/rtnl.rs`); both TAPs are persistent, so the VMM and pasta attach to devices that exist. The bridge takes four netlink requests (create, MTU and `addrgenmode none` while it is down, up after its ports have joined, address) and each TAP one
-- IPv6 supported with `--enable-ipv6` and native DNS proxying
+- IPv6 is used when the host has a global IPv6 address (detected at launch, `src/network/pasta.rs`), with native DNS proxying
 - `fcvm netpool serve --slots N` (`src/netpool/`) keeps N such namespaces and lends each to one restored clone at a time. The lease is the clone's connection to the pool, which the VMM inherits; the pool resets a returned namespace, checks it against the fingerprint taken at build (`src/network/fingerprint.rs`) and destroys one that differs. When the host changes under it (IPv6 address, resolver file, invoking user), the first claim for the new key makes it destroy its namespaces and build for the host as it is now; a stopping pool destroys them in batches within `--stop-budget-secs` (30 s by default). A pooled namespace's TAP is attached once, by its holder, and the VMM uses it through the queue it inherits (`NetworkConfig::tap_fd`, Firecracker's `host_dev_fd`): nothing may attach to a pooled TAP by name, and a VMM that takes no queue (Cloud Hypervisor, a Firecracker without `tap-fd` in its version) is never pooled. A clone with a published port, a cold boot and a clone with no pool build their own. A pooled clone's `holder_pid` is the pool's process: never signal it from a clone
 
 **Routed Architecture** (`src/network/routed.rs`):
