@@ -474,6 +474,95 @@ fn drop_once_whole(disks: &[ArrivingDisk], every: Duration, drops: &[Duration]) 
     Ok(())
 }
 
+/// Make the image disk staged at `temp`, open as `file`, ready to be given its name in a store
+/// on `fs`. A whole one is synced. Runs before the lock of its image is taken, so that a launch of
+/// the image does not wait behind the flush of a disk.
+pub(crate) fn prepare_staged(temp: &Path, file: &File, fs: StoreFs) -> Result<()> {
+    prepare_staged_by(temp, file, fs, &|| std::thread::sleep(PIECE_LOOK_EVERY))
+}
+
+/// [`prepare_staged`] with what it does between two looks at the table, for the test.
+pub(crate) fn prepare_staged_by(
+    temp: &Path,
+    file: &File,
+    _fs: StoreFs,
+    _pause: &dyn Fn(),
+) -> Result<()> {
+    // A disk that is still arriving cannot survive a crash whole, synced or not.
+    if !is_incomplete(temp)? {
+        file.sync_all()
+            .with_context(|| format!("syncing {}", temp.display()))?;
+    }
+    Ok(())
+}
+
+/// What [`publish_staged`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Publication {
+    /// The staged disk has the name, and a table beside it when it is still `arriving`.
+    Linked { arriving: bool },
+    /// Another file had the name, and keeps it.
+    NameTaken,
+}
+
+/// Give the image disk staged at `temp` (open as `file`, its table beside it while it is still
+/// arriving) the name `dest` in a store on `fs`, unless a whole file has that name. `digest` is
+/// the digest it will have once whole. The caller holds the lock of its image.
+pub(crate) fn publish_staged(
+    temp: &Path,
+    file: &File,
+    dest: &Path,
+    digest: Option<&str>,
+    fs: StoreFs,
+    owners: &Path,
+) -> Result<Publication> {
+    publish_staged_by(temp, file, dest, digest, fs, owners, &|_| {})
+}
+
+/// What [`publish_staged_by`] is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Give the table its name, if the disk is still arriving. Nothing has been named yet.
+    Table,
+    /// Link the disk.
+    Disk,
+}
+
+/// [`publish_staged`] with what runs before each of its steps, for the test.
+pub(crate) fn publish_staged_by(
+    temp: &Path,
+    file: &File,
+    dest: &Path,
+    digest: Option<&str>,
+    fs: StoreFs,
+    _owners: &Path,
+    next: &dyn Fn(Next),
+) -> Result<Publication> {
+    discard_incomplete_on(fs, dest)?;
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return Ok(Publication::NameTaken);
+    }
+    next(Next::Table);
+    let mut arriving = false;
+    if is_incomplete(temp)? {
+        if let Some(digest) = digest {
+            declare(dest, digest, file)?;
+        }
+        arriving = move_table(temp, dest, |from, to| std::fs::rename(from, to))
+            .with_context(|| format!("moving the table of the pieces of {}", dest.display()))?;
+    }
+    next(Next::Disk);
+    match std::fs::hard_link(temp, dest) {
+        Ok(()) => Ok(Publication::Linked { arriving }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && !arriving => {
+            Ok(Publication::NameTaken)
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("linking {} to {}", temp.display(), dest.display()))
+        }
+    }
+}
+
 /// Move the table of the file at `from` to where the table of `to` belongs, before the file
 /// itself moves there: at a path that others look at, a file without its table would pass for a
 /// whole one. Whether there was a table.
@@ -492,6 +581,222 @@ pub fn move_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where one writer of an image disk is: about to wait for its pieces, or about to do what
+    /// [`Next`] says.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum At {
+        Waiting,
+        Next(Next),
+    }
+
+    /// The test's end of a writer that stops at each step until the test lets it go on.
+    struct Stops {
+        steps: std::sync::mpsc::Receiver<At>,
+        go: std::sync::mpsc::Sender<()>,
+    }
+
+    /// The writer's end.
+    struct Stop {
+        steps: std::sync::mpsc::Sender<At>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    fn stops() -> (Stops, Stop) {
+        let (steps, at) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel();
+        (Stops { steps: at, go }, Stop { steps, go: gone })
+    }
+
+    impl Stops {
+        /// The writer's next step, or `None` once it has finished.
+        fn next(&self) -> Option<At> {
+            self.steps.recv().ok()
+        }
+
+        fn go(&self) {
+            let _ = self.go.send(());
+        }
+    }
+
+    impl Stop {
+        fn at(&self, at: At) {
+            self.steps.send(at).unwrap();
+            self.go.recv().unwrap();
+        }
+    }
+
+    /// An image disk staged in `dir` for one writer, with its table: two pieces, the second
+    /// missing. The table is held open, so its pieces can come wherever it has been moved.
+    struct Staged {
+        path: PathBuf,
+        file: File,
+        table: File,
+    }
+
+    impl Staged {
+        fn new(dir: &Path, name: &str) -> Self {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![7; 8192]).unwrap();
+            write_table(&path, 8192, 0);
+            Self {
+                file: File::open(&path).unwrap(),
+                table: File::options()
+                    .read(true)
+                    .write(true)
+                    .open(table_of(&path))
+                    .unwrap(),
+                path,
+            }
+        }
+
+        /// The last piece comes.
+        fn fill(&self) {
+            self.table.write_all_at(&PRESENT.to_ne_bytes(), 8).unwrap();
+        }
+
+        fn inode(&self) -> u64 {
+            self.file.metadata().unwrap().ino()
+        }
+
+        /// One import of the image: the part before the lock of its image, then the part under it.
+        fn import(
+            &self,
+            dest: &Path,
+            fs: StoreFs,
+            owners: &Path,
+            stop: Stop,
+        ) -> Result<Publication> {
+            let waited = std::cell::Cell::new(false);
+            prepare_staged_by(&self.path, &self.file, fs, &|| {
+                if waited.replace(true) {
+                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    stop.at(At::Waiting);
+                }
+            })?;
+            publish_staged_by(&self.path, &self.file, dest, None, fs, owners, &|next| {
+                stop.at(At::Next(next))
+            })
+        }
+    }
+
+    /// Let a writer go on until it is about to link its disk (`true`) or has finished. A writer
+    /// that waits for its pieces gets them.
+    fn until_it_links(stops: &Stops, staged: &Staged) -> bool {
+        loop {
+            match stops.next() {
+                None => return false,
+                Some(At::Next(Next::Disk)) => return true,
+                Some(At::Waiting) => staged.fill(),
+                Some(At::Next(Next::Table)) => {}
+            }
+            stops.go();
+        }
+    }
+
+    /// Let a writer finish.
+    fn finish(stops: &Stops) {
+        stops.go();
+        while stops.next().is_some() {
+            stops.go();
+        }
+    }
+
+    /// Whether the disk at `dest`, which is one of `staged`, lacks pieces by its own table.
+    fn truly_incomplete(dest: &Path, staged: &[&Staged]) -> bool {
+        let at = std::fs::metadata(dest).unwrap().ino();
+        let staged = staged.iter().find(|it| it.inode() == at).unwrap();
+        let mut state = [0; 4];
+        staged.table.read_exact_at(&mut state, 8).unwrap();
+        state != PRESENT.to_ne_bytes()
+    }
+
+    /// #2820, the first case. A guest has the host's store through a FUSE map, and a flock does
+    /// not reach between them, so the two imports of one image run at once. The host gives its
+    /// table the name, then the guest, then the host links its disk. The guest's table said that
+    /// every piece was there once its own disk was whole, beside the host's disk that lacked one,
+    /// and a VM read zeros for it.
+    #[test]
+    fn a_guests_import_leaves_no_table_beside_the_hosts_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let owners = dir.path().join("owners");
+        std::fs::create_dir(&owners).unwrap();
+        let dest = dir.path().join("abc.storage-v2.img");
+        let host = Staged::new(dir.path(), "host.tmp");
+        let guest = Staged::new(dir.path(), "guest.tmp");
+        let ((host_stops, host_stop), (guest_stops, guest_stop)) = (stops(), stops());
+        let (hosted, guested) = std::thread::scope(|scope| {
+            let guested = scope.spawn(|| guest.import(&dest, StoreFs::Fuse, &owners, guest_stop));
+            // The guest has found no disk under the name, or waits for its pieces.
+            let first = guest_stops.next().unwrap();
+            let hosted = scope.spawn(|| host.import(&dest, StoreFs::Other, &owners, host_stop));
+            assert!(until_it_links(&host_stops, &host));
+            if first == At::Waiting {
+                guest.fill();
+            }
+            guest_stops.go();
+            let guest_links = until_it_links(&guest_stops, &guest);
+            finish(&host_stops);
+            let hosted = hosted.join().unwrap();
+            guest.fill();
+            if guest_links {
+                finish(&guest_stops);
+            }
+            (hosted, guested.join().unwrap())
+        });
+        assert!(hosted.is_ok(), "{hosted:?}");
+        assert_eq!(
+            is_incomplete(&dest).unwrap(),
+            truly_incomplete(&dest, &[&host, &guest]),
+            "the guest's {guested:?}"
+        );
+    }
+
+    /// #2820, the first case the other way round: the guest gives its table the name, then the
+    /// host, then the guest links its disk. The host could not link its own and failed, and the
+    /// host's table beside the guest's whole disk said that it lacked a piece, so every launch
+    /// refused it.
+    #[test]
+    fn a_hosts_import_leaves_no_table_beside_the_guests_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let owners = dir.path().join("owners");
+        std::fs::create_dir(&owners).unwrap();
+        let dest = dir.path().join("abc.storage-v2.img");
+        let host = Staged::new(dir.path(), "host.tmp");
+        let guest = Staged::new(dir.path(), "guest.tmp");
+        let ((host_stops, host_stop), (guest_stops, guest_stop)) = (stops(), stops());
+        let (hosted, guested) = std::thread::scope(|scope| {
+            let guested = scope.spawn(|| guest.import(&dest, StoreFs::Fuse, &owners, guest_stop));
+            // The guest waits for its pieces, if it does, and finds no disk under the name.
+            loop {
+                match guest_stops.next() {
+                    Some(At::Waiting) => guest.fill(),
+                    Some(At::Next(Next::Table)) => break,
+                    other => panic!("{other:?}"),
+                }
+                guest_stops.go();
+            }
+            let hosted = scope.spawn(|| host.import(&dest, StoreFs::Other, &owners, host_stop));
+            assert_eq!(host_stops.next(), Some(At::Next(Next::Table)));
+            guest_stops.go();
+            assert_eq!(guest_stops.next(), Some(At::Next(Next::Disk)));
+            host_stops.go();
+            assert_eq!(host_stops.next(), Some(At::Next(Next::Disk)));
+            finish(&guest_stops);
+            let guested = guested.join().unwrap();
+            finish(&host_stops);
+            guest.fill();
+            (hosted.join().unwrap(), guested)
+        });
+        assert!(guested.is_ok(), "{guested:?}");
+        assert!(hosted.is_ok(), "{hosted:?}");
+        assert_eq!(std::fs::metadata(&dest).unwrap().ino(), guest.inode());
+        assert_eq!(
+            is_incomplete(&dest).unwrap(),
+            truly_incomplete(&dest, &[&host, &guest])
+        );
+    }
 
     #[test]
     fn a_file_is_incomplete_until_every_piece_is_present() {
