@@ -2755,8 +2755,8 @@ class SmokeWorkflowTests(unittest.TestCase):
                     continue
                 callers.append(path.name)
                 self.assertRegex(job, r"(?m)^    secrets: inherit$", f"{path.name}: the smoke gets no secrets")
-        self.assertEqual(callers, ["fleet-coordinator-deploy.yml", "fleet-release-gate.yml", "fleet-web-deploy.yml"],
-                         "the coordinator and web deploys and the image release gate call the smoke")
+        self.assertEqual(callers, ["fleet-coordinator-deploy.yml", "fleet-release-check.yml", "fleet-web-deploy.yml"],
+                         "the coordinator and web deploys and the image release check call the smoke")
 
 
 class ResolveTests(unittest.TestCase):
@@ -3787,10 +3787,12 @@ class WorkflowTests(unittest.TestCase):
         viewer = (workflows / "fleet-viewer-smoke.yml").read_text()
         # queue: max on every job in the group: with GitHub's default of one pending job, a
         # smoke that queues behind a pending release cancels the release.
-        block = (r"(?m)^    concurrency:\n      group: (\S+)\n      cancel-in-progress: false\n"
+        block = (r"(?m)^    concurrency:\n      group: (.+)\n      cancel-in-progress: false\n"
                  r"(?:      #.*\n)*      queue: max$")
         groups = re.findall(block, viewer)
-        self.assertEqual(groups, ["fleet-viewer-smoke"] * 2, "the IPv4 and IPv6 smoke jobs share one queued group")
+        # The release check's calling job holds the group for both viewers (fleet/ami/test_release_gate.py).
+        held = "${{ inputs.group_held && format('fleet-viewer-smoke-{0}', github.run_id) || 'fleet-viewer-smoke' }}"
+        self.assertEqual(groups, [held] * 2, "the IPv4 and IPv6 smoke jobs share one queued group")
         deploy = (workflows / "fleet-coordinator-deploy.yml").read_text()
         job = deploy.split("\n  deploy:\n", 1)[1].split("\n  smoke:\n", 1)[0]
         self.assertIn("python3 -B fleet/coord/publish.py", job, "this is the job that replaces the task")
@@ -3909,8 +3911,8 @@ class ProdDecideTests(unittest.TestCase):
     def test_a_smoke_before_the_generation_was_verified_does_not_count_unless_it_is_the_verifying_one(self):
         self.status["verified_at"] = int(at(1600))
         self.skips("no staging smoke")
-        jobs = viewers(1300, 1550, prefix="Staging smoke / ") + [
-            {"name": "Verify or roll back", "conclusion": "success", "started_at": ts(1560), "completed_at": ts(1620)}]
+        jobs = viewers(1300, 1550, prefix="Release check / Staging smoke / ") + [
+            {"name": "Release check / Verify or roll back", "conclusion": "success", "started_at": ts(1560), "completed_at": ts(1620)}]
         gate = self.gh.run("fleet-release-gate.yml", "0" * 40, jobs)
         self.assertEqual(prod.decide()[0]["smoke_run"], gate)
 
@@ -4823,7 +4825,7 @@ class ProdWorkflowTests(unittest.TestCase):
         self.assertIn("  workflow_dispatch:", promote)
         # The gate is scheduled, so it dispatches the promotion when it verifies, and only while prod exists.
         gate = self.jobs("fleet-release-gate.yml")["promote"]
-        self.assertIn("needs.decide.outputs.verdict == 'verified'", gate)
+        self.assertIn("needs.check.outputs.verdict == 'verified'", gate)
         self.assertIn("vars.FLEET_PROD_ENABLED == 'true'", gate)
         self.assertIn("gh workflow run fleet-prod-promote.yml --ref main", gate)
 

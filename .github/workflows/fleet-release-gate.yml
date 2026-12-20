@@ -1,6 +1,7 @@
 name: Fleet image release gate
 
-# Run the staging viewer smoke on both address families for each new image release. Both pass:
+# Run the staging viewer smoke on both address families for each new image release, in one turn
+# of the staging smokes' queue (fleet-release-check.yml). Both pass:
 # verify the generation. A probe receives invalid application data from a host or tile on a
 # changed image and neither family has an inconclusive probe: the gate may return to the live receipt's own
 # previous release, and marks the rollback verified so it cannot roll back in turn. Transport,
@@ -51,10 +52,9 @@ jobs:
       id-token: write
     outputs:
       # ready: the live generation is unverified and its placement can carry a verdict (every live
-      # host and tile on the release's images, settled, at least one release host). status: the
-      # gate's whole answer, which the decision compares with a second status after the probes.
+      # host and tile on the release's images, settled, at least one release host). It says only
+      # that a check is worth its turn in the queue; the check reads the placement again then.
       ready: ${{ steps.gate.outputs.ready }}
-      status: ${{ steps.gate.outputs.status }}
       # unverified: the live generation (generation) is not verified. waiting: it is not ready
       # only because its placement is not yet current or settled.
       generation: ${{ steps.gate.outputs.generation }}
@@ -76,84 +76,38 @@ jobs:
           RELEASE_GATE: ${{ vars.RELEASE_GATE }}
         run: python3 -B fleet/ami/release_gate.py status
 
-  smoke:
-    name: Staging smoke
+  check:
+    name: Release check
     needs: status
     # Only while every live host and tile runs the release and has settled: a smoke on a host
     # still on the previous image, or still coming up, says nothing about this one, and the next
     # run tries again.
     if: needs.status.outputs.ready == 'true'
-    # A called workflow cannot raise its caller's permissions; the smoke's report job opens an issue.
-    permissions:
-      contents: read
-      issues: write
-    uses: ./.github/workflows/fleet-viewer-smoke.yml
-    # No relaunches: an EC2 relaunch replaces the tile's instance and so the placement the
-    # verdict is bound to. The viewer path and the take-over replace nothing. It shares the
-    # smokes' concurrency group: another smoke relaunches tiles and returns borrowed Minecraft
-    # servers, which would move the placement or reset a server under this one's probes.
-    with:
-      relaunch: false
-      # The status job found every live host up 300 s and every tile instance running, so the
-      # tiles' wait is short: in 120 healthy family runs (2026-11-13 to 2026-11-18) the whole
-      # smoke, wait included, took at most 290.3 s. A tile still not running after it is an
-      # unattributed probe: no verdict, and the again job looks again in a minute.
-      settle_seconds: 300
-    secrets: inherit
-
-  decide:
-    name: Verify or roll back
-    needs: [status, smoke]
-    # It runs whatever the smoke's result, and decides only on what both families reported: a family
-    # that reported no probe summary (setup, credentials, runner, coordinator) decides nothing, and
-    # neither does a placement that changed during the probes (release_gate.py).
-    if: ${{ !cancelled() && needs.status.outputs.ready == 'true' }}
-    runs-on: ubuntu-24.04
-    environment: fleet-stage-deploy
-    timeout-minutes: 20
+    # The whole check holds the staging smokes' group: the placement read before the probes, both
+    # viewers, and the decision. When each viewer took the group for itself, the coordinator
+    # deploys and smokes waiting in it ran between the two and replaced a tile's instance, and a
+    # placement that changed during the probes decides nothing. On 2026-12-20 generation 38 passed
+    # every probe of both families in two runs in a row and got no verdict from either.
+    concurrency:
+      group: fleet-viewer-smoke
+      cancel-in-progress: false
+      # Every job that waits in the group stays queued (fleet-viewer-smoke.yml).
+      queue: max
+    # A called workflow cannot raise its caller's permissions: the check asks the gate function
+    # with the job's identity token, and the smoke's report job opens an issue.
     permissions:
       contents: read
       id-token: write
-    outputs:
-      # none, verified or rolled_back; empty when the job failed (a refusal is not retried).
-      verdict: ${{ steps.decide.outputs.verdict }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: us-west-1
-          mask-aws-account-id: true
-      # Which hosts have an agent registered with the coordinator, after the probes (digests
-      # only). A host image whose agent never starts gives the smoke no tile to probe; this is
-      # what lets the gate roll it back. A failure here leaves it empty, which decides nothing.
-      - name: Registered agents
-        id: agents
-        env:
-          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
-          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
-          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: |
-          line=$(python3 -B fleet/coord/stage-smoke.py --agents | jq -cR 'fromjson? | select(type == "object" and has("since") and has("registered"))' | tail -1) || line=
-          echo "agents=$line" >> "$GITHUB_OUTPUT"
-      - id: decide
-        env:
-          RELEASE_GATE: ${{ vars.RELEASE_GATE }}
-          BEFORE: ${{ needs.status.outputs.status }}
-          V4: ${{ needs.smoke.outputs.v4 }}
-          V6: ${{ needs.smoke.outputs.v6 }}
-          AGENTS: ${{ steps.agents.outputs.agents }}
-        run: python3 -B fleet/ami/release_gate.py decide --before "$BEFORE" --v4 "$V4" --v6 "$V6" --agents "$AGENTS"
+      issues: write
+    uses: ./.github/workflows/fleet-release-check.yml
+    secrets: inherit
 
   # A verified generation is a new candidate for production (fleet-prod-promote.yml), which decides
   # whether staging's whole set is ready. Only while the prod stack exists.
   promote:
     name: Offer the verified release to prod
-    needs: decide
-    if: ${{ !cancelled() && needs.decide.outputs.verdict == 'verified' && vars.FLEET_PROD_ENABLED == 'true' }}
+    needs: check
+    if: ${{ !cancelled() && needs.check.outputs.verdict == 'verified' && vars.FLEET_PROD_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -166,11 +120,11 @@ jobs:
 
   again:
     name: Look again soon
-    needs: [status, smoke, decide]
+    needs: [status, check]
     # The live generation is unverified and either still settling or this run decided nothing.
     if: >-
       ${{ !cancelled() && needs.status.result == 'success' && needs.status.outputs.unverified == 'true'
-      && (needs.status.outputs.waiting == 'true' || needs.decide.outputs.verdict == 'none') }}
+      && (needs.status.outputs.waiting == 'true' || needs.check.outputs.verdict == 'none') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # Only this job may start a run: workflow_dispatch from the job token starts one.

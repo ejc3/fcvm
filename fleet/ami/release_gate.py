@@ -11,7 +11,7 @@ image and of the live EC2 tiles on its tile image), and a `digest` of that place
 the placement has moved (ejc3/aws#862). Instance ids are never printed or handed on: `status`
 replaces them by digests (attribution_digest), the form the smoke records them in.
 
-    release_gate.py status
+    release_gate.py status [--settle-seconds N]  (N: ask again while the release is still settling)
     release_gate.py summary SMOKE.jsonl        (in each smoke family's job)
     release_gate.py decide --before STATUS --v4 SUMMARY --v6 SUMMARY
     release_gate.py again --generation N --since UNIX_TIME   (start the next gate run soon)
@@ -58,6 +58,7 @@ NOT_SETTLED = "a live host is still coming up"
 # run that takes a dispatched one's place in the queue cannot restart the clock.
 WORKFLOW_FILE = "fleet-release-gate.yml"
 AGAIN_DELAY = 60
+SETTLE_POLL = 20  # seconds between two looks at a placement that is still settling
 AGAIN_SECONDS = 2 * 3600
 TITLE = re.compile(r"Fleet image release gate: generation ([0-9]+) since ([0-9]+)")
 
@@ -358,7 +359,8 @@ def again(generation, since, run=subprocess.run):
 def main(argv=None, run=subprocess.run):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status")
+    s = sub.add_parser("status")
+    s.add_argument("--settle-seconds", type=int, default=0)
     summary = sub.add_parser("summary")
     summary.add_argument("smoke")
     d = sub.add_parser("decide")
@@ -373,12 +375,17 @@ def main(argv=None, run=subprocess.run):
     if args.command == "again":
         return again(args.generation, args.since, run)
     if args.command == "status":
-        status = redact(invoke({"action": "status"}, run))
-        problem = placement_problem(status)
-        unverified = status.get("verified") is False and receipt(status) is not None
-        ready = unverified and problem is None
-        # Not ready only because the release is still reaching or settling on its placement.
-        waiting = unverified and problem in (NOT_CURRENT, NOT_SETTLED)
+        until = time.monotonic() + args.settle_seconds
+        while True:
+            status = redact(invoke({"action": "status"}, run))
+            problem = placement_problem(status)
+            unverified = status.get("verified") is False and receipt(status) is not None
+            ready = unverified and problem is None
+            # Not ready only because the release is still reaching or settling on its placement.
+            waiting = unverified and problem in (NOT_CURRENT, NOT_SETTLED)
+            if not waiting or time.monotonic() >= until:
+                break
+            time.sleep(SETTLE_POLL)
         print(json.dumps(status))
         outputs({"ready": "true" if ready else "false", "status": json.dumps(status, separators=(",", ":")),
                  "generation": receipt(status)["generation"] if unverified else "",
