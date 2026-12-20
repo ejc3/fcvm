@@ -11,7 +11,7 @@ image and of the live EC2 tiles on its tile image), and a `digest` of that place
 the placement has moved (ejc3/aws#862). Instance ids are never printed or handed on: `status`
 replaces them by digests (attribution_digest), the form the smoke records them in.
 
-    release_gate.py status
+    release_gate.py status [--settle-seconds N]  (N: ask again while the release is still settling)
     release_gate.py summary SMOKE.jsonl        (in each smoke family's job)
     release_gate.py decide --before STATUS --v4 SUMMARY --v6 SUMMARY
     release_gate.py again --generation N --since UNIX_TIME   (start the next gate run soon)
@@ -49,6 +49,7 @@ MODES = ["wall", "phones", "windows", "minecraft", "potato"]
 ALSO_PROBED = ["starts"]
 NOT_CURRENT = "a live host or tile runs an image other than the release's"
 NOT_SETTLED = "a live host is still coming up"
+OFF_RELEASE = "has a probe served by a"
 
 # An unverified generation that is still settling, or whose run decided nothing, is looked at
 # again AGAIN_DELAY seconds after the run instead of at the schedule's next run (8 to 37 minutes
@@ -58,6 +59,7 @@ NOT_SETTLED = "a live host is still coming up"
 # run that takes a dispatched one's place in the queue cannot restart the clock.
 WORKFLOW_FILE = "fleet-release-gate.yml"
 AGAIN_DELAY = 60
+SETTLE_POLL = 20  # seconds between two looks at a placement that is still settling
 AGAIN_SECONDS = 2 * 3600
 TITLE = re.compile(r"Fleet image release gate: generation ([0-9]+) since ([0-9]+)")
 
@@ -193,7 +195,15 @@ def unattributed(summary, placement):
         if not named[0] and not named[1]:
             return "has a probe /live named no host or tile instance for"
         if not set(named[0]) <= hosts or not set(named[1]) <= tiles:
-            return "has a probe served by a host or tile instance not on the release's images"
+            # Which probe, in words the public run log may carry (#2827): its mode and tile, never a digest.
+            # A mode the gate knows, and a tile only as a coordinator id `<kind>:<number>` of the kinds
+            # fleet/core/src/view.rs names (an aggregate's id names its host, so it is never printed).
+            mode, tile = entry.get("mode"), entry.get("tile")
+            where = " ".join(w for w in (mode if mode in (*MODES, "aggregate", *ALSO_PROBED) else None,
+                                         tile if isinstance(tile, str) and re.fullmatch(r"(?:fcvm|ec2|lambda|phone|win|mc):[0-9]{1,4}( take-over)?", tile) else None)
+                             if w)
+            kind = "host" if not set(named[0]) <= hosts else "tile instance"
+            return f"{OFF_RELEASE} {kind} not on the release's images" + (f" ({where})" if where else "")
         mode, verdict, ok = entry.get("mode"), entry.get("verdict"), entry.get("ok")
         if mode not in (*MODES, "aggregate", *ALSO_PROBED):
             return "has a probe for an unknown mode"
@@ -230,15 +240,27 @@ def agent_snapshot(raw):
     return None
 
 
-def served(summaries, hosts):
+def named_hosts(raw):
+    """The host digests a family's smoke output says served its probes, whether or not
+    family_summary accepts it as a summary (#2817): a summary rejected for its mode list or its
+    counts still says which hosts served."""
+    try:
+        value = json.loads(raw) if raw else None
+    except ValueError:
+        return set()
+    entries = value.get("attribution") if isinstance(value, dict) else None
+    named = set()
+    for entry in entries if isinstance(entries, list) else []:
+        hosts = entry.get("hosts") if isinstance(entry, dict) else None
+        if isinstance(hosts, list):
+            named |= {h for h in hosts if isinstance(h, str)}
+    return named
+
+
+def served(named, hosts):
     """Whether a reported probe names one of `hosts`: a host that served a probe ran its agent,
-    whatever the coordinator's record says."""
-    for summary in summaries.values():
-        for entry in (summary or {}).get("attribution") or []:
-            named = entry.get("hosts") if isinstance(entry, dict) else None
-            if isinstance(named, list) and set(hosts) & {h for h in named if isinstance(h, str)}:
-                return True
-    return False
+    whatever the coordinator's record says. `named` is each family's named_hosts."""
+    return any(set(hosts) & family for family in named.values())
 
 
 def decide(before, v4, v6, run, agents=""):
@@ -276,13 +298,18 @@ def decide(before, v4, v6, run, agents=""):
         if problem is None:
             reason = unattributed(summary, after["placement"])
             problem = f"no verdict: {name} {reason}" if reason else None
+            if reason and not held and reason.startswith(OFF_RELEASE):
+                # Checked against the placement after the probes, a probe of an instance replaced
+                # since is off it (#2827): say the placement moved, and which probe it moved under.
+                problem = f"no verdict: the release or its placement changed during the probes ({name} {reason})"
     if problem is None and not held:
         # Probes that all name release instances say the release's hosts served; they decide on
         # the placement they ran on or not at all, and are never read as a missing agent.
         return None, "no verdict: the release or its placement changed during the probes"
     if problem is not None:
         hosts = after["placement"]["release_hosts"]
-        if snapshot is None or set(hosts) & set(snapshot["registered"]) or served(summaries, hosts):
+        named = {"v4": named_hosts(v4), "v6": named_hosts(v6)}
+        if snapshot is None or set(hosts) & set(snapshot["registered"]) or served(named, hosts):
             return None, problem
         if not hosts_held:
             return None, "no verdict: no release host registered an agent, but the release hosts changed during the probes"
@@ -350,7 +377,8 @@ def again(generation, since, run=subprocess.run):
 def main(argv=None, run=subprocess.run):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status")
+    s = sub.add_parser("status")
+    s.add_argument("--settle-seconds", type=int, default=0)
     summary = sub.add_parser("summary")
     summary.add_argument("smoke")
     d = sub.add_parser("decide")
@@ -365,12 +393,17 @@ def main(argv=None, run=subprocess.run):
     if args.command == "again":
         return again(args.generation, args.since, run)
     if args.command == "status":
-        status = redact(invoke({"action": "status"}, run))
-        problem = placement_problem(status)
-        unverified = status.get("verified") is False and receipt(status) is not None
-        ready = unverified and problem is None
-        # Not ready only because the release is still reaching or settling on its placement.
-        waiting = unverified and problem in (NOT_CURRENT, NOT_SETTLED)
+        until = time.monotonic() + args.settle_seconds
+        while True:
+            status = redact(invoke({"action": "status"}, run))
+            problem = placement_problem(status)
+            unverified = status.get("verified") is False and receipt(status) is not None
+            ready = unverified and problem is None
+            # Not ready only because the release is still reaching or settling on its placement.
+            waiting = unverified and problem in (NOT_CURRENT, NOT_SETTLED)
+            if not waiting or time.monotonic() >= until:
+                break
+            time.sleep(SETTLE_POLL)
         print(json.dumps(status))
         outputs({"ready": "true" if ready else "false", "status": json.dumps(status, separators=(",", ":")),
                  "generation": receipt(status)["generation"] if unverified else "",

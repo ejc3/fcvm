@@ -104,13 +104,14 @@ never a URL, host name or token. It runs after every coordinator and web deploy 
 and daily; a failure fails the job on main and opens or updates the `fleet-viewer-smoke`
 issue.
 
-The image release gate uses the same smoke, but a failed smoke does not automatically mean
-the image should be withdrawn. It rechecks that both families probed the same live release
-and placement. A decoder, network, authentication, coordinator or other inconclusive error
-leaves the release pending. Rollback requires positive evidence from a host or tile on an
-image that changed, such as malformed frame data from an identified stream or an invalid map
-sent after a Minecraft server's own hello. Failures confined to unchanged images also leave
-the release pending.
+The image release gate uses the same smoke, and holds the staging queue (the concurrency group
+`fleet-viewer-smoke`) from the placement it reads first to its decision. A failed smoke does
+not automatically mean the image should be withdrawn. The gate rechecks that both families
+probed the same live release and placement. A decoder, network, authentication, coordinator or
+other inconclusive error leaves the release pending. Rollback requires positive evidence from a
+host or tile on an image that changed, such as malformed frame data from an identified stream
+or an invalid map sent after a Minecraft server's own hello. Failures confined to unchanged
+images also leave the release pending.
 A blank frame or map still fails the viewer smoke but may be a warm-up symptom, so it does
 not withdraw the image.
 

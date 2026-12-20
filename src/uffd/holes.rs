@@ -3,8 +3,12 @@
 //! still holes when a page server is about to map one.
 
 use std::fs::File;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use nix::sys::statfs::{
+    fstatfs, FsType, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
+};
 use nix::unistd::{lseek, Whence};
 use tracing::warn;
 
@@ -418,11 +422,19 @@ fn resident_run(
 /// `fsync` and `fdatasync`. FIEMAP goes to the file underneath
 /// ([`crate::storage::disk::write_back_dirty_pages`]). FUSE has none, and takes the `fdatasync`.
 pub(crate) fn flush_for_hole_walk(file: &File) -> Result<()> {
+    #[cfg(test)]
+    FLUSHES.with(|flushes| flushes.set(flushes.get() + 1));
     match crate::storage::disk::write_back_dirty_pages(file) {
         Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => file.sync_data(),
         written => written,
     }
     .context("flushing a file before walking its holes")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread called [`flush_for_hole_walk`].
+    static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Call `each(start, end)` for every data run of the first `len` bytes of `file`, in order,
@@ -449,8 +461,70 @@ pub fn try_for_each_data_run(
     mut each: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<()> {
     flush_for_hole_walk(file)?;
+    seek_data_runs(file, len, &mut each, |_| true).map(drop)
+}
+
+/// The data of the first `len` bytes of `file` for a caller that waits for it and then reads
+/// the runs: what no run covers is a hole, and a run may cover holes.
+///
+/// It does not write the file to disk first where the page cache already answers for dirty
+/// pages ([`page_cache_answers_seeks`]). A store unpacked seconds ago is still dirty, and a
+/// restore that waited for its disk took 10 s longer. Dirty runs make each seek slow on btrfs
+/// ([`flush_for_hole_walk`]), so once the seeks have taken `limit`, the rest of the file is one
+/// run: its holes read as the zeros they are.
+pub(crate) fn data_runs_from_page_cache(
+    file: &File,
+    len: u64,
+    limit: Duration,
+) -> Result<Vec<(u64, u64)>> {
+    let mut runs = Vec::new();
+    let mut each = |start, end| {
+        runs.push((start, end));
+        Ok(())
+    };
+    let filesystem = fstatfs(file)
+        .context("reading the filesystem type of a file before walking its holes")?
+        .filesystem_type();
+    if !page_cache_answers_seeks(filesystem) {
+        try_for_each_data_run(file, len, each)?;
+        return Ok(runs);
+    }
+    let reached = seek_data_runs(file, len, &mut each, |seeking| seeking < limit)?;
+    if reached < len {
+        runs.push((reached, len));
+    }
+    Ok(runs)
+}
+
+/// Whether `SEEK_DATA` and `SEEK_HOLE` on `filesystem` take a page that is dirty in the page cache
+/// for data. The local filesystems do. FUSE asks its server, which has not seen the page, and an
+/// overlay may be on FUSE, so a file on a filesystem that is not named here is written out first.
+fn page_cache_answers_seeks(filesystem: FsType) -> bool {
+    [
+        BTRFS_SUPER_MAGIC,
+        EXT4_SUPER_MAGIC,
+        TMPFS_MAGIC,
+        XFS_SUPER_MAGIC,
+    ]
+    .contains(&filesystem)
+}
+
+/// Seek from data run to data run through the first `len` bytes of `file`, and stop before the
+/// next seek once `go_on`, which gets the time the seeks took so far, says no. Returns the offset
+/// up to which every run was given to `each`: `len` for a walk that reached the end.
+fn seek_data_runs(
+    file: &File,
+    len: u64,
+    each: &mut impl FnMut(u64, u64) -> Result<()>,
+    go_on: impl Fn(Duration) -> bool,
+) -> Result<u64> {
     let mut offset = 0u64;
+    let mut seeking = Duration::ZERO;
     while offset < len {
+        if !go_on(seeking) {
+            return Ok(offset);
+        }
+        let started = Instant::now();
         let at = i64::try_from(offset)?;
         let data_start = match lseek(file, at, Whence::SeekData) {
             Ok(pos) => pos as u64,
@@ -461,6 +535,7 @@ pub fn try_for_each_data_run(
         let data_end = lseek(file, i64::try_from(data_start)?, Whence::SeekHole)
             .map_err(|e| anyhow!("SEEK_HOLE failed at offset {data_start}: {e}"))?
             as u64;
+        seeking += started.elapsed();
         ensure!(
             data_start >= offset && data_end > data_start && data_end <= len,
             "the data run at offset {data_start} ends at {data_end} in a file of {len} bytes"
@@ -468,7 +543,7 @@ pub fn try_for_each_data_run(
         each(data_start, data_end)?;
         offset = data_end;
     }
-    Ok(())
+    Ok(len)
 }
 
 /// A memfd of `pages` host pages with `fill` written over each page in `written` and nothing
@@ -824,8 +899,18 @@ mod tests {
         let walk = function_body(source, "pub fn try_for_each_data_run(");
         assert!(
             position(walk, "try_for_each_data_run", "flush_for_hole_walk(file)?")
-                < position(walk, "try_for_each_data_run", "lseek("),
+                < position(walk, "try_for_each_data_run", "seek_data_runs("),
             "the walk must flush the file before its first seek"
+        );
+        // The walk that does not flush asks first whether the filesystem lets it.
+        let cached = function_body(source, "pub(crate) fn data_runs_from_page_cache(");
+        assert!(
+            position(
+                cached,
+                "data_runs_from_page_cache",
+                "if !page_cache_answers_seeks(filesystem)"
+            ) < position(cached, "data_runs_from_page_cache", "seek_data_runs("),
+            "a file on FUSE must be flushed before its first seek"
         );
         let plain = function_body(source, "pub fn for_each_data_run(");
         position(plain, "for_each_data_run", "try_for_each_data_run(");
@@ -846,18 +931,98 @@ mod tests {
         position(
             fill,
             "hugepage_spares::fill_from",
-            "crate::uffd::for_each_data_run(",
+            "crate::uffd::data_runs_from_page_cache(",
         );
         assert!(
             !fill.contains("lseek(") && !fill.contains("Whence::Seek"),
-            "the hugepage prefill seeks outside for_each_data_run, which needs a flush of its own"
+            "the hugepage prefill seeks on its own, which needs a flush of its own"
         );
         let before_tests = &source[..source.find("\nmod tests {").expect("the tests")];
         assert_eq!(
             before_tests.matches("Whence::Seek").count(),
             2,
-            "a seek for data or a hole outside for_each_data_run needs a flush of its own"
+            "a seek for data or a hole outside seek_data_runs needs a flush of its own"
         );
+    }
+
+    /// A GPU restore copies the memory file into its hugepages and waits for that copy. When a
+    /// fleet host wakes, its store was unpacked seconds before. The copy waited until the file had
+    /// reached the disk, and the phones took 17 to 19 s to restore, against 7 to 9 s before (#2829).
+    #[test]
+    fn a_fill_of_guest_memory_does_not_write_the_memory_file_out_first() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+
+        let page = host_page_size();
+        let len = 6 * page;
+        let memfd = memfd_with_pages(c"fcvm-holes-no-flush", 6, &[(1, 0xAB), (4, 0xCD)]);
+        let flushes = || FLUSHES.with(|flushes| flushes.take());
+        flushes();
+
+        let data = vec![(page, 2 * page), (4 * page, 5 * page)];
+        let runs = data_runs_from_page_cache(&memfd, len, Duration::MAX).unwrap();
+        assert_eq!((runs, flushes()), (data, 0));
+
+        let filled = memfd_with_pages(c"fcvm-holes-filled", 6, &[]);
+        let path = format!("/proc/self/fd/{}", memfd.as_raw_fd());
+        crate::storage::hugepage_spares::fill_from(&filled, path.as_ref(), 2, None).unwrap();
+        assert_eq!(flushes(), 0, "the fill wrote the memory file out first");
+        let content = |file: &File| {
+            let mut bytes = vec![0; len as usize];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        };
+        assert!(content(&filled) == content(&memfd));
+
+        // Control: the walk of every other caller does write it out.
+        for_each_data_run(&memfd, len, |_, _| {}).unwrap();
+        assert_eq!(flushes(), 1);
+    }
+
+    /// A fleet host's store is on btrfs. A page that is dirty on FUSE reads as a hole, and an
+    /// overlay can be on FUSE.
+    #[test]
+    fn only_local_filesystems_are_walked_without_writing_the_file_out() {
+        use nix::sys::statfs::{FUSE_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC};
+        for local in [
+            BTRFS_SUPER_MAGIC,
+            EXT4_SUPER_MAGIC,
+            TMPFS_MAGIC,
+            XFS_SUPER_MAGIC,
+        ] {
+            assert!(page_cache_answers_seeks(local), "{local:?}");
+        }
+        for other in [FUSE_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC] {
+            assert!(!page_cache_answers_seeks(other), "{other:?}");
+        }
+    }
+
+    /// With no time left for seeks, the rest of the file is one run, which the caller reads
+    /// whole. With time, the runs are the ones the full walk finds.
+    #[test]
+    fn a_walk_out_of_time_makes_the_rest_of_the_file_one_run() {
+        let page = host_page_size();
+        let memfd = memfd_with_pages(c"fcvm-holes-limit", 6, &[(1, 1), (3, 2)]);
+        let within = |limit| data_runs_from_page_cache(&memfd, 6 * page, limit).unwrap();
+        assert_eq!(
+            within(Duration::MAX),
+            vec![(page, 2 * page), (3 * page, 4 * page)]
+        );
+        assert_eq!(within(Duration::ZERO), vec![(0, 6 * page)]);
+        assert_eq!(
+            data_runs_from_page_cache(&memfd, 0, Duration::ZERO).unwrap(),
+            vec![]
+        );
+
+        // Out of time after the first run.
+        let mut runs = Vec::new();
+        let mut each = |start, end| {
+            runs.push((start, end));
+            Ok(())
+        };
+        let reached = seek_data_runs(&memfd, 6 * page, &mut each, |seeking| seeking.is_zero());
+        assert_eq!(reached.unwrap(), 2 * page);
+        assert_eq!(runs, vec![(page, 2 * page)]);
     }
 
     /// A data run that ends past the length asked for is an error, for the hole map and for
