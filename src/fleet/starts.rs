@@ -649,6 +649,9 @@ struct WorkerConfig {
     run_id: String,
     snapshot: Option<String>,
     stores: Vec<(PathBuf, Arc<Semaphore>)>,
+    /// Slots for VMs being torn down after their answer was verified (`hand_to_reaping`), as
+    /// many as the stores' admission slots together.
+    reaping: Arc<Semaphore>,
     remember_store: PathBuf,
     remember_sem: Arc<Semaphore>,
     remember_memory_dir: Option<PathBuf>,
@@ -710,6 +713,22 @@ fn try_acquire_store_permit(
     None
 }
 
+/// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
+/// pool for its teardown instead: a slow reap then holds no admission, and the VMs alive at once
+/// stay within the admission slots plus the reaping slots. The reaping slot is taken first, so a
+/// full reaping pool keeps the admission slot until a reap finishes.
+async fn hand_to_reaping(
+    admission: OwnedSemaphorePermit,
+    reaping: &Arc<Semaphore>,
+) -> OwnedSemaphorePermit {
+    let reap = Arc::clone(reaping)
+        .acquire_owned()
+        .await
+        .expect("the reaping pool is never closed");
+    drop(admission);
+    reap
+}
+
 /// Compute the exact PONG unix second from the exact wire record fields so `TeardownGuard`,
 /// `run_aggregator`, and the browser always agree on the same second bucket.
 fn record_pong_sec(t_start_us: u64, rec: &VmRecord) -> u64 {
@@ -726,7 +745,7 @@ async fn execute_real_vm_cycle(
     engine: &Arc<SharedEngine>,
     cfg: &WorkerConfig,
     store_slot: usize,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     board_rev: u64,
     target: TileTarget,
     vm_seq: u32,
@@ -972,6 +991,13 @@ async fn execute_real_vm_cycle(
             (rec, beat_err_us, t_pong, guard)
         });
 
+    // A verified start's admission slot covers launch to answer, and its teardown runs on a
+    // reaping slot. A start that failed or expired keeps its slot and is torn down at once.
+    let _slot = if verified_rec_and_guard.is_some() {
+        hand_to_reaping(permit, &cfg.reaping).await
+    } else {
+        permit
+    };
     // Separate bounded reaping grace period (SIGTERM -> SIGKILL).
     terminate_and_reap(&mut child, EPHEMERAL_REAP_GRACE).await;
     let t_gone = Instant::now();
@@ -2554,6 +2580,14 @@ fn public_router(engine: Arc<SharedEngine>) -> Router {
         .with_state(engine)
 }
 
+/// The base VM's memory, and so every clone's. With the units below masked, a 128 MiB guest held
+/// 40 MiB of page cache with 1 MiB free; a clone reread its files after restore and wrote 50 MiB
+/// of guest memory in its first 2 s, over the write set's bound (`storage::write_set`), so no
+/// set was recorded and every page a clone wrote was a copy-on-write fault. Four pooled stores
+/// of 32 slots on a 96-core arm64 host: 80.6 verified starts a second at 128 MiB, 208.0 at 256.
+/// A clone holds privately only the pages it writes, so the size costs little per clone.
+const BASE_MEMORY_MIB: u32 = 256;
+
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
 /// uses them, and in its 128 MiB they left so little memory that the guest read its programs
 /// back from the disk again and again, the OOM killer ran, and the boot could take longer than
@@ -2576,6 +2610,34 @@ fn base_boot_args(own: Option<String>) -> String {
         .join(" ")
 }
 
+/// Start `fcvm netpool serve --slots <slots>` in `store`. Nothing waits for it: until it has
+/// slots, the store's clones build their own namespaces. It is killed when the returned child
+/// is dropped, and with SIGTERM if this process dies.
+fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child> {
+    let mut cmd = Command::new(fcvm_bin);
+    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+        .env("FCVM_DATA_DIR", store)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    arm_pdeathsig(&mut cmd, libc::SIGTERM);
+    cmd.spawn().context("spawn fcvm netpool serve")
+}
+
+/// Keep each store's pool until it exits, and say so when one does: that store's clones then
+/// build their own namespaces. Dropping the returned set kills the pools still running.
+fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
+    let mut set = tokio::task::JoinSet::new();
+    for (store, mut pool) in pools {
+        set.spawn(async move {
+            let status = pool.wait().await;
+            warn!(store = %store.display(), ?status, "namespace pool exited; this store's clones build their own namespaces");
+        });
+    }
+    set
+}
+
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
 /// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
 /// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
@@ -2593,11 +2655,9 @@ async fn ensure_base_snapshot(
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
-    let net_mode = if nix::unistd::geteuid().is_root() {
-        "bridged"
-    } else {
-        "rootless"
-    };
+    // Rootless whoever runs it, root included: only a rootless clone takes a pooled namespace
+    // (`--netpool-slots`), and a bridged one builds a namespace and its iptables rules per start.
+    let net_mode = "rootless";
     let vsock_tmp = tempfile::tempdir().context("create tempdir for base snapshot vsock")?;
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-base-{run_id}");
@@ -2618,7 +2678,7 @@ async fn ensure_base_snapshot(
         "--network",
         net_mode,
         "--mem",
-        "128",
+        &BASE_MEMORY_MIB.to_string(),
         "--cpu",
         "1",
     ])
@@ -2773,6 +2833,10 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         })
         .collect();
 
+    for (store_dir, _) in &stores {
+        crate::paths::ensure_data_dir(store_dir)
+            .with_context(|| format!("create store {}", store_dir.display()))?;
+    }
     if let Some(mem_dir) = &args.remember_memory_dir {
         crate::paths::ensure_dir(mem_dir)
             .with_context(|| format!("create --remember-memory-dir {}", mem_dir.display()))?;
@@ -2845,6 +2909,25 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         args.snapshot
     };
 
+    // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
+    // PR_SET_PDEATHSIG does if this process dies.
+    let mut pools = Vec::new();
+    if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
+        let mut seen = HashSet::new();
+        for (store_dir, _) in &stores {
+            if !seen.insert(store_dir.clone()) {
+                continue;
+            }
+            match spawn_store_pool(&fcvm_bin, store_dir, args.netpool_slots) {
+                Ok(child) => pools.push((store_dir.clone(), child)),
+                Err(e) => {
+                    warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
+                }
+            }
+        }
+    }
+    let _pools = watch_store_pools(pools);
+
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
         .with_context(|| format!("begin reclaim owner {remember_owner_id}"))?;
@@ -2852,6 +2935,9 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         fcvm_bin,
         run_id,
         snapshot,
+        reaping: Arc::new(Semaphore::new(
+            stores.iter().map(|(_, sem)| sem.available_permits()).sum(),
+        )),
         stores,
         remember_store,
         remember_sem,
@@ -2932,6 +3018,7 @@ mod tests {
             run_id,
             snapshot: None,
             stores: vec![(dir.to_path_buf(), Arc::new(Semaphore::new(max_inflight)))],
+            reaping: Arc::new(Semaphore::new(max_inflight)),
             remember_store: dir.to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
             remember_memory_dir: None,
@@ -3146,6 +3233,140 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_store_pool_runs_in_its_store_and_dies_with_the_demo() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store-0");
+        std::fs::create_dir_all(&store).unwrap();
+        let record = dir.path().join("serve-args.txt");
+        let fake = dir.path().join("fake-fcvm.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s|%s' \"$*\" \"$FCVM_DATA_DIR\" > \"{r}.tmp\" && mv \"{r}.tmp\" \"{r}\"\nexec sleep 600\n",
+                r = record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let child = spawn_store_pool(&fake, &store, 80).unwrap();
+        let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+        let pools = watch_store_pools(vec![(store.clone(), child)]);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !record.exists() {
+            assert!(Instant::now() < deadline, "the pool never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!("netpool serve --slots 80|{}", store.display())
+        );
+
+        // The demo returning drops the set, and the pool goes with it: SIGKILL at once, so 30 s
+        // is only a guard, well inside the fake pool's own 600 s.
+        drop(pools);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while nix::sys::signal::kill(pid, None).is_ok()
+            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| stat.split(' ').nth(2) == Some("Z"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the pool outlived its watcher set"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn the_base_snapshot_is_rootless_for_root_too() {
+        // A bridged clone builds a namespace and its iptables rules per start and takes no
+        // pooled namespace; root ran bridged until the pools.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn ensure_base_snapshot(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("let net_mode = \"rootless\";"));
+        assert!(!body.contains("\"bridged\""));
+    }
+
+    #[tokio::test]
+    async fn a_verified_start_gives_back_its_admission_slot_before_teardown() {
+        // A start holds its store's admission slot only until its answer is verified: teardown
+        // runs on a slot of the reaping pool, so a slow reap no longer holds admission. The
+        // reaping pool bounds the VMs still being torn down; when it is full the admission
+        // slot is kept until a reap finishes.
+        let admission = Arc::new(Semaphore::new(1));
+        let reaping = Arc::new(Semaphore::new(1));
+        let permit = admission.clone().try_acquire_owned().unwrap();
+        let reap = hand_to_reaping(permit, &reaping).await;
+        assert_eq!(
+            admission.available_permits(),
+            1,
+            "admission is free while the VM is reaped"
+        );
+        assert_eq!(reaping.available_permits(), 0);
+
+        let second = admission.clone().try_acquire_owned().unwrap();
+        let handoff = tokio::spawn({
+            let reaping = Arc::clone(&reaping);
+            async move { hand_to_reaping(second, &reaping).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            admission.available_permits(),
+            0,
+            "a full reaping pool keeps the admission slot"
+        );
+        drop(reap);
+        let _second_reap = handoff.await.unwrap();
+        assert_eq!(admission.available_permits(), 1);
+    }
+
+    #[test]
+    fn the_real_start_hands_off_its_slot_before_it_reaps() {
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let handoff = body
+            .find("hand_to_reaping(")
+            .expect("the real start hands its slot to the reaping pool");
+        let reap = body.find("terminate_and_reap(&mut child").unwrap();
+        assert!(
+            handoff < reap,
+            "the admission slot must be given back before the VM is reaped"
+        );
+        assert!(
+            !body.contains("_permit: OwnedSemaphorePermit"),
+            "the admission permit is named and released"
+        );
+        // Only a verified start waits for a reaping slot: a failed or expired one is torn down
+        // at once on its admission slot, so a full reaping pool cannot delay its SIGTERM.
+        let verified = body[..handoff]
+            .rfind("if verified_rec_and_guard.is_some()")
+            .expect("the handoff is for verified starts only");
+        assert!(
+            !body[verified..handoff].contains(';'),
+            "the handoff is that branch's body"
+        );
+        let failed = &body[handoff..reap];
+        assert!(
+            failed.contains("} else {\n        permit\n    };"),
+            "a failed or expired start keeps its admission slot: {failed}"
+        );
+    }
+
+    #[test]
+    fn the_demo_makes_its_stores_as_data_directories() {
+        // A store is a data directory (FCVM_DATA_DIR for its clones and pool), made with its
+        // reclaim area in one rename, so nothing sees it empty.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("pub async fn run(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("crate::paths::ensure_data_dir(store_dir)"));
+        assert!(!body.contains("crate::paths::ensure_dir(store_dir)"));
+    }
     #[tokio::test]
     async fn try_acquire_store_permit_skips_when_all_stores_saturated() {
         let dir = tempfile::tempdir().unwrap();
@@ -4005,6 +4226,7 @@ mod tests {
             run_id: "testrun0".to_string(),
             snapshot: None,
             stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
+            reaping: Arc::new(Semaphore::new(4)),
             remember_store: dir.path().to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
             remember_memory_dir: None,
@@ -4402,6 +4624,7 @@ exec sleep 30
         let fake_fcvm = dir.path().join("fake-fcvm.sh");
         let vsock_record = dir.path().join("vsock-dir.txt");
         let boot_args_record = dir.path().join("boot-args.txt");
+        let mem_record = dir.path().join("mem.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -4418,6 +4641,9 @@ if [ "$sub" = "podman" ]; then
   while [ $# -gt 0 ]; do
     if [ "$1" = "--vsock-dir" ]; then
       vdir="$2"
+      shift 2
+    elif [ "$1" = "--mem" ]; then
+      printf '%s' "$2" > "{mem_record}"
       shift 2
     else
       shift
@@ -4445,6 +4671,7 @@ fi
 exit 1
 "#,
             boot_args_record = boot_args_record.display(),
+            mem_record = mem_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -4515,6 +4742,13 @@ exit 1
         let inner = res.expect("ensure_base_snapshot deadlocked on child stderr pipe");
         inner.expect("ensure_base_snapshot should succeed once stderr is drained");
         let boot_args = std::fs::read_to_string(&boot_args_record).unwrap();
+        // 128 MiB left the masked guest no room to keep its page cache, and its clones no
+        // write set (BASE_MEMORY_MIB).
+        let mem: u32 = std::fs::read_to_string(&mem_record)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(mem >= 256, "the base VM boots with {mem} MiB");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");
