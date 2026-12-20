@@ -1272,19 +1272,17 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ┌─────────────────────────────────────────────────────────┐
 │ 8. Stream serial console logs                           │
 │    - Open serial console device                         │
-│    - Stream to stdout/file based on --logs flag         │
+│    - Stream to stdout                                   │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
-│ 9. Wait for readiness (if --wait-ready specified)       │
-│    - vsock: Wait for guest connection                   │
-│    - http: Poll HTTP endpoint                           │
-│    - log: Search serial console for pattern             │
-│    - exec: Execute command in guest                     │
+│ 9. Monitor health                                       │
+│    - Poll the guest until it reports healthy            │
+│    - --health-check URL adds an HTTP check              │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
-│ 10. Save snapshot (if --save-snapshot specified)        │
+│ 10. Save the pre-start snapshot (unless --no-snapshot)  │
 │     - create_snapshot(memory + disk)                    │
 └────────────────┬────────────────────────────────────────┘
                  ▼
@@ -2166,7 +2164,7 @@ fcvm snapshot ls
 **Purpose**: Write one snapshot as an archive, to copy it to another host.
 
 ```bash
-fcvm snapshot export <TAG> [--output <FILE>]
+fcvm snapshot export <TAG> [--output <FILE> | --without-image-disk <DIGEST>]
 
 # Over a pipe
 fcvm snapshot export nginx-warm | ssh other-host 'cat > nginx-warm.archive'
@@ -2203,6 +2201,15 @@ temporaries are left out.
   identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
   written. The pmem entries are checked
   as a restore checks them, before the first is opened and after the last is streamed.
+- `--without-image-disk <DIGEST>` leaves the image disk's data out of the stream, for a reader
+  that has it from an earlier export and puts it back where the disk's map ends. The result is
+  byte for byte what a whole export writes. No VM writes to an image disk, and every snapshot of
+  one image names the same file. DIGEST is the disk's digest in the trailer of that earlier
+  archive. An export that has read the disk whole keeps its digests
+  (`src/storage/sent_disk.rs`) under the file's inode, change time, modification time, length,
+  the places of its data, a sample of its bytes and the boot of the host. The export fails before
+  its first byte if nothing is kept under these, or if DIGEST or the snapshot's recorded identity
+  differs from what is kept. The caller then takes a whole export.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
   change refuses every archive that lists an external file, by its own check or, for an
@@ -2322,6 +2329,18 @@ That lock does not reach between a host and a guest that has the host's store th
 import or a launch in the guest that needs the disk fails, and says that the image has to be launched
 or imported on the machine that owns the store. The cost is that a guest cannot replace the disk
 that its own killed import left there. Only the host can.
+
+For the same reason a host and a guest can give one image disk its name at once, and the table of
+one could end up beside the disk of the other (#2820). So only the machine that owns the store
+names an image disk that is still arriving. An import in a guest waits until its disk is whole and
+gives it the name without a table, and a launch in a guest links its copy and never renames it over
+a disk that is there. The host binds the table to its disk: the table and a link of the disk lie in
+a directory of their own, `<disk>.arrival-<id>`, and `<disk>.arriving` is a relative link to the
+table there. A reader takes the table for the disk's own only while that link of the disk is the
+file under the disk's name; a disk with another disk's table counts as unfinished and is not
+restored. When a guest's disk got the name first, the host's import removes its own table and keeps
+the guest's disk. `src/storage/arrival.rs` and `src/setup/guest_files.rs` hold each interleaving
+of #2820 in a test.
 
 **Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
 of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone
@@ -2508,20 +2527,20 @@ pack is read, a chunk that does not unpack to the bytes with its digest is an er
 is put anywhere.
 
 The import copies the files and syncs them, so an installed overlay is whole after a loss of power.
-With `--throwaway` it links the files and syncs nothing. That is for a machine that nobody starts
-again, such as a container: on btrfs a copy and a sync both wait until the disk has written what it
-was given before, and beside a base that is still arriving that can be gigabytes. The digests are
-checked in both cases. No link leads out of a btrfs subvolume, and `snapshot create --overlay` leaves
-its files in one. Such files are copied, and fcvm logs that.
+With `--link` it links the files and syncs nothing. That is for a machine that nobody starts again,
+such as a container: on btrfs a copy and a sync both wait until the disk has written what it was
+given before, and beside a base that is still arriving that can be gigabytes. The digests are
+checked in both cases. No link leads out of a btrfs subvolume, and `snapshot create --overlay`
+leaves its files in one. Such files are copied, and fcvm logs that.
 
-With `--throwaway` the import also moves the base's disks into the overlay's snapshot and puts the
-overlay on them, so a start of its VM does not wait for that. The base has no disks after that, and
-neither have other overlays on it, whose disks are the base's. That is so after a failed import, too: to
-keep a second copy of the disks would be the wait that `--throwaway` is there to avoid. A VM of any of
-them is refused, as when a clone took a disk that was still arriving, unless `snapshot hold` has a copy
-of the base's disk ready. The next VM on the held memory still gets that one. The overlay's
-`config.json` still names the disks that the base had: that says which snapshot the base is, so its VM
-finds the base's list of pages (above).
+With `--throwaway` the import does the same, and also moves the base's disks into the overlay's
+snapshot and puts the overlay on them, so a start of its VM does not wait for that. The base has no
+disks after that, and neither have other overlays on it, whose disks are the base's. That is so
+after a failed import, too: to keep a second copy of the disks would be the wait that `--throwaway`
+is there to avoid. A VM of any of them is refused, as when a clone took a disk that was still
+arriving, unless `snapshot hold` has a copy of the base's disk ready. The next VM on the held memory
+still gets that one. The overlay's `config.json` still names the disks that the base had: that says
+which snapshot the base is, so its VM finds the base's list of pages (above).
 
 A disk that did not change has empty lists. One without lists is an error, since lists that were lost
 would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its
@@ -3243,7 +3262,7 @@ kill $CLONE_PID $SERVE_PID $BASELINE_PID
 
 ### POSIX Compliance (pjdfstest)
 
-The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via `make test-root` or `make container-test-root`.
+The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via `make test-root` or `make container-test-all`.
 
 **Test Counts**:
 - 237 total test files in pjdfstest

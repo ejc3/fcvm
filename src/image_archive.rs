@@ -111,36 +111,40 @@ pub(crate) fn debugfs(disk: &Path, request: &str) -> Result<std::process::Output
 
 /// The name of the image in the store at `store`, an ext4 image. A store whose files do not
 /// have the container's own ids is refused: the guest would map them with the subordinate
-/// range of this host's user, and the file does not say which range wrote them.
-pub fn name_in_store(store: &Path) -> Result<String> {
+/// range of this host's user, and the file does not say which range wrote them. Every refusal
+/// names `given`, the file the user gave, since `store` may be a copy under another name.
+pub fn name_in_store(store: &Path, given: &Path) -> Result<String> {
     let output = debugfs(store, &format!("cat {STORE_IMAGES}"))?;
     let images: Vec<StoredImage> = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
             "{} is no podman store: reading {STORE_IMAGES} in it: {}",
-            store.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            given.display(),
+            // debugfs names the disk it opened, which may be a copy under another name.
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .replace(&store.display().to_string(), &given.display().to_string())
         )
     })?;
     let [image] = images.as_slice() else {
-        anyhow::bail!("{} holds {} images, not one", store.display(), images.len());
+        anyhow::bail!("{} holds {} images, not one", given.display(), images.len());
     };
-    let owner = owner_of(store, STORE_IMAGES_DIR)?;
+    let owner = owner_of(store, given, STORE_IMAGES_DIR)?;
     anyhow::ensure!(
         (owner.0.as_str(), owner.1.as_str()) == ("0", "0"),
         "the files in {} do not have the container's ids: {STORE_IMAGES_DIR} belongs to {}:{}, \
          not to 0:0. Make the ext4 image as root, or with `podman unshare mkfs.ext4 -d`",
-        store.display(),
+        given.display(),
         owner.0,
         owner.1
     );
     let name = image.names.as_deref().and_then(|names| names.first());
     name.filter(|name| !name.is_empty())
         .cloned()
-        .with_context(|| format!("the image in {} has no name to run it by", store.display()))
+        .with_context(|| format!("the image in {} has no name to run it by", given.display()))
 }
 
 /// The uid and gid of `path` in the ext4 image at `store`.
-fn owner_of(store: &Path, path: &str) -> Result<(String, String)> {
+fn owner_of(store: &Path, given: &Path, path: &str) -> Result<(String, String)> {
     let output = debugfs(store, &format!("stat {path}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let mut words = text.split_whitespace();
@@ -149,7 +153,7 @@ fn owner_of(store: &Path, path: &str) -> Result<(String, String)> {
         (Some(uid), Some(gid)) => Ok((uid.to_string(), gid.to_string())),
         _ => anyhow::bail!(
             "debugfs names no owner of {path} in {}: {text}",
-            store.display()
+            given.display()
         ),
     }
 }
@@ -181,7 +185,7 @@ pub(crate) mod tests {
     }
 
     /// Give the store's image list the owner a builder would, which needs no root.
-    fn chown(store: &Path, uid: u32, gid: u32) {
+    pub(crate) fn chown(store: &Path, uid: u32, gid: u32) {
         for (field, id) in [("uid", uid), ("gid", gid)] {
             let set = crate::utils::sbin_command("debugfs")
                 .args(["-w", "-R"])
@@ -199,7 +203,7 @@ pub(crate) mod tests {
         let path = dir.path().join("store.ext4");
         let named = |images: Option<&str>| {
             write_store(&path, images);
-            name_in_store(&path).map_err(|error| format!("{error:#}"))
+            name_in_store(&path, &path).map_err(|error| format!("{error:#}"))
         };
         assert_eq!(
             named(Some(r#"[{"id":"1","names":["localhost/www:a"]}]"#)),
@@ -228,10 +232,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.ext4");
         write_store(&path, Some(r#"[{"names":["localhost/www:a"]}]"#));
-        name_in_store(&path).unwrap();
+        name_in_store(&path, &path).unwrap();
         for (uid, gid) in [(1000, 0), (0, 1000), (200000, 200000)] {
             chown(&path, uid, gid);
-            let error = format!("{:#}", name_in_store(&path).unwrap_err());
+            let error = format!("{:#}", name_in_store(&path, &path).unwrap_err());
             assert!(
                 error.contains(&format!("{uid}:{gid}, not to 0:0")),
                 "{error}"
