@@ -529,6 +529,155 @@ fn an_s1ptw_permission_fault_goes_to_the_guest_hypervisor_when_its_stage_2_forbi
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The patch that reads a SEQPACKET message its peer queued before closing, in the
+/// directory it lives in; every other guest patch set links to it.
+const SEQPACKET_EOF_PATCH: &str = "kernel/patches-default-7.3/0002-af_unix-read-a-seqpacket-message-queued-before-the-peer-closed.patch";
+
+/// The kernel files the patch changes or runs, excerpted in
+/// `tests/fixtures/af-unix-seqpacket-eof-<major>.<minor>`.
+const SEQPACKET_EOF_FILES: [&str; 2] = ["net/unix/af_unix.c", "net/core/datagram.c"];
+
+/// Every guest kernel table of rootfs-config.toml (`[kernel_profiles.<profile>.<arch>]`,
+/// the `host_kernel` tables below them left out): its name, release and `patches_dir`.
+fn guest_kernel_tables() -> Vec<(String, String, String)> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config: toml::Value = toml::from_str(
+        &fs::read_to_string(root.join("rootfs-config.toml")).expect("read rootfs-config.toml"),
+    )
+    .expect("parse rootfs-config.toml");
+    let mut tables = Vec::new();
+    for (profile, arches) in config["kernel_profiles"]
+        .as_table()
+        .expect("[kernel_profiles] is a table")
+    {
+        for (arch, table) in arches.as_table().into_iter().flatten() {
+            let Some(release) = table.get("kernel_version").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let name = format!("kernel_profiles.{profile}.{arch}");
+            let dir = table
+                .get("patches_dir")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("[{name}] names a patches_dir"));
+            tables.push((name, release.to_string(), dir.to_string()));
+        }
+    }
+    tables
+}
+
+/// The guest tables on the series the patch is cut from. The mountinfo pair pins
+/// 6.16.1 to measure one mountinfo patch and is not on it.
+fn seqpacket_eof_tables() -> Vec<(String, String, String)> {
+    let tables: Vec<_> = guest_kernel_tables()
+        .into_iter()
+        .filter(|(_, release, _)| release.starts_with("7.3."))
+        .collect();
+    assert!(!tables.is_empty(), "no guest kernel pins a 7.3 release");
+    tables
+}
+
+/// podman exec reads a command's output from conmon's SEQPACKET attach socket, so every
+/// guest kernel that runs containers needs the patch, not only the default one.
+#[test]
+fn every_7_3_guest_kernel_applies_the_seqpacket_eof_patch() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let patch = fs::canonicalize(root.join(SEQPACKET_EOF_PATCH)).expect("resolve the patch");
+    for (table, _, dir) in seqpacket_eof_tables() {
+        let applied = fs::read_dir(root.join(&dir))
+            .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "patch"))
+            .any(|path| fs::canonicalize(path).ok().as_ref() == Some(&patch));
+        assert!(
+            applied,
+            "[{table}] applies {dir}, which has no link to {SEQPACKET_EOF_PATCH}"
+        );
+    }
+}
+
+#[test]
+fn the_seqpacket_eof_fixture_is_cut_from_the_pinned_guest_kernels() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (table, release, _) in seqpacket_eof_tables() {
+        let fixture = root.join("tests/fixtures/af-unix-seqpacket-eof-7.3");
+        for file in SEQPACKET_EOF_FILES {
+            let text = fs::read_to_string(fixture.join(file))
+                .unwrap_or_else(|e| panic!("{} has no {file} excerpt: {e}", fixture.display()));
+            assert!(
+                text.contains(&format!("Linux v{release} {file}")),
+                "{}/{file} is not cut from Linux {release}, which [{table}] pins. Cut the same \
+                 line ranges again from that release and record its SHA-256 in the header.",
+                fixture.display()
+            );
+        }
+    }
+}
+
+/// Run the pinned guest kernel's `__unix_dgram_recvmsg()` and the datagram queue look and
+/// wait it calls, with `SEQPACKET_EOF_PATCH` applied to the excerpts in
+/// `tests/fixtures/af-unix-seqpacket-eof-7.3`, in a C harness whose peer sends a message
+/// and closes the socket between the reader's look at the queue and its look at
+/// `sk_shutdown` (fcvm #2447).
+///
+/// Without the patch the read returns 0, the end of the stream, with the message still
+/// queued: podman exec reads conmon's attach socket that way and exited 0 with none of the
+/// command's output. The harness fails on three rows without the patch (a first message,
+/// a last message after another, and a peek); the others pin the end with nothing queued,
+/// a message queued before the close, an open empty socket and the blocking reads, which
+/// the patch leaves as they were.
+#[test]
+fn a_seqpacket_message_queued_before_the_peer_closes_is_read_before_the_end() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let patch = root.join(SEQPACKET_EOF_PATCH);
+    let fixture = root.join("tests/fixtures/af-unix-seqpacket-eof-7.3");
+    let mut releases: Vec<String> = seqpacket_eof_tables()
+        .into_iter()
+        .map(|(_, release, _)| release)
+        .collect();
+    releases.sort();
+    releases.dedup();
+    let mut failures = Vec::new();
+    for release in releases {
+        let temp = tempfile::tempdir().expect("create the SEQPACKET fixture directory");
+        for file in SEQPACKET_EOF_FILES.iter().chain(&["harness.c"]) {
+            let dest = temp.path().join(file);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(fixture.join(file), &dest)
+                .unwrap_or_else(|e| panic!("copy the {file} excerpt: {e}"));
+        }
+        // Without the patch, run the release's own receive and fail on what it returns.
+        if patch.exists() {
+            let applied = Command::new("patch")
+                .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+                .arg(&patch)
+                .current_dir(temp.path())
+                .output()
+                .expect("run patch");
+            assert!(
+                applied.status.success(),
+                "{} does not apply to the {release} excerpts:\n{}{}",
+                patch.display(),
+                String::from_utf8_lossy(&applied.stdout),
+                String::from_utf8_lossy(&applied.stderr)
+            );
+        }
+        let harness = SanitizedHarness::build(
+            &temp.path().join("harness.c"),
+            &["-g", "-Werror=incompatible-pointer-types"],
+            &format!("the {release} SEQPACKET receive harness"),
+        );
+        let result = harness.run(&["matrix"]);
+        if !result.status.success() {
+            failures.push(format!(
+                "Linux {release} with{} {SEQPACKET_EOF_PATCH}:\n{}",
+                if patch.exists() { "" } else { "out" },
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.patch";
 
 /// Run the nested arm64 guest kernel's `kvm_vcpu_load_debug()` and
