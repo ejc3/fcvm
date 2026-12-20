@@ -15,6 +15,8 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use crate::storage::arrival;
+
 /// `[guest]`.
 #[derive(Debug, Default, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +89,34 @@ fn copy_under_digest_by(
     name: impl Fn(&str) -> String,
     copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
 ) -> Result<PathBuf> {
+    read_by(given, dir, name, &copy_beside)?.put_by(copy_beside)
+}
+
+/// A given file whose digest is known. Its copy has no name in the store yet.
+pub(crate) struct ReadFile {
+    given: PathBuf,
+    digest: String,
+    /// The copy that the digest was read from, or why there is none. `None` if the digest was known.
+    made: Option<Result<(super::StoreTemp, std::fs::File)>>,
+    stored: PathBuf,
+}
+
+/// The first half of [`copy_under_digest`]. [`ReadFile::put`] is the second, for a caller that has
+/// to lock the copy's name in between.
+pub(crate) fn read_under_digest(
+    given: &Path,
+    dir: &Path,
+    name: impl Fn(&str) -> String,
+) -> Result<ReadFile> {
+    read_by(given, dir, name, copy_beside)
+}
+
+fn read_by(
+    given: &Path,
+    dir: &Path,
+    name: impl Fn(&str) -> String,
+    copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+) -> Result<ReadFile> {
     let mut made = None;
     let digest = crate::utils::given_file_digest_by_copy(given, |from| {
         let copied = made.insert(copy_beside(from, given, dir));
@@ -95,34 +125,67 @@ fn copy_under_digest_by(
         Ok(bytes.try_clone()?)
     })?;
     let stored = dir.join(name(digest.trim_start_matches("sha256:")));
-    if stored.exists() {
-        return Ok(stored);
+    Ok(ReadFile {
+        given: given.to_path_buf(),
+        digest,
+        made,
+        stored,
+    })
+}
+
+impl ReadFile {
+    /// Where the store has the copy, or will have it.
+    pub(crate) fn stored(&self) -> &Path {
+        &self.stored
     }
-    let (temp, copy) = match made {
-        Some(made) => made?,
-        // The digest was known, and the store has no copy: this one is checked against it.
-        None => {
-            let (temp, copy) = copy_beside(&std::fs::File::open(given)?, given, dir)?;
-            anyhow::ensure!(
-                crate::utils::given_file_digest(temp.path())? == digest,
-                "{} changed while it was copied",
-                given.display()
-            );
-            (temp, copy)
+
+    /// Give the copy its name, unless the store has a whole file there. A disk that an import left
+    /// unfinished is replaced. For an image disk the caller holds the lock of the image.
+    pub(crate) fn put(self) -> Result<PathBuf> {
+        self.put_by(copy_beside)
+    }
+
+    fn put_by(
+        self,
+        copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+    ) -> Result<PathBuf> {
+        let Self {
+            given,
+            digest,
+            made,
+            stored,
+        } = self;
+        if arrival::is_whole(&stored)? {
+            return Ok(stored);
         }
-    };
-    temp.rename_into(&stored)
-        .with_context(|| format!("publishing {}", stored.display()))?;
-    super::give_store_entry_to_invoker(&stored);
-    if let Err(error) = crate::utils::remember_image_disk_digest(&stored, &copy, &digest) {
-        warn!(
-            stored = %stored.display(),
-            error = %format!("{error:#}"),
-            "could not record the copy's digest; whoever asks for it reads the copy again"
-        );
+        arrival::discard_incomplete(&stored)?;
+        let (temp, copy) = match made {
+            Some(made) => made?,
+            // The digest was known, and the store has no copy: this one is checked against it.
+            None => {
+                let dir = stored.parent().context("a stored file has a directory")?;
+                let (temp, copy) = copy_beside(&std::fs::File::open(&given)?, &given, dir)?;
+                anyhow::ensure!(
+                    crate::utils::given_file_digest(temp.path())? == digest,
+                    "{} changed while it was copied",
+                    given.display()
+                );
+                (temp, copy)
+            }
+        };
+        temp.rename_into(&stored)
+            .with_context(|| format!("publishing {}", stored.display()))?;
+        super::give_store_entry_to_invoker(&stored);
+        if let Err(error) = crate::utils::remember_image_disk_digest(&stored, &copy, &digest) {
+            warn!(
+                stored = %stored.display(),
+                error = %format!("{error:#}"),
+                "could not record the copy's digest; whoever asks for it reads the copy again"
+            );
+        }
+        info!(given = %given.display(), stored = %stored.display(), "copied a file into the store");
+        Ok(stored)
     }
-    info!(given = %given.display(), stored = %stored.display(), "copied a file into the store");
-    Ok(stored)
 }
 
 /// A synced copy of `from`, the open `given`, under a temporary name in `dir`. It shares the
