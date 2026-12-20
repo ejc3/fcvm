@@ -762,7 +762,7 @@ const MERGE_WRITES_PER_WORKER: u64 = 4096;
 /// punched, 1.3 s with each zero page written by its own call, and 0.80 s with the zeros written in one call with the
 /// data beside them, as this minimum does. Runs of 2 MiB took 0.48 s punched and 0.76 s written in one call per piece.
 /// The holes never took more disk than written zeros.
-const MERGE_MIN_PUNCH: u64 = 128 * 1024;
+pub(crate) const MERGE_MIN_PUNCH: u64 = 128 * 1024;
 
 /// The numbers a merge is cut by. fcvm merges with `MERGE_TUNING`; tests pass smaller ones.
 #[derive(Debug, Clone, Copy)]
@@ -1027,7 +1027,7 @@ fn piece_runs(
 }
 
 /// Punch a hole of `len` bytes at `offset` of `file`, keeping its length.
-fn punch_hole(file: &std::fs::File, offset: u64, len: u64) -> nix::Result<()> {
+pub(crate) fn punch_hole(file: &std::fs::File, offset: u64, len: u64) -> nix::Result<()> {
     use nix::fcntl::{fallocate, FallocateFlags};
 
     let offset = libc::off_t::try_from(offset).map_err(|_| nix::errno::Errno::EOVERFLOW)?;

@@ -2261,6 +2261,13 @@ pub struct SnapshotImportArgs {
     /// The name to install the overlay under
     #[arg(long, requires = "overlay")]
     pub tag: Option<String>,
+
+    /// This machine is thrown away and nobody needs the overlay after a loss of power: link the
+    /// overlay's files instead of copying them, and do not wait until they are on the disk. DIR
+    /// has to be on the snapshot store's filesystem, and nobody may write to its files again.
+    /// Where the disk is busy with something else, a copy and a sync wait for all of that.
+    #[arg(long, requires = "overlay")]
+    pub throwaway: bool,
 }
 
 /// Keep the memory of a snapshot until this command is ended. No VM runs for it. It is read from the
@@ -3321,6 +3328,8 @@ mod tests {
             "without a base"
         );
         assert!(!accepts(&["import", "--tag", "t"]));
+        assert!(accepts(&[&import[..], &["--throwaway"]].concat()));
+        assert!(!accepts(&["import", "--throwaway", "--input", "/f"]));
         assert!(!accepts(&[&import[..], &["--input", "/f"]].concat()));
         assert!(!accepts(&[&import[..], &["--input-dir", "/f"]].concat()));
     }

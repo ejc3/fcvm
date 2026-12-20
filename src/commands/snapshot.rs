@@ -261,8 +261,9 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
             overlay: Some(overlay),
             on: Some(on),
             tag: Some(tag),
+            throwaway,
             ..
-        }) => super::snapshot_overlay::import(&overlay, &on, &tag).await,
+        }) => super::snapshot_overlay::import(&overlay, &on, &tag, throwaway).await,
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
