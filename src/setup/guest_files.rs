@@ -146,7 +146,7 @@ impl ReadFile {
     /// removed with its temporary name, so a refused file is not kept in the store.
     pub(crate) fn put_checked<T>(
         self,
-        check: impl FnOnce(&Path) -> Result<T>,
+        mut check: impl FnMut(&Path) -> Result<T>,
     ) -> Result<(PathBuf, T)> {
         let mut checked = None;
         let stored = self.put_with(copy_beside, |path| {
@@ -166,7 +166,7 @@ impl ReadFile {
     fn put_with(
         self,
         copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
-        check: impl FnOnce(&Path) -> Result<()>,
+        mut check: impl FnMut(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
         let Self {
             given,
