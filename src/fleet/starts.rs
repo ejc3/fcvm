@@ -2575,6 +2575,14 @@ fn public_router(engine: Arc<SharedEngine>) -> Router {
         .with_state(engine)
 }
 
+/// The base VM's memory, and so every clone's. With the units below masked, a 128 MiB guest held
+/// 40 MiB of page cache with 1 MiB free; a clone reread its files after restore and wrote 50 MiB
+/// of guest memory in its first 2 s, over the write set's bound (`storage::write_set`), so no
+/// set was recorded and every page a clone wrote was a copy-on-write fault. Four pooled stores
+/// of 32 slots on a 96-core arm64 host: 80.6 verified starts a second at 128 MiB, 208.0 at 256.
+/// A clone holds privately only the pages it writes, so the size costs little per clone.
+const BASE_MEMORY_MIB: u32 = 256;
+
 /// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
 /// uses them, and in its 128 MiB they left so little memory that the guest read its programs
 /// back from the disk again and again, the OOM killer ran, and the boot could take longer than
@@ -2693,7 +2701,7 @@ async fn ensure_base_snapshot(
         "--network",
         net_mode,
         "--mem",
-        "128",
+        &BASE_MEMORY_MIB.to_string(),
         "--cpu",
         "1",
     ])
@@ -4632,6 +4640,7 @@ exec sleep 30
         let fake_fcvm = dir.path().join("fake-fcvm.sh");
         let vsock_record = dir.path().join("vsock-dir.txt");
         let boot_args_record = dir.path().join("boot-args.txt");
+        let mem_record = dir.path().join("mem.txt");
 
         // Fake `fcvm` binary:
         // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
@@ -4648,6 +4657,9 @@ if [ "$sub" = "podman" ]; then
   while [ $# -gt 0 ]; do
     if [ "$1" = "--vsock-dir" ]; then
       vdir="$2"
+      shift 2
+    elif [ "$1" = "--mem" ]; then
+      printf '%s' "$2" > "{mem_record}"
       shift 2
     else
       shift
@@ -4675,6 +4687,7 @@ fi
 exit 1
 "#,
             boot_args_record = boot_args_record.display(),
+            mem_record = mem_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -4745,6 +4758,13 @@ exit 1
         let inner = res.expect("ensure_base_snapshot deadlocked on child stderr pipe");
         inner.expect("ensure_base_snapshot should succeed once stderr is drained");
         let boot_args = std::fs::read_to_string(&boot_args_record).unwrap();
+        // 128 MiB left the masked guest no room to keep its page cache, and its clones no
+        // write set (BASE_MEMORY_MIB).
+        let mem: u32 = std::fs::read_to_string(&mem_record)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(mem >= 256, "the base VM boots with {mem} MiB");
         for unit in BASE_MASKED_UNITS {
             let mask = format!("systemd.mask={unit}");
             assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");
