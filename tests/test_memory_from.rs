@@ -732,8 +732,14 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
     let pool = fcvm::paths::vm_disks_dir().join(".pool");
     let of = generation_of(&snapshot)?;
     let ready = || -> Result<Option<PathBuf>> {
+        let euid = nix::unistd::geteuid().as_raw();
         for user in std::fs::read_dir(&pool)? {
-            for disk in std::fs::read_dir(user?.path())? {
+            let user = user?.path();
+            // Another user's directory (root's, 0700, once root has held on this store) is not ours to read.
+            if std::fs::symlink_metadata(&user)?.uid() != euid {
+                continue;
+            }
+            for disk in std::fs::read_dir(user)? {
                 let disk = disk?.path();
                 let name = disk.file_name().and_then(|name| name.to_str());
                 if name.is_some_and(|name| name.starts_with(&of) && name.ends_with(".raw")) {
