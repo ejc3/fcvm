@@ -207,6 +207,7 @@ class Pipeline:
         self.steps = {}         # each slot's current step
         self.stages = []        # [slot, stage, start, seconds] of every stage that ended, in order
         self.failed_stages = []  # the same, of the stages a failure ended, reported once run() ends
+        self.held_records = []   # a failed phase's archive receipts, printed after its stage rows
         self.stage_lock = threading.Lock()
         self.output_lock = threading.Lock()   # one writer for every JSON record the executor prints
         self.report_lock = threading.Lock()
@@ -265,12 +266,30 @@ class Pipeline:
             rows, self.failed_stages = self.failed_stages, []
             for row in rows:
                 self.print_stage(row[:4], row[4])
+            held, self.held_records = self.held_records, []
+            for record in held:
+                self.emit(record)
 
     def remaining(self, *, cleanup=False):
         require(cleanup or not self.cancelled.is_set(), "a parallel build or validation failed")
         seconds = int(self.deadline - self.clock())
         require(seconds > 0, "the image build reached its fixed deadline")
         return seconds
+
+    @contextlib.contextmanager
+    def call_turn(self, until):
+        """The broker's one invocation at a time. A poll of a command waits for its turn no longer
+        than the command's own deadline."""
+        if until is None:
+            with self.call_lock:
+                yield
+            return
+        if not self.call_lock.acquire(timeout=max(0, until - self.clock())):
+            raise TimeoutError("the builder command did not finish within its own limit")
+        try:
+            yield
+        finally:
+            self.call_lock.release()
 
     def call(self, action, slot=None, command_id=None, until=None):
         require(action in {"launch", "status", "reboot", "stop", "start", "seal", "cleanup", "credentials", "command_status"},
@@ -291,10 +310,12 @@ class Pipeline:
         # poll belongs to, and is checked again after the backoff, before the next request. A
         # slot's own retries stop once the build is cancelled; the cleanup's reads (no slot) go on.
         retry_until = failure = None
-        with self.call_lock:
+        with self.call_turn(until):
             while True:
-                require(action in {"cleanup", "status"} or not self.cancelled.is_set(),
+                require(action == "cleanup" or (action == "status" and not slot) or not self.cancelled.is_set(),
                         "a parallel build or validation failed")
+                if until is not None and self.clock() >= until:
+                    raise failure or TimeoutError("the builder command did not finish within its own limit")
                 if failure is not None and self.clock() >= retry_until:
                     raise failure
                 try:
@@ -505,11 +526,17 @@ class Pipeline:
                         and type(receipt.get("size")) is int and 0 < receipt["size"] <= limit
                         and isinstance(receipt.get("version_id"), str) and 0 < len(receipt["version_id"]) <= 1024
                         and receipt["version_id"] != "null", "invalid private diagnostics receipt")
-                self.emit({row: {"kind": kind, "phase": phase,
-                    **{key: receipt[key] for key in ("sha256", "size", "version_id")}}})
+                record = {row: {"kind": kind, "phase": phase,
+                    **{key: receipt[key] for key in ("sha256", "size", "version_id")}}}
             except Exception:
                 archived = False
-                self.emit({row: {"kind": kind, "phase": phase, "archived": False}})
+                record = {row: {"kind": kind, "phase": phase, "archived": False}}
+            if failed:
+                # Printed once run() ends, after the failure has stopped the other side.
+                with self.stage_lock:
+                    self.held_records.append(record)
+            else:
+                self.emit(record)
         return archived
 
     def security_update(self, slot):

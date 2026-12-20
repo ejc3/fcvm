@@ -64,18 +64,23 @@ fi
 
 # restore
 done_with() { rm -rf -- "$STATE" "$STATE.tmp"; say "$*"; exit 0; }
+# A restore marks TARGET before it extracts and unmarks it last, holding an exclusive lock on the mark
+# that its extraction children inherit. A marked target is partial, whatever the carry says now, and
+# an extraction a killed restore left running still holds the lock: the next restore waits for it,
+# then empties the target (the mark goes last, so a cleanup that stops part way is still marked).
+MARK="$TARGET/.cargo-carry-restoring"
+empty_target() { find "$TARGET" -mindepth 1 ! -path "$MARK" -delete && rm -f -- "$MARK"; }
+if [[ "$TARGET" == /* && "$TARGET" != *$'\n'* ]] && [ -d "$TARGET" ] && [ ! -L "$TARGET" ] && [ -e "$MARK" ] &&
+   { exec 9<"$MARK"; } 2>/dev/null; then
+  { flock -x 9 && empty_target; } || { say "cannot empty $TARGET after an interrupted restore"; exit 1; }
+  exec 9<&-
+fi
 [ -f "$STATE/key" ] || done_with "nothing carried; compiling"
 usable || done_with "no key or no target ('$KEY', '$TARGET'); compiling"
 want=$(printf 'key %s\ntarget %s\n' "$KEY" "$TARGET")
 have=$(head -n 2 "$STATE/key")
 [ "$have" = "$want" ] || done_with "carried for other inputs; compiling"
 if [ ! -d "$TARGET" ] || [ -L "$TARGET" ]; then done_with "no target directory at $TARGET; compiling"; fi
-# A restore that was killed part way left its marker in TARGET, with a partial tree around it: the
-# carry is still here, so empty the target and extract again. Any other content is cargo's own.
-MARK="$TARGET/.cargo-carry-restoring"
-if [ -e "$MARK" ]; then
-  find "$TARGET" -mindepth 1 -delete || { say "cannot empty $TARGET after an interrupted restore"; exit 1; }
-fi
 # A listing that fails is not an empty target.
 listing=$(find "$TARGET" -mindepth 1 -maxdepth 1 -print -quit) || done_with "cannot list $TARGET; compiling"
 [ -z "$listing" ] || done_with "$TARGET is not empty; left to cargo"
@@ -84,13 +89,12 @@ if [ -z "$sha" ] || [ "$(sha256sum "$STATE/target.tar.zst" 2>/dev/null | cut -d'
   done_with "the carried archive does not match its digest; compiling"
 fi
 t0=$EPOCHSECONDS
-# The marker is written first and removed last: while it is there the target is a restore in progress.
-: > "$MARK" || done_with "cannot mark $TARGET; compiling"
+{ exec 9>"$MARK"; } 2>/dev/null && flock -x 9 || done_with "cannot mark $TARGET; compiling"
 if zstd -q -d -c "$STATE/target.tar.zst" | tar -x --numeric-owner -C "$TARGET" && rm -f -- "$MARK"; then
   done_with "restored $TARGET in $((EPOCHSECONDS - t0)) s"
 fi
 # A partial tree must not stand for a build: empty it, and keep the directory itself, which the
 # checkout's target link points at (cargo does not create a directory through a dangling link). A
 # target that cannot be emptied fails the restore: the caller must not compile over it.
-find "$TARGET" -mindepth 1 -delete || { say "extracting into $TARGET failed and it cannot be emptied"; exit 1; }
+empty_target || { say "extracting into $TARGET failed and it cannot be emptied"; exit 1; }
 done_with "extracting into $TARGET failed; emptied it, compiling"

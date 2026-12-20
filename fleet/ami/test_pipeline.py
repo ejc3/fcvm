@@ -1520,7 +1520,41 @@ print("warm-log-permissions-pass")
             self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls, self.driver.cancelled.set))
             self.assertEqual(self.driver.call("status"), {"ok": True})
             return len(calls)
-        for name, work, calls in (("the command's deadline", command_deadline, 1),
+        def first_poll_past_the_deadline():
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls))
+            with self.assertRaises(TimeoutError):
+                self.driver.call("command_status", "host-build", command, until=self.now - 1)
+            return len(calls)
+        def waiting_for_the_turn():
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls))
+            held, release = threading.Event(), threading.Event()
+            def hold():
+                with self.driver.call_lock:
+                    held.set()
+                    release.wait(120)
+            holder = threading.Thread(target=hold)
+            holder.start()
+            held.wait(120)
+            try:
+                with self.assertRaises(TimeoutError):
+                    self.driver.call("command_status", "host-build", command, until=self.now + 1)
+            finally:
+                release.set()
+                holder.join()
+            return len(calls)
+        def cancelled_during_the_backoff():
+            calls = []
+            self.driver.sleep = lambda seconds: (self.driver.cancelled.set(), self.advance(seconds))
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls))
+            with self.assertRaises((ConnectionClosed, RuntimeError)):
+                self.driver.call("status", "host-build")
+            return len(calls)
+        for name, work, calls in (("the first poll past the command's deadline", first_poll_past_the_deadline, 0),
+                                  ("the wait for the broker's turn", waiting_for_the_turn, 0),
+                                  ("cancelled during the backoff", cancelled_during_the_backoff, 1),
+                                  ("the command's deadline", command_deadline, 1),
                                   ("a late wakeup, build deadline", late_wakeup, 1),
                                   ("a late wakeup, command deadline", late_wakeup_command, 1),
                                   ("a cancelled slot read", cancelled_slot_read, 1),
@@ -1550,24 +1584,29 @@ print("warm-log-permissions-pass")
                 time.sleep(0.0005)
                 return super().write(text)
         driver = self.driver
-        receipt = {"sha256": "8" * 64, "version_id": "v1", "size": 1}
+        driver.deadline = self.now + 100000
+        driver.builder_prefixes["host-build"] = "builders/example/"
         output = Slow()
-        stop = threading.Event()
+        stop, started = threading.Event(), threading.Event()
         def stages():
             while not stop.is_set():
                 with driver.timed("host-build", "launch"):
                     pass
+                started.set()
+        def receipt(slot, action, *arguments, **options):
+            return {"sha256": "8" * 64, "version_id": "v1", "size": 1}
         thread = threading.Thread(target=stages)
-        with patch.object(driver, "guest", return_value=receipt), contextlib.redirect_stdout(output):
+        with patch.object(driver, "guest", side_effect=receipt), contextlib.redirect_stdout(output):
             thread.start()
+            started.wait(120)
             for _ in range(40):
                 driver.archive_phase("host-build", "host", "prep", failed=False)
             stop.set()
             thread.join()
-        lines = output.getvalue().split("\n")
-        self.assertGreater(len(lines), 80)
-        for line in lines[:-1]:
-            json.loads(line)
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertGreaterEqual(sum("factoryStage" in record for record in records), 1)
+        self.assertEqual(sum("phaseLog" in record for record in records), 40)
+        self.assertEqual(sum("phaseSteps" in record for record in records), 40)
 
     def test_a_failed_validation_is_not_reported_as_a_passed_stage(self):
         self.worker.bad_proof = "guard"
@@ -1595,14 +1634,15 @@ print("warm-log-permissions-pass")
     def test_a_failed_phase_stops_the_other_side_before_its_archive_timing_row(self):
         class Output(io.StringIO):
             def write(output, text):
-                if '"stage": "archive"' in text and '"slot": "host-build"' in text:
+                if ('"stage": "archive"' in text and '"slot": "host-build"' in text) \
+                        or ('"phase"' in text and '"kind": "host"' in text):
                     archived.append(self.driver.cancelled.is_set())
                 return super().write(text)
         archived = []
         self.worker.fail_command = ("host-build", "host/build.sh prep")
         with contextlib.redirect_stdout(Output()), self.assertRaises(RuntimeError):
             self.run_driver()
-        self.assertEqual(archived, [True], "the failed phase's archive row waits for the stop")
+        self.assertEqual(archived, [True] * 3, "the failed phase's archive rows wait for the stop")
 
     def test_a_failed_stage_is_timed_before_it_waits_for_the_output_lock(self):
         test = self
@@ -1854,6 +1894,7 @@ print("warm-log-permissions-pass")
              contextlib.redirect_stdout(output):
             with self.assertRaises(RuntimeError) as caught:
                 self.driver.phase("host-build", "host", "build")
+            self.driver.print_failed_stages()    # run() prints a failed phase's receipts when it ends
         self.assertIs(caught.exception, error)
         self.assertNotIn("private-error-canary", output.getvalue())
         self.assertEqual(phase_rows(output.getvalue()),
@@ -4235,6 +4276,51 @@ class CargoCarryTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=120, env={**os.environ, **env})
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertNotIn("emptied it, compiling", result.stdout)
+
+    def test_a_cleanup_that_stops_part_way_keeps_the_restore_mark_until_the_target_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state, target, before = self.carried(tmp)
+            # extraction that fails after it has written everything
+            self.shim(root, "tar", '"$real" "$@"; exit 1')
+            # deletes what find was asked to delete except one entry, then fails
+            env = self.shim(root, "find", 'case "$*" in *-delete*) args=("${@/-delete/-depth}")\n'
+                'for entry in $("$real" "${args[@]}" -print); do case "$entry" in */fcvm|*/release) ;; *) rm -rf "$entry";; esac; done\n'
+                'exit 1;; esac\nexec "$real" "$@"')
+            result = subprocess.run(["bash", str(self.SCRIPT), "restore", str(state), str(target), self.KEY],
+                                    capture_output=True, text=True, timeout=120, env={**os.environ, **env})
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertTrue((target / "release" / "fcvm").exists(), "the shim left a partial tree")
+            self.assertIn("restored", self.run_carry("restore", state, target, self.KEY))
+            self.assertEqual(self.snapshot(target), before, "the retry emptied the partial tree and restored it whole")
+
+    def test_an_interrupted_restore_is_emptied_even_when_the_carry_is_gone_or_the_key_unreadable(self):
+        for name, change in {"the carry is gone": lambda state: shutil.rmtree(state), "no key": None}.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root, state, target, before = self.carried(tmp)
+                (target / "release").mkdir()
+                (target / "release" / "fcvm").write_text("partial")
+                (target / ".cargo-carry-restoring").write_text("")
+                if change:
+                    change(state)
+                self.run_carry("restore", state, target, "" if change is None else self.KEY)
+                self.assertEqual(list(target.iterdir()), [])
+
+    def test_a_retry_waits_for_the_extraction_a_killed_restore_left_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state, target, before = self.carried(tmp)
+            flag, log = root / "flag", root / "log"
+            env = self.shim(root, "tar", f'''if [ -e {flag} ]; then echo second >> {log}; exec "$real" "$@"; fi
+touch {flag}; sleep 2; "$real" "$@"; echo first-end >> {log}''')
+            first = subprocess.Popen(["bash", str(self.SCRIPT), "restore", str(state), str(target), self.KEY],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, **env})
+            deadline = time.monotonic() + 120      # hang guard: the shim creates the flag when its tar starts
+            while not flag.exists():
+                self.assertLess(time.monotonic(), deadline, "the extraction never started")
+                time.sleep(0.01)
+            first.kill(); first.wait()
+            self.assertIn("restored", self.run_carry("restore", state, target, self.KEY, env=env))
+            self.assertEqual(log.read_text().split(), ["first-end", "second"], "the retry started while the orphan still wrote")
+            self.assertEqual(self.snapshot(target), before)
 
     def test_save_skips_a_target_the_root_has_no_room_for_and_a_bad_key(self):
         for name, key, env in (("no room", self.KEY, {"CARRY_ROOM_GIB": str(1 << 30)}),
