@@ -2505,14 +2505,17 @@ The import copies the files and syncs them, so an installed overlay is whole aft
 With `--throwaway` it links the files and syncs nothing. That is for a machine that nobody starts
 again, such as a container: on btrfs a copy and a sync both wait until the disk has written what it
 was given before, and beside a base that is still arriving that can be gigabytes. The digests are
-checked in both cases.
+checked in both cases. No link leads out of a btrfs subvolume, and `snapshot create --overlay` leaves
+its files in one. Such files are copied, and fcvm logs that.
 
 With `--throwaway` the import also moves the base's disks into the overlay's snapshot and puts the
 overlay on them, so a start of its VM does not wait for that. The base has no disks after that, and
 neither have other overlays on it, whose disks are the base's. That is so after a failed import, too: to
 keep a second copy of the disks would be the wait that `--throwaway` is there to avoid. A VM of any of
 them is refused, as when a clone took a disk that was still arriving, unless `snapshot hold` has a copy
-of the base's disk ready. The next VM on the held memory still gets that one.
+of the base's disk ready. The next VM on the held memory still gets that one. The overlay's
+`config.json` still names the disks that the base had: that says which snapshot the base is, so its VM
+finds the base's list of pages (above).
 
 A disk that did not change has empty lists. One without lists is an error, since lists that were lost
 would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its

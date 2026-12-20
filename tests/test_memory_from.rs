@@ -606,6 +606,13 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     fcvm(&["snapshots", "delete", &changed, "--force"]).await?;
     fcvm(&[&install(&snapshot)[..], &[&changed, "--throwaway"]].concat()).await?;
     let (_fourth, fourth_pid) = start(on_base(&changed, &clone), &clone).await?;
+    // The base's list is still in the base's directory, and the VM starts with it.
+    let own = own_kib(vmm_of(fourth_pid)?)? << 10;
+    println!("a VM of the overlay on the base's disks has {own} bytes of its own");
+    assert!(
+        own >= without + 70_000_000,
+        "{own}, {without} without a list"
+    );
     assert_eq!(common::exec_in_vm(fourth_pid, &[sum]).await?, after);
     assert_eq!(common::exec_in_vm(fourth_pid, &[read]).await?, on_disk);
     common::kill_process(fourth_pid).await;

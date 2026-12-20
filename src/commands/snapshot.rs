@@ -1376,19 +1376,17 @@ async fn image_to_hold(snapshots: PathBuf, name: &str) -> Result<ImageToHold> {
     })
 }
 
-/// The disks that still arrive for the snapshot of `config`, to drop from the page cache later
-/// ([`crate::storage::arrival::open_incomplete_disks`]). Without them only their pages stay, so a
+/// Those of `disk`, a snapshot's root disk, the extra disks beside it and its `image` disk that
+/// still arrive, to drop from the page cache later ([`crate::storage::arrival::open_incomplete_disks`]). Without them only their pages stay, so a
 /// failure is logged.
 fn arriving_disks_of(
-    config: &crate::storage::SnapshotConfig,
+    disk: &Path,
+    image: Option<&Path>,
 ) -> Vec<crate::storage::arrival::ArrivingDisk> {
-    let image = config.metadata.image_disk_path.as_deref();
-    crate::storage::arrival::open_incomplete_disks(&config.disk_path, image).unwrap_or_else(
-        |error| {
-            warn!(error = %format!("{error:#}"), "arrived disks stay in the page cache");
-            Vec::new()
-        },
-    )
+    crate::storage::arrival::open_incomplete_disks(disk, image).unwrap_or_else(|error| {
+        warn!(error = %format!("{error:#}"), "arrived disks stay in the page cache");
+        Vec::new()
+    })
 }
 
 /// What `snapshot hold` needs of the snapshot `name`: its generation, the list of its memory's
@@ -1414,7 +1412,8 @@ async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
     let _image = image
         .map(super::podman::lock_incomplete_image_disk)
         .transpose()?;
-    Ok((config.generation_id, runs, arriving_disks_of(&config)))
+    let disks = arriving_disks_of(&config.disk_path, image);
+    Ok((config.generation_id, runs, disks))
 }
 
 /// What `waits` gives, or None when `cancel` comes first. `waits` is dropped then, so it only waits
@@ -4307,10 +4306,6 @@ async fn cmd_snapshot_run_inner(
          and what changed is only on the VM's copy"
     );
     super::snapshot_overlay::ensure_base(&snapshot_config, &snapshot_name)?;
-    super::snapshot_overlay::find_disks(
-        &mut snapshot_config,
-        &paths::snapshot_dir().join(&snapshot_name),
-    )?;
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
@@ -5547,11 +5542,15 @@ async fn cmd_snapshot_run_inner(
     }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
+    let source_disk_path = setup_try!(super::snapshot_overlay::root_disk(
+        &snapshot_config,
+        &snapshot_dir
+    ));
     let cached_disk = cached_disk_of(args.take_cached_disk, &snapshot_shared_lock, &snapshot_dir);
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         memory_backend,
-        source_disk_path: snapshot_config.disk_path.clone(),
+        source_disk_path,
         disk_extents: snapshot_config.disk_extents,
         // That copy is of the base's disk, without the overlay.
         ready_disk_of: (args.memory_base.is_some() && !overlay_is_on_disks)
@@ -5760,7 +5759,10 @@ async fn cmd_snapshot_run_inner(
         None => None,
     };
     // Before the clone takes them, and while the locks of the snapshot and of the image are held.
-    let arriving_disks = arriving_disks_of(&snapshot_config);
+    let arriving_disks = arriving_disks_of(
+        &restore_config.source_disk_path,
+        snapshot_config.metadata.image_disk_path.as_deref(),
+    );
     // Host-observed end-to-end restore clock: from the start of the restore
     // call through the guest's ACK, and from the prefill when guest memory was
     // prefilled, since that copy is part of loading it. Published as ack_ms in

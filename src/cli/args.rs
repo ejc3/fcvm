@@ -2265,8 +2265,9 @@ pub struct SnapshotImportArgs {
     /// This machine is thrown away after the overlay's VM, and nobody needs the snapshots after a
     /// loss of power. Put the overlay on BASE's disks now and not when its VM starts: BASE and the
     /// other overlays on it have no disks after that, also when the import fails. Link the
-    /// overlay's files instead of copying them, and do not wait until anything is on the disk. DIR
-    /// has to be on the snapshot store's filesystem, and nobody may write to its files again.
+    /// overlay's files instead of copying them, and do not sync anything. Files that no link leads
+    /// to, because DIR is on another filesystem or is a btrfs subvolume, are copied. Nobody may
+    /// write to the files in DIR again.
     #[arg(
         long,
         requires = "overlay",
