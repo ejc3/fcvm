@@ -6546,7 +6546,7 @@ async fn reflink_disks_to_snapshot(
 /// Atomically replace `final_dir` with `temp_dir`: move any existing dir aside, rename the
 /// temp dir into place, then remove the old. Shared by the snapshot-create paths so a
 /// finalized snapshot directory always appears atomically.
-async fn atomic_replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
+pub(crate) async fn atomic_replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
     failpoint::hit_async("snapshot.install.pre_rename").await;
     let result = replace_dir(temp_dir, final_dir).await;
     if result.is_ok() {
@@ -6556,6 +6556,16 @@ async fn atomic_replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
 }
 
 async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
+    // Root's snapshot in a store another user owns is that user's before it has its name
+    // (#2839, `storage::handover`).
+    {
+        let (temp_dir, final_dir) = (temp_dir.to_path_buf(), final_dir.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            crate::storage::handover::hand_staged_dir(&temp_dir, &final_dir)
+        })
+        .await
+        .context("the snapshot hand-over task panicked")??;
+    }
     if final_dir.exists() {
         let old = snapshot_sibling(final_dir, "old");
         let _ = crate::storage::disk::remove_snapshot_dir(&old).await;
@@ -8092,21 +8102,9 @@ pub async fn create_disk_only_snapshot_core(
         .context("writing disk-only snapshot config")?;
 
     // Atomic replace into the final location.
-    if snapshot_dir.exists() {
-        let old = snapshot_sibling(&snapshot_dir, "old");
-        let _ = crate::storage::disk::remove_snapshot_dir(&old).await;
-        tokio::fs::rename(&snapshot_dir, &old)
-            .await
-            .context("moving old snapshot aside")?;
-        tokio::fs::rename(&temp_snapshot_dir, &snapshot_dir)
-            .await
-            .context("finalizing snapshot")?;
-        let _ = crate::storage::disk::remove_snapshot_dir(&old).await;
-    } else {
-        tokio::fs::rename(&temp_snapshot_dir, &snapshot_dir)
-            .await
-            .context("finalizing snapshot")?;
-    }
+    replace_dir(&temp_snapshot_dir, &snapshot_dir)
+        .await
+        .context("finalizing snapshot")?;
 
     info!(snapshot = %snapshot_config.name, "disk-only snapshot created");
     Ok(())

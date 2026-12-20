@@ -590,7 +590,10 @@ pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Res
 }
 
 /// [`publish`] without the sync. Returns `root`, open.
-pub(super) fn put_in_place(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<File> {
+pub(crate) fn put_in_place(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<File> {
+    // Root's import into a store another user owns is that user's before it has its name
+    // (#2839, `storage::handover`).
+    crate::storage::handover::hand_staged_dir(staging, dir)?;
     let root_dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
     let name = |path: &Path| {
         path.file_name()

@@ -85,12 +85,7 @@ pub(crate) fn staging_tag(name: &str) -> Option<&str> {
 /// without it could miss a create that starts meanwhile.
 fn hold_unless_created(snapshot_dir: &Path, tag: &str) -> std::io::Result<Option<File>> {
     let lock = crate::commands::common::snapshot_sibling(&snapshot_dir.join(tag), "lock");
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock)?;
+    let file = crate::utils::open_shared_lock_file(&lock)?;
     match file.try_lock_shared().map_err(std::io::Error::from) {
         Ok(()) => Ok(Some(file)),
         Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
