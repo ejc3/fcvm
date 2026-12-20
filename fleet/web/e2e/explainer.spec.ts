@@ -371,7 +371,7 @@ test("Space on the About icon during a Minecraft take-over opens the card and se
     await expect(card(page)).toHaveCount(0);
     await page.getByTestId("mc-take-mc-2").click();
     await expect(page.getByTestId("mc-panel")).toBeVisible();
-    await expect.poll(() => page.evaluate(() => window.__minecraft!.driver() !== null)).toBe(true);
+    await expect.poll(() => page.evaluate(() => window.__minecraft!.view().panel?.driving === true)).toBe(true);
     const open = page.getByTestId("explainer-open").filter({ visible: true }).first();
     await open.focus();
     const before = views.length;
@@ -433,4 +433,17 @@ test("closing the wall's card before the first snapshot keeps focus on a control
     return a && a !== document.body && a.getClientRects().length > 0 ? a.getAttribute("data-testid") : null;
   });
   expect(at, "focus is on a visible control, not the page").not.toBeNull();
+});
+
+test("on a phone's wall before the first snapshot, closing the card focuses What is this?, not the menu that opens nothing", async ({ page }, info) => {
+  test.skip(info.project.name !== "iphone", "the phone row has the menu and no About icon");
+  let opened!: () => void;
+  const live = new Promise<void>((resolve) => (opened = resolve));
+  await page.routeWebSocket(/\/live$/, () => opened());
+  await page.goto(href("wall"));
+  await live;
+  await hydrated(page);
+  await page.keyboard.press("Escape");
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.getByTestId("landing-button")).toBeFocused();
 });

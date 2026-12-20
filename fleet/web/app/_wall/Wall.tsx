@@ -909,7 +909,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             {live}
             <div className="actions">
               <GithubLink href={view.isolation.link.href} label={GITHUB_LABEL} />
-              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" data-explainer-return="" onClick={(e) => openDrawer("about", e.currentTarget)}>
+              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" data-explainer-return={view.play ? "" : undefined} onClick={(e) => openDrawer("about", e.currentTarget)}>
                 <MenuIcon />
               </button>
             </div>
