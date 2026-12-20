@@ -2166,7 +2166,7 @@ fcvm snapshot ls
 **Purpose**: Write one snapshot as an archive, to copy it to another host.
 
 ```bash
-fcvm snapshot export <TAG> [--output <FILE>]
+fcvm snapshot export <TAG> [--output <FILE> | --without-image-disk <DIGEST>]
 
 # Over a pipe
 fcvm snapshot export nginx-warm | ssh other-host 'cat > nginx-warm.archive'
@@ -2203,6 +2203,15 @@ temporaries are left out.
   identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
   written. The pmem entries are checked
   as a restore checks them, before the first is opened and after the last is streamed.
+- `--without-image-disk <DIGEST>` leaves the image disk's data out of the stream, for a reader
+  that has it from an earlier export and puts it back where the disk's map ends. The result is
+  byte for byte what a whole export writes. No VM writes to an image disk, and every snapshot of
+  one image names the same file. DIGEST is the disk's digest in the trailer of that earlier
+  archive. An export that has read the disk whole keeps its digests
+  (`src/storage/sent_disk.rs`) under the file's inode, change time, modification time, length,
+  the places of its data, a sample of its bytes and the boot of the host. The export fails before
+  its first byte if nothing is kept under these, or if DIGEST or the snapshot's recorded identity
+  differs from what is kept. The caller then takes a whole export.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
   change refuses every archive that lists an external file, by its own check or, for an

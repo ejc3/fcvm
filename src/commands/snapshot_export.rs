@@ -27,6 +27,11 @@
 //!   then the disk is in the archive, which gets no trailer, so no reader accepts it. An
 //!   identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
 //!   written.
+//! - After that, the disk's digests are kept (`storage::sent_disk`), and an export that is asked to
+//!   (`--without-image-disk`) leaves the disk's data out of the stream instead of reading it again.
+//!   The stream is an archive once the reader has put the data back, and it then has every byte
+//!   that a whole export writes. If anything about the disk is not as it was, the export fails
+//!   before its first byte.
 //! - A pmem entry is immutable and is recorded by inode, length and modification time, so
 //!   the export runs the check a restore runs (`check_snapshot_pmem_images`) before the
 //!   first entry is opened and again after the last one is streamed.
@@ -94,6 +99,7 @@ use crate::hypervisor::Backend;
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
 use crate::storage::pmem_store::is_open_elsewhere;
+use crate::storage::sent_disk::{Key, SentDisk};
 use crate::storage::snapshot::{snapshot_disk_dir, SNAPSHOT_DISK_FILE, SNAPSHOT_MEMORY_FILE};
 use crate::storage::snapshot_archive::{
     ArchiveManifest, ArchiveWriter, ContentSha256, EntryRecord, ExternalRole, FileRuns,
@@ -141,7 +147,13 @@ pub async fn cmd_snapshot_export(args: SnapshotExportArgs) -> Result<()> {
         Some(output) => export_to_file(&host, &args.tag, output).await?,
         None => {
             let stdout = archive_output(&std::io::stdout())?;
-            export_snapshot(&host, &args.tag, stdout).await?.1
+            let options = Options {
+                without_image_disk: args.without_image_disk.clone(),
+                replaces: None,
+            };
+            export_snapshot_with(&host, &args.tag, stdout, options)
+                .await?
+                .1
         }
     };
     info!(
@@ -310,7 +322,11 @@ async fn write_output_file(
         .mode(0o600)
         .open(temp)
         .with_context(|| format!("creating {}", temp.display()))?;
-    let (file, entries) = export_snapshot_replacing(host, tag, file, replaces).await?;
+    let options = Options {
+        replaces,
+        without_image_disk: None,
+    };
+    let (file, entries) = export_snapshot_with(host, tag, file, options).await?;
     let (temp, output) = (temp.to_path_buf(), output.to_path_buf());
     tokio::task::spawn_blocking(move || -> Result<()> {
         file.sync_all()
@@ -326,11 +342,8 @@ async fn write_output_file(
     Ok(entries)
 }
 
-/// Write snapshot `tag` to `out` as one archive, and give `out` back with one record per
-/// file written. `out` is written through a buffer of [`OUTPUT_BUFFER`] bytes, flushed
-/// before this returns.
-///
-/// On an error `out` holds an archive without a trailer, or nothing.
+/// [`export_snapshot_with`] of the whole snapshot.
+#[cfg(test)]
 pub(crate) async fn export_snapshot<W>(
     host: &ExportHost,
     tag: &str,
@@ -339,7 +352,7 @@ pub(crate) async fn export_snapshot<W>(
 where
     W: Write + Send + 'static,
 {
-    export_snapshot_replacing(host, tag, out, None).await
+    export_snapshot_with(host, tag, out, Options::default()).await
 }
 
 /// The identity of a file: its device and inode.
@@ -351,14 +364,28 @@ impl FileId {
         Self(metadata.dev(), metadata.ino())
     }
 }
+/// What an export does beyond writing the archive of a snapshot.
+#[derive(Default)]
+struct Options {
+    /// The file that the archive takes the name of, which the export must not read.
+    replaces: Option<FileId>,
+    /// The digest of the image disk's entry in an earlier archive. Its data is left out then
+    /// (`SnapshotExportArgs::without_image_disk`).
+    without_image_disk: Option<String>,
+}
 
-/// [`export_snapshot`], for an archive that will be renamed over the existing file
-/// `replaces`. The export fails before it writes anything when that file is one it reads.
-async fn export_snapshot_replacing<W>(
+/// Write snapshot `tag` to `out` as one archive, and give `out` back with one record per
+/// file written. `out` is written through a buffer of [`OUTPUT_BUFFER`] bytes, flushed
+/// before this returns.
+///
+/// On an error `out` holds an archive without a trailer, or nothing. It holds nothing when the
+/// export would read the file that the archive will replace, or does not know the image disk that
+/// it is asked to leave out.
+async fn export_snapshot_with<W>(
     host: &ExportHost,
     tag: &str,
     out: W,
-    replaces: Option<FileId>,
+    options: Options,
 ) -> Result<(W, Vec<EntryRecord>)>
 where
     W: Write + Send + 'static,
@@ -432,7 +459,7 @@ where
             &generation,
             memory,
             out,
-            replaces,
+            options,
         )
     })
     .await
@@ -547,7 +574,7 @@ fn write_archive<W: Write>(
     generation: &SnapshotGeneration,
     memory: Option<MarkedMemory>,
     out: W,
-    replaces: Option<FileId>,
+    options: Options,
 ) -> Result<(W, Vec<EntryRecord>)> {
     // The check a restore makes of the pmem entries, before any of them is opened and
     // again once the last one is streamed: an entry is recorded by inode, length and
@@ -576,7 +603,7 @@ fn write_archive<W: Write>(
         &externals,
     )?;
     let files = snapshot_files(dir, memory.is_some())?;
-    if let Some(replaces) = replaces {
+    if let Some(replaces) = options.replaces {
         ensure_not_read(
             replaces,
             dir,
@@ -587,10 +614,20 @@ fn write_archive<W: Write>(
         )?;
     }
 
-    // Those of these that the archive does not get are dropped behind the threads that read them.
-    let mut memory = memory.map(Arc::new);
+    // Before anything reads the image disk, and the samples of it are read next.
     let image_disk = externals.first().filter(|disk| disk.identity().is_some());
     let mut cold_image_disk = image_disk.map(cold).transpose()?.flatten();
+    let mut left_out = match &options.without_image_disk {
+        Some(digest) => Some(known_image_disk(tag, externals.first(), digest)?),
+        None => None,
+    };
+
+    // Those of these that the archive does not get are dropped behind the threads that read them.
+    let mut memory = memory.map(Arc::new);
+    let image_disk = image_disk.filter(|_| left_out.is_none());
+    // Without it, the next export reads the disk again.
+    let image_disk_key =
+        image_disk.and_then(|disk| Key::of(&disk.file, &FileRuns::of(&disk.file).ok()?).ok());
     let ahead = memory.iter().map(|memory| &memory.file);
     let ahead =
         host.processors > 2 && has_room_for(ahead.chain(image_disk.map(|disk| &disk.file)))?;
@@ -672,6 +709,14 @@ fn write_archive<W: Write>(
         }
 
         for external in &externals {
+            if let Some((runs, record)) = left_out.take() {
+                writer.append_external_left_out(&external.file, runs, &record)?;
+                entries.push(record);
+                if let Some(file) = cold_image_disk.take() {
+                    give_back(Box::new(file));
+                }
+                continue;
+            }
             let (cold, record) = match (external.identity(), hashed.take()) {
                 (None, _) => {
                     let cold = cold(external)?;
@@ -682,6 +727,7 @@ fn write_archive<W: Write>(
                     let bytes = joined(bytes)?;
                     ensure_same_bytes(tag, external, &sent, &bytes.record)?;
                     ensure_is_the_recorded_build(tag, external, recorded, &bytes.sha256)?;
+                    remember_image_disk(external, image_disk_key.as_ref(), &sent);
                     (cold_image_disk.take(), sent)
                 }
                 (Some(recorded), None) => {
@@ -690,6 +736,7 @@ fn write_archive<W: Write>(
                     let sent = append_external(&mut writer, external, None, Some(&mut show))?;
                     let sha256 = content.finish(sent.len)?;
                     ensure_is_the_recorded_build(tag, external, recorded, &sha256)?;
+                    remember_image_disk(external, image_disk_key.as_ref(), &sent);
                     (cold_image_disk.take(), sent)
                 }
             };
@@ -877,6 +924,56 @@ fn ensure_is_the_recorded_build(
         disk.manifest.path.display()
     );
     Ok(())
+}
+
+/// Keep what the export found out about the image disk `disk`, whose bytes are the build that the
+/// snapshot recorded. A failure costs the next export a read of the disk and nothing else.
+fn remember_image_disk(disk: &External, before: Option<&Key>, sent: &EntryRecord) {
+    let (Some(before), Some(sha256)) = (before, disk.identity()) else {
+        return;
+    };
+    let sent = SentDisk {
+        sha256: sha256.to_string(),
+        record: sent.clone(),
+    };
+    let path = &disk.manifest.path;
+    if let Err(error) = crate::storage::sent_disk::remember(path, &disk.file, before, &sent) {
+        warn!(
+            image_disk = %path.display(),
+            error = %format!("{error:#}"),
+            "could not keep the image disk's digests, so the next export reads the disk again"
+        );
+    }
+}
+
+/// Where the image disk `disk` has its data and what the trailer says of it, without a read of the
+/// disk. Fails unless an earlier export on this host found all of this out, the disk is unchanged
+/// since, it is the build that the snapshot recorded, and its entry has the `wanted` digest.
+fn known_image_disk(
+    tag: &str,
+    disk: Option<&External>,
+    wanted: &str,
+) -> Result<(FileRuns, EntryRecord)> {
+    let (disk, recorded) = disk
+        .and_then(|disk| Some((disk, disk.identity()?)))
+        .with_context(|| format!("snapshot '{tag}' has no image disk with a recorded identity"))?;
+    let path = &disk.manifest.path;
+    let refused = || format!("the image disk {} cannot be left out", path.display());
+    let runs = FileRuns::of(&disk.file).with_context(refused)?;
+    let sent = crate::storage::sent_disk::recall(path, &disk.file, &runs).with_context(refused)?;
+    ensure!(
+        sent.record.sha256 == wanted,
+        "the image disk {} cannot be left out: its entry has the digest {} and not {wanted}",
+        path.display(),
+        sent.record.sha256
+    );
+    ensure!(
+        sent.sha256 == recorded,
+        "the image disk {} cannot be left out: it is not the build snapshot '{tag}' was taken \
+         against",
+        path.display()
+    );
+    Ok((runs, sent.record))
 }
 
 /// The files outside its directory that the snapshot's config names and an archive carries,
@@ -2689,6 +2786,140 @@ pub(crate) mod tests {
         );
     }
 
+    /// Where `archive` has the data of its image disk.
+    fn image_disk_data(archive: &[u8]) -> std::ops::Range<usize> {
+        let (_, files) = read_archive(archive).unwrap();
+        let disk = files
+            .iter()
+            .find(|file| file.name == Path::new("external/0"))
+            .unwrap();
+        let runs = disk.runs.iter();
+        let data: Vec<u8> = runs
+            .flat_map(|(start, end)| &disk.bytes[*start as usize..*end as usize])
+            .copied()
+            .collect();
+        let start = find(archive, &data[..4096]).unwrap();
+        assert_eq!(&archive[start..start + data.len()], &data[..], "control");
+        start..start + data.len()
+    }
+
+    /// `archive` without the second in which its export began, which each header has.
+    fn without_times(mut archive: Vec<u8>) -> Vec<u8> {
+        let mut reader = tar::Archive::new(&archive[..]);
+        let entries = reader.entries().unwrap().raw(true);
+        let headers: Vec<_> = entries
+            .map(|entry| entry.unwrap().raw_header_position() as usize)
+            .collect();
+        assert!(headers.len() > 4, "control: {} headers", headers.len());
+        for at in headers {
+            // The time and, after it, the checksum of the header.
+            archive[at + 136..at + 156].fill(0);
+        }
+        archive
+    }
+
+    fn without(digest: &str) -> Options {
+        Options {
+            without_image_disk: Some(digest.to_string()),
+            replaces: None,
+        }
+    }
+
+    /// Lets the change time of the image disk become older than what is kept needs.
+    fn settle(disk: &Path) {
+        let disk = File::open(disk).unwrap();
+        while Key::of(&disk, &FileRuns::of(&disk).unwrap()).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The digest of the image disk's entry, from a whole export of `fake`.
+    async fn export_whole(fake: &Fake) -> (Vec<u8>, String) {
+        let (archive, entries) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+        let disk = entries.iter().find(|entry| entry.name == "external/0");
+        (archive, disk.unwrap().sha256.clone())
+    }
+
+    /// The archive without the image disk's data is the whole one once the data is put back.
+    #[tokio::test]
+    async fn an_image_disk_that_is_known_is_left_out_and_every_other_byte_is_the_same() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        settle(&externals.image_disk);
+        let (_, digest) = export_whole(&fake).await;
+
+        let (whole, _) = export_whole(&fake).await;
+        let (short, entries) = export_snapshot_with(&fake.host, TAG, Vec::new(), without(&digest))
+            .await
+            .unwrap();
+        let data = image_disk_data(&whole);
+        assert_eq!(short.len(), whole.len() - data.len());
+        let (before, after) = short.split_at(data.start);
+        let put_back = [before, &whole[data], after].concat();
+        assert!(without_times(put_back) == without_times(whole));
+        assert!(entries.iter().any(|entry| entry.sha256 == digest));
+        assert!(
+            read_archive(&short).is_err(),
+            "a reader accepted an archive without the data of its image disk"
+        );
+    }
+
+    /// Whatever is not as it was makes the export fail before it writes a byte, so the caller can
+    /// take a whole one instead.
+    #[tokio::test]
+    async fn an_image_disk_that_is_not_surely_known_is_never_left_out() {
+        async fn refused(fake: &Fake, digest: &str, why: &str) {
+            let out = SharedBuf::default();
+            let error = export_snapshot_with(&fake.host, TAG, out.clone(), without(digest))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("left out although: {why}"));
+            let message = format!("{error:#}");
+            assert!(message.contains(why), "{message}");
+            assert!(out.bytes().is_empty(), "it wrote before it failed: {why}");
+        }
+        let (fake, externals) = fake_snapshot_with_externals();
+        let path = &externals.image_disk;
+        let nothing = "0".repeat(64);
+        settle(path);
+        refused(&fake, &nothing, "no export on this host has read it").await;
+
+        let (_, digest) = export_whole(&fake).await;
+        refused(&fake, &nothing, "and not 000").await;
+
+        // One byte that no sample covers, with the old modification time set again.
+        let disk = File::options().read(true).write(true).open(path).unwrap();
+        let before = disk.metadata().unwrap();
+        let at = MIB + PAGE + 1;
+        let mut byte = [0];
+        disk.read_exact_at(&mut byte, at).unwrap();
+        disk.write_all_at(&[byte[0] ^ 1], at).unwrap();
+        disk.set_modified(before.modified().unwrap()).unwrap();
+        let after = disk.metadata().unwrap();
+        assert_eq!(
+            (after.mtime(), after.mtime_nsec()),
+            (before.mtime(), before.mtime_nsec())
+        );
+        refused(&fake, &digest, "changed a moment ago").await;
+        settle(path);
+        refused(&fake, &digest, "no export on this host has read it").await;
+        disk.write_all_at(&byte, at).unwrap();
+        settle(path);
+        refused(&fake, &digest, "no export on this host has read it").await;
+
+        // Control: a whole export of the disk as it is now makes it known again.
+        let (_, again) = export_whole(&fake).await;
+        assert_eq!(again, digest);
+        export_snapshot_with(&fake.host, TAG, Vec::new(), without(&digest))
+            .await
+            .unwrap();
+
+        // The snapshot was taken against another build.
+        fake.edit_config(|config| {
+            config.metadata.image_disk_identity = Some(format!("sha256:{nothing}"));
+        });
+        refused(&fake, &digest, "is not the build snapshot").await;
+    }
+
     /// The name was a regular file, or free, when the export began, and is a link by the
     /// time the archive is whole: the rename is refused, the link stays a link and the
     /// archive keeps its temporary name for the caller to remove.
@@ -3285,6 +3516,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_image_disk_that_a_vm_has_open_stays_in_the_page_cache() {
         let (fake, externals) = fake_snapshot_with_externals();
+        settle(&externals.image_disk);
         for with_a_vm in [true, false] {
             let disk = File::open(&externals.image_disk).unwrap();
             disk.sync_all().unwrap();
@@ -3293,12 +3525,21 @@ pub(crate) mod tests {
             assert_eq!(cached, Some(false), "control: it is not cached");
             let vm = with_a_vm.then_some(disk);
 
-            export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+            let (_, digest) = export_whole(&fake).await;
 
             drop(vm);
             let disk = File::open(&externals.image_disk).unwrap();
             let cached = any_page_cached(&disk, IMAGE_DISK_LEN);
             assert_eq!(cached, Some(with_a_vm));
+
+            // Nor do the samples stay that an export without the disk reads of it.
+            posix_fadvise(&disk, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED).unwrap();
+            drop(disk);
+            export_snapshot_with(&fake.host, TAG, Vec::new(), without(&digest))
+                .await
+                .unwrap();
+            let disk = File::open(&externals.image_disk).unwrap();
+            assert_eq!(any_page_cached(&disk, IMAGE_DISK_LEN), Some(false));
         }
     }
 
