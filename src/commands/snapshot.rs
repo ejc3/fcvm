@@ -252,6 +252,7 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Serve(serve_args) => cmd_snapshot_serve(serve_args).await,
         SnapshotCommands::Run(run_args) => cmd_snapshot_run(*run_args).await,
         SnapshotCommands::Hold(hold_args) => cmd_snapshot_hold(hold_args).await,
+        SnapshotCommands::PrefaultList(args) => super::snapshot_prefault::cmd(args).await,
         SnapshotCommands::Ls => cmd_snapshot_ls().await,
         SnapshotCommands::Export(export_args) => {
             super::snapshot_export::cmd_snapshot_export(export_args).await
@@ -5124,9 +5125,16 @@ async fn cmd_snapshot_run_inner(
             overlay,
         ));
         let socket_path = server.socket_path();
-        let cancel = setup.implicit_uffd_cancel.clone();
-        setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
-        MemoryBackend::UffdMinor { socket_path }
+        let server_cancel = setup.implicit_uffd_cancel.clone();
+        setup.implicit_uffd_handle = Some(tokio::spawn(server.run(server_cancel)));
+        MemoryBackend::UffdMinor {
+            socket_path,
+            prefault: super::snapshot_prefault::for_restore(
+                &snapshot_config,
+                args.prefault_map,
+                &cancel,
+            ),
+        }
     } else if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
@@ -5167,6 +5175,7 @@ async fn cmd_snapshot_run_inner(
             },
             UffdBacking::Minor { .. } => MemoryBackend::UffdMinor {
                 socket_path: uffd_socket_path.clone(),
+                prefault: None,
             },
         }
     } else {
@@ -5373,6 +5382,7 @@ async fn cmd_snapshot_run_inner(
                 },
                 UffdBacking::Minor { .. } => MemoryBackend::UffdMinor {
                     socket_path: implicit_socket_path,
+                    prefault: None,
                 },
             }
         } else {
@@ -10831,6 +10841,7 @@ mod tests {
             write_set_probe: false,
             memory_from: None,
             memory_base: None,
+            prefault_map: false,
             record_disk_reads: None,
             guest_thp: None,
             health_check: None,
@@ -11599,6 +11610,7 @@ mod tests {
             write_set_probe: false,
             memory_from: None,
             memory_base: None,
+            prefault_map: false,
             record_disk_reads: None,
             guest_thp: None,
             health_check: None,

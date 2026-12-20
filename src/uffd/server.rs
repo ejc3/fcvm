@@ -274,8 +274,9 @@ pub(super) fn kill_unpinned_peer(stream: &UnixStream, vm_id: &str) {
 /// has since been recycled.
 #[derive(Debug)]
 pub(super) struct PeerVmm {
-    /// The peer's PID, read back from the pidfd itself — for LOGS ONLY. Every decision uses
-    /// the pidfd, so a PID that has since been recycled cannot misdirect anything.
+    /// The peer's PID, read back from the pidfd itself — for logs and for the name of the file that
+    /// [`write_map`] writes. Every decision uses the pidfd, so a PID that has since been recycled
+    /// cannot misdirect anything.
     pid: u32,
     pub(super) pidfd: OwnedFd,
 }
@@ -7090,7 +7091,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
 /// - 16384 (16KB): ARM64 with CONFIG_ARM64_16K_PAGES (future)
 ///
 /// The `page_size` field is required — our Firecracker fork always sends it.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct GuestRegionUffdMapping {
     pub(crate) base_host_virt_addr: u64,
     pub(crate) size: usize,
@@ -7249,6 +7250,28 @@ fn receive_handshake(
     // The handshake carries one descriptor; any other is closed here.
     descriptors.truncate(1);
     Ok((read, descriptors.pop()))
+}
+
+/// Say in the VM's runtime directory `dir` where its memory is in its VMM, for `snapshot
+/// prefault-list`. A VM without the file runs as well, so a failure is logged. Only the owner may
+/// read it, whatever the umask: addresses in a process are not for others.
+pub(super) fn write_map(dir: &Path, vmm: &PeerVmm, regions: &[GuestRegionUffdMapping]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(crate::storage::prefault_list::map_file(vmm.pid));
+    let written = serde_json::to_vec(regions)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| {
+            let new = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            Ok(new?.write_all(&json)?)
+        });
+    if let Err(error) = written {
+        warn!(target: "uffd", path = %path.display(), %error, "could not say where the VM's memory is");
+    }
 }
 
 /// Complete the handshake with a newly connected Firecracker.
@@ -7551,6 +7574,21 @@ pub fn preflight_clone_hugepages(memory_mib: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A guest that reboots gets another Firecracker in the same directory, whose memory is elsewhere.
+    #[tokio::test]
+    async fn the_map_of_a_vms_memory_names_the_process_it_is_of() {
+        use crate::storage::prefault_list::map_file;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
+        let peer = PeerVmm::from_stream(&ours).unwrap();
+        write_map(dir.path(), &peer, &[]);
+        let this = std::process::id();
+        let map = std::fs::metadata(dir.path().join(map_file(this))).unwrap();
+        assert_eq!(map.permissions().mode() & 0o777, 0o600);
+        assert!(!dir.path().join(map_file(this + 1)).exists());
+    }
+
     /// #1007: the fail-closed path records the failure for the clone before it signals the
     /// VMM, so a clone that reaps a VMM this server killed always finds the record.
     #[test]

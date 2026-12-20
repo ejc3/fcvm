@@ -341,14 +341,14 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     Ok(())
 }
 
-/// How much memory only this VM's VMM has, in KiB.
-fn private_kib(vmm: u32) -> Result<u64> {
+/// How much memory this VM has beside the held memory: its private copies, in KiB.
+fn own_kib(vmm: u32) -> Result<u64> {
     let rollup = std::fs::read_to_string(format!("/proc/{vmm}/smaps_rollup"))?;
-    Ok(rollup
+    let line = rollup
         .lines()
-        .filter(|line| line.starts_with("Private_"))
-        .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .sum())
+        .find_map(|line| line.strip_prefix("Anonymous:"));
+    let kib = line.and_then(|rest| rest.split_whitespace().next());
+    Ok(kib.context("no Anonymous line")?.parse()?)
 }
 
 /// The Firecracker of the VM that the fcvm process `pid` runs.
@@ -428,6 +428,9 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     let refused = format!("{:#}", fcvm(&over_its_base).await.unwrap_err());
     assert!(refused.contains("would replace it"), "{refused}");
     common::exec_in_vm(pid, &["true"]).await?;
+    let pages = fcvm(&["snapshot", "prefault-list", "--pid", &by_pid]).await;
+    let refused = format!("{:#}", pages.unwrap_err());
+    assert!(refused.contains("does not run on held memory"), "{refused}");
     fcvm(&[&save[..], &["--overlay"]].concat()).await?;
     // The save leaves the VM's record of what it changed, for the next snapshot of it.
     let more = "head -c 2000000 /dev/urandom | dd of=/dev/shm/big conv=notrunc bs=1M seek=70 2> /dev/null && \
@@ -453,6 +456,12 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     println!("the overlay has {size} bytes");
     assert!((8_000_000..500_000_000).contains(&size), "{size}");
     fcvm(&["snapshots", "delete", &changed, "--force"]).await?;
+
+    // An archive of the snapshot carries its list of pages. This one is damaged.
+    let list_of_pages = fcvm::paths::snapshot_dir()
+        .join(&snapshot)
+        .join(fcvm::storage::prefault_list::FILE);
+    std::fs::write(&list_of_pages, "no list")?;
     let base = archived(&snapshot, work).await?;
     let whole = list(b"FCVMRUN1", base.image_len, &base.runs);
     import(&base.unpacked, work, whole).await?;
@@ -486,16 +495,33 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
         args
     };
     let second = format!("{clone}-2");
+    // A VM starts with a damaged list as without one. It writes most of the file's pages with the
+    // bytes that they have. The VMs after it have those pages for themselves before they write them.
+    assert_eq!(std::fs::read(&list_of_pages)?, b"no list");
     let (_first, first_pid) = start(on_base(&snapshot, &clone), &clone).await?;
+    let without = own_kib(vmm_of(first_pid)?)? << 10;
+    let same = "dd if=/dev/shm/big of=/dev/shm/big conv=notrunc bs=1M count=90 2> /dev/null";
+    common::exec_in_vm(first_pid, &[same]).await?;
+    let first = first_pid.to_string();
+    let said = fcvm(&["snapshot", "prefault-list", "--pid", &first]).await?;
+    let said: serde_json::Value = serde_json::from_slice(&said.stdout)?;
+    println!("a VM used of the snapshot {said}");
+    let written = said["prefault_list"]["written"].as_u64();
+    assert!(written.is_some_and(|bytes| bytes >= 90 << 20), "{said}");
     let (_second, second_pid) = start(on_base(&snapshot, &second), &second).await?;
+    let private = own_kib(vmm_of(second_pid)?)? << 10;
+    println!("a VM has {private} bytes of its own with the list, and {without} without");
+    assert!(
+        private >= without + 70_000_000,
+        "the pages of the list are not the VM's own: {private} bytes with it, {without} without"
+    );
     common::exec_in_vm(first_pid, &[write]).await?;
     assert_eq!(common::exec_in_vm(second_pid, &[sum]).await?, before);
-    let private = private_kib(vmm_of(second_pid)?)? << 10;
     let data: u64 = base.runs.iter().map(|(_, len)| len).sum();
-    println!("the image has {data} bytes of data, and the second VM {private} of its own");
+    println!("the image has {data} bytes of data, and a VM without a list {without} of its own");
     assert!(
-        private < data / 2,
-        "{private} of {data} bytes are the VM's own"
+        without < data / 2,
+        "{without} of {data} bytes are the VM's own"
     );
     common::kill_process(first_pid).await;
     common::kill_process(second_pid).await;
@@ -522,7 +548,19 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     };
     let alone = refused(run_of(&changed, &clone)).await;
     assert!(alone.contains("--memory-base"), "{alone}");
-    let (_third, third_pid) = start(on_base(&changed, &clone), &clone).await?;
+    // The base's list names pages that the overlay brings: the VM has the overlay's bytes.
+    let mapped = [
+        on_base(&changed, &clone),
+        vec!["--prefault-map".to_string()],
+    ]
+    .concat();
+    let (_third, third_pid) = start(mapped, &clone).await?;
+    let own = own_kib(vmm_of(third_pid)?)? << 10;
+    println!("a VM of the overlay has {own} bytes of its own");
+    assert!(
+        own >= without + 70_000_000,
+        "{own}, {without} without a list"
+    );
     assert_eq!(common::exec_in_vm(third_pid, &[sum]).await?, after);
     let read = "echo 3 > /proc/sys/vm/drop_caches && sha256sum < /root/new";
     assert_eq!(common::exec_in_vm(third_pid, &[read]).await?, on_disk);

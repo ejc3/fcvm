@@ -2391,6 +2391,39 @@ TAG is the held snapshot or an overlay on it. The restrictions of `--memory-from
 command that holds it. fcvm checks that the held memory is as long as the snapshot's, and that it is
 of the same generation of the snapshot: one that was imported again under that name since is refused.
 
+**Pages put in ahead.** A VM on held memory takes a fault for each page it touches, and a copy for each
+page of the base that it writes. `fcvm snapshot prefault-list --pid PID` writes down which pages a
+running VM used so far, as `memory.bin.prefault` in the directory of the VM's snapshot
+(`src/storage/prefault_list.rs` has the format). `snapshot run --memory-base` hands that file to
+Firecracker with the load, and Firecracker asks the kernel for a private copy of each page the first
+VM wrote, before the guest runs. The kernel makes the copies, so the VM sees the bytes of its own
+memory whatever the list says.
+
+- *When to record.* Once, when a VM of the snapshot has done what the next VMs do first. The VM may run
+  meanwhile, and must not have rebooted. It has to run on held memory, and be a VM of the snapshot
+  itself, not of an overlay on it. A second recording replaces the first. A VM that was started with a
+  list has the pages of that list too, and they are in its own list: delete `memory.bin.prefault` before
+  the VM starts to begin anew.
+- *Read or written.* The memory of such a VM maps the held memory privately, so its page table
+  (`/proc/PID/pagemap`) says which pages it wrote: those are its own copies, also the ones that got the
+  bytes they had. The others were only read. More of them are listed than the VM touched, because the
+  kernel maps the neighbours of a touched page as well. The VM gets its copies of the written ones. With `snapshot run --prefault-map` KVM also maps every page of the list for the VM, so
+  its first touch of one takes no fault; the pages that were only read stay the base's. This takes
+  `KVM_PRE_FAULT_MEMORY` (x86_64, Linux 6.11), and where that is missing only the copies are made.
+- *Which snapshot.* The list names the SHA-256 of the snapshot's `vmstate.bin`. An export carries the
+  list, and it still fits after the import. A list of another snapshot is not used.
+- *An overlay* uses the list of its base. A page that the overlay brings is the VM's own already and
+  keeps the overlay's bytes. A page that the overlay's VMs write and the first VM did not costs what it
+  does without a list, and one that they never write costs each of them 4 KiB.
+- *Cost.* Each VM has all written pages of the list from the start. Recording refuses more than a
+  quarter of the VM's memory.
+- *Without it.* A snapshot without a list, a list that is damaged or of another snapshot, or a
+  Firecracker whose version does not say `prefault-list`: the VM starts and takes its pages one by one.
+  fcvm logs why a list that is there is not used, and for one that is used, what Firecracker says it
+  did with it.
+- *Time.* The load has its usual 30 s and as long as a quarter of the VM's memory takes at 50 MiB/s.
+  SIGTERM ends it at once.
+
 **Overlays.** `fcvm snapshot create --pid PID --tag TAG --overlay` saves only what a VM changed in the
 snapshot it was made from, its base (`src/commands/snapshot_overlay.rs`). A host that has the base
 installs it with `fcvm snapshot import --overlay DIR --on BASE --tag TAG`, and starts VMs of it with

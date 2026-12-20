@@ -90,14 +90,14 @@ fn digests(dir: &Path, files: Vec<String>) -> Result<BTreeMap<String, String>> {
 }
 
 /// The directory of the snapshot whose disk is at `disk`.
-fn snapshot_of(disk: &Path) -> Result<&Path> {
+pub(crate) fn snapshot_of(disk: &Path) -> Result<&Path> {
     disk.parent()
         .and_then(Path::parent)
         .context("a snapshot's disk has a directory")
 }
 
 /// The directory of the snapshot that the one in `dir` is an overlay on, if it is one.
-fn base_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn base_dir(dir: &Path) -> Option<PathBuf> {
     #[derive(serde::Deserialize)]
     struct Config {
         overlay_of: Option<OverlayOf>,

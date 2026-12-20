@@ -2095,6 +2095,14 @@ pub enum SnapshotCommands {
     Run(Box<SnapshotRunArgs>),
     /// Keep the memory of a snapshot on this host, for `snapshot run --memory-base`
     Hold(SnapshotHoldArgs),
+    /// Write down which pages of its snapshot's memory a VM on held memory used
+    ///
+    /// The list is kept in the snapshot's directory, and an archive of the snapshot carries it. A VM
+    /// that `snapshot run --memory-base` starts on the snapshot, or on an overlay on it, then has the
+    /// pages that this one wrote before it runs, which costs it their size in memory of its own.
+    /// The VM runs with `snapshot run --memory-base`. Record it once, when it has done what the next
+    /// ones do first. Prints one line of JSON.
+    PrefaultList(SnapshotPrefaultListArgs),
     /// List running snapshot servers
     Ls,
     /// Write a snapshot as one archive, to a file or to stdout
@@ -2170,6 +2178,17 @@ pub struct SnapshotExportArgs {
     /// this the archive goes to stdout, which must not be a terminal.
     #[arg(long, value_name = "FILE")]
     pub output: Option<std::path::PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotPrefaultListArgs {
+    /// The VM's name
+    #[arg(conflicts_with = "pid", required_unless_present = "pid")]
+    pub name: Option<String>,
+
+    /// The PID of the VM's fcvm
+    #[arg(long)]
+    pub pid: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -2690,6 +2709,17 @@ pub struct SnapshotRunArgs {
         conflicts_with_all = ["memory_from", "no_swap"]
     )]
     pub memory_base: Option<std::path::PathBuf>,
+
+    /// Have KVM map every page of the snapshot's list (`snapshot prefault-list`) for the VM before
+    /// it runs, also those that were only read. Without this option the VM gets its copies of the
+    /// pages that were written, and maps all pages itself. Where the host cannot do it (it takes
+    /// x86_64 and KVM_PRE_FAULT_MEMORY, Linux 6.11), the VM starts as without the option.
+    #[arg(
+        long,
+        requires = "memory_base",
+        conflicts_with_all = ["memory_from", "no_swap", "record_disk_reads"]
+    )]
+    pub prefault_map: bool,
 
     /// Write to the new file FILE which 4 MiB pieces of its disks the VM uses, one line of JSON
     /// for each piece at its first use: the disk as an archive of the snapshot names it, the
@@ -3641,6 +3671,31 @@ mod tests {
         let on_base = run.into_iter().chain(["--memory-base", "/proc/1/fd/3"]);
         let refused = Cli::try_parse_from(on_base).unwrap_err();
         assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// The list of pages is for held memory. clap waives `requires` when an option given conflicts with
+    /// the required one, so each option that conflicts with --memory-base would let --prefault-map pass
+    /// and do nothing.
+    #[test]
+    fn prefault_map_takes_held_memory() {
+        let run = [
+            "fcvm",
+            "snapshot",
+            "run",
+            "--snapshot",
+            "s",
+            "--prefault-map",
+        ];
+        let with = |more: &[&'static str]| Cli::try_parse_from(run.iter().chain(more));
+        assert!(with(&["--memory-base", "/proc/1/fd/3"]).is_ok());
+        for refused in [
+            &[][..],
+            &["--no-swap"],
+            &["--memory-from", "/s.sock"],
+            &["--record-disk-reads", "/reads"],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// #1079: `snapshot run` takes the prefix a routed clone's address is derived from.

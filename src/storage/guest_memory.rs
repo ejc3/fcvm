@@ -1,8 +1,9 @@
-//! The memory of a paused VM, read from the process of its Firecracker.
+//! The memory of a VM, read from the process of its Firecracker.
 //!
 //! Firecracker writes where that memory is when it saves the VM's state alone (`mem_map_path` of
-//! `PUT /snapshot/create`). Nobody writes a memory file then, and the reader takes only the pages
-//! that it wants.
+//! `PUT /snapshot/create`), and `snapshot run --memory-base` when the VM connects
+//! ([`super::prefault_list::map_file`]). Nobody writes a memory file then, and the reader takes only
+//! the pages that it wants.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -15,9 +16,11 @@ use super::memory_runs::PAGE;
 use super::overlay::{on_threads, Bytes};
 use crate::uffd::GuestRegionUffdMapping;
 
-/// The bits of an entry of /proc/PID/pagemap for a page in memory and for one swapped out.
+/// The bits of an entry of /proc/PID/pagemap for a page in memory, for one swapped out, and for one
+/// that is a page of the mapped file and not a private copy.
 const PRESENT: u64 = 1 << 63;
 const SWAPPED: u64 = 1 << 62;
+const OF_FILE: u64 = 1 << 61;
 /// How much of the memory one thread looks up at a time.
 const BLOCK: u64 = 64 << 20;
 
@@ -29,32 +32,87 @@ pub struct VmmMemory {
     pagemap: File,
 }
 
+fn open_of(pid: u32, file: &str) -> Result<File> {
+    let path = format!("/proc/{pid}/{file}");
+    File::open(&path).with_context(|| format!("opening {path}"))
+}
+
 impl VmmMemory {
     pub fn open(pid: u32) -> Result<Self> {
-        let open = |of: &str| {
-            let path = format!("/proc/{pid}/{of}");
-            File::open(&path).with_context(|| format!("opening {path}"))
-        };
         Ok(Self {
-            memory: open("mem")?,
-            pagemap: open("pagemap")?,
+            memory: open_of(pid, "mem")?,
+            pagemap: open_of(pid, "pagemap")?,
         })
     }
 }
 
-/// The memory of a VM. The VM has to stay paused for as long as this is read.
+/// Pages next to each other that a VM has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pages {
+    /// Where they are in the image, and how many bytes.
+    pub at: u64,
+    pub len: u64,
+    /// Whether they are the VM's own. The others are pages of the file that its memory maps
+    /// privately, which the kernel copies when the VM writes to one.
+    pub own: bool,
+}
+
+/// Which pages of its memory a VM has. This reads no byte of them, so it takes the rights to look at
+/// the VMM's process (`/proc/PID/pagemap`) and not those to attach to it, which `/proc/PID/mem` takes.
 #[derive(Debug)]
-pub struct GuestMemory {
-    memory: File,
+pub struct PageTable {
     pagemap: File,
     /// In the order of the image, without a gap.
     regions: Vec<GuestRegionUffdMapping>,
     len: u64,
 }
 
+/// The memory of a VM. Whoever wants the bytes of one moment keeps the VM paused while it reads.
+#[derive(Debug)]
+pub struct GuestMemory {
+    memory: File,
+    table: PageTable,
+}
+
 impl GuestMemory {
     /// The memory of the VM that the Firecracker `vmm` runs, which wrote the file `map`.
     pub fn open(vmm: VmmMemory, map: &Path) -> Result<Self> {
+        Ok(Self {
+            memory: vmm.memory,
+            table: PageTable::new(vmm.pagemap, map)?,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.table.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    /// The pages that the VM has, in memory or swapped out, as runs in the order of the image.
+    /// The others are as they are in what the VM was restored from: nobody asked for them yet. To
+    /// read one would ask the VM's memory server for it.
+    pub fn present(&self) -> Result<Vec<(u64, u64)>> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for pages in self.table.pages()? {
+            match runs.last_mut() {
+                Some((from, len)) if *from + *len == pages.at => *len += pages.len,
+                _ => runs.push((pages.at, pages.len)),
+            }
+        }
+        Ok(runs)
+    }
+}
+
+impl PageTable {
+    /// Of the VM that the Firecracker `vmm` runs, whose memory is where the file `map` says.
+    pub fn open(vmm: u32, map: &Path) -> Result<Self> {
+        Self::new(open_of(vmm, "pagemap")?, map)
+    }
+
+    fn new(pagemap: File, map: &Path) -> Result<Self> {
         let map = std::fs::read(map).with_context(|| format!("reading {}", map.display()))?;
         let regions: Vec<GuestRegionUffdMapping> =
             serde_json::from_slice(&map).context("parsing where the VM's memory is")?;
@@ -69,8 +127,7 @@ impl GuestMemory {
             len += region.size as u64;
         }
         Ok(Self {
-            memory: vmm.memory,
-            pagemap: vmm.pagemap,
+            pagemap,
             regions,
             len,
         })
@@ -92,10 +149,9 @@ impl GuestMemory {
         (into < region.size as u64).then(|| (region, region.base_host_virt_addr + into))
     }
 
-    /// The pages that the VM has, in memory or swapped out, as runs in the order of the image.
-    /// The others are as they are in what the VM was restored from: nobody asked for them yet. To
-    /// read one would ask the VM's memory server for it.
-    pub fn present(&self) -> Result<Vec<(u64, u64)>> {
+    /// The pages that the VM has, in memory or swapped out, in the order of the image, and which of
+    /// them are its own.
+    pub fn pages(&self) -> Result<Vec<Pages>> {
         let blocks: Vec<(u64, u64)> = self
             .regions
             .iter()
@@ -117,16 +173,20 @@ impl GuestMemory {
                 self.pagemap
                     .read_exact_at(entries, address / PAGE * size_of::<u64>() as u64)
                     .context("reading which pages the VM has")?;
-                let mut runs: Vec<(u64, u64)> = Vec::new();
+                let mut runs: Vec<Pages> = Vec::new();
                 let (words, _) = entries.as_chunks::<8>();
                 for (page, entry) in words.iter().enumerate() {
-                    if u64::from_ne_bytes(*entry) & (PRESENT | SWAPPED) == 0 {
+                    let entry = u64::from_ne_bytes(*entry);
+                    if entry & (PRESENT | SWAPPED) == 0 {
                         continue;
                     }
+                    let own = entry & OF_FILE == 0;
                     let at = start + page as u64 * PAGE;
                     match runs.last_mut() {
-                        Some((from, len)) if *from + *len == at => *len += PAGE,
-                        _ => runs.push((at, PAGE)),
+                        Some(last) if last.at + last.len == at && last.own == own => {
+                            last.len += PAGE
+                        }
+                        _ => runs.push(Pages { at, len: PAGE, own }),
                     }
                 }
                 found.lock().expect("no thread panicked with the list")[number] = runs;
@@ -144,7 +204,7 @@ impl Bytes for GuestMemory {
     fn read_at(&self, mut into: &mut [u8], mut at: u64) -> std::io::Result<()> {
         while !into.is_empty() {
             let outside = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-            let (region, address) = self.place(at).ok_or_else(outside)?;
+            let (region, address) = self.table.place(at).ok_or_else(outside)?;
             let room = region.offset + region.size as u64 - at;
             let (piece, rest) = into.split_at_mut((into.len() as u64).min(room) as usize);
             self.memory.read_exact_at(piece, address)?;

@@ -232,10 +232,14 @@ archives = [
 # - a snapshot create takes mem_map_path in place of mem_file_path: it saves the VM's
 #   state alone and writes where guest memory is in the process, for a caller that
 #   reads the memory itself (`snapshot create --overlay`).
+# - a snapshot load takes prefault_list_path, a list of pages of the memory file: before the
+#   guest runs, it gets its own copy of those that the list marks as written. With
+#   prefault_list_map KVM has all of the listed pages mapped for it too, on x86_64
+#   (`snapshot prefault-list`).
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (106 at this commit, which also reads 6), checked
 # before anything is decoded. A file
@@ -259,8 +263,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "state-and-memory-map"
-commit = "b79c86e5b3065ff542a94f48702d80178dd6bb5c"
+branch = "fcvm/prefault-list-b79c86e5"
+commit = "811bbd7a66be5204183e020aca8122b8cf96aad5"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
