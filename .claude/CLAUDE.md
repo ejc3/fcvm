@@ -2231,7 +2231,7 @@ chmod +x /tmp/script.sh && /tmp/script.sh
 **Use `STREAM=1` to see test output in real-time:**
 ```bash
 make test-root FILTER=sanity STREAM=1              # Host tests with streaming
-make container-test-root FILTER=sanity STREAM=1   # Container tests with streaming
+make test-fast FILTER=sanity STREAM=1              # Unprivileged host tests with streaming
 ```
 
 Without `STREAM=1`, nextest captures output and only shows it after tests complete (better for parallel runs).
@@ -3036,7 +3036,7 @@ rate (#2077, #2126, #2178, #2202). `src/sweep.rs` is the one mechanism they shar
 
 - Podman caches layers based on Containerfile content
 - When you modify a line, that layer and all subsequent layers rebuild automatically
-- Just run `make container-build-root` and let caching work
+- Just run `make container-build` and let caching work
 - NEVER use `--no-cache` or add dummy comments to invalidate cache
 
 **Symlinks for sudo access**: The Containerfile creates symlinks in `/usr/local/bin/` so that `sudo cargo` works (sudo uses secure_path which includes `/usr/local/bin`). This matches how the host is configured.
@@ -3722,7 +3722,7 @@ If missing, setup fails with a clear error.
 
 The initrd contains a statically-linked busybox and fc-agent binary, injected at boot before systemd.
 
-**Setup**: Run `make setup-fcvm` before tests (called automatically by `make test-root` or `make container-test-root`).
+**Setup**: Run `make setup-fcvm` before tests (called automatically by `make test-root` or `make container-test-all`).
 
 **Content-Addressed Caching**
 

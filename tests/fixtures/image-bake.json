@@ -75,6 +75,9 @@
     "export_to_stdout": {
       "args": ["snapshot", "export", "{TAG}"]
     },
+    "export_without_image_disk": {
+      "args": ["snapshot", "export", "{TAG}", "--without-image-disk", "{DIGEST}"]
+    },
     "import": {
       "args": ["snapshot", "import", "--input", "{ARCHIVE}"]
     },
