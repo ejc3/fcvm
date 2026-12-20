@@ -4,7 +4,7 @@
 // starts with this: the site's name and a plain link to each view, in the same place on every
 // view, so moving between them moves nothing. Each page puts its own controls at the row's other
 // end. After the links, the control that opens the mode's explainer card again (ExplainerButton.tsx),
-// unless the page puts it elsewhere (`about={false}`: the wall's full row has no room for it).
+// unless the page puts it elsewhere (`about={false}`: the wall's full row and its phone row have no room for it).
 
 import { useSyncExternalStore } from "react";
 import { SITE } from "../../core/index.ts";

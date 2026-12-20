@@ -75,7 +75,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     listTitle: TRY,
     list: [
       "Press Restart all and compare how long each half takes to return.",
-      "Get your own GPU for a minute, with your own camera.",
+      "On a desktop screen, when the fleet has a GPU to spare, get your own for a minute, with your own camera.",
       "Open Direct the scene to write a word into the picture.",
     ],
   },
@@ -122,7 +122,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     ],
     listTitle: TRY,
     list: [
-      "Press Fork to snapshot a running server and restore the copy into the next tile on its host. The two worlds start the same, then drift apart.",
+      "Press Fork to snapshot a running server and restore the copy into the next server on its host that is running and not lent out. The two worlds start the same, then drift apart.",
       "Take over a server to drive one of its bots.",
       "With Minecraft Java Edition and an IPv6 connection, join a server: Join gives the address and the version.",
     ],

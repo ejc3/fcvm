@@ -250,7 +250,7 @@ test("the wall's card opens again from its About panel, where its full top row h
   await expect(again).toBeFocused();
 });
 
-test("before the first snapshot the wall's dismissed card can still be opened again", async ({ page, baseURL }) => {
+test("before the first snapshot the wall's dismissed card can still be opened again", async ({ page, baseURL }, info) => {
   await page.context().addCookies([{ name: explainerCookieName("wall"), value: "1", url: baseURL!, sameSite: "Lax" }]);
   // The coordinator's socket opens and sends nothing: no snapshot, so no Play panel and no About drawer.
   // The client opens it from an effect, which runs only once the page has hydrated: the icon is in
@@ -261,6 +261,8 @@ test("before the first snapshot the wall's dismissed card can still be opened ag
   await page.goto(href("wall"));
   await live;
   await expect(card(page)).toHaveCount(0);
+  // A phone's row has no room for the icon: its card opens from What is this?
+  if (info.project.name === "iphone") await page.getByTestId("landing-button").click();
   const again = page.getByRole("button", { name: REOPEN }).filter({ visible: true }).first();
   await expect(again).toBeVisible();
   await again.click();
@@ -331,4 +333,104 @@ test("at 320 px, where potato's row has no room for the control, its card opens 
   await page.keyboard.press("Escape");
   await expect(card(page)).toHaveCount(0);
   await expect(what).toBeFocused();
+});
+
+test("a document.cookie setter that throws still dismisses the card, and the server's cookie still gets set", async ({ page }) => {
+  // Storage-blocking settings and sandboxed frames make the setter throw a SecurityError.
+  await page.addInitScript(() => {
+    Object.defineProperty(document, "cookie", {
+      configurable: true,
+      get: () => "",
+      set: () => {
+        throw new DOMException("cookies are blocked", "SecurityError");
+      },
+    });
+  });
+  await page.goto(href("phones"));
+  await hydrated(page);
+  const posted = explainedPost(page);
+  await page.getByTestId("explainer-close").click();
+  expect((await posted).ok()).toBe(true);
+  await expect(card(page)).toHaveCount(0);
+  expect(await dismissed(page)).toEqual(["phones"]);
+});
+
+test("Space on the About icon during a Minecraft take-over opens the card and sends no jump", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a take-over is driven from a keyboard: the phone's pad has no Space");
+  const views: Record<string, unknown>[] = [];
+  page.on("websocket", (ws) =>
+    ws.on("framesent", (e) => {
+      if (!ws.url().endsWith("/view") || typeof e.payload !== "string") return;
+      views.push(JSON.parse(e.payload) as Record<string, unknown>);
+    }),
+  );
+  try {
+    await page.goto(`${href("minecraft")}&debug=1`);
+    await hydrated(page);
+    await page.getByTestId("explainer-close").click();
+    await expect(card(page)).toHaveCount(0);
+    await page.getByTestId("mc-take-mc-2").click();
+    await expect(page.getByTestId("mc-panel")).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.__minecraft!.driver() !== null)).toBe(true);
+    const open = page.getByTestId("explainer-open").filter({ visible: true }).first();
+    await open.focus();
+    const before = views.length;
+    await page.keyboard.press("Space");
+    // The button's own activation is the definite later event.
+    await expect(dialog(page)).toBeVisible();
+    const jumps = views.slice(before).filter((m) => Array.isArray(m["keys"]) && (m["keys"] as string[]).includes("jump"));
+    expect(jumps, "no frame carries a jump").toEqual([]);
+  } finally {
+    await admin("/mock/minecraft", { release_all: true });
+  }
+});
+
+test("the explainer opening closes an open What is this? panel instead of leaving it live behind the card", async ({ page }) => {
+  await page.goto(href("potato"));
+  await hydrated(page);
+  await page.getByTestId("explainer-close").click();
+  await expect(card(page)).toHaveCount(0);
+  await page.getByTestId("landing-button").click();
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  const open = page.getByTestId("explainer-open").filter({ visible: true }).first();
+  await open.focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog(page)).toBeFocused();
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(card(page)).toHaveCount(0);
+  await expect(open).toBeFocused();
+});
+
+test("closing the wall's card before the first snapshot keeps focus on a control once the snapshot removes the temporary About icon", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "only the desktop row has the temporary icon; a phone's has none at this width");
+  // The coordinator's socket is held open with its first messages queued until the card is closed.
+  const held: (string | Buffer)[] = [];
+  let release = false;
+  let toPage!: (m: string | Buffer) => void;
+  let opened!: () => void;
+  const live = new Promise<void>((resolve) => (opened = resolve));
+  await page.routeWebSocket(/\/live$/, (ws) => {
+    const server = ws.connectToServer();
+    toPage = (m) => ws.send(m);
+    ws.onMessage((m) => server.send(m));
+    server.onMessage((m) => (release ? ws.send(m) : held.push(m)));
+    opened();
+  });
+  await page.goto(href("wall"));
+  await live;
+  await hydrated(page);
+  await page.keyboard.press("Escape");
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.getByTestId("explainer-open").filter({ visible: true }).first()).toBeFocused();
+  release = true;
+  for (const m of held.splice(0)) toPage(m);
+  // The snapshot's arrival is the definite event: the Play button comes with it, and the icon goes.
+  await expect(page.getByTestId("play").filter({ visible: true }).first()).toBeVisible();
+  await expect(page.getByTestId("explainer-open")).toHaveCount(0);
+  const at = await page.evaluate(() => {
+    const a = document.activeElement as HTMLElement | null;
+    return a && a !== document.body && a.getClientRects().length > 0 ? a.getAttribute("data-testid") : null;
+  });
+  expect(at, "focus is on a visible control, not the page").not.toBeNull();
 });
