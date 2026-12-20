@@ -1272,19 +1272,17 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ┌─────────────────────────────────────────────────────────┐
 │ 8. Stream serial console logs                           │
 │    - Open serial console device                         │
-│    - Stream to stdout/file based on --logs flag         │
+│    - Stream to stdout                                   │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
-│ 9. Wait for readiness (if --wait-ready specified)       │
-│    - vsock: Wait for guest connection                   │
-│    - http: Poll HTTP endpoint                           │
-│    - log: Search serial console for pattern             │
-│    - exec: Execute command in guest                     │
+│ 9. Monitor health                                       │
+│    - Poll the guest until it reports healthy            │
+│    - --health-check URL adds an HTTP check              │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
-│ 10. Save snapshot (if --save-snapshot specified)        │
+│ 10. Save the pre-start snapshot (unless --no-snapshot)  │
 │     - create_snapshot(memory + disk)                    │
 └────────────────┬────────────────────────────────────────┘
                  ▼
@@ -3243,7 +3241,7 @@ kill $CLONE_PID $SERVE_PID $BASELINE_PID
 
 ### POSIX Compliance (pjdfstest)
 
-The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via `make test-root` or `make container-test-root`.
+The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via `make test-root` or `make container-test-all`.
 
 **Test Counts**:
 - 237 total test files in pjdfstest
