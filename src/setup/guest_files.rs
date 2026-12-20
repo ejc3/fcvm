@@ -173,8 +173,21 @@ impl ReadFile {
                 (temp, copy)
             }
         };
-        temp.rename_into(&stored)
-            .with_context(|| format!("publishing {}", stored.display()))?;
+        // A link and not a rename, which would replace a disk that another machine that shares the
+        // store, which the lock does not reach, gave the name meanwhile (#2820).
+        match std::fs::hard_link(temp.path(), &stored) {
+            Ok(()) => drop(temp),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && arrival::is_whole(&stored)? =>
+            {
+                info!(stored = %stored.display(), "the store has the file now; it is kept");
+                return Ok(stored);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("publishing {}", stored.display()))
+            }
+        }
         super::give_store_entry_to_invoker(&stored);
         if let Err(error) = crate::utils::remember_image_disk_digest(&stored, &copy, &digest) {
             warn!(
@@ -281,6 +294,70 @@ mod tests {
         file.write_all_at(&[1], (3 << 20) + (64 << 10)).unwrap();
         file.set_modified(mtime).unwrap();
         assert_eq!(crate::utils::image_disk_digest(&stored).unwrap(), digest);
+    }
+
+    /// #2820, the second case. A guest has the host's store through a FUSE map, and a flock does
+    /// not reach between them. A launch in the guest found no disk under the name, an import on
+    /// the host gave its table the name, and the launch put its copy there. The host could not
+    /// link its own disk and failed, and its table beside the guest's whole copy said that a
+    /// piece was missing, so every launch refused the copy.
+    #[test]
+    fn a_launchs_copy_does_not_get_the_table_of_an_import_on_the_host() {
+        use crate::storage::arrival::{self, Next};
+        let dir = tempfile::tempdir().unwrap();
+        let (given, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        let owners = crate::reclaim::owner_dir_in(dir.path()).unwrap();
+        std::fs::write(&given, [5u8; 8192]).unwrap();
+        let name = |digest: &str| format!("{digest}.storage-v2.img");
+        let stored = copy_under_digest(&given, &cache, name).unwrap();
+        // The digest stays known, so the next launch copies the file after its look at the name.
+        std::fs::remove_file(&stored).unwrap();
+        let host = cache.join("host.tmp");
+        std::fs::write(&host, [5u8; 8192]).unwrap();
+        let table = [4096u32, arrival::PRESENT, 0].map(u32::to_ne_bytes);
+        std::fs::write(arrival::table_of(&host), table.concat()).unwrap();
+        let host_file = std::fs::File::open(&host).unwrap();
+
+        let (steps, at) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (put, hosted) = std::thread::scope(|scope| {
+            let importer = std::cell::RefCell::new(None);
+            let (host, host_file, stored, owners) = (&host, &host_file, &stored, &owners);
+            let import = std::cell::RefCell::new(Some(move || {
+                arrival::publish_staged_by(
+                    host,
+                    host_file,
+                    stored,
+                    None,
+                    super::super::storage::StoreFs::Other,
+                    owners,
+                    &|next| {
+                        steps.send(next).unwrap();
+                        gone.recv().unwrap();
+                    },
+                )
+            }));
+            let put = copy_under_digest_by(&given, &cache, name, |from, given, dir| {
+                // The launch found no disk under the name. The import on the host gives it its
+                // table now.
+                let import = import.borrow_mut().take().unwrap();
+                importer.replace(Some(scope.spawn(import)));
+                assert_eq!(at.recv().unwrap(), Next::Table);
+                go.send(()).unwrap();
+                assert_eq!(at.recv().unwrap(), Next::Disk);
+                copy_beside(from, given, dir)
+            });
+            let _ = go.send(());
+            while at.recv().is_ok() {
+                let _ = go.send(());
+            }
+            let hosted = importer.take().unwrap().join().unwrap();
+            (put, hosted)
+        });
+        assert_eq!(put.unwrap(), stored);
+        assert!(hosted.is_ok(), "{hosted:?}");
+        assert_eq!(std::fs::read(&stored).unwrap(), [5u8; 8192]);
+        assert!(arrival::is_whole(&stored).unwrap());
     }
 
     /// A file the store has already is used when no copy can be made of the given one, as on a
