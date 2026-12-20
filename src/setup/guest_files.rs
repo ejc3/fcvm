@@ -145,9 +145,32 @@ impl ReadFile {
         self.put_by(copy_beside)
     }
 
+    /// [`ReadFile::put`], with `check` run on the bytes first: on the copy before it is given its
+    /// name, or on the file the store already has. A refusal publishes nothing, and the copy is
+    /// removed with its temporary name, so a refused file is not kept in the store.
+    pub(crate) fn put_checked<T>(
+        self,
+        check: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<(PathBuf, T)> {
+        let mut checked = None;
+        let stored = self.put_with(copy_beside, |path| {
+            checked = Some(check(path)?);
+            Ok(())
+        })?;
+        Ok((stored, checked.expect("the check ran on the stored file")))
+    }
+
     fn put_by(
         self,
         copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+    ) -> Result<PathBuf> {
+        self.put_with(copy_beside, |_| Ok(()))
+    }
+
+    fn put_with(
+        self,
+        copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+        check: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
         let Self {
             given,
@@ -156,6 +179,7 @@ impl ReadFile {
             stored,
         } = self;
         if arrival::is_whole(&stored)? {
+            check(&stored)?;
             return Ok(stored);
         }
         arrival::discard_incomplete(&stored)?;
@@ -173,6 +197,7 @@ impl ReadFile {
                 (temp, copy)
             }
         };
+        check(temp.path())?;
         temp.rename_into(&stored)
             .with_context(|| format!("publishing {}", stored.display()))?;
         super::give_store_entry_to_invoker(&stored);
