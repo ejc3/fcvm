@@ -239,15 +239,27 @@ def agent_snapshot(raw):
     return None
 
 
-def served(summaries, hosts):
+def named_hosts(raw):
+    """The host digests a family's smoke output says served its probes, whether or not
+    family_summary accepts it as a summary (#2817): a summary rejected for its mode list or its
+    counts still says which hosts served."""
+    try:
+        value = json.loads(raw) if raw else None
+    except ValueError:
+        return set()
+    entries = value.get("attribution") if isinstance(value, dict) else None
+    named = set()
+    for entry in entries if isinstance(entries, list) else []:
+        hosts = entry.get("hosts") if isinstance(entry, dict) else None
+        if isinstance(hosts, list):
+            named |= {h for h in hosts if isinstance(h, str)}
+    return named
+
+
+def served(named, hosts):
     """Whether a reported probe names one of `hosts`: a host that served a probe ran its agent,
-    whatever the coordinator's record says."""
-    for summary in summaries.values():
-        for entry in (summary or {}).get("attribution") or []:
-            named = entry.get("hosts") if isinstance(entry, dict) else None
-            if isinstance(named, list) and set(hosts) & {h for h in named if isinstance(h, str)}:
-                return True
-    return False
+    whatever the coordinator's record says. `named` is each family's named_hosts."""
+    return any(set(hosts) & family for family in named.values())
 
 
 def decide(before, v4, v6, run, agents=""):
@@ -291,7 +303,8 @@ def decide(before, v4, v6, run, agents=""):
         return None, "no verdict: the release or its placement changed during the probes"
     if problem is not None:
         hosts = after["placement"]["release_hosts"]
-        if snapshot is None or set(hosts) & set(snapshot["registered"]) or served(summaries, hosts):
+        named = {"v4": named_hosts(v4), "v6": named_hosts(v6)}
+        if snapshot is None or set(hosts) & set(snapshot["registered"]) or served(named, hosts):
             return None, problem
         if not hosts_held:
             return None, "no verdict: no release host registered an agent, but the release hosts changed during the probes"

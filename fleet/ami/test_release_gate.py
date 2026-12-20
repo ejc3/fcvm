@@ -134,6 +134,32 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.decide(gate, v4="", v6="", agents=self.agents(instances=["i-0example0other0a"])), 0)
         self.assertEqual(gate.payloads[1]["evidence"]["kind"], "no_agent")
 
+    def test_a_rejected_summary_that_names_a_release_host_vetoes_a_no_agent_rollback(self):
+        # #2817 (Codex on #2816): a family summary that family_summary rejects (here a malformed
+        # mode list) still says which hosts served its probes. A host that served a probe ran its
+        # agent, so an empty agent list next to it is a coordinator that forgot, not a broken image.
+        none = self.agents(instances=[])
+        for bad in ({}, [], None, 7):
+            v4, v6 = self.summary("v4"), self.summary("v6")
+            v4["modes"] = v4["modes"] + [bad]
+            v6["modes"] = v6["modes"] + [bad]
+            with self.subTest(mode=bad):
+                gate = Lambda(self.status())
+                self.assertEqual(self.decide(gate, v4=json.dumps(v4), v6=json.dumps(v6), agents=none), 0)
+                self.assertEqual(gate.payloads, [{"action": "status"}])
+        # One rejected family naming a release host is enough, whatever the other reported.
+        v4 = self.summary("v4")
+        v4["probes"] = "39"
+        gate = Lambda(self.status())
+        self.assertEqual(self.decide(gate, v4=json.dumps(v4), v6="", agents=none), 0)
+        self.assertEqual(gate.payloads, [{"action": "status"}])
+        # A rejected summary that names no release host leaves the no-agent rollback as it was.
+        v4 = self.summary("v4", attribution=[self.attribution(hosts=["i-0example0other0a"])])
+        v4["modes"] = v4["modes"] + [{}]
+        gate = Lambda(self.status(), {"status": "rolled_back", "pointer": {}, "hosts": {}})
+        self.assertEqual(self.decide(gate, v4=json.dumps(v4), v6="not json", agents=none), 0)
+        self.assertEqual(gate.payloads[1]["evidence"]["kind"], "no_agent")
+
     def test_an_agent_on_any_release_host_leaves_the_probes_to_decide(self):
         gate = Lambda(self.status(), {"status": "verified"})
         self.assertEqual(self.decide(gate, agents=self.agents(instances=self.HOSTS[1:])), 0)
