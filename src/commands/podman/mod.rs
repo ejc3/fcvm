@@ -5054,7 +5054,8 @@ mod tests {
     /// store: (why, the file given, its image cache, the refusal).
     async fn refused_podman_stores(dir: &Path) -> Vec<(&'static str, PathBuf, PathBuf, String)> {
         let named = r#"[{"id":"1","names":["localhost/www:a"]}]"#;
-        let cases: [(Option<&str>, Option<(u32, u32)>, &str); 7] = [
+        type Case<'a> = (Option<&'a str>, Option<(u32, u32)>, &'a str);
+        let cases: [Case; 7] = [
             (None, None, "is no podman store"),
             (Some("[]"), None, "holds 0 images"),
             (

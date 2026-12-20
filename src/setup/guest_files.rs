@@ -141,12 +141,8 @@ impl ReadFile {
 
     /// Give the copy its name, unless the store has a whole file there. A disk that an import left
     /// unfinished is replaced. For an image disk the caller holds the lock of the image.
-    pub(crate) fn put(self) -> Result<PathBuf> {
-        self.put_by(copy_beside)
-    }
-
-    /// [`ReadFile::put`], with `check` run on the bytes first: on the copy before it is given its
-    /// name, or on the file the store already has. A refusal publishes nothing, and the copy is
+    /// `check` runs on the bytes first: on the copy before it is given its name, or on the file
+    /// the store already has. A refusal publishes nothing, and the copy is
     /// removed with its temporary name, so a refused file is not kept in the store.
     pub(crate) fn put_checked<T>(
         self,
