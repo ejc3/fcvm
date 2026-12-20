@@ -2508,8 +2508,11 @@ was given before, and beside a base that is still arriving that can be gigabytes
 checked in both cases.
 
 With `--throwaway` the import also moves the base's disks into the overlay's snapshot and puts the
-overlay on them, so a start of its VM does not wait for that. The base has no disks after that. A VM
-of it is refused, as when a clone took a disk that was still arriving.
+overlay on them, so a start of its VM does not wait for that. The base has no disks after that, and
+neither have other overlays on it, whose disks are the base's. That is so after a failed import, too: to
+keep a second copy of the disks would be the wait that `--throwaway` is there to avoid. A VM of any of
+them is refused, as when a clone took a disk that was still arriving, unless `snapshot hold` has a copy
+of the base's disk ready. The next VM on the held memory still gets that one.
 
 A disk that did not change has empty lists. One without lists is an error, since lists that were lost
 would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its
