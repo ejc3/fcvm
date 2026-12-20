@@ -649,6 +649,9 @@ struct WorkerConfig {
     run_id: String,
     snapshot: Option<String>,
     stores: Vec<(PathBuf, Arc<Semaphore>)>,
+    /// Slots for VMs being torn down after their answer was verified (`hand_to_reaping`), as
+    /// many as the stores' admission slots together.
+    reaping: Arc<Semaphore>,
     remember_store: PathBuf,
     remember_sem: Arc<Semaphore>,
     remember_memory_dir: Option<PathBuf>,
@@ -710,6 +713,22 @@ fn try_acquire_store_permit(
     None
 }
 
+/// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
+/// pool for its teardown instead: a slow reap then holds no admission, and the VMs alive at once
+/// stay within the admission slots plus the reaping slots. The reaping slot is taken first, so a
+/// full reaping pool keeps the admission slot until a reap finishes.
+async fn hand_to_reaping(
+    admission: OwnedSemaphorePermit,
+    reaping: &Arc<Semaphore>,
+) -> OwnedSemaphorePermit {
+    let reap = Arc::clone(reaping)
+        .acquire_owned()
+        .await
+        .expect("the reaping pool is never closed");
+    drop(admission);
+    reap
+}
+
 /// Compute the exact PONG unix second from the exact wire record fields so `TeardownGuard`,
 /// `run_aggregator`, and the browser always agree on the same second bucket.
 fn record_pong_sec(t_start_us: u64, rec: &VmRecord) -> u64 {
@@ -726,7 +745,7 @@ async fn execute_real_vm_cycle(
     engine: &Arc<SharedEngine>,
     cfg: &WorkerConfig,
     store_slot: usize,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     board_rev: u64,
     target: TileTarget,
     vm_seq: u32,
@@ -972,6 +991,8 @@ async fn execute_real_vm_cycle(
             (rec, beat_err_us, t_pong, guard)
         });
 
+    // The admission slot covers launch to answer; teardown runs on a reaping slot.
+    let _reaping = hand_to_reaping(permit, &cfg.reaping).await;
     // Separate bounded reaping grace period (SIGTERM -> SIGKILL).
     terminate_and_reap(&mut child, EPHEMERAL_REAP_GRACE).await;
     let t_gone = Instant::now();
@@ -2852,6 +2873,9 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         fcvm_bin,
         run_id,
         snapshot,
+        reaping: Arc::new(Semaphore::new(
+            stores.iter().map(|(_, sem)| sem.available_permits()).sum(),
+        )),
         stores,
         remember_store,
         remember_sem,
@@ -2932,6 +2956,7 @@ mod tests {
             run_id,
             snapshot: None,
             stores: vec![(dir.to_path_buf(), Arc::new(Semaphore::new(max_inflight)))],
+            reaping: Arc::new(Semaphore::new(max_inflight)),
             remember_store: dir.to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
             remember_memory_dir: None,
@@ -3146,6 +3171,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_verified_start_gives_back_its_admission_slot_before_teardown() {
+        // A start holds its store's admission slot only until its answer is verified: teardown
+        // runs on a slot of the reaping pool, so a slow reap no longer holds admission. The
+        // reaping pool bounds the VMs still being torn down; when it is full the admission
+        // slot is kept until a reap finishes.
+        let admission = Arc::new(Semaphore::new(1));
+        let reaping = Arc::new(Semaphore::new(1));
+        let permit = admission.clone().try_acquire_owned().unwrap();
+        let reap = hand_to_reaping(permit, &reaping).await;
+        assert_eq!(
+            admission.available_permits(),
+            1,
+            "admission is free while the VM is reaped"
+        );
+        assert_eq!(reaping.available_permits(), 0);
+
+        let second = admission.clone().try_acquire_owned().unwrap();
+        let handoff = tokio::spawn({
+            let reaping = Arc::clone(&reaping);
+            async move { hand_to_reaping(second, &reaping).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            admission.available_permits(),
+            0,
+            "a full reaping pool keeps the admission slot"
+        );
+        drop(reap);
+        let _second_reap = handoff.await.unwrap();
+        assert_eq!(admission.available_permits(), 1);
+    }
+
+    #[test]
+    fn the_real_start_hands_off_its_slot_before_it_reaps() {
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let handoff = body
+            .find("hand_to_reaping(")
+            .expect("the real start hands its slot to the reaping pool");
+        let reap = body.find("terminate_and_reap(&mut child").unwrap();
+        assert!(
+            handoff < reap,
+            "the admission slot must be given back before the VM is reaped"
+        );
+        assert!(
+            !body.contains("_permit: OwnedSemaphorePermit"),
+            "the admission permit is named and released"
+        );
+    }
     #[tokio::test]
     async fn try_acquire_store_permit_skips_when_all_stores_saturated() {
         let dir = tempfile::tempdir().unwrap();
@@ -4005,6 +4081,7 @@ mod tests {
             run_id: "testrun0".to_string(),
             snapshot: None,
             stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
+            reaping: Arc::new(Semaphore::new(4)),
             remember_store: dir.path().to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
             remember_memory_dir: None,

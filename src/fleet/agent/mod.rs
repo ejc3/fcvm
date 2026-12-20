@@ -34,6 +34,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
+/// Starts mode's admission slots on a host (`fcvm fleet starts-demo --max-inflight-per-store`, one
+/// store): at 32 a start held its slot for 0.73 s on staging and the host verified 41 starts a
+/// second.
+pub const STARTS_MAX_INFLIGHT: usize = 128;
+
 pub struct Agent {
     pub host: String,
     pub gpus: Vec<Gpu>,
@@ -797,7 +802,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 "--rate".into(),
                 args.starts_rate.to_string(),
                 "--max-inflight-per-store".into(),
-                "32".into(),
+                STARTS_MAX_INFLIGHT.to_string(),
             ];
             if !args.starts_memory_dir.as_os_str().is_empty() {
                 argv.push("--remember-memory-dir".into());
