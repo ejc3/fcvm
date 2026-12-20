@@ -2386,7 +2386,10 @@ snapshot into a memfd and keeps it until the command is ended. The sender does w
 VM. No Firecracker runs meanwhile, so nothing in the snapshot runs, connects or gets a credential.
 Once all of the memory is here, one line of JSON on stdout names it: `{"memory_base":PATH}`. A
 sender without a control connection 10 s after the last page is an error. The
-memfd is sealed: nothing can change it any more.
+memfd is sealed: nothing can change it any more. Beside it the command holds a second sealed memfd, the list
+of where the memory has data, in the format of `memory.runs`. The name of the memory ends in the number
+of the list's descriptor. A VM looks up there which of its listed pages (below) are zeros. To ask the
+kernel instead takes a second for a memory with a million stretches of data.
 
 Without `--memory-from`, `snapshot hold TAG` reads the memory image that TAG has on this host. The host
 that made an overlay can start a VM from it this way, before anybody else gets it. TAG's lock is held

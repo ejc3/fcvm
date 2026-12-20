@@ -114,8 +114,7 @@ pub fn beside(memory_path: &Path) -> Option<PathBuf> {
     (list.exists() && std::fs::symlink_metadata(memory_path).is_err()).then_some(list)
 }
 
-/// The bytes of a list, for tests and for whoever makes one.
-#[cfg(test)]
+/// The bytes of a list, whose runs are in order and do not touch.
 pub(crate) fn list_of(image_len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
     list_with(MAGIC, image_len, runs)
 }
