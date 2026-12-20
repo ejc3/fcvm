@@ -49,6 +49,7 @@ MODES = ["wall", "phones", "windows", "minecraft", "potato"]
 ALSO_PROBED = ["starts"]
 NOT_CURRENT = "a live host or tile runs an image other than the release's"
 NOT_SETTLED = "a live host is still coming up"
+OFF_RELEASE = "has a probe served by a"
 
 # An unverified generation that is still settling, or whose run decided nothing, is looked at
 # again AGAIN_DELAY seconds after the run instead of at the schedule's next run (8 to 37 minutes
@@ -202,7 +203,7 @@ def unattributed(summary, placement):
                                          tile if isinstance(tile, str) and re.fullmatch(r"(?:fcvm|ec2|lambda|phone|win|mc):[0-9]{1,4}( take-over)?", tile) else None)
                              if w)
             kind = "host" if not set(named[0]) <= hosts else "tile instance"
-            return f"has a probe served by a {kind} not on the release's images" + (f" ({where})" if where else "")
+            return f"{OFF_RELEASE} {kind} not on the release's images" + (f" ({where})" if where else "")
         mode, verdict, ok = entry.get("mode"), entry.get("verdict"), entry.get("ok")
         if mode not in (*MODES, "aggregate", *ALSO_PROBED):
             return "has a probe for an unknown mode"
@@ -297,6 +298,10 @@ def decide(before, v4, v6, run, agents=""):
         if problem is None:
             reason = unattributed(summary, after["placement"])
             problem = f"no verdict: {name} {reason}" if reason else None
+            if reason and not held and reason.startswith(OFF_RELEASE):
+                # Checked against the placement after the probes, a probe of an instance replaced
+                # since is off it (#2827): say the placement moved, and which probe it moved under.
+                problem = f"no verdict: the release or its placement changed during the probes ({name} {reason})"
     if problem is None and not held:
         # Probes that all name release instances say the release's hosts served; they decide on
         # the placement they ran on or not at all, and are never read as a missing agent.
