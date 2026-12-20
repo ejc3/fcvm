@@ -137,6 +137,10 @@ async fn cached_podman_store(
     let context = || format!("image {}", given.display());
     let read = crate::setup::guest_files::read_under_digest(given, image_cache_dir, name)
         .with_context(context)?;
+    // A file whose digest is remembered has not been copied, so the cache may not be there.
+    crate::paths::ensure_dir_async(image_cache_dir)
+        .await
+        .context("creating image-cache directory")?;
     let stop = super::common::LifecycleReadyGate::new();
     let _lock = super::common::unless_cancelled(
         Some(&stop.cancellation_token()),
@@ -5080,6 +5084,19 @@ mod tests {
         assert_eq!(cached_podman_store(&given, &cache).await.unwrap(), stored);
         assert!(importer.join().unwrap(), "the launch did not wait");
         assert!(is_whole(&stored).unwrap() && table_of(&stored).exists());
+    }
+
+    /// The digest of a file is remembered outside the image cache. After the cache is deleted a
+    /// launch makes no copy to learn the digest, and the lock needs the directory.
+    #[tokio::test]
+    async fn a_podman_store_fills_an_image_cache_that_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (given, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        std::fs::write(&given, [7u8; 9000]).unwrap();
+        let stored = cached_podman_store(&given, &cache).await.unwrap();
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(cached_podman_store(&given, &cache).await.unwrap(), stored);
+        assert_eq!(std::fs::read(&stored).unwrap(), [7u8; 9000]);
     }
 
     /// The launch takes the image from the archive before it asks podman for a cache key.
