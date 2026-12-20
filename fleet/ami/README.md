@@ -167,11 +167,15 @@ same boot when nothing changed it, so `build_renders` asks the builder
   unmounts `/mnt/fcvm-btrfs` and runs `store.sh`, which formats the instance-store NVMe and
   restores the base image's store, as at boot. It formats nothing while a file on the store is
   open, the store is still mounted, or any mount namespace still has it, and it requires a new
-  filesystem after (`store.sh` exits 0 on a store already mounted); a reset that fails takes the
-  reboot.
+  filesystem id after (`store.sh` exits 0 on a store already mounted); a reset that fails takes
+  the reboot.
 
 A query or reset that fails, or whose receipt is not JSON or not whole (a boot id, a digest,
-the reasons, the verdict), takes the reboot. The build phase starts with
+the reasons, the verdict), takes the reboot. The GRUB checks read what Ubuntu 24.04's
+`update-grub` writes (`GRUB_ENTRY_LINES`, `pipeline_guest.py`) and take the reboot on anything
+else; they keep a build from running on a boot the image will not make. What keeps a wrong boot
+out of a published image is unchanged: the build phase's `host-check.py boot` and the three
+validation boots. The build phase starts with
 `host-check.py boot` as before, and validation boots the image three times. One
 `{"rendersBoot": {"reuse", "security_reboot", "prep_reboot", "reasons"}}` row says which path the
 build took, its reasons from `RENDERS_BOOT_REASONS` (`pipeline.py`). The GPU host keeps both

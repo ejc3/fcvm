@@ -1053,28 +1053,42 @@ def grub_default_entry(text):
     return (default, found[0]) if len(found) == 1 and not stack else None
 
 
+# The lines of a menuentry that Ubuntu 24.04's update-grub writes (/etc/grub.d/10_linux, with
+# GRUB_FORCE_PARTUUID), apart from its `linux` and `initrd` lines and the initrdfail conditional.
+# An entry with any other line is not one this check reads, and a reboot is taken. A wrong
+# answer here is not what keeps a bad image out: the build phase's host-check.py boot and the
+# three validation boots check the kernel and line the image runs.
+GRUB_ENTRY_LINES = re.compile(r"recordfail|load_video|gfxmode \$linux_gfx_mode|insmod [a-z0-9_]+"
+                              r"|if \[ x\$grub_platform = xxen \]; then insmod xzio; insmod lzopio; fi"
+                              r"|search (--[a-z-]+(=[a-z]+)? )*[0-9A-Fa-f-]+|echo\s+'[^'$]*'|initrdfail")
+
+
 def boots_this_line(entry, cmdline):
     """Whether the `linux` line GRUB runs for this entry is this boot's command line: the kernel
     GRUB loaded (BOOT_IMAGE) and every argument, in order. With no grubenv state (boot_state
     checks it), Ubuntu's `if [ "${initrdfail}" = 1 ]; then <fallback> else <initrdless> fi` runs
-    its else branch; any other conditional, or more than one line that runs, matches nothing."""
+    its else branch. Only the lines update-grub writes are read (GRUB_ENTRY_LINES); any other line
+    matches nothing."""
     words = cmdline.split()
     if not words or not words[0].startswith("BOOT_IMAGE="):
         return False
     booted = [words[0].split("=", 1)[1], *words[1:]]
+    lines = [line.strip() for line in entry.splitlines()]
+    if len(lines) < 2 or not lines[0].startswith("menuentry ") or lines[-1] != "}":
+        return False
     branch, runs = None, []
-    for line in entry.splitlines():
-        stripped = line.strip()
+    for stripped in lines[1:-1]:
         if stripped == 'if [ "${initrdfail}" = 1 ]; then' and branch is None:
             branch = "then"
         elif stripped == "else" and branch == "then":
             branch = "else"
         elif stripped == "fi" and branch == "else":
             branch = None
-        elif re.match(r"(if|elif|else|fi|while|for|until)\b", stripped):
+        elif stripped.split()[:1] in (["linux"], ["initrd"]):
+            if stripped.split()[0] == "linux" and branch != "then":
+                runs.append(stripped.split()[1:])
+        elif not GRUB_ENTRY_LINES.fullmatch(stripped):
             return False
-        elif stripped.split()[:1] == ["linux"] and branch != "then":
-            runs.append(stripped.split()[1:])
     return branch is None and runs == [booted]
 
 
@@ -1182,6 +1196,18 @@ def mounts_of(text, path):
     return [line.split()[2] for line in text.splitlines() if len(line.split()) > 4 and line.split()[4] == path]
 
 
+def store_fsid(proc, statvfs):
+    """The store's filesystem id (statfs f_fsid; btrfs derives it from the fsid mkfs.btrfs picks),
+    read only once mountinfo shows one local btrfs mount there: a statfs never reaches a mount
+    that could block. A device number is no identity: Linux gives a new filesystem the lowest
+    free anonymous number, often the one the old store had."""
+    lines = [line.split() for line in (proc / "self/mountinfo").read_text().splitlines()]
+    here = [fields for fields in lines if len(fields) > 4 and fields[4] == str(STORE)]
+    need(len(here) == 1 and "-" in here[0] and here[0][here[0].index("-") + 1:][:1] == ["btrfs"],
+         "the store is not one btrfs mount")
+    return statvfs(str(STORE)).f_fsid
+
+
 def superblock_held(device, proc=Path("/proc")):
     """Whether any process's mount namespace still has the superblock device (a rootless podman
     namespace copied the store's mount, say): an unmount here leaves it alive there, and a format
@@ -1198,7 +1224,7 @@ def superblock_held(device, proc=Path("/proc")):
     return False
 
 
-def renders_store_reset(run=subprocess.run, proc=Path("/proc")):
+def renders_store_reset(run=subprocess.run, proc=Path("/proc"), statvfs=os.statvfs):
     """What the reboot after prep does to the store: the instance-store NVMe formatted and the
     store restored by store.sh from where store.env says, as fcvm-fleet-store.service does at boot.
     Nothing is formatted while anything holds the old store: the unmount fails while a file on it
@@ -1215,11 +1241,11 @@ def renders_store_reset(run=subprocess.run, proc=Path("/proc")):
 
     devices = mounted()
     need(len(devices) == 1, "the store is not one mount")
+    before = store_fsid(proc, statvfs)
     step(["umount", str(STORE)], 120)
     need(not mounted() and not superblock_held(devices[0], proc), "the old store is still mounted")
     step([str(STORE_SCRIPT)], 1800)
-    after = mounted()
-    need(len(after) == 1 and after[0] != devices[0], "the store was not restored on a new filesystem")
+    need(store_fsid(proc, statvfs) != before, "the store was not restored on a new filesystem")
     return {"store": "reset"}
 
 

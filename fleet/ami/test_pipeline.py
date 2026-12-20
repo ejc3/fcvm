@@ -2772,9 +2772,22 @@ class RendersTrackTests(unittest.TestCase):
                 self.setUp()
                 self.factory_base()
                 self.worker.renders_reset = receipt
-                _, stages, boot = self.build_stages()
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = self.run_driver()
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                resets = [row["factoryStage"]["ok"] for row in rows
+                          if "factoryStage" in row and row["factoryStage"]["stage"] == "renders-store-reset"]
+                # a refused reset is recorded as a failed stage, as a failed command is
+                self.assertEqual(resets, [False])
+                manifest = [stage[1] for stage in result["stages"] if stage[0] == "renders-build"]
+                self.assertIn("prep", manifest)
+                self.assertNotIn("renders-store-reset", manifest)
+                self.assertEqual([row["rendersBoot"]["reasons"] for row in rows if "rendersBoot" in row],
+                                 [["store-reset-failed"]])
+                stages = [row["factoryStage"]["stage"] for row in rows if "factoryStage" in row
+                          and row["factoryStage"]["slot"] == "renders-build" and row["factoryStage"]["ok"]]
                 self.assertEqual(stages.count("reboot"), 1)
-                self.assertEqual(boot[0]["reasons"], ["store-reset-failed"])
 
     def test_a_receipt_that_is_not_json_takes_the_reboot(self):
         for raw in ("", "not json", "[1, 2]"):
@@ -2903,16 +2916,26 @@ BOOT_LINE = "root=PARTUUID=example ro kvm-arm.mode=nested  console=tty1 console=
 
 
 def grub_cfg(release=BOOT_R, default=None, extra=""):
-    """grub.cfg as Ubuntu's arm64 cloud image writes it with GRUB_FORCE_PARTUUID: the next_entry
-    one-shot, the literal default, an initrdless entry with its initrd fallback, recovery entries
-    and an Ubuntu kernel's entry."""
+    """grub.cfg as Ubuntu 24.04 arm64's update-grub writes it with GRUB_FORCE_PARTUUID (the
+    layout read off a running host, its UUIDs replaced): the next_entry one-shot, the literal
+    default, entries holding the xen module line, an initrdless linux line with its initrd
+    fallback, recovery entries and an Ubuntu kernel's entry."""
     default = default if default is not None else "Advanced options for Ubuntu>Ubuntu, with Linux " + release
     def entry(title, version, args):
-        return (f"\tmenuentry '{title}' --class ubuntu $menuentry_id_option 'gnulinux-{version}' {{\n"
-                "\t\trecordfail\n\t\tsearch --no-floppy --fs-uuid --set=root example\n"
+        return (f"\tmenuentry '{title}' --class ubuntu --class gnu-linux --class gnu --class os "
+                f"$menuentry_id_option 'gnulinux-{version}-advanced-00000000-0000-4000-8000-00000000000a' {{\n"
+                "\t\trecordfail\n\t\tload_video\n\t\tgfxmode $linux_gfx_mode\n\t\tinsmod gzio\n"
+                "\t\tif [ x$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi\n"
+                "\t\tinsmod part_gpt\n\t\tinsmod ext2\n"
+                "\t\tsearch --no-floppy --fs-uuid --set=root 00000000-0000-4000-8000-00000000000b\n"
+                f"\t\techo\t'Loading Linux {version} ...'\n"
                 '\t\tif [ "${initrdfail}" = 1 ]; then\n'
-                f"\t\t\tlinux\t/vmlinuz-{version} {args}\n\t\t\tinitrd\t/initrd.img-{version}\n"
+                "\t\t\techo\t'GRUB_FORCE_PARTUUID set, initrdless boot failed. Attempting with initrd.'\n"
+                f"\t\t\tlinux\t/vmlinuz-{version} {args}\n"
+                "\t\t\techo\t'Loading initial ramdisk ...'\n"
+                f"\t\t\tinitrd\t/initrd.img-{version}\n"
                 "\t\telse\n"
+                "\t\t\techo\t'GRUB_FORCE_PARTUUID set, attempting initrdless boot.'\n"
                 f"\t\t\tlinux\t/vmlinuz-{version} {args} panic=-1\n"
                 "\t\tfi\n\t\tinitrdfail\n\t}\n")
     return ('if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\nelse\n'
@@ -3037,6 +3060,12 @@ class RendersBootStateTests(unittest.TestCase):
                                                                 'if [ "${feature_x}" = y ]; then'))
             os.utime(self.root / "boot/grub/grub.cfg", (self.btime - 3600, self.btime - 3600))
             self.assertEqual(self.state()["reasons"], ["grub-entry"])
+        with self.subTest(case="a line update-grub does not write"):
+            self.fresh()
+            self.write("boot/grub/grub.cfg", grub_cfg().replace('\t\tif [ "${initrdfail}" = 1 ]; then',
+                                                                '\t\tset initrdfail=1\n\t\tif [ "${initrdfail}" = 1 ]; then', 1))
+            os.utime(self.root / "boot/grub/grub.cfg", (self.btime - 3600, self.btime - 3600))
+            self.assertEqual(self.state()["reasons"], ["grub-entry"])
         with self.subTest(case="a boot-set directory that cannot be listed"):
             self.fresh()
             hidden = self.root / "etc/systemd/system/getty.target.wants"
@@ -3110,6 +3139,9 @@ class RendersBootStateTests(unittest.TestCase):
     def test_the_store_reset_is_the_boots_format_and_restore_and_stops_when_the_store_is_held(self):
         store = "36 25 0:61 / /mnt/fcvm-btrfs rw,noatime shared:300 - btrfs /dev/nvme1n1 rw\n"
         fresh = "40 25 0:62 / /mnt/fcvm-btrfs rw,noatime shared:310 - btrfs /dev/nvme1n1 rw\n"
+        # a new filesystem given the old store's anonymous device number again (Linux hands out
+        # the lowest free one)
+        reused = "41 25 0:61 / /mnt/fcvm-btrfs rw,noatime shared:311 - btrfs /dev/nvme1n1 rw\n"
         rootfs = "25 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
         proc = self.root / "proc"
         script = "/usr/local/lib/fcvm-fleet/store.sh"
@@ -3131,12 +3163,17 @@ class RendersBootStateTests(unittest.TestCase):
                     (proc / "self/mountinfo").write_text(after_script)
                 return SimpleNamespace(returncode=code)
             return call
+        def statvfs(path):
+            # the filesystem id of what this namespace has mounted there: mkfs.btrfs picks a new one
+            table = (proc / "self/mountinfo").read_text()
+            return SimpleNamespace(f_fsid=111 if store in table else 222 if fresh in table or reused in table else 0)
         def reset(call):
             calls.clear()
             namespaces(self=rootfs + store, **{"100": rootfs + store, "200": rootfs})
-            return guest.renders_store_reset(call, proc)
+            return guest.renders_store_reset(call, proc, statvfs)
         self.assertEqual(reset(fake()), {"store": "reset"})
         self.assertEqual(calls, [["umount", "/mnt/fcvm-btrfs"], [script]])
+        self.assertEqual(reset(fake(after_script=rootfs + reused)), {"store": "reset"})
         refused = {
             "the unmount fails": (fake({"umount": 32}), ["umount"]),
             "store.sh fails": (fake({script: 1}), ["umount", script]),
@@ -3154,7 +3191,7 @@ class RendersBootStateTests(unittest.TestCase):
             calls.clear()
             namespaces(self=rootfs)
             with self.assertRaises(RuntimeError):
-                guest.renders_store_reset(fake(), proc)
+                guest.renders_store_reset(fake(), proc, statvfs)
             self.assertEqual(calls, [])
         # the unit store.sh runs as at boot is this recipe's, and the reset runs it, not a copy
         self.assertIn("ExecStart=/usr/local/lib/fcvm-fleet/store.sh",

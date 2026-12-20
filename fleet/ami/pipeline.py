@@ -51,7 +51,7 @@ STAGES = frozenset({
     "await-ready", "source", "tls", "cleanup", "manifest"})
 # The guest actions timed as stages of their own; `boot` and the archive's exports are parts of others.
 GUEST_STAGES = {"export-renderer", "export-store", "tile-tls", "tile-ready", "renderer", "renders-record", "seal",
-                "verify", "verify-renders", "renders-store-reset"}
+                "verify", "verify-renders"}
 # Why a renders builder reboots after all (the `rendersBoot` row): pipeline_guest.py BOOT_REASONS,
 # then the executor's own. Any other word is printed as `unlisted`.
 RENDERS_BOOT_REASONS = frozenset({"not-fcvm-kernel", "recorded-kernel", "grub-default", "grub-entry", "grubenv",
@@ -128,6 +128,10 @@ def is_transport_error(error):
     return isinstance(error, OSError) or any(
         cls.__name__ in TRANSPORT_ERROR_NAMES and cls.__module__.startswith("botocore")
         for cls in type(error).__mro__)
+
+
+class StoreResetRefused(Exception):
+    """A renders builder's store reset answered with anything but a reset; the reboot resets it."""
 
 
 class BuilderCommandFailed(RuntimeError):
@@ -655,10 +659,11 @@ class Pipeline:
         if now["boot_sha256"] != booted["boot_sha256"]:
             return ["boot-set-changed"]
         try:
-            receipt = self.guest(slot, "renders-store-reset")
-        except (BuilderCommandFailed, ValueError):
-            receipt = None
-        if receipt != {"store": "reset"}:
+            # timed here, with its receipt, so a refused reset is a failed stage like a failed command
+            with self.timed(slot, "renders-store-reset"):
+                if self.guest(slot, "renders-store-reset") != {"store": "reset"}:
+                    raise StoreResetRefused("the store reset's receipt is not a reset")
+        except (BuilderCommandFailed, ValueError, StoreResetRefused):
             # The reboot formats the store and restores it again.
             return ["store-reset-failed"]
         return []
