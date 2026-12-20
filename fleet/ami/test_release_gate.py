@@ -500,6 +500,17 @@ class GateTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 reason = release_gate.unattributed(value, placement)
                 self.assertEqual(reason, f"has a probe served by a {kind} not on the release's images (windows win:3)")
+        # Codex on #2828: an aggregate's id names its host (agg:<instance id>), and a digest or an
+        # instance id must never reach the public log, whatever field carries it.
+        for tile in ("agg:i-0123456789abcdef0", "i-0123456789abcdef0", "a" * 64, "fcvm:i-0abc"):
+            value = self.summary()
+            value["attribution"][3] = dict(self.attribution(hosts=["i-0example0offhost"], mode="aggregate"), tile=tile)
+            with self.subTest(tile=tile):
+                self.assertEqual(release_gate.unattributed(value, placement),
+                                 "has a probe served by a host not on the release's images (aggregate)")
+        value = self.summary()
+        value["attribution"][3] = dict(self.attribution(hosts=["i-0example0offhost"]), mode="i-0123456789abcdef0")
+        self.assertEqual(release_gate.unattributed(value, placement), "has a probe served by a host not on the release's images (fcvm:1)")
         # A tile id the gate would not print as is (it reaches the public log) is left out.
         value = self.summary()
         value["attribution"][3] = dict(self.attribution(hosts=["i-0example0offhost"], mode="windows"), tile="win:3 <b>\n")
