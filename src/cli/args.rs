@@ -288,6 +288,11 @@ pub struct FleetStartsDemoArgs {
     #[arg(long, default_value_t = 128)]
     pub max_inflight_per_store: usize,
 
+    /// Run a namespace pool (`fcvm netpool serve --slots N`) in each store, so a start takes a
+    /// recycled namespace instead of building one. 0 runs none.
+    #[arg(long, default_value_t = 0)]
+    pub netpool_slots: usize,
+
     /// Per-VM lease deadline in ms enforced by the host worker
     #[arg(long, default_value_t = 5000)]
     pub lease_ms: u64,

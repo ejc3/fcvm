@@ -2597,6 +2597,62 @@ fn base_boot_args(own: Option<String>) -> String {
         .join(" ")
 }
 
+/// How long a store's namespace pool has to build all its slots. Measured: 256 slots ready in
+/// under 40 s on a 96-core arm64 host.
+const POOL_READY_WITHIN: Duration = Duration::from_secs(180);
+
+/// Start `fcvm netpool serve --slots <slots>` in `store` and return it once `fcvm netpool stats`
+/// there reports every slot ready. The pool is killed when the returned child is dropped, and
+/// with SIGTERM if this process dies.
+async fn start_store_pool(
+    fcvm_bin: &Path,
+    store: &Path,
+    slots: usize,
+    ready_within: Duration,
+) -> Result<Child> {
+    let mut cmd = Command::new(fcvm_bin);
+    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+        .env("FCVM_DATA_DIR", store)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    arm_pdeathsig(&mut cmd, libc::SIGTERM);
+    let mut child = cmd.spawn().context("spawn fcvm netpool serve")?;
+    let deadline = Instant::now() + ready_within;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("fcvm netpool serve exited before its slots were ready ({status})");
+        }
+        let stats = Command::new(fcvm_bin)
+            .args(["netpool", "stats"])
+            .env("FCVM_DATA_DIR", store)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await;
+        let ready = stats.ok().and_then(|out| {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .last()?
+                .to_string();
+            serde_json::from_str::<serde_json::Value>(&line)
+                .ok()?
+                .get("ready")?
+                .as_u64()
+        });
+        if ready.is_some_and(|r| r >= slots as u64) {
+            info!(store = %store.display(), slots, "namespace pool ready");
+            return Ok(child);
+        }
+        if Instant::now() >= deadline {
+            terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+            bail!("fcvm netpool serve did not have {slots} slots ready within {ready_within:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
 /// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
 /// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
@@ -2614,11 +2670,9 @@ async fn ensure_base_snapshot(
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
-    let net_mode = if nix::unistd::geteuid().is_root() {
-        "bridged"
-    } else {
-        "rootless"
-    };
+    // Rootless whoever runs it, root included: only a rootless clone takes a pooled namespace
+    // (`--netpool-slots`), and a bridged one builds a namespace and its iptables rules per start.
+    let net_mode = "rootless";
     let vsock_tmp = tempfile::tempdir().context("create tempdir for base snapshot vsock")?;
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-base-{run_id}");
@@ -2794,6 +2848,10 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         })
         .collect();
 
+    for (store_dir, _) in &stores {
+        crate::paths::ensure_dir(store_dir)
+            .with_context(|| format!("create store {}", store_dir.display()))?;
+    }
     if let Some(mem_dir) = &args.remember_memory_dir {
         crate::paths::ensure_dir(mem_dir)
             .with_context(|| format!("create --remember-memory-dir {}", mem_dir.display()))?;
@@ -2865,6 +2923,27 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     } else {
         args.snapshot
     };
+
+    // One namespace pool per store, alive for as long as the demo runs (kill_on_drop and
+    // PR_SET_PDEATHSIG). A pool that does not come up is logged; its clones build their own
+    // namespaces, as they do with no pool.
+    let mut _pools = Vec::new();
+    if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
+        let mut seen = HashSet::new();
+        for (store_dir, _) in &stores {
+            if !seen.insert(store_dir.clone()) {
+                continue;
+            }
+            match start_store_pool(&fcvm_bin, store_dir, args.netpool_slots, POOL_READY_WITHIN)
+                .await
+            {
+                Ok(child) => _pools.push(child),
+                Err(e) => {
+                    warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
+                }
+            }
+        }
+    }
 
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
@@ -3169,6 +3248,80 @@ mod tests {
             !status.success(),
             "expected SIGTERM exit from PR_SET_PDEATHSIG, got {status:?}"
         );
+    }
+
+    /// A fake `fcvm` for the pool starter: `netpool serve` records its arguments and data
+    /// directory, then sleeps (or exits 1 with `exit_at_once`); `netpool stats` reports every
+    /// slot ready once the serve has recorded.
+    fn fake_pool_fcvm(dir: &Path, exit_at_once: bool) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let record = dir.join("serve-args.txt");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -eu
+if [ "$1 $2" = "netpool serve" ]; then
+  {serve_exit}
+  printf '%s|%s' "$*" "$FCVM_DATA_DIR" > "{record}.tmp" && mv "{record}.tmp" "{record}"
+  exec sleep 60
+elif [ "$1 $2" = "netpool stats" ]; then
+  if [ -e "{record}" ]; then echo '{{"ready":80,"leased":0}}'; else echo '{{"ready":0}}'; fi
+  exit 0
+fi
+exit 1
+"#,
+            record = record.display(),
+            serve_exit = if exit_at_once { "exit 1" } else { ":" },
+        );
+        let fake = dir.join("fake-fcvm.sh");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (fake, record)
+    }
+
+    #[tokio::test]
+    async fn a_store_pool_is_started_in_its_store_and_returned_once_every_slot_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store-0");
+        std::fs::create_dir_all(&store).unwrap();
+        let (fake, record) = fake_pool_fcvm(dir.path(), false);
+        let mut child = start_store_pool(&fake, &store, 80, Duration::from_secs(120))
+            .await
+            .expect("the pool comes up");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the pool is still running"
+        );
+        let recorded = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(
+            recorded,
+            format!("netpool serve --slots 80|{}", store.display())
+        );
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+    }
+
+    #[tokio::test]
+    async fn a_store_pool_that_exits_is_an_error_not_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, _) = fake_pool_fcvm(dir.path(), true);
+        let err = start_store_pool(&fake, dir.path(), 80, Duration::from_secs(120))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exited before its slots were ready"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_base_snapshot_is_rootless_for_root_too() {
+        // A bridged clone builds a namespace and its iptables rules per start and takes no
+        // pooled namespace; root ran bridged until the pools.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn ensure_base_snapshot(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("let net_mode = \"rootless\";"));
+        assert!(!body.contains("\"bridged\""));
     }
 
     #[tokio::test]
