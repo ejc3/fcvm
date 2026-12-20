@@ -2305,6 +2305,16 @@ whose memory waits for a VM. Until the disk is whole:
   replaces it. It does so under the lock of the image. A restore holds that lock until
   Firecracker has the disk open, and a VM that has it open keeps the one it has.
 
+That lock does not reach between a host and a guest that has the host's store through a FUSE map
+(`--map`, a nested fcvm). So a guest never removes an unfinished image disk from such a store: an
+import or a launch in the guest that needs the disk fails, and says that the image has to be launched
+or imported on the machine that owns the store. That holds for a disk that an import in a guest left
+when it was killed, too: no guest can replace it, only the host.
+
+A `podman-store:FILE@sha256:HEX` whose digest is checked beside the launch is such an unfinished disk
+until the check ends. On a FUSE map, fcvm reads the copy before it gives it its name, and the VM
+starts after that.
+
 **Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
 of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone
 is whole and gets a table that says every piece is missing, Firecracker asks for a piece at the first

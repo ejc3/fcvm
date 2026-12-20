@@ -3595,8 +3595,6 @@ fn sha256_of_open_file(
     cached_under: Option<crate::version_cache::FileStamp>,
     bytes_of: impl FnOnce(&std::fs::File) -> anyhow::Result<std::fs::File>,
 ) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::FileExt;
     let changed = || {
         anyhow::anyhow!(
             "image disk build changed while it was hashed: {}",
@@ -3606,25 +3604,31 @@ fn sha256_of_open_file(
     if opened.is_none() || opened != cached_under {
         return Err(changed());
     }
-    let bytes = bytes_of(file)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut at = 0;
-    loop {
-        let n = bytes
-            .read_at(&mut buf, at)
-            .with_context(|| format!("read image disk {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        at += n as u64;
-    }
+    let digest = sha256_of(&bytes_of(file)?)
+        .with_context(|| format!("read image disk {}", path.display()))?;
     let md = file
         .metadata()
         .with_context(|| format!("stat image disk {}", path.display()))?;
     if crate::version_cache::FileStamp::of(&md) != opened {
         return Err(changed());
+    }
+    Ok(digest)
+}
+
+/// SHA-256 of all of `file`, as `sha256:<hex>`.
+pub(crate) fn sha256_of(file: &std::fs::File) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::FileExt;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0;
+    loop {
+        let n = file.read_at(&mut buf, at)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        at += n as u64;
     }
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }

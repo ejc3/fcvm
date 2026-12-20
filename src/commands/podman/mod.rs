@@ -143,14 +143,29 @@ fn cached_image_file(
 /// image cache is attached, so the host needs no podman. From here on the image goes by the
 /// name the file gives it.
 fn resolve_image_archive(args: &mut RunArgs, image_cache_dir: &std::path::Path) -> Result<()> {
-    if let Some(given) = crate::image_archive::store_path_of(&args.image) {
+    if let Some(given) = crate::image_archive::store_of(&args.image)? {
         anyhow::ensure!(
             matches!(args.image_mode, None | Some(crate::cli::ImageMode::Overlay)),
             "{} is a podman store, which only --image-mode overlay attaches",
             args.image
         );
         let mode = crate::firecracker::ImageMode::Overlay;
-        let disk = cached_image_file(&given, image_cache_dir, mode)?;
+        let disk = match &given.sha256 {
+            None => cached_image_file(&given.path, image_cache_dir, mode)?,
+            Some(sha256) => {
+                crate::paths::ensure_dir(image_cache_dir)?;
+                let lock = lock_image_cache_entries(image_cache_dir, sha256)?;
+                let name = |digest: &str| format!("{digest}{}", image_disk_suffix(mode));
+                crate::setup::guest_files::copy_named(
+                    &given.path,
+                    sha256,
+                    image_cache_dir,
+                    name,
+                    lock,
+                )
+                .with_context(|| format!("image {}", given.path.display()))?
+            }
+        };
         args.image = crate::image_archive::name_in_store(&disk)?;
         args.image_mode = Some(crate::cli::ImageMode::Overlay);
         args.image_disk_override = Some(disk);
@@ -1907,6 +1922,11 @@ async fn prepare_vm_for_lifecycle(
 
     let port_mappings = publish_mappings(&args)?;
     resolve_image_archive(&mut args, &paths::image_cache_dir())?;
+    // `podman prepare` ends with a snapshot, which waits for the check of an image whose digest
+    // the caller named. Any other VM could run on a wrong one, so it starts after the check.
+    if !lifecycle.is_prepare() {
+        crate::setup::guest_files::finish_checks().await?;
+    }
 
     // Parse the volume mappings (HOST:GUEST[:ro]) and refuse a mount point
     // inside a read-only map that does not have it. Done before the kernel,
@@ -2103,7 +2123,11 @@ async fn prepare_vm_for_lifecycle(
     } else {
         args.image_disk_override.clone()
     };
-    if let Some(disk) = &image_disk_path {
+    let named_digest = match &image_disk_path {
+        Some(disk) => crate::setup::guest_files::named_digest(disk)?,
+        None => None,
+    };
+    if let (Some(disk), None) = (&image_disk_path, &named_digest) {
         crate::storage::arrival::ensure_whole(disk, "boot a VM with it")?;
     }
 
@@ -2116,9 +2140,10 @@ async fn prepare_vm_for_lifecycle(
     let image_disk_identity = image_disk_path
         .as_deref()
         .filter(|p| crate::utils::is_overlay_storage_image(p))
-        .map(|p| {
-            crate::utils::image_disk_digest(p)
-                .with_context(|| format!("hash image disk {} for snapshot key", p.display()))
+        .map(|p| match &named_digest {
+            Some(digest) => Ok(digest.clone()),
+            None => crate::utils::image_disk_digest(p)
+                .with_context(|| format!("hash image disk {} for snapshot key", p.display())),
         })
         .transpose()?;
 
@@ -4286,10 +4311,17 @@ pub(crate) fn spawn_lifecycle_signal_handler(shutdown_action: &'static str) -> R
     Ok(())
 }
 
-fn publish_prepared_snapshot_gated(
+/// Every prepare that succeeds ends here, also one that found its snapshot and booted no VM. That
+/// one can have copied its image again, and nothing before this waits for the check of the copy.
+async fn publish_prepared_snapshot_gated(
     lifecycle_gate: &super::common::LifecycleReadyGate,
     prepared: &PreparedSnapshot,
 ) -> Result<()> {
+    let cancel = lifecycle_gate.cancellation_token();
+    tokio::select! {
+        checked = crate::setup::guest_files::finish_checks() => checked?,
+        () = cancel.cancelled() => {}
+    }
     match lifecycle_gate.claim_terminal_publication()? {
         super::common::LifecycleReadyOutcome::Published => publish_prepared_snapshot(prepared),
         super::common::LifecycleReadyOutcome::Cancelled => {
@@ -4408,7 +4440,7 @@ pub async fn cmd_podman_prepare(args: crate::cli::PrepareArgs) -> Result<()> {
             if record {
                 record_working_set(&prepared.output.snapshot_key, &recording, &cancel).await;
             }
-            publish_prepared_snapshot_gated(&lifecycle_gate, &prepared)
+            publish_prepared_snapshot_gated(&lifecycle_gate, &prepared).await
         }
         VmPreparation::RunCompleted => {
             unreachable!("prepare lifecycle never runs a cached snapshot")
@@ -4444,7 +4476,7 @@ pub async fn cmd_podman_prepare(args: crate::cli::PrepareArgs) -> Result<()> {
             if record {
                 record_working_set(&prepared.output.snapshot_key, &recording, &cancel).await;
             }
-            publish_prepared_snapshot_gated(&lifecycle_gate, &prepared)
+            publish_prepared_snapshot_gated(&lifecycle_gate, &prepared).await
         }
     }
 }
@@ -4999,6 +5031,94 @@ mod tests {
             let refused = format!("{refused:#}");
             assert!(refused.contains("only --image-mode overlay"), "{refused}");
         }
+    }
+
+    /// With the store's digest named, the run has its image at once, under the name a run without
+    /// it finds. A digest that is none is refused, and not taken for a part of the file's name.
+    #[tokio::test]
+    async fn a_podman_store_with_a_named_digest_is_attached_before_it_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        let images = r#"[{"names":["localhost/www-container:latest"]}]"#;
+        crate::image_archive::tests::write_store(&path, Some(images));
+        let digest = crate::utils::given_file_digest(&path).unwrap();
+        let resolve = |image: String| {
+            let mut args = test_args();
+            args.image = image;
+            resolve_image_archive(&mut args, &cache).map(|()| args)
+        };
+        let named = resolve(format!("podman-store:{}@{digest}", path.display())).unwrap();
+        assert_eq!(named.image, "localhost/www-container:latest");
+        crate::setup::guest_files::finish_checks().await.unwrap();
+        let plain = resolve(format!("podman-store:{}", path.display())).unwrap();
+        assert_eq!(named.image_disk_override, plain.image_disk_override);
+        let refused = resolve(format!("podman-store:{}@sha256:12", path.display())).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("64 hex digits"),
+            "{refused:#}"
+        );
+    }
+
+    /// A prepare that finds its snapshot takes none, so nothing but its own wait stands between
+    /// the start of the check and the end of the process. A wrong digest is reported there too.
+    #[tokio::test]
+    async fn a_prepare_that_found_its_snapshot_waits_for_the_check_of_a_named_digest() {
+        use crate::setup::guest_files::copy_named_that_waits;
+        let dir = tempfile::tempdir().unwrap();
+        let (given, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        std::fs::write(&given, "a store").unwrap();
+        let digest = crate::utils::given_file_digest(&given).unwrap();
+        let digest = digest.strip_prefix("sha256:").unwrap();
+        let prepared = PreparedSnapshot {
+            output: PreparedSnapshotOutput {
+                status: "prepared",
+                cache: PreparedCache::Hit,
+                snapshot_key: "0123456789ab-startup".to_string(),
+                content_key: "0123456789ab-startup".to_string(),
+                snapshot_type: "system".to_string(),
+                generation_id: uuid::Uuid::new_v4().to_string(),
+                config_digest: "0".repeat(64),
+            },
+            _generation_lock: tempfile::tempfile().unwrap(),
+        };
+        let soon = std::time::Duration::from_millis(50);
+        let gate = super::super::common::LifecycleReadyGate::new();
+
+        let (read, wait) = std::sync::mpsc::channel();
+        copy_named_that_waits(wait, &given, digest, &cache).unwrap();
+        let publish = publish_prepared_snapshot_gated(&gate, &prepared);
+        assert!(tokio::time::timeout(soon, publish).await.is_err());
+        let cancelled = super::super::common::LifecycleReadyGate::new();
+        cancelled.cancel();
+        let ended = publish_prepared_snapshot_gated(&cancelled, &prepared);
+        let ended = tokio::time::timeout(soon, ended).await.unwrap();
+        assert!(ended.unwrap_err().to_string().contains("interrupted"));
+        read.send(()).unwrap();
+        publish_prepared_snapshot_gated(&gate, &prepared)
+            .await
+            .unwrap();
+
+        let (read, wait) = std::sync::mpsc::channel();
+        copy_named_that_waits(wait, &given, &"0".repeat(64), &cache).unwrap();
+        read.send(()).unwrap();
+        let refused = publish_prepared_snapshot_gated(&gate, &prepared)
+            .await
+            .unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("the caller named sha256:"), "{refused}");
+    }
+
+    /// Only a launch that ends with a snapshot starts its VM before the check is done.
+    #[test]
+    fn a_run_waits_for_the_check_of_a_named_digest() {
+        let source = include_str!("mod.rs");
+        let body = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
+        let resolved = body.find("resolve_image_archive(&mut args,").unwrap();
+        let waited = body
+            .find("if !lifecycle.is_prepare() {\n        crate::setup::guest_files::finish_checks().await?;")
+            .unwrap();
+        let booted = body.find("= run_vm_setup(").unwrap();
+        assert!(resolved < waited && waited < booted);
     }
 
     /// The launch takes the image from the archive before it asks podman for a cache key.

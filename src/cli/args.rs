@@ -2005,7 +2005,8 @@ pub struct RunArgs {
 
     /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
     /// one saved to a file, or podman-store:FILE for an ext4 image of a podman store that holds
-    /// one image. The two files need no podman on the host
+    /// one image. The two files need no podman on the host. podman-store:FILE@sha256:HEX names
+    /// the file's digest, and `podman prepare` boots its VM while it checks that
     pub image: String,
 
     /// Command and arguments to run in container (alternative to --cmd)

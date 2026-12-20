@@ -239,6 +239,13 @@ pub enum SnapshotInstall {
     },
 }
 
+/// Wait until the image disk whose digest the caller named has been read, with no lock held and
+/// before the VM is changed. A store of 33.5 GB takes 40 s, and a signal ends the wait.
+async fn image_disk_is_checked(cancel: Option<&CancellationToken>) -> Result<()> {
+    let checks = crate::setup::guest_files::finish_checks();
+    crate::commands::common::unless_cancelled(cancel, "the check of the image disk", checks).await
+}
+
 /// Create a podman snapshot from a running VM.
 ///
 /// This pauses the VM, creates a Firecracker snapshot, copies the disk, saves metadata,
@@ -279,6 +286,7 @@ pub async fn create_podman_snapshot(
     crate::paths::ensure_dir_async(paths::snapshot_dir())
         .await
         .context("creating snapshot directory")?;
+    image_disk_is_checked(cancel).await?;
     let state_manager = crate::state::StateManager::new(paths::state_dir());
     let mut expected_parent_key = vm_state.config.snapshot_name.clone();
     let (_generation_locks, _vm_lock, parent_snapshot_key, vsock_socket_path) = loop {
@@ -730,6 +738,13 @@ mod tests {
             "the lock is not taken before the shared creator runs: bound at {bound}, taken \
              at {taken}, creator at {saved}"
         );
+        let checked = body
+            .find("image_disk_is_checked(cancel).await?;")
+            .expect("create_podman_snapshot does not wait for the check of the image disk");
+        let first_lock = body
+            .find("acquire_snapshot_create_generation_locks(")
+            .expect("create_podman_snapshot takes no generation lock");
+        assert!(checked < first_lock, "the wait for the check holds a lock");
         if let Some(released) = body.find("drop(_vm_lock)") {
             assert!(
                 saved < released,
@@ -737,6 +752,29 @@ mod tests {
                  creator has saved the VM: released at {released}, creator at {saved}"
             );
         }
+    }
+
+    /// A `podman prepare` that is told to stop while the image disk is read stops then, and not when
+    /// the last byte is read.
+    #[tokio::test]
+    async fn a_signal_ends_the_wait_for_the_check_of_the_image_disk() {
+        use crate::setup::guest_files::copy_named_that_waits;
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("store.ext4");
+        std::fs::write(&given, [7u8; 9000]).unwrap();
+        let (read, wait) = std::sync::mpsc::channel();
+        let digest = "0".repeat(64);
+        copy_named_that_waits(wait, &given, &digest, &dir.path().join("cache")).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let limit = std::time::Duration::from_secs(5);
+        let ended = tokio::time::timeout(limit, image_disk_is_checked(Some(&cancel))).await;
+        let ended = ended.expect("the wait goes on").unwrap_err().to_string();
+        assert!(ended.contains("cancelled while waiting"), "{ended}");
+        // Without a signal it waits for the check, and says what the check found.
+        read.send(()).unwrap();
+        let refused = image_disk_is_checked(None).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("the caller named sha256:"));
     }
 
     /// A startup snapshot is not taken once the VM's balloon target is no longer the

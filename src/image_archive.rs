@@ -3,7 +3,9 @@
 //! `docker-archive:<path>` is what `podman save` and `skopeo copy` write. A run attaches the
 //! file and the guest loads it. `podman-store:<path>` is an ext4 image of a podman store
 //! (`overlay/`, `overlay-images/` and `overlay-layers/`) that holds one image. A run attaches
-//! it, the guest mounts it, and podman runs the image from there with nothing to load.
+//! it, the guest mounts it, and podman runs the image from there with nothing to load. With
+//! `podman-store:<path>@sha256:<hex>` the caller names the file's digest, and the VM starts
+//! while fcvm still reads the file to check it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,9 +26,38 @@ pub fn path_of(image: &str) -> Option<PathBuf> {
     image.strip_prefix(PREFIX).map(PathBuf::from)
 }
 
-/// The file `image` names, when it names a podman store.
-pub fn store_path_of(image: &str) -> Option<PathBuf> {
-    image.strip_prefix(STORE_PREFIX).map(PathBuf::from)
+/// A podman store given as a file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GivenStore {
+    pub path: PathBuf,
+    /// The SHA-256 of the file, in hex, when the caller names it.
+    pub sha256: Option<String>,
+}
+
+/// The file `image` names, when it names a podman store. One whose name ends like a digest is
+/// not taken for a file of that name.
+pub fn store_of(image: &str) -> Result<Option<GivenStore>> {
+    let Some(given) = image.strip_prefix(STORE_PREFIX) else {
+        return Ok(None);
+    };
+    let Some((path, hex)) = given.rsplit_once("@sha256:") else {
+        return Ok(Some(GivenStore {
+            path: given.into(),
+            sha256: None,
+        }));
+    };
+    let is_digest = hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    anyhow::ensure!(
+        is_digest,
+        "{image}: a SHA-256 is 64 hex digits in lower case, not {hex:?}"
+    );
+    Ok(Some(GivenStore {
+        path: path.into(),
+        sha256: Some(hex.to_string()),
+    }))
 }
 
 /// What names the image in the file at `path`. A name is text, so the path has to be.

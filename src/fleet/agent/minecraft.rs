@@ -1882,7 +1882,12 @@ mod tests {
             assert_eq!(crate::utils::image_disk_digest(&runs).unwrap(), image.id);
         }
         // Both were read from copies nothing rewrites.
-        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+        let copies = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|it| it.unwrap().path());
+        // Each has the lock of its image beside it.
+        let copies = copies.filter(|path| path.extension() != Some("lock".as_ref()));
+        assert_eq!(copies.count(), 2);
     }
 
     /// A coordinator without a broadcast checks no direct stream (`admit_keys` empty), and a

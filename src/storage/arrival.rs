@@ -17,7 +17,8 @@
 //! - it is one of a snapshot's disks or a storage image, no other file;
 //! - an image disk in this state counts as one that this host does not have: whoever filled it
 //!   may be gone. It is replaced under the lock of its image, and a restore holds that lock from
-//!   its check of the disk until the VMM has it open.
+//!   its check of the disk until the VMM has it open. A guest that has the store through a FUSE map
+//!   does not replace it ([`discard_incomplete`]).
 
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -31,6 +32,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 use nix::fcntl::{posix_fadvise, PosixFadviseAdvice};
 use tracing::{info, warn};
+
+use crate::setup::storage::{store_fs, StoreFs};
 
 /// The state of a piece that has arrived.
 pub const PRESENT: u32 = 1;
@@ -207,8 +210,8 @@ pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
         )
     }
     anyhow::bail!(
-        "the disk {} is still arriving from the archive its snapshot came in; {act} once it is \
-         whole",
+        "the disk {} is still arriving from the archive its snapshot came in, or its digest is \
+         still being checked; {act} once it is whole",
         path.display()
     )
 }
@@ -272,12 +275,18 @@ fn declared_at(path: &Path) -> PathBuf {
 /// name `path`, and moves its table there after this. Nobody can compute the digest before then.
 /// The file's inode is recorded too, since the record stays when another file takes the path, and
 /// so is the boot of the host ([`digest_of_arrived`]).
+///
+/// The record of an earlier try can be root's, which a rootless fcvm may replace but not write.
 pub fn declare(path: &Path, digest: &str, file: &File) -> Result<()> {
     let at = declared_at(path);
     let inode = file.metadata()?.ino();
     let boot = crate::runtime_dir::Host::current()?.boot_id;
-    std::fs::write(&at, format!("{digest}\n{inode}\n{boot}\n"))
-        .with_context(|| format!("writing {}", at.display()))
+    let context = || format!("writing {}", at.display());
+    let temp = crate::setup::StoreTemp::new(&at)?;
+    std::fs::write(temp.path(), format!("{digest}\n{inode}\n{boot}\n")).with_context(context)?;
+    temp.rename_into(&at).with_context(context)?;
+    crate::setup::give_store_entry_to_invoker(&at);
+    Ok(())
 }
 
 /// The digest that the file at `path`, which is still arriving, will have.
@@ -328,10 +337,33 @@ pub fn digest_of_arrived(path: &Path, file: &File) -> Result<Option<String>> {
 
 /// Remove the file at `path` if it lacks pieces, and its table. Whether it did. For an image
 /// disk the caller holds the lock of its image.
+///
+/// That lock does not reach from a VM to the host whose store it has through a FUSE map, and the
+/// host may be filling the file. A table that is removed under the host makes its unread disk pass
+/// for whole. So on FUSE this fails, and the file waits for the host.
 pub fn discard_incomplete(path: &Path) -> Result<bool> {
+    let dir = path.parent().context("a disk path has a directory")?;
+    discard_incomplete_on(store_fs(dir), path)
+}
+
+/// [`discard_incomplete`] with the filesystem of the file's directory.
+pub(crate) fn discard_incomplete_on(fs: StoreFs, path: &Path) -> Result<bool> {
     if !is_incomplete(path)? {
         return Ok(false);
     }
+    ensure!(
+        fs != StoreFs::Fuse,
+        "the disk {} is still arriving, or a launch or an import that was killed left it \
+         unfinished. Its store is mounted from another machine, and only that machine can replace \
+         it: launch or import the image there first",
+        path.display()
+    );
+    discard(path)?;
+    Ok(true)
+}
+
+/// Remove the file at `path` and its table.
+pub fn discard(path: &Path) -> Result<()> {
     // A table without its file is the state that a kill leaves here, and it is removed the
     // next time.
     for file in [path.to_path_buf(), table_of(path)] {
@@ -340,7 +372,7 @@ pub fn discard_incomplete(path: &Path) -> Result<bool> {
             removed => removed.with_context(|| format!("removing {}", file.display()))?,
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// How often [`drop_from_cache`] looks whether the disks have all their pieces.
@@ -557,6 +589,53 @@ mod tests {
         );
         assert!(discard_incomplete(&moved).unwrap());
         assert!(!moved.exists() && std::fs::symlink_metadata(table_of(&moved)).is_err());
+    }
+
+    /// A guest's lock does not keep the host from its store. A guest that removed the table of a
+    /// disk which the host had yet to put there let that disk pass for whole before it was read.
+    #[test]
+    fn an_incomplete_file_on_fuse_is_left_to_the_machine_that_owns_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("abc.storage-v2.img");
+        std::fs::write(&disk, "pieces").unwrap();
+        std::fs::write(table_of(&disk), [0u8; 8]).unwrap();
+        let refused = discard_incomplete_on(StoreFs::Fuse, &disk).unwrap_err();
+        let refused = refused.to_string();
+        for part in [
+            disk.to_str().unwrap(),
+            "still arriving",
+            "killed",
+            "there first",
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        assert!(disk.exists() && table_of(&disk).exists());
+        assert!(discard_incomplete_on(StoreFs::Other, &disk).unwrap());
+        assert!(!disk.exists() && !table_of(&disk).exists());
+        // What is whole, or not there, is no reason to fail.
+        assert!(!discard_incomplete_on(StoreFs::Fuse, &disk).unwrap());
+    }
+
+    /// A prepare under sudo that was killed leaves its record, which is root's. The invoker may
+    /// replace a file in its own directory, but not write into one of root's.
+    #[test]
+    fn a_digest_is_declared_over_a_record_that_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("abc.storage-v2.img");
+        std::fs::write(&disk, "pieces").unwrap();
+        let file = File::open(&disk).unwrap();
+        declare(&disk, "sha256:one", &file).unwrap();
+        // Root may write into any file, so the test looks at which file it is, too.
+        let of = |at: &Path| std::fs::metadata(at).unwrap().ino();
+        let (at, kept) = (declared_at(&disk), dir.path().join("kept"));
+        std::fs::hard_link(&at, &kept).unwrap();
+        let mut mode = std::fs::metadata(&at).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&at, mode).unwrap();
+        declare(&disk, "sha256:two", &file).unwrap();
+        assert_eq!(declared(&disk).unwrap(), "sha256:two");
+        assert_ne!(of(&at), of(&kept), "the old record was written into");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     /// The table of a disk of `len` bytes in two pieces, the second in `state`.

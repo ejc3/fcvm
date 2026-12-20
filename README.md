@@ -602,6 +602,13 @@ a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one
 mounts it, as in overlay mode, and loads nothing. Its files must have the ids they have in the
 container, which they have when root or `podman unshare mkfs.ext4 -d` writes the image.
 
+fcvm names its copy of such a file after the file's SHA-256, so it reads the whole file before the
+VM starts. A caller that knows the digest can name it: `podman-store:FILE@sha256:HEX`. `fcvm podman
+prepare` then starts the VM at once and reads its copy of the file beside it. The snapshot waits for
+that, and is refused when the copy has another digest. `fcvm podman run` still checks the copy
+first. When the image cache already has the disk of that digest, fcvm uses that one and does not read
+FILE.
+
 Btrfs mode requires a btrfs kernel profile: `./fcvm setup --kernel-profile btrfs --build-kernels`
 
 ### Guest OS and Kernel
