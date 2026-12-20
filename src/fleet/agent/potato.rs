@@ -174,6 +174,12 @@ impl PotatoCfg {
 
     /// `fcvm snapshot create` for putting player `n`, whose fcvm is `pid`, to sleep, its memory
     /// in `memory_dir` when given.
+    ///
+    /// `--no-probe`: a sleep whose parent gives it no write set (a first sleep from a gold
+    /// that has none) would otherwise restore the new snapshot once to record one, about 2.2 s
+    /// of the sleep (#2482, #2840). That set is never used: a player's snapshot is restored
+    /// once, by its wake, and a generation's first File-backend restore claims the recording
+    /// and runs without a set (`storage::write_set`), whatever set the create left it.
     fn sleep_args(n: u32, pid: u32, memory_dir: Option<&std::path::Path>) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "snapshot".into(),
@@ -185,6 +191,7 @@ impl PotatoCfg {
             "--stop".into(),
             "--await-restore".into(),
             RESTORE_ACKNOWLEDGEMENT_WAIT_SECS.to_string(),
+            "--no-probe".into(),
         ];
         if let Some(dir) = memory_dir {
             args.push("--memory-dir".into());
@@ -2910,6 +2917,7 @@ mod tests {
                 "--stop",
                 "--await-restore",
                 "10",
+                "--no-probe",
                 "--memory-dir",
                 "/dev/shm/fcvm-potato",
             ]
@@ -2926,8 +2934,32 @@ mod tests {
                 "--stop",
                 "--await-restore",
                 "10",
+                "--no-probe",
             ]
         );
+    }
+
+    /// A player's sleep runs no write-set probe, also its first sleep from a gold that gives it
+    /// no set (#2840): the probe cost the sleep about 2.2 s and recorded a set the player's
+    /// wake never reads. The arguments are parsed as fcvm parses them, so a renamed flag fails
+    /// here. The gold's own create keeps the probe: every player's boot restores it.
+    #[test]
+    fn a_sleep_runs_no_write_set_probe() {
+        use crate::cli::{Cli, Commands, SnapshotCommands};
+        use clap::Parser;
+        for memory_dir in [None, Some(std::path::Path::new("/dev/shm/fcvm-potato"))] {
+            let argv = std::iter::once("fcvm".to_string())
+                .chain(PotatoCfg::sleep_args(3, 4242, memory_dir));
+            let Commands::Snapshot(snapshot) = Cli::try_parse_from(argv).expect("parses").cmd
+            else {
+                panic!("a sleep is a snapshot command");
+            };
+            let SnapshotCommands::Create(create) = snapshot.cmd else {
+                panic!("a sleep is a snapshot create");
+            };
+            assert!(create.no_probe, "memory_dir={memory_dir:?}");
+            assert!(create.stop && create.tag.as_deref() == Some("potato-3"));
+        }
     }
 
     /// The sleeps' memory stays under its cap: each player whose memory is held and each sleep
