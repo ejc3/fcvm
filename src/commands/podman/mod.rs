@@ -1550,17 +1550,38 @@ fn is_image_cache_key(key: &str) -> bool {
 /// A sudo run hands the lock file to its invoker, so the invoker's rootless runs can open
 /// it. A lock file this user cannot write (a run as root without an invoker left it) is
 /// opened for reading: a flock needs no write access.
+///
+/// This blocks its thread. A command that a signal has to end takes the lock with
+/// [`wait_for_image_cache_entries`].
 pub(crate) fn lock_image_cache_entries(
     image_cache_dir: &std::path::Path,
     digest: &str,
 ) -> Result<std::fs::File> {
-    lock_image_cache_entries_for(image_cache_dir, digest, crate::setup::sudo_invoker())
+    let (lock_file, lock_path) =
+        open_image_cache_lock(image_cache_dir, digest, crate::setup::sudo_invoker())?;
+    if lock_file.try_lock().is_err() {
+        failpoint::note("lock.wait", lock_path.display());
+        lock_file.lock().context("acquiring image cache lock")?;
+    }
+    Ok(lock_file)
+}
+
+/// [`lock_image_cache_entries`], with a wait that ends when the future is dropped. Another process
+/// holds the lock for as long as it builds or imports the image, which can be minutes.
+pub(crate) async fn wait_for_image_cache_entries(
+    image_cache_dir: &std::path::Path,
+    digest: &str,
+) -> Result<std::fs::File> {
+    let (lock_file, lock_path) =
+        open_image_cache_lock(image_cache_dir, digest, crate::setup::sudo_invoker())?;
+    crate::commands::common::wait_for_flock(&lock_file, &lock_path, true).await?;
+    Ok(lock_file)
 }
 
 /// The lock of the image whose disk `disk` is, unless the disk is there and whole, for a restore
 /// to hold until its VMM has the disk open: an import or a launch replaces a disk that lacks
 /// pieces, with its table, under this lock. Nobody replaces a whole one.
-pub(crate) fn lock_incomplete_image_disk(disk: &Path) -> Result<Option<std::fs::File>> {
+pub(crate) async fn lock_incomplete_image_disk(disk: &Path) -> Result<Option<std::fs::File>> {
     if crate::storage::arrival::is_whole(disk)? {
         return Ok(None);
     }
@@ -1569,15 +1590,16 @@ pub(crate) fn lock_incomplete_image_disk(disk: &Path) -> Result<Option<std::fs::
         .zip(disk.file_name().and_then(|name| name.to_str()));
     let (dir, name) = parts.with_context(|| format!("{} names no disk", disk.display()))?;
     let digest = name.split('.').next().unwrap_or(name);
-    lock_image_cache_entries(dir, digest).map(Some)
+    wait_for_image_cache_entries(dir, digest).await.map(Some)
 }
 
-/// [`lock_image_cache_entries`] for the sudo invoker `invoker`.
-fn lock_image_cache_entries_for(
+/// The lock file of [`lock_image_cache_entries`], open and not locked, and where it is. `invoker`
+/// is the sudo invoker.
+fn open_image_cache_lock(
     image_cache_dir: &std::path::Path,
     digest: &str,
     invoker: Option<&nix::unistd::User>,
-) -> Result<std::fs::File> {
+) -> Result<(std::fs::File, PathBuf)> {
     use std::os::unix::fs::OpenOptionsExt;
     let lock_path = image_cache_dir.join(format!("{digest}.lock"));
     let opened = std::fs::OpenOptions::new()
@@ -1605,11 +1627,7 @@ fn lock_image_cache_entries_for(
         }
         Err(error) => return Err(error).context("creating image cache lock file"),
     };
-    if lock_file.try_lock().is_err() {
-        failpoint::note("lock.wait", lock_path.display());
-        lock_file.lock().context("acquiring image cache lock")?;
-    }
-    Ok(lock_file)
+    Ok((lock_file, lock_path))
 }
 
 /// Export a localhost/ image and build its delivery disk (overlay storage
@@ -1641,7 +1659,13 @@ async fn export_localhost_image_disk(
     }
 
     // Lock per-digest to prevent concurrent exports of the same image
-    let lock_file = lock_image_cache_entries(&image_cache_dir, &digest)?;
+    let stop = super::common::LifecycleReadyGate::new();
+    let lock_file = super::common::unless_cancelled(
+        Some(&stop.cancellation_token()),
+        "the lock of the image",
+        wait_for_image_cache_entries(&image_cache_dir, &digest),
+    )
+    .await?;
 
     // Check if already cached (inside lock to prevent race)
     // Use Docker archive format (preserves HEALTHCHECK, single tar file) for FUSE transfer
@@ -8553,14 +8577,14 @@ mod tests {
     /// A disk that lacks pieces and its table are two files, which are replaced under the lock of
     /// the image. A restore that opened the disk of one and the table of the other would read
     /// zeros, so it holds the lock from its check until the VMM has both open.
-    #[test]
-    fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
+    #[tokio::test]
+    async fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
         let cache = tempfile::tempdir().unwrap();
         let disk = cache.path().join("0123456789abcdef.storage-v2.img");
         std::fs::write(&disk, "pieces").unwrap();
-        assert!(lock_incomplete_image_disk(&disk).unwrap().is_none());
+        assert!(lock_incomplete_image_disk(&disk).await.unwrap().is_none());
         std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
-        let held = lock_incomplete_image_disk(&disk).unwrap();
+        let held = lock_incomplete_image_disk(&disk).await.unwrap();
         let other = std::fs::File::open(cache.path().join("0123456789abcdef.lock")).unwrap();
         assert!(other.try_lock().is_err(), "the lock is not held");
         drop(held);
@@ -8573,7 +8597,7 @@ mod tests {
             found[0]
         };
         let order = [
-            at("image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;"),
+            at("super::podman::lock_incomplete_image_disk(disk),"),
             at("crate::utils::verify_image_disk_identity(disk, expected)?;"),
             at("super::common::restore_from_snapshot(\n                restore_params"),
             at("    drop(image_disk_lock);"),
@@ -8581,7 +8605,7 @@ mod tests {
         assert!(order.is_sorted(), "{order:?}");
         let launch = include_str!("mod.rs");
         let locked = launch
-            .find("let lock_file = lock_image_cache_entries(")
+            .find("wait_for_image_cache_entries(&image_cache_dir, &digest),")
             .unwrap();
         let discarded = launch.find("arrival::discard_incomplete(&storage_img_path)?;");
         assert!(discarded.is_some_and(|at| at > locked));
@@ -8589,6 +8613,49 @@ mod tests {
         let asked = launch.find("arrival::ensure_whole(disk, \"boot a VM with it\")?;");
         let hashed = launch.find("crate::utils::image_disk_digest(p)");
         assert!(asked.is_some() && asked < hashed);
+    }
+
+    /// Whoever builds or imports the image may keep its lock for minutes, or forever when it hangs.
+    #[tokio::test]
+    async fn a_command_that_waits_for_an_images_lock_can_be_stopped() {
+        use crate::commands::common::unless_cancelled;
+        let cache = tempfile::tempdir().unwrap();
+        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        std::fs::write(&disk, "pieces").unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
+        let held = lock_image_cache_entries(cache.path(), "0123456789abcdef").unwrap();
+        // So a wait that blocks this thread ends too, and fails the test.
+        let builder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            drop(held);
+        });
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let ended = "the lock came first: the wait did not end at the signal";
+        let launch = wait_for_image_cache_entries(cache.path(), "0123456789abcdef");
+        let launch = unless_cancelled(Some(&cancel), "the lock", launch).await;
+        assert!(launch.is_err() && !builder.is_finished(), "{ended}");
+        let restore = lock_incomplete_image_disk(&disk);
+        let restore = unless_cancelled(Some(&cancel), "the lock", restore).await;
+        assert!(restore.is_err() && !builder.is_finished(), "{ended}");
+        builder.join().unwrap();
+
+        // Each of the three commands ends its wait at a signal.
+        let code = |source: &str| source.split_whitespace().collect::<String>();
+        let launch = code(include_str!("mod.rs"));
+        assert!(launch.contains(
+            "unless_cancelled(Some(&stop.cancellation_token()),\"thelockoftheimage\",wait_for_image_cache_entries(&image_cache_dir,&digest),).await?;"
+        ));
+        let snapshot = code(include_str!("../snapshot.rs"));
+        assert!(snapshot.contains(
+            "unless_cancelled(Some(&cancel),\"thelockoftheimagedisk\",super::podman::lock_incomplete_image_disk(disk),).await?;"
+        ));
+        assert!(snapshot.contains("super::podman::lock_incomplete_image_disk(image).await?"));
+        assert!(snapshot.contains("unless_cancelled(cancel,to_hold)"));
     }
 
     /// The lock of an image is a flock, which needs no write access to the lock file. A
@@ -8670,8 +8737,7 @@ mod tests {
         };
         let cache = tempfile::tempdir().unwrap();
 
-        let lock =
-            lock_image_cache_entries_for(cache.path(), "0123456789abcdef", Some(&invoker)).unwrap();
+        open_image_cache_lock(cache.path(), "0123456789abcdef", Some(&invoker)).unwrap();
 
         let found = std::fs::symlink_metadata(cache.path().join("0123456789abcdef.lock")).unwrap();
         assert_eq!(
@@ -8679,7 +8745,6 @@ mod tests {
             (INVOKER, INVOKER),
             "the lock file a sudo run made is not its invoker's"
         );
-        drop(lock);
     }
 }
 
