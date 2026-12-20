@@ -579,6 +579,18 @@ where
 /// remove. `atomic_replace_dir`, which a create publishes with, would move it aside and
 /// delete it.
 pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<()> {
+    put_in_place(root, staging, dir, tag)?
+        .sync_all()
+        .with_context(|| {
+            format!(
+                "the snapshot is installed, but syncing {} failed",
+                root.display()
+            )
+        })
+}
+
+/// [`publish`] without the sync. Returns `root`, open.
+pub(super) fn put_in_place(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<File> {
     let root_dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
     let name = |path: &Path| {
         path.file_name()
@@ -608,12 +620,7 @@ pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Res
             })
         }
     }
-    root_dir.sync_all().with_context(|| {
-        format!(
-            "the snapshot is installed, but syncing {} failed",
-            root.display()
-        )
-    })
+    Ok(root_dir)
 }
 
 /// An archive whose manifest and config passed every check an import makes before it

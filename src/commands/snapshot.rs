@@ -261,8 +261,9 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
             overlay: Some(overlay),
             on: Some(on),
             tag: Some(tag),
+            throwaway,
             ..
-        }) => super::snapshot_overlay::import(&overlay, &on, &tag).await,
+        }) => super::snapshot_overlay::import(&overlay, &on, &tag, throwaway).await,
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
@@ -1382,12 +1383,12 @@ fn arriving_disks_of(
     config: &crate::storage::SnapshotConfig,
 ) -> Vec<crate::storage::arrival::ArrivingDisk> {
     let image = config.metadata.image_disk_path.as_deref();
-    crate::storage::arrival::open_incomplete_disks(&config.disk_path, image).unwrap_or_else(
-        |error| {
+    super::snapshot_overlay::root_disk(config)
+        .and_then(|disk| crate::storage::arrival::open_incomplete_disks(&disk, image))
+        .unwrap_or_else(|error| {
             warn!(error = %format!("{error:#}"), "arrived disks stay in the page cache");
             Vec::new()
-        },
-    )
+        })
 }
 
 /// What `snapshot hold` needs of the snapshot `name`: its generation, the list of its memory's
@@ -5184,6 +5185,10 @@ async fn cmd_snapshot_run_inner(
         .overlay_of
         .as_ref()
         .map_or(snapshot_config.generation_id, |base| base.generation);
+    let overlay_is_on_disks = snapshot_config
+        .overlay_of
+        .as_ref()
+        .is_some_and(|of| of.on_disks);
     let memory_backend = if let Some((from, runs)) = arriving_memory {
         let nv2 = runtime_config
             .effective_firecracker_args()
@@ -5544,13 +5549,16 @@ async fn cmd_snapshot_run_inner(
     }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
+    let source_disk_path = setup_try!(super::snapshot_overlay::root_disk(&snapshot_config));
     let cached_disk = cached_disk_of(args.take_cached_disk, &snapshot_shared_lock, &snapshot_dir);
     let restore_config = SnapshotRestoreConfig {
         vmstate_path: snapshot_config.vmstate_path.clone(),
         memory_backend,
-        source_disk_path: snapshot_config.disk_path.clone(),
+        source_disk_path,
         disk_extents: snapshot_config.disk_extents,
-        ready_disk_of: args.memory_base.as_ref().map(|_| held_generation),
+        // That copy is of the base's disk, without the overlay.
+        ready_disk_of: (args.memory_base.is_some() && !overlay_is_on_disks)
+            .then_some(held_generation),
         original_vm_id,
         source_vsock_socket_path: snapshot_config.source_vsock_socket_path.clone(),
         vsock_target_dir: clone_vsock_base.parent().map(std::path::Path::to_path_buf),
@@ -5562,6 +5570,7 @@ async fn cmd_snapshot_run_inner(
         overlay: snapshot_config
             .overlay_of
             .as_ref()
+            .filter(|_| !overlay_is_on_disks)
             .map(|_| snapshot_dir.clone()),
         snapshot_dir: Some(snapshot_dir),
         cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
@@ -9187,6 +9196,7 @@ mod tests {
         config.overlay_of = Some(crate::storage::snapshot::OverlayOf {
             generation: uuid::Uuid::new_v4(),
             files: Default::default(),
+            on_disks: false,
         });
         let refused = arriving_memory_runs(&config, "changed", "--memory-from").unwrap_err();
         assert!(

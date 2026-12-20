@@ -27,6 +27,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
+use nix::errno::Errno;
 use sha2::{Digest, Sha256};
 use zstd_safe::{CCtx, CParameter, DCtx, DParameter, ResetDirective};
 
@@ -34,6 +35,7 @@ use super::arrival::{ensure_whole, Pieces};
 use super::extents::{for_each_extent, Extent};
 use super::guest_memory::GuestMemory;
 use super::memory_runs::{overlay_list_of, MemoryRuns, PAGE};
+use crate::commands::common::{punch_hole, MERGE_MIN_PUNCH};
 
 /// The name of the memory in an overlay.
 pub const MEMORY_NAME: &str = "memory";
@@ -423,13 +425,27 @@ pub fn put_disk(disk: &Path, dir: &Path, name: &str) -> Result<Changed> {
         })
     };
     overlay.unpack(&file, write)?;
-    let nothing = vec![0; PIECE as usize];
     for (at, len) in overlay.zeros.runs() {
-        for done in (0..*len).step_by(PIECE as usize) {
-            write(at + done, &nothing[..(len - done).min(PIECE) as usize])?;
-        }
+        make_zeros(&file, *at, *len)
+            .with_context(|| format!("making {len} zeros at {at} of {}", disk.display()))?;
     }
     Ok(overlay.changed())
+}
+
+/// Make the `len` bytes at `at` of `file` zeros. A long run becomes a hole, as in a merge: what a VM
+/// deleted can be gigabytes, and a page that is written costs memory and a write to the disk.
+fn make_zeros(file: &File, at: u64, len: u64) -> Result<()> {
+    if len >= MERGE_MIN_PUNCH {
+        match punch_hole(file, at, len) {
+            Err(Errno::EOPNOTSUPP) => {}
+            punched => return Ok(punched?),
+        }
+    }
+    let nothing = vec![0; len.min(PIECE) as usize];
+    for done in (0..len).step_by(PIECE as usize) {
+        file.write_all_at(&nothing[..(len - done).min(PIECE) as usize], at + done)?;
+    }
+    Ok(())
 }
 
 /// Write to `dir` how the disk at `disk` differs from the disk `base` that it was made from as a
@@ -866,6 +882,29 @@ mod tests {
         assert_ne!(std::fs::read(&base).unwrap(), std::fs::read(&disk).unwrap());
         // Nothing is written over an overlay that is there.
         write_disk(&base, &disk, &ID, &out, "disk").unwrap_err();
+    }
+
+    /// What a VM deleted can be gigabytes, which would all go through the page cache.
+    #[test]
+    fn a_long_run_that_became_zeros_is_a_hole_in_the_disk() {
+        let dir = btrfs_tempdir();
+        let (base, disk) = (dir.path().join("base.raw"), dir.path().join("disk.raw"));
+        std::fs::write(&base, noise(1, 96)).unwrap();
+        copy(&base, &disk);
+        let mine = dir.path().join("mine.raw");
+        copy(&base, &mine);
+        let file = File::options().write(true).open(&disk).unwrap();
+        // One run of 31 pages, which is short, and one of 32.
+        file.write_all_at(&[0; 31 * P as usize], 2 * P).unwrap();
+        file.write_all_at(&[0; 32 * P as usize], 40 * P).unwrap();
+        write_disk(&base, &disk, &ID, dir.path(), "disk").unwrap();
+        put_disk(&mine, dir.path(), "disk").unwrap();
+        assert_eq!(std::fs::read(&mine).unwrap(), std::fs::read(&disk).unwrap());
+        let mine = File::open(&mine).unwrap();
+        let hole = nix::unistd::lseek(&mine, 0, nix::unistd::Whence::SeekHole);
+        assert_eq!(hole, Ok(40 * P as i64), "the first hole");
+        let data = nix::unistd::lseek(&mine, 40 * P as i64, nix::unistd::Whence::SeekData);
+        assert_eq!(data, Ok(72 * P as i64), "its end");
     }
 
     /// The image of a directory is as long as its file system, and so its last page can be short.

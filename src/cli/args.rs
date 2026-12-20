@@ -2261,6 +2261,19 @@ pub struct SnapshotImportArgs {
     /// The name to install the overlay under
     #[arg(long, requires = "overlay")]
     pub tag: Option<String>,
+
+    /// This machine is thrown away after the overlay's VM, and nobody needs the snapshots after a
+    /// loss of power. Put the overlay on BASE's disks now and not when its VM starts: BASE and the
+    /// other overlays on it have no disks after that, also when the import fails. Link the
+    /// overlay's files instead of copying them, and do not sync anything. Files that no link leads
+    /// to, because DIR is on another filesystem or is a btrfs subvolume, are copied. Nobody may
+    /// write to the files in DIR again.
+    #[arg(
+        long,
+        requires = "overlay",
+        conflicts_with_all = ["input", "input_socket", "input_dir"]
+    )]
+    pub throwaway: bool,
 }
 
 /// Keep the memory of a snapshot until this command is ended. No VM runs for it. It is read from the
@@ -3321,6 +3334,22 @@ mod tests {
             "without a base"
         );
         assert!(!accepts(&["import", "--tag", "t"]));
+        assert!(accepts(&[&import[..], &["--throwaway"]].concat()));
+        assert!(!accepts(&["import", "--throwaway", "--input", "/f"]));
+        // clap asks for no --overlay when an argument that conflicts with it is there.
+        for input in ["--input", "--input-socket", "--input-dir"] {
+            let whole = [
+                "import",
+                "--throwaway",
+                input,
+                "/f",
+                "--on",
+                "b",
+                "--tag",
+                "t",
+            ];
+            assert!(!accepts(&whole), "{input}");
+        }
         assert!(!accepts(&[&import[..], &["--input", "/f"]].concat()));
         assert!(!accepts(&[&import[..], &["--input-dir", "/f"]].concat()));
     }

@@ -2860,9 +2860,10 @@ pub(crate) mod tests {
             let message = export_failure(&fake, out.clone()).await;
             assert!(
                 message.contains(&format!(
-                    "the disk {} of this snapshot was still arriving when an earlier clone took \
-                     it (as /example/vm/rootfs.raw), so the snapshot has no disk, and cannot \
-                     export the snapshot",
+                    "the disk {} of this snapshot is gone: an earlier clone took it (as \
+                     /example/vm/rootfs.raw) while it was still arriving, or `snapshot import \
+                     --throwaway` did, so the snapshot has no disk, and cannot export the \
+                     snapshot",
                     disk.display()
                 )),
                 "{message}"

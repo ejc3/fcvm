@@ -602,7 +602,24 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     assert_eq!(pages_held()?, after_the_kill, "{grew}");
     common::kill_process(third_pid).await;
 
-    // The overlay has no disks of its own.
+    // On a machine that is thrown away the base gives its disks to the overlay.
+    fcvm(&["snapshots", "delete", &changed, "--force"]).await?;
+    fcvm(&[&install(&snapshot)[..], &[&changed, "--throwaway"]].concat()).await?;
+    let (_fourth, fourth_pid) = start(on_base(&changed, &clone), &clone).await?;
+    // The base's list is still in the base's directory, and the VM starts with it.
+    let own = own_kib(vmm_of(fourth_pid)?)? << 10;
+    println!("a VM of the overlay on the base's disks has {own} bytes of its own");
+    assert!(
+        own >= without + 70_000_000,
+        "{own}, {without} without a list"
+    );
+    assert_eq!(common::exec_in_vm(fourth_pid, &[sum]).await?, after);
+    assert_eq!(common::exec_in_vm(fourth_pid, &[read]).await?, on_disk);
+    common::kill_process(fourth_pid).await;
+    let taken = refused(on_base(&snapshot, &clone)).await;
+    assert!(taken.contains("has no disk for another clone"), "{taken}");
+
+    // The overlay is no snapshot by itself.
     fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
     let without = refused(on_base(&changed, &clone)).await;
     assert!(without.contains("was deleted or made again"), "{without}");
@@ -687,6 +704,8 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
     );
     let after = common::exec_in_vm(pid, &[&write]).await?;
     assert_ne!(after, before);
+    let file = "head -c 3000000 /dev/urandom > /root/new && sync && sha256sum < /root/new";
+    let on_disk = common::exec_in_vm(pid, &[file]).await?;
     let by_pid = pid.to_string();
     let save = ["snapshot", "create", "--pid", &by_pid, "--tag", &changed];
     fcvm(&[&save[..], &["--overlay", "--stop"]].concat()).await?;
@@ -723,18 +742,22 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
         }
         Ok(None)
     };
-    for (tag, expected) in [(&changed, &after), (&snapshot, &before)] {
-        let name = format!("{tag}-vm");
-        let copy = tokio::time::timeout(Duration::from_secs(30), async {
+    let copy_made = async || {
+        let made = async {
             loop {
                 match ready()? {
                     Some(copy) => return anyhow::Ok(std::fs::metadata(copy)?.ino()),
                     None => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
             }
-        })
-        .await
-        .context("the hold made no copy of the disk")??;
+        };
+        tokio::time::timeout(Duration::from_secs(30), made)
+            .await
+            .context("the hold made no copy of the disk")?
+    };
+    for (tag, expected) in [(&changed, &after), (&snapshot, &before)] {
+        let name = format!("{tag}-vm");
+        let copy = copy_made().await?;
         let run = ["snapshot", "run", "--snapshot", tag, "--name", &name];
         let (_vm, pid) = start(&[&run[..], &["--memory-base", held]].concat(), &name).await?;
         assert_eq!(&common::exec_in_vm(pid, &[sum]).await?, expected, "{tag}");
@@ -769,6 +792,30 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
             common::kill_process(pid).await;
         }
     }
+    // An import with --throwaway puts the overlay on the base's own disk. The copy that the hold has
+    // ready lacks the overlay, so the VM does not get it.
+    let brought = tempfile::Builder::new()
+        .prefix("memory-here-test-")
+        .tempdir_in(fcvm::paths::data_dir())?;
+    for file in std::fs::read_dir(fcvm::paths::snapshot_dir().join(&changed))? {
+        let file = file?;
+        std::fs::copy(file.path(), brought.path().join(file.file_name()))?;
+    }
+    fcvm(&["snapshots", "delete", &changed, "--force"]).await?;
+    let copy = copy_made().await?;
+    let from = brought.path().to_str().context("a path in UTF-8")?;
+    let import = ["snapshot", "import", "--throwaway", "--overlay", from];
+    fcvm(&[&import[..], &["--on", &snapshot, "--tag", &changed]].concat()).await?;
+    assert!(ready()?.is_some(), "the copy is gone before the VM starts");
+    let name = format!("{changed}-thrown");
+    let run = ["snapshot", "run", "--snapshot", &changed, "--name", &name];
+    let (_vm, pid) = start(&[&run[..], &["--memory-base", held]].concat(), &name).await?;
+    assert_ne!(disk_inode_of(pid)?, copy, "a disk without the overlay");
+    assert_eq!(common::exec_in_vm(pid, &[sum]).await?, after);
+    let read = "echo 3 > /proc/sys/vm/drop_caches && sha256sum < /root/new";
+    assert_eq!(common::exec_in_vm(pid, &[read]).await?, on_disk);
+    common::kill_process(pid).await;
+
     let holder = nix::unistd::Pid::from_raw(hold.id().context("the holder")? as i32);
     nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGTERM)?;
     hold.wait().await?;

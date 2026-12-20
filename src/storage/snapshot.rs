@@ -141,6 +141,10 @@ pub struct OverlayOf {
     /// The digest of each file but `config.json` (`crate::storage::overlay::digest`), so that a
     /// copy that lacks a part, or has one of another save, is not taken for the snapshot.
     pub files: std::collections::BTreeMap<String, String>,
+    /// The overlay is on the disks already, and they are in its own directory: `snapshot import
+    /// --throwaway` took them from the snapshot it is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_disks: bool,
 }
 
 /// Snapshot configuration

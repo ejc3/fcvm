@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tracing::{debug, info, warn};
@@ -2385,6 +2385,56 @@ pub(crate) fn take_if_arriving(base: &Path, dest: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Move `disks`, all of a snapshot's, with their directory to `dest`, whether they are still arriving
+/// or not. The snapshot has none after that, and markers say who has them. The caller has its lock,
+/// exclusively, so no clone takes one meanwhile.
+///
+/// The directory moves as a whole because it can be a btrfs subvolume, and no file can be renamed
+/// out of one. An ordinary directory cannot be either, when the snapshot's own is a subvolume: its
+/// disks are reflinked, and then removed. A disk that is still arriving is in no subvolume.
+pub(crate) fn take_all(disks: &[PathBuf], dest: &Path) -> Result<()> {
+    let dir = disks.first().and_then(|disk| disk.parent());
+    let dir = dir.context("a snapshot's disk has a directory")?;
+    for disk in disks {
+        let marker = taken_marker_of(disk);
+        if !disk.exists() && marker.exists() {
+            bail!(taken_disk_message(disk, &marker));
+        }
+        ensure!(
+            disk.is_file() && disk.parent() == Some(dir),
+            "there is no disk {}",
+            disk.display()
+        );
+    }
+    let moved = std::fs::rename(dir, dest).or_else(|error| {
+        if error.kind() != std::io::ErrorKind::CrossesDevices {
+            return Err(error);
+        }
+        if !super::arrival::incomplete_in(dir)
+            .map_err(std::io::Error::other)?
+            .is_empty()
+        {
+            // A copy would lack what arrives later.
+            return Err(error);
+        }
+        std::fs::create_dir(dest)?;
+        for disk in disks {
+            let name = disk.file_name().unwrap_or_default();
+            reflink_file(disk, &dest.join(name))?;
+        }
+        std::fs::remove_dir_all(dir)
+    });
+    moved.with_context(|| format!("moving {} to {}", dir.display(), dest.display()))?;
+    std::fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    for disk in disks {
+        let marker = taken_marker_of(disk);
+        let name = disk.file_name().context("a disk has a name")?;
+        std::fs::write(&marker, dest.join(name).display().to_string())
+            .with_context(|| format!("writing {}", marker.display()))?;
+    }
+    Ok(())
+}
+
 /// Open `marker` and take its exclusive lock without waiting. A lock held means another clone
 /// is taking the disk now. The file's identity is checked after the lock, since a taker that
 /// failed removes it.
@@ -2447,9 +2497,9 @@ pub(crate) fn taken_disk_refusal(base: &Path, marker: &Path, act: &str) -> Strin
 fn taken_disk_says(base: &Path, marker: &Path, so: &str) -> String {
     let by = std::fs::read_to_string(marker).unwrap_or_default();
     format!(
-        "the disk {} of this snapshot was still arriving when an earlier clone took it (as {}), \
-         so the snapshot {so}; create a new snapshot or wait for the disk to arrive and import \
-         it again",
+        "the disk {} of this snapshot is gone: an earlier clone took it (as {}) while it was still \
+         arriving, or `snapshot import --throwaway` did, so the snapshot {so}; \
+         create a new snapshot or wait for the disk to arrive and import it again",
         base.display(),
         if by.is_empty() {
             "its own disk"

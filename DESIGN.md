@@ -2507,10 +2507,27 @@ pages in the VM, and files of two saves on one base would put a VM's state on an
 pack is read, a chunk that does not unpack to the bytes with its digest is an error before any of it
 is put anywhere.
 
+The import copies the files and syncs them, so an installed overlay is whole after a loss of power.
+With `--throwaway` it links the files and syncs nothing. That is for a machine that nobody starts
+again, such as a container: on btrfs a copy and a sync both wait until the disk has written what it
+was given before, and beside a base that is still arriving that can be gigabytes. The digests are
+checked in both cases. No link leads out of a btrfs subvolume, and `snapshot create --overlay` leaves
+its files in one. Such files are copied, and fcvm logs that.
+
+With `--throwaway` the import also moves the base's disks into the overlay's snapshot and puts the
+overlay on them, so a start of its VM does not wait for that. The base has no disks after that, and
+neither have other overlays on it, whose disks are the base's. That is so after a failed import, too: to
+keep a second copy of the disks would be the wait that `--throwaway` is there to avoid. A VM of any of
+them is refused, as when a clone took a disk that was still arriving, unless `snapshot hold` has a copy
+of the base's disk ready. The next VM on the held memory still gets that one. The overlay's
+`config.json` still names the disks that the base had: that says which snapshot the base is, so its VM
+finds the base's list of pages (above).
+
 A disk that did not change has empty lists. One without lists is an error, since lists that were lost
 would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its
 `config.json` names the base's, and the base's generation (`overlay_of`). A VM of it gets its disks as
-a VM of the base does, and fcvm writes the overlay's pages into them before Firecracker opens them.
+a VM of the base does, and fcvm writes the overlay's pages into them before Firecracker opens them. A
+run of zeros of 128 KiB or more becomes a hole, as in a merge of a diff.
 So the base has to stay in the store. `snapshots prune` keeps it, and a run is refused once it was
 deleted or made again. The base's disks may still be arriving: fcvm asks for the pieces that the
 overlay writes into, waits for them, and leaves the others to Firecracker. The memory's pages are put
