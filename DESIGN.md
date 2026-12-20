@@ -2306,8 +2306,8 @@ whose memory waits for a VM. Until the disk is whole:
   later. The snapshot has no disk for a second clone.
 - a restore is refused unless Firecracker's `--version` says `disk-arrival`. Another build would
   read zeros.
-- the VM is not snapshotted, the snapshot is not exported, and no VM boots on the disk without
-  a memory image.
+- the VM is not snapshotted, also when only its image disk is unfinished. The snapshot is not
+  exported, and no VM boots on the disk without a memory image.
 - nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
   crash of the host. The image disk's build is the one its archive names
   (`<disk>.arriving.sha256`, with the file's inode and the host's boot id), and a snapshot that
@@ -2316,6 +2316,12 @@ whose memory waits for a VM. Until the disk is whole:
   have, because whoever fills it may be gone. The next import, or a launch that needs the disk,
   replaces it. It does so under the lock of the image. A restore holds that lock until
   Firecracker has the disk open, and a VM that has it open keeps the one it has.
+
+That lock does not reach between a host and a guest that has the host's store through a FUSE map
+(`--map`, a nested fcvm). So a guest never removes an unfinished image disk from such a store. An
+import or a launch in the guest that needs the disk fails, and says that the image has to be launched
+or imported on the machine that owns the store. The cost is that a guest cannot replace the disk
+that its own killed import left there. Only the host can.
 
 **Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
 of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone

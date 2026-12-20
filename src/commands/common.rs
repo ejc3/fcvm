@@ -2264,12 +2264,22 @@ pub(crate) fn tap_queue_needs_its_capability(
 }
 
 /// Refuse the snapshot of a VM while a disk beside its root disk `disk_path`, or that one, is
-/// still arriving, and that of a VM whose disk reads are recorded.
-pub(crate) fn ensure_the_vms_disks_are_whole(disk_path: &Path) -> Result<()> {
+/// still arriving, and that of a VM whose disk reads are recorded. The same goes for `image_disk`,
+/// the VM's disk in the image cache: a clone runs on it while an import fills it.
+pub(crate) fn ensure_the_vms_disks_are_whole(
+    disk_path: &Path,
+    image_disk: Option<&Path>,
+) -> Result<()> {
     let disks = disk_path.parent().context("a disk path has a directory")?;
     crate::storage::disk_reads::ensure_not_recorded(disks)?;
     crate::storage::arrival::ensure_whole(disk_path, "snapshot its VM")?;
-    crate::storage::arrival::ensure_all_whole(disks, "snapshot its VM")
+    crate::storage::arrival::ensure_all_whole(disks, "snapshot its VM")?;
+    match image_disk {
+        Some(disk) if crate::storage::arrival::is_incomplete(disk)? => {
+            crate::storage::arrival::ensure_whole(disk, "snapshot its VM")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Take the snapshot's disk at `source` for the clone, to `dest`, if it is still arriving, as
@@ -7868,7 +7878,8 @@ pub async fn create_disk_only_snapshot_core(
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
 
-    ensure_the_vms_disks_are_whole(disk_path)?;
+    let image_disk = snapshot_config.metadata.image_disk_path.as_deref();
+    ensure_the_vms_disks_are_whole(disk_path, image_disk)?;
 
     // One token per create: its freeze and the thaw of its guard order themselves by it.
     let freeze_token = uuid::Uuid::new_v4().simple().to_string();
@@ -9313,7 +9324,8 @@ pub async fn create_snapshot_core(
     // First, before the permit and before anything is staged: a source an earlier
     // create left gated is asked once more, and refused if it stays closed.
     refuse_a_source_left_gated(vsock_socket_path, &snapshot_config.vm_id).await?;
-    ensure_the_vms_disks_are_whole(disk_path)?;
+    let image_disk = snapshot_config.metadata.image_disk_path.as_deref();
+    ensure_the_vms_disks_are_whole(disk_path, image_disk)?;
 
     // Acquire snapshot concurrency permit BEFORE pausing the VM.
     // This prevents dirty_ratio throttling when many VMs snapshot simultaneously.
@@ -10407,7 +10419,8 @@ pub async fn create_snapshot_ch(
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
-    ensure_the_vms_disks_are_whole(disk_path)?;
+    let image_disk = snapshot_config.metadata.image_disk_path.as_deref();
+    ensure_the_vms_disks_are_whole(disk_path, image_disk)?;
 
     // CH snapshots are always self-contained (no diff base / parent chain).
     snapshot_config.parent_snapshot = None;
@@ -16216,7 +16229,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 signature,
                 body_of(source, signature),
                 &[
-                    "ensure_the_vms_disks_are_whole(disk_path)?;",
+                    "ensure_the_vms_disks_are_whole(disk_path, image_disk)?;",
                     "let _staging = record_snapshot_staging(",
                     "clear_staging(",
                     "create_dir_or_subvolume(",
@@ -17490,10 +17503,35 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         for disk in [&root, &small] {
             std::fs::write(disk, "disk").unwrap();
         }
-        ensure_the_vms_disks_are_whole(&root).unwrap();
+        ensure_the_vms_disks_are_whole(&root, None).unwrap();
         std::fs::write(crate::storage::arrival::table_of(&small), [0; 8]).unwrap();
-        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        let refused = ensure_the_vms_disks_are_whole(&root, None).unwrap_err();
         assert!(refused.to_string().contains("disk-dir-0.raw"), "{refused}");
+    }
+
+    /// The snapshot would name an image disk that lacks pieces, and an import that dies leaves it so.
+    #[test]
+    fn a_vm_whose_image_disk_is_still_arriving_is_not_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, image) = (dir.path().join("vm/rootfs.raw"), dir.path().join("a.img"));
+        std::fs::create_dir(dir.path().join("vm")).unwrap();
+        for disk in [&root, &image] {
+            std::fs::write(disk, "disk").unwrap();
+        }
+        ensure_the_vms_disks_are_whole(&root, Some(&image)).unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&image), [0; 8]).unwrap();
+        let refused = ensure_the_vms_disks_are_whole(&root, Some(&image)).unwrap_err();
+        assert!(refused.to_string().contains("a.img"), "{refused}");
+        // `snapshot create` asks before it takes a lock or changes the VM.
+        assert_in_order(
+            "cmd_snapshot_create",
+            body_of(include_str!("snapshot.rs"), "async fn cmd_snapshot_create("),
+            &[
+                "let image_disk = vm_state.config.image_disk_path.as_deref();",
+                "ensure_the_vms_disks_are_whole(&vm_disk_path, image_disk)?;",
+                "acquire_snapshot_create_generation_locks(",
+            ],
+        );
     }
 
     #[test]
@@ -17621,10 +17659,10 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         for file in [&root, &image] {
             std::fs::write(file, "disk").unwrap();
         }
-        ensure_the_vms_disks_are_whole(&root).unwrap();
+        ensure_the_vms_disks_are_whole(&root, None).unwrap();
         let link = dir.path().join(crate::storage::disk_reads::IMAGE_LINK);
         std::os::unix::fs::symlink(&image, link).unwrap();
-        let refused = ensure_the_vms_disks_are_whole(&root).unwrap_err();
+        let refused = ensure_the_vms_disks_are_whole(&root, None).unwrap_err();
         assert!(
             refused.to_string().contains("--record-disk-reads"),
             "{refused}"
