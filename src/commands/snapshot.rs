@@ -6816,7 +6816,7 @@ async fn cmd_snapshot_run_inner(
                                     let _ = state_manager
                                         .update_state(&vm_id, |state| {
                                             state.config.booted_this_fcvms_agent();
-                                            state.config.published_guest_ports = Some(rebooted_ports.clone());
+                                            state.config.published_guest_ports = Some(rebooted_ports);
                                         })
                                         .await;
                                     startup_rx = None;
@@ -8205,7 +8205,7 @@ pub(crate) async fn record_diff_parent(
 ) -> Result<Option<()>> {
     let (name, generation) = parent.unzip();
     state_manager
-        .update_state(vm_id, |state| {
+        .update_state(vm_id, move |state| {
             state.config.snapshot_name = name;
             state.config.snapshot_generation = generation;
         })
