@@ -6660,6 +6660,7 @@ async fn cmd_snapshot_run_inner(
                             args.host_ipv6,
                             crate::commands::podman::host_proxy_identity().as_deref(),
                             args.host_loopback_ports.as_ref(),
+                            args.allow_host_metadata,
                         );
 
                         // Skip if startup snapshot already exists. Both backends take one

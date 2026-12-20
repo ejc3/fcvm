@@ -922,7 +922,7 @@ fcvm podman run --name ci --rootless-stack tun --host-loopback-ports 8080,9000 a
 
 #### The host's instance metadata service (`--allow-host-metadata`)
 
-On a cloud machine, `169.254.169.254` and `fd00:ec2::254` are the instance metadata service, which gives whoever asks the credentials of the machine's role. fcvm's egress proxy, which carries a rootless guest's TCP, refuses to connect to either address. It judges the address it is about to dial, so a host name that resolves to one of them is refused too. `--allow-host-metadata` on `podman run` or `snapshot run` allows them; a snapshot does not record it, so give it to each clone that needs it.
+On a cloud machine, `169.254.169.254` and `fd00:ec2::254` are the instance metadata service, which gives whoever asks the credentials of the machine's role. fcvm's egress proxy, which carries a rootless guest's TCP, refuses to connect to either address. It judges the address it is about to dial, so a host name that resolves to one of them is refused too. `--allow-host-metadata` on `podman run` or `snapshot run` allows them; a snapshot does not record it, so give it to each clone that needs it. Runs with and without it share the pre-start snapshot and have a startup snapshot each, because a program that started without the service keeps the fallback it chose.
 
 The refusal covers what goes through the proxy. It does not cover:
 

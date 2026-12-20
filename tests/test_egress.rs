@@ -611,6 +611,7 @@ async fn test_routed_run_under_a_new_prefix_reuses_its_snapshot() -> Result<()> 
                 None,
                 fcvm::commands::podman::host_proxy_identity().as_deref(),
                 None,
+                false,
             ),
             key.clone(),
         ] {
