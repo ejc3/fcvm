@@ -1025,13 +1025,15 @@ BOOT_REASONS = ("not-fcvm-kernel", "recorded-kernel", "grub-default", "grub-entr
 
 
 def grub_default_entry(text):
-    """(default, entry text) of grub.cfg: its one literal `set default="..."` (the `${next_entry}`
-    form is GRUB's one-shot, which grubenv_one_shot covers) and the one menuentry that path of
-    titles names, through its submenu. None when there is not exactly one of each."""
-    defaults = set(re.findall(r'^\s*set default="([^"$]*)"\s*$', text, re.M))
-    if len(defaults) != 1:
+    """(default, entry text) of grub.cfg: its one assignment of default other than GRUB's
+    one-shot `${next_entry}` (which grubenv_one_shot covers), a double-quoted literal path of
+    titles, and the one menuentry that path names, through its submenu. None when there is not
+    exactly one of each, or any other assignment of default (`set default=0`, `${saved_entry}`)."""
+    assigned = re.findall(r'^\s*(?:set\s+)?default=(.*?)\s*$', text, re.M)
+    literal = [re.fullmatch(r'"([^"$]*)"', value) for value in assigned if value != '"${next_entry}"']
+    if len(literal) != 1 or literal[0] is None:
         return None
-    default = defaults.pop()
+    default = literal[0].group(1)
     titles = default.split(">")
     if not all(titles):
         return None
@@ -1052,13 +1054,28 @@ def grub_default_entry(text):
 
 
 def boots_this_line(entry, cmdline):
-    """Whether one of the entry's `linux` lines is this boot's command line: the kernel GRUB loaded
-    (BOOT_IMAGE) and every argument, in order."""
+    """Whether the `linux` line GRUB runs for this entry is this boot's command line: the kernel
+    GRUB loaded (BOOT_IMAGE) and every argument, in order. With no grubenv state (boot_state
+    checks it), Ubuntu's `if [ "${initrdfail}" = 1 ]; then <fallback> else <initrdless> fi` runs
+    its else branch; any other conditional, or more than one line that runs, matches nothing."""
     words = cmdline.split()
     if not words or not words[0].startswith("BOOT_IMAGE="):
         return False
     booted = [words[0].split("=", 1)[1], *words[1:]]
-    return any(line.split()[1:] == booted for line in entry.splitlines() if line.split()[:1] == ["linux"])
+    branch, runs = None, []
+    for line in entry.splitlines():
+        stripped = line.strip()
+        if stripped == 'if [ "${initrdfail}" = 1 ]; then' and branch is None:
+            branch = "then"
+        elif stripped == "else" and branch == "then":
+            branch = "else"
+        elif stripped == "fi" and branch == "else":
+            branch = None
+        elif re.match(r"(if|elif|else|fi|while|for|until)\b", stripped):
+            return False
+        elif stripped.split()[:1] == ["linux"] and branch != "then":
+            runs.append(stripped.split()[1:])
+    return branch is None and runs == [booted]
 
 
 def grubenv_one_shot(text):
@@ -1074,7 +1091,9 @@ def tree_digest(root, relative, digest):
     top = root / relative
     entries = [top]
     if top.is_dir() and not top.is_symlink():
-        for base, dirs, files in os.walk(top):
+        def fail(error):
+            raise error
+        for base, dirs, files in os.walk(top, onerror=fail):
             dirs[:] = sorted(name for name in dirs if not name.startswith(("snap-", "snap.")))
             entries += [Path(base, name) for name in dirs]
             entries += [Path(base, name) for name in sorted(files) if not name.startswith(("snap-", "snap."))]
@@ -1183,16 +1202,24 @@ def renders_store_reset(run=subprocess.run, proc=Path("/proc")):
     """What the reboot after prep does to the store: the instance-store NVMe formatted and the
     store restored by store.sh from where store.env says, as fcvm-fleet-store.service does at boot.
     Nothing is formatted while anything holds the old store: the unmount fails while a file on it
-    is open, and the format is refused while any mount namespace still has it. pipeline.py
-    reboots instead."""
-    devices = mounts_of((proc / "self/mountinfo").read_text(), str(STORE))
-    need(len(devices) == 1, "the store is not one mount")
-    for args, seconds, check in ((["umount", str(STORE)], 120, lambda: not superblock_held(devices[0], proc)),
-                                 ([str(STORE_SCRIPT)], 1800, lambda: True),
-                                 (["mountpoint", "-q", str(STORE)], 60, lambda: True)):
+    is open, and the format is refused while the store is still mounted here or any mount
+    namespace still has it. The store after is a new filesystem (store.sh exits 0 on a store
+    already mounted). pipeline.py reboots instead of any failure."""
+    def mounted():
+        return mounts_of((proc / "self/mountinfo").read_text(), str(STORE))
+
+    def step(args, seconds):
         done = run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    timeout=seconds)
-        need(done.returncode == 0 and check(), "the store could not be reset")
+        need(done.returncode == 0, "the store could not be reset")
+
+    devices = mounted()
+    need(len(devices) == 1, "the store is not one mount")
+    step(["umount", str(STORE)], 120)
+    need(not mounted() and not superblock_held(devices[0], proc), "the old store is still mounted")
+    step([str(STORE_SCRIPT)], 1800)
+    after = mounted()
+    need(len(after) == 1 and after[0] != devices[0], "the store was not restored on a new filesystem")
     return {"store": "reset"}
 
 

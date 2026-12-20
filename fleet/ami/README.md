@@ -150,9 +150,13 @@ same boot when nothing changed it, so `build_renders` asks the builder
   names, grub.cfg's one literal default is prep's `GRUB_DEFAULT` for it and was written before
   this boot started, one `linux` line of that entry is this boot's `/proc/cmdline`, and grubenv
   holds no one-shot or fallback state (`next_entry`, `initrdfail`,
-  `initrdless_boot_fallback_triggered`). If so, the upgrade runs and the reboot after it does not
-  (the packages are on the root the image is made from either way); otherwise both reboots run
-  as before, which is every build from Canonical's image.
+  `initrdless_boot_fallback_triggered`). The default must be one double-quoted literal (GRUB's
+  `${next_entry}` one-shot aside), and the `linux` line compared is the one GRUB runs: Ubuntu's
+  initrdless branch, any other conditional matching nothing. The upgrade always runs;
+  `renders-boot-state next` then checks that a reboot would still make this boot, on this boot.
+  If both hold, the upgrade's reboot does not run (the packages are on the root the image is
+  made from either way); otherwise both reboots run as before, which is every build from
+  Canonical's image.
 - After prep, `renders-boot-state next` checks the same, on the same boot, and compares a
   digest of the boot set: the default entry's text, the kernel's files and modules lists, and
   everything prep writes that acts at boot (`RENDERS_BOOT_PATHS`: `/etc/systemd/system` but
@@ -162,9 +166,12 @@ same boot when nothing changed it, so `build_renders` asks the builder
 - With the same boot set, `renders-store-reset` does to the store what the reboot does:
   unmounts `/mnt/fcvm-btrfs` and runs `store.sh`, which formats the instance-store NVMe and
   restores the base image's store, as at boot. It formats nothing while a file on the store is
-  open or any mount namespace still has it; a reset that fails takes the reboot.
+  open, the store is still mounted, or any mount namespace still has it, and it requires a new
+  filesystem after (`store.sh` exits 0 on a store already mounted); a reset that fails takes the
+  reboot.
 
-A query that fails or answers anything unexpected takes the reboot. The build phase starts with
+A query or reset that fails, or whose receipt is not JSON or not whole (a boot id, a digest,
+the reasons, the verdict), takes the reboot. The build phase starts with
 `host-check.py boot` as before, and validation boots the image three times. One
 `{"rendersBoot": {"reuse", "security_reboot", "prep_reboot", "reasons"}}` row says which path the
 build took, its reasons from `RENDERS_BOOT_REASONS` (`pipeline.py`). The GPU host keeps both

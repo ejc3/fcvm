@@ -172,9 +172,11 @@ class Worker:
         self.renders_drop = ()
         self.renders_kernel = RENDERS_RECORD["kernel_release"]
         self.renders_record = dict(RENDERS_RECORD)
-        # renders-boot-state's answers by mode: a builder from Canonical's image unless a test
-        # makes it a factory renders image.
-        self.renders_boot = {mode: {"reusable": False, "reasons": ["not-fcvm-kernel"]} for mode in ("booted", "next")}
+        # renders-boot-state's answers by mode, one per call in order (the last repeats): a dict
+        # merged into the receipt, or a string sent as the raw output. A builder from Canonical's
+        # image unless a test makes it a factory renders image.
+        self.renders_boot = {mode: [{"reusable": False, "reasons": ["not-fcvm-kernel"]}] for mode in ("booted", "next")}
+        self.renders_reset = {"store": "reset"}
         self.secret_writes = 0
 
     def invalidate(self):
@@ -302,14 +304,17 @@ class Worker:
                 elif action == "renders-record":
                     value = dict(self.renders_record)
                 elif action == "renders-boot-state":
-                    value = {"boot_id": identity, "boot_sha256": "b" * 64, **self.renders_boot[args[3]]}
+                    answers = self.renders_boot[args[3]]
+                    answer = answers.pop(0) if len(answers) > 1 else answers[0]
+                    value = answer if isinstance(answer, str) else \
+                        {"boot_id": identity, "boot_sha256": "b" * 64, **answer}
                 elif action == "renders-store-reset":
-                    value = {"store": "reset"}
+                    value = self.renders_reset
                 else:
                     value = {"ok": True}
             command_id = "00000000-0000-4000-8000-" + f"{len(self.commands):012d}"
             self.responses[command_id] = {"Status": status, "ResponseCode": 0 if status == "Success" else 1,
-                "StandardOutputContent": json.dumps(value) if value is not None else "",
+                "StandardOutputContent": value if isinstance(value, str) else json.dumps(value) if value is not None else "",
                 "StandardErrorContent": "this must never reach the caller: secret"}
             return {"Command": {"CommandId": command_id}}
 
@@ -2640,10 +2645,12 @@ class RendersTrackTests(unittest.TestCase):
                                "verify-renders"]})
         self.assertEqual(result["stages"], [[row["slot"], row["stage"], row["start"], row["seconds"]] for row in rows[:-1]])
 
-    def factory_base(self, **after):
-        """The builder booted a released renders image whose kernel and line a reboot would boot again."""
-        self.worker.renders_boot = {"booted": {"reusable": True, "reasons": []},
-                                    "next": {"reusable": True, "reasons": [], **after}}
+    def factory_base(self, upgraded=None, **after):
+        """The builder booted a released renders image whose kernel and line a reboot would boot
+        again: renders-boot-state's answers before the upgrade (booted), after it, and after prep."""
+        reusable = {"reusable": True, "reasons": []}
+        self.worker.renders_boot = {"booted": [reusable],
+                                    "next": [upgraded if upgraded is not None else reusable, {**reusable, **after}]}
 
     def build_stages(self):
         output = io.StringIO()
@@ -2666,12 +2673,15 @@ class RendersTrackTests(unittest.TestCase):
         commands = self.commands("renders-build")
         def position(text):
             return next(i for i, command in enumerate(commands) if text in command)
-        # the boot is read before the upgrade touches the root; the upgrade still runs, before prep;
-        # the boot is read again after prep, and the store reset comes after that and before build
+        # the boot is read before the upgrade touches the root; the upgrade still runs, and the next
+        # boot is read after it, before prep; read again after prep, then the store reset, then build
+        asked = [i for i, command in enumerate(commands) if "renders-boot-state next" in command]
+        self.assertEqual(len(asked), 2)
         self.assertLess(position("renders-boot-state booted"), position("--with-new-pkgs upgrade"))
-        self.assertLess(position("--with-new-pkgs upgrade"), position("/renders/build.sh prep"))
-        self.assertLess(position("/renders/build.sh prep"), position("renders-boot-state next"))
-        self.assertLess(position("renders-boot-state next"), position("renders-store-reset"))
+        self.assertLess(position("--with-new-pkgs upgrade"), asked[0])
+        self.assertLess(asked[0], position("/renders/build.sh prep"))
+        self.assertLess(position("/renders/build.sh prep"), asked[1])
+        self.assertLess(asked[1], position("renders-store-reset"))
         self.assertLess(position("renders-store-reset"), position("/renders/build.sh build"))
         self.assertEqual(result["images"]["renders"]["build"], RENDERS_RECORD)
         # the validator still boots the candidate three times
@@ -2714,9 +2724,68 @@ class RendersTrackTests(unittest.TestCase):
                 self.factory_base()
                 self.worker.fail_command = ("renders-build", "renders-boot-state " + mode)
                 _, stages, boot = self.build_stages()
-                self.assertEqual(stages.count("reboot"), 2 if mode == "booted" else 1)
+                self.assertEqual(stages.count("reboot"), 2)
                 self.assertNotIn("renders-store-reset", stages)
                 self.assertEqual(boot[0]["reasons"], ["query-failed"])
+
+    def test_an_upgrade_that_changes_the_next_boot_takes_its_reboot(self):
+        # apt can leave a one-shot entry or a new default; the boot after prep must not be the
+        # first to take it, or the build phase starts on another kernel.
+        for answer, reason in (({"reusable": False, "reasons": ["grubenv"]}, "grubenv"),
+                               ({"reusable": True, "reasons": [], "boot_id": "00000000-0000-4000-8000-000000000009"},
+                                "boot-changed")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.factory_base(upgraded=answer)
+                _, stages, boot = self.build_stages()
+                self.assertEqual(stages[:8], ["launch", "install", "security-update", "reboot", "prep", "archive",
+                                              "reboot", "build"])
+                self.assertEqual(boot, [{"reuse": False, "security_reboot": True, "prep_reboot": True,
+                                         "reasons": [reason]}])
+                commands = self.commands("renders-build")
+                upgrade = next(i for i, text in enumerate(commands) if "--with-new-pkgs upgrade" in text)
+                asked = next(i for i, text in enumerate(commands) if "renders-boot-state next" in text)
+                self.assertLess(upgrade, asked)
+
+    def test_an_incomplete_receipt_proves_nothing(self):
+        cases = {
+            "no boot id": ({"boot_id": None}, {"boot_id": None}),
+            "a boot id that is not a uuid": ({"boot_id": "x"}, {"boot_id": "x"}),
+            "no digest": ({"boot_sha256": None}, {"boot_sha256": None}),
+            "a digest that is not one": ({"boot_sha256": "b"}, {"boot_sha256": "b"}),
+            "no reasons": ({"reasons": None}, {}),
+            "reusable without saying so": ({"reusable": "yes"}, {}),
+            "not reusable with no reason": ({"reusable": False}, {}),
+            "reusable with a reason": ({"reasons": ["grubenv"]}, {}),
+        }
+        for name, (booted, after) in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                self.factory_base()
+                self.worker.renders_boot["booted"] = [{"reusable": True, "reasons": [], **booted}]
+                self.worker.renders_boot["next"] = [{"reusable": True, "reasons": [], **after}]
+                _, stages, boot = self.build_stages()
+                self.assertEqual(stages.count("reboot"), 2)
+                self.assertEqual(boot[0]["reasons"], ["unreadable"])
+        for receipt in ({"store": "failed"}, {}, "not json", ""):
+            with self.subTest(reset=receipt):
+                self.setUp()
+                self.factory_base()
+                self.worker.renders_reset = receipt
+                _, stages, boot = self.build_stages()
+                self.assertEqual(stages.count("reboot"), 1)
+                self.assertEqual(boot[0]["reasons"], ["store-reset-failed"])
+
+    def test_a_receipt_that_is_not_json_takes_the_reboot(self):
+        for raw in ("", "not json", "[1, 2]"):
+            for mode in ("booted", "next"):
+                with self.subTest(mode=mode, raw=raw):
+                    self.setUp()
+                    self.factory_base()
+                    self.worker.renders_boot[mode] = [raw]
+                    _, stages, boot = self.build_stages()
+                    self.assertEqual(stages.count("reboot"), 2)
+                    self.assertEqual(boot[0]["reasons"], ["query-failed"])
 
     def test_a_builder_from_canonicals_image_reboots_twice_as_before(self):
         _, stages, boot = self.build_stages()
@@ -2931,6 +3000,10 @@ class RendersBootStateTests(unittest.TestCase):
             "entry twice": lambda: self.write("boot/grub/grub.cfg", grub_cfg().replace(
                 "submenu 'Advanced", "submenu 'Advanced options for Ubuntu' {\n\tmenuentry 'Ubuntu, with Linux "
                 + BOOT_R + "' {\n\t\tlinux\t/vmlinuz-x\n\t}\n}\nsubmenu 'Advanced")),
+            "set default=0 after": lambda: self.write("boot/grub/grub.cfg", grub_cfg() + "set default=0\n"),
+            "default=0 after": lambda: self.write("boot/grub/grub.cfg", grub_cfg() + "default=0\n"),
+            "saved_entry": lambda: self.write("boot/grub/grub.cfg", grub_cfg().replace(
+                "   set default=\"Adv", "   set default=\"${saved_entry}\"\n   set x=\"Adv")),
             "next_entry": lambda: self.write("boot/grub/grubenv", "next_entry=Ubuntu\n"),
             "initrdfail": lambda: self.write("boot/grub/grubenv", "initrdfail=1\n"),
             "fallback": lambda: self.write("boot/grub/grubenv", "initrdless_boot_fallback_triggered=2\n"),
@@ -2955,6 +3028,24 @@ class RendersBootStateTests(unittest.TestCase):
             self.assertEqual(self.state(cmdline=line.replace("BOOT_IMAGE=/vmlinuz", "BOOT_IMAGE=/boot/vmlinuz"))["reasons"],
                              ["grub-entry"])
             self.assertEqual(self.state(cmdline=f"{BOOT_LINE} panic=-1\n")["reasons"], ["grub-entry"])
+            # the initrd fallback's line: GRUB runs the initrdless branch while grubenv is clean
+            self.assertEqual(self.state(cmdline=f"BOOT_IMAGE=/vmlinuz-{BOOT_R} {BOOT_LINE}\n")["reasons"],
+                             ["grub-entry"])
+        with self.subTest(case="a conditional the check does not model"):
+            self.fresh()
+            self.write("boot/grub/grub.cfg", grub_cfg().replace('if [ "${initrdfail}" = 1 ]; then',
+                                                                'if [ "${feature_x}" = y ]; then'))
+            os.utime(self.root / "boot/grub/grub.cfg", (self.btime - 3600, self.btime - 3600))
+            self.assertEqual(self.state()["reasons"], ["grub-entry"])
+        with self.subTest(case="a boot-set directory that cannot be listed"):
+            self.fresh()
+            hidden = self.root / "etc/systemd/system/getty.target.wants"
+            hidden.mkdir()
+            (hidden / "getty@tty1.service").symlink_to("/usr/lib/systemd/system/getty@.service")
+            os.chmod(hidden, 0)
+            if os.access(hidden, os.R_OK):
+                self.skipTest("root lists a directory of mode 0")
+            self.assertEqual(self.state()["reasons"], ["unreadable"])
         with self.subTest(case="grub.cfg written this boot"):
             self.fresh()
             os.utime(self.root / "boot/grub/grub.cfg", (self.btime + 5, self.btime + 5))
@@ -3018,53 +3109,59 @@ class RendersBootStateTests(unittest.TestCase):
 
     def test_the_store_reset_is_the_boots_format_and_restore_and_stops_when_the_store_is_held(self):
         store = "36 25 0:61 / /mnt/fcvm-btrfs rw,noatime shared:300 - btrfs /dev/nvme1n1 rw\n"
+        fresh = "40 25 0:62 / /mnt/fcvm-btrfs rw,noatime shared:310 - btrfs /dev/nvme1n1 rw\n"
         rootfs = "25 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
         proc = self.root / "proc"
+        script = "/usr/local/lib/fcvm-fleet/store.sh"
         def namespaces(**tables):
             shutil.rmtree(proc, ignore_errors=True)
             for name, text in tables.items():
                 (proc / name).mkdir(parents=True)
                 (proc / name / "mountinfo").write_text(text)
         calls = []
-        def run(codes, unmounted=True):
+        def fake(codes=None, after_umount=rootfs, others_after_umount=rootfs, after_script=rootfs + fresh):
+            """umount and store.sh as the builder runs them: each rewrites the mount tables."""
             def call(args, **options):
                 calls.append(args)
-                if args[0] == "umount" and unmounted:
-                    (proc / "self/mountinfo").write_text(rootfs)
-                    (proc / "100/mountinfo").write_text(rootfs)
-                return SimpleNamespace(returncode=codes.get(args[0], 0))
+                code = (codes or {}).get(args[0], 0)
+                if code == 0 and args[0] == "umount":
+                    (proc / "self/mountinfo").write_text(after_umount)
+                    (proc / "100/mountinfo").write_text(others_after_umount)
+                if code == 0 and args[0] == script:
+                    (proc / "self/mountinfo").write_text(after_script)
+                return SimpleNamespace(returncode=code)
             return call
-        namespaces(self=rootfs + store, **{"100": rootfs + store, "200": rootfs})
-        self.assertEqual(guest.renders_store_reset(run({}), proc), {"store": "reset"})
-        self.assertEqual(calls, [["umount", "/mnt/fcvm-btrfs"], ["/usr/local/lib/fcvm-fleet/store.sh"],
-                                 ["mountpoint", "-q", "/mnt/fcvm-btrfs"]])
-        for failing in ("umount", "/usr/local/lib/fcvm-fleet/store.sh", "mountpoint"):
-            with self.subTest(failing=failing):
-                namespaces(self=rootfs + store, **{"100": rootfs + store})
-                calls.clear()
+        def reset(call):
+            calls.clear()
+            namespaces(self=rootfs + store, **{"100": rootfs + store, "200": rootfs})
+            return guest.renders_store_reset(call, proc)
+        self.assertEqual(reset(fake()), {"store": "reset"})
+        self.assertEqual(calls, [["umount", "/mnt/fcvm-btrfs"], [script]])
+        refused = {
+            "the unmount fails": (fake({"umount": 32}), ["umount"]),
+            "store.sh fails": (fake({script: 1}), ["umount", script]),
+            "another mount namespace still has the store": (fake(others_after_umount=rootfs + store), ["umount"]),
+            "the store is mounted again before the format": (fake(after_umount=rootfs + fresh), ["umount"]),
+            "store.sh found a store already mounted and kept it": (fake(after_script=rootfs + store), ["umount", script]),
+            "store.sh left nothing mounted": (fake(after_script=rootfs), ["umount", script]),
+        }
+        for name, (call, ran) in refused.items():
+            with self.subTest(case=name):
                 with self.assertRaises(RuntimeError):
-                    guest.renders_store_reset(run({failing: 32}), proc)
-                self.assertEqual(calls[-1][0], failing)
-        with self.subTest(case="another mount namespace still has the store"):
-            namespaces(self=rootfs + store, **{"100": rootfs + store})
-            calls.clear()
-            def held(args, **options):
-                calls.append(args)
-                if args[0] == "umount":
-                    (proc / "self/mountinfo").write_text(rootfs)
-                return SimpleNamespace(returncode=0)
-            with self.assertRaises(RuntimeError):
-                guest.renders_store_reset(held, proc)
-            self.assertEqual(calls, [["umount", "/mnt/fcvm-btrfs"]])
+                    reset(call)
+                self.assertEqual([args[0] for args in calls], ran)
         with self.subTest(case="the store is not mounted"):
-            namespaces(self=rootfs)
             calls.clear()
+            namespaces(self=rootfs)
             with self.assertRaises(RuntimeError):
-                guest.renders_store_reset(run({}), proc)
+                guest.renders_store_reset(fake(), proc)
             self.assertEqual(calls, [])
         # the unit store.sh runs as at boot is this recipe's, and the reset runs it, not a copy
         self.assertIn("ExecStart=/usr/local/lib/fcvm-fleet/store.sh",
                       (HERE / "host/fcvm-fleet-store.service").read_text())
+        # store.sh exits 0 on a store already mounted, which is why the reset checks for a new one
+        self.assertIn('if mountpoint -q "$M"; then echo "$M already mounted"; exit 0; fi',
+                      (HERE / "host/store.sh").read_text())
 
     def test_the_builder_runs_the_actions(self):
         self.assertIn('"renders-boot-state": renders_boot_state', (HERE / "pipeline_guest.py").read_text())
