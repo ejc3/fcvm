@@ -1333,26 +1333,76 @@ fn memory_is_here(config: &crate::storage::SnapshotConfig) -> bool {
     config.overlay_of.is_none() && config.memory_path.exists()
 }
 
+/// The memory of a snapshot that `snapshot hold` holds.
+#[derive(Debug)]
+enum MemoryToHold {
+    /// Its memory image, which is on this host.
+    Image(ImageToHold),
+    /// The list of its memory's data, which arrives from `from` (--memory-from).
+    Arriving {
+        runs: crate::storage::memory_runs::MemoryRuns,
+        from: PathBuf,
+    },
+}
+
 /// What `snapshot hold` reads when a snapshot's memory is on this host.
+#[derive(Debug)]
 struct ImageToHold {
     image: std::fs::File,
     len: u64,
-    of: uuid::Uuid,
     /// The snapshot's lock, for as long as the image is read: a save with --consume-parent takes
     /// pages out of its parent's image, and they would read as zeros.
     _generation: std::fs::File,
 }
 
-/// The memory image of the snapshot `name` in `snapshots`, for `snapshot hold` without
-/// --memory-from.
-async fn image_to_hold(snapshots: PathBuf, name: &str) -> Result<ImageToHold> {
+/// What `snapshot hold` needs of a snapshot: its generation, its memory, and the disks that arrive
+/// with it, which the hold drops from the page cache once they are whole, whatever its memory.
+#[derive(Debug)]
+struct ToHold {
+    of: uuid::Uuid,
+    memory: MemoryToHold,
+    disks: Vec<crate::storage::arrival::ArrivingDisk>,
+}
+
+/// Reads what `snapshot hold` needs of the snapshot `name` in `snapshots`: the memory that arrives
+/// from `memory_from`, or without it the memory image that is on this host. The snapshot's lock is
+/// held meanwhile, so all of it is of one generation, and that of an image disk that arrives.
+async fn snapshot_to_hold(
+    snapshots: PathBuf,
+    name: &str,
+    memory_from: Option<&Path>,
+) -> Result<ToHold> {
     validate_snapshot_name(name)?;
-    let dir = snapshots.join(name);
-    let generation = super::common::acquire_snapshot_dir_lock(&dir, false).await?;
+    let generation = super::common::acquire_snapshot_dir_lock(&snapshots.join(name), false).await?;
     let (config, _) = SnapshotManager::new(snapshots)
         .load_snapshot_for_restore(name)
         .await
         .context("loading snapshot configuration")?;
+    let memory = match memory_from {
+        Some(from) => MemoryToHold::Arriving {
+            runs: arriving_memory_runs(&config, name, "--memory-from")?,
+            from: from.to_path_buf(),
+        },
+        None => MemoryToHold::Image(image_to_hold(&config, name, generation).await?),
+    };
+    let _image = match config.metadata.image_disk_path.as_deref() {
+        Some(image) => super::podman::lock_incomplete_image_disk(image).await?,
+        None => None,
+    };
+    Ok(ToHold {
+        of: config.generation_id,
+        memory,
+        disks: arriving_disks_of(&config),
+    })
+}
+
+/// The memory image of the snapshot `name` of `config`, for `snapshot hold` without --memory-from.
+/// `generation` is the snapshot's lock, held while the image is read.
+async fn image_to_hold(
+    config: &crate::storage::SnapshotConfig,
+    name: &str,
+    generation: std::fs::File,
+) -> Result<ImageToHold> {
     let about = &config.metadata;
     crate::storage::disk::ensure_memory_file_present(&config.memory_path, name)?;
     anyhow::ensure!(
@@ -1371,7 +1421,6 @@ async fn image_to_hold(snapshots: PathBuf, name: &str) -> Result<ImageToHold> {
     Ok(ImageToHold {
         image,
         len: u64::from(about.memory_mib) << 20,
-        of: config.generation_id,
         _generation: generation,
     })
 }
@@ -1389,32 +1438,6 @@ fn arriving_disks_of(
             warn!(error = %format!("{error:#}"), "arrived disks stay in the page cache");
             Vec::new()
         })
-}
-
-/// What `snapshot hold` needs of the snapshot `name`: its generation, the list of its memory's
-/// data, and the disks that arrive with it.
-type ToHold = (
-    uuid::Uuid,
-    crate::storage::memory_runs::MemoryRuns,
-    Vec<crate::storage::arrival::ArrivingDisk>,
-);
-
-/// Reads what `snapshot hold` needs of the snapshot `name` in `snapshots`. The snapshot's lock is
-/// held meanwhile, so all of it is of one generation, and that of an image disk that arrives.
-async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
-    validate_snapshot_name(name)?;
-    let _generation =
-        super::common::acquire_snapshot_dir_lock(&snapshots.join(name), false).await?;
-    let (config, _) = SnapshotManager::new(snapshots)
-        .load_snapshot_for_restore(name)
-        .await
-        .context("loading snapshot configuration")?;
-    let runs = arriving_memory_runs(&config, name, "--memory-from")?;
-    let _image = match config.metadata.image_disk_path.as_deref() {
-        Some(image) => super::podman::lock_incomplete_image_disk(image).await?,
-        None => None,
-    };
-    Ok((config.generation_id, runs, arriving_disks_of(&config)))
 }
 
 /// What `waits` gives, or None when `cancel` comes first. `waits` is dropped then, so it only waits
@@ -1546,28 +1569,27 @@ async fn hold_until(
             }
         });
     };
-    let held = match &args.memory_from {
-        Some(from) => {
-            let to_hold = memory_to_hold(paths::snapshot_dir(), &args.snapshot);
-            let Some((of, runs, disks)) = unless_cancelled(cancel, to_hold).await? else {
-                return Ok(());
-            };
-            // A VM may be asked for long after they are whole, and `snapshot run` drops only those
-            // that arrive then.
-            crate::storage::arrival::drop_from_cache(disks);
-            keep_a_disk(of);
+    let to_hold = snapshot_to_hold(
+        paths::snapshot_dir(),
+        &args.snapshot,
+        args.memory_from.as_deref(),
+    );
+    let Some(ToHold { of, memory, disks }) = unless_cancelled(cancel, to_hold).await? else {
+        return Ok(());
+    };
+    // A VM may be asked for long after they are whole, and `snapshot run` drops only those that
+    // arrive then.
+    crate::storage::arrival::drop_from_cache(disks);
+    keep_a_disk(of);
+    let held = match memory {
+        MemoryToHold::Arriving { runs, from } => {
             let owners = crate::reclaim::owner_dir()?;
-            crate::uffd::hold(runs, of, from, &owners, cancel).await?
+            crate::uffd::hold(runs, of, &from, &owners, cancel).await?
         }
-        None => {
-            let to_hold = image_to_hold(paths::snapshot_dir(), &args.snapshot);
-            let Some(from) = unless_cancelled(cancel, to_hold).await? else {
-                return Ok(());
-            };
-            keep_a_disk(from.of);
+        MemoryToHold::Image(image) => {
             let stop = cancel.clone();
             tokio::task::spawn_blocking(move || {
-                crate::uffd::hold_image(&from.image, from.len, from.of, &stop)
+                crate::uffd::hold_image(&image.image, image.len, of, &stop)
             })
             .await
             .context("reading the memory image")??
@@ -10665,7 +10687,7 @@ mod tests {
         assert!(at("lock_incomplete_image_disk(") < found);
         assert!(found < at("super::common::restore_from_snapshot("));
         assert!(at("drop(image_disk_lock)") < at("drop_from_cache("));
-        let holds = &source[source.find("async fn memory_to_hold(").unwrap()..];
+        let holds = &source[source.find("async fn snapshot_to_hold(").unwrap()..];
         let holds = &holds[..holds.find("cancel.cancelled().await").unwrap()];
         let at = |text: &str| {
             holds
@@ -10687,13 +10709,15 @@ mod tests {
                 .unwrap();
         let early = tokio::time::timeout(
             Duration::from_millis(500),
-            memory_to_hold(snapshots.clone(), "base"),
+            snapshot_to_hold(snapshots.clone(), "base", Some(Path::new("/from"))),
         )
         .await;
         assert!(early.is_err(), "read beside the writer: {early:?}");
         drop(replaces);
         // Only the lock kept it: there is no such snapshot.
-        let error = memory_to_hold(snapshots, "base").await.unwrap_err();
+        let error = snapshot_to_hold(snapshots, "base", Some(Path::new("/from")))
+            .await
+            .unwrap_err();
         assert!(
             format!("{error:#}").contains("loading snapshot configuration"),
             "{error:#}"
@@ -10716,10 +10740,10 @@ mod tests {
             stop.cancel();
         });
         let ends = async {
-            let image = image_to_hold(snapshots.clone(), "base");
-            assert!(unless_cancelled(&cancel, image).await.unwrap().is_none());
-            let memory = memory_to_hold(snapshots, "base");
-            assert!(unless_cancelled(&cancel, memory).await.unwrap().is_none());
+            for from in [None, Some(Path::new("/from"))] {
+                let to_hold = snapshot_to_hold(snapshots.clone(), "base", from);
+                assert!(unless_cancelled(&cancel, to_hold).await.unwrap().is_none());
+            }
         };
         tokio::time::timeout(Duration::from_secs(10), ends)
             .await
@@ -10729,11 +10753,69 @@ mod tests {
         let source = include_str!("snapshot.rs");
         let hold = &source[source.find("async fn hold_until(").unwrap()..];
         let hold = &hold[..hold.find("cancel.cancelled().await").unwrap()];
-        for reads in ["memory_to_hold(", "image_to_hold("] {
-            let waits = &hold[hold.find(reads).unwrap()..];
-            let end = waits.find("unless_cancelled(cancel, to_hold)").unwrap();
-            assert!(!waits[..end].contains(".await"), "{reads}");
-        }
+        let waits = &hold[hold.find("snapshot_to_hold(").unwrap()..];
+        let end = waits.find("unless_cancelled(cancel, to_hold)").unwrap();
+        assert!(!waits[..end].contains(".await"));
+    }
+
+    /// A hold of a snapshot whose memory image is on this host finds the disks that arrive with it,
+    /// as a hold of memory that arrives does, and both drop them from the page cache at one place:
+    /// a VM may be asked for long after they are whole (#2843).
+    #[tokio::test]
+    async fn a_hold_of_either_memory_drops_the_snapshots_arriving_disks() {
+        use crate::storage::arrival::{table_of, WANTED};
+        let root = tempfile::tempdir().unwrap();
+        let snapshots = root.path().to_path_buf();
+        let dir = snapshots.join("base");
+        std::fs::create_dir_all(dir.join("disk")).unwrap();
+        let config: crate::storage::SnapshotConfig = serde_json::from_value(serde_json::json!({
+            "name": "base",
+            "vm_id": "vm",
+            "generation_id": uuid::Uuid::new_v4(),
+            "network_boundary_version":
+                crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+            "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+            "guest_protocols": crate::guest_protocols::ours(),
+            "source_vsock_socket_path": "/source/vsock.sock",
+            "memory_path": dir.join("memory.bin"),
+            "vmstate_path": dir.join("vmstate.bin"),
+            "disk_path": dir.join("disk/disk.raw"),
+            "created_at": "2026-12-20T00:00:00Z",
+            "snapshot_type": "User",
+            "kind": "Full",
+            "metadata": {
+                "image": "alpine",
+                "vcpu": 1,
+                "memory_mib": 1,
+                "firecracker_bin": "/fc/one",
+                "network_config": {"tap_device": "tap", "guest_mac": "00:00:00:00:00:00"}
+            }
+        }))
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&config.vmstate_path, "state").unwrap();
+        std::fs::write(&config.memory_path, vec![1; 1 << 20]).unwrap();
+        std::fs::write(&config.disk_path, vec![1; 1 << 20]).unwrap();
+        let table = [(1u32 << 20).to_ne_bytes(), WANTED.to_ne_bytes()].concat();
+        std::fs::write(table_of(&config.disk_path), table).unwrap();
+
+        let to_hold = snapshot_to_hold(snapshots, "base", None).await.unwrap();
+        assert!(matches!(to_hold.memory, MemoryToHold::Image(_)));
+        assert_eq!(
+            to_hold.disks.len(),
+            1,
+            "the hold leaves the arriving root disk in the page cache"
+        );
+
+        let source = include_str!("snapshot.rs");
+        let hold = &source[source.find("async fn hold_until(").unwrap()..];
+        let hold = &hold[..hold.find("cancel.cancelled().await").unwrap()];
+        assert_eq!(hold.matches("drop_from_cache(").count(), 1);
+        assert!(hold.find("drop_from_cache(disks)").unwrap() < hold.find("match memory").unwrap());
     }
 
     /// Two creates that ask to consume one parent ask one after the other: the first one's
