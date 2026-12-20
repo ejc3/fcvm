@@ -179,7 +179,12 @@ impl StoreTemp {
 
     /// [`StoreTemp::new`] with its record in the owner directory `owners`.
     pub(crate) fn new_in(owners: &Path, final_path: &Path) -> Result<Self> {
-        let path = store_temp_path(final_path);
+        Self::new_named_in(owners, &store_temp_path(final_path))
+    }
+
+    /// A temp at `path`, a name that nobody else uses, with its record in `owners`.
+    pub(crate) fn new_named_in(owners: &Path, path: &Path) -> Result<Self> {
+        let path = path.to_path_buf();
         let owner = crate::reclaim::Owner::begin_in(
             owners,
             &format!("store-temp-{}", uuid::Uuid::new_v4().simple()),
@@ -259,6 +264,12 @@ impl StoreTemp {
 }
 
 impl StoreTemp {
+    /// Keep the temp under its own name, which is now the published one.
+    pub(crate) fn keep(mut self) {
+        self.published = true;
+        self.discard_record();
+    }
+
     /// Rename the temp onto `dest` without handing the file to the sudo invoker: it keeps
     /// this process's uid, for a file only this user may own, such as root's record of a
     /// stored package's digest.

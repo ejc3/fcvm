@@ -47,6 +47,7 @@
   .callout b{color:#fff}
   table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}
   th,td{border:1px solid var(--line);padding:8px 11px;text-align:left;vertical-align:top}
+  @media(max-width:700px){table{display:block;overflow-x:auto}.panel code{overflow-wrap:anywhere}}
   th{background:var(--panel2);color:#cdd6e0;font-weight:600}
   td code{font-size:12.5px}
   .src{font-family:var(--mono);font-size:12px;color:var(--muted)}
@@ -76,7 +77,7 @@
   .lg-new::before{background:#388bfd}
   .lg-agent::before{background:#d29922}
   footer{border-top:1px solid var(--line);color:var(--muted);font-size:13px;padding:26px 0 60px}
-  @media(max-width:760px){.grid2{grid-template-columns:1fr}.matrix{border-spacing:5px}}
+  @media(max-width:760px){.grid2{grid-template-columns:minmax(0,1fr)}.matrix{border-spacing:5px}}
 </style>
 </head>
 <body>
@@ -94,7 +95,7 @@
 </header>
 
 <div class="wrap" style="margin-top:1.5rem">
-  <div style="border:2px solid #2da44e;border-radius:8px;padding:1rem 1.25rem;background:#f0fff4">
+  <div style="border:2px solid #2da44e;border-radius:8px;padding:1rem 1.25rem;background:var(--panel2);color:var(--ink)">
     <strong>Implementation outcome (2026-06).</strong> The feature shipped with a
     <em>simpler</em> design than this RFC's policy enums. <code>StoragePolicy</code> and
     <code>ContainerStatePolicy</code> were <strong>dropped</strong>: the guest self-detects a

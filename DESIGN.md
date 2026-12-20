@@ -1272,19 +1272,17 @@ frees its name, SIGKILL included, so `exec --name X` always finds at most one VM
 ┌─────────────────────────────────────────────────────────┐
 │ 8. Stream serial console logs                           │
 │    - Open serial console device                         │
-│    - Stream to stdout/file based on --logs flag         │
+│    - Stream to stdout                                   │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
-│ 9. Wait for readiness (if --wait-ready specified)       │
-│    - vsock: Wait for guest connection                   │
-│    - http: Poll HTTP endpoint                           │
-│    - log: Search serial console for pattern             │
-│    - exec: Execute command in guest                     │
+│ 9. Monitor health                                       │
+│    - Poll the guest until it reports healthy            │
+│    - --health-check URL adds an HTTP check              │
 └────────────────┬────────────────────────────────────────┘
                  ▼
 ┌─────────────────────────────────────────────────────────┐
-│ 10. Save snapshot (if --save-snapshot specified)        │
+│ 10. Save the pre-start snapshot (unless --no-snapshot)  │
 │     - create_snapshot(memory + disk)                    │
 └────────────────┬────────────────────────────────────────┘
                  ▼
@@ -2332,6 +2330,18 @@ import or a launch in the guest that needs the disk fails, and says that the ima
 or imported on the machine that owns the store. The cost is that a guest cannot replace the disk
 that its own killed import left there. Only the host can.
 
+For the same reason a host and a guest can give one image disk its name at once, and the table of
+one could end up beside the disk of the other (#2820). So only the machine that owns the store
+names an image disk that is still arriving. An import in a guest waits until its disk is whole and
+gives it the name without a table, and a launch in a guest links its copy and never renames it over
+a disk that is there. The host binds the table to its disk: the table and a link of the disk lie in
+a directory of their own, `<disk>.arrival-<id>`, and `<disk>.arriving` is a relative link to the
+table there. A reader takes the table for the disk's own only while that link of the disk is the
+file under the disk's name; a disk with another disk's table counts as unfinished and is not
+restored. When a guest's disk got the name first, the host's import removes its own table and keeps
+the guest's disk. `src/storage/arrival.rs` and `src/setup/guest_files.rs` hold each interleaving
+of #2820 in a test.
+
 **Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
 of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone
 is whole and gets a table that says every piece is missing, Firecracker asks for a piece at the first
@@ -3252,7 +3262,7 @@ kill $CLONE_PID $SERVE_PID $BASELINE_PID
 
 ### POSIX Compliance (pjdfstest)
 
-The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via `make test-root` or `make container-test-root`.
+The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via `make test-root` or `make container-test-all`.
 
 **Test Counts**:
 - 237 total test files in pjdfstest
