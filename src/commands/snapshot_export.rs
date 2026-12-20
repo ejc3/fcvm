@@ -63,15 +63,16 @@
 //! memory server that starts for another snapshot does not drop the pages the export has read
 //! ahead. When the image's entry has been written, or the export has failed after data was read,
 //! the export gives the file back the way a release pass would: it asks the kernel to drop it
-//! from the page cache unless another reader holds the mark. Every other file is dropped from
-//! the page cache once its entry is written, with nothing to ask: no reader keeps a snapshot's
+//! from the page cache unless another reader holds the mark. Every other file of the directory is
+//! dropped from the page cache behind the export that reads it, and the rest of it once its entry
+//! is written, with nothing to ask: no reader keeps a snapshot's
 //! disk, VM state or sidecar in the page cache (a clone snapshots or reflinks the disk into a
 //! file of its own), and the request drops clean pages only. An external file does have readers,
 //! the running VMs of its image, so its page cache is left as the export found it: the file is
 //! dropped once its entry is written only if none of it was cached before the export read it, and
 //! it is left alone when the kernel cannot be asked, or has no answer for the file because the
-//! exporting user neither owns it nor can write it. One thread does all of this beside the
-//! archive, and the export ends when that thread has.
+//! exporting user neither owns it nor can write it. What is dropped when an entry is written is
+//! dropped by one thread beside the archive, and the export ends when that thread has.
 
 use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Write};
@@ -652,7 +653,12 @@ fn write_archive<W: Write>(
                 // What the writer has read of this file once the append returns, failed or not. An
                 // append that fails in the file's headers has read none of it.
                 let read_before = writer.data_bytes_read();
-                let appended = writer.append_snapshot_file(relative, &file);
+                let mut behind = DropBehind::new(&file, &path);
+                let appended =
+                    writer.append_snapshot_file_with(relative, &file, |offset, bytes| {
+                        behind.read_to(offset + bytes.len() as u64);
+                        Ok(())
+                    });
                 if writer.data_bytes_read() > read_before {
                     give_back(Box::new(ReadFile {
                         file,
@@ -1062,6 +1068,37 @@ fn append_external<W: Write>(
     Ok(record)
 }
 
+/// How much of a file the export reads before it drops that much from the page cache.
+const DROP_EVERY: u64 = 32 << 20;
+
+/// Drops a file from the page cache behind the export that reads it from start to end, so a disk of
+/// many GiB does not take the memory of the VMs that run beside the export until its entry is
+/// written. A page that the kernel holds in one piece with a later one stays, and leaves with the
+/// whole file ([`ReadFile`]).
+struct DropBehind<'a> {
+    file: &'a File,
+    path: &'a Path,
+    dropped: u64,
+}
+
+impl<'a> DropBehind<'a> {
+    fn new(file: &'a File, path: &'a Path) -> Self {
+        Self {
+            file,
+            path,
+            dropped: 0,
+        }
+    }
+
+    /// The export needs nothing before `offset` any more.
+    fn read_to(&mut self, offset: u64) {
+        if offset - self.dropped >= DROP_EVERY {
+            drop_range_from_page_cache(self.file, self.path, self.dropped, offset - self.dropped);
+            self.dropped = offset;
+        }
+    }
+}
+
 /// Ask the kernel to drop a file the export has read, other than the memory image, from the
 /// page cache. The files of a snapshot's directory have no in-use mark to ask: no reader
 /// keeps a snapshot's disk, VM state or sidecar cached (a clone works on its own snapshot
@@ -1071,7 +1108,14 @@ fn append_external<W: Write>(
 /// a page with a write still to reach the disk stays. Left cached, a disk
 /// takes the page cache from the files that follow it.
 fn drop_from_page_cache(file: &File, path: &Path) {
-    if let Err(error) = posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED) {
+    drop_range_from_page_cache(file, path, 0, 0);
+}
+
+/// [`drop_from_page_cache`] of `len` bytes from `offset` on, or of all from there with a `len` of 0.
+fn drop_range_from_page_cache(file: &File, path: &Path, offset: u64, len: u64) {
+    // A file's offsets fit an i64.
+    let (offset, len) = (offset as i64, len as i64);
+    if let Err(error) = posix_fadvise(file, offset, len, PosixFadviseAdvice::POSIX_FADV_DONTNEED) {
         warn!(
             file = %path.display(),
             error = %error,
@@ -2578,6 +2622,70 @@ pub(crate) mod tests {
             resident_pages(&state, 0, STATE_LEN),
             0,
             "the exported VM state is still in the page cache"
+        );
+    }
+
+    /// While a disk is sent, the page cache holds what the readers are ahead of the archive and
+    /// little more, not all that was read.
+    #[tokio::test]
+    async fn a_disk_leaves_the_page_cache_while_it_is_sent() {
+        const DISK_LEN: u64 = 384 * MIB;
+        // Eight readers with three pieces of 4 MiB each, the pieces on their way to the thread that
+        // drops them, what it gathers before it does, and some readahead.
+        const MOST: u64 = 192 * MIB;
+        /// Notes the most of the disk that was cached when a part of the archive arrived.
+        struct Watching {
+            disk: memmap2::Mmap,
+            since: usize,
+            most: Arc<AtomicU64>,
+        }
+        impl Write for Watching {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.since += buf.len();
+                if self.since >= 8 * MIB as usize {
+                    self.since = 0;
+                    let cached = resident_pages(&self.disk, 0, DISK_LEN) * PAGE;
+                    self.most.fetch_max(cached, Ordering::Relaxed);
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let fake = fake_snapshot();
+        let path = fake.dir().join("disk/disk.raw");
+        let data = pattern(8, MIB);
+        let mut disk = File::create(&path).unwrap();
+        for _ in 0..DISK_LEN / MIB {
+            disk.write_all(&data).unwrap();
+        }
+        disk.sync_all().unwrap();
+        drop_from_page_cache(&disk, &path);
+        let disk = File::open(&path).unwrap();
+        // SAFETY: the file is private to this test and is not written again. The mapping is for
+        // mincore only: no page is touched through it, so none is mapped.
+        let disk = unsafe { MmapOptions::new().len(DISK_LEN as usize).map(&disk) }.unwrap();
+        assert_eq!(resident_pages(&disk, 0, DISK_LEN), 0, "control: not cached");
+        let most = Arc::new(AtomicU64::new(0));
+        let out = Watching {
+            disk,
+            since: 0,
+            most: most.clone(),
+        };
+
+        export_snapshot(&fake.host, TAG, out).await.unwrap();
+
+        let most = most.load(Ordering::Relaxed);
+        assert!(
+            most > 0,
+            "control: the disk was read through the page cache"
+        );
+        assert!(
+            most <= MOST,
+            "{} MiB of the disk were in the page cache at once",
+            most / MIB
         );
     }
 
