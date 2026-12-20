@@ -655,7 +655,8 @@ PROBE_SECONDS = 40
 # tile still not running then fails its probe as "the tile is not running".
 SETTLE_SECONDS = 600
 # How much longer than the settle wait the viewer path waits while the coordinator reports that
-# EC2 refused a GPU host launch for the account's G vCPU quota (`fleet_cause`). Staging and prod
+# EC2 refused a launch of a host serving the run's modes for the account's quota (`fleet_cause`:
+# the GPU hosts, or the renders host for Pages). Of the GPU hosts' G vCPU quota: staging and prod
 # share the on-demand quota in us-east-1 (384 vCPU, ejc3/aws#1036), and a terminated g4dn.metal
 # keeps counting against it while it shuts down, so a wake within about 21 minutes of a sleep is
 # refused its host. From the coordinators' logs, 2026-11-22 to 2026-12-15: refusals lasted 8 to
@@ -1383,26 +1384,40 @@ def quota_codes():
     return tuple(re.findall(r'"([A-Za-z]+)"', value[1]))
 
 
-QUOTA_CAUSE = "EC2 refused a GPU host launch for the account's quota"
+# The coordinator component that scales the hosts serving a mode, and the hosts' name
+# (src/fleet/coord/hosts.rs HostClass::component and noun): Pages runs on the renders host, every
+# other mode on the GPU hosts (#2819).
+SCALING = {"pages": ("scale-renders", "renders host")}
+GPU_SCALING = ("scale", "GPU host")
 
 
-def fleet_cause(state, half=None):
-    """The cause for a tile of `half` (None: a whole mode). The GPU hosts' scaling is no
-    cause for an EC2 tile."""
+def scaling(mode):
+    return SCALING.get(mode, GPU_SCALING)
+
+
+def quota_cause(mode=None):
+    return f"EC2 refused a {scaling(mode)[1]} launch for the account's quota"
+
+
+def fleet_cause(state, half=None, mode=None):
+    """The cause for a tile of `half` and `mode` (None: a whole mode, and a GPU mode). The
+    scaling of the hosts that serve `mode` is a cause, and no host scaling is one for an EC2
+    tile."""
     power = ((state.get("fleet") or {}).get("power") or {})
     if power.get("reason") == "budget":
         return "the day's spend ceiling holds the fleet asleep"
     if half == "ec2":
         return None
+    component, noun = scaling(mode)
     for failure in state.get("failures") or []:
         if not isinstance(failure, dict) or failure.get("kind") != "coordinator_degraded" \
-                or failure.get("component") != "scale":
+                or failure.get("component") != component:
             continue
         # Each refusal in the reason starts "<region> <market>: <code>: ..." (hosts.rs).
         codes = {part.split(":", 1)[0].strip() for part in str(failure.get("reason") or "").split(": ")[1:]}
         if codes & set(quota_codes()):
-            return QUOTA_CAUSE
-        return "the coordinator's GPU host scaling is degraded"
+            return quota_cause(mode)
+        return f"the coordinator's {noun} scaling is degraded"
     return None
 
 
@@ -1434,7 +1449,7 @@ def sweep_jobs(state, modes, family, admit, viewer, resolvers):
         if tiles is None:
             p = Probe(mode, None, family)
             p.step, p.error = "coordinator state", ("AssertionError", "the coordinator reports no tiles of this mode")
-            p.cause = fleet_cause(state)
+            p.cause = fleet_cause(state, mode=mode)
             failed.append(p)
             continue
         for half, t in tiles:
@@ -1450,7 +1465,7 @@ def sweep_jobs(state, modes, family, admit, viewer, resolvers):
             if t.get("phase", "running") not in ("running", "borrowed"):
                 p = Probe(mode, t.get("id"), family, tile_attribution(t))
                 p.step, p.error = "coordinator state", ("AssertionError", "the tile is not running")
-                p.cause = fleet_cause(state, t.get("half"))
+                p.cause = fleet_cause(state, t.get("half"), mode)
                 p.seen = tile_not_running(t)
                 failed.append(p)
                 continue
@@ -2359,14 +2374,15 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     started = time.monotonic()
     settle_by = started + settle_seconds
     bound = settle_by + QUOTA_HOLD_SECONDS
-    # When a snapshot first and last said EC2 refused a GPU host for the quota. Each wait
-    # returns the snapshot it holds at its end, so a refusal counts once per snapshot /live sent.
+    # When a snapshot first and last said EC2 refused, for the quota, a host of a class that
+    # serves one of `modes` (the GPU hosts, or for Pages the renders host). Each wait returns the
+    # snapshot it holds at its end, so a refusal counts once per snapshot /live sent.
     refused = {}
     seen = [None]
     def ready(s):
         if s is not seen[0]:
             seen[0] = s
-            if fleet_cause(s) == QUOTA_CAUSE:
+            if any(fleet_cause(s, mode=m) == quota_cause(m) for m in modes):
                 refused.setdefault("first", time.monotonic())
                 refused["last"] = time.monotonic()
         return settled(s, modes, now()[2])
