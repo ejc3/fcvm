@@ -7145,6 +7145,18 @@ fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
 async fn acquire_flock(lock_path: &Path, exclusive: bool) -> Result<std::fs::File> {
     let lock_file = open_lock_file(lock_path)
         .with_context(|| format!("creating snapshot lock: {}", lock_path.display()))?;
+    wait_for_flock(&lock_file, lock_path, exclusive).await?;
+    debug!(lock = %lock_path.display(), exclusive, "acquired per-snapshot lock");
+    Ok(lock_file)
+}
+
+/// Take an flock on `lock_file`, which is open from `lock_path`, waiting for it. The wait ends when
+/// the future is dropped. A blocking `flock` cannot be ended that way, and takes a runtime thread.
+pub(crate) async fn wait_for_flock(
+    lock_file: &std::fs::File,
+    lock_path: &Path,
+    exclusive: bool,
+) -> Result<()> {
     let wait_started = std::time::Instant::now();
     let mut next_info_log = std::time::Duration::from_secs(5);
     let mut noted_wait = false;
@@ -7156,32 +7168,30 @@ async fn acquire_flock(lock_path: &Path, exclusive: bool) -> Result<std::fs::Fil
             lock_file.try_lock_shared().map_err(std::io::Error::from)
         };
         match result {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if !noted_wait {
                     failpoint::note("lock.wait", lock_path.display());
                     noted_wait = true;
                 }
-                debug!(lock = %lock_path.display(), "waiting for per-snapshot lock");
+                debug!(lock = %lock_path.display(), "waiting for a lock");
                 let elapsed = wait_started.elapsed();
                 if elapsed >= next_info_log {
                     info!(
                         lock = %lock_path.display(),
                         exclusive,
                         waited_ms = elapsed.as_millis(),
-                        "still waiting for snapshot generation lock held by another command"
+                        "still waiting for a lock held by another command"
                     );
                     next_info_log = elapsed + std::time::Duration::from_secs(5);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             Err(e) => {
-                return Err(anyhow::anyhow!("acquiring per-snapshot lock: {}", e));
+                return Err(e).with_context(|| format!("locking {}", lock_path.display()));
             }
         }
     }
-    debug!(lock = %lock_path.display(), exclusive, "acquired per-snapshot lock");
-    Ok(lock_file)
 }
 
 /// Acquire a snapshot's stage lock (`<snapshot_dir>.stage-lock`).

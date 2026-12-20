@@ -1409,10 +1409,10 @@ async fn memory_to_hold(snapshots: PathBuf, name: &str) -> Result<ToHold> {
         .await
         .context("loading snapshot configuration")?;
     let runs = arriving_memory_runs(&config, name, "--memory-from")?;
-    let image = config.metadata.image_disk_path.as_deref();
-    let _image = image
-        .map(super::podman::lock_incomplete_image_disk)
-        .transpose()?;
+    let _image = match config.metadata.image_disk_path.as_deref() {
+        Some(image) => super::podman::lock_incomplete_image_disk(image).await?,
+        None => None,
+    };
     Ok((config.generation_id, runs, arriving_disks_of(&config)))
 }
 
@@ -4502,7 +4502,12 @@ async fn cmd_snapshot_run_inner(
         snapshot_config.metadata.image_disk_path.as_deref(),
         snapshot_config.metadata.image_disk_identity.as_deref(),
     ) {
-        image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;
+        image_disk_lock = super::common::unless_cancelled(
+            Some(&cancel),
+            "the lock of the image disk",
+            super::podman::lock_incomplete_image_disk(disk),
+        )
+        .await?;
         crate::utils::verify_image_disk_identity(disk, expected)?;
     }
     // Firecracker reopens each pmem store entry at its recorded path on load, and the

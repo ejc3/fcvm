@@ -3497,7 +3497,7 @@ async fn test_lifecycle_interleave_snapshot_create_waits_behind_an_export_of_the
         .await?;
         wait_for_marker(
             &create_log,
-            "waiting for per-snapshot lock",
+            "waiting for a lock",
             0,
             Duration::from_secs(60),
         )
