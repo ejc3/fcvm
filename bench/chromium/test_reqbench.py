@@ -1409,6 +1409,41 @@ class TeardownNormalLeakVerdict(unittest.TestCase):
         self.assertTrue(out["all_gone"],
                         f"pdeathsig child died with its parent, but all_gone={out['all_gone']}")
 
+    def test_capture_inside_an_except_handler_keeps_the_pidfds_open(self):
+        """RED BEFORE THE FIX: `freeze_and_capture_children` decided "failed"
+        from `sys.exc_info()`, which is non-empty whenever the caller itself runs
+        inside an `except` block (the exec arm calls `teardown_normal` from its
+        request-error handler). A successful capture then closed the pidfds it
+        returned and sent SIGCONT, so the later `close_pidfds` raised EBADF."""
+        p = spawn_pdeathsig_parent_ignoring_sigterm(["sleep", "300"])
+        try:
+            wait_for_child(p.pid)
+            try:
+                raise TimeoutError("state file never appeared")
+            except TimeoutError:
+                kids, fds = reqbench.freeze_and_capture_children(p.pid)
+            try:
+                self.assertTrue(kids)
+                for fd in fds:
+                    os.fstat(fd)
+                reqbench.close_pidfds(fds)
+            finally:
+                os.kill(p.pid, signal.SIGKILL)
+        finally:
+            kill_tree(p)
+
+    def test_teardown_normal_from_an_except_handler_closes_each_pidfd_once(self):
+        p = spawn_pdeathsig_parent_ignoring_sigterm(["sleep", "300"])
+        try:
+            wait_for_child(p.pid)
+            try:
+                raise TimeoutError("state file never appeared")
+            except TimeoutError:
+                out = reqbench.teardown_normal(p, p.pid, 0.4)
+        finally:
+            kill_tree(p)
+        self.assertTrue(out["all_gone"])
+
     def test_on_disk_leftovers_are_reaped_but_still_abort_the_run(self):
         """A clean process tree does not excuse leaked clone state.
 
