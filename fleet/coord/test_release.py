@@ -1653,8 +1653,34 @@ class FleetCauseTests(unittest.TestCase):
         state["fleet"] = {"power": {"state": "asleep", "reason": "budget"}}
         self.assertEqual({l.get("cause") for l in self.lines(state)}, {"the day's spend ceiling holds the fleet asleep"})
 
+    def test_a_pages_run_reads_the_renders_hosts_scaling_and_the_gpu_modes_the_gpu_hosts(self):
+        # #2819: the renders host launches under `scale-renders` (src/fleet/coord/hosts.rs), so
+        # its quota refusal is the cause of Pages not running, and the GPU hosts' is not.
+        renders = {"kind": "coordinator_degraded", "component": "scale-renders",
+                   "reason": "us-east-1 on-demand: VcpuLimitExceeded: You have requested more vCPU capacity"}
+        gpu = dict(renders, component="scale")
+        def causes(modes, failure):
+            state = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "restoring"}],
+                     "renders": {"frame_url": "wss://r.tiles.fcvm.dev/frames", "host": "r-1"},
+                     "failures": [failure]}
+            _, failed = smoke.sweep_jobs(state, modes, "v4", None, "v-1", [])
+            return {p.line()["tile"]: p.line().get("cause") for p in failed}
+        self.assertEqual(causes(("pages",), renders), {"renders": "EC2 refused a renders host launch for the account's quota"})
+        self.assertEqual(causes(("pages",), gpu), {"renders": None})
+        self.assertEqual(causes(("pages",), dict(renders, reason="us-east-1: listing hosts: timed out")),
+                         {"renders": "the coordinator's renders host scaling is degraded"})
+        self.assertEqual(causes(("wall",), gpu)["fcvm:1"], "EC2 refused a GPU host launch for the account's quota")
+        self.assertIsNone(causes(("wall",), renders)["fcvm:1"])
+        mixed = causes(("wall", "pages"), renders)
+        self.assertEqual((mixed["fcvm:1"], mixed["renders"]), (None, "EC2 refused a renders host launch for the account's quota"))
+
     def test_the_quota_codes_are_the_coordinators(self):
         self.assertEqual(smoke.quota_codes(), ("VcpuLimitExceeded", "MaxSpotInstanceCountExceeded"))
+
+    def test_the_scaling_components_are_the_coordinators(self):
+        source = (Path(smoke.__file__).resolve().parent.parent.parent / "src/fleet/coord/hosts.rs").read_text()
+        arms = dict(re.findall(r'HostClass::(\w+) => "(scale[a-z-]*)"', source))
+        self.assertEqual(arms, {"Gpu": smoke.GPU_SCALING[0], "Renders": smoke.scaling("pages")[0]})
 
     def test_the_job_summaries_show_the_cause(self):
         root = Path(smoke.__file__).resolve().parent.parent.parent
@@ -1681,7 +1707,9 @@ class QuotaHoldTests(unittest.TestCase):
     OTHER = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
              "reason": "us-east-1 on-demand: InternalError: try again"}
 
-    def run_main(self, refused_until, running_at, failure=None, silent_after=None):
+    RENDERS_QUOTA = dict(QUOTA, component="scale-renders")
+
+    def run_main(self, refused_until, running_at, failure=None, silent_after=None, mode="wall"):
         """main() over one wall tile: the snapshot carries `failure` (the quota refusal by
         default) until `refused_until` seconds after the start and the tile runs from
         `running_at` (None: never). From `silent_after` seconds /live sends nothing more.
@@ -1692,10 +1720,16 @@ class QuotaHoldTests(unittest.TestCase):
         def state():
             t = clock[0] - start
             running = running_at is not None and t >= running_at
-            s = {"tiles": [{"id": "fcvm:1", "slot": "s-1", "half": "fcvm",
-                            "phase": "running" if running else "waiting_capacity",
-                            "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None}],
-                 "fleet": {"power": {"state": "waking"}}}
+            if mode == "pages":
+                renders = {"frame_url": "wss://r.tiles.fcvm.dev/frames", "frame_url_v4": None, "host": "r-1"}
+                if running:
+                    renders.update(report={"serving": True}, report_at=1)
+                s = {"renders": renders, "fleet": {"power": {"state": "waking"}}}
+            else:
+                s = {"tiles": [{"id": "fcvm:1", "slot": "s-1", "half": "fcvm",
+                                "phase": "running" if running else "waiting_capacity",
+                                "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None}],
+                     "fleet": {"power": {"state": "waking"}}}
             if t < refused_until:
                 s["failures"] = [failure]
             return s
@@ -1726,7 +1760,7 @@ class QuotaHoldTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
                 patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "probe_tile", probe), \
                 patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
-            failed = smoke.main(family="v6", modes=("wall",), relaunch=False, settle_seconds=600)
+            failed = smoke.main(family="v6", modes=(mode,), relaunch=False, settle_seconds=600)
         return failed, clock[0] - start, [json.loads(l) for l in out.getvalue().splitlines()]
 
     def test_tiles_that_run_after_a_quota_hold_longer_than_the_settle_wait_pass(self):
@@ -1757,6 +1791,24 @@ class QuotaHoldTests(unittest.TestCase):
         hold = [l for l in lines if l.get("quotaHold")]
         self.assertEqual(len(hold), 1, lines)
         self.assertLessEqual(hold[0]["refusedSeconds"], 30)
+
+    def test_a_pages_run_waits_out_a_renders_host_quota_hold_and_not_a_gpu_one(self):
+        # #2819: a Pages-only run (fleet-pages-smoke.yml) probes the renders host, which launches
+        # under `scale-renders`. Its refusals hold the wait; the GPU hosts' (`scale`) do not.
+        failed, _, lines = self.run_main(refused_until=1260, running_at=1410, failure=self.RENDERS_QUOTA, mode="pages")
+        self.assertEqual(failed, 0, lines)
+        self.assertEqual(len([l for l in lines if l.get("quotaHold")]), 1, lines)
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None, failure=self.QUOTA, mode="pages")
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 120, lines)
+        self.assertFalse(any(l.get("quotaHold") for l in lines), lines)
+        self.assertNotIn("cause", next(l for l in lines if l.get("tile") == "renders"))
+
+    def test_a_renders_host_quota_hold_does_not_extend_a_gpu_modes_run(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None, failure=self.RENDERS_QUOTA)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 120, lines)
+        self.assertFalse(any(l.get("quotaHold") for l in lines), lines)
 
     def test_another_scale_failure_does_not_extend_the_wait(self):
         failed, took, lines = self.run_main(refused_until=10**6, running_at=900, failure=self.OTHER)

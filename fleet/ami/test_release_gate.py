@@ -134,6 +134,32 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.decide(gate, v4="", v6="", agents=self.agents(instances=["i-0example0other0a"])), 0)
         self.assertEqual(gate.payloads[1]["evidence"]["kind"], "no_agent")
 
+    def test_a_rejected_summary_that_names_a_release_host_vetoes_a_no_agent_rollback(self):
+        # #2817 (Codex on #2816): a family summary that family_summary rejects (here a malformed
+        # mode list) still says which hosts served its probes. A host that served a probe ran its
+        # agent, so an empty agent list next to it is a coordinator that forgot, not a broken image.
+        none = self.agents(instances=[])
+        for bad in ({}, [], None, 7):
+            v4, v6 = self.summary("v4"), self.summary("v6")
+            v4["modes"] = v4["modes"] + [bad]
+            v6["modes"] = v6["modes"] + [bad]
+            with self.subTest(mode=bad):
+                gate = Lambda(self.status())
+                self.assertEqual(self.decide(gate, v4=json.dumps(v4), v6=json.dumps(v6), agents=none), 0)
+                self.assertEqual(gate.payloads, [{"action": "status"}])
+        # One rejected family naming a release host is enough, whatever the other reported.
+        v4 = self.summary("v4")
+        v4["probes"] = "39"
+        gate = Lambda(self.status())
+        self.assertEqual(self.decide(gate, v4=json.dumps(v4), v6="", agents=none), 0)
+        self.assertEqual(gate.payloads, [{"action": "status"}])
+        # A rejected summary that names no release host leaves the no-agent rollback as it was.
+        v4 = self.summary("v4", attribution=[self.attribution(hosts=["i-0example0other0a"])])
+        v4["modes"] = v4["modes"] + [{}]
+        gate = Lambda(self.status(), {"status": "rolled_back", "pointer": {}, "hosts": {}})
+        self.assertEqual(self.decide(gate, v4=json.dumps(v4), v6="not json", agents=none), 0)
+        self.assertEqual(gate.payloads[1]["evidence"]["kind"], "no_agent")
+
     def test_an_agent_on_any_release_host_leaves_the_probes_to_decide(self):
         gate = Lambda(self.status(), {"status": "verified"})
         self.assertEqual(self.decide(gate, agents=self.agents(instances=self.HOSTS[1:])), 0)
@@ -526,6 +552,38 @@ class GateTests(unittest.TestCase):
         value["attribution"][3] = dict(self.attribution(hosts=["i-0example0offhost"], mode="windows"), tile="win:3 <b>\n")
         self.assertEqual(release_gate.unattributed(value, placement),
                          "has a probe served by a host not on the release's images (windows)")
+
+    def test_a_tile_replaced_between_the_families_is_reported_as_a_moved_placement(self):
+        # #2827, run 50596002806 (generation 38): every probe passed and each named an instance of
+        # the placement read before the probes, but a coordinator deploy's smoke relaunched wall
+        # ec2:1 between the IPv6 and the IPv4 viewer. The IPv6 viewer's probe of it then named an
+        # instance the after-status no longer listed, and the run said only "v6 has a probe served
+        # by a host or tile instance not on the release's images", which reads as a probe off the
+        # release's images rather than a placement that moved.
+        tiles = [f"i-0example0tile{n:03d}" for n in range(8)]
+        def family(name, ec2_1):
+            entries = [dict(self.attribution(), tile=f"fcvm:{n}") for n in range(1, 7)]
+            entries += [dict(self.attribution(hosts=[], instances=[ec2_1 if n == 1 else tiles[n - 1]]), tile=f"ec2:{n}")
+                        for n in range(1, 9)]
+            entries += [self.attribution(mode=mode) for mode in release_gate.MODES if mode != "wall"]
+            return json.dumps(self.summary(name, attribution=entries))
+        before = self.status(placement={"release_tiles": tiles})
+        after = self.status(placement={"release_tiles": ["i-0example0tile100"] + tiles[1:], "digest": "e" * 64})
+        gate = Lambda(after)
+        with redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(self.decide(gate, before=before, v6=family("v6", tiles[0]),
+                                         v4=family("v4", "i-0example0tile100"), agents=self.agents()), 0)
+        self.assertEqual(gate.payloads, [{"action": "status"}])
+        self.assertIn("release_gate: no verdict: the release or its placement changed during the probes "
+                      "(v6 has a probe served by a tile instance not on the release's images (wall ec2:1))",
+                      said.getvalue())
+        # A probe off the release on a placement that held still is still reported as such.
+        gate = Lambda(before)
+        with redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(self.decide(gate, before=before, v6=family("v6", "i-0example0tile100"),
+                                         v4=family("v4", tiles[0]), agents=self.agents()), 0)
+        self.assertIn("release_gate: no verdict: v6 has a probe served by a tile instance not on the release's images "
+                      "(wall ec2:1)", said.getvalue())
 
     def test_a_summary_must_cover_every_image_mode_and_name_only_known_ones(self):
         base = self.summary("v4")

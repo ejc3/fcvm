@@ -966,6 +966,11 @@ impl FileRuns {
         Ok(Self { meta, runs })
     }
 
+    /// A digest of the file's length and of where its data is.
+    pub fn digest(&self) -> String {
+        EntryDigest::new(self.meta.len(), &self.runs).finish(&[])
+    }
+
     /// Leave out the all-zero pages of a guest's memory image, as its holes are. Firecracker writes a
     /// hole of less than 64 KiB between two runs of data as zeros, which makes the save faster and the
     /// file larger. A guest whose memory comes from the archive reads a page that is not in it as
@@ -1216,7 +1221,18 @@ impl<W: Write> ArchiveWriter<W> {
     /// reading only its data runs. Fails once an external file has been appended. Finding
     /// the runs moves the offset of `file`; the data is read at explicit offsets.
     pub fn append_snapshot_file(&mut self, relative: &Path, file: &File) -> Result<EntryRecord> {
-        self.append_snapshot_entry(relative, file, None)
+        self.append_snapshot_entry(relative, file, None, None)
+    }
+
+    /// [`ArchiveWriter::append_snapshot_file`], showing `piece` the file's data as
+    /// [`ArchiveWriter::append_external_with`] does.
+    pub fn append_snapshot_file_with(
+        &mut self,
+        relative: &Path,
+        file: &File,
+        mut piece: impl FnMut(u64, &[u8]) -> Result<()> + Send,
+    ) -> Result<EntryRecord> {
+        self.append_snapshot_entry(relative, file, None, Some(&mut piece))
     }
 
     /// [`ArchiveWriter::append_snapshot_file`] with only the `runs` of the file, which are all of
@@ -1227,7 +1243,7 @@ impl<W: Write> ArchiveWriter<W> {
         file: &File,
         runs: FileRuns,
     ) -> Result<EntryRecord> {
-        self.append_snapshot_entry(relative, file, Some(runs))
+        self.append_snapshot_entry(relative, file, Some(runs), None)
     }
 
     fn append_snapshot_entry(
@@ -1235,6 +1251,7 @@ impl<W: Write> ArchiveWriter<W> {
         relative: &Path,
         file: &File,
         runs: Option<FileRuns>,
+        piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         self.guard(|writer| {
             writer.room_for_a_file()?;
@@ -1250,7 +1267,7 @@ impl<W: Write> ArchiveWriter<W> {
                 parse_entry_name(&name)? == EntryName::Snapshot(relative.to_path_buf()),
                 "the snapshot file name {relative:?} is not a plain relative path"
             );
-            writer.append_sparse(name, file, runs, None)
+            writer.append_sparse(name, file, runs, piece)
         })
     }
 
@@ -1283,17 +1300,52 @@ impl<W: Write> ArchiveWriter<W> {
         piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         self.guard(|writer| {
-            writer.room_for_a_file()?;
-            ensure!(
-                writer.externals_written < writer.externals_expected,
-                "the manifest lists {} external files and one more was appended",
-                writer.externals_expected
-            );
-            let name = format!("{EXTERNAL_PREFIX}{}", writer.externals_written);
+            let name = writer.next_external()?;
             let record = writer.append_sparse(name, file, runs, piece)?;
             writer.externals_written += 1;
             Ok(record)
         })
+    }
+
+    /// Append the next external file without its data: its headers and its map, then what follows
+    /// the data. `record` is what the trailer says of it, from an archive that has the data, and the
+    /// file has the same `runs`. A reader accepts the archive only once somebody has put the data
+    /// back.
+    pub fn append_external_left_out(
+        &mut self,
+        file: &File,
+        runs: FileRuns,
+        record: &EntryRecord,
+    ) -> Result<()> {
+        self.guard(|writer| {
+            let name = writer.next_external()?;
+            let FileRuns { meta, runs } = runs;
+            let (len, data_len) = (meta.len(), runs.iter().map(|run| run.len).sum::<u64>());
+            ensure!(
+                (&record.name, record.len, record.data_len) == (&name, len, data_len),
+                "{} of {} bytes with {} of data is not {name} of {len} bytes with {data_len} of data",
+                record.name,
+                record.len,
+                record.data_len
+            );
+            let stored = writer.start_sparse(&name, &meta, &runs)?;
+            writer.put(&ZERO_BLOCK[..padding(stored)])?;
+            ensure_unchanged(&name, file, &meta)?;
+            writer.entries.push(record.clone());
+            writer.externals_written += 1;
+            Ok(())
+        })
+    }
+
+    /// The name of the next external file, if the manifest lists one more.
+    fn next_external(&self) -> Result<String> {
+        self.room_for_a_file()?;
+        ensure!(
+            self.externals_written < self.externals_expected,
+            "the manifest lists {} external files and one more was appended",
+            self.externals_expected
+        );
+        Ok(format!("{EXTERNAL_PREFIX}{}", self.externals_written))
     }
 
     /// The bytes of file data read so far, over every file appended, whether or not the
@@ -1401,15 +1453,39 @@ impl<W: Write> ArchiveWriter<W> {
         runs: Option<FileRuns>,
         piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
-        ensure!(
-            !self.names.contains(&name),
-            "the archive already has an entry named {name}"
-        );
         let runs = match runs {
             Some(runs) => runs,
             None => FileRuns::of(file).with_context(|| format!("archiving {name}"))?,
         };
         let FileRuns { meta, runs } = runs;
+        let len = meta.len();
+        let data_len: u64 = runs.iter().map(|run| run.len).sum();
+        let stored = self.start_sparse(&name, &meta, &runs)?;
+
+        let read = AtomicU64::new(0);
+        let pieces = self.copy_runs(&name, file, &runs, &read, piece);
+        self.data_read += read.into_inner();
+        let pieces = pieces?;
+        self.put(&ZERO_BLOCK[..padding(stored)])?;
+        ensure_unchanged(&name, file, &meta)?;
+
+        let record = EntryRecord {
+            name,
+            len,
+            data_len,
+            sha256: EntryDigest::new(len, &runs).finish(&pieces),
+        };
+        self.entries.push(record.clone());
+        Ok(record)
+    }
+
+    /// Write what comes before the data of the sparse entry `name`: its headers and its map. Gives
+    /// how many bytes the entry stores.
+    fn start_sparse(&mut self, name: &str, meta: &std::fs::Metadata, runs: &[Run]) -> Result<u64> {
+        ensure!(
+            !self.names.contains(name),
+            "the archive already has an entry named {name}"
+        );
         let len = meta.len();
         let data_len: u64 = runs.iter().map(|run| run.len).sum();
         // A file that ends in a hole gets a run of length 0 at its length.
@@ -1419,7 +1495,7 @@ impl<W: Write> ArchiveWriter<W> {
         let map_len = {
             let digits = |value: u64| value.to_string().len() as u64 + 1;
             let mut map_len = digits(count as u64);
-            for run in &runs {
+            for run in runs {
                 map_len += digits(run.offset) + digits(run.len);
             }
             if ends_in_hole {
@@ -1432,7 +1508,7 @@ impl<W: Write> ArchiveWriter<W> {
         let mut records = Vec::new();
         push_pax_record(&mut records, PAX_SPARSE_MAJOR, "1");
         push_pax_record(&mut records, PAX_SPARSE_MINOR, "0");
-        push_pax_record(&mut records, PAX_SPARSE_NAME, &name);
+        push_pax_record(&mut records, PAX_SPARSE_NAME, name);
         push_pax_record(&mut records, PAX_SPARSE_REALSIZE, &len.to_string());
         let ordinal = self.names.len();
         let mtime = u64::try_from(meta.mtime()).unwrap_or(0);
@@ -1442,7 +1518,7 @@ impl<W: Write> ArchiveWriter<W> {
             stored,
             mtime,
         )?;
-        self.names.insert(name.clone());
+        self.names.insert(name.to_string());
 
         // The map, written a piece at a time: a file can have millions of runs. The header
         // already says how long it is, so the bytes written are counted against that.
@@ -1450,7 +1526,7 @@ impl<W: Write> ArchiveWriter<W> {
         let mut map = Vec::new();
         let mut map_written = 0u64;
         map.extend_from_slice(format!("{count}\n").as_bytes());
-        for run in &runs {
+        for run in runs {
             map.extend_from_slice(format!("{}\n{}\n", run.offset, run.len).as_bytes());
             if map.len() >= MAP_FLUSH {
                 self.put(&map)?;
@@ -1469,39 +1545,7 @@ impl<W: Write> ArchiveWriter<W> {
              {map_len}"
         );
         self.put(&ZERO_BLOCK[..padding(map_len)])?;
-
-        let read = AtomicU64::new(0);
-        let pieces = self.copy_runs(&name, file, &runs, &read, piece);
-        self.data_read += read.into_inner();
-        let pieces = pieces?;
-        self.put(&ZERO_BLOCK[..padding(stored)])?;
-
-        // The length was read once, the runs found after it and the data copied after that.
-        // A file that changed in between is archived as a mix of two states.
-        let after = file
-            .metadata()
-            .with_context(|| format!("stat-ing the file for {name} after copying it"))?;
-        ensure!(
-            after.len() == len
-                && after.mtime() == meta.mtime()
-                && after.mtime_nsec() == meta.mtime_nsec(),
-            "{name} changed while it was archived: it was {len} bytes, modified at {}.{:09}, \
-             and is now {} bytes, modified at {}.{:09}",
-            meta.mtime(),
-            meta.mtime_nsec(),
-            after.len(),
-            after.mtime(),
-            after.mtime_nsec()
-        );
-
-        let record = EntryRecord {
-            name,
-            len,
-            data_len,
-            sha256: EntryDigest::new(len, &runs).finish(&pieces),
-        };
-        self.entries.push(record.clone());
-        Ok(record)
+        Ok(stored)
     }
 
     /// Write the data of `runs` of `file`, and give the digests of its pieces. `read` counts
@@ -1585,6 +1629,29 @@ impl<W: Write> ArchiveWriter<W> {
             Ok(digests)
         })
     }
+}
+
+/// Refuse the entry `name` if `file` is no longer as `meta` has it. The length was read once, the
+/// runs found after it and the data copied after that, so a file that changed in between is
+/// archived as a mix of two states.
+fn ensure_unchanged(name: &str, file: &File, meta: &std::fs::Metadata) -> Result<()> {
+    let after = file
+        .metadata()
+        .with_context(|| format!("stat-ing the file for {name} after copying it"))?;
+    ensure!(
+        after.len() == meta.len()
+            && after.mtime() == meta.mtime()
+            && after.mtime_nsec() == meta.mtime_nsec(),
+        "{name} changed while it was archived: it was {} bytes, modified at {}.{:09}, \
+         and is now {} bytes, modified at {}.{:09}",
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        after.len(),
+        after.mtime(),
+        after.mtime_nsec()
+    );
+    Ok(())
 }
 
 /// The headers of one entry, as the reader found them.
@@ -3380,6 +3447,18 @@ mod tests {
         let mut later = manifest(0);
         later.archive_version = ARCHIVE_VERSION + 1;
         assert!(ArchiveWriter::new(Vec::new(), &later).is_err());
+    }
+
+    /// The bakery of the www previews computes this digest too, from the SHA-256s that it names its
+    /// parts of an archive by, and its test has the same value.
+    #[test]
+    fn the_digest_of_an_entry_is_what_its_other_reader_computes() {
+        let runs = [(0, 512), (8192, 4096)].map(|(offset, len)| Run { offset, len });
+        let piece: PieceDigest = Sha256::digest([b'a'; 4608]).into();
+        assert_eq!(
+            EntryDigest::new(12288, &runs).finish(&[piece]),
+            "8938b4200ca2098fed3859d9039922cbca384d2b84be85ac72fa9b7723df9ce6"
+        );
     }
 
     #[test]
