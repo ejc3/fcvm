@@ -575,7 +575,8 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     let other = fcvm(&[&install(&later)[..], &[&changed]].concat()).await;
     let other = format!("{:#}", other.unwrap_err());
     assert!(other.contains("was made on a snapshot whose"), "{other}");
-    fcvm(&[&install(&snapshot)[..], &[&changed]].concat()).await?;
+    // The base keeps its disks: the import after this one takes them.
+    fcvm(&[&install(&snapshot)[..], &[&changed, "--link"]].concat()).await?;
     let refused = |args: Vec<String>| async move {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         format!("{:#}", fcvm(&args).await.unwrap_err())

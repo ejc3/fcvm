@@ -115,8 +115,12 @@ impl CloneSetupResources {
     /// Stop and join every in-process owner before removing host/network/disk
     /// state.  Returning from this method is the barrier that makes it safe for
     /// the caller to propagate the setup error.
-    async fn cleanup_failed(&mut self, state_manager: &StateManager) -> Result<()> {
+    async fn cleanup_failed(
+        &mut self,
+        state_manager: &StateManager,
+    ) -> std::result::Result<(), CleanupFailure> {
         let mut errors = Vec::new();
+        let mut server = None;
         self.tty_cancel.cancel();
         self.implicit_uffd_cancel.cancel();
 
@@ -172,9 +176,7 @@ impl CloneSetupResources {
         if let Some(handle) = self.implicit_uffd_handle.take() {
             match handle.await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!(
-                    "implicit UFFD server failed during clone setup: {error:#}"
-                )),
+                Ok(Err(error)) => server = Some(format!("{error:#}")),
                 Err(error) => errors.push(format!(
                     "joining implicit UFFD server during failed clone setup: {error:#}"
                 )),
@@ -233,13 +235,63 @@ impl CloneSetupResources {
                 "reclaiming the clone's resources after failed setup: {error:#}"
             ));
         }
-        if errors.is_empty() {
+        if errors.is_empty() && server.is_none() {
             info!(vm_id = %self.vm_id, "clone setup cleanup complete");
-            Ok(())
-        } else {
-            bail!("{}", errors.join("; "))
+            return Ok(());
+        }
+        Err(CleanupFailure {
+            server,
+            steps: errors,
+        })
+    }
+}
+
+/// What `cleanup_failed` found. `server` is the implicit memory server's own failure, which is
+/// usually the reason the setup failed; `steps` are teardown steps that failed.
+#[derive(Debug)]
+struct CleanupFailure {
+    server: Option<String>,
+    steps: Vec<String>,
+}
+
+impl std::fmt::Display for CleanupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if let Some(server) = &self.server {
+            parts.push(format!(
+                "implicit UFFD server failed during clone setup: {server}"
+            ));
+        }
+        parts.extend(self.steps.iter().cloned());
+        write!(f, "{}", parts.join("; "))
+    }
+}
+
+impl std::error::Error for CleanupFailure {}
+
+/// The error a failed clone setup returns: the original `error`, the memory server's failure
+/// when `error` does not already carry it, and "cleanup also failed" only for teardown steps
+/// that failed.
+fn setup_failure_error(
+    error: anyhow::Error,
+    cleanup: std::result::Result<(), CleanupFailure>,
+) -> anyhow::Error {
+    let Err(cleanup) = cleanup else {
+        return error;
+    };
+    let mut error = error;
+    if let Some(server) = &cleanup.server {
+        if !format!("{error:#}").contains(server.as_str()) {
+            error = error.context(format!("the implicit UFFD server failed: {server}"));
         }
     }
+    if !cleanup.steps.is_empty() {
+        error = error.context(format!(
+            "clone setup cleanup also failed: {}",
+            cleanup.steps.join("; ")
+        ));
+    }
+    error
 }
 
 /// Main dispatcher for snapshot commands
@@ -261,9 +313,18 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
             overlay: Some(overlay),
             on: Some(on),
             tag: Some(tag),
+            link,
             throwaway,
             ..
-        }) => super::snapshot_overlay::import(&overlay, &on, &tag, throwaway).await,
+        }) => {
+            use super::snapshot_overlay::{import, Install};
+            let how = match (link, throwaway) {
+                (_, true) => Install::Throwaway,
+                (true, false) => Install::Linked,
+                (false, false) => Install::Durable,
+            };
+            import(&overlay, &on, &tag, how).await
+        }
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
@@ -4644,12 +4705,8 @@ async fn cmd_snapshot_run_inner(
             match $result {
                 Ok(value) => value,
                 Err(error) => {
-                    let error = match setup.cleanup_failed(&state_manager).await {
-                        Ok(()) => error,
-                        Err(cleanup_error) => error.context(format!(
-                            "clone setup cleanup also failed: {cleanup_error:#}"
-                        )),
-                    };
+                    let error =
+                        setup_failure_error(error, setup.cleanup_failed(&state_manager).await);
                     // The pool slot of a prefill the restore took goes back; an early
                     // prefill it never waited for gives its own back when it is dropped.
                     if let Some(gate) = prefilled_restore.take() {
@@ -12833,6 +12890,57 @@ mod tests {
     #[tokio::test]
     async fn clone_exec_invocation_waits_for_exact_restore_ack() {
         assert_restore_consumer_waits_for_ack("clone --exec invocation").await;
+    }
+}
+
+#[cfg(test)]
+mod setup_failure_error_tests {
+    use super::{setup_failure_error, CleanupFailure};
+
+    const REASON: &str =
+        "the VM's memory did not arrive: the VM has waited 60 s for the page at 25624576";
+
+    /// #2783: the memory server's failure is the cause of a failed load, not a failed cleanup,
+    /// and the load's error chain already carries it.
+    #[test]
+    fn a_memory_servers_failure_is_not_reported_as_a_cleanup_failure_or_twice() {
+        let load = anyhow::anyhow!("loading snapshot: connection closed")
+            .context(format!("the memory server killed this clone: {REASON}"));
+        let cleanup = Err(CleanupFailure {
+            server: Some(REASON.to_string()),
+            steps: vec![],
+        });
+        let message = format!("{:#}", setup_failure_error(load, cleanup));
+        assert!(!message.contains("cleanup also failed"), "{message}");
+        assert_eq!(message.matches(REASON).count(), 1, "{message}");
+    }
+
+    /// A failed teardown step is still reported, apart from the cause.
+    #[test]
+    fn a_failed_teardown_step_is_still_reported_as_a_cleanup_failure() {
+        let load = anyhow::anyhow!("loading snapshot failed");
+        let cleanup = Err(CleanupFailure {
+            server: None,
+            steps: vec!["removing the VM's directories after failed clone setup: busy".into()],
+        });
+        let message = format!("{:#}", setup_failure_error(load, cleanup));
+        assert!(
+            message.contains("cleanup also failed: removing the VM's directories"),
+            "{message}"
+        );
+    }
+
+    /// A server failure the error does not carry is added once, as a cause.
+    #[test]
+    fn a_server_failure_the_error_lacks_is_added_once() {
+        let load = anyhow::anyhow!("loading snapshot failed");
+        let cleanup = Err(CleanupFailure {
+            server: Some(REASON.to_string()),
+            steps: vec![],
+        });
+        let message = format!("{:#}", setup_failure_error(load, cleanup));
+        assert_eq!(message.matches(REASON).count(), 1, "{message}");
+        assert!(!message.contains("cleanup also failed"), "{message}");
     }
 }
 

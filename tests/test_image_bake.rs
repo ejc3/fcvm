@@ -350,6 +350,33 @@ fn serve(body: &'static str) -> Result<u16> {
     Ok(port)
 }
 
+/// What the trailer of `archive` calls the digest of the image disk, and where the disk's data is.
+fn image_disk_in(archive: &[u8]) -> Result<(String, std::ops::Range<usize>)> {
+    let mut end = None;
+    let mut trailer = String::new();
+    for entry in tar::Archive::new(archive).entries()? {
+        let mut entry = entry?;
+        let named = entry.pax_extensions()?.into_iter().flatten().any(|record| {
+            record.is_ok_and(|r| {
+                r.key_bytes() == b"GNU.sparse.name" && r.value_bytes() == b"external/0"
+            })
+        });
+        if named {
+            end = Some((entry.raw_file_position() + entry.size()) as usize);
+        } else if entry.path_bytes() == &b"trailer.json"[..] {
+            entry.read_to_string(&mut trailer)?;
+        }
+    }
+    let end = end.context("the archive has no image disk")?;
+    let trailer: serde_json::Value = serde_json::from_str(&trailer)?;
+    let entries = trailer["entries"].as_array().context("no trailer")?;
+    let disk = entries.iter().find(|entry| entry["name"] == "external/0");
+    let disk = disk.context("the trailer has no image disk")?;
+    let data = disk["data_len"].as_u64().context("no data_len")? as usize;
+    let digest = disk["sha256"].as_str().context("no sha256")?;
+    Ok((digest.to_string(), end - data..end))
+}
+
 /// A server for `import_from_socket`: the bytes of `archive` from the offset that a request
 /// names, one request a connection.
 fn serve_archive(archive: &Path, socket: &Path) -> Result<()> {
@@ -516,13 +543,28 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     assert_eq!(host.run("exec", &small).await?.trim(), "restored");
     vm.stop().await;
 
-    // The same snapshot over a pipe and from a server of the archive.
-    let piped = std::fs::File::create(at("piped"))?;
-    let mut export = host.command("export_to_stdout", &small)?;
-    export.stdout(piped).stderr(Stdio::piped());
-    let out = export.spawn()?.wait_with_output().await?;
-    let said = String::from_utf8_lossy(&out.stderr);
-    anyhow::ensure!(out.status.success(), "export_to_stdout: {said}");
+    // The same snapshot over a pipe and from a server of the archive. The second export leaves out
+    // the image disk, which the first has read, and the test puts it back. fcvm goes by a file's
+    // change time only when that is two seconds old, and the import wrote this disk just now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let export = async |step: &str, words: Words<'_>, name: &str| -> Result<()> {
+        let mut export = host.command(step, words)?;
+        export.stdout(std::fs::File::create(at(name))?);
+        let out = export.stderr(Stdio::piped()).spawn()?;
+        let out = out.wait_with_output().await?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        anyhow::ensure!(out.status.success(), "{step}: {said}");
+        Ok(())
+    };
+    export("export_to_stdout", &small, "whole").await?;
+    let whole = std::fs::read(at("whole"))?;
+    let (digest, data) = image_disk_in(&whole)?;
+    let without = [("TAG", "small"), ("DIGEST", &*digest)];
+    export("export_without_image_disk", &without, "short").await?;
+    let short = std::fs::read(at("short"))?;
+    assert_eq!(short.len(), whole.len() - data.len());
+    let (before, after) = short.split_at(data.start);
+    std::fs::write(at("piped"), [before, &whole[data], after].concat())?;
     host.run("delete", &small).await?;
     assert_eq!(
         host.json("list_snapshots").await?,

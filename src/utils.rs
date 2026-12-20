@@ -3570,7 +3570,7 @@ const FINGERPRINT_BLOCKS: u64 = 64;
 /// cache lookup, so a different image with the same length and mtime is hashed again
 /// unless it differs only outside the sampled bytes. An ext4 image's first 1 MiB holds
 /// its superblock, with the UUID and times a new filesystem gets.
-fn sampled_fingerprint(file: &std::fs::File, len: u64) -> std::io::Result<String> {
+pub(crate) fn sampled_fingerprint(file: &std::fs::File, len: u64) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::FileExt;
     let mut ranges = vec![

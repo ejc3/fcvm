@@ -2301,10 +2301,14 @@ fn arriving_disk_needs_a_vmm_that_waits(
     image_disk: Option<&Path>,
     waits: bool,
 ) -> Result<()> {
+    let arriving = crate::storage::arrival::incomplete_disks(disk, image_disk)?;
+    for disk in &arriving {
+        // A table that is not the disk's says nothing about which of its pieces are there.
+        crate::storage::arrival::ensure_own_table(disk, "restore it")?;
+    }
     if waits {
         return Ok(());
     }
-    let arriving = crate::storage::arrival::incomplete_disks(disk, image_disk)?;
     if let Some(disk) = arriving.first() {
         bail!(
             "the disk {} is still arriving, and only a Firecracker whose --version says \
