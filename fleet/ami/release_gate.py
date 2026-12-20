@@ -193,7 +193,15 @@ def unattributed(summary, placement):
         if not named[0] and not named[1]:
             return "has a probe /live named no host or tile instance for"
         if not set(named[0]) <= hosts or not set(named[1]) <= tiles:
-            return "has a probe served by a host or tile instance not on the release's images"
+            # Which probe, in words the public run log may carry (#2827): its mode and tile, never a digest.
+            # A mode the gate knows, and a tile only as a coordinator id `<kind>:<number>` of the kinds
+            # fleet/core/src/view.rs names (an aggregate's id names its host, so it is never printed).
+            mode, tile = entry.get("mode"), entry.get("tile")
+            where = " ".join(w for w in (mode if mode in (*MODES, "aggregate", *ALSO_PROBED) else None,
+                                         tile if isinstance(tile, str) and re.fullmatch(r"(?:fcvm|ec2|lambda|phone|win|mc):[0-9]{1,4}( take-over)?", tile) else None)
+                             if w)
+            kind = "host" if not set(named[0]) <= hosts else "tile instance"
+            return f"has a probe served by a {kind} not on the release's images" + (f" ({where})" if where else "")
         mode, verdict, ok = entry.get("mode"), entry.get("verdict"), entry.get("ok")
         if mode not in (*MODES, "aggregate", *ALSO_PROBED):
             return "has a probe for an unknown mode"
