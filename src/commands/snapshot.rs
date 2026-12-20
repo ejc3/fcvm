@@ -261,9 +261,18 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
             overlay: Some(overlay),
             on: Some(on),
             tag: Some(tag),
+            link,
             throwaway,
             ..
-        }) => super::snapshot_overlay::import(&overlay, &on, &tag, throwaway).await,
+        }) => {
+            use super::snapshot_overlay::{import, Install};
+            let how = match (link, throwaway) {
+                (_, true) => Install::Throwaway,
+                (true, false) => Install::Linked,
+                (false, false) => Install::Durable,
+            };
+            import(&overlay, &on, &tag, how).await
+        }
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
