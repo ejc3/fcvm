@@ -2419,7 +2419,8 @@ memory whatever the list says.
   quarter of the VM's memory.
 - *Without it.* A snapshot without a list, a list that is damaged or of another snapshot, or a
   Firecracker whose version does not say `prefault-list`: the VM starts and takes its pages one by one.
-  fcvm logs why a list is not used, and for a list that is, what Firecracker says it did with it.
+  fcvm logs why a list that is there is not used, and for one that is used, what Firecracker says it
+  did with it.
 - *Time.* The load has its usual 30 s and as long as a quarter of the VM's memory takes at 50 MiB/s.
   SIGTERM ends it at once.
 

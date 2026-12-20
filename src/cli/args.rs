@@ -2717,7 +2717,7 @@ pub struct SnapshotRunArgs {
     #[arg(
         long,
         requires = "memory_base",
-        conflicts_with_all = ["memory_from", "no_swap"]
+        conflicts_with_all = ["memory_from", "no_swap", "record_disk_reads"]
     )]
     pub prefault_map: bool,
 
@@ -3673,8 +3673,9 @@ mod tests {
         assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
-    /// The list of pages is for held memory. clap waives `requires` for an option that conflicts with
-    /// the required one, so --no-swap or --memory-from would let --prefault-map pass and do nothing.
+    /// The list of pages is for held memory. clap waives `requires` when an option given conflicts with
+    /// the required one, so each option that conflicts with --memory-base would let --prefault-map pass
+    /// and do nothing.
     #[test]
     fn prefault_map_takes_held_memory() {
         let run = [
@@ -3687,7 +3688,12 @@ mod tests {
         ];
         let with = |more: &[&'static str]| Cli::try_parse_from(run.iter().chain(more));
         assert!(with(&["--memory-base", "/proc/1/fd/3"]).is_ok());
-        for refused in [&[][..], &["--no-swap"], &["--memory-from", "/s.sock"]] {
+        for refused in [
+            &[][..],
+            &["--no-swap"],
+            &["--memory-from", "/s.sock"],
+            &["--record-disk-reads", "/reads"],
+        ] {
             assert!(with(refused).is_err(), "{refused:?}");
         }
     }
