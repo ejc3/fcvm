@@ -58,7 +58,8 @@ pub struct Used {
 ///
 /// The memory maps the image privately, and the VM may run meanwhile. A page that is still the
 /// image's was only read. The VM wrote each page that it has a copy of, also one that it wrote with
-/// the bytes that were there.
+/// the bytes that were there. A page of zeros that the held memory does not have counts as written
+/// from its first read: the VM gets one of its own (`crate::uffd::base`).
 pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
     let mut entries: Vec<Entry> = Vec::new();
     for Pages { at, len, own } in memory.pages()? {
@@ -113,6 +114,11 @@ fn bytes_of(id: &BaseId, entries: &[Entry]) -> Vec<u8> {
     bytes
 }
 
+/// A list that names no page.
+pub fn empty() -> Vec<u8> {
+    bytes_of(&[0; 32], &[])
+}
+
 /// The list in the directory `dir` of a snapshot with `memory` bytes of memory, if it has one. An error
 /// when it is of another snapshot, was cut short, or has more entries than the memory has pages. The
 /// caller holds the snapshot's lock.
@@ -141,6 +147,42 @@ pub fn find(dir: &Path, memory: u64) -> Result<Option<PathBuf>> {
         "it has {count} entries for {memory} bytes of memory"
     );
     Ok(Some(path))
+}
+
+/// The pages on the list `path`, which [`find`] returned, as (offset, length) in the order of the
+/// image: those that were written and those that were only read.
+pub fn pages(path: &Path) -> Result<Vec<(u64, u64)>> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let (numbers, _) = bytes
+        .get(HEADER..)
+        .context("a list without a header")?
+        .as_chunks::<8>();
+    let mut pages: Vec<(u64, u64)> = Vec::new();
+    for entry in numbers.as_chunks::<2>().0 {
+        let (at, len) = (
+            u64::from_le_bytes(entry[0]) & !READ,
+            u64::from_le_bytes(entry[1]),
+        );
+        let end = pages.last().map_or(0, |(at, len)| at + len);
+        ensure!(
+            at >= end && at % PAGE == 0 && len % PAGE == 0 && at.checked_add(len).is_some(),
+            "{} has {len} bytes at {at} after {end}",
+            path.display()
+        );
+        pages.push((at, len));
+    }
+    Ok(pages)
+}
+
+/// A list of `pages`, (offset, length), that were written.
+#[cfg(test)]
+pub(crate) fn list_of(pages: &[(u64, u64)]) -> Vec<u8> {
+    let entry = |(at, len): &(u64, u64)| Entry {
+        at: *at,
+        len: *len,
+        written: true,
+    };
+    bytes_of(&[0; 32], &pages.iter().map(entry).collect::<Vec<_>>())
 }
 
 #[cfg(test)]

@@ -2102,7 +2102,13 @@ pub(crate) struct FirecrackerVersion {
 /// (`crate::storage::prefault_list`).
 #[derive(Debug, Clone)]
 pub struct Prefault {
+    /// The pipe through which the server of the held memory gives the list
+    /// (`crate::uffd::MemoryBase::list_pipe`).
     pub list: PathBuf,
+    /// Whether it names pages, of an earlier VM. An empty one only ends the wait.
+    pub listed: bool,
+    /// Whether the VM needs a Firecracker that waits for it: the memory gets an overlay's pages first.
+    pub wait: bool,
     /// Whether KVM maps all of them then, also those that were only read.
     pub map: bool,
     /// How long that may take, on top of a load's usual time.
@@ -2112,15 +2118,28 @@ pub struct Prefault {
 }
 
 /// What a load is given as `prefault_list_path` and `prefault_list_map`. A Firecracker that does not
-/// take them runs the VM without: its guest then waits for the pages one by one.
+/// take them runs the VM without: its guest then waits for the pages one by one. A VM of an overlay
+/// it cannot run: it would touch pages before the overlay's are there.
 fn prefault_to_send(
     prefault: Option<&Prefault>,
     vmm: FirecrackerVersion,
-) -> (Option<String>, Option<bool>) {
-    let Some(Prefault { list, map, .. }) = prefault else {
-        return (None, None);
+) -> Result<(Option<String>, Option<bool>)> {
+    let Some(Prefault {
+        list,
+        listed,
+        map,
+        wait,
+        ..
+    }) = prefault
+    else {
+        return Ok((None, None));
     };
-    if !vmm.prefault_list || (*map && !vmm.prefault_map) {
+    anyhow::ensure!(
+        vmm.prefault_list || !wait,
+        "the snapshot's Firecracker cannot start a VM of an overlay on held memory: it does not wait \
+         for the overlay's pages (its version does not say `prefault-list`)"
+    );
+    if *listed && (!vmm.prefault_list || (*map && !vmm.prefault_map)) {
         info!(
             list = %list.display(),
             takes_a_list = vmm.prefault_list,
@@ -2129,11 +2148,10 @@ fn prefault_to_send(
         );
     }
     if !vmm.prefault_list {
-        return (None, None);
+        return Ok((None, None));
     }
-    info!(list = %list.display(), "putting the pages in that an earlier VM used");
     let map = (*map && vmm.prefault_map).then_some(true);
-    (Some(list.display().to_string()), map)
+    Ok((Some(list.display().to_string()), map))
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -5533,8 +5551,9 @@ pub async fn restore_from_snapshot(
             MemoryBackend::UffdMinor { prefault, .. } => prefault.as_ref(),
             _ => None,
         };
-        let (prefault_list, prefault_map) = prefault_to_send(prefault, firecracker_version);
+        let (prefault_list, prefault_map) = prefault_to_send(prefault, firecracker_version)?;
         let with_list = prefault_list.is_some();
+        let listed = prefault.is_some_and(|prefault| prefault.listed);
 
         // Failpoint: the VMM runs in its mount namespace, its own directory bound over
         // the source VM's, and has not opened the disks the snapshot names. A harness
@@ -5614,7 +5633,7 @@ pub async fn restore_from_snapshot(
             duration_ms = load_duration.as_millis(),
             track_dirty_pages, "snapshot load completed"
         );
-        if with_list {
+        if with_list && listed {
             super::snapshot_prefault::report(&firecracker_log_path).await;
         }
         // A load without drive overrides opened the rootfs at the snapshot's path; point
@@ -13823,8 +13842,10 @@ mod tests {
 
     fn prefault_of(map: bool) -> Prefault {
         Prefault {
-            list: PathBuf::from("/snapshots/base/memory.bin.prefault"),
+            list: PathBuf::from("/vm-disks/vm-1/prefault.pipe"),
+            listed: true,
             map,
+            wait: false,
             within: std::time::Duration::from_secs(600),
             stop: tokio_util::sync::CancellationToken::new(),
         }
@@ -17158,7 +17179,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
     #[test]
     fn a_list_of_pages_goes_only_to_a_firecracker_that_takes_one() {
         let sent = |prefault: Option<&Prefault>, version| {
-            prefault_to_send(prefault, parse_firecracker_version(version).unwrap())
+            prefault_to_send(prefault, parse_firecracker_version(version).unwrap()).unwrap()
         };
         let (copy, map) = (prefault_of(false), prefault_of(true));
         let list = Some(copy.list.display().to_string());
@@ -17174,6 +17195,13 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             "Firecracker v1.19.0",
         ] {
             assert_eq!(sent(Some(&map), other), (None, None), "{other}");
+            let overlay = Prefault {
+                wait: true,
+                ..prefault_of(false)
+            };
+            let vmm = parse_firecracker_version(other).unwrap();
+            let refused = format!("{:#}", prefault_to_send(Some(&overlay), vmm).unwrap_err());
+            assert!(refused.contains("does not wait"), "{refused}");
         }
     }
 

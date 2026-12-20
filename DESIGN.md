@@ -2402,8 +2402,29 @@ after a SIGKILL with the next sweep.
 
 `fcvm snapshot run --snapshot TAG --memory-base PATH` maps it privately into the VM. A page that
 the guest only reads is the memfd's own, so several VMs on one host share it, and a page it writes
-becomes the VM's own. The kernel answers every fault, and no memory server takes part
+becomes the VM's own. The kernel answers every fault on a page that the memfd has
 (`src/uffd/base.rs`).
+
+The memfd has no page where the snapshot has zeros. Left to the kernel, a VM's first touch there would
+add a page to the memfd, which stays for as long as the memory is held, and a write would copy it too.
+So fcvm answers those faults: it registers the VM's memory for missing pages, and gives each touched
+one a page of zeros of the VM's own, also when the guest only reads it. The zeros behind it come along,
+to the end of its 64 KiB block: the VM most often asks for them next. A VM does not get the kernel's
+shared zero page, because the later write replaces that, and the host then interrupts every processor
+the VM runs on. If fcvm ends, the VM ends with it, so no fault stays without an answer. When fcvm is
+killed while a fault waits, the host's KVM still finishes that fault for the dying VM
+(`async_pf_execute`), and then the kernel answers it: the memfd gets one page, or 2 MiB of them where
+the host gives shared memory large pages. A VM that is stopped adds none.
+
+An overlay's pages have to be there before Firecracker touches the memory, or it would see the base's.
+Firecracker reads its list of pages (below) after it has given its userfaultfd to fcvm and before it
+touches the memory. So the path that the load gets is a pipe in the VM's runtime directory, and fcvm
+writes the list into it when the memory is registered and the overlay's pages are in. Without a list it
+writes one that names no page. A Firecracker that takes no list does not wait: an overlay is then
+refused, and a VM without one can add the pages of zeros to the memfd that its load touches.
+
+A save of the whole VM (`snapshot create --full`) reads every page of it, so it gives the VM a page of
+its own for each page of zeros, while the VM is paused. A save of what the VM changed does not.
 
 TAG is the held snapshot or an overlay on it. The restrictions of `--memory-from` hold here too, and
 `--no-swap` is refused: it keeps a VM's own cgroup out of swap, and the held memory belongs to the
@@ -2413,21 +2434,24 @@ of the same generation of the snapshot: one that was imported again under that n
 **Pages put in ahead.** A VM on held memory takes a fault for each page it touches, and a copy for each
 page of the base that it writes. `fcvm snapshot prefault-list --pid PID` writes down which pages a
 running VM used so far, as `memory.bin.prefault` in the directory of the VM's snapshot
-(`src/storage/prefault_list.rs` has the format). `snapshot run --memory-base` hands that file to
-Firecracker with the load, and Firecracker asks the kernel for a private copy of each page the first
+(`src/storage/prefault_list.rs` has the format). `snapshot run --memory-base` gives
+Firecracker that list through a pipe, and Firecracker asks the kernel for a private copy of each page the first
 VM wrote, before the guest runs. The kernel makes the copies, so the VM sees the bytes of its own
-memory whatever the list says.
+memory whatever the list says. The listed pages that the held memory does not have get their zeros from
+fcvm at the same time.
 
 - *When to record.* Once, when a VM of the snapshot has done what the next VMs do first. The VM may run
   meanwhile, and must not have rebooted. It has to run on held memory, and be a VM of the snapshot
   itself, not of an overlay on it. A second recording replaces the first. A VM that was started with a
-  list has the pages of that list too, and they are in its own list: delete `memory.bin.prefault` before
-  the VM starts to begin anew.
+  list has the written pages of that list too, so they are in its own list. The others are in it if this
+  VM read them as well, or ran with `--prefault-map`. To begin anew, delete `memory.bin.prefault` before
+  the VM starts.
 - *Read or written.* The memory of such a VM maps the held memory privately, so its page table
   (`/proc/PID/pagemap`) says which pages it wrote: those are its own copies, also the ones that got the
-  bytes they had. The others were only read. More of them are listed than the VM touched, because the
+  bytes they had, and a page of zeros that the held memory does not have is the VM's own from its first
+  read. The others were only read. More of them are listed than the VM touched, because the
   kernel maps the neighbours of a touched page as well. The VM gets its copies of the written ones. With `snapshot run --prefault-map` KVM also maps every page of the list for the VM, so
-  its first touch of one takes no fault; the pages that were only read stay the base's. This takes
+  its first touch of one takes no fault; the pages of the base that were only read stay the base's. This takes
   `KVM_PRE_FAULT_MEMORY` (x86_64, Linux 6.11), and where that is missing only the copies are made.
 - *Which snapshot.* The list names the SHA-256 of the snapshot's `vmstate.bin`. An export carries the
   list, and it still fits after the import. A list of another snapshot is not used.
@@ -2438,6 +2462,8 @@ memory whatever the list says.
   quarter of the VM's memory.
 - *Without it.* A snapshot without a list, a list that is damaged or of another snapshot, or a
   Firecracker whose version does not say `prefault-list`: the VM starts and takes its pages one by one.
+  A VM of an overlay needs such a Firecracker, with a list or without, and fcvm refuses to start it on
+  another one: it would touch pages before the overlay's are there.
   fcvm logs why a list that is there is not used, and for one that is used, what Firecracker says it
   did with it.
 - *Time.* The load has its usual 30 s and as long as a quarter of the VM's memory takes at 50 MiB/s.
