@@ -2164,7 +2164,7 @@ fcvm snapshot ls
 **Purpose**: Write one snapshot as an archive, to copy it to another host.
 
 ```bash
-fcvm snapshot export <TAG> [--output <FILE>]
+fcvm snapshot export <TAG> [--output <FILE> | --without-image-disk <DIGEST>]
 
 # Over a pipe
 fcvm snapshot export nginx-warm | ssh other-host 'cat > nginx-warm.archive'
@@ -2201,6 +2201,15 @@ temporaries are left out.
   identity that is not `sha256:` and 64 lowercase hex digits is refused before anything is
   written. The pmem entries are checked
   as a restore checks them, before the first is opened and after the last is streamed.
+- `--without-image-disk <DIGEST>` leaves the image disk's data out of the stream, for a reader
+  that has it from an earlier export and puts it back where the disk's map ends. The result is
+  byte for byte what a whole export writes. No VM writes to an image disk, and every snapshot of
+  one image names the same file. DIGEST is the disk's digest in the trailer of that earlier
+  archive. An export that has read the disk whole keeps its digests
+  (`src/storage/sent_disk.rs`) under the file's inode, change time, modification time, length,
+  the places of its data, a sample of its bytes and the boot of the host. The export fails before
+  its first byte if nothing is kept under these, or if DIGEST or the snapshot's recorded identity
+  differs from what is kept. The caller then takes a whole export.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
   change refuses every archive that lists an external file, by its own check or, for an
@@ -2506,20 +2515,20 @@ pack is read, a chunk that does not unpack to the bytes with its digest is an er
 is put anywhere.
 
 The import copies the files and syncs them, so an installed overlay is whole after a loss of power.
-With `--throwaway` it links the files and syncs nothing. That is for a machine that nobody starts
-again, such as a container: on btrfs a copy and a sync both wait until the disk has written what it
-was given before, and beside a base that is still arriving that can be gigabytes. The digests are
-checked in both cases. No link leads out of a btrfs subvolume, and `snapshot create --overlay` leaves
-its files in one. Such files are copied, and fcvm logs that.
+With `--link` it links the files and syncs nothing. That is for a machine that nobody starts again,
+such as a container: on btrfs a copy and a sync both wait until the disk has written what it was
+given before, and beside a base that is still arriving that can be gigabytes. The digests are
+checked in both cases. No link leads out of a btrfs subvolume, and `snapshot create --overlay`
+leaves its files in one. Such files are copied, and fcvm logs that.
 
-With `--throwaway` the import also moves the base's disks into the overlay's snapshot and puts the
-overlay on them, so a start of its VM does not wait for that. The base has no disks after that, and
-neither have other overlays on it, whose disks are the base's. That is so after a failed import, too: to
-keep a second copy of the disks would be the wait that `--throwaway` is there to avoid. A VM of any of
-them is refused, as when a clone took a disk that was still arriving, unless `snapshot hold` has a copy
-of the base's disk ready. The next VM on the held memory still gets that one. The overlay's
-`config.json` still names the disks that the base had: that says which snapshot the base is, so its VM
-finds the base's list of pages (above).
+With `--throwaway` the import does the same, and also moves the base's disks into the overlay's
+snapshot and puts the overlay on them, so a start of its VM does not wait for that. The base has no
+disks after that, and neither have other overlays on it, whose disks are the base's. That is so
+after a failed import, too: to keep a second copy of the disks would be the wait that `--throwaway`
+is there to avoid. A VM of any of them is refused, as when a clone took a disk that was still
+arriving, unless `snapshot hold` has a copy of the base's disk ready. The next VM on the held memory
+still gets that one. The overlay's `config.json` still names the disks that the base had: that says
+which snapshot the base is, so its VM finds the base's list of pages (above).
 
 A disk that did not change has empty lists. One without lists is an error, since lists that were lost
 would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its
