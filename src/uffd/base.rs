@@ -43,7 +43,7 @@ use super::server::{
     handshake, kill_unpinned_peer, register_peer_pidfd, seal_read_only, write_map,
     GuestRegionUffdMapping, PeerVmm, HANDSHAKE_TIMEOUT, PRIVATE_SOCKET_NAME,
 };
-use crate::storage::memory_runs::{MemoryRuns, PAGE};
+use crate::storage::memory_runs::{list_of, MemoryRuns, PAGE};
 use crate::storage::overlay::{on_threads, Overlay};
 use crate::storage::prefault_list::{self, MOST_WRITTEN};
 
@@ -53,8 +53,29 @@ type Stretches = Vec<(u64, u64)>;
 /// The pipe in a VM's runtime directory through which its VMM gets the list of pages.
 const LIST_PIPE: &str = "prefault.pipe";
 
-/// How the name of held memory begins. The snapshot generation follows.
+/// How the name of held memory begins. The snapshot generation follows, and after a dot the descriptor
+/// of its `HELD_DATA` in the process that holds both.
 const HELD_NAME: &str = "fcvm-base-";
+
+/// How the name of a list begins that says where held memory has data, in the format of `memory.runs`.
+/// The snapshot generation follows.
+const HELD_DATA: &str = "fcvm-base-data-";
+
+/// Memory that is held, for as long as this lives.
+#[derive(Debug)]
+pub struct Held {
+    memory: File,
+    /// `data_of` opens it. To ask the kernel takes a second for each VM of a large snapshot.
+    _data: File,
+}
+
+impl std::ops::Deref for Held {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.memory
+    }
+}
 
 /// What the kernel calls the memory that `hold` keeps of the snapshot generation `of`. A process
 /// that opens it by its path in /proc reads this name, and no rename changes it.
@@ -62,11 +83,9 @@ fn name_of(of: Uuid) -> String {
     format!("{HELD_NAME}{of}")
 }
 
-/// An empty memfd of `len` bytes that `hold` or `hold_image` fills, for the memory of the snapshot
-/// generation `of`.
-fn new_memfd(of: Uuid, len: u64) -> Result<(File, memmap2::MmapMut)> {
-    let mapped = usize::try_from(len).context("an image larger than an address")?;
-    let name = CString::new(name_of(of)).context("naming the memfd")?;
+/// An empty memfd that can be sealed.
+fn new_memfd(name: String) -> Result<File> {
+    let name = CString::new(name).context("naming the memfd")?;
     // SAFETY: the name is a string that ends in a NUL.
     let fd =
         unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
@@ -76,12 +95,67 @@ fn new_memfd(of: Uuid, len: u64) -> Result<(File, memmap2::MmapMut)> {
         std::io::Error::last_os_error()
     );
     // SAFETY: a new descriptor that nothing else owns.
-    let backing = unsafe { File::from_raw_fd(fd) };
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Memory of `len` bytes that `hold` or `hold_image` fills, of the snapshot generation `of`, and the
+/// empty list of its data.
+fn new_memory(of: Uuid, len: u64) -> Result<(File, memmap2::MmapMut, File)> {
+    let mapped = usize::try_from(len).context("an image larger than an address")?;
+    let data = new_memfd(format!("{HELD_DATA}{of}"))?;
+    let backing = new_memfd(format!("{}.{}", name_of(of), data.as_raw_fd()))?;
     backing.set_len(len).context("sizing the memfd")?;
     // SAFETY: the memfd is new, and only the caller has it.
     let map = unsafe { memmap2::MmapOptions::new().len(mapped).map_mut(&backing) }
         .context("mapping the memfd")?;
-    Ok((backing, map))
+    Ok((backing, map, data))
+}
+
+/// Let nothing change `memory` any more. It has pages for `runs`, and `data` gets them as its list.
+fn seal(memory: File, mut data: File, len: u64, runs: &[(u64, u64)]) -> Result<Held> {
+    data.write_all(&list_of(len, runs))
+        .context("writing where the held memory has data")?;
+    // SAFETY: a call on an open descriptor.
+    let sealed = unsafe { libc::fcntl(data.as_raw_fd(), libc::F_ADD_SEALS, SEALED) };
+    ensure!(
+        sealed == 0,
+        "sealing the list of the held memory's data: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(Held {
+        memory: seal_read_only(memory)?,
+        _data: data,
+    })
+}
+
+/// The seals of held memory and of its list.
+const SEALED: i32 = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK;
+
+/// Where the held memory `base` of the snapshot generation `of`, which `bind` accepts, has data. All
+/// other pages of it are zeros. The list comes from the process that filled the memory, and is sealed
+/// as the memory is. If that process ended meanwhile, the path can be another one's: its list is taken
+/// only for the same generation, which has the same data.
+fn data_of(base: &Path, of: Uuid) -> Result<MemoryRuns> {
+    let name = std::fs::read_link(base).context("reading the held memory's name")?;
+    let name = name.to_string_lossy();
+    let of_data = name
+        .rsplit_once('.')
+        .and_then(|(_, rest)| rest.split(' ').next()?.parse::<u32>().ok())
+        .with_context(|| format!("{name} does not say where its list of data is"))?;
+    let path = base.with_file_name(of_data.to_string());
+    let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let name = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    // SAFETY: a call that only reads the seals of an open descriptor.
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    ensure!(
+        name.to_string_lossy().contains(&format!("{HELD_DATA}{of}"))
+            && seals >= 0
+            && seals & SEALED == SEALED,
+        "{} is {}, not the sealed list of this snapshot's data",
+        path.display(),
+        name.display()
+    );
+    MemoryRuns::read(Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())))
 }
 
 /// How much of an image is read between two looks at `cancel`.
@@ -95,16 +169,16 @@ pub fn hold_image(
     len: u64,
     of: Uuid,
     cancel: &CancellationToken,
-) -> Result<Option<File>> {
+) -> Result<Option<Held>> {
     let there = image.metadata().context("reading the image's size")?.len();
     ensure!(
         there == len,
         "the memory image has {there} bytes, and the snapshot has {len} of memory"
     );
     let started = Instant::now();
-    let (backing, mut map) = new_memfd(of, len)?;
+    let (backing, mut map, list) = new_memory(of, len)?;
     let mut buffer = vec![0; READ_BYTES];
-    let mut data = 0u64;
+    let mut data: Stretches = Vec::new();
     let mut runs = Vec::new();
     super::for_each_data_run(image, len, |start, end| runs.push((start, end)))?;
     for (start, end) in runs {
@@ -121,7 +195,10 @@ pub fn hold_image(
                 if page.iter().any(|byte| *byte != 0) {
                     let to = at as usize + index * PAGE as usize;
                     map[to..to + page.len()].copy_from_slice(page);
-                    data += page.len() as u64;
+                    match data.last_mut() {
+                        Some((start, len)) if *start + *len == to as u64 => *len += PAGE,
+                        _ => data.push((to as u64, PAGE)),
+                    }
                 }
             }
         }
@@ -132,10 +209,10 @@ pub fn hold_image(
     }
     // Sealing refuses while a writable mapping is left.
     drop(map);
-    let held = seal_read_only(backing)?;
+    let held = seal(backing, list, len, &data)?;
     info!(
         target: "uffd",
-        data_mib = data >> 20,
+        data_mib = data.iter().map(|(_, len)| len).sum::<u64>() >> 20,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "holding the memory of a snapshot that is on this host"
     );
@@ -143,16 +220,18 @@ pub fn hold_image(
 }
 
 /// Take the memory that `runs` lists from the sender that connects to `from`, and return it as a
-/// file that nothing can change. It is the memory of the snapshot generation `of`. `from` is recorded in `owners` for the next launch to remove if
-/// this process is killed. Returns None when `cancel` came first.
+/// file that nothing can change. It is the memory of the snapshot generation `of`. `from` is recorded
+/// in `owners` for the next launch to remove if this process is killed. Returns None when `cancel` came
+/// first.
 pub async fn hold(
     runs: MemoryRuns,
     of: Uuid,
     from: &Path,
     owners: &Path,
     cancel: &CancellationToken,
-) -> Result<Option<File>> {
-    let (backing, map) = new_memfd(of, runs.image_len())?;
+) -> Result<Option<Held>> {
+    let (backing, map, list) = new_memory(of, runs.image_len())?;
+    let data = runs.clone();
     let len = map.len();
     let uffd = UffdBuilder::new()
         .close_on_exec(true)
@@ -182,7 +261,7 @@ pub async fn hold(
     }
     // Sealing refuses while a writable mapping is left.
     drop(map);
-    let held = seal_read_only(backing)?;
+    let held = seal(backing, list, data.image_len(), data.runs())?;
     info!(
         target: "uffd",
         data_mib,
@@ -275,6 +354,8 @@ pub struct MemoryBase {
     overlay: Option<Arc<Overlay>>,
     /// The list of the pages that an earlier VM used.
     list: Option<PathBuf>,
+    /// The path of the held memory, and its snapshot's generation.
+    held: (PathBuf, Uuid),
     /// Finds the pages of zeros on it, as `listed_zeros` does.
     zeros: Mutex<Option<JoinHandle<Result<Stretches>>>>,
 }
@@ -312,11 +393,10 @@ impl MemoryBase {
                 overlay.image_len()
             );
         }
-        let sealed = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK;
         // SAFETY: a call that only reads the seals of an open descriptor.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         ensure!(
-            seals >= 0 && seals & sealed == sealed,
+            seals >= 0 && seals & SEALED == SEALED,
             "{} (inode {}) can still be changed, so it is not memory that `snapshot hold` holds",
             base.display(),
             about.ino()
@@ -345,18 +425,19 @@ impl MemoryBase {
             len,
             overlay: overlay.map(Arc::new),
             list: None,
+            held: (base.to_path_buf(), of),
             zeros: Mutex::new(None),
         })
     }
 
-    /// The list of the pages that an earlier VM used. The VMM is not there yet: it takes a second to
-    /// find the pages of zeros of a large VM, and the VMM would come to them meanwhile.
+    /// The list of the pages that an earlier VM used. Those of zeros are looked up from now on, for the
+    /// VMM not to come to them first.
     pub fn with_list(mut self, list: PathBuf) -> Result<Self> {
         self.list = Some(list.clone());
-        let (base, len) = (self.base.try_clone().context("the held memory")?, self.len);
+        let (base, of) = self.held.clone();
         let finding = std::thread::Builder::new()
             .name("fcvm-list".into())
-            .spawn(move || listed_zeros(&list, &base, len))
+            .spawn(move || listed_zeros(&list, &data_of(&base, of)?))
             .context("starting the thread that reads the list")?;
         *self.zeros.lock().expect("nothing panics with it") = Some(finding);
         Ok(self)
@@ -587,15 +668,16 @@ struct Vm {
     answered: AtomicU64,
 }
 
-/// The pages of the image with `len` bytes that `list` names and that `base` has not, in pieces of
-/// `ZEROS` at most.
-fn listed_zeros(list: &Path, base: &File, len: u64) -> Result<Stretches> {
-    let mut holes = Vec::new();
+/// The pages that `list` names and in which held memory with this `data` has none, in pieces of `ZEROS`
+/// at most.
+fn listed_zeros(list: &Path, data: &MemoryRuns) -> Result<Stretches> {
+    let len = data.image_len();
     let mut end = 0;
-    super::for_each_data_run(base, len, |start, stop| {
-        holes.push((end, start));
-        end = stop;
-    })?;
+    let mut holes: Stretches = Vec::with_capacity(data.runs().len() + 1);
+    for (at, len) in data.runs() {
+        holes.push((end, *at));
+        end = at + len;
+    }
     holes.push((end, len));
     let pieces = common(&prefault_list::pages(list)?, &holes, ZEROS.len() as u64);
     let listed: u64 = pieces.iter().map(|(_, len)| len).sum();
@@ -855,7 +937,7 @@ fn answer_until(vm: &Vm, stopped: &OwnedFd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::memory_runs::{list_of, overlay_list_of};
+    use crate::storage::memory_runs::overlay_list_of;
     use crate::storage::overlay::{write, MEMORY_NAME};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
@@ -897,7 +979,15 @@ mod tests {
         let ends = |at: usize| ((at * P) as u64, ((at + 1) * P) as u64);
         assert_eq!(data, [ends(1), ends(3), ends(PAGES - 1)]);
 
-        let path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+        let path = path_of(&held);
+        let listed = data_of(&path, OF).unwrap();
+        assert_eq!(listed.runs(), runs(&[(1, 1), (3, 1), (PAGES - 1, 1)]));
+        assert_eq!(listed.image_len(), LEN);
+        let other = data_of(&path, Uuid::from_u128(8)).unwrap_err();
+        assert!(
+            format!("{other:#}").contains("not the sealed list of this"),
+            "{other:#}"
+        );
         MemoryBase::bind(dir.path(), &path, OF, LEN, None).unwrap();
 
         let error = hold_image(&image, LEN + PAGE, OF, &go_on).unwrap_err();
@@ -960,8 +1050,13 @@ mod tests {
         assert!(error.starts_with("opening "), "{error}");
     }
 
+    /// Where `snapshot run --memory-base` finds it.
+    fn path_of(held: &Held) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()))
+    }
+
     /// Held memory with pages 1 to 3 and 6 to 11 of data, each filled with its number plus 1.
-    async fn held(dir: &Path) -> File {
+    async fn held(dir: &Path) -> Held {
         let list = dir.join("image.runs");
         let data = runs(&[(1, 3), (6, 6)]);
         std::fs::write(&list, list_of(LEN, &data)).unwrap();
@@ -1200,13 +1295,15 @@ mod tests {
         unsafe { std::ptr::write_bytes((at + 5 * P) as *mut u8, 0xee, P) };
         give_back(at + 13 * P, 2);
         // Pages 4 and 12.
-        let zeros = listed_zeros(&list, &base, LEN).unwrap();
+        let data = data_of(&path_of(&base), OF).unwrap();
+        assert_eq!(data.runs(), runs(&[(1, 3), (6, 6)]));
+        let zeros = listed_zeros(&list, &data).unwrap();
         assert_eq!(vm.zeros_ahead(&zeros).unwrap(), 2 * PAGE);
         let seen = first_bytes(at, [1, 4, 5, 11, 12, 13, 14]);
         assert_eq!(seen, [2, 0, 0xee, 12, 0, 0, 0]);
         // A list of all pages would have the VM hold memory for seven pages of zeros, of 16.
         std::fs::write(&list, prefault_list::list_of(&runs(&[(0, 16)]))).unwrap();
-        let refused = format!("{:#}", listed_zeros(&list, &base, LEN).unwrap_err());
+        let refused = format!("{:#}", listed_zeros(&list, &data).unwrap_err());
         assert!(refused.contains("more than 1/4"), "{refused}");
         assert_eq!(base.metadata().unwrap().blocks(), before);
     }
@@ -1265,7 +1362,7 @@ mod tests {
         let list = prefault_list::list_of(&runs(&[(2, 3)]));
         let start = async |overlay: Option<Overlay>, list: Option<&[u8]>| {
             let dir = tempfile::tempdir().unwrap();
-            let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
+            let name = path_of(&base);
             let mut server = MemoryBase::bind(dir.path(), &name, OF, LEN, overlay).unwrap();
             if let Some(list) = list {
                 let path = dir.path().join(prefault_list::FILE);
@@ -1326,7 +1423,7 @@ mod tests {
     async fn the_thread_that_gives_the_list_ends_with_the_vm() {
         let dir = tempfile::tempdir().unwrap();
         let base = held(dir.path()).await;
-        let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
+        let name = path_of(&base);
         let path = dir.path().join(prefault_list::FILE);
         std::fs::write(&path, vec![0; 1 << 20]).unwrap();
         let mut server = MemoryBase::bind(dir.path(), &name, OF, LEN, None).unwrap();
@@ -1375,7 +1472,7 @@ mod tests {
     async fn the_memory_of_another_generation_is_refused_with_an_overlay_too() {
         let dir = tempfile::tempdir().unwrap();
         let base = held(dir.path()).await;
-        let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
+        let name = path_of(&base);
         let later = Uuid::from_u128(8);
         let of_page_2 = |dir: &Path| overlay(dir, &base, &[(2, 1)], &[]);
         let one = tempfile::tempdir().unwrap();
