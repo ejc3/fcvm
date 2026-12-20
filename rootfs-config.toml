@@ -553,7 +553,7 @@ description = "Default fcvm guest kernel"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "b1a172d802c7"
-kernel_artifact_sha256 = "9241c6ddd43785e3c6a3933c3134d513354daf79dc9487b4443e1604712b52c0"
+kernel_artifact_sha256 = "15fc20301336d4059640f0cf331f0e9d55f1c4f800080161fc7eed279d3fdbd6"
 build_inputs = [
     "kernel/default-arm64.build.toml",
     "kernel/default.conf",
@@ -572,7 +572,7 @@ description = "Default fcvm guest kernel (x86_64)"
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "94ab6a398d4f"
-kernel_artifact_sha256 = "df17692a8f93ea48937e01c6e2b6b6a52a5f61c2e8a5fb1a453a7585dfedb0a0"
+kernel_artifact_sha256 = "d0f670a97ebc2d0c4e3fdfb5009dafde0188305aa0f0fc477bcfb1db2037a97c"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
@@ -757,7 +757,7 @@ default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "6be0f383d9de"
-kernel_artifact_sha256 = "1ac8d14956bcd4c350bd6d2fac7ff95b1167e5fa60007a8936b210ac8aa503b0"
+kernel_artifact_sha256 = "d045d6439d4765ae73a2570ccbc57c085be137c174b64a4c587a63cd001ae4cc"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -829,7 +829,7 @@ default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "794cfa31f467"
-kernel_artifact_sha256 = "5de5fa4a53599ee387462bb5a178e886933ab7b17b8507792e6ef33781ff0001"
+kernel_artifact_sha256 = "31b0844d397fe00830cb67af6af6ad833ebd22027fc0fa029201857ba1dc0248"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
@@ -877,7 +877,7 @@ description = "Kernel with FUSE and btrfs support for efficient container storag
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "b6439b187d49"
-kernel_artifact_sha256 = "79f715c68cf59801469b2a9f3ecfe3aca65b68523a1d059dd68fa6a68c84dff2"
+kernel_artifact_sha256 = "95332c290ee4077b2fbe84fbda140925d37f8febc067403b2a4e2700ef2a4ce3"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -903,7 +903,7 @@ description = "Kernel with FUSE and btrfs support for efficient container storag
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "d0e051b480ac"
-kernel_artifact_sha256 = "1f52aff04d5c22851f3fc090c2ab5dbb14f95932d509632317309cfd9f110bb4"
+kernel_artifact_sha256 = "845b083c50e5910b9666a0caca7c724dbb69f12f177197fce876006b1595940e"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
