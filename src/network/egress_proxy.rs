@@ -741,6 +741,104 @@ mod tests {
         frame
     }
 
+    const RELAY_ENV: &str = "FCVM_TEST_RELAY_SOCKET";
+
+    /// The relay of a `snapshot run`, on that command's runtime and with fcvm's own logging.
+    #[test]
+    fn child_relays_and_logs() {
+        use clap::Parser;
+        let Some(vsock) = std::env::var_os(RELAY_ENV) else {
+            return;
+        };
+        crate::stdio::init_logging(tracing_subscriber::EnvFilter::new("info"), true);
+        let run = ["fcvm", "snapshot", "run", "--pid", "1", "--name", "c"];
+        let cli = crate::cli::Cli::try_parse_from(run).unwrap();
+        crate::cli::build_runtime(&cli.cmd)
+            .unwrap()
+            .block_on(run_egress_proxy(Path::new(&vsock), HostReach::default()))
+            .unwrap();
+    }
+
+    /// A log line that cannot be written leaves the VM's network alone. The relay logs each
+    /// session, and `snapshot run` has one thread: with stderr on a full pipe (or on a file on
+    /// a disk busy with other data) that line held the thread, and the guest got no answers.
+    #[test]
+    fn a_log_that_takes_no_lines_does_not_stop_the_relay() {
+        use std::io::{BufRead, Read, Write};
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = destination.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut accepted, _) = destination.accept().unwrap();
+            let mut asked = [0; 4];
+            accepted.read_exact(&mut asked).unwrap();
+            accepted.write_all(b"pong").unwrap();
+        });
+
+        // A stderr that takes nothing: a pipe filled to its last byte.
+        let (log, full) = std::io::pipe().unwrap();
+        let nonblocking = |on: libc::c_int| {
+            // SAFETY: FIONBIO reads the int it is given.
+            let set =
+                unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&full), libc::FIONBIO, &on) };
+            assert_eq!(set, 0);
+        };
+        nonblocking(1);
+        while (&full).write(b"\n").is_ok() {}
+        nonblocking(0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let vsock = dir.path().join("vsock.sock");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "network::egress_proxy::tests::child_relays_and_logs",
+            ])
+            .arg("--nocapture")
+            .env(RELAY_ENV, &vsock)
+            .env_remove("FCVM_RUNTIME_WORKERS")
+            .stdout(std::process::Stdio::null())
+            .stderr(full);
+        crate::test_child::die_with_the_spawning_thread(&mut command);
+        let relay = crate::test_child::TestChild::new(command.spawn().unwrap());
+        drop(command);
+
+        let limit = Duration::from_secs(10);
+        let started = Instant::now();
+        let socket = dir
+            .path()
+            .join(format!("vsock.sock_{VSOCK_EGRESS_PROXY_PORT}"));
+        let mut guest = loop {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(guest) => break guest,
+                Err(error) => assert!(started.elapsed() < limit, "no relay: {error}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        guest.set_read_timeout(Some(limit)).unwrap();
+        let mut open = vec![AF_INET, 127, 0, 0, 1];
+        open.extend(port.to_be_bytes());
+        for (sent, answer) in [
+            (frame(5, FRAME_OPEN, &open), frame(5, FRAME_OPEN_OK, &[])),
+            (frame(5, FRAME_DATA, b"ping"), frame(5, FRAME_DATA, b"pong")),
+        ] {
+            guest.write_all(&sent).unwrap();
+            let mut got = vec![0; answer.len()];
+            guest
+                .read_exact(&mut got)
+                .expect("the relay does not answer while its log line waits");
+            assert_eq!(got, answer);
+        }
+
+        // The line waited in the queue, and is written once stderr takes lines again.
+        let logged = std::io::BufReader::new(log)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains("new multiplexed session"));
+        assert!(logged, "the relay's log line was lost");
+        drop(relay);
+    }
+
     async fn read_frame(guest: &mut UnixStream) -> (u8, Vec<u8>) {
         let mut header = [0u8; FRAME_HEADER_SIZE];
         guest.read_exact(&mut header).await.unwrap();
