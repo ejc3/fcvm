@@ -137,7 +137,11 @@ pub(crate) async fn run_status_listener(
             if let Some(crate::health::ContainerStart::Running { healthcheck }) =
                 crate::health::ContainerStart::from_message(msg)
             {
-                crate::health::write_container_start(runtime_dir, healthcheck)?;
+                let dir = runtime_dir.to_path_buf();
+                crate::utils::off_thread(move || {
+                    crate::health::write_container_start(&dir, healthcheck)
+                })
+                .await??;
                 container_started.notify_one();
                 info!(vm_id = %vm_id, healthcheck, "Container ready notification received");
             } else if let Some(code_str) = msg.strip_prefix("exit:") {
@@ -146,7 +150,9 @@ pub(crate) async fn run_status_listener(
                 // guest reboot, and a monitor that saw it at once would persist Stopped
                 // and end, leaving the relaunched VM with no health monitor. It is read
                 // at the monitor's next poll, as before.
-                std::fs::write(&exit_file, format!("{}\n", code_str))
+                let (file, code) = (exit_file.clone(), format!("{code_str}\n"));
+                crate::utils::off_thread(move || std::fs::write(file, code))
+                    .await?
                     .with_context(|| format!("writing exit file: {:?}", exit_file))?;
                 info!(
                     vm_id = %vm_id,
@@ -2057,6 +2063,49 @@ mod tests {
             "default listener should be cancelled, not panicked: {:?}",
             err
         );
+    }
+
+    /// The marks of the container's start and exit are written off the runtime's thread. A write
+    /// that waited for the disk there stopped every other task, the VM's network included.
+    #[tokio::test]
+    async fn a_mark_that_waits_for_the_disk_stops_no_other_task() {
+        for (message, file, content) in [
+            ("ready\n", "container-ready.tmp", "ready\n"),
+            ("exit:3\n", "container-exit", "3\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (go_on, written) = crate::utils::file_that_waits(&dir.path().join(file));
+            let socket_path = dir.path().join("status.sock");
+            let listener = tokio::spawn({
+                let (socket, dir) = (socket_path.clone(), dir.path().to_path_buf());
+                async move {
+                    run_status_listener(
+                        socket.to_str().unwrap(),
+                        &dir,
+                        "vm-test",
+                        None,
+                        shared_cache_verdict(CacheVerdict::Pending),
+                        Arc::default(),
+                        Arc::default(),
+                        Arc::default(),
+                    )
+                    .await
+                }
+            });
+            while !socket_path.exists() {
+                tokio::task::yield_now().await;
+            }
+            let mut guest = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+            guest.write_all(message.as_bytes()).await.unwrap();
+            // The listener has the message long before this ends, and its write waits.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = go_on.send(());
+            let (others_ran, written) = written.join().unwrap();
+            assert!(others_ran, "the write of {file} held the runtime's thread");
+            assert_eq!(String::from_utf8(written).unwrap(), content);
+            listener.abort();
+            let _ = listener.await;
+        }
     }
 
     /// An exit notification does not wake the health monitor. A container can exit just
