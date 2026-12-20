@@ -173,8 +173,21 @@ impl ReadFile {
                 (temp, copy)
             }
         };
-        temp.rename_into(&stored)
-            .with_context(|| format!("publishing {}", stored.display()))?;
+        // A link and not a rename, which would replace a disk that another machine that shares the
+        // store, which the lock does not reach, gave the name meanwhile (#2820).
+        match std::fs::hard_link(temp.path(), &stored) {
+            Ok(()) => drop(temp),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && arrival::is_whole(&stored)? =>
+            {
+                info!(stored = %stored.display(), "the store has the file now; it is kept");
+                return Ok(stored);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("publishing {}", stored.display()))
+            }
+        }
         super::give_store_entry_to_invoker(&stored);
         if let Err(error) = crate::utils::remember_image_disk_digest(&stored, &copy, &digest) {
             warn!(
@@ -292,12 +305,8 @@ mod tests {
     fn a_launchs_copy_does_not_get_the_table_of_an_import_on_the_host() {
         use crate::storage::arrival::{self, Next};
         let dir = tempfile::tempdir().unwrap();
-        let (given, cache, owners) = (
-            dir.path().join("store.ext4"),
-            dir.path().join("cache"),
-            dir.path().join("owners"),
-        );
-        std::fs::create_dir(&owners).unwrap();
+        let (given, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        let owners = crate::reclaim::owner_dir_in(dir.path()).unwrap();
         std::fs::write(&given, [5u8; 8192]).unwrap();
         let name = |digest: &str| format!("{digest}.storage-v2.img");
         let stored = copy_under_digest(&given, &cache, name).unwrap();

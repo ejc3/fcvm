@@ -2323,6 +2323,18 @@ import or a launch in the guest that needs the disk fails, and says that the ima
 or imported on the machine that owns the store. The cost is that a guest cannot replace the disk
 that its own killed import left there. Only the host can.
 
+For the same reason a host and a guest can give one image disk its name at once, and the table of
+one could end up beside the disk of the other (#2820). So only the machine that owns the store
+names an image disk that is still arriving. An import in a guest waits until its disk is whole and
+gives it the name without a table, and a launch in a guest links its copy and never renames it over
+a disk that is there. The host binds the table to its disk: the table and a link of the disk lie in
+a directory of their own, `<disk>.arrival-<id>`, and `<disk>.arriving` is a relative link to the
+table there. A reader takes the table for the disk's own only while that link of the disk is the
+file under the disk's name; a disk with another disk's table counts as unfinished and is not
+restored. When a guest's disk got the name first, the host's import removes its own table and keeps
+the guest's disk. `src/storage/arrival.rs` and `src/setup/guest_files.rs` hold each interleaving
+of #2820 in a test.
+
 **Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
 of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone
 is whole and gets a table that says every piece is missing, Firecracker asks for a piece at the first
