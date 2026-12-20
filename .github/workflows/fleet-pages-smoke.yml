@@ -42,6 +42,9 @@ jobs:
         with:
           path: fcvm
           persist-credentials: false
+      # A static ffmpeg pinned by SHA-256 (fleet/coord/install-ffmpeg.sh): the probe decodes every screenshot.
+      - name: Install ffmpeg
+        run: ./fcvm/fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
       - name: Pages over IPv6
         env:
           STAGING_API_URL: ${{ vars.STAGING_API_URL }}
@@ -76,6 +79,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Install ffmpeg
+        run: fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
       - name: Pages over IPv4
         env:
           STAGING_API_URL: ${{ vars.STAGING_API_URL }}

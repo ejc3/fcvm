@@ -608,6 +608,7 @@ const NO_RUNNER_KERNEL_CHECK: &[(&str, &str, &str)] = &[
     // The runner is these jobs' IPv6 vantage point on the fleet's public endpoints.
     ("fleet-prod-smoke.yml", "ipv6", "starts no VM"),
     ("fleet-viewer-smoke.yml", "ipv6", "starts no VM"),
+    ("fleet-pages-smoke.yml", "ipv6", "starts no VM"),
     // Checks the runner's registration; it has no checkout to run a script from.
     ("runner-acceptance.yml", "accept", "starts no VM"),
 ];

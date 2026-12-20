@@ -1411,7 +1411,12 @@ def sweep_jobs(state, modes, family, admit, viewer, resolvers):
     failed already for each tile the coordinator has no running stream of and each mode it reports
     nothing of."""
     jobs, failed = [], []
-    extra = ("aggregate",) + (("starts",) if "starts" not in modes and tiles_of(state, "starts") else ())
+    # A Pages-only run (fleet-pages-smoke.yml) checks the renders host and nothing else: the GPU
+    # host's aggregates and Starts belong to the viewer smoke.
+    if tuple(modes) == ("pages",):
+        extra = ()
+    else:
+        extra = ("aggregate",) + (("starts",) if "starts" not in modes and tiles_of(state, "starts") else ())
     for mode in tuple(modes) + extra:
         if mode == "potato":
             continue

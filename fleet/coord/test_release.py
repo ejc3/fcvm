@@ -2057,6 +2057,21 @@ class AttributionTests(unittest.TestCase):
         self.assertTrue(built, "ec2_aws.rs builds no Launched instance")
         self.assertTrue(all(f.startswith('format!("{region}/') for f in built), built)
 
+    def test_a_pages_only_sweep_probes_the_renders_host_and_nothing_else(self):
+        # Codex on #2815: fleet-pages-smoke.yml runs --modes pages, and the sweep also probed the
+        # serving aggregates and Starts, so a Starts outage failed the Pages smoke.
+        state = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "running", "host": "i-0example0host00a",
+                            "frame_url": "wss://fcvm-1-abcdefgh.tiles.fcvm.dev/frames"}],
+                 "aggregates": [{"id": "agg:fcvm", "half": "fcvm", "host": "i-0example0host00a", "tiles": ["fcvm:1"],
+                                 "frame_url": "wss://agg-fcvm-abcdefgh.tiles.fcvm.dev/frames"}],
+                 "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}}
+        jobs, failed = smoke.sweep_jobs(state, ("pages",), "v4", None, "v-1", [])
+        self.assertEqual({j[0] for j in jobs} | {f.mode for f in failed}, {"pages"})
+        # The viewer smoke keeps both: the aggregate always, Starts when it is not asked for by name.
+        jobs, _ = smoke.sweep_jobs(state, ("wall",), "v4", None, "v-1", [])
+        self.assertEqual({j[0] for j in jobs}, {"wall", "aggregate", "starts"})
+
     def test_the_agents_line_is_the_coordinators_registration_record_by_digest(self):
         # The release gate's no-agent verdict reads the coordinator's record of every host whose
         # agent registered since its start or resume (/live fleet.agents, fleet-core
@@ -2171,6 +2186,9 @@ class AttributionTests(unittest.TestCase):
         self.assertIn("--family v6 --modes", text)
         self.assertIn("--family v4 --single-family --modes", text)
         self.assertEqual(text.count("group: fleet-viewer-smoke"), 2)
+        # every job installs the pinned ffmpeg before its probe: prove_pages decodes each screenshot
+        for job in text.split("\n  ipv")[1:]:
+            self.assertIn("install-ffmpeg.sh", job.split("stage-smoke.py", 1)[0])
         for path in os.listdir(os.path.join(root, ".github/workflows")):
             with open(os.path.join(root, ".github/workflows", path)) as f:
                 self.assertNotIn("fleet-pages-smoke.yml", f.read(), path)
