@@ -168,7 +168,8 @@ def family_summary(raw, family):
     if (isinstance(value, dict) and value.get("family") == family
             and type(value.get("probes")) is int and value["probes"] > 0
             and type(value.get("failed")) is int and 0 <= value["failed"] <= value["probes"]
-            and isinstance(value.get("modes"), list) and len(set(value["modes"])) == len(value["modes"])
+            and isinstance(value.get("modes"), list) and all(isinstance(m, str) for m in value["modes"])
+            and len(set(value["modes"])) == len(value["modes"])
             and set(MODES) <= set(value["modes"]) <= set(MODES) | set(ALSO_PROBED)):
         return value
     return None
@@ -205,6 +206,8 @@ def unattributed(summary, placement):
         failed += not ok
     if not set(MODES) <= modes:
         return "has no probe for at least one required mode"
+    if not set(summary["modes"]) <= modes:
+        return "has no probe for at least one declared mode"
     if failed != summary["failed"]:
         return "has a failure count inconsistent with its probes"
     return None

@@ -480,12 +480,22 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.decide(gate, v4=with_starts("v4", failed=2), v6=with_starts("v6")), 0)
         self.assertEqual([p["action"] for p in gate.payloads], ["status", "rollback"])
 
+    def test_a_mode_the_summary_declares_needs_a_probe(self):
+        # Codex on #2816: a summary naming starts with no starts probe passed attribution.
+        value = self.summary("v4")
+        value["modes"] = value["modes"] + ["starts"]
+        self.assertEqual(release_gate.unattributed(value, self.redacted(self.status())["placement"]),
+                         "has no probe for at least one declared mode")
+
     def test_a_summary_must_cover_every_image_mode_and_name_only_known_ones(self):
         base = self.summary("v4")
         for modes in (["wall", "phones", "windows", "minecraft"],                      # potato missing
                       base["modes"] + ["pages"],                                       # off the release
                       base["modes"] + ["starts", "starts"],                            # repeated
                       base["modes"] + ["kitesurf"]):
+            with self.subTest(modes=modes):
+                self.assertIsNone(release_gate.family_summary(json.dumps(dict(base, modes=modes)), "v4"))
+        for modes in (base["modes"] + [{}], base["modes"] + [[]], base["modes"] + [None]):   # malformed: None, not a raise
             with self.subTest(modes=modes):
                 self.assertIsNone(release_gate.family_summary(json.dumps(dict(base, modes=modes)), "v4"))
         self.assertIsNotNone(release_gate.family_summary(json.dumps(dict(base, modes=base["modes"] + ["starts"])), "v4"))
