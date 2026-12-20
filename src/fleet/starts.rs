@@ -991,8 +991,13 @@ async fn execute_real_vm_cycle(
             (rec, beat_err_us, t_pong, guard)
         });
 
-    // The admission slot covers launch to answer; teardown runs on a reaping slot.
-    let _reaping = hand_to_reaping(permit, &cfg.reaping).await;
+    // A verified start's admission slot covers launch to answer, and its teardown runs on a
+    // reaping slot. A start that failed or expired keeps its slot and is torn down at once.
+    let _slot = if verified_rec_and_guard.is_some() {
+        hand_to_reaping(permit, &cfg.reaping).await
+    } else {
+        permit
+    };
     // Separate bounded reaping grace period (SIGTERM -> SIGKILL).
     terminate_and_reap(&mut child, EPHEMERAL_REAP_GRACE).await;
     let t_gone = Instant::now();
@@ -2605,41 +2610,60 @@ fn base_boot_args(own: Option<String>) -> String {
         .join(" ")
 }
 
-/// How long a store's namespace pool has to build all its slots. Measured: 256 slots ready in
-/// under 40 s on a 96-core arm64 host.
-const POOL_READY_WITHIN: Duration = Duration::from_secs(180);
+/// How long the demo waits for every store's namespace pool, all at once, before it serves:
+/// under the fleet agent's 120 s for `/healthz`, which also covers the base snapshots. 80 slots
+/// were ready in under 2 s on a 96-core arm64 host.
+const POOL_READY_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long one `fcvm netpool stats` call may take.
+const POOL_STATS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Start `fcvm netpool serve --slots <slots>` in `store` and return it once `fcvm netpool stats`
-/// there reports every slot ready. The pool is killed when the returned child is dropped, and
-/// with SIGTERM if this process dies.
+/// there reports every slot ready. A serve that exits first is started again until
+/// `ready_within` has passed: a pool from an earlier run of the demo can hold the store's pool
+/// lock while it drains. The pool is killed when the returned child is dropped, and with
+/// SIGTERM if this process dies.
 async fn start_store_pool(
     fcvm_bin: &Path,
     store: &Path,
     slots: usize,
     ready_within: Duration,
 ) -> Result<Child> {
-    let mut cmd = Command::new(fcvm_bin);
-    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
-        .env("FCVM_DATA_DIR", store)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    arm_pdeathsig(&mut cmd, libc::SIGTERM);
-    let mut child = cmd.spawn().context("spawn fcvm netpool serve")?;
+    let spawn = || -> Result<Child> {
+        let mut cmd = Command::new(fcvm_bin);
+        cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+            .env("FCVM_DATA_DIR", store)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        arm_pdeathsig(&mut cmd, libc::SIGTERM);
+        cmd.spawn().context("spawn fcvm netpool serve")
+    };
+    let mut child = spawn()?;
     let deadline = Instant::now() + ready_within;
+    let mut last_exit = None;
     loop {
         if let Some(status) = child.try_wait()? {
-            bail!("fcvm netpool serve exited before its slots were ready ({status})");
+            last_exit = Some(status);
+            if Instant::now() >= deadline {
+                bail!("fcvm netpool serve exited before its slots were ready ({status})");
+            }
+            debug!(store = %store.display(), %status, "fcvm netpool serve exited; starting it again");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            child = spawn()?;
+            continue;
         }
-        let stats = Command::new(fcvm_bin)
+        let mut stats = Command::new(fcvm_bin);
+        stats
             .args(["netpool", "stats"])
             .env("FCVM_DATA_DIR", store)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .output()
-            .await;
-        let ready = stats.ok().and_then(|out| {
+            .kill_on_drop(true);
+        arm_pdeathsig(&mut stats, libc::SIGKILL);
+        let stats = tokio::time::timeout(POOL_STATS_WITHIN, stats.output()).await;
+        let ready = stats.ok().and_then(Result::ok).and_then(|out| {
             let line = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .last()?
@@ -2655,10 +2679,25 @@ async fn start_store_pool(
         }
         if Instant::now() >= deadline {
             terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+            if let Some(status) = last_exit {
+                bail!(
+                    "fcvm netpool serve exited before its slots were ready ({status}), and the \
+                     serve started again had not {slots} ready within {ready_within:?}"
+                );
+            }
             bail!("fcvm netpool serve did not have {slots} slots ready within {ready_within:?}");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Keep `pool` until it exits, and say so when it does: its store's clones then build their own
+/// namespaces. Dropping the task (the demo's runtime ending) kills the pool.
+fn watch_store_pool(store: PathBuf, mut pool: Child) {
+    tokio::spawn(async move {
+        let status = pool.wait().await;
+        warn!(store = %store.display(), ?status, "namespace pool exited; this store's clones build their own namespaces");
+    });
 }
 
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
@@ -2857,7 +2896,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .collect();
 
     for (store_dir, _) in &stores {
-        crate::paths::ensure_dir(store_dir)
+        crate::paths::ensure_data_dir(store_dir)
             .with_context(|| format!("create store {}", store_dir.display()))?;
     }
     if let Some(mem_dir) = &args.remember_memory_dir {
@@ -2935,17 +2974,20 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     // One namespace pool per store, alive for as long as the demo runs (kill_on_drop and
     // PR_SET_PDEATHSIG). A pool that does not come up is logged; its clones build their own
     // namespaces, as they do with no pool.
-    let mut _pools = Vec::new();
     if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
         let mut seen = HashSet::new();
-        for (store_dir, _) in &stores {
-            if !seen.insert(store_dir.clone()) {
-                continue;
-            }
-            match start_store_pool(&fcvm_bin, store_dir, args.netpool_slots, POOL_READY_WITHIN)
-                .await
-            {
-                Ok(child) => _pools.push(child),
+        let unique: Vec<PathBuf> = stores
+            .iter()
+            .map(|(store_dir, _)| store_dir.clone())
+            .filter(|store_dir| seen.insert(store_dir.clone()))
+            .collect();
+        let started = futures_util::future::join_all(unique.iter().map(|store_dir| {
+            start_store_pool(&fcvm_bin, store_dir, args.netpool_slots, POOL_READY_WITHIN)
+        }))
+        .await;
+        for (store_dir, pool) in unique.into_iter().zip(started) {
+            match pool {
+                Ok(child) => watch_store_pool(store_dir, child),
                 Err(e) => {
                     warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
                 }
@@ -3259,9 +3301,10 @@ mod tests {
     }
 
     /// A fake `fcvm` for the pool starter: `netpool serve` records its arguments and data
-    /// directory, then sleeps (or exits 1 with `exit_at_once`); `netpool stats` reports every
-    /// slot ready once the serve has recorded.
-    fn fake_pool_fcvm(dir: &Path, exit_at_once: bool) -> (PathBuf, PathBuf) {
+    /// directory, then sleeps; with `exit_at_once` it exits 1 instead, every time or (with
+    /// `first_only`) only the first time, as a serve that finds an earlier pool's lock held does.
+    /// `netpool stats` reports every slot ready once a serve has recorded.
+    fn fake_pool_fcvm(dir: &Path, exit_at_once: bool, first_only: bool) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let record = dir.join("serve-args.txt");
         let script = format!(
@@ -3278,7 +3321,14 @@ fi
 exit 1
 "#,
             record = record.display(),
-            serve_exit = if exit_at_once { "exit 1" } else { ":" },
+            serve_exit = match (exit_at_once, first_only) {
+                (false, _) => ":".to_string(),
+                (true, false) => "exit 1".to_string(),
+                (true, true) => format!(
+                    "if [ ! -e \"{m}\" ]; then touch \"{m}\"; exit 1; fi",
+                    m = dir.join("first-serve").display()
+                ),
+            },
         );
         let fake = dir.join("fake-fcvm.sh");
         std::fs::write(&fake, script).unwrap();
@@ -3291,7 +3341,7 @@ exit 1
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store-0");
         std::fs::create_dir_all(&store).unwrap();
-        let (fake, record) = fake_pool_fcvm(dir.path(), false);
+        let (fake, record) = fake_pool_fcvm(dir.path(), false, false);
         let mut child = start_store_pool(&fake, &store, 80, Duration::from_secs(120))
             .await
             .expect("the pool comes up");
@@ -3310,8 +3360,8 @@ exit 1
     #[tokio::test]
     async fn a_store_pool_that_exits_is_an_error_not_a_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let (fake, _) = fake_pool_fcvm(dir.path(), true);
-        let err = start_store_pool(&fake, dir.path(), 80, Duration::from_secs(120))
+        let (fake, _) = fake_pool_fcvm(dir.path(), true, false);
+        let err = start_store_pool(&fake, dir.path(), 80, Duration::from_secs(3))
             .await
             .unwrap_err();
         assert!(
@@ -3319,6 +3369,19 @@ exit 1
                 .contains("exited before its slots were ready"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_store_pool_that_finds_the_lock_held_is_started_again() {
+        // A pool from an earlier run of the demo can hold the store's pool lock while it
+        // drains: the first serve exits, and the next one comes up.
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, record) = fake_pool_fcvm(dir.path(), true, true);
+        let mut child = start_store_pool(&fake, dir.path(), 80, Duration::from_secs(60))
+            .await
+            .expect("the second serve comes up");
+        assert!(record.exists());
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
     }
 
     #[test]
@@ -3382,6 +3445,26 @@ exit 1
             !body.contains("_permit: OwnedSemaphorePermit"),
             "the admission permit is named and released"
         );
+        // Only a verified start waits for a reaping slot: a failed or expired one is torn down
+        // at once on its admission slot, so a full reaping pool cannot delay its SIGTERM.
+        let verified = body[..handoff]
+            .rfind("if verified_rec_and_guard.is_some()")
+            .expect("the handoff is for verified starts only");
+        assert!(
+            !body[verified..handoff].contains(';'),
+            "the handoff is that branch's body"
+        );
+    }
+
+    #[test]
+    fn the_demo_makes_its_stores_as_data_directories() {
+        // A store is a data directory (FCVM_DATA_DIR for its clones and pool), made with its
+        // reclaim area in one rename, so nothing sees it empty.
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("pub async fn run(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("crate::paths::ensure_data_dir(store_dir)"));
+        assert!(!body.contains("crate::paths::ensure_dir(store_dir)"));
     }
     #[tokio::test]
     async fn try_acquire_store_permit_skips_when_all_stores_saturated() {

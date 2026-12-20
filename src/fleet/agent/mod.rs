@@ -46,6 +46,7 @@ pub const STARTS_STORES: usize = 4;
 /// Slots of each store's namespace pool: a store's admission slots plus as many again for the
 /// VMs being torn down (`hand_to_reaping`), and room for the pool's own resets.
 pub const STARTS_POOL_SLOTS: usize = 80;
+const _: () = assert!(STARTS_POOL_SLOTS >= 2 * STARTS_MAX_INFLIGHT / STARTS_STORES);
 
 /// The `fcvm fleet starts-demo` command the agent runs (`--listen` and the TLS arguments are
 /// added by the caller).
@@ -55,7 +56,14 @@ fn starts_argv(
     rate: u32,
     memory_dir: &std::path::Path,
     data_dir: &std::path::Path,
-) -> Vec<String> {
+) -> anyhow::Result<Vec<String>> {
+    // `--stores` is one comma-separated value: a comma in the path would split it into more
+    // stores, outside the data directory, each with its own admission slots.
+    anyhow::ensure!(
+        !data_dir.to_string_lossy().contains(','),
+        "Starts mode cannot use a data directory whose path has a comma: {}",
+        data_dir.display()
+    );
     let stores: Vec<String> = (0..STARTS_STORES)
         .map(|i| {
             data_dir
@@ -85,7 +93,7 @@ fn starts_argv(
         argv.push("--remember-memory-dir".into());
         argv.push(memory_dir.to_string_lossy().into_owned());
     }
-    argv
+    Ok(argv)
 }
 
 pub struct Agent {
@@ -847,7 +855,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 args.starts_rate,
                 &args.starts_memory_dir,
                 &crate::paths::data_dir(),
-            );
+            )?;
             let v4_port = if tls_on {
                 args.tls_publish_base
                     .and_then(|b| ports::port(b, ports::Mode::Starts, 0).ok())
@@ -1609,16 +1617,15 @@ fn renders_conflict(
 mod tests {
     #[test]
     fn starts_runs_four_pooled_stores_sharing_128_slots() {
-        use crate::fleet::agent::{
-            starts_argv, STARTS_MAX_INFLIGHT, STARTS_POOL_SLOTS, STARTS_STORES,
-        };
+        use crate::fleet::agent::starts_argv;
         let argv = starts_argv(
             std::path::Path::new("/usr/local/bin/fcvm"),
             "localhost/fcvm-starts:fleet",
             200,
             std::path::Path::new("/dev/shm/fcvm-starts"),
             std::path::Path::new("/data"),
-        );
+        )
+        .unwrap();
         let value = |flag: &str| {
             let i = argv
                 .iter()
@@ -1634,8 +1641,14 @@ mod tests {
         assert_eq!(value("--netpool-slots"), "80");
         assert_eq!(value("--rate"), "200");
         assert_eq!(value("--remember-memory-dir"), "/dev/shm/fcvm-starts");
-        // A store's pool covers its admission slots and the same again being torn down.
-        assert!(STARTS_POOL_SLOTS >= 2 * STARTS_MAX_INFLIGHT / STARTS_STORES);
+        let comma = starts_argv(
+            std::path::Path::new("/usr/local/bin/fcvm"),
+            "localhost/fcvm-starts:fleet",
+            200,
+            std::path::Path::new(""),
+            std::path::Path::new("/mnt/data,fast"),
+        );
+        assert!(comma.is_err(), "a comma would split --stores: {comma:?}");
     }
 
     use super::renders_conflict;
