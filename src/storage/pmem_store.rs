@@ -1813,6 +1813,12 @@ fn coarse_realtime() -> std::time::Duration {
     std::time::Duration::new(now.tv_sec.max(0) as u64, now.tv_nsec as u32)
 }
 
+/// Whether the change time in `metadata` is old enough that a later write cannot get the same one
+/// ([`identity_is_settled`] as of now).
+pub(crate) fn is_settled(metadata: &std::fs::Metadata) -> bool {
+    identity_is_settled(metadata, coarse_realtime())
+}
+
 /// Whether the identity in `metadata` can stand for the image's bytes once the lease ends,
 /// `now` being the coarse realtime clock read while it was held: its change time is at least
 /// `IDENTITY_SETTLE` older (module doc).

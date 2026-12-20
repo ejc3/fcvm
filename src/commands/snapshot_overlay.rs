@@ -361,11 +361,22 @@ impl OverlayDisks {
     }
 }
 
+/// How `snapshot import --overlay` installs an overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Install {
+    /// Copy its files and sync them.
+    Durable,
+    /// Link its files and sync nothing.
+    Linked,
+    /// Link its files, sync nothing, and put it on the base's disks, which the base then does
+    /// not have any more.
+    Throwaway,
+}
+
 /// Install the overlay in `from` as the snapshot `tag` on the snapshot `on`
 /// (`snapshot import --overlay`). `from` has the files that `snapshot create --overlay` wrote and
-/// may have others. `throwaway` links them, syncs nothing, and puts the overlay on the disks of
-/// `on`, which has none after that.
-pub(crate) async fn import(from: &Path, on: &str, tag: &str, throwaway: bool) -> Result<()> {
+/// may have others.
+pub(crate) async fn import(from: &Path, on: &str, tag: &str, how: Install) -> Result<()> {
     crate::reclaim::reclaim_abandoned().await;
     install(
         &crate::paths::data_dir(),
@@ -373,7 +384,7 @@ pub(crate) async fn import(from: &Path, on: &str, tag: &str, throwaway: bool) ->
         from,
         on,
         tag,
-        throwaway,
+        how,
     )
     .await?;
     info!(snapshot = %tag, base = %on, "imported the overlay");
@@ -386,8 +397,9 @@ async fn install(
     from: &Path,
     on: &str,
     tag: &str,
-    throwaway: bool,
+    how: Install,
 ) -> Result<()> {
+    let (linked, throwaway) = (how != Install::Durable, how == Install::Throwaway);
     validate_snapshot_name(on)?;
     validate_new_snapshot_name(tag)?;
     let (dir, base) = (snapshots.join(tag), snapshots.join(on));
@@ -409,7 +421,7 @@ async fn install(
     let owners = crate::reclaim::owner_dir_in(data)?;
     let _staging = common::record_snapshot_staging_in(&owners, &dir)?;
     crate::storage::disk::clear_staging(&staging).await?;
-    if throwaway {
+    if linked {
         // No link leads from one btrfs subvolume to another.
         crate::paths::ensure_dir_async(&staging)
             .await
@@ -431,7 +443,7 @@ async fn install(
         let tag = tag.to_string();
         tokio::task::spawn_blocking(move || {
             let (started, mut config) = (Instant::now(), config);
-            put_files(&from, &staging, &config, &base, throwaway)?;
+            put_files(&from, &staging, &config, &base, linked)?;
             let checked = started.elapsed();
             if throwaway {
                 take_disks(&base, &staging)?;
@@ -440,14 +452,14 @@ async fn install(
             }
             let json = serde_json::to_vec_pretty(&config).context("serializing the config")?;
             std::fs::write(staging.join("config.json"), json).context("writing the config")?;
-            if throwaway {
+            if linked {
                 super::snapshot_import::put_in_place(&root, &staging, &dir, &tag)?;
             } else {
                 super::podman::sync_generation(&staging).context("syncing the staged overlay")?;
                 super::snapshot_import::publish(&root, &staging, &dir, &tag)?;
             }
             info!(
-                throwaway,
+                ?how,
                 files_ms = checked.as_millis() as u64,
                 installed_ms = (started.elapsed() - checked).as_millis() as u64,
                 "the overlay's files are in place and checked, and then installed"
@@ -669,7 +681,7 @@ mod tests {
         };
         put(&snapshots.join("one"), &here);
         let install = async |on: &str, tag: &str| {
-            let installed = install(tmp.path(), &snapshots, &from, on, tag, false).await;
+            let installed = install(tmp.path(), &snapshots, &from, on, tag, Install::Durable).await;
             installed.map_err(|error| format!("{error:#}"))
         };
         let refused = install("other", "new").await.unwrap_err();
@@ -755,7 +767,7 @@ mod tests {
     /// A copy on btrfs waits until the blocks it shares are written, and that can be after all else
     /// that the disk still has to do. A machine that is thrown away gets the files themselves.
     #[tokio::test]
-    async fn a_throwaway_import_links_the_files_and_still_checks_them() {
+    async fn a_linked_import_links_the_files_and_still_checks_them() {
         use std::os::unix::fs::MetadataExt;
         let tmp = btrfs_tempdir();
         let snapshots = tmp.path().join("snapshots");
@@ -764,7 +776,15 @@ mod tests {
         let config = saved(&one, &from);
         let zeros = std::fs::read(from.join("memory.zero")).unwrap();
         std::fs::write(from.join("memory.zero"), [&zeros[..], &[0; 16]].concat()).unwrap();
-        let refused = install(tmp.path(), &snapshots, &from, "one", "new", true).await;
+        let refused = install(
+            tmp.path(),
+            &snapshots,
+            &from,
+            "one",
+            "new",
+            Install::Throwaway,
+        )
+        .await;
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(
             refused.contains("memory.zero is not the one that was saved"),
@@ -774,14 +794,26 @@ mod tests {
         assert!(!snapshots.join("new.creating").exists());
         std::fs::write(from.join("memory.zero"), &zeros).unwrap();
 
-        for (tag, throwaway) in [("new", true), ("copy", false)] {
-            install(tmp.path(), &snapshots, &from, "one", tag, throwaway)
+        // The overlay that takes the base's disks comes last.
+        for (tag, how) in [
+            ("copy", Install::Durable),
+            ("linked", Install::Linked),
+            ("beside", Install::Linked),
+            ("new", Install::Throwaway),
+        ] {
+            let throwaway = how == Install::Throwaway;
+            install(tmp.path(), &snapshots, &from, "one", tag, how)
                 .await
                 .unwrap();
+            assert_eq!(one.disk_path.exists(), !throwaway, "{tag}");
             for file in config.overlay_of.as_ref().unwrap().files.keys() {
                 let (was, is) = (from.join(file), snapshots.join(tag).join(file));
                 let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
-                assert_eq!(inode(&was) == inode(&is), throwaway, "{tag}: {file}");
+                assert_eq!(
+                    inode(&was) == inode(&is),
+                    how != Install::Durable,
+                    "{tag}: {file}"
+                );
                 assert_eq!(std::fs::read(was).unwrap(), std::fs::read(is).unwrap());
             }
             let manager = SnapshotManager::new(snapshots.clone());
@@ -807,9 +839,16 @@ mod tests {
             .unwrap();
         assert!(crate::storage::disk::is_btrfs_subvolume(&from));
         let config = saved(&one, &from);
-        install(tmp.path(), &snapshots, &from, "one", "new", true)
-            .await
-            .unwrap();
+        install(
+            tmp.path(),
+            &snapshots,
+            &from,
+            "one",
+            "new",
+            Install::Throwaway,
+        )
+        .await
+        .unwrap();
         for file in config.overlay_of.as_ref().unwrap().files.keys() {
             let (was, is) = (from.join(file), snapshots.join("new").join(file));
             assert_eq!(std::fs::read(was).unwrap(), std::fs::read(is).unwrap());
@@ -829,9 +868,16 @@ mod tests {
         std::fs::write(&list, bytes).unwrap();
         let from = tmp.path().join("from");
         saved(&one, &from);
-        install(tmp.path(), &snapshots, &from, "one", "new", true)
-            .await
-            .unwrap();
+        install(
+            tmp.path(),
+            &snapshots,
+            &from,
+            "one",
+            "new",
+            Install::Throwaway,
+        )
+        .await
+        .unwrap();
         let manager = SnapshotManager::new(snapshots.clone());
         let (new, _) = manager.load_snapshot_for_restore("new").await.unwrap();
         let disk = root_disk(&new).unwrap();
@@ -875,9 +921,16 @@ mod tests {
                 let words = [1 << 19, PRESENT, 0].map(u32::to_ne_bytes);
                 std::fs::write(table_of(&one.disk_path), words.concat()).unwrap();
             }
-            install(tmp.path(), &snapshots, &from, "one", "new", true)
-                .await
-                .unwrap();
+            install(
+                tmp.path(),
+                &snapshots,
+                &from,
+                "one",
+                "new",
+                Install::Throwaway,
+            )
+            .await
+            .unwrap();
             let manager = SnapshotManager::new(snapshots.clone());
             let (new, _) = manager.load_snapshot_for_restore("new").await.unwrap();
             let disk = root_disk(&new).unwrap();
