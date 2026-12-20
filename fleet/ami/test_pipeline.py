@@ -616,10 +616,12 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.run_driver()
         sent = [command["InstanceIds"][0] for command in self.worker.commands]
-        self.assertIn(self.broker.slots["host-build"]["instance_id"], sent)
-        self.assertEqual(len(sent), len(set(sent)), "an uncertain send was replayed")
         launches = [call["slot"] for call in self.broker.calls if call["action"] == "launch"]
-        self.assertIn("host-build", launches)
+        builders = {self.broker.slots[slot]["instance_id"] for slot in launches}
+        self.assertTrue(sent, "a send is the failure")
+        self.assertLessEqual(set(sent), builders, "a send went to a launched builder")
+        self.assertEqual(len(sent), len(set(sent)), "an uncertain send was replayed")
+        self.assertTrue(launches)
         self.assertEqual(len(launches), len(set(launches)))
         self.assertLessEqual(set(launches), {"host-build", "tile-build"})
         self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
@@ -1457,6 +1459,168 @@ print("warm-log-permissions-pass")
                     self.driver.call("launch", "host-build")
                 self.assertEqual(len(calls), 1)
 
+    def test_retries_obey_the_earliest_deadline_and_stop_when_the_build_is_cancelled(self):
+        # One rule for every caller of call(): the retry window ends at the earliest of the first
+        # failure + 60 s, the build deadline and the command's own deadline, is rechecked after
+        # the backoff, and a slot's own retries stop once the build is cancelled. The status
+        # reads cleanup makes (no slot) go on.
+        ConnectionClosed = botocore_error("ConnectionClosedError", BotocoreHTTPClientError)
+        command = "0" * 8 + "-0000-0000-0000-" + "0" * 12
+        def lost_then_ok(calls, hook=lambda: None):
+            def invoke(**arguments):
+                calls.append(arguments)
+                hook()
+                if len(calls) == 1:
+                    raise ConnectionClosed("Connection was closed before we received a valid response")
+                return {"Payload": io.BytesIO(b'{"ok":true}')}
+            return invoke
+        def command_deadline():
+            # lost 310 s into a 300 s command: the retry may not run past the command's deadline
+            self.driver.deadline = self.now + 3600
+            calls = []
+            def invoke(**arguments):
+                calls.append(arguments)
+                self.now += 310
+                raise ConnectionClosed("Connection was closed before we received a valid response")
+            self.driver.broker = SimpleNamespace(invoke=invoke)
+            with self.assertRaises(ConnectionClosed):
+                self.driver.call("command_status", "host-build", command, until=self.now + 300)
+            return len(calls)
+        def late_wakeup():
+            # a delayed wakeup after the backoff lands past the deadline: no further request
+            self.driver.deadline = self.now + 1
+            self.driver.sleep = lambda seconds: self.advance(seconds + 1)
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls))
+            with self.assertRaises(ConnectionClosed):
+                self.driver.call("status")
+            return len(calls)
+        def late_wakeup_command():
+            self.driver.deadline = self.now + 3600
+            self.driver.sleep = lambda seconds: self.advance(seconds + 10)
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls))
+            with self.assertRaises(ConnectionClosed):
+                self.driver.call("command_status", "host-build", command, until=self.now + 5)
+            return len(calls)
+        def cancelled_slot_read():
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls, self.driver.cancelled.set))
+            with self.assertRaises((ConnectionClosed, RuntimeError)):
+                self.driver.call("command_status", "host-build", command)
+            return len(calls)
+        def cancelled_slot_status():
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls, self.driver.cancelled.set))
+            with self.assertRaises(ConnectionClosed):
+                self.driver.call("status", "host-build")
+            return len(calls)
+        def cancelled_cleanup_status():
+            calls = []
+            self.driver.broker = SimpleNamespace(invoke=lost_then_ok(calls, self.driver.cancelled.set))
+            self.assertEqual(self.driver.call("status"), {"ok": True})
+            return len(calls)
+        for name, work, calls in (("the command's deadline", command_deadline, 1),
+                                  ("a late wakeup, build deadline", late_wakeup, 1),
+                                  ("a late wakeup, command deadline", late_wakeup_command, 1),
+                                  ("a cancelled slot read", cancelled_slot_read, 1),
+                                  ("a cancelled slot status", cancelled_slot_status, 1),
+                                  ("the cleanup's status reads", cancelled_cleanup_status, 2)):
+            with self.subTest(name):
+                self.setUp()
+                self.assertEqual(work(), calls)
+
+    def test_shell_passes_its_command_deadline_to_every_poll(self):
+        self.driver.instances["host-build"] = "i-" + "0" * 17
+        self.driver.deadline = self.now + 100000
+        sent = {"Command": {"CommandId": "0" * 8 + "-0000-0000-0000-" + "0" * 12}}
+        self.driver.worker = SimpleNamespace(client=lambda *a: SimpleNamespace(send_command=lambda **k: sent))
+        polls = []
+        def call(action, slot=None, command_id=None, **options):
+            polls.append(options)
+            return {"status": "Success", "response_code": 0, "standard_output": ""}
+        with patch.object(self.driver, "call", side_effect=call):
+            self.driver.shell("host-build", "true", limit=300)
+            self.driver.shell("host-build", "true")
+        self.assertEqual(polls, [{"until": 100 + 300}, {"until": None}])
+
+    def test_every_json_record_goes_through_one_writer(self):
+        class Slow(io.StringIO):
+            def write(output, text):
+                time.sleep(0.0005)
+                return super().write(text)
+        driver = self.driver
+        receipt = {"sha256": "8" * 64, "version_id": "v1", "size": 1}
+        output = Slow()
+        stop = threading.Event()
+        def stages():
+            while not stop.is_set():
+                with driver.timed("host-build", "launch"):
+                    pass
+        thread = threading.Thread(target=stages)
+        with patch.object(driver, "guest", return_value=receipt), contextlib.redirect_stdout(output):
+            thread.start()
+            for _ in range(40):
+                driver.archive_phase("host-build", "host", "prep", failed=False)
+            stop.set()
+            thread.join()
+        lines = output.getvalue().split("\n")
+        self.assertGreater(len(lines), 80)
+        for line in lines[:-1]:
+            json.loads(line)
+
+    def test_a_failed_validation_is_not_reported_as_a_passed_stage(self):
+        self.worker.bad_proof = "guard"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(RuntimeError):
+            self.run_driver()
+        rows = [row["factoryStage"] for row in map(json.loads, output.getvalue().splitlines()) if "factoryStage" in row]
+        verifies = [row for row in rows if row["stage"] == "verify"]
+        self.assertTrue(verifies)
+        self.assertEqual([row["ok"] for row in verifies], [False] * len(verifies))
+
+    def test_a_failed_archive_is_reported_as_a_failed_stage_and_does_not_fail_the_build(self):
+        self.worker.fail_command = ("host-build", "export-diagnostics")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = self.run_driver()
+        rows = [row["factoryStage"] for row in map(json.loads, output.getvalue().splitlines()) if "factoryStage" in row]
+        archives = [row for row in rows if row["stage"] == "archive" and row["slot"] == "host-build"]
+        self.assertTrue(archives)
+        self.assertEqual({row["ok"] for row in archives}, {False})
+        tile = [row for row in rows if row["stage"] == "archive" and row["slot"] == "tile-build"]
+        self.assertEqual({row["ok"] for row in tile}, {True}, "the other builder archived")
+        self.assertIn("images", result)
+
+    def test_a_failed_phase_stops_the_other_side_before_its_archive_timing_row(self):
+        class Output(io.StringIO):
+            def write(output, text):
+                if '"stage": "archive"' in text and '"slot": "host-build"' in text:
+                    archived.append(self.driver.cancelled.is_set())
+                return super().write(text)
+        archived = []
+        self.worker.fail_command = ("host-build", "host/build.sh prep")
+        with contextlib.redirect_stdout(Output()), self.assertRaises(RuntimeError):
+            self.run_driver()
+        self.assertEqual(archived, [True], "the failed phase's archive row waits for the stop")
+
+    def test_a_failed_stage_is_timed_before_it_waits_for_the_output_lock(self):
+        test = self
+        class Contended:
+            def __init__(self):
+                self.lock = threading.Lock()
+            def __enter__(self):
+                test.now += 20      # another thread is printing
+                self.lock.acquire()
+            def __exit__(self, *arguments):
+                self.lock.release()
+        self.driver.stage_lock = Contended()
+        with self.assertRaises(ValueError):
+            with self.driver.timed("host-build", "launch"):
+                self.now += 1
+                raise ValueError("failed")
+        self.assertEqual(self.driver.failed_stages[0][3], 1)
+
     def test_failed_recipe_is_not_retried_or_published_and_logs_stay_private(self):
         self.worker.fail_phase = True
         with self.assertRaisesRegex(RuntimeError, "isolated builder command failed") as error:
@@ -1557,7 +1721,8 @@ print("warm-log-permissions-pass")
         # runs of test_artifact_versions_are_immutable_and_an_uncertain_copy_is_not_replayed.
         class Output(io.StringIO):
             def write(output, text):
-                stopped.append(self.driver.cancelled.is_set())
+                if "factoryStepFailed" in text:
+                    stopped.append(self.driver.cancelled.is_set())
                 return super().write(text)
         for slot, command in (("host-build", "host/build.sh prep"), ("tile-build", "tile/build.sh prep"),
                               ("host-verify", "pipeline_guest.py verify")):
@@ -1569,7 +1734,7 @@ print("warm-log-permissions-pass")
                     self.run_driver()
                 rows = phase_rows(output.getvalue())
                 self.assertEqual([row["factoryStepFailed"]["slot"] for row in rows if "factoryStepFailed" in row], [slot])
-                self.assertTrue(stopped[-1])
+                self.assertEqual(stopped, [True], "the failure report is written after the stop")
 
     def test_the_side_that_is_reported_is_the_side_whose_error_is_raised(self):
         # Codex on #2749: the tile failed between the host's error and its report, and was reported.
@@ -2690,6 +2855,19 @@ class RendersTrackTests(unittest.TestCase):
                     self.run_driver()
                 self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
                 self.assertTrue(all(value["state"] == "terminated" for value in self.broker.slots.values()))
+
+    def test_a_failed_renders_proof_is_not_reported_as_a_passed_stage(self):
+        for proof in ("renders_host", "renders_agent", "guard"):
+            with self.subTest(proof=proof):
+                self.setUp()
+                self.worker.bad_proof = proof
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(RuntimeError):
+                    self.run_driver()
+                rows = [row["factoryStage"] for row in map(json.loads, output.getvalue().splitlines()) if "factoryStage" in row]
+                verifies = [row for row in rows if row["stage"] == "verify-renders"]
+                self.assertTrue(verifies)
+                self.assertFalse(any(row["ok"] for row in verifies))
 
     def test_the_validated_image_boots_the_kernel_its_build_installed(self):
         self.worker.renders_kernel = "7.3.3-fcvm-ba9876543210"
@@ -4006,6 +4184,58 @@ class CargoCarryTests(unittest.TestCase):
                 self.assertEqual(list(restore_target.iterdir()) if restore_target != target else [], [])
                 self.assertEqual(list(state.parent.iterdir()), [], "a miss drops the carry")
 
+    def shim(self, root, name, body):
+        """A stand-in for a tool, first on PATH; `real` is the tool it replaces."""
+        directory = root / "shims"; directory.mkdir(exist_ok=True)
+        real = shutil.which(name)
+        (directory / name).write_text(f"#!/bin/bash\nreal={real}\n{body}\n")
+        (directory / name).chmod(0o755)
+        return {"PATH": f"{directory}:{os.environ['PATH']}"}
+
+    def carried(self, tmp):
+        root = Path(tmp); state = root / "state" / "cargo-carry"; state.parent.mkdir()
+        target = self.target(root)
+        before = self.snapshot(target)
+        self.run_carry("save", state, target, self.KEY, env={"CARRY_ROOM_GIB": "0"})
+        self.reboot(target)
+        return root, state, target, before
+
+    def test_a_listing_of_the_target_that_fails_is_a_miss_not_an_empty_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state, target, before = self.carried(tmp)
+            env = self.shim(root, "find", 'case "$*" in *-print*) exit 1;; esac\nexec "$real" "$@"')
+            out = self.run_carry("restore", state, target, self.KEY, env=env)
+            self.assertNotIn("restored", out)
+            self.assertEqual(list(target.iterdir()), [], "nothing was extracted over a target that could not be listed")
+            self.assertFalse(state.exists())
+
+    def test_a_restore_that_was_killed_part_way_is_redone_whole_on_the_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state, target, before = self.carried(tmp)
+            # extracts, then the whole script dies as a reboot or a kill would end it
+            env = self.shim(root, "tar", '"$real" "$@"; kill -KILL $PPID')
+            result = subprocess.run(["bash", str(self.SCRIPT), "restore", str(state), str(target), self.KEY],
+                                    capture_output=True, text=True, timeout=120, env={**os.environ, **env})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(state.exists(), "the carry stays until a restore finished")
+            (target / "release" / "deps" / "libdep0.rlib").unlink()      # the tree the kill left is partial
+            self.assertIn("restored", self.run_carry("restore", state, target, self.KEY))
+            self.assertEqual(self.snapshot(target), before)
+
+    def test_a_target_that_cannot_be_emptied_after_a_failed_extraction_fails_the_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state, target, before = self.carried(tmp)
+            data = (state / "target.tar.zst").read_bytes()[:1000]
+            (state / "target.tar.zst").write_bytes(data)
+            key = (state / "key").read_text().splitlines()
+            key[2] = "sha256 " + hashlib.sha256(data).hexdigest()
+            (state / "key").write_text("\n".join(key) + "\n")
+            env = self.shim(root, "find", 'case "$*" in *-delete*) exit 1;; esac\nexec "$real" "$@"')
+            result = subprocess.run(["bash", str(self.SCRIPT), "restore", str(state), str(target), self.KEY],
+                                    capture_output=True, text=True, timeout=120, env={**os.environ, **env})
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("emptied it, compiling", result.stdout)
+
     def test_save_skips_a_target_the_root_has_no_room_for_and_a_bad_key(self):
         for name, key, env in (("no room", self.KEY, {"CARRY_ROOM_GIB": str(1 << 30)}),
                                ("no key", "", {"CARRY_ROOM_GIB": "0"}),
@@ -4079,7 +4309,22 @@ class CargoCarryTests(unittest.TestCase):
                 helper = source[source.index("\nas_user() {"):source.index("\n}\n", source.index("\nas_user() {"))]
                 self.assertIn("sudo -u", helper)
                 self.assertNotRegex(helper, r"sudo[^\n]*(-E|--preserve-env)")
-                self.assertEqual(re.findall(r"\benv\b ((?:\w+=\S+ ?)+)", helper)[0].split("=")[0], "PATH")
+                # The whole sudo command, continuations joined: its flags and every variable it sets.
+                command = shlex.split(re.search(r"\bsudo\b.*?\bbash -c", helper.replace("\\\n", " "), re.S).group(0))
+                self.assertEqual(command[:5], ["sudo", "-u", "$U", "-H", "env"])
+                self.assertEqual(command[-2:], ["bash", "-c"])
+                self.assertEqual([word.split("=")[0] for word in command[5:-2]],
+                                 ["PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"])
+                self.assertNotIn("RUSTFLAGS", helper)
+                self.assertNotIn("--preserve-env", helper.replace("\\\n", " "))
+
+    def test_the_carry_helper_hands_the_room_setting_to_the_script(self):
+        # build-ami.sh env writes plain assignments, which the recipe's shell does not export.
+        for kind in ("host", "renders"):
+            with self.subTest(kind=kind):
+                source = (HERE / kind / "build.sh").read_text()
+                helper = source[source.index("\ncarry() {"):source.index('\ncase "$PHASE" in')]
+                self.assertRegex(helper, r'CARRY_ROOM_GIB="\$\{CARRY_ROOM_GIB:-8\}" bash "\$HERE/../common/cargo-carry.sh"')
 
 
 class HostBootPrefetchTests(unittest.TestCase):

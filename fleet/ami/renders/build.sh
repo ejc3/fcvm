@@ -102,7 +102,7 @@ carry() {
   local target key
   target=$(as_user "cd $SRC && make -s cargo-target-link >&2 && readlink -f target") || target=
   key=$(as_user "cd $SRC && bash $HERE/../common/cargo-carry.sh key") || key=
-  bash "$HERE/../common/cargo-carry.sh" "$1" "$S/cargo-carry" "$target" "$key"
+  CARRY_ROOM_GIB="${CARRY_ROOM_GIB:-8}" bash "$HERE/../common/cargo-carry.sh" "$1" "$S/cargo-carry" "$target" "$key"
 }
 case "$PHASE" in
 prep)
