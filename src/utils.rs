@@ -1882,6 +1882,31 @@ pub fn install_namespace_pre_exec(
     Ok(())
 }
 
+/// Run `work`, which may wait for the disk, on tokio's blocking pool, and wait for it.
+///
+/// `snapshot run` has one runtime thread, which also carries its VM's network, so work that waits
+/// there stops that network. A caller that is dropped leaves nothing behind, as when it did
+/// the work in place: work that has not begun never runs, and work that has is waited for.
+pub(crate) async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    /// Takes work that has not begun, and waits for work that has: it holds the lock.
+    struct Settle<F>(std::sync::Arc<std::sync::Mutex<Option<F>>>);
+    impl<F> Drop for Settle<F> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+    let work = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+    let _settled = Settle(work.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        let mut work = work.lock().unwrap_or_else(|e| e.into_inner());
+        work.take().map(|work| work())
+    })
+    .await?;
+    Ok(done.expect("only a dropped caller takes the work back"))
+}
+
 /// Writes `line` and its newline to `out` with one `write_all`.
 ///
 /// A caller that sends stdout and stderr to the same file (`> log 2>&1`) reads
@@ -1892,11 +1917,36 @@ pub fn install_namespace_pre_exec(
 /// a harness reads from the start of a line ended up after a container stderr
 /// line that was still waiting for its newline, and the harness never saw it.
 pub fn write_whole_line(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
+    out.write_all(&whole_line(line))?;
+    out.flush()
+}
+
+/// `line` and its newline.
+pub(crate) fn whole_line(line: &str) -> Vec<u8> {
     let mut whole = Vec::with_capacity(line.len() + 1);
     whole.extend_from_slice(line.as_bytes());
     whole.push(b'\n');
-    out.write_all(&whole)?;
-    out.flush()
+    whole
+}
+
+/// A file at `path` that keeps its next writer waiting, as a busy disk can: a named pipe. The
+/// writer goes on after a message on the sender, or after ten seconds without one. The thread
+/// returns whether the message came, and what was written.
+#[cfg(test)]
+pub(crate) fn file_that_waits(
+    path: &Path,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    thread::JoinHandle<(bool, Vec<u8>)>,
+) {
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let path = path.to_path_buf();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let told = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        (told, std::fs::read(path).unwrap())
+    });
+    (go_on, reader)
 }
 
 /// Ctrl+C as a terminal sends it, SIGINT to this test process's whole process group, for
@@ -2259,7 +2309,12 @@ mod tests {
         }
         let snapshot = include_str!("commands/snapshot.rs");
         let snapshot = snapshot.split("#[cfg(test)]").next().unwrap();
-        for record in ["serve_ready_record(", "restored_record("] {
+        // The restored record is queued as one line: its VM is running, and the thread that
+        // prints it carries the VM's network (`stdio`).
+        for (record, printed_by) in [
+            ("serve_ready_record(", "write_whole_line("),
+            ("restored_record(", "stdio::print("),
+        ] {
             let calls: Vec<usize> = snapshot
                 .match_indices(record)
                 .map(|(i, _)| i)
@@ -2273,7 +2328,7 @@ mod tests {
                 }
                 let before = &snapshot[start..i];
                 assert!(
-                    before.contains("write_whole_line("),
+                    before.contains(printed_by),
                     "{record} is printed some other way"
                 );
                 // A record a caller waits for: a failed write is reported, not dropped.
@@ -2283,6 +2338,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A caller of `off_thread` that is dropped is not outlived by its work: work that runs is
+    /// waited for, and work that has not begun never does. An aborted listener's write
+    /// would otherwise land in a directory that teardown is removing.
+    #[test]
+    fn dropped_work_is_waited_for_or_never_begins() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let (finished, never_begun) = (
+            &*Box::leak(Box::new(AtomicBool::new(false))),
+            &*Box::leak(Box::new(AtomicBool::new(true))),
+        );
+        runtime.block_on(async {
+            let running = tokio::spawn(super::off_thread(move || {
+                begun.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                finished.store(true, SeqCst);
+            }));
+            // The pool's one thread is taken, so this one stays queued.
+            let queued = tokio::spawn(super::off_thread(|| never_begun.store(false, SeqCst)));
+            tokio::task::yield_now().await;
+            has_begun.recv().unwrap();
+            queued.abort();
+            assert!(queued.await.unwrap_err().is_cancelled());
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+            assert!(
+                finished.load(SeqCst),
+                "the caller is gone and its work still runs"
+            );
+        });
+        drop(runtime);
+        assert!(
+            never_begun.load(SeqCst),
+            "work ran after its caller was gone"
+        );
     }
 
     #[test]
