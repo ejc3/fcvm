@@ -1429,9 +1429,88 @@ async fn unless_cancelled<T>(
     }
 }
 
+/// How often a hold looks whether the snapshot's disk is whole.
+const DISK_LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Keeps a copy of the disk of the snapshot `name` ready for the next VM on its held memory, and
+/// makes another when a VM took it, until `cancel`.
+async fn keep_a_disk_ready(
+    name: &str,
+    of: uuid::Uuid,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let owners = crate::reclaim::owner_dir()?;
+    let mut ready = crate::storage::vm_disks::ReadyDisk::begin(&paths::data_dir(), &owners, of)?;
+    let ended = keep_making(&mut ready, name, of, cancel).await;
+    ready.end().await?;
+    ended
+}
+
+async fn keep_making(
+    ready: &mut crate::storage::vm_disks::ReadyDisk,
+    name: &str,
+    of: uuid::Uuid,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    loop {
+        let locked = tokio::select! {
+            locked = disk_to_copy(name, of) => locked?,
+            () = cancel.cancelled() => return Ok(()),
+        };
+        let Some((source, generation)) = locked else {
+            return Ok(());
+        };
+        if crate::storage::arrival::is_incomplete(&source)? {
+            drop(generation);
+            while crate::storage::arrival::is_incomplete(&source)? {
+                tokio::select! {
+                    () = tokio::time::sleep(DISK_LOOK_EVERY) => {}
+                    () = cancel.cancelled() => return Ok(()),
+                }
+            }
+            continue;
+        }
+        let started = std::time::Instant::now();
+        // Never left halfway: it would make a file after its record is gone.
+        tokio::task::spawn_blocking(ready.copy_of(source))
+            .await
+            .context("copying the disk")??;
+        drop(generation);
+        info!(
+            snapshot = name,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "a copy of the disk is ready for the next VM"
+        );
+        tokio::select! {
+            taken = ready.taken() => taken?,
+            () = cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+/// The disk of the snapshot `name`, and the snapshot's lock: while that is held, the disk is of the
+/// generation `of`. None where the store makes subvolume snapshots, which give a VM its disk as
+/// fast.
+async fn disk_to_copy(name: &str, of: uuid::Uuid) -> Result<Option<(PathBuf, std::fs::File)>> {
+    let snapshots = paths::snapshot_dir();
+    let generation = super::common::acquire_snapshot_dir_lock(&snapshots.join(name), false).await?;
+    let (config, _) = SnapshotManager::new(snapshots)
+        .load_snapshot_for_restore(name)
+        .await
+        .context("loading snapshot configuration")?;
+    anyhow::ensure!(
+        config.generation_id == of,
+        "{name} was made again since its memory is held"
+    );
+    let in_subvolume = config
+        .disk_path
+        .parent()
+        .is_some_and(crate::storage::disk::is_snapshot_disk_subvolume);
+    Ok((!in_subvolume).then_some((config.disk_path, generation)))
+}
+
 /// `snapshot hold`: keep a snapshot's memory until SIGTERM or SIGINT.
 async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
-    use std::os::fd::AsRawFd;
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -1443,23 +1522,48 @@ async fn cmd_snapshot_hold(args: crate::cli::SnapshotHoldArgs) -> Result<()> {
         }
         stop.cancel();
     });
+    let mut disk = tokio::task::JoinSet::new();
+    let held = hold_until(&args, &cancel, &mut disk).await;
+    cancel.cancel();
+    // It removes the copy that no VM took.
+    disk.join_all().await;
+    held
+}
+
+async fn hold_until(
+    args: &crate::cli::SnapshotHoldArgs,
+    cancel: &tokio_util::sync::CancellationToken,
+    disk: &mut tokio::task::JoinSet<()>,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut keep_a_disk = |of| {
+        let (name, cancel) = (args.snapshot.clone(), cancel.clone());
+        disk.spawn(async move {
+            // The memory is what the command is for. Without a ready disk a VM copies it itself.
+            if let Err(error) = keep_a_disk_ready(&name, of, &cancel).await {
+                warn!(error = %format!("{error:#}"), "no copy of the disk is kept ready");
+            }
+        });
+    };
     let held = match &args.memory_from {
         Some(from) => {
             let to_hold = memory_to_hold(paths::snapshot_dir(), &args.snapshot);
-            let Some((of, runs, disks)) = unless_cancelled(&cancel, to_hold).await? else {
+            let Some((of, runs, disks)) = unless_cancelled(cancel, to_hold).await? else {
                 return Ok(());
             };
             // A VM may be asked for long after they are whole, and `snapshot run` drops only those
             // that arrive then.
             crate::storage::arrival::drop_from_cache(disks);
+            keep_a_disk(of);
             let owners = crate::reclaim::owner_dir()?;
-            crate::uffd::hold(runs, of, from, &owners, &cancel).await?
+            crate::uffd::hold(runs, of, from, &owners, cancel).await?
         }
         None => {
             let to_hold = image_to_hold(paths::snapshot_dir(), &args.snapshot);
-            let Some(from) = unless_cancelled(&cancel, to_hold).await? else {
+            let Some(from) = unless_cancelled(cancel, to_hold).await? else {
                 return Ok(());
             };
+            keep_a_disk(from.of);
             let stop = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 crate::uffd::hold_image(&from.image, from.len, from.of, &stop)
@@ -5066,6 +5170,11 @@ async fn cmd_snapshot_run_inner(
     // `snapshot create`'s probe: the writes its implicit server tracks, which it publishes as
     // the write set.
     let mut write_tracker: Option<Arc<crate::uffd::WriteTracker>> = None;
+    // The generation whose memory and disk this one runs on: an overlay has none of its own.
+    let held_generation = snapshot_config
+        .overlay_of
+        .as_ref()
+        .map_or(snapshot_config.generation_id, |base| base.generation);
     let memory_backend = if let Some((from, runs)) = arriving_memory {
         let nv2 = runtime_config
             .effective_firecracker_args()
@@ -5117,10 +5226,7 @@ async fn cmd_snapshot_run_inner(
         let server = setup_try!(crate::uffd::MemoryBase::bind(
             &data_dir,
             base,
-            snapshot_config
-                .overlay_of
-                .as_ref()
-                .map_or(snapshot_config.generation_id, |base| base.generation),
+            held_generation,
             u64::from(snapshot_config.metadata.memory_mib) << 20,
             overlay,
         ));
@@ -5429,6 +5535,7 @@ async fn cmd_snapshot_run_inner(
         memory_backend,
         source_disk_path: snapshot_config.disk_path.clone(),
         disk_extents: snapshot_config.disk_extents,
+        ready_disk_of: args.memory_base.as_ref().map(|_| held_generation),
         original_vm_id,
         source_vsock_socket_path: snapshot_config.source_vsock_socket_path.clone(),
         vsock_target_dir: clone_vsock_base.parent().map(std::path::Path::to_path_buf),
@@ -7687,6 +7794,7 @@ async fn cmd_snapshot_run_raw(
         },
         source_disk_path: snapshot_config.disk_path.clone(),
         disk_extents: snapshot_config.disk_extents,
+        ready_disk_of: None,
         original_vm_id: snapshot_config
             .original_vsock_vm_id
             .clone()
@@ -10590,11 +10698,11 @@ mod tests {
 
         // Both ways to hold a snapshot wait for its lock that way.
         let source = include_str!("snapshot.rs");
-        let hold = &source[source.find("async fn cmd_snapshot_hold(").unwrap()..];
+        let hold = &source[source.find("async fn hold_until(").unwrap()..];
         let hold = &hold[..hold.find("cancel.cancelled().await").unwrap()];
         for reads in ["memory_to_hold(", "image_to_hold("] {
             let waits = &hold[hold.find(reads).unwrap()..];
-            let end = waits.find("unless_cancelled(&cancel, to_hold)").unwrap();
+            let end = waits.find("unless_cancelled(cancel, to_hold)").unwrap();
             assert!(!waits[..end].contains(".await"), "{reads}");
         }
     }

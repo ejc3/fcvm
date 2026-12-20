@@ -3358,6 +3358,9 @@ pub struct SnapshotRestoreConfig {
     pub source_disk_path: PathBuf,
     /// Precomputed total extent count of the snapshot's `disk/` files, if recorded.
     pub disk_extents: Option<u64>,
+    /// The generation whose disk `source_disk_path` is, when its memory is held: the hold may
+    /// have a copy of the disk ready.
+    pub ready_disk_of: Option<uuid::Uuid>,
     /// Original VM lineage (from original cache creation), used for disk redirects.
     pub original_vm_id: String,
     /// Exact vsock base path embedded in the source VMM state. When the load
@@ -4854,6 +4857,7 @@ async fn prepare_clone_substrate(
                 vm_id,
                 &restore_config.source_disk_path,
                 restore_config.disk_extents,
+                restore_config.ready_disk_of,
             )
             .await
             .context("creating CoW disk from snapshot")?;
@@ -4877,6 +4881,7 @@ async fn prepare_clone_substrate(
                 vm_id,
                 &restore_config.source_disk_path,
                 restore_config.disk_extents,
+                restore_config.ready_disk_of,
             )
             .await
             .context("creating CoW disk from snapshot")?;
@@ -4909,7 +4914,12 @@ async fn prepare_clone_substrate(
         let disk_extents = restore_config.disk_extents;
         let disk_task = async {
             let disk = disk_store_of(disk_dir, vm_id)?
-                .take_with_extents(vm_id, &source_disk, disk_extents)
+                .take_with_extents(
+                    vm_id,
+                    &source_disk,
+                    disk_extents,
+                    restore_config.ready_disk_of,
+                )
                 .await
                 .context("creating CoW disk from snapshot")?;
             let rootfs_path = disk.rootfs;
@@ -4959,6 +4969,7 @@ async fn prepare_clone_substrate(
                 vm_id,
                 &restore_config.source_disk_path,
                 restore_config.disk_extents,
+                restore_config.ready_disk_of,
             )
             .await
             .context("creating CoW disk from snapshot")?;

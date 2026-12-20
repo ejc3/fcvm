@@ -5,7 +5,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -581,6 +581,27 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     Ok(())
 }
 
+/// The generation of a snapshot, as the names of its ready disks begin.
+fn generation_of(snapshot: &str) -> Result<String> {
+    let config = fcvm::paths::snapshot_dir()
+        .join(snapshot)
+        .join("config.json");
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+    let of = config["generation_id"].as_str().context("a generation")?;
+    Ok(of.replace('-', ""))
+}
+
+/// The inode of the root disk of the VM that the fcvm process `pid` runs.
+fn disk_inode_of(pid: u32) -> Result<u64> {
+    for open in std::fs::read_dir(format!("/proc/{}/fd", vmm_of(pid)?))? {
+        let open = open?.path();
+        if std::fs::read_link(&open).is_ok_and(|disk| disk.ends_with("rootfs.raw")) {
+            return Ok(std::fs::metadata(open)?.ino());
+        }
+    }
+    anyhow::bail!("the VMM of {pid} has no root disk open")
+}
+
 /// The host that saved an overlay starts a VM from it on the memory of the base's own image, with no
 /// archive and no sender. A VM of the base runs on that memory too.
 #[tokio::test]
@@ -611,6 +632,17 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
     let save = ["snapshot", "create", "--pid", &by_pid, "--tag", &changed];
     fcvm(&[&save[..], &["--overlay", "--stop"]].concat()).await?;
 
+    // As on a store that makes no subvolume snapshots, where a VM's disk is copied.
+    let disks = fcvm::paths::snapshot_dir().join(&snapshot).join("disk");
+    let plain = disks.with_file_name("plain");
+    std::fs::create_dir(&plain)?;
+    for disk in std::fs::read_dir(&disks)? {
+        let disk = disk?;
+        fcvm::storage::disk::reflink_file(&disk.path(), &plain.join(disk.file_name()))?;
+    }
+    fcvm::storage::disk::remove_snapshot_dir(&disks).await?;
+    std::fs::rename(&plain, &disks)?;
+
     let refused = format!(
         "{:#}",
         fcvm(&["snapshot", "hold", &changed]).await.unwrap_err()
@@ -631,14 +663,45 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
     .context("the memory is not held")??;
     let said: serde_json::Value = serde_json::from_str(&said)?;
     let held = said["memory_base"].as_str().context("no memory_base")?;
+    let pool = fcvm::paths::vm_disks_dir().join(".pool");
+    let of = generation_of(&snapshot)?;
+    let ready = || -> Result<Option<PathBuf>> {
+        for user in std::fs::read_dir(&pool)? {
+            for disk in std::fs::read_dir(user?.path())? {
+                let disk = disk?.path();
+                let name = disk.file_name().and_then(|name| name.to_str());
+                if name.is_some_and(|name| name.starts_with(&of) && name.ends_with(".raw")) {
+                    return Ok(Some(disk));
+                }
+            }
+        }
+        Ok(None)
+    };
     for (tag, expected) in [(&changed, &after), (&snapshot, &before)] {
         let name = format!("{tag}-vm");
+        let copy = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match ready()? {
+                    Some(copy) => return anyhow::Ok(std::fs::metadata(copy)?.ino()),
+                    None => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .context("the hold made no copy of the disk")??;
         let run = ["snapshot", "run", "--snapshot", tag, "--name", &name];
         let (_vm, pid) = start(&[&run[..], &["--memory-base", held]].concat(), &name).await?;
         assert_eq!(&common::exec_in_vm(pid, &[sum]).await?, expected, "{tag}");
+        assert_eq!(
+            disk_inode_of(pid)?,
+            copy,
+            "{tag} runs on a disk of its own making"
+        );
         common::kill_process(pid).await;
     }
-    common::kill_process(hold.id().context("the holder")?).await;
+    let holder = nix::unistd::Pid::from_raw(hold.id().context("the holder")? as i32);
+    nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGTERM)?;
     hold.wait().await?;
+    assert_eq!(ready()?, None, "the hold left its copy");
     Ok(())
 }

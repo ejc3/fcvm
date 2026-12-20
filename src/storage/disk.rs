@@ -26,7 +26,7 @@ pub fn is_btrfs_subvolume(path: &Path) -> bool {
 /// named as one, it is a btrfs subvolume, and this process would own the result.
 /// The name check keeps a base disk in some other subvolume (an operator who made
 /// the rootfs store one) from having its whole directory snapshotted.
-fn is_snapshot_disk_subvolume(dir: &Path) -> bool {
+pub(crate) fn is_snapshot_disk_subvolume(dir: &Path) -> bool {
     dir.file_name()
         .is_some_and(|name| name == crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
         && is_btrfs_subvolume(dir)
@@ -906,15 +906,35 @@ pub async fn snapshot_subvolume(src: &Path, dest: &Path) -> std::io::Result<()> 
 /// `cp` exec per clone was about 1 ms of CPU and a fork of this process. A clone that fails
 /// leaves no `dst`.
 pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let source = std::fs::File::open(src)?;
-    let mode = source.metadata()?.permissions().mode() & 0o777;
-    let target = std::fs::OpenOptions::new()
+    let target = create_like(&source, dst)?;
+    if let Err(error) = reflink_into(&source, &target) {
+        drop(target);
+        let _ = std::fs::remove_file(dst);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Create `dst`, which must not exist, with the permission bits of `source` (less the umask).
+pub(in crate::storage) fn create_like(
+    source: &std::fs::File,
+    dst: &Path,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(mode)
-        .open(dst)?;
+        .mode(source.metadata()?.permissions().mode() & 0o777)
+        .open(dst)
+}
+
+/// Make `target`, an empty file, a reflink of `source` with FICLONE.
+pub(in crate::storage) fn reflink_into(
+    source: &std::fs::File,
+    target: &std::fs::File,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
     let clone = || {
         // SAFETY: both descriptors are open for the duration of the call.
         match unsafe { libc::ioctl(target.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } {
@@ -922,20 +942,14 @@ pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
             _ => Err(std::io::Error::last_os_error()),
         }
     };
-    let cloned = clone().or_else(|error| {
+    clone().or_else(|error| {
         // btrfs refuses a clone between files whose nodatacow flags differ.
-        if crate::storage::inode_flags::match_nodatacow(&source, &target) {
+        if crate::storage::inode_flags::match_nodatacow(source, target) {
             clone()
         } else {
             Err(error)
         }
-    });
-    if let Err(error) = cloned {
-        drop(target);
-        let _ = std::fs::remove_file(dst);
-        return Err(error);
-    }
-    Ok(())
+    })
 }
 
 /// Count extents across all regular files directly inside `dir`, stopping once the total

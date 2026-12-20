@@ -7,10 +7,15 @@
 //! - [`VmDiskStore::retire`] takes a stopped VM's disks away (teardown, and reclaim's undo
 //!   and orphan removal).
 //! - [`VmDiskStore::reclaim`] deletes what earlier retires left (the reclaim sweep).
+//! - [`ReadyDisk`] is the disk that a hold of a snapshot has ready for the next `take`.
 //! - [`VmDiskStore::is_internal`] names what a scanner of `vm-disks` must skip.
 //!
 //! A retire removes the VM's disk directory in place, as teardown always has, so nothing is
 //! left for a reclaim. How a retired directory is deleted is private to the module.
+
+mod ready;
+
+pub(crate) use ready::ReadyDisk;
 
 use crate::storage::disk::Made;
 use anyhow::Context;
@@ -72,6 +77,8 @@ pub enum Origin {
     Snapshot,
     /// A reflink copy of the source disk.
     Reflink,
+    /// A reflink copy that a hold of the snapshot had made before ([`ready`]).
+    Ready,
 }
 
 impl Origin {
@@ -80,6 +87,7 @@ impl Origin {
         match self {
             Origin::Snapshot => "snapshot",
             Origin::Reflink => "reflink",
+            Origin::Ready => "ready",
         }
     }
 }
@@ -125,19 +133,23 @@ impl VmDiskStore {
     /// only a restore checks that its VMM waits for the missing pieces.
     pub async fn take(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
         crate::storage::arrival::ensure_whole(source, "boot a VM on it")?;
-        self.take_with(vm_id, source, true, None).await
+        self.take_with(vm_id, source, true, None, None).await
     }
 
     /// The disk of a VM restored from memory: like [`Self::take`], passing the snapshot's
     /// precomputed disk extent count (from `config.json`) so small-disk reflinks skip
-    /// clone-time FIEMAP queries. A disk that is still arriving is moved to the VM.
+    /// clone-time FIEMAP queries. A disk that is still arriving is moved to the VM. `ready_of` is
+    /// the generation whose disk `source` is, when a hold keeps its memory: the VM then gets the
+    /// copy that the hold has ready, if there is one ([`ready`]).
     pub async fn take_with_extents(
         &self,
         vm_id: &str,
         source: &Path,
         known_extents: Option<u64>,
+        ready_of: Option<uuid::Uuid>,
     ) -> anyhow::Result<VmDisk> {
-        self.take_with(vm_id, source, true, known_extents).await
+        self.take_with(vm_id, source, true, known_extents, ready_of)
+            .await
     }
 
     /// Like [`Self::take`], but executes blocking disk operations inline on the
@@ -147,7 +159,7 @@ impl VmDiskStore {
     /// routed clones) where no other async task runs concurrently with disk
     /// creation.
     pub async fn take_inline(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
-        self.take_with(vm_id, source, false, None).await
+        self.take_with(vm_id, source, false, None, None).await
     }
 
     /// Like [`Self::take_inline`], passing the snapshot's precomputed disk extent count.
@@ -156,8 +168,10 @@ impl VmDiskStore {
         vm_id: &str,
         source: &Path,
         known_extents: Option<u64>,
+        ready_of: Option<uuid::Uuid>,
     ) -> anyhow::Result<VmDisk> {
-        self.take_with(vm_id, source, false, known_extents).await
+        self.take_with(vm_id, source, false, known_extents, ready_of)
+            .await
     }
 
     async fn take_with(
@@ -166,9 +180,28 @@ impl VmDiskStore {
         source: &Path,
         offload_blocking: bool,
         known_extents: Option<u64>,
+        ready_of: Option<uuid::Uuid>,
     ) -> anyhow::Result<VmDisk> {
         let dir = self.disk_dir(vm_id)?;
         let disks = dir.join(DISKS);
+        if let Some(of) = ready_of {
+            let rootfs = disks.join("rootfs.raw");
+            let vm_disks = self.data_dir.join("vm-disks");
+            let took = match rootfs.exists() {
+                true => Ok(false),
+                false => ready::take(&vm_disks, of, &rootfs).await,
+            };
+            match took {
+                Ok(true) => {
+                    let origin = Origin::Ready;
+                    return Ok(VmDisk { rootfs, origin });
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "copying the disk: no ready one")
+                }
+            }
+        }
         let (rootfs, made) = crate::storage::disk::DiskManager::new(
             vm_id.to_string(),
             source.to_path_buf(),
@@ -321,7 +354,7 @@ mod tests {
         assert!(error.contains("still arriving"), "{error}");
         assert!(source.exists());
         store
-            .take_with_extents(ID_A, &source, None)
+            .take_with_extents(ID_A, &source, None, None)
             .await
             .expect("a restore takes it");
         assert!(!source.exists());

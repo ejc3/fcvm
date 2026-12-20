@@ -34,17 +34,28 @@ impl DirWatch {
     /// Register an inotify watch on `dir` for file-appearance events
     /// (create, rename-in, close-after-write, attribute change).
     pub fn new(dir: &Path) -> anyhow::Result<Self> {
-        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        use nix::sys::inotify::AddWatchFlags;
+        Self::with(
+            dir,
+            AddWatchFlags::IN_CREATE
+                | AddWatchFlags::IN_MOVED_TO
+                | AddWatchFlags::IN_CLOSE_WRITE
+                | AddWatchFlags::IN_ATTRIB,
+        )
+    }
+
+    /// Like [`Self::new`], for files that go away: removed, or renamed to another directory.
+    pub fn of_removals(dir: &Path) -> anyhow::Result<Self> {
+        use nix::sys::inotify::AddWatchFlags;
+        Self::with(dir, AddWatchFlags::IN_DELETE | AddWatchFlags::IN_MOVED_FROM)
+    }
+
+    fn with(dir: &Path, events: nix::sys::inotify::AddWatchFlags) -> anyhow::Result<Self> {
+        use nix::sys::inotify::{InitFlags, Inotify};
         let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)
             .map_err(|e| anyhow::anyhow!("inotify_init1: {e}"))?;
         inotify
-            .add_watch(
-                dir,
-                AddWatchFlags::IN_CREATE
-                    | AddWatchFlags::IN_MOVED_TO
-                    | AddWatchFlags::IN_CLOSE_WRITE
-                    | AddWatchFlags::IN_ATTRIB,
-            )
+            .add_watch(dir, events)
             .map_err(|e| anyhow::anyhow!("inotify_add_watch {}: {e}", dir.display()))?;
         let raw = std::os::fd::AsFd::as_fd(&inotify).as_raw_fd();
         // SAFETY: `raw` belongs to `inotify`, which `Self` stores beside the `AsyncFd`, never
