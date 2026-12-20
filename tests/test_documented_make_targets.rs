@@ -138,6 +138,44 @@ fn readme_only_names_targets_that_exist() {
     );
 }
 
+/// Collect targets from backticked `make <target>` spans only, so prose such as
+/// "make sure" is not read as a target.
+fn backticked_make_targets(doc: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for span in doc.split('`').skip(1).step_by(2) {
+        if let Some(rest) = span.strip_prefix("make ") {
+            let target: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !target.is_empty() {
+                found.insert(target);
+            }
+        }
+    }
+    found
+}
+
+/// DESIGN.md and the repo instructions named `make container-test-root`, which
+/// the Makefile never defined (`No rule to make target`, exit 2).
+#[test]
+fn design_and_instructions_only_name_targets_that_exist() {
+    let makefile = makefile_targets(&repo_file("Makefile"));
+    for doc in ["DESIGN.md", ".claude/CLAUDE.md"] {
+        let documented = backticked_make_targets(&repo_file(doc));
+        assert!(
+            documented.contains("test-root"),
+            "the scan found no `make test-root` in {doc}, so it is not reading the document it \
+             thinks it is and cannot fail for the right reason"
+        );
+        let missing: Vec<&String> = documented.difference(&makefile).collect();
+        assert!(
+            missing.is_empty(),
+            "{doc} tells the reader to run make targets that do not exist: {missing:?}"
+        );
+    }
+}
+
 /// The metadata benchmarks must state which cache they are measuring.
 ///
 /// `single_op/getattr` and `single_op/lookup` used to stat one fixed path in a

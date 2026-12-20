@@ -1,0 +1,73 @@
+From d50458293ba11c0c80d49c86e2c3341b09b98272 Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:53:11 +0000
+Subject: [PATCH] af_unix: read a SEQPACKET message queued before the peer
+ closed
+
+A receive on a SOCK_SEQPACKET socket that finds the queue empty reports
+the end of the stream when the socket has been shut down for receiving.
+It looks at the queue under the queue lock and at sk_shutdown later,
+with neither lock held. The peer queues a message and then, closing,
+sets the shutdown, each under the receiver's state lock. A peer that
+does both between the two looks leaves its message in the queue
+behind a receive that returned 0, and a reader that stops at the end
+of the stream never sees it.
+
+podman exec reads the output of the command from conmon's attach
+socket that way: a non-blocking read on a SEQPACKET socket, where
+conmon sends the command's output and closes the socket when the
+command exits. Losing that race, podman exec exits 0 with no output
+(fcvm #2447). Two threads on one CPU, one sending a message and
+closing, the other reading without blocking, hit it 14 times in
+100,000 pairs on 7.3.6.
+
+After seeing the shutdown, take the state lock and compare the tail of
+the queue with the one the failed receive saw. A message queued since
+then is read before the end is reported. A peer cannot queue after the
+shutdown, so this goes round at most once per message. The blocking
+path, whose wait reports the shutdown with err 0, is covered the same
+way.
+---
+ net/unix/af_unix.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+index 6be50ef..464ce13 100644
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -2584,6 +2584,7 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
+ 
+ 	timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
+ 
++again:
+ 	do {
+ 		mutex_lock(&u->iolock);
+ 
+@@ -2606,9 +2607,22 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
+ 
+ 	if (!skb) { /* implies iolock unlocked */
+ 		/* Signal EOF on disconnected non-blocking SEQPACKET socket. */
+-		if (sk->sk_type == SOCK_SEQPACKET && err == -EAGAIN &&
+-		    (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN))
++		if (sk->sk_type == SOCK_SEQPACKET && (err == -EAGAIN || !err) &&
++		    (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)) {
++			bool queued;
++
++			/* The peer queues its last message and then shuts us
++			 * down, each under our state lock. A message it queued
++			 * after the look above is still in the queue: read it
++			 * before reporting the end of the stream.
++			 */
++			unix_state_lock(sk);
++			queued = READ_ONCE(sk->sk_receive_queue.prev) != last;
++			unix_state_unlock(sk);
++			if (queued)
++				goto again;
+ 			err = 0;
++		}
+ 		goto out;
+ 	}
+ 
+-- 
+2.43.0
+

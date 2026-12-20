@@ -19,6 +19,17 @@
 //!   may be gone. It is replaced under the lock of its image, and a restore holds that lock from
 //!   its check of the disk until the VMM has it open. A guest that has the store through a FUSE map
 //!   does not replace it ([`discard_incomplete`]).
+//!
+//! That lock is a flock, and it does not reach between a host and a guest that has the host's
+//! image cache through a FUSE map, so both can give one image disk its name at once (#2820). Two
+//! rules keep a table from passing for another disk's:
+//!
+//! - only a store's own machine names an image disk before it is whole. A guest waits until its
+//!   disk is whole and gives it the name without a table ([`prepare_staged`], [`publish_staged`]).
+//! - the table of an image disk is bound to it. It lies in a directory of its own beside the disk,
+//!   `<disk>.arrival-<id>`, with a link of the disk, and `<disk>.arriving` is a relative link to
+//!   it. A reader takes it for the disk's own only while that link of the disk is the file under
+//!   the disk's name ([`table_state`]), and a disk with another's table counts as incomplete.
 
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -67,9 +78,87 @@ pub fn is_table(path: &Path) -> bool {
         .is_some_and(|extension| extension == "arriving")
 }
 
-/// Whether the file at `path` lacks pieces.
-pub fn is_incomplete(path: &Path) -> Result<bool> {
+/// The directory of a bound table ends its disk's name with this and an id.
+const BOUND: &str = ".arrival-";
+/// The table, and the link of its disk, in that directory.
+const BOUND_TABLE: &str = "table";
+const BOUND_DISK: &str = "disk";
+
+/// What lies where the table of a file belongs.
+#[derive(Debug, PartialEq, Eq)]
+enum TableState {
+    None,
+    /// The file's own table, at this path.
+    Own(PathBuf),
+    /// A bound table whose disk is not the file there, or a bound table with no file.
+    Foreign,
+}
+
+/// The name of the directory that the bound table at `target`, a link's target, lies in.
+fn bound_dir(target: &Path) -> Option<&std::ffi::OsStr> {
+    use std::path::Component::Normal;
+    let mut parts = target.components();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Normal(dir)), Some(Normal(table)), None)
+            if table == BOUND_TABLE && dir.to_str().is_some_and(|dir| dir.contains(BOUND)) =>
+        {
+            Some(dir)
+        }
+        _ => None,
+    }
+}
+
+/// The bound directory that the table of the file at `path` names, if it is a bound one.
+fn bound_dir_of(path: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(table_of(path)).ok()?;
+    Some(path.with_file_name(bound_dir(&target)?))
+}
+
+/// Whose table lies beside the file at `path`. A table that is a file, or a link into memory, is
+/// the file's own: only a store's own machine names one, under the lock of the image, or it lies
+/// where no other machine writes (a snapshot's disks, an unpacked archive).
+fn table_state(path: &Path) -> Result<TableState> {
     let table = table_of(path);
+    let target = match std::fs::read_link(&table) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(TableState::None),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            return Ok(TableState::Own(table))
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", table.display())),
+    };
+    let Some(dir) = bound_dir(&target) else {
+        return Ok(TableState::Own(table));
+    };
+    let pinned = path.with_file_name(dir).join(BOUND_DISK);
+    let is_its = match (std::fs::metadata(path), std::fs::metadata(&pinned)) {
+        (Ok(disk), Ok(pinned)) => disk.dev() == pinned.dev() && disk.ino() == pinned.ino(),
+        _ => false,
+    };
+    Ok(if is_its {
+        TableState::Own(table)
+    } else {
+        TableState::Foreign
+    })
+}
+
+/// Why a disk with another disk's table is refused.
+fn foreign_table(path: &Path, act: &str) -> String {
+    format!(
+        "the table beside the disk {} is another disk's: an import on another machine that shares \
+         this store gave the image its disk at the same time. The machine that owns the store \
+         replaces it when it launches or imports the image; {act} after that",
+        path.display()
+    )
+}
+
+/// Whether the file at `path` lacks pieces. One with another disk's table counts as one that does.
+pub fn is_incomplete(path: &Path) -> Result<bool> {
+    let table = match table_state(path)? {
+        TableState::None => return Ok(false),
+        TableState::Foreign => return Ok(true),
+        TableState::Own(table) => table,
+    };
     let words = match std::fs::read(&table) {
         Ok(words) => words,
         // A link whose table is gone, as one in memory is after a restart, says that the file was
@@ -109,10 +198,11 @@ pub struct Pieces {
 impl Pieces {
     /// `None` for a file without a table, which is whole.
     pub fn of(path: &Path) -> Result<Option<Self>> {
-        let table = table_of(path);
-        if std::fs::symlink_metadata(&table).is_err() {
-            return Ok(None);
-        }
+        let table = match table_state(path)? {
+            TableState::None => return Ok(None),
+            TableState::Foreign => bail!(foreign_table(path, "write to it")),
+            TableState::Own(table) => table,
+        };
         let context = || format!("opening the table {}", table.display());
         let file = File::options()
             .read(true)
@@ -201,6 +291,9 @@ pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
         }
         return Err(error).with_context(|| format!("looking for the disk {}", path.display()));
     }
+    if table_state(path)? == TableState::Foreign {
+        anyhow::bail!(foreign_table(path, act));
+    }
     if std::fs::symlink_metadata(recording_mark_of(path)).is_ok() {
         anyhow::bail!(
             "the reads of the disk {} are being recorded (--record-disk-reads), so it counts as \
@@ -214,6 +307,15 @@ pub fn ensure_whole(path: &Path, act: &str) -> Result<()> {
          whole",
         path.display()
     )
+}
+
+/// Refuse to `act` on the disk at `path` when the table beside it is another disk's.
+pub fn ensure_own_table(path: &Path, act: &str) -> Result<()> {
+    ensure!(
+        table_state(path)? != TableState::Foreign,
+        foreign_table(path, act)
+    );
+    Ok(())
 }
 
 /// The files in `dir` that lack pieces: a snapshot's disks, or a VM's.
@@ -360,11 +462,18 @@ fn discard_incomplete_on(fs: StoreFs, path: &Path) -> Result<bool> {
         path.display()
     );
     // A table without its file is the state that a kill leaves here, and it is removed the
-    // next time.
+    // next time, with the directory of a bound one.
+    let bound = bound_dir_of(path);
     for file in [path.to_path_buf(), table_of(path)] {
         match std::fs::remove_file(&file) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             removed => removed.with_context(|| format!("removing {}", file.display()))?,
+        }
+    }
+    if let Some(dir) = bound {
+        match std::fs::remove_dir_all(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            removed => removed.with_context(|| format!("removing {}", dir.display()))?,
         }
     }
     Ok(true)
@@ -394,11 +503,30 @@ impl ArrivingDisk {
     fn open(path: PathBuf) -> Result<Self> {
         let open =
             |path: &Path| File::open(path).with_context(|| format!("opening {}", path.display()));
+        let disk = open(&path)?;
+        let TableState::Own(table) = table_state(&path)? else {
+            bail!(foreign_table(&path, "use it"));
+        };
         Ok(Self {
-            disk: open(&path)?,
-            table: open(&table_of(&path))?,
+            disk,
+            table: open(&table)?,
             found_at: path,
         })
+    }
+
+    /// How many pieces are there.
+    fn present(&self) -> Result<usize> {
+        let context = || format!("reading the table of {}", self.found_at.display());
+        let len = self.table.metadata().with_context(context)?.len();
+        let mut words = vec![0; usize::try_from(len)?];
+        self.table
+            .read_exact_at(&mut words, 0)
+            .with_context(context)?;
+        Ok(words
+            .chunks(4)
+            .skip(1)
+            .filter(|word| *word == PRESENT.to_ne_bytes())
+            .count())
     }
 
     /// Whether every piece is there. An error when one will not come.
@@ -474,6 +602,201 @@ fn drop_once_whole(disks: &[ArrivingDisk], every: Duration, drops: &[Duration]) 
     Ok(())
 }
 
+/// Make the image disk staged at `temp`, open as `file`, ready to be given its name in a store
+/// on `fs`. A whole one is synced. Runs before the lock of its image is taken, so that a launch of
+/// the image does not wait behind the flush of a disk.
+pub(crate) fn prepare_staged(temp: &Path, file: &File, fs: StoreFs) -> Result<()> {
+    prepare_staged_by(temp, file, fs, &|| std::thread::sleep(PIECE_LOOK_EVERY))
+}
+
+/// [`prepare_staged`] with what it does between two looks at the table, for the test.
+///
+/// A store mounted from another machine is not kept from the name by the lock, so there the disk
+/// is given its name only once it is whole: this waits for its pieces, and fails when none has
+/// come for as long as a VM would wait for one.
+pub(crate) fn prepare_staged_by(
+    temp: &Path,
+    file: &File,
+    fs: StoreFs,
+    pause: &dyn Fn(),
+) -> Result<()> {
+    if fs == StoreFs::Fuse && is_incomplete(temp)? {
+        let disk = ArrivingDisk::open(temp.to_path_buf())?;
+        let started = Instant::now();
+        let (mut present, mut last) = (disk.present()?, Instant::now());
+        while !disk.is_whole()? {
+            ensure!(
+                last.elapsed() < PIECE_TIMEOUT,
+                "no piece of the image disk {} came in {} s. On a store mounted from another \
+                 machine an image disk is given its name only once it is whole",
+                temp.display(),
+                PIECE_TIMEOUT.as_secs()
+            );
+            pause();
+            let now = disk.present()?;
+            if now > present {
+                (present, last) = (now, Instant::now());
+            }
+        }
+        info!(
+            disk = %temp.display(),
+            waited_ms = started.elapsed().as_millis() as u64,
+            "the image disk is whole; on a store mounted from another machine it is named only then"
+        );
+    }
+    // A disk that is still arriving cannot survive a crash whole, synced or not.
+    if !is_incomplete(temp)? {
+        file.sync_all()
+            .with_context(|| format!("syncing {}", temp.display()))?;
+    }
+    Ok(())
+}
+
+/// What [`publish_staged`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Publication {
+    /// The staged disk has the name, and a table beside it when it is still `arriving`.
+    Linked { arriving: bool },
+    /// Another file had the name, and keeps it.
+    NameTaken,
+}
+
+/// Give the image disk staged at `temp` (open as `file`, its table beside it while it is still
+/// arriving) the name `dest` in a store on `fs`, unless a whole file has that name. `digest` is
+/// the digest it will have once whole. The caller holds the lock of its image.
+pub(crate) fn publish_staged(
+    temp: &Path,
+    file: &File,
+    dest: &Path,
+    digest: Option<&str>,
+    fs: StoreFs,
+    owners: &Path,
+) -> Result<Publication> {
+    publish_staged_by(temp, file, dest, digest, fs, owners, &|_| {})
+}
+
+/// What [`publish_staged_by`] is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Give the table its name, if the disk is still arriving. Nothing has been named yet.
+    Table,
+    /// Link the disk.
+    Disk,
+}
+
+/// [`publish_staged`] with what runs before each of its steps, for the test.
+pub(crate) fn publish_staged_by(
+    temp: &Path,
+    file: &File,
+    dest: &Path,
+    digest: Option<&str>,
+    fs: StoreFs,
+    owners: &Path,
+    next: &dyn Fn(Next),
+) -> Result<Publication> {
+    discard_incomplete_on(fs, dest)?;
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return Ok(Publication::NameTaken);
+    }
+    next(Next::Table);
+    let bound = if is_incomplete(temp)? {
+        ensure!(
+            fs != StoreFs::Fuse,
+            "the image disk {} is still arriving, and on a store mounted from another machine it \
+             is given its name only once it is whole",
+            temp.display()
+        );
+        if let Some(digest) = digest {
+            declare(dest, digest, file)?;
+        }
+        Some(Bound::place(temp, dest, owners)?)
+    } else {
+        // A table that says the staged disk is whole is nobody else's.
+        match std::fs::remove_file(table_of(temp)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            removed => {
+                removed.with_context(|| format!("removing the table of {}", temp.display()))?
+            }
+        }
+        None
+    };
+    next(Next::Disk);
+    let linked = std::fs::hard_link(temp, dest);
+    let arriving = bound.is_some();
+    match (linked, bound) {
+        (Ok(()), bound) => {
+            if let Some(bound) = bound {
+                bound.keep();
+            }
+            Ok(Publication::Linked { arriving })
+        }
+        (Err(error), bound) => {
+            // A guest gave its whole disk the name meanwhile, and it is kept.
+            if let Some(bound) = bound {
+                bound.withdraw()?;
+            }
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(Publication::NameTaken);
+            }
+            Err(error).with_context(|| format!("linking {} to {}", temp.display(), dest.display()))
+        }
+    }
+}
+
+/// The table of an image disk that is still arriving, bound to it ([`table_state`]).
+struct Bound {
+    dir: crate::setup::StoreTemp,
+    link: PathBuf,
+    target: PathBuf,
+}
+
+impl Bound {
+    /// Move the table of `temp` into a directory of its own beside `dest`, with a link of `temp`,
+    /// and give it the name of `dest`'s table. The directory is recorded, so a kill before the disk
+    /// has its name leaves nothing of it.
+    fn place(temp: &Path, dest: &Path, owners: &Path) -> Result<Self> {
+        let name = dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .with_context(|| format!("{} names no disk", dest.display()))?;
+        let dir_name = format!("{name}{BOUND}{}", uuid::Uuid::new_v4().simple());
+        let path = dest.with_file_name(&dir_name);
+        let dir = crate::setup::StoreTemp::new_named_in(owners, &path)?;
+        let context = || {
+            format!(
+                "binding the table of {} to it in {}",
+                dest.display(),
+                path.display()
+            )
+        };
+        std::fs::create_dir(&path).with_context(context)?;
+        crate::setup::give_store_entry_to_invoker(&path);
+        std::fs::hard_link(temp, path.join(BOUND_DISK)).with_context(context)?;
+        std::fs::rename(table_of(temp), path.join(BOUND_TABLE)).with_context(context)?;
+        let (link, target) = (table_of(dest), Path::new(&dir_name).join(BOUND_TABLE));
+        std::os::unix::fs::symlink(&target, &link)
+            .with_context(|| format!("giving the table of {} its name", dest.display()))?;
+        Ok(Self { dir, link, target })
+    }
+
+    /// The disk has its name: the directory stays as long as the disk's table does.
+    fn keep(self) {
+        self.dir.keep();
+    }
+
+    /// The disk did not get its name: remove its table's name and its directory. Only a store's
+    /// own machine names a table here, under the lock of the image that the caller holds, so the
+    /// name that still points here is this one's.
+    fn withdraw(self) -> Result<()> {
+        if std::fs::read_link(&self.link).is_ok_and(|target| target == self.target) {
+            std::fs::remove_file(&self.link)
+                .with_context(|| format!("removing {}", self.link.display()))?;
+        }
+        drop(self.dir);
+        Ok(())
+    }
+}
+
 /// Move the table of the file at `from` to where the table of `to` belongs, before the file
 /// itself moves there: at a path that others look at, a file without its table would pass for a
 /// whole one. Whether there was a table.
@@ -492,6 +815,267 @@ pub fn move_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where one writer of an image disk is: about to wait for its pieces, or about to do what
+    /// [`Next`] says.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum At {
+        Waiting,
+        Next(Next),
+    }
+
+    /// The test's end of a writer that stops at each step until the test lets it go on.
+    struct Stops {
+        steps: std::sync::mpsc::Receiver<At>,
+        go: std::sync::mpsc::Sender<()>,
+    }
+
+    /// The writer's end.
+    struct Stop {
+        steps: std::sync::mpsc::Sender<At>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    fn stops() -> (Stops, Stop) {
+        let (steps, at) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel();
+        (Stops { steps: at, go }, Stop { steps, go: gone })
+    }
+
+    impl Stops {
+        /// The writer's next step, or `None` once it has finished.
+        fn next(&self) -> Option<At> {
+            self.steps.recv().ok()
+        }
+
+        fn go(&self) {
+            let _ = self.go.send(());
+        }
+    }
+
+    impl Stop {
+        fn at(&self, at: At) {
+            self.steps.send(at).unwrap();
+            self.go.recv().unwrap();
+        }
+    }
+
+    /// An image disk staged in `dir` for one writer, with its table: two pieces, the second
+    /// missing. The table is held open, so its pieces can come wherever it has been moved.
+    struct Staged {
+        path: PathBuf,
+        file: File,
+        table: File,
+    }
+
+    impl Staged {
+        fn new(dir: &Path, name: &str) -> Self {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![7; 8192]).unwrap();
+            write_table(&path, 8192, 0);
+            Self {
+                file: File::open(&path).unwrap(),
+                table: File::options()
+                    .read(true)
+                    .write(true)
+                    .open(table_of(&path))
+                    .unwrap(),
+                path,
+            }
+        }
+
+        /// The last piece comes.
+        fn fill(&self) {
+            self.table.write_all_at(&PRESENT.to_ne_bytes(), 8).unwrap();
+        }
+
+        fn inode(&self) -> u64 {
+            self.file.metadata().unwrap().ino()
+        }
+
+        /// One import of the image: the part before the lock of its image, then the part under it.
+        fn import(
+            &self,
+            dest: &Path,
+            fs: StoreFs,
+            owners: &Path,
+            stop: Stop,
+        ) -> Result<Publication> {
+            let waited = std::cell::Cell::new(false);
+            prepare_staged_by(&self.path, &self.file, fs, &|| {
+                if waited.replace(true) {
+                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    stop.at(At::Waiting);
+                }
+            })?;
+            publish_staged_by(&self.path, &self.file, dest, None, fs, owners, &|next| {
+                stop.at(At::Next(next))
+            })
+        }
+    }
+
+    /// Let a writer go on until it is about to link its disk (`true`) or has finished. A writer
+    /// that waits for its pieces gets them.
+    fn until_it_links(stops: &Stops, staged: &Staged) -> bool {
+        loop {
+            match stops.next() {
+                None => return false,
+                Some(At::Next(Next::Disk)) => return true,
+                Some(At::Waiting) => staged.fill(),
+                Some(At::Next(Next::Table)) => {}
+            }
+            stops.go();
+        }
+    }
+
+    /// Let a writer finish.
+    fn finish(stops: &Stops) {
+        stops.go();
+        while stops.next().is_some() {
+            stops.go();
+        }
+    }
+
+    /// Whether the disk at `dest`, which is one of `staged`, lacks pieces by its own table.
+    fn truly_incomplete(dest: &Path, staged: &[&Staged]) -> bool {
+        let at = std::fs::metadata(dest).unwrap().ino();
+        let staged = staged.iter().find(|it| it.inode() == at).unwrap();
+        let mut state = [0; 4];
+        staged.table.read_exact_at(&mut state, 8).unwrap();
+        state != PRESENT.to_ne_bytes()
+    }
+
+    /// #2820, the first case. A guest has the host's store through a FUSE map, and a flock does
+    /// not reach between them, so the two imports of one image run at once. The host gives its
+    /// table the name, then the guest, then the host links its disk. The guest's table said that
+    /// every piece was there once its own disk was whole, beside the host's disk that lacked one,
+    /// and a VM read zeros for it.
+    #[test]
+    fn a_guests_import_leaves_no_table_beside_the_hosts_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let owners = crate::reclaim::owner_dir_in(dir.path()).unwrap();
+        let dest = dir.path().join("abc.storage-v2.img");
+        let host = Staged::new(dir.path(), "host.tmp");
+        let guest = Staged::new(dir.path(), "guest.tmp");
+        let (hosted, guested) = std::thread::scope(|scope| {
+            // Made here, so that a failed assertion drops the test's ends and the writers stop.
+            let ((host_stops, host_stop), (guest_stops, guest_stop)) = (stops(), stops());
+            let guested = scope.spawn(|| guest.import(&dest, StoreFs::Fuse, &owners, guest_stop));
+            // The guest has found no disk under the name, or waits for its pieces.
+            let first = guest_stops.next().unwrap();
+            let hosted = scope.spawn(|| host.import(&dest, StoreFs::Other, &owners, host_stop));
+            assert!(until_it_links(&host_stops, &host));
+            if first == At::Waiting {
+                guest.fill();
+            }
+            guest_stops.go();
+            let guest_links = until_it_links(&guest_stops, &guest);
+            finish(&host_stops);
+            let hosted = hosted.join().unwrap();
+            guest.fill();
+            if guest_links {
+                finish(&guest_stops);
+            }
+            (hosted, guested.join().unwrap())
+        });
+        assert!(hosted.is_ok(), "{hosted:?}");
+        assert_eq!(
+            is_incomplete(&dest).unwrap(),
+            truly_incomplete(&dest, &[&host, &guest]),
+            "the guest's {guested:?}"
+        );
+    }
+
+    /// #2820, the first case the other way round: the guest gives its table the name, then the
+    /// host, then the guest links its disk. The host could not link its own and failed, and the
+    /// host's table beside the guest's whole disk said that it lacked a piece, so every launch
+    /// refused it.
+    #[test]
+    fn a_hosts_import_leaves_no_table_beside_the_guests_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let owners = crate::reclaim::owner_dir_in(dir.path()).unwrap();
+        let dest = dir.path().join("abc.storage-v2.img");
+        let host = Staged::new(dir.path(), "host.tmp");
+        let guest = Staged::new(dir.path(), "guest.tmp");
+        let (hosted, guested) = std::thread::scope(|scope| {
+            // Made here, so that a failed assertion drops the test's ends and the writers stop.
+            let ((host_stops, host_stop), (guest_stops, guest_stop)) = (stops(), stops());
+            let guested = scope.spawn(|| guest.import(&dest, StoreFs::Fuse, &owners, guest_stop));
+            // The guest waits for its pieces, if it does, and finds no disk under the name.
+            loop {
+                match guest_stops.next() {
+                    Some(At::Waiting) => guest.fill(),
+                    Some(At::Next(Next::Table)) => break,
+                    other => panic!("{other:?}"),
+                }
+                guest_stops.go();
+            }
+            let hosted = scope.spawn(|| host.import(&dest, StoreFs::Other, &owners, host_stop));
+            assert_eq!(host_stops.next(), Some(At::Next(Next::Table)));
+            guest_stops.go();
+            assert_eq!(guest_stops.next(), Some(At::Next(Next::Disk)));
+            host_stops.go();
+            assert_eq!(host_stops.next(), Some(At::Next(Next::Disk)));
+            finish(&guest_stops);
+            let guested = guested.join().unwrap();
+            finish(&host_stops);
+            guest.fill();
+            (hosted.join().unwrap(), guested)
+        });
+        assert!(guested.is_ok(), "{guested:?}");
+        assert!(hosted.is_ok(), "{hosted:?}");
+        assert_eq!(std::fs::metadata(&dest).unwrap().ino(), guest.inode());
+        assert_eq!(
+            is_incomplete(&dest).unwrap(),
+            truly_incomplete(&dest, &[&host, &guest])
+        );
+    }
+
+    /// A table bound to a disk is that disk's alone. Under the name of a disk that is another
+    /// file, it says nothing, and the disk counts as one that lacks pieces until the store's own
+    /// machine replaces it, with the table and its directory.
+    #[test]
+    fn a_bound_table_is_its_disks_only_while_the_disk_has_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let owners = crate::reclaim::owner_dir_in(dir.path()).unwrap();
+        let dest = dir.path().join("abc.storage-v2.img");
+        let host = Staged::new(dir.path(), "host.tmp");
+        let published =
+            publish_staged(&host.path, &host.file, &dest, None, StoreFs::Other, &owners).unwrap();
+        assert_eq!(published, Publication::Linked { arriving: true });
+        assert!(std::fs::symlink_metadata(table_of(&dest))
+            .unwrap()
+            .is_symlink());
+        assert_eq!(
+            table_state(&dest).unwrap(),
+            TableState::Own(table_of(&dest))
+        );
+        assert!(is_incomplete(&dest).unwrap());
+        host.fill();
+        assert!(is_whole(&dest).unwrap());
+
+        // Another file takes the name, as a guest's rename once did.
+        let other = dir.path().join("other");
+        std::fs::write(&other, vec![7; 8192]).unwrap();
+        std::fs::rename(&other, &dest).unwrap();
+        assert_eq!(table_state(&dest).unwrap(), TableState::Foreign);
+        assert!(is_incomplete(&dest).unwrap());
+        for refused in [
+            ensure_whole(&dest, "boot it").unwrap_err(),
+            ensure_own_table(&dest, "restore it").unwrap_err(),
+            Pieces::of(&dest).err().unwrap(),
+        ] {
+            assert!(refused.to_string().contains("another disk's"), "{refused}");
+        }
+        assert!(discard_incomplete_on(StoreFs::Fuse, &dest).is_err());
+        assert!(discard_incomplete_on(StoreFs::Other, &dest).unwrap());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
 
     #[test]
     fn a_file_is_incomplete_until_every_piece_is_present() {
