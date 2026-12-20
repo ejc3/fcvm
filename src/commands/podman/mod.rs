@@ -119,38 +119,49 @@ pub(crate) fn cached_image_archive(
     given: &std::path::Path,
     image_cache_dir: &std::path::Path,
 ) -> Result<PathBuf> {
-    cached_image_file(
-        given,
-        image_cache_dir,
-        crate::firecracker::ImageMode::Archive,
-    )
-}
-
-/// The copy of `given`, an image disk of `mode`, in the image cache.
-fn cached_image_file(
-    given: &std::path::Path,
-    image_cache_dir: &std::path::Path,
-    mode: crate::firecracker::ImageMode,
-) -> Result<PathBuf> {
-    let suffix = image_disk_suffix(mode);
+    let suffix = image_disk_suffix(crate::firecracker::ImageMode::Archive);
     let name = |digest: &str| format!("{digest}{suffix}");
     crate::setup::guest_files::copy_under_digest(given, image_cache_dir, name)
         .with_context(|| format!("image {}", given.display()))
+}
+
+/// The copy of the podman store `given` in the image cache. A `snapshot import` may be filling the
+/// same image disk. It holds the lock while it gives the disk and its table their names, and what a
+/// killed one left unfinished is replaced under that lock.
+async fn cached_podman_store(
+    given: &std::path::Path,
+    image_cache_dir: &std::path::Path,
+) -> Result<PathBuf> {
+    let suffix = image_disk_suffix(crate::firecracker::ImageMode::Overlay);
+    let name = |digest: &str| format!("{digest}{suffix}");
+    let context = || format!("image {}", given.display());
+    let read = crate::setup::guest_files::read_under_digest(given, image_cache_dir, name)
+        .with_context(context)?;
+    let stop = super::common::LifecycleReadyGate::new();
+    let _lock = super::common::unless_cancelled(
+        Some(&stop.cancellation_token()),
+        "the lock of the image",
+        lock_incomplete_image_disk(read.stored()),
+    )
+    .await?;
+    read.put().with_context(context)
 }
 
 /// Take an image given as a file: a Docker archive (`docker-archive:<path>`), which the guest
 /// loads, or a podman store (`podman-store:<path>`), which it mounts. The file's copy in the
 /// image cache is attached, so the host needs no podman. From here on the image goes by the
 /// name the file gives it.
-fn resolve_image_archive(args: &mut RunArgs, image_cache_dir: &std::path::Path) -> Result<()> {
+async fn resolve_image_archive(
+    args: &mut RunArgs,
+    image_cache_dir: &std::path::Path,
+) -> Result<()> {
     if let Some(given) = crate::image_archive::store_path_of(&args.image) {
         anyhow::ensure!(
             matches!(args.image_mode, None | Some(crate::cli::ImageMode::Overlay)),
             "{} is a podman store, which only --image-mode overlay attaches",
             args.image
         );
-        let mode = crate::firecracker::ImageMode::Overlay;
-        let disk = cached_image_file(&given, image_cache_dir, mode)?;
+        let disk = cached_podman_store(&given, image_cache_dir).await?;
         args.image = crate::image_archive::name_in_store(&disk)?;
         args.image_mode = Some(crate::cli::ImageMode::Overlay);
         args.image_disk_override = Some(disk);
@@ -1932,7 +1943,7 @@ async fn prepare_vm_for_lifecycle(
     validate_host_loopback_ports(&args)?;
 
     let port_mappings = publish_mappings(&args)?;
-    resolve_image_archive(&mut args, &paths::image_cache_dir())?;
+    resolve_image_archive(&mut args, &paths::image_cache_dir()).await?;
 
     // Parse the volume mappings (HOST:GUEST[:ro]) and refuse a mount point
     // inside a read-only map that does not have it. Done before the kernel,
@@ -4963,8 +4974,8 @@ mod tests {
     /// gives it, and podman on the host is asked for nothing. The cache's name for it is the
     /// digest of the attached bytes, which is the snapshot key's too, so a snapshot of one image
     /// never answers for another at the same path, and `snapshot export` accepts the disk.
-    #[test]
-    fn a_docker_archive_is_attached_from_the_image_cache_without_podman() {
+    #[tokio::test]
+    async fn a_docker_archive_is_attached_from_the_image_cache_without_podman() {
         let dir = tempfile::tempdir().unwrap();
         let (path, cache) = (dir.path().join("image.tar"), dir.path().join("cache"));
         let mut disks = vec![];
@@ -4972,7 +4983,7 @@ mod tests {
             crate::image_archive::tests::tagged(&path, tag);
             let mut args = test_args();
             args.image = format!("docker-archive:{}", path.display());
-            resolve_image_archive(&mut args, &cache).unwrap();
+            resolve_image_archive(&mut args, &cache).await.unwrap();
             assert_eq!(args.image, tag);
             assert_eq!(
                 resolve_image_mode(&args),
@@ -4991,15 +5002,15 @@ mod tests {
         let mut args = test_args();
         args.image = format!("docker-archive:{}", path.display());
         args.image_mode = Some(crate::cli::ImageMode::Overlay);
-        let refused = resolve_image_archive(&mut args, &cache).unwrap_err();
+        let refused = resolve_image_archive(&mut args, &cache).await.unwrap_err();
         let refused = format!("{refused:#}");
         assert!(refused.contains("--image-mode overlay"), "{refused}");
     }
 
     /// A podman store given as a file is attached as the overlay storage image it is, whatever
     /// image mode the kernel profile stands for, and refused with a mode that cannot attach it.
-    #[test]
-    fn a_podman_store_is_attached_as_the_overlay_image_it_is() {
+    #[tokio::test]
+    async fn a_podman_store_is_attached_as_the_overlay_image_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let (path, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
         let images = r#"[{"names":["localhost/www-container:latest"]}]"#;
@@ -5011,7 +5022,7 @@ mod tests {
             args
         };
         let mut args = given();
-        resolve_image_archive(&mut args, &cache).unwrap();
+        resolve_image_archive(&mut args, &cache).await.unwrap();
         assert_eq!(args.image, "localhost/www-container:latest");
         assert_eq!(
             resolve_image_mode(&args),
@@ -5026,10 +5037,49 @@ mod tests {
         for mode in [crate::cli::ImageMode::Archive, crate::cli::ImageMode::Btrfs] {
             let mut args = given();
             args.image_mode = Some(mode);
-            let refused = resolve_image_archive(&mut args, &cache).unwrap_err();
+            let refused = resolve_image_archive(&mut args, &cache).await.unwrap_err();
             let refused = format!("{refused:#}");
             assert!(refused.contains("only --image-mode overlay"), "{refused}");
         }
+    }
+
+    /// An import that was killed leaves its disk without some of the pieces. The launch has the
+    /// whole file, and was refused for good because of the disk under its name.
+    #[tokio::test]
+    async fn a_podman_store_replaces_the_disk_that_a_killed_import_left() {
+        use crate::storage::arrival::{is_whole, table_of};
+        let dir = tempfile::tempdir().unwrap();
+        let (given, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        std::fs::write(&given, [7u8; 9000]).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        let digest = crate::utils::given_file_digest(&given).unwrap();
+        let key = digest.trim_start_matches("sha256:").to_string();
+        let stored = cache.join(format!("{key}.storage-v2.img"));
+        std::fs::write(&stored, "a piece").unwrap();
+        std::fs::write(table_of(&stored), [0; 8]).unwrap();
+        assert_eq!(cached_podman_store(&given, &cache).await.unwrap(), stored);
+        assert!(is_whole(&stored).unwrap() && !table_of(&stored).exists());
+        assert_eq!(std::fs::read(&stored).unwrap(), [7u8; 9000]);
+
+        // An import has put only its table there. It links the disk before it gives the lock back.
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(table_of(&stored), [0; 8]).unwrap();
+        let held = lock_image_cache_entries(&cache, &key).unwrap();
+        let importer = {
+            let stored = stored.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let kept = table_of(&stored).exists() && !stored.exists();
+                std::fs::write(&stored, [7u8; 9000]).unwrap();
+                let whole = [1, crate::storage::arrival::PRESENT].map(u32::to_ne_bytes);
+                std::fs::write(table_of(&stored), whole.concat()).unwrap();
+                drop(held);
+                kept
+            })
+        };
+        assert_eq!(cached_podman_store(&given, &cache).await.unwrap(), stored);
+        assert!(importer.join().unwrap(), "the launch did not wait");
+        assert!(is_whole(&stored).unwrap() && table_of(&stored).exists());
     }
 
     /// The launch takes the image from the archive before it asks podman for a cache key.
