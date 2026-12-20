@@ -718,9 +718,14 @@ def tiles_of(state, mode):
         if not isinstance(view, dict) or not (view.get("frame_url") or view.get("frame_url_v4")):
             return None
         # The coordinator publishes the frame names on hello, before the frame socket listens; the
-        # host serves once it has reported (`report_at`), unless that report says `serving: false`.
-        report = view.get("report")
-        reported = view.get("report_at") is not None and isinstance(report, dict) and report.get("serving") is not False
+        # host serves once it has reported (`report_at`) since its latest hello, unless that report
+        # says `serving: false`. A hello replacing a held connection keeps the old report.
+        report, at = view.get("report"), view.get("report_at")
+        hello = max((h.get("last_at") for h in ((state.get("fleet") or {}).get("agents") or {}).get("hosts") or []
+                     if isinstance(h, dict) and h.get("name") == view.get("host") and type(h.get("last_at")) is int),
+                    default=None)
+        reported = (type(at) is int and (hello is None or at >= hello)
+                    and isinstance(report, dict) and report.get("serving") is not False)
         return [("fcvm", {
             "id": "renders",
             "half": "fcvm",
@@ -2477,6 +2482,9 @@ class Replacements:
                     else:
                         why = "reported it failed"
                     self._found[key] = f"after the probe the coordinator {why} and launched the tile again"
+                elif mode == "pages" and t.get("phase") == "starting":
+                    # The host is the tile: an agent dialing again keeps its renders running.
+                    self._found[key] = "after the probe the renders host had not reported since its latest hello"
                 elif t.get("phase", "running") not in ("running", "borrowed"):
                     self._found[key] = "after the probe the coordinator launched the tile again"
                 elif t.get("vm") != vm:

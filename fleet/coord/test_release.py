@@ -1225,6 +1225,25 @@ class PagesProbeTests(unittest.TestCase):
                 self.assertTrue(smoke.settled(ready, ("pages",)))
                 self.assertEqual([j[0] for j in smoke.sweep_jobs(ready, ("pages",), "v4", None, "v-1", [])[0]], ["pages"])
 
+    def test_a_report_from_before_the_hosts_latest_hello_is_not_serving(self):
+        # Codex on #2815: a new connection replacing a held one keeps the old report
+        # (fleet/core/src/renders.rs agent_hello), so a restarted host read as serving at once.
+        stale = self.state()
+        stale["renders"]["report_at"] = 2000
+        stale["fleet"] = {"agents": {"since": 1, "hosts": [{"name": "i-0example0renders", "first_at": 1000, "last_at": 3000}]}}
+        self.assertFalse(smoke.settled(stale, ("pages",)))
+        stale["renders"]["report_at"] = 3000
+        self.assertTrue(smoke.settled(stale, ("pages",)))
+
+    def test_a_renders_host_that_stopped_reporting_is_not_called_relaunched(self):
+        # Codex on #2815: an agent reconnecting without restarting its renders read as a relaunch.
+        before = self.state()
+        seen = smoke.Replacements([("pages", smoke.tiles_of(before, "pages")[0][1])])
+        after = self.state()
+        after["renders"].pop("report_at")
+        seen.see(after)
+        self.assertEqual(seen.found("pages", "renders"), "after the probe the renders host had not reported since its latest hello")
+
     def test_an_empty_page_list_fails(self):
         server = FakeRendersHost(self, "v4", (), {})
         p = self.probe(server, state=self.state(server, pages=()))
