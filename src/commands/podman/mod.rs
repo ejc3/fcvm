@@ -5069,6 +5069,20 @@ mod tests {
             (Some(named), Some((0, 1000)), "not to 0:0"),
         ];
         let mut refused = Vec::new();
+        // A file that is no ext4 image: debugfs's own message names the disk it opened.
+        let (plain, plain_cache) = (dir.join("plain.ext4"), dir.join("cache-plain"));
+        std::fs::write(&plain, [7u8; 9000]).unwrap();
+        let mut args = test_args();
+        args.image = format!("podman-store:{}", plain.display());
+        let error = resolve_image_archive(&mut args, &plain_cache)
+            .await
+            .unwrap_err();
+        refused.push((
+            "is no podman store",
+            plain,
+            plain_cache,
+            format!("{error:#}"),
+        ));
         for (index, (images, owner, why)) in cases.into_iter().enumerate() {
             let path = dir.join(format!("store{index}.ext4"));
             let cache = dir.join(format!("cache{index}"));

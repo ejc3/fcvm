@@ -119,7 +119,10 @@ pub fn name_in_store(store: &Path, given: &Path) -> Result<String> {
         format!(
             "{} is no podman store: reading {STORE_IMAGES} in it: {}",
             given.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            // debugfs names the disk it opened, which may be a copy under another name.
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .replace(&store.display().to_string(), &given.display().to_string())
         )
     })?;
     let [image] = images.as_slice() else {
