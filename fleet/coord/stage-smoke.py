@@ -717,10 +717,14 @@ def tiles_of(state, mode):
         view = state.get("renders")
         if not isinstance(view, dict) or not (view.get("frame_url") or view.get("frame_url_v4")):
             return None
+        # The coordinator publishes the frame names on hello, before the frame socket listens; the
+        # host serves once it has reported (`report_at`), unless that report says `serving: false`.
+        report = view.get("report")
+        reported = view.get("report_at") is not None and isinstance(report, dict) and report.get("serving") is not False
         return [("fcvm", {
             "id": "renders",
             "half": "fcvm",
-            "phase": "running",
+            "phase": "running" if reported else "starting",
             "host": view.get("host"),
             "pages": view.get("pages"),
             "frame_url": view.get("frame_url"),

@@ -1163,7 +1163,8 @@ class PagesProbeTests(unittest.TestCase):
 
     def state(self, server=None, family="v4", pages=PAGES):
         port = f":{server.port}" if server else ""
-        renders = {"host": "i-0example0renders", "pages": [{"id": p, "url": f"https://{p}/"} for p in pages]}
+        renders = {"host": "i-0example0renders", "pages": [{"id": p, "url": f"https://{p}/"} for p in pages],
+                   "report": {"serving": True}, "report_at": 1}
         if family == "v4":
             renders["frame_url_v4"] = f"wss://renders-h1-abcd1234-v4.tiles.fcvm.dev{port}/frames"
         else:
@@ -1207,6 +1208,22 @@ class PagesProbeTests(unittest.TestCase):
                 self.assertEqual(jobs, [])
                 self.assertEqual([(f.mode, f.error[1]) for f in failed],
                                  [("pages", "the coordinator reports no tiles of this mode")])
+
+    def test_a_renders_host_is_running_only_once_it_has_reported(self):
+        # Codex on #2815: the coordinator publishes the frame names on hello, before the host's
+        # frame socket listens; the first report is what says it serves (fleet/PROTOCOL.md,
+        # report_at "absent before the first"). A legacy report without `serving` counts.
+        named = self.state()
+        named["renders"].pop("report"); named["renders"].pop("report_at")
+        self.assertFalse(smoke.settled(named, ("pages",)))
+        jobs, failed = smoke.sweep_jobs(named, ("pages",), "v4", None, "v-1", [])
+        self.assertEqual((jobs, [(f.mode, f.error[1]) for f in failed]), ([], [("pages", "the tile is not running")]))
+        for report in ({"serving": True}, {}):
+            ready = self.state()
+            ready["renders"]["report"] = report
+            with self.subTest(report=report):
+                self.assertTrue(smoke.settled(ready, ("pages",)))
+                self.assertEqual([j[0] for j in smoke.sweep_jobs(ready, ("pages",), "v4", None, "v-1", [])[0]], ["pages"])
 
     def test_an_empty_page_list_fails(self):
         server = FakeRendersHost(self, "v4", (), {})
@@ -1405,6 +1422,7 @@ class ViewerPathFlowTests(unittest.TestCase):
                  "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
                             "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"},
                  "renders": {"host": "i-0example0renders", "pages": [{"id": "example.com", "url": "https://example.com/"}],
+                             "report": {}, "report_at": 1,
                              "frame_url": "wss://renders-h1-abcd1234.tiles.fcvm.dev/frames"}}
         class Live:
             def __init__(self, *a, **k):
@@ -2186,9 +2204,13 @@ class AttributionTests(unittest.TestCase):
         self.assertIn("--family v6 --modes", text)
         self.assertIn("--family v4 --single-family --modes", text)
         self.assertEqual(text.count("group: fleet-viewer-smoke"), 2)
-        # every job installs the pinned ffmpeg before its probe: prove_pages decodes each screenshot
-        for job in text.split("\n  ipv")[1:]:
-            self.assertIn("install-ffmpeg.sh", job.split("stage-smoke.py", 1)[0])
+        # every job runs the pinned ffmpeg install before its probe: prove_pages decodes each
+        # screenshot. Codex on #2815: a comment naming the script passed the first form of this.
+        jobs = text.split("\n  ipv")[1:]
+        self.assertEqual(len(jobs), 2)
+        for job in jobs:
+            before = job.split("stage-smoke.py", 1)[0]
+            self.assertRegex(before, r"(?m)^\s+run: \S*fleet/coord/install-ffmpeg\.sh ", job[:20])
         for path in os.listdir(os.path.join(root, ".github/workflows")):
             with open(os.path.join(root, ".github/workflows", path)) as f:
                 self.assertNotIn("fleet-pages-smoke.yml", f.read(), path)
