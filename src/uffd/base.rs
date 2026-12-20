@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
 use tokio::net::UnixListener;
@@ -465,44 +465,59 @@ impl MemoryBase {
 
     /// Let the VMM go on with its load, with the list or with one that names no page. The thread waits
     /// for the VMM to open the pipe, which one that takes no list never does (`end_giving`).
-    fn give_list(&self) -> Result<JoinHandle<std::io::Result<()>>> {
+    fn give_list(&self) -> Result<Giving> {
         let (list, pipe) = (self.list.clone(), self.list_pipe());
+        let (stopped, stop) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).context("making a pipe")?;
         let give = move || {
             let bytes = list.map(std::fs::read).transpose().unwrap_or_else(|error| {
                 warn!(target: "uffd", %error, "the VM runs without its list of pages");
                 None
             });
-            let mut pipe = File::options().write(true).open(pipe)?;
-            pipe.write_all(&bytes.unwrap_or_else(prefault_list::empty))
+            let pipe = File::options().write(true).open(pipe)?;
+            write_unless_stopped(&pipe, &bytes.unwrap_or_else(prefault_list::empty), &stopped)
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("fcvm-give".into())
             .spawn(give)
-            .context("starting the thread that gives the VMM its list")
+            .context("starting the thread that gives the VMM its list")?;
+        Ok(Giving { thread, stop })
     }
 
-    /// End the thread of `give_list` once the VMM is gone. If it still waits for a reader, or for room
-    /// in the pipe, a reader that comes and goes ends that.
-    async fn end_giving(&self, giving: JoinHandle<std::io::Result<()>>) {
-        let taken = giving.is_finished();
-        while !giving.is_finished() {
-            let reader = File::options()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(self.list_pipe());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            if let Err(error) = reader {
+    /// End the thread of `give_list` once the VMM is gone, or will be killed. Closing `stop` ends its
+    /// wait for room in the pipe, which a VMM that still has the pipe open and reads no more never
+    /// makes. A thread that still waits for a reader goes on once there is one, and so this one is
+    /// held until the thread has ended: a reader that came and went before the thread opened the
+    /// pipe would leave it waiting (#2848).
+    async fn end_giving(&self, giving: Giving) {
+        let Giving { thread, stop } = giving;
+        let taken = thread.is_finished();
+        drop(stop);
+        let reader = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(self.list_pipe());
+        let reader = match reader {
+            Ok(reader) => reader,
+            Err(error) => {
                 warn!(target: "uffd", %error, "could not end the thread that gives the list of pages");
                 return;
             }
-        }
-        match giving.join() {
-            Ok(Ok(())) if taken => {}
-            Ok(Err(error)) if taken => {
+        };
+        let ended = tokio::task::spawn_blocking(move || {
+            let ended = thread.join();
+            drop(reader);
+            ended
+        });
+        match ended.await {
+            Ok(Ok(Ok(()))) if taken => {}
+            Ok(Ok(Err(error))) if taken => {
                 warn!(target: "uffd", %error, "the VMM did not take its whole list of pages");
             }
-            Ok(_) => debug!(target: "uffd", "the VMM never took its list of pages"),
-            Err(_) => warn!(target: "uffd", "the thread that gives the list of pages panicked"),
+            Ok(Ok(_)) => debug!(target: "uffd", "the VMM never took its list of pages"),
+            Ok(Err(_)) | Err(_) => {
+                warn!(target: "uffd", "the thread that gives the list of pages panicked")
+            }
         }
     }
 
@@ -860,6 +875,44 @@ fn common(pages: &[(u64, u64)], holes: &[(u64, u64)], most: u64) -> Vec<(u64, u6
     both
 }
 
+/// The thread of `give_list`, and the end of a pipe that tells it to stop when it is closed.
+struct Giving {
+    thread: JoinHandle<std::io::Result<()>>,
+    stop: OwnedFd,
+}
+
+/// Write all of `bytes` to `pipe`, waiting for room in it until the other end of `stopped` is closed.
+fn write_unless_stopped(pipe: &File, mut bytes: &[u8], stopped: &OwnedFd) -> std::io::Result<()> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    // SAFETY: `pipe` is open for this call, and F_SETFL changes only its status flags.
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    while !bytes.is_empty() {
+        match (&*pipe).write(bytes) {
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut fds = [
+                    PollFd::new(pipe.as_fd(), PollFlags::POLLOUT),
+                    PollFd::new(stopped.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut fds, PollTimeout::NONE) {
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if fds[1].revents().is_some_and(|events| !events.is_empty()) {
+                    return Err(std::io::Error::other(
+                        "the VM ended before it took its list",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// The thread that answers a VM's faults, for as long as this lives.
 struct Answers {
     failed: tokio::sync::oneshot::Receiver<anyhow::Error>,
@@ -941,6 +994,7 @@ mod tests {
     use crate::storage::overlay::{write, MEMORY_NAME};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     const P: usize = PAGE as usize;
     const PAGES: usize = 16;
@@ -1057,22 +1111,28 @@ mod tests {
 
     /// Held memory with pages 1 to 3 and 6 to 11 of data, each filled with its number plus 1.
     async fn held(dir: &Path) -> Held {
+        // The owner-record check refuses a group-writable directory, which a tempdir is under umask 002.
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let list = dir.join("image.runs");
         let data = runs(&[(1, 3), (6, 6)]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         std::fs::write(&list, list_of(LEN, &data)).unwrap();
         let from = dir.join("sender.sock");
         let sender = {
             let from = from.clone();
+            let stop = stop.clone();
             std::thread::spawn(move || {
+                // None once the test has given up on `hold`, so a refusal ends this thread too.
                 let connect = || loop {
                     match UnixStream::connect(&from) {
-                        Ok(stream) => return stream,
+                        Ok(stream) => return Some(stream),
+                        Err(_) if stop.load(std::sync::atomic::Ordering::Acquire) => return None,
                         Err(_) => std::thread::sleep(Duration::from_millis(1)),
                     }
                 };
-                let mut control = connect();
+                let Some(mut control) = connect() else { return };
                 control.write_all(b"C{\"hello\":1}\n").unwrap();
-                let mut stream = connect();
+                let Some(mut stream) = connect() else { return };
                 stream.write_all(b"D").unwrap();
                 for (at, len) in data {
                     let mut frame = 1u32.to_le_bytes().to_vec();
@@ -1091,8 +1151,14 @@ mod tests {
         };
         let runs = MemoryRuns::read(&list).unwrap();
         let file = hold(runs, OF, &from, dir, &CancellationToken::new()).await;
+        // A refusal leaves nothing to connect to: stop the sender and report the error at once.
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => panic!("hold refused the memory: {error:#}"),
+        };
         sender.join().unwrap();
-        file.unwrap().expect("the memory is held")
+        file.expect("the memory is held")
     }
 
     /// Memory of this process that maps `base` as a VMM does, registered as one registers it.
@@ -1438,6 +1504,27 @@ mod tests {
             let ended = tokio::time::timeout(Duration::from_secs(10), server.end_giving(giving));
             ended.await.expect("the thread still waits");
         }
+    }
+
+    /// A VMM that still has the pipe open and reads no more of it (its faults went unanswered, and
+    /// it is killed only after `end_giving`) does not keep the thread, or the server, waiting: no
+    /// reader that comes and goes can make the thread's write fail while the VMM is a reader (#2848).
+    #[tokio::test]
+    async fn the_thread_that_gives_the_list_ends_while_the_vmm_holds_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let name = path_of(&base);
+        let path = dir.path().join(prefault_list::FILE);
+        std::fs::write(&path, vec![0; 1 << 20]).unwrap();
+        let mut server = MemoryBase::bind(dir.path(), &name, OF, LEN, None).unwrap();
+        server.list = Some(path);
+        let giving = server.give_list().unwrap();
+        // It waits for the thread to open the other end, which then fills the pipe and waits for room.
+        let mut vmm = File::open(server.list_pipe()).unwrap();
+        vmm.read_exact(&mut [0; 8]).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(60), server.end_giving(giving));
+        ended.await.expect("the thread still waits");
+        drop(vmm);
     }
 
     #[test]

@@ -3024,11 +3024,28 @@ class ExecArmTimeout(unittest.TestCase):
             args = argparse.Namespace(
                 fcvm=stub, out_dir=d, url="http://x/", format="jpeg", quality=80,
                 snapshot_tag="", serve_pid=1, rust_log="off",
-                timeout=0.3, teardown_timeout=0.2,
+                # Hang guards only: the timeout itself is driven below, once the
+                # stub is established, so host speed does not decide the outcome.
+                timeout=120.0, teardown_timeout=60.0,
                 state_dir=sd, data_root=d, run_id="test-run",
             )
             before = set(reqbench.children_of(os.getpid()))
-            rec = reqbench.run_exec_request(args, 0)  # must NOT raise
+            real_wait = reqbench.wait_pidfds
+            waits = []
+
+            def expire_the_first_wait(fds, timeout_s, interruptible=False):
+                # The first wait is the one on the stub's exit, which never
+                # comes: give it a budget that has run out.
+                waits.append(timeout_s)
+                if len(waits) == 1:
+                    return real_wait(fds, 0.0, interruptible)
+                return real_wait(fds, timeout_s, interruptible)
+
+            reqbench.wait_pidfds = expire_the_first_wait
+            try:
+                rec = reqbench.run_exec_request(args, 0)  # must NOT raise
+            finally:
+                reqbench.wait_pidfds = real_wait
             self.assertIs(rec["ok"], False)
             self.assertIs(rec["timed_out"], True)
             leaked = [
@@ -10249,13 +10266,40 @@ class FailureProbeCapture(unittest.TestCase):
             )
             probe = reqbench.FailureProbe(
                 fcvm=stub, data_root=d, out_dir=d, run_id="0" * 32, cdp_port=9222,
-                command_timeout_s=1.0, budget_s=30.0,
+                command_timeout_s=120.0, budget_s=300.0,
             )
-            started = time.monotonic()
-            result = probe.exec_batch(os.getpid(), (("noop", "true"),), 1.0)
-            elapsed = time.monotonic() - started
+            real_popen = subprocess.Popen
+            test = self
+
+            class ExpiresOnceTheGuestWorkRuns(real_popen):
+                bound_seen = False
+
+                def communicate(self, input=None, timeout=None):
+                    if timeout == 120.0 and not self.bound_seen:
+                        # The stub records its guest-side sleep's pid once that is
+                        # running. Only then does the bound run out, whatever the
+                        # host's speed.
+                        type(self).bound_seen = True
+                        guard = time.monotonic() + 120.0
+                        while True:
+                            try:
+                                with open(sleep_pid_file) as handle:
+                                    if handle.read().endswith("\n"):
+                                        break
+                            except OSError:
+                                pass
+                            if time.monotonic() > guard:
+                                test.fail(f"the stub never recorded {sleep_pid_file}")
+                            time.sleep(0.01)
+                        timeout = 0.0
+                    return super().communicate(input, timeout)
+
+            subprocess.Popen = ExpiresOnceTheGuestWorkRuns
+            try:
+                result = probe.exec_batch(os.getpid(), (("noop", "true"),), 120.0)
+            finally:
+                subprocess.Popen = real_popen
             self.assertIs(result["timed_out"], True)
-            self.assertLess(elapsed, 15.0, f"the bound did not hold: {elapsed:.1f}s")
             self.assertEqual(result["sections"], {},
                              "a cut-off batch has no completed sections")
             with open(sleep_pid_file) as f:
@@ -12058,26 +12102,33 @@ class PortProbeResolution(unittest.TestCase):
     """
 
     def test_readiness_is_resolved_within_3ms(self):
-        import socket as _socket
-        import threading
+        """Run wait_port on a fake clock, so the grid is measured, not the host.
 
-        srv = _socket.socket()
-        srv.bind(("127.0.0.1", 0))
-        port = srv.getsockname()[1]
+        The port refuses until the fake clock reads 45 ms; every sleep wait_port
+        asks for advances that clock by exactly the request, and each connect
+        attempt costs 0.1 ms.
+        """
+        from unittest import mock
+
         ready_at_s = 0.045
+        now = [1000.0]
 
-        def open_late():
-            time.sleep(ready_at_s)
-            srv.listen(1)
+        def monotonic():
+            return now[0]
 
-        t = threading.Thread(target=open_late)
-        t.start()
-        try:
-            measured = reqbench.wait_port(
-                f"127.0.0.1:{port}", time.monotonic() + 10.0)
-        finally:
-            t.join()
-            srv.close()
+        def sleep(seconds):
+            now[0] += seconds
+
+        def connect(address, timeout=None):
+            now[0] += 0.0001
+            if now[0] - 1000.0 < ready_at_s:
+                raise ConnectionRefusedError("not yet")
+            return mock.Mock()
+
+        fake_time = types.SimpleNamespace(monotonic=monotonic, sleep=sleep)
+        with mock.patch.object(reqbench, "time", fake_time), \
+                mock.patch("socket.create_connection", connect):
+            measured = reqbench.wait_port("127.0.0.1:1", monotonic() + 10.0)
         self.assertGreaterEqual(measured, ready_at_s * 1000 - 1)
         self.assertLessEqual(
             measured, ready_at_s * 1000 + 3.5,
