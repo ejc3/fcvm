@@ -1216,7 +1216,18 @@ impl<W: Write> ArchiveWriter<W> {
     /// reading only its data runs. Fails once an external file has been appended. Finding
     /// the runs moves the offset of `file`; the data is read at explicit offsets.
     pub fn append_snapshot_file(&mut self, relative: &Path, file: &File) -> Result<EntryRecord> {
-        self.append_snapshot_entry(relative, file, None)
+        self.append_snapshot_entry(relative, file, None, None)
+    }
+
+    /// [`ArchiveWriter::append_snapshot_file`], showing `piece` the file's data as
+    /// [`ArchiveWriter::append_external_with`] does.
+    pub fn append_snapshot_file_with(
+        &mut self,
+        relative: &Path,
+        file: &File,
+        mut piece: impl FnMut(u64, &[u8]) -> Result<()> + Send,
+    ) -> Result<EntryRecord> {
+        self.append_snapshot_entry(relative, file, None, Some(&mut piece))
     }
 
     /// [`ArchiveWriter::append_snapshot_file`] with only the `runs` of the file, which are all of
@@ -1227,7 +1238,7 @@ impl<W: Write> ArchiveWriter<W> {
         file: &File,
         runs: FileRuns,
     ) -> Result<EntryRecord> {
-        self.append_snapshot_entry(relative, file, Some(runs))
+        self.append_snapshot_entry(relative, file, Some(runs), None)
     }
 
     fn append_snapshot_entry(
@@ -1235,6 +1246,7 @@ impl<W: Write> ArchiveWriter<W> {
         relative: &Path,
         file: &File,
         runs: Option<FileRuns>,
+        piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         self.guard(|writer| {
             writer.room_for_a_file()?;
@@ -1250,7 +1262,7 @@ impl<W: Write> ArchiveWriter<W> {
                 parse_entry_name(&name)? == EntryName::Snapshot(relative.to_path_buf()),
                 "the snapshot file name {relative:?} is not a plain relative path"
             );
-            writer.append_sparse(name, file, runs, None)
+            writer.append_sparse(name, file, runs, piece)
         })
     }
 
