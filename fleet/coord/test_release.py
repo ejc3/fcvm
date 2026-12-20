@@ -2851,7 +2851,10 @@ class ResolveTests(unittest.TestCase):
 
     def test_a_reply_to_another_query_is_ignored(self):
         v4 = socket.inet_aton("192.0.2.1")
-        got = self.ask(lambda q: [b"\x00\x00" + self.reply(q)[2:], self.reply(q, records=[(1, v4)])], qtype=1)
+        # Query ids are random and can be any value, so the other id is made from this one. Id 0
+        # is the one a fixed foreign id of 0 failed on, once in 65,536 runs.
+        with patch.object(smoke.os, "urandom", bytes):
+            got = self.ask(lambda q: [bytes([q[0] ^ 1]) + self.reply(q)[1:], self.reply(q, records=[(1, v4)])], qtype=1)
         self.assertEqual([str(a) for a in got], ["192.0.2.1"])
 
     def test_nxdomain_servfail_and_truncation_fail(self):
