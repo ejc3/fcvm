@@ -1,7 +1,7 @@
 //! `fcvm snapshot prefault-list`: which pages of its snapshot's memory a running VM used, kept for
 //! the VMs that `snapshot run --memory-base` starts on that snapshot (`storage::prefault_list`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -17,21 +17,17 @@ use crate::state::{StateManager, VmState};
 use crate::storage::guest_memory::PageTable;
 use crate::storage::prefault_list::{self, map_file, MOST_WRITTEN};
 use crate::storage::SnapshotConfig;
+use crate::uffd::MemoryBase;
 
 /// How much of a list a slow host copies in a second, in MiB. The load has the time for a quarter of
 /// the VM's memory, the most that a list can have written.
 const SLOWEST: u64 = 50;
 
-/// What a VM of the snapshot with this `config` on held memory gets put in before it runs: the pages on
-/// the list of the snapshot whose memory is held, this one or the one that it is an overlay on. The
-/// caller has locked both.
+/// The list of the snapshot whose memory is held for a VM of the snapshot with this `config`: this one
+/// or the one that it is an overlay on. The caller has locked both.
 ///
 /// The VM runs without a list as well, so one that is damaged or of another snapshot is logged.
-pub(crate) fn for_restore(
-    config: &SnapshotConfig,
-    map: bool,
-    stop: &CancellationToken,
-) -> Option<Prefault> {
+pub(crate) fn list_for(config: &SnapshotConfig, map: bool) -> Option<PathBuf> {
     let memory_mib = u64::from(config.metadata.memory_mib);
     let found = snapshot_of(&config.disk_path)
         .and_then(|dir| prefault_list::find(dir, memory_mib << 20))
@@ -46,12 +42,25 @@ pub(crate) fn for_restore(
     if map && found.is_none() {
         info!(snapshot = %config.name, "no list of pages to use: --prefault-map does nothing");
     }
-    Some(Prefault {
-        list: found?,
+    found
+}
+
+/// What the VMM of a VM with `memory_mib` of memory is told of the list that the server of its held
+/// memory gives it.
+pub(crate) fn from_server(
+    server: &MemoryBase,
+    memory_mib: u32,
+    map: bool,
+    stop: &CancellationToken,
+) -> Prefault {
+    Prefault {
+        list: server.list_pipe(),
+        listed: server.has_list(),
         map,
-        within: Duration::from_secs(memory_mib / MOST_WRITTEN / SLOWEST),
+        wait: server.has_overlay(),
+        within: Duration::from_secs(u64::from(memory_mib) / MOST_WRITTEN / SLOWEST),
         stop: stop.clone(),
-    })
+    }
 }
 
 /// Log what the Firecracker with this `log` did with the list that its load was given. It answers the

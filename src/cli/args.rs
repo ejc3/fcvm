@@ -2099,7 +2099,8 @@ pub enum SnapshotCommands {
     ///
     /// The list is kept in the snapshot's directory, and an archive of the snapshot carries it. A VM
     /// that `snapshot run --memory-base` starts on the snapshot, or on an overlay on it, then has the
-    /// pages that this one wrote before it runs, which costs it their size in memory of its own.
+    /// pages that this one wrote before it runs, and gets the listed pages of zeros while it starts,
+    /// which costs it their size in memory of its own.
     /// The VM runs with `snapshot run --memory-base`. Record it once, when it has done what the next
     /// ones do first. Prints one line of JSON.
     PrefaultList(SnapshotPrefaultListArgs),

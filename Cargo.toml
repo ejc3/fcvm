@@ -55,7 +55,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-log = "0.2"  # Bridge log crate to tracing (for fuse-backend-rs)
 libc = "0.2"
-nix = { version = "0.32", features = ["sched", "net", "fs", "dir", "user", "mount", "signal", "term", "inotify", "uio"] }
+nix = { version = "0.32", features = ["sched", "net", "fs", "dir", "user", "mount", "signal", "term", "inotify", "uio", "poll"] }
 jiff = { version = "1", features = ["serde"] }
 tempfile = "3"
 rand = "0.10"

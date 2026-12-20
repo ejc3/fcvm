@@ -5223,23 +5223,29 @@ async fn cmd_snapshot_run_inner(
             .as_ref()
             .map(|_| Overlay::open(&paths::snapshot_dir().join(&snapshot_name), MEMORY_NAME))
             .transpose());
-        let server = setup_try!(crate::uffd::MemoryBase::bind(
+        let list = super::snapshot_prefault::list_for(&snapshot_config, args.prefault_map);
+        let mut server = setup_try!(crate::uffd::MemoryBase::bind(
             &data_dir,
             base,
             held_generation,
             u64::from(snapshot_config.metadata.memory_mib) << 20,
             overlay,
         ));
+        if let Some(list) = list {
+            server = setup_try!(server.with_list(list));
+        }
+        let prefault = super::snapshot_prefault::from_server(
+            &server,
+            snapshot_config.metadata.memory_mib,
+            args.prefault_map,
+            &cancel,
+        );
         let socket_path = server.socket_path();
         let server_cancel = setup.implicit_uffd_cancel.clone();
         setup.implicit_uffd_handle = Some(tokio::spawn(server.run(server_cancel)));
         MemoryBackend::UffdMinor {
             socket_path,
-            prefault: super::snapshot_prefault::for_restore(
-                &snapshot_config,
-                args.prefault_map,
-                &cancel,
-            ),
+            prefault: Some(prefault),
         }
     } else if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a

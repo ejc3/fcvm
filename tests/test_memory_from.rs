@@ -495,6 +495,9 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
         args
     };
     let second = format!("{clone}-2");
+    // The held memory outlives the VMs on it, and the memory of every one of them counts it.
+    let pages_held = || -> Result<u64> { Ok(std::fs::metadata(held)?.blocks() / 8) };
+    let pages_of_the_base = pages_held()?;
     // A VM starts with a damaged list as without one. It writes most of the file's pages with the
     // bytes that they have. The VMs after it have those pages for themselves before they write them.
     assert_eq!(std::fs::read(&list_of_pages)?, b"no list");
@@ -515,8 +518,13 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
         private >= without + 70_000_000,
         "the pages of the list are not the VM's own: {private} bytes with it, {without} without"
     );
-    common::exec_in_vm(first_pid, &[write]).await?;
+    // Both write and read memory that was free when the snapshot was made, so zeros in the base.
+    let fresh = "head -c 60000000 /dev/zero > /dev/shm/fresh && sha256sum < /dev/shm/fresh";
+    let zeros = common::exec_in_vm(first_pid, &[fresh]).await?;
+    assert_eq!(common::exec_in_vm(second_pid, &[fresh]).await?, zeros);
     assert_eq!(common::exec_in_vm(second_pid, &[sum]).await?, before);
+    let grew = "the VMs added pages to the held memory";
+    assert_eq!(pages_held()?, pages_of_the_base, "{grew}");
     let data: u64 = base.runs.iter().map(|(_, len)| len).sum();
     println!("the image has {data} bytes of data, and a VM without a list {without} of its own");
     assert!(
@@ -524,7 +532,33 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
         "{without} of {data} bytes are the VM's own"
     );
     common::kill_process(first_pid).await;
-    common::kill_process(second_pid).await;
+    // The VM ends with the process that answers its faults, also while it waits for an answer.
+    let vmm = vmm_of(second_pid)?;
+    let touch =
+        "(while :; do head -c 200000000 /dev/zero > /dev/shm/more; rm /dev/shm/more; done) \
+                 > /dev/null 2>&1 &";
+    common::exec_in_vm(second_pid, &[touch]).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second_process = nix::unistd::Pid::from_raw(second_pid as i32);
+    nix::sys::signal::kill(second_process, nix::sys::signal::Signal::SIGKILL)?;
+    let killed = Instant::now();
+    let runs = || {
+        std::fs::read_to_string(format!("/proc/{vmm}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    while runs() {
+        assert!(
+            killed.elapsed() < Duration::from_secs(20),
+            "Firecracker outlives the fcvm that answered its faults"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The host's KVM finished the fault that waited, without an answer from fcvm.
+    let after_the_kill = pages_held()?;
+    println!(
+        "the kill added {} pages",
+        after_the_kill - pages_of_the_base
+    );
 
     let brought = brought.to_str().context("a path in UTF-8")?;
     let install = |on| {
@@ -564,6 +598,8 @@ async fn test_vms_share_held_memory_and_one_brings_an_overlay() -> Result<()> {
     assert_eq!(common::exec_in_vm(third_pid, &[sum]).await?, after);
     let read = "echo 3 > /proc/sys/vm/drop_caches && sha256sum < /root/new";
     assert_eq!(common::exec_in_vm(third_pid, &[read]).await?, on_disk);
+    // Its overlay has pages where the base has zeros.
+    assert_eq!(pages_held()?, after_the_kill, "{grew}");
     common::kill_process(third_pid).await;
 
     // The overlay has no disks of its own.
@@ -602,12 +638,35 @@ fn disk_inode_of(pid: u32) -> Result<u64> {
     anyhow::bail!("the VMM of {pid} has no root disk open")
 }
 
+/// Holds the memory of `snapshot`, whose image is on this host. Returns the command that holds it and
+/// the path that it printed.
+async fn hold_image(snapshot: &str) -> Result<(tokio::process::Child, String)> {
+    let mut hold = tokio::process::Command::new(common::find_fcvm_binary()?);
+    hold.args(["snapshot", "hold", snapshot])
+        .stdout(std::process::Stdio::piped());
+    common::set_test_pdeathsig(&mut hold);
+    let mut hold = hold.spawn()?;
+    let mut said = String::new();
+    let mut stdout = tokio::io::BufReader::new(hold.stdout.take().context("its stdout")?);
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut said),
+    )
+    .await
+    .context("the memory is not held")??;
+    let said: serde_json::Value = serde_json::from_str(&said)?;
+    let held = said["memory_base"].as_str().context("no memory_base")?;
+    Ok((hold, held.to_string()))
+}
+
 /// The host that saved an overlay starts a VM from it on the memory of the base's own image, with no
 /// archive and no sender. A VM of the base runs on that memory too.
 #[tokio::test]
 async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result<()> {
     let (baseline, clone, snapshot, changed) = common::unique_names("memory-here");
-    let _delete = Delete([&snapshot, &changed]);
+    let again = format!("{changed}-again");
+    let round = format!("{changed}-round");
+    let _delete = Delete([&snapshot, &changed, &again, &round]);
     let start = async |args: &[&str], name: &str| -> Result<(tokio::process::Child, u32)> {
         let started = common::spawn_fcvm_with_logs(args, name).await?;
         common::poll_health_by_pid(started.1, 180).await?;
@@ -648,21 +707,8 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
         fcvm(&["snapshot", "hold", &changed]).await.unwrap_err()
     );
     assert!(refused.contains("is not on this host"), "{refused}");
-    let mut hold = tokio::process::Command::new(common::find_fcvm_binary()?);
-    hold.args(["snapshot", "hold", &snapshot])
-        .stdout(std::process::Stdio::piped());
-    common::set_test_pdeathsig(&mut hold);
-    let mut hold = hold.spawn()?;
-    let mut said = String::new();
-    let mut stdout = tokio::io::BufReader::new(hold.stdout.take().context("its stdout")?);
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut said),
-    )
-    .await
-    .context("the memory is not held")??;
-    let said: serde_json::Value = serde_json::from_str(&said)?;
-    let held = said["memory_base"].as_str().context("no memory_base")?;
+    let (mut hold, held) = hold_image(&snapshot).await?;
+    let held = held.as_str();
     let pool = fcvm::paths::vm_disks_dir().join(".pool");
     let of = generation_of(&snapshot)?;
     let ready = || -> Result<Option<PathBuf>> {
@@ -697,11 +743,103 @@ async fn test_an_overlay_runs_on_a_base_whose_memory_is_on_this_host() -> Result
             copy,
             "{tag} runs on a disk of its own making"
         );
-        common::kill_process(pid).await;
+        if tag == &changed {
+            common::kill_process(pid).await;
+        } else {
+            // An overlay and a snapshot of a VM on held memory: what it wrote over the base's pages
+            // and over the base's zeros.
+            let write = "head -c 30000000 /dev/zero > /dev/shm/zeros \
+                && head -c 30000000 /dev/urandom > /dev/shm/fresh \
+                && head -c 5000000 /dev/urandom | dd of=/dev/shm/big conv=notrunc bs=1M 2> /dev/null";
+            let sums = "sha256sum /dev/shm/big /dev/shm/fresh /dev/shm/zeros";
+            let wrote = common::exec_in_vm(pid, &[&format!("{write} && {sums}")]).await?;
+            let by_pid = pid.to_string();
+            let save = ["snapshot", "create", "--pid", &by_pid, "--tag", &again];
+            fcvm(&[&save[..], &["--overlay"]].concat()).await?;
+            common::create_snapshot_by_pid(pid, &round).await?;
+            common::kill_process(pid).await;
+            let name = format!("{again}-vm");
+            let run = ["snapshot", "run", "--snapshot", &again, "--name", &name];
+            let (_vm, pid) = start(&[&run[..], &["--memory-base", held]].concat(), &name).await?;
+            assert_eq!(common::exec_in_vm(pid, &[sums]).await?, wrote);
+            common::kill_process(pid).await;
+            let run = ["snapshot", "run", "--snapshot", &round, "--name", &clone];
+            let (_vm, pid) = start(&run, &clone).await?;
+            assert_eq!(common::exec_in_vm(pid, &[sums]).await?, wrote);
+            common::kill_process(pid).await;
+        }
     }
     let holder = nix::unistd::Pid::from_raw(hold.id().context("the holder")? as i32);
     nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGTERM)?;
     hold.wait().await?;
     assert_eq!(ready()?, None, "the hold left its copy");
+    Ok(())
+}
+
+/// A VM on held memory gives memory back to the host, pages of the held memory and pages of its own. The
+/// guest keeps its data, and what it gets for new memory is its own.
+#[tokio::test]
+async fn test_a_vm_on_held_memory_gives_memory_back() -> Result<()> {
+    let (baseline, clone, snapshot, _) = common::unique_names("memory-balloon");
+    let _delete = Delete([&snapshot]);
+    let run = ["podman", "run", "--name", &baseline, "--no-snapshot"];
+    let run = [
+        &run[..],
+        &["--mem", "2048", "--balloon", "0", common::TEST_IMAGE],
+    ]
+    .concat();
+    let (_child, pid) = common::spawn_fcvm_with_logs(&run, &baseline).await?;
+    common::poll_health_by_pid(pid, 180).await?;
+    // The freed file leaves pages with data that the guest does not use: the balloon gets those.
+    let fill = "head -c 100000000 /dev/urandom > /dev/shm/big && \
+                head -c 400000000 /dev/urandom > /dev/shm/freed && rm /dev/shm/freed && \
+                sha256sum < /dev/shm/big";
+    let sum = common::exec_in_vm(pid, &[fill]).await?;
+    common::create_snapshot_by_pid(pid, &snapshot).await?;
+    common::kill_process(pid).await;
+
+    let (mut hold, held) = hold_image(&snapshot).await?;
+    let blocks = || -> Result<u64> { Ok(std::fs::metadata(&held)?.blocks()) };
+    let before = blocks()?;
+    let on_base = ["snapshot", "run", "--snapshot", &snapshot, "--name", &clone];
+    let on_base = [&on_base[..], &["--memory-base", &held]].concat();
+    let (_vm, pid) = common::spawn_fcvm_with_logs(&on_base, &clone).await?;
+    common::poll_health_by_pid(pid, 180).await?;
+    // The balloon is empty here. This VM's list is for the next one.
+    let use_more = "head -c 200000000 /dev/zero > /dev/shm/fresh && sha256sum < /dev/shm/fresh";
+    let zeros = common::exec_in_vm(pid, &[use_more]).await?;
+    let free = "awk '/^MemFree/ {print $2}' /proc/meminfo";
+    let free_kib =
+        async |pid| -> Result<u64> { Ok(common::exec_in_vm(pid, &[free]).await?.trim().parse()?) };
+    let without = free_kib(pid).await?;
+    fcvm(&["snapshot", "prefault-list", "--pid", &pid.to_string()]).await?;
+    common::kill_process(pid).await;
+
+    let (_vm, pid) = common::spawn_fcvm_with_logs(&on_base, &clone).await?;
+    common::poll_health_by_pid(pid, 180).await?;
+    let balloon = fcvm::firecracker::api::BalloonUpdate { amount_mib: 1024 };
+    let firecracker = common::firecracker_client_by_pid(pid).await?;
+    firecracker.patch_balloon(balloon).await?;
+    let asked = Instant::now();
+    loop {
+        // It has not written the 200 MB that the first one had when it was asked.
+        let now = free_kib(pid).await?;
+        if now + (600 << 10) < without {
+            break;
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(60),
+            "the balloon took nothing: {now} KiB are free, and {without} without it"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let big = "sha256sum < /dev/shm/big";
+    assert_eq!(common::exec_in_vm(pid, &[big]).await?, sum);
+    assert_eq!(common::exec_in_vm(pid, &[use_more]).await?, zeros);
+    let grew = "the VMs added pages to the held memory";
+    assert_eq!(blocks()?, before, "{grew}");
+    common::kill_process(pid).await;
+    common::kill_process(hold.id().context("the holder")?).await;
+    hold.wait().await?;
     Ok(())
 }

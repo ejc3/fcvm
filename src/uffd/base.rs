@@ -6,34 +6,52 @@
 //! `snapshot run --memory-base` maps that memfd privately into a VM: a page the guest only reads
 //! is the memfd's own, and a page it writes becomes the VM's. A snapshot that was made from the
 //! held one brings only the pages in which its memory differs, its overlay. They are put into the
-//! VM as pages of its own before the VMM reads any of its memory. After that the kernel answers
-//! every fault by itself, and this server only waits for the VMM's end.
+//! VM as pages of its own before the VMM touches any of its memory: it waits for its list of pages
+//! first (`MemoryBase::give_list`). The kernel answers every fault on a page that the memfd has.
+//!
+//! The memfd has no page where the snapshot has zeros. The kernel would add one for the VM's first
+//! touch, for as long as the memory is held, and copy it for a write. So this server answers those
+//! faults, with a page of zeros of the VM's own. It does not answer with the shared zero page: a
+//! write replaces that, which interrupts every CPU that the VM runs on. The pages of zeros that the
+//! snapshot's list names (`crate::storage::prefault_list`) are there before the VM asks.
+//!
+//! So a VM adds no page to the memfd, but for two cases. A VMM that takes no list does not wait, and
+//! can touch memory before `fill`. And when this process is killed while a fault waits, the host's KVM
+//! finishes that one for the dying VM, and the kernel answers it.
 
 use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use tokio::io::unix::AsyncFd;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
-use userfaultfd::{Error, Event, EventBuffer, FeatureFlags, Uffd, UffdBuilder};
+use tracing::{debug, info, warn};
+use userfaultfd::{Error, Event, EventBuffer, FeatureFlags, RegisterMode, Uffd, UffdBuilder};
 use uuid::Uuid;
 
 use super::arriving::{Memory, Serving, LIMITS};
-use super::handover;
 use super::prefetch::errno_of;
 use super::server::{
-    handshake, kill_unpinned_peer, register_peer_pidfd, register_uffd, seal_read_only, write_map,
+    handshake, kill_unpinned_peer, register_peer_pidfd, seal_read_only, write_map,
     GuestRegionUffdMapping, PeerVmm, HANDSHAKE_TIMEOUT, PRIVATE_SOCKET_NAME,
 };
 use crate::storage::memory_runs::{MemoryRuns, PAGE};
-use crate::storage::overlay::Overlay;
+use crate::storage::overlay::{on_threads, Overlay};
+use crate::storage::prefault_list::{self, MOST_WRITTEN};
+
+/// Stretches of an image, each with where it begins and how many bytes it has.
+type Stretches = Vec<(u64, u64)>;
+
+/// The pipe in a VM's runtime directory through which its VMM gets the list of pages.
+const LIST_PIPE: &str = "prefault.pipe";
 
 /// How the name of held memory begins. The snapshot generation follows.
 const HELD_NAME: &str = "fcvm-base-";
@@ -181,28 +199,6 @@ enum Piece<'a> {
     Zeros(u64, u64),
 }
 
-/// Give `base` a page wherever the overlay has one. The VMM registers its memory for minor faults
-/// alone, so its touch of a hole would not wait for `fill`: the kernel would answer with zeros.
-fn cover_holes(base: &File, overlay: &Overlay) -> Result<()> {
-    // SAFETY: the file is sealed against writes and against shrinking.
-    let map = unsafe { memmap2::Mmap::map(base) }.context("mapping the held memory")?;
-    for (offset, len) in [&overlay.runs, &overlay.zeros]
-        .into_iter()
-        .flat_map(|it| it.runs())
-    {
-        // SAFETY: a read of the mapping, whose file is as long as the lists say.
-        let filled = unsafe {
-            let at = map.as_ptr().add(*offset as usize);
-            libc::madvise(at as *mut _, *len as usize, libc::MADV_POPULATE_READ)
-        };
-        if filled != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("filling the held memory's holes under the overlay");
-        }
-    }
-    Ok(())
-}
-
 /// Where the byte at `offset` of the image is in the VMM, and how many follow it there.
 fn place(regions: &[GuestRegionUffdMapping], offset: u64) -> Result<(u64, u64)> {
     regions
@@ -277,6 +273,10 @@ pub struct MemoryBase {
     base: File,
     len: u64,
     overlay: Option<Arc<Overlay>>,
+    /// The list of the pages that an earlier VM used.
+    list: Option<PathBuf>,
+    /// Finds the pages of zeros on it, as `listed_zeros` does.
+    zeros: Mutex<Option<JoinHandle<Result<Stretches>>>>,
 }
 
 impl MemoryBase {
@@ -290,6 +290,11 @@ impl MemoryBase {
         len: u64,
         overlay: Option<Overlay>,
     ) -> Result<Self> {
+        let host_page = super::warmup::host_page_size();
+        ensure!(
+            host_page == PAGE,
+            "this host has pages of {host_page} bytes, and held memory is for pages of {PAGE}"
+        );
         let file = File::open(base).map_err(|error| open_failure(base, error))?;
         let about = file.metadata().context("reading the held memory's size")?;
         ensure!(
@@ -324,10 +329,12 @@ impl MemoryBase {
             base.display(),
             name.display()
         );
-        // Before a VMM can connect, so before it can read any of its memory.
-        if let Some(overlay) = &overlay {
-            cover_holes(&file, overlay)?;
-        }
+        let pipe = data_dir.join(LIST_PIPE);
+        nix::unistd::mkfifo(
+            &pipe,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .with_context(|| format!("making {}", pipe.display()))?;
         let path = data_dir.join(PRIVATE_SOCKET_NAME);
         let vmm = UnixListener::bind(&path)
             .with_context(|| format!("listening on {}", path.display()))?;
@@ -337,11 +344,85 @@ impl MemoryBase {
             base: file,
             len,
             overlay: overlay.map(Arc::new),
+            list: None,
+            zeros: Mutex::new(None),
         })
+    }
+
+    /// The list of the pages that an earlier VM used. The VMM is not there yet: it takes a second to
+    /// find the pages of zeros of a large VM, and the VMM would come to them meanwhile.
+    pub fn with_list(mut self, list: PathBuf) -> Result<Self> {
+        self.list = Some(list.clone());
+        let (base, len) = (self.base.try_clone().context("the held memory")?, self.len);
+        let finding = std::thread::Builder::new()
+            .name("fcvm-list".into())
+            .spawn(move || listed_zeros(&list, &base, len))
+            .context("starting the thread that reads the list")?;
+        *self.zeros.lock().expect("nothing panics with it") = Some(finding);
+        Ok(self)
+    }
+
+    /// Whether the VMM gets the list of an earlier VM, and not an empty one.
+    pub fn has_list(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// Whether the VMM has to wait until its memory has the pages of an overlay.
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
     }
 
     pub fn socket_path(&self) -> PathBuf {
         self.data_dir.join(PRIVATE_SOCKET_NAME)
+    }
+
+    /// Where the VMM gets its list. It reads that to its end after it has given its userfaultfd away
+    /// and before it touches its memory, so it waits here until `give_list`.
+    pub fn list_pipe(&self) -> PathBuf {
+        self.data_dir.join(LIST_PIPE)
+    }
+
+    /// Let the VMM go on with its load, with the list or with one that names no page. The thread waits
+    /// for the VMM to open the pipe, which one that takes no list never does (`end_giving`).
+    fn give_list(&self) -> Result<JoinHandle<std::io::Result<()>>> {
+        let (list, pipe) = (self.list.clone(), self.list_pipe());
+        let give = move || {
+            let bytes = list.map(std::fs::read).transpose().unwrap_or_else(|error| {
+                warn!(target: "uffd", %error, "the VM runs without its list of pages");
+                None
+            });
+            let mut pipe = File::options().write(true).open(pipe)?;
+            pipe.write_all(&bytes.unwrap_or_else(prefault_list::empty))
+        };
+        std::thread::Builder::new()
+            .name("fcvm-give".into())
+            .spawn(give)
+            .context("starting the thread that gives the VMM its list")
+    }
+
+    /// End the thread of `give_list` once the VMM is gone. If it still waits for a reader, or for room
+    /// in the pipe, a reader that comes and goes ends that.
+    async fn end_giving(&self, giving: JoinHandle<std::io::Result<()>>) {
+        let taken = giving.is_finished();
+        while !giving.is_finished() {
+            let reader = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(self.list_pipe());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if let Err(error) = reader {
+                warn!(target: "uffd", %error, "could not end the thread that gives the list of pages");
+                return;
+            }
+        }
+        match giving.join() {
+            Ok(Ok(())) if taken => {}
+            Ok(Err(error)) if taken => {
+                warn!(target: "uffd", %error, "the VMM did not take its whole list of pages");
+            }
+            Ok(_) => debug!(target: "uffd", "the VMM never took its list of pages"),
+            Err(_) => warn!(target: "uffd", "the thread that gives the list of pages panicked"),
+        }
     }
 
     /// Give the VMM that connects its memory, and wait for its end. A VMM that cannot get it is
@@ -406,9 +487,9 @@ impl MemoryBase {
         let overlay = self.overlay.clone();
         let base = self.base.try_clone().context("the held memory")?;
         let filled = tokio::task::spawn_blocking(move || {
-            fill(overlay.as_deref(), &base, &uffd, &regions).map(|()| uffd)
+            fill(overlay.as_deref(), &base, &uffd, &regions).map(|()| (uffd, regions))
         });
-        let uffd = filled.await.context("putting the memory in")??;
+        let (uffd, regions) = filled.await.context("putting the memory in")??;
         info!(
             target: "uffd",
             overlay_mib = self.overlay.as_ref().map_or(0, |it| it.runs.data_len() >> 20),
@@ -417,21 +498,74 @@ impl MemoryBase {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "the VM has its memory"
         );
-        let uffd = register_uffd(uffd).context("watching the VM's faults")?;
-        tokio::select! {
-            () = gone => Ok(()),
-            error = wake_late_faults(&uffd) => Err(error),
+        let vm = Arc::new(Vm {
+            base: self.base.try_clone().context("the held memory")?,
+            uffd,
+            regions,
+            answered: AtomicU64::new(0),
+        });
+        let mut answers = Answers::start(Arc::clone(&vm))?;
+        let zeros = self.zeros.lock().expect("nothing panics with it").take();
+        if let Some(zeros) = zeros {
+            let vm = Arc::clone(&vm);
+            // The VMM asks for the same pages meanwhile, and the answers go on beside this.
+            tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let found = zeros
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("its thread panicked")));
+                let waited_ms = started.elapsed().as_millis() as u64;
+                match found.and_then(|zeros| vm.zeros_ahead(&zeros)) {
+                    Ok(bytes) => info!(
+                        target: "uffd",
+                        zeros_mib = bytes >> 20,
+                        waited_ms,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        touches = vm.answered.load(Ordering::Relaxed),
+                        "the VM has the pages of zeros that an earlier VM used"
+                    ),
+                    // Each is then answered at its first touch.
+                    Err(error) => warn!(
+                        target: "uffd",
+                        error = %format!("{error:#}"),
+                        "the VM does not have all pages of zeros that an earlier VM used"
+                    ),
+                }
+            });
         }
+        let giving = self.give_list()?;
+        let ended = tokio::select! {
+            () = gone => Ok(()),
+            error = answers.failed() => Err(error),
+        };
+        self.end_giving(giving).await;
+        info!(
+            target: "uffd",
+            touches = vm.answered.load(Ordering::Relaxed),
+            "the VM's touches of pages of zeros were answered"
+        );
+        ended
     }
 }
 
-/// Put the overlay's pages in, unpacked against `base`, and leave the rest to the kernel.
+/// Have the VM's touches of pages that `base` has not wait for this server, and put the overlay's
+/// pages in, unpacked against `base`. The kernel answers a touch of a page that `base` has, so with an
+/// overlay nothing may touch the memory before this is done (`give_list`).
 fn fill(
     overlay: Option<&Overlay>,
     base: &File,
     uffd: &Uffd,
     regions: &[GuestRegionUffdMapping],
 ) -> Result<()> {
+    for region in regions {
+        let at = region.base_host_virt_addr as *mut std::ffi::c_void;
+        // The VMM registered the region for minor faults. The kernel replaces that in one step.
+        uffd.register_with_mode(at, region.size, RegisterMode::MISSING)
+            .context("asking for the VM's touches of pages that the held memory has not")?;
+        // A VMM that takes no list can wait for a page of the held memory by now.
+        uffd.wake(at, region.size)
+            .context("waking the threads that wait for a region")?;
+    }
     if let Some(overlay) = overlay {
         overlay
             .unpack(base, |at, bytes| put(uffd, regions, Piece::Data(at, bytes)))
@@ -441,45 +575,278 @@ fn fill(
                 .context("putting the overlay's zeros in")?;
         }
     }
-    for region in regions {
-        handover::unregister(uffd, region.base_host_virt_addr as usize, region.size).map_err(
-            |errno| anyhow::anyhow!("the kernel does not take a region over: errno {errno:?}"),
-        )?;
-        // The call wakes the sleepers of a region that is registered for missing faults only.
-        uffd.wake(region.base_host_virt_addr as *mut _, region.size)
-            .context("waking the threads that wait for a region")?;
-    }
     Ok(())
 }
 
-/// Wake each thread whose fault was under way when its region was given to the kernel: `fill`
-/// wakes only those that slept already (`handover::unregister`). Returns only when it fails.
-async fn wake_late_faults(uffd: &AsyncFd<Uffd>) -> anyhow::Error {
+/// The memory of a VMM that runs on held memory.
+struct Vm {
+    base: File,
+    uffd: Uffd,
+    regions: Vec<GuestRegionUffdMapping>,
+    /// How many of its touches got an answer.
+    answered: AtomicU64,
+}
+
+/// The pages of the image with `len` bytes that `list` names and that `base` has not, in pieces of
+/// `ZEROS` at most.
+fn listed_zeros(list: &Path, base: &File, len: u64) -> Result<Stretches> {
+    let mut holes = Vec::new();
+    let mut end = 0;
+    super::for_each_data_run(base, len, |start, stop| {
+        holes.push((end, start));
+        end = stop;
+    })?;
+    holes.push((end, len));
+    let pieces = common(&prefault_list::pages(list)?, &holes, ZEROS.len() as u64);
+    let listed: u64 = pieces.iter().map(|(_, len)| len).sum();
+    // As for the pages that the VMM copies: a list can come with an archive.
+    ensure!(
+        listed <= len / MOST_WRITTEN,
+        "it lists {listed} bytes of zeros, more than 1/{MOST_WRITTEN} of the VM's memory"
+    );
+    Ok(pieces)
+}
+
+/// How much of a stretch of zeros a VM gets for one touch, in bytes.
+const BLOCK: u64 = 64 << 10;
+
+/// What a page of zeros is copied from.
+static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
+
+impl Vm {
+    /// Where the byte at `address` of the VMM is in the image.
+    fn offset_of(&self, address: u64) -> Option<u64> {
+        self.regions.iter().find_map(|region| {
+            let into = address.checked_sub(region.base_host_virt_addr)?;
+            (into < region.size as u64).then_some(region.offset + into)
+        })
+    }
+
+    /// Where the held memory has its next page of data, from `offset` on. Its data never changes, so
+    /// before that the snapshot has zeros. A page that somebody else's touch adds has zeros too.
+    fn next_data(&self, offset: u64) -> Result<u64> {
+        use nix::unistd::{lseek, Whence};
+        match lseek(&self.base, i64::try_from(offset)?, Whence::SeekData) {
+            Ok(data) => Ok(data as u64),
+            Err(nix::errno::Errno::ENXIO) => Ok(self.base.metadata()?.len()),
+            Err(error) => Err(error).context("asking where the held memory has data"),
+        }
+    }
+
+    /// Answer the fault of a thread on the page at `address`, which is in a hole of the held memory or
+    /// was asked for before the kernel answered for the others.
+    fn answer(&self, address: u64) -> Result<()> {
+        let page = address & !(PAGE - 1);
+        let at = page as *mut std::ffi::c_void;
+        let offset = self
+            .offset_of(page)
+            .context("a fault outside guest memory")?;
+        let zeros = || {
+            // SAFETY: a page of zeros to read, for a page of guest memory that has none.
+            unsafe {
+                self.uffd
+                    .copy(ZEROS.as_ptr().cast(), at, PAGE as usize, true)
+            }
+            .map(|_| ())
+        };
+        let data = self.next_data(offset)?;
+        let put = if data == offset {
+            match self.uffd.r#continue(at, PAGE as usize, true) {
+                // Not the held memory: a balloon gave the page back before `fill`, and the VMM mapped
+                // ordinary memory there.
+                Err(error) if errno_of(&error) == Some(libc::EINVAL) => zeros(),
+                put => put.map(|_| ()),
+            }
+        } else {
+            zeros()
+        };
+        match put {
+            Ok(()) => {
+                self.answered.fetch_add(1, Ordering::Relaxed);
+                self.rest_of_block(offset, data);
+                return Ok(());
+            }
+            Err(error) => match errno_of(&error) {
+                // It is there by now, the VMM took its memory back, or it changes its mappings.
+                // The thread looks again, and asks again if it has to.
+                Some(libc::EEXIST | libc::ENOENT | libc::EAGAIN) => {}
+                Some(libc::ESRCH) => return Ok(()),
+                _ => return Err(error).context("giving the VM a page"),
+            },
+        }
+        match self.uffd.wake(at, PAGE as usize) {
+            Err(error) if errno_of(&error) != Some(libc::ESRCH) => {
+                Err(error).context("waking a thread of the VM")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Give the VM the pages of zeros behind the one at `offset`, to the end of its `BLOCK` and at most
+    /// to the next `data`. The thread that asked runs by now, and most often goes on to those. Whatever
+    /// the kernel does not take is answered when the VM touches it.
+    fn rest_of_block(&self, offset: u64, data: u64) {
+        let from = offset + PAGE;
+        let end = data.min((offset | (BLOCK - 1)) + 1);
+        let Ok((address, room)) = place(&self.regions, from) else {
+            return;
+        };
+        let len = end.saturating_sub(from).min(room) as usize;
+        if len > 0 {
+            // SAFETY: zeros to read, for guest memory. A page that is there is not replaced.
+            let _ = unsafe {
+                self.uffd
+                    .copy(ZEROS.as_ptr().cast(), address as *mut _, len, true)
+            };
+        }
+    }
+
+    /// Give the VM the pages of zeros in `pieces`. Returns how many bytes.
+    fn zeros_ahead(&self, pieces: &[(u64, u64)]) -> Result<u64> {
+        let given = AtomicU64::new(0);
+        on_threads(
+            pieces.len(),
+            || Ok(()),
+            |(), number| {
+                let (at, len) = pieces[number];
+                given.fetch_add(self.give_zeros(at, len)?, Ordering::Relaxed);
+                Ok(())
+            },
+        )?;
+        Ok(given.into_inner())
+    }
+
+    /// Give the VM pages of zeros for those of the `len` bytes at `at` of the image that it does not
+    /// have yet, and return how many bytes.
+    fn give_zeros(&self, at: u64, len: u64) -> Result<u64> {
+        let (mut done, mut given) = (0, 0);
+        let mut most = ZEROS.len() as u64;
+        while done < len {
+            let (address, room) = place(&self.regions, at + done)?;
+            let take = room.min(len - done).min(most) as usize;
+            // SAFETY: zeros to read, for guest memory. A page that is there is not replaced.
+            let put = unsafe {
+                self.uffd
+                    .copy(ZEROS.as_ptr().cast(), address as *mut _, take, true)
+            };
+            match put {
+                Ok(bytes) => {
+                    done += bytes as u64;
+                    given += bytes as u64;
+                }
+                Err(Error::PartiallyCopied(bytes)) if bytes as isize > 0 => {
+                    done += bytes as u64;
+                    given += bytes as u64;
+                }
+                Err(error) => match errno_of(&error) {
+                    // Some of it is memory that the VM gave back. The kernel then fills none of it.
+                    Some(libc::ENOENT) if take as u64 > PAGE => most = PAGE,
+                    // The VM asked for it already, or gave this page back.
+                    Some(libc::EEXIST | libc::ENOENT) => done += PAGE,
+                    // The VMM changes its mappings.
+                    Some(libc::EAGAIN) => std::thread::yield_now(),
+                    Some(libc::ESRCH) => return Ok(given),
+                    _ => return Err(error).with_context(|| format!("zeros at {}", at + done)),
+                },
+            }
+        }
+        Ok(given)
+    }
+}
+
+/// The parts that are in both lists of (offset, length) and (start, end), each at most `most` bytes.
+/// Both lists are in order.
+fn common(pages: &[(u64, u64)], holes: &[(u64, u64)], most: u64) -> Vec<(u64, u64)> {
+    let mut both = Vec::new();
+    let mut holes = holes.iter().peekable();
+    for (at, len) in pages {
+        let mut at = *at;
+        let end = at + len;
+        while let Some((start, stop)) = holes.peek() {
+            let from = at.max(*start);
+            let to = end.min(*stop);
+            for piece in (from..to).step_by(most as usize) {
+                both.push((piece, most.min(to - piece)));
+            }
+            if *stop > end {
+                break;
+            }
+            at = at.max(*stop);
+            holes.next();
+        }
+    }
+    both
+}
+
+/// The thread that answers a VM's faults, for as long as this lives.
+struct Answers {
+    failed: tokio::sync::oneshot::Receiver<anyhow::Error>,
+    /// Closing it ends the thread.
+    stop: Option<OwnedFd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Answers {
+    fn start(vm: Arc<Vm>) -> Result<Self> {
+        let (stopped, stop) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).context("making a pipe")?;
+        let (fail, failed) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("fcvm-zeros".into())
+            .spawn(move || {
+                if let Err(error) = answer_until(&vm, &stopped) {
+                    let _ = fail.send(error);
+                }
+            })
+            .context("starting the thread that answers the VM's faults")?;
+        Ok(Self {
+            failed,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+
+    /// Returns only when the thread cannot go on.
+    async fn failed(&mut self) -> anyhow::Error {
+        (&mut self.failed)
+            .await
+            .unwrap_or_else(|_| anyhow::anyhow!("the thread that answers the VM's faults ended"))
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Answer the faults of `vm` until the other end of `stopped` is closed.
+fn answer_until(vm: &Vm, stopped: &OwnedFd) -> Result<()> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     let mut buffer = EventBuffer::new(64);
     loop {
-        let mut ready = match uffd.readable().await {
-            Ok(ready) => ready,
-            Err(error) => return anyhow::Error::from(error).context("watching the VM's faults"),
-        };
-        ready.clear_ready();
-        let events = match uffd.get_ref().read_events(&mut buffer) {
-            Ok(events) => events,
-            Err(error) => return anyhow::Error::from(error).context("reading the VM's faults"),
-        };
-        for event in events {
-            let woken = match event {
-                Ok(Event::Pagefault { addr, .. }) => {
-                    let page = addr as u64 & !(PAGE - 1);
-                    uffd.get_ref().wake(page as *mut _, PAGE as usize)
-                }
-                Ok(_) => Ok(()),
-                Err(error) => Err(error),
-            };
-            match woken {
-                Err(error) if errno_of(&error) != Some(libc::ESRCH) => {
-                    return anyhow::Error::from(error).context("waking a thread of the VM");
-                }
-                _ => {}
+        let mut fds = [
+            PollFd::new(vm.uffd.as_fd(), PollFlags::POLLIN),
+            PollFd::new(stopped.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, PollTimeout::NONE) {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => return Err(error).context("waiting for the VM's faults"),
+        }
+        if fds[1].revents().is_some_and(|events| !events.is_empty()) {
+            return Ok(());
+        }
+        for event in vm
+            .uffd
+            .read_events(&mut buffer)
+            .context("reading the VM's faults")?
+        {
+            if let Event::Pagefault { addr, .. } = event.context("reading a fault of the VM")? {
+                vm.answer(addr as u64)?;
             }
         }
     }
@@ -490,7 +857,7 @@ mod tests {
     use super::*;
     use crate::storage::memory_runs::{list_of, overlay_list_of};
     use crate::storage::overlay::{write, MEMORY_NAME};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
 
     const P: usize = PAGE as usize;
@@ -605,7 +972,7 @@ mod tests {
                 let connect = || loop {
                     match UnixStream::connect(&from) {
                         Ok(stream) => return stream,
-                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
                     }
                 };
                 let mut control = connect();
@@ -655,8 +1022,8 @@ mod tests {
             .create()
             .unwrap();
         // As Firecracker does for this backend: a touch of a hole in the file does not wait.
-        let mode = userfaultfd::RegisterMode::MINOR;
-        uffd.register_with_mode(at, PAGES * P, mode).unwrap();
+        uffd.register_with_mode(at, PAGES * P, RegisterMode::MINOR)
+            .unwrap();
         let half = |second: u64| GuestRegionUffdMapping {
             base_host_virt_addr: at as u64 + second * LEN / 2,
             size: PAGES * P / 2,
@@ -664,6 +1031,193 @@ mod tests {
             page_size: P,
         };
         (at as usize, uffd, [half(0), half(1)])
+    }
+
+    /// Does what Firecracker does with the socket and the pipe in `dir`: it gives its userfaultfd away,
+    /// reads its list, has the kernel copy the pages that the list names, and then touches its memory.
+    /// Returns where that is, the first byte that it saw of each page, and the list.
+    fn stand_in_vmm(dir: &Path) -> (usize, [u8; PAGES], Vec<u8>) {
+        use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+        let socket = UnixStream::connect(dir.join(PRIVATE_SOCKET_NAME)).unwrap();
+        let (_, file) = socket.recv_with_fd(&mut [0; 64]).unwrap();
+        let (at, uffd, regions) = mapped(&file.unwrap());
+        let said = serde_json::to_vec(&regions).unwrap();
+        socket.send_with_fd(&said[..], uffd.as_raw_fd()).unwrap();
+        let list = dir.join("list.of.the.vmm");
+        std::fs::write(&list, std::fs::read(dir.join(LIST_PIPE)).unwrap()).unwrap();
+        for (page, len) in prefault_list::pages(&list).unwrap() {
+            let from = (at as u64 + page) as *mut libc::c_void;
+            // SAFETY: pages of the mapping.
+            let copied = unsafe { libc::madvise(from, len as usize, libc::MADV_POPULATE_WRITE) };
+            assert_eq!(copied, 0, "{}", std::io::Error::last_os_error());
+        }
+        let list = std::fs::read(list).unwrap();
+        // SAFETY: the mapping, which stays.
+        let seen = std::array::from_fn(|page| unsafe {
+            std::ptr::read_volatile((at + page * P) as *const u8)
+        });
+        (at, seen, list)
+    }
+
+    /// A VM on `base` that `fill` is done with, and where its memory is.
+    fn vm_on(base: &File) -> (usize, Arc<Vm>) {
+        let (at, uffd, regions) = mapped(base);
+        fill(None, base, &uffd, &regions).unwrap();
+        let vm = Vm {
+            base: base.try_clone().unwrap(),
+            uffd,
+            regions: Vec::from(regions),
+            answered: AtomicU64::new(0),
+        };
+        (at, Arc::new(vm))
+    }
+
+    /// The first byte of each of these pages of the memory at `at`, which have to be there or get an
+    /// answer.
+    fn first_bytes<const N: usize>(at: usize, pages: [usize; N]) -> [u8; N] {
+        let (say, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: pages of a mapping that stays.
+            say.send(
+                pages.map(|page| unsafe { std::ptr::read_volatile((at + page * P) as *const u8) }),
+            )
+        });
+        let seen = seen.recv_timeout(Duration::from_secs(10));
+        seen.expect("a touch of one of the pages has no answer")
+    }
+
+    /// What Firecracker does with `pages` pages that a balloon gives back: ordinary memory instead.
+    fn give_back(at: usize, pages: usize) {
+        let flags = libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: memory of the mapping that nobody uses.
+        let there = unsafe { libc::mmap(at as *mut _, pages * P, access, flags, -1, 0) };
+        assert_eq!(there as usize, at);
+    }
+
+    /// VMs read and write pages that the snapshot has as zeros. Each has them to itself, and the
+    /// held memory, which outlives them, gets no page for it.
+    #[tokio::test]
+    async fn a_vm_adds_no_page_to_the_held_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let blocks = || base.metadata().unwrap().blocks();
+        let before = blocks();
+        assert_eq!(before * 512, 9 * PAGE, "only the pages of data");
+        let (first, vm) = vm_on(&base);
+        let _first = Answers::start(vm).unwrap();
+        let (second, vm) = vm_on(&base);
+        let _second = Answers::start(vm).unwrap();
+        for at in [first, second] {
+            assert_eq!(first_bytes(at, [0, 5, 15]), [0; 3]);
+        }
+        // SAFETY: pages of the first VM's own mapping: two that it read, one that it did not.
+        unsafe {
+            for page in [0, 5, 12] {
+                std::ptr::write_bytes((first + page * P) as *mut u8, 0xee, P);
+            }
+        }
+        assert_eq!(first_bytes(first, [0, 5, 12]), [0xee; 3]);
+        assert_eq!(first_bytes(second, [0, 5, 12]), [0; 3]);
+        assert_eq!(first_bytes(second, [1, 6]), [2, 7]);
+        assert_eq!(
+            blocks(),
+            before,
+            "a VM's touch added pages to the held memory"
+        );
+    }
+
+    /// A thread can ask for a page of data just before the kernel has the memory, and the server reads
+    /// that after it. Zeros for an answer would be other bytes than the snapshot's.
+    #[tokio::test]
+    async fn a_late_fault_on_a_held_page_keeps_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let (at, vm) = vm_on(&base);
+        for page in [1, 11] {
+            vm.answer((at + page * P + 8) as u64).unwrap();
+        }
+        assert_eq!(first_bytes(at, [1, 11]), [2, 12]);
+        // Twice for one page of zeros: two threads can ask for it.
+        for _ in 0..2 {
+            vm.answer((at + 4 * P) as u64).unwrap();
+        }
+        assert_eq!(first_bytes(at, [4]), [0]);
+    }
+
+    /// A touch brings the rest of its block of zeros, up to the next page of data, and leaves the pages
+    /// that the VM has already. Nobody answers here.
+    #[tokio::test]
+    async fn a_touch_brings_the_rest_of_its_block_of_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let before = base.metadata().unwrap().blocks();
+        let (at, vm) = vm_on(&base);
+        // Pages 4 and 5 are zeros, and page 6 is data.
+        vm.answer((at + 4 * P) as u64).unwrap();
+        assert_eq!(first_bytes(at, [4, 5, 6]), [0, 0, 7]);
+        vm.answer((at + 14 * P) as u64).unwrap();
+        // SAFETY: a page of the mapping that is there now.
+        unsafe { std::ptr::write_bytes((at + 14 * P) as *mut u8, 0xee, P) };
+        vm.answer((at + 12 * P) as u64).unwrap();
+        assert_eq!(first_bytes(at, [12, 13, 14, 15]), [0, 0, 0xee, 0]);
+        assert_eq!(base.metadata().unwrap().blocks(), before);
+    }
+
+    /// A balloon can give a page of data back before `fill`, which then registers the ordinary memory
+    /// that the VMM put there, and its touch waits as well. It reads zeros: the held page is not what
+    /// is mapped there any more.
+    #[tokio::test]
+    async fn a_page_given_back_before_the_server_has_the_memory_is_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let (at, uffd, regions) = mapped(&base);
+        give_back(at + 2 * P, 1);
+        fill(None, &base, &uffd, &regions).unwrap();
+        let vm = Vm {
+            base: base.try_clone().unwrap(),
+            uffd,
+            regions: Vec::from(regions),
+            answered: AtomicU64::new(0),
+        };
+        let _answers = Answers::start(Arc::new(vm)).unwrap();
+        assert_eq!(first_bytes(at, [1, 2, 3]), [2, 0, 4]);
+    }
+
+    /// The listed pages of zeros are there before the VM asks: nobody answers here. A page that the VM
+    /// has written already stays, and so does memory that a balloon gave back.
+    #[tokio::test]
+    async fn listed_pages_of_zeros_are_there_before_the_vm_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let before = base.metadata().unwrap().blocks();
+        let list = dir.path().join("list");
+        // Pages 3 to 5 and 11 to 13. The data is pages 1 to 3 and 6 to 11.
+        std::fs::write(&list, prefault_list::list_of(&runs(&[(3, 3), (11, 3)]))).unwrap();
+        let (at, vm) = vm_on(&base);
+        vm.answer((at + 5 * P) as u64).unwrap();
+        // SAFETY: a page of the mapping that is there now.
+        unsafe { std::ptr::write_bytes((at + 5 * P) as *mut u8, 0xee, P) };
+        give_back(at + 13 * P, 2);
+        // Pages 4 and 12.
+        let zeros = listed_zeros(&list, &base, LEN).unwrap();
+        assert_eq!(vm.zeros_ahead(&zeros).unwrap(), 2 * PAGE);
+        let seen = first_bytes(at, [1, 4, 5, 11, 12, 13, 14]);
+        assert_eq!(seen, [2, 0, 0xee, 12, 0, 0, 0]);
+        // A list of all pages would have the VM hold memory for seven pages of zeros, of 16.
+        std::fs::write(&list, prefault_list::list_of(&runs(&[(0, 16)]))).unwrap();
+        let refused = format!("{:#}", listed_zeros(&list, &base, LEN).unwrap_err());
+        assert!(refused.contains("more than 1/4"), "{refused}");
+        assert_eq!(base.metadata().unwrap().blocks(), before);
+    }
+
+    #[test]
+    fn what_two_lists_have_in_common_comes_in_pieces() {
+        let pages = [(0, 10), (12, 4), (30, 10), (50, 1)];
+        let holes = [(0, 2), (4, 17), (20, 40), (45, 50)];
+        let both = [(0, 2), (4, 4), (8, 2), (12, 4), (30, 4), (34, 4), (38, 2)];
+        assert_eq!(common(&pages, &holes, 4), both);
+        assert!(common(&pages, &[], 4).is_empty() && common(&[], &holes, 4).is_empty());
     }
 
     /// The overlay of an image that has these pages of `base` changed: each to its number plus
@@ -693,8 +1247,8 @@ mod tests {
     }
 
     /// What a VM with the overlay reads, a second VM on the same memory, and the held memory
-    /// after the first has written all of its own. A third VM has its copies made ahead of pages
-    /// that the overlay brings, as a list of pages asks for.
+    /// after the first has written all of its own. A third VM gets a list of pages that the overlay
+    /// brings.
     #[tokio::test]
     async fn an_overlay_hides_the_held_pages_in_its_own_vm_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -706,60 +1260,87 @@ mod tests {
             &[(2, 1), (4, 1), (7, 2)],
             &[(3, 1), (10, 1)],
         );
-        let start = |overlay: Option<Overlay>, touched: &[usize], copied: bool| {
+        let blocks = || base.metadata().unwrap().blocks();
+        let before = blocks();
+        let list = prefault_list::list_of(&runs(&[(2, 3)]));
+        let start = async |overlay: Option<Overlay>, list: Option<&[u8]>| {
             let dir = tempfile::tempdir().unwrap();
             let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
-            let server = MemoryBase::bind(dir.path(), &name, OF, LEN, overlay).unwrap();
-            let (at, uffd, regions) = mapped(&server.base);
-            // Threads of the VMM that touch a page too early wait for the right one.
-            let early: Vec<_> = touched
-                .iter()
-                .map(|number| {
-                    let page = at + number * P;
-                    // SAFETY: a page of the mapping. The call changes none of its bytes.
-                    std::thread::spawn(move || unsafe {
-                        if copied {
-                            let copy = libc::MADV_POPULATE_WRITE;
-                            assert_eq!(libc::madvise(page as *mut _, P, copy), 0);
-                        }
-                        std::ptr::read_volatile(page as *const u8)
-                    })
-                })
-                .collect();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let there: Vec<_> = early.iter().map(|it| it.is_finished()).collect();
-            fill(server.overlay.as_deref(), &server.base, &uffd, &regions).unwrap();
-            let early: Vec<_> = early.into_iter().map(|it| it.join().unwrap()).collect();
-            assert!(
-                !there.contains(&true),
-                "pages {touched:?} were there before the server put them in: {there:?}, {early:?}"
-            );
-            (at, uffd, early)
-        };
-        let read = |at: usize| -> Vec<u8> {
-            // SAFETY: the mapping, which the kernel serves by now.
-            let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, PAGES * P) };
-            bytes
-                .chunks(P)
-                .map(|page| {
-                    assert!(page.iter().all(|byte| *byte == page[0]));
-                    page[0]
-                })
-                .collect()
+            let mut server = MemoryBase::bind(dir.path(), &name, OF, LEN, overlay).unwrap();
+            if let Some(list) = list {
+                let path = dir.path().join(prefault_list::FILE);
+                std::fs::write(&path, list).unwrap();
+                server = server.with_list(path).unwrap();
+            }
+            let serving = tokio::spawn(server.run(CancellationToken::new()));
+            // A thread of its own: the runtime would wait for one of its own that hangs.
+            let (say, vmm) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || say.send(stand_in_vmm(dir.path())));
+            let vmm = tokio::time::timeout(Duration::from_secs(20), vmm).await;
+            let (at, seen, got) = vmm.expect("the VMM waits for its list").unwrap();
+            assert_eq!(got, list.map_or_else(prefault_list::empty, Vec::from));
+            (at, seen, serving)
         };
         let whole = [0, 2, 3, 4, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0];
         let changed = [0, 2, 103, 0, 105, 0, 7, 108, 109, 10, 0, 12, 0, 0, 0, 0];
-        let (first, _keep, early) = start(Some(overlay), &[4, 7], false);
-        assert_eq!((read(first), early), (changed.to_vec(), vec![105, 108]));
+        let (first, seen, _serving) = start(Some(overlay), None).await;
+        assert_eq!(seen, changed);
         // SAFETY: the first VM's own mapping.
         unsafe { std::ptr::write_bytes(first as *mut u8, 0xee, PAGES * P) };
-        let (second, _keep, early) = start(None, &[7], false);
-        assert_eq!((read(second), early), (whole.to_vec(), vec![8]));
+        let (_, seen, _serving) = start(None, None).await;
+        assert_eq!(seen, whole);
         let overlay = Overlay::open(dir.path(), MEMORY_NAME).unwrap();
-        let (third, _keep, early) = start(Some(overlay), &[2, 3, 4, 7, 8, 10], true);
-        let brought = vec![103, 0, 105, 108, 109, 0];
-        assert_eq!((read(third), early), (changed.to_vec(), brought));
-        assert_eq!(read(first), [0xee; PAGES]);
+        let (_, seen, _serving) = start(Some(overlay), Some(&list)).await;
+        assert_eq!(seen, changed);
+        assert_eq!(first_bytes(first, [0, 2, 15]), [0xee; 3]);
+        // Page 4 is the overlay's, and the image has zeros there.
+        assert_eq!(
+            blocks(),
+            before,
+            "an overlay or a VM added pages to the held memory"
+        );
+    }
+
+    /// A VM that has a page of the held memory where its overlay has another one is not started: it
+    /// would run with bytes of two snapshots.
+    #[tokio::test]
+    async fn an_overlay_does_not_go_into_memory_that_was_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let overlay = overlay(dir.path(), &base, &[(2, 1)], &[]);
+        let (at, uffd, regions) = mapped(&base);
+        fill(None, &base, &uffd, &regions).unwrap();
+        assert_eq!(first_bytes(at, [2]), [3]);
+        let refused = fill(Some(&overlay), &base, &uffd, &regions).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(
+            refused.contains("putting the overlay's pages in"),
+            "{refused}"
+        );
+        assert_eq!(first_bytes(at, [2]), [3]);
+    }
+
+    /// The thread that gives the list ends with the VM, also when the VMM never opens the pipe, and
+    /// when it goes away before it has read a list that is longer than the pipe has room for.
+    #[tokio::test]
+    async fn the_thread_that_gives_the_list_ends_with_the_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = held(dir.path()).await;
+        let name = PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd()));
+        let path = dir.path().join(prefault_list::FILE);
+        std::fs::write(&path, vec![0; 1 << 20]).unwrap();
+        let mut server = MemoryBase::bind(dir.path(), &name, OF, LEN, None).unwrap();
+        server.list = Some(path);
+        for opens in [false, true] {
+            let giving = server.give_list().unwrap();
+            if opens {
+                // It waits for the thread to open the other end.
+                let mut pipe = File::open(server.list_pipe()).unwrap();
+                pipe.read_exact(&mut [0; 8]).unwrap();
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(10), server.end_giving(giving));
+            ended.await.expect("the thread still waits");
+        }
     }
 
     #[test]
