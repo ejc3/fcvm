@@ -24,6 +24,7 @@ import ssl
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 
 
 SLOTS = ("host-build", "tile-build", "host-verify", "tile-verify")
@@ -195,6 +196,8 @@ class Pipeline:
     def __init__(self, broker, worker, config, root=ROOT, clock=time.time, sleep=time.sleep):
         self.broker, self.worker, self.config, self.root = broker, worker, config, Path(root)
         self.clock, self.sleep = clock, sleep
+        # Durations are measured on a monotonic clock; a test's injected clock stands for both.
+        self.monotonic = time.monotonic if clock is time.time else clock
         self.build_id = config["build_id"]
         self.track = config.get("track", "pair")
         require(self.track in TRACKS, "unknown image track")
@@ -215,9 +218,17 @@ class Pipeline:
         self.steps = {}         # each slot's current step
         self.stages = []        # [slot, stage, start, seconds] of every stage that ended, in order
         self.failed_stages = []  # the same, of the stages a failure ended, reported once run() ends
+        self.held_records = []   # a failed phase's archive receipts, printed after its stage rows
         self.stage_lock = threading.Lock()
+        self.output_lock = threading.Lock()   # one writer for every JSON record the executor prints
         self.report_lock = threading.Lock()
         self.reported = False   # one failure is reported: the first, which the others follow from
+
+    def emit(self, record):
+        """Print one JSON record whole. Every record the executor writes goes through here, so
+        records from the two parallel sides never interleave on a line."""
+        with self.output_lock:
+            print(json.dumps(record), flush=True)
 
     def report_failure(self, slot):
         """Name the step a slot failed at, in fixed words, for the factory's failure report. The log
@@ -228,37 +239,47 @@ class Pipeline:
             first, self.reported = not self.reported, True
         self.cancelled.set()
         if first:
-            print(json.dumps({"factoryStepFailed": {"slot": slot, "step": self.steps.get(slot, "launch")}}), flush=True)
+            self.emit({"factoryStepFailed": {"slot": slot, "step": self.steps.get(slot, "launch")}})
 
     @contextlib.contextmanager
-    def timed(self, slot, stage):
+    def timed(self, slot, stage, *, defer=False):
         """Time one stage of a slot, or of the build (FACTORY). Only the fixed names, the start (unix
         seconds) and whole seconds leave, as a `factoryStage` row. A stage that ends is reported at once;
         one a failure ended is reported when run() ends, so that nothing is printed between a failure
-        and the cancellation of the other side (report_failure)."""
+        and the cancellation of the other side (report_failure). `defer` holds a stage's row the same
+        way, for a stage that runs between a failure and that cancellation. The block may set
+        `.ok = False` on what it yields, for a stage that failed without raising: it is reported
+        as failed, and is not one of the manifest's stages."""
         require(stage in STAGES and (slot == FACTORY or slot in self.slots), "unknown factory stage")
-        start = self.clock()
+        start, began = self.clock(), self.monotonic()
+        outcome = SimpleNamespace(ok=True)
         try:
-            yield
+            yield outcome
         except BaseException:
+            row = [slot, stage, int(start), int(round(self.monotonic() - began))]
             with self.stage_lock:
-                self.failed_stages.append([slot, stage, int(start), int(round(self.clock() - start))])
+                self.failed_stages.append(row + [False])
             raise
-        row = [slot, stage, int(start), int(round(self.clock() - start))]
+        row = [slot, stage, int(start), int(round(self.monotonic() - began))]
         with self.stage_lock:
-            self.stages.append(row)
-            self.print_stage(row, True)
+            if outcome.ok:
+                self.stages.append(row)
+            if outcome.ok and not defer:
+                self.print_stage(row, True)
+            else:
+                self.failed_stages.append(row + [outcome.ok])
 
-    @staticmethod
-    def print_stage(row, ok):
-        print(json.dumps({"factoryStage": {"slot": row[0], "stage": row[1], "start": row[2], "seconds": row[3],
-                                           "ok": ok}}), flush=True)
+    def print_stage(self, row, ok):
+        self.emit({"factoryStage": {"slot": row[0], "stage": row[1], "start": row[2], "seconds": row[3], "ok": ok}})
 
     def print_failed_stages(self):
         with self.stage_lock:
             rows, self.failed_stages = self.failed_stages, []
             for row in rows:
-                self.print_stage(row, False)
+                self.print_stage(row[:4], row[4])
+            held, self.held_records = self.held_records, []
+            for record in held:
+                self.emit(record)
 
     def remaining(self, *, cleanup=False):
         require(cleanup or not self.cancelled.is_set(), "a parallel build or validation failed")
@@ -266,7 +287,22 @@ class Pipeline:
         require(seconds > 0, "the image build reached its fixed deadline")
         return seconds
 
-    def call(self, action, slot=None, command_id=None):
+    @contextlib.contextmanager
+    def call_turn(self, until):
+        """The broker's one invocation at a time. A poll of a command waits for its turn no longer
+        than the command's own deadline."""
+        if until is None:
+            with self.call_lock:
+                yield
+            return
+        if not self.call_lock.acquire(timeout=max(0, until - self.clock())):
+            raise TimeoutError("the builder command did not finish within its own limit")
+        try:
+            yield
+        finally:
+            self.call_lock.release()
+
+    def call(self, action, slot=None, command_id=None, until=None):
         require(action in {"launch", "status", "reboot", "stop", "start", "seal", "cleanup", "credentials", "command_status"},
                 "unsupported broker action")
         require(slot is None or slot in self.slots, "unsupported broker slot")
@@ -281,11 +317,18 @@ class Pipeline:
         # that times out after the client's 60 s read_timeout is still asked again. With an
         # attempt bounded by that read_timeout, a call holds call_lock for at most about 180 s
         # (the first attempt, the window, and an attempt started at its end).
-        retry_until = None
-        with self.call_lock:
+        # The window also ends at the build deadline and at `until`, the deadline of the command a
+        # poll belongs to, and is checked again after the backoff, before the next request. A
+        # slot's own retries stop once the build is cancelled; the cleanup's reads (no slot) go on.
+        retry_until = failure = None
+        with self.call_turn(until):
             while True:
-                require(action in {"cleanup", "status"} or not self.cancelled.is_set(),
+                require(action == "cleanup" or (action == "status" and not slot) or not self.cancelled.is_set(),
                         "a parallel build or validation failed")
+                if until is not None and self.clock() >= until:
+                    raise failure or TimeoutError("the builder command did not finish within its own limit")
+                if failure is not None and self.clock() >= retry_until:
+                    raise failure
                 try:
                     reply = self.broker.invoke(FunctionName=self.config["broker_arn"],
                         InvocationType="RequestResponse", Payload=canonical(request))
@@ -311,10 +354,13 @@ class Pipeline:
                             and is_transport_error(error))
                     if retry_until is None:
                         retry_until = self.clock() + 60
-                        if self.deadline:
-                            retry_until = min(retry_until, self.deadline)
-                    if not (code == "TooManyRequestsException" or lost) or self.clock() >= retry_until:
+                        for limit in (self.deadline, until):
+                            if limit:
+                                retry_until = min(retry_until, limit)
+                    if (not (code == "TooManyRequestsException" or lost) or self.clock() >= retry_until
+                            or (slot and self.cancelled.is_set())):
                         raise
+                    failure = error
                     self.sleep(min(0.5, retry_until - self.clock()))
 
     def wait(self, predicate, *, cleanup=False, until=None):
@@ -344,7 +390,7 @@ class Pipeline:
         command_id = result["Command"]["CommandId"]
 
         def complete():
-            invocation = self.call("command_status", slot, command_id)
+            invocation = self.call("command_status", slot, command_id, until=until)
             if invocation["status"] in {"Pending", "InProgress", "Delayed", "Cancelling"}:
                 return None
             if invocation.get("response_code") == -1:
@@ -358,14 +404,19 @@ class Pipeline:
         output = self.wait(complete, until=until)["output"]
         return json.loads(output) if json_result else None
 
-    def guest(self, slot, action, *arguments, limit=None):
+    def guest(self, slot, action, *arguments, limit=None, check=None):
+        """Run a guest action. `check` judges the result inside the action's timed stage, so a stage
+        whose verdict is a failure is reported as one."""
         if action in GUEST_STEPS:
             self.steps[slot] = GUEST_STEPS[action]
         command = shlex.join([GUEST_PYTHON, GUEST, action, *arguments])
         if action not in GUEST_STAGES:
             return self.shell(slot, command, json_result=True, limit=limit)
         with self.timed(slot, action):
-            return self.shell(slot, command, json_result=True, limit=limit)
+            result = self.shell(slot, command, json_result=True, limit=limit)
+            if check:
+                check(result)
+            return result
 
     def install(self, slot):
         self.steps[slot] = "install"
@@ -461,17 +512,20 @@ class Pipeline:
                 self.shell(slot, "{ rm -f " + shlex.quote(f"/var/lib/fleet-ami/{phase}.steps") + "\n"
                            + "bash " + shlex.join([path, phase]) + "; } > /var/log/fleet-image-phase.log 2>&1")
         except BuilderCommandFailed:
-            with self.timed(slot, "archive"):
-                self.archive_phase(slot, kind, phase, failed=True)
+            # The caller stops the other side after this; the timing row waits for that.
+            with self.timed(slot, "archive", defer=True) as outcome:
+                outcome.ok = self.archive_phase(slot, kind, phase, failed=True)
             raise
-        with self.timed(slot, "archive"):
-            self.archive_phase(slot, kind, phase, failed=False)
+        with self.timed(slot, "archive") as outcome:
+            outcome.ok = self.archive_phase(slot, kind, phase, failed=False)
 
     def archive_phase(self, slot, kind, phase, *, failed):
         """Archive the phase's log and step times; print only their receipts. Observability only: a
         failed archive is printed as such and never raised, so it neither fails a build nor replaces
         a failed phase's own error. A failed phase's log receipt is `phaseDiagnostics`, the line the
-        factory's failure report reads (ejc3/aws dispatch.py); a successful one's is `phaseLog`."""
+        factory's failure report reads (ejc3/aws dispatch.py); a successful one's is `phaseLog`.
+        Returns whether both exports were archived."""
+        archived = True
         for action, row, limit in (("export-diagnostics", "phaseDiagnostics" if failed else "phaseLog", LOG_LIMIT),
                                    ("export-steps", "phaseSteps", STEPS_LIMIT)):
             try:
@@ -483,10 +537,18 @@ class Pipeline:
                         and type(receipt.get("size")) is int and 0 < receipt["size"] <= limit
                         and isinstance(receipt.get("version_id"), str) and 0 < len(receipt["version_id"]) <= 1024
                         and receipt["version_id"] != "null", "invalid private diagnostics receipt")
-                print(json.dumps({row: {"kind": kind, "phase": phase,
-                    **{key: receipt[key] for key in ("sha256", "size", "version_id")}}}), flush=True)
+                record = {row: {"kind": kind, "phase": phase,
+                    **{key: receipt[key] for key in ("sha256", "size", "version_id")}}}
             except Exception:
-                print(json.dumps({row: {"kind": kind, "phase": phase, "archived": False}}), flush=True)
+                archived = False
+                record = {row: {"kind": kind, "phase": phase, "archived": False}}
+            if failed:
+                # Printed once run() ends, after the failure has stopped the other side.
+                with self.stage_lock:
+                    self.held_records.append(record)
+            else:
+                self.emit(record)
+        return archived
 
     def security_update(self, slot, *, reboot=True):
         # Only disposable factory instances. Upgrade before the NVIDIA module is
@@ -678,25 +740,26 @@ class Pipeline:
             if transition:
                 self.reboot(slot, stop_start=transition == "resume")
             cold = transition is None
-            result = self.guest(slot, "verify-renders", *(RENDERS_COLD_PROOFS if cold else ()))
-            require(result.get("guard") is True and result.get("sanitized") is True,
-                    "candidate failed the boot or security proof")
-            require(result.get("launch_path") is True,
-                    "candidate failed the launch-path proof (NIC before cloud-init, EC2 datasource, user data ran)")
-            require(result.get("kernel_release") == record["kernel_release"],
-                    "candidate booted another kernel than the one its build installed")
-            # Each verdict is the guest's own, with the number of failures behind it; a pass
-            # without its count is not a pass.
-            for key, label, what, asked in (("renders_host", "problem", "the renders host check", True),
-                                            ("renders_agent", "failure", "the agent check", cold),
-                                            ("renders_unit", "failure", "the agent unit's own words", cold)):
-                if not asked:
-                    continue
-                count = result.get(key + "_" + label + "_count")
-                require(result.get(key) is True and count == 0,
-                        f"candidate failed {what} ({count if type(count) is int else 'no count of'} {label}s): "
-                        + failures_summary(result.get(key + "_" + label + "s")))
-            require(re.fullmatch(r"[0-9a-f-]{36}", result.get("boot_id", "")), "candidate has no boot identity")
+            def proof(result, cold=cold):
+                require(result.get("guard") is True and result.get("sanitized") is True,
+                        "candidate failed the boot or security proof")
+                require(result.get("launch_path") is True,
+                        "candidate failed the launch-path proof (NIC before cloud-init, EC2 datasource, user data ran)")
+                require(result.get("kernel_release") == record["kernel_release"],
+                        "candidate booted another kernel than the one its build installed")
+                # Each verdict is the guest's own, with the number of failures behind it; a pass
+                # without its count is not a pass.
+                for key, label, what, asked in (("renders_host", "problem", "the renders host check", True),
+                                                ("renders_agent", "failure", "the agent check", cold),
+                                                ("renders_unit", "failure", "the agent unit's own words", cold)):
+                    if not asked:
+                        continue
+                    count = result.get(key + "_" + label + "_count")
+                    require(result.get(key) is True and count == 0,
+                            f"candidate failed {what} ({count if type(count) is int else 'no count of'} {label}s): "
+                            + failures_summary(result.get(key + "_" + label + "s")))
+                require(re.fullmatch(r"[0-9a-f-]{36}", result.get("boot_id", "")), "candidate has no boot identity")
+            result = self.guest(slot, "verify-renders", *(RENDERS_COLD_PROOFS if cold else ()), check=proof)
             boots.append(result["boot_id"])
         require(len(set(boots)) == 3, "cold boot, reboot and stop/start did not produce three boots")
         result["boot_ids"] = boots
@@ -741,7 +804,7 @@ class Pipeline:
                 stages = [list(row) for row in self.stages]
             body = canonical({**manifest, "stages": stages})
             if len(body) > MANIFEST_LIMIT:
-                print(json.dumps({"factoryStagesOmitted": {"bytes": len(body), "limit": MANIFEST_LIMIT}}), flush=True)
+                self.emit({"factoryStagesOmitted": {"bytes": len(body), "limit": MANIFEST_LIMIT}})
                 body = canonical(manifest)
             else:
                 manifest["stages"] = stages
@@ -924,22 +987,23 @@ class Pipeline:
             # the Windows gold flow and every mode's first launch, and the boots after it prove
             # the image restarts, which the other proofs already cover.
             viewer = kind == "host" and transition is None
+            def proof(result, viewer=viewer):
+                require(result.get("guard") is True and result.get("frames") is True
+                        and result.get("sanitized") is True and result.get("tls_rotation") is True,
+                        "candidate failed the boot, renderer or security proof")
+                # every boot, cold, rebooted and resumed: the race it guards against is per boot
+                require(result.get("launch_path") is True,
+                        "candidate failed the launch-path proof (NIC before cloud-init, EC2 datasource, user data ran)")
+                require(all(result.get(key) == value for key, value in self.tls.items()),
+                        "the validation TLS identity changed during this build")
+                require(kind != "host" or result.get("phone_clone") is True, "candidate phone clone failed")
+                require(kind != "host" or result.get("windows_sandbox") is True, "candidate Windows sandbox failed")
+                require(not viewer or result.get("viewer_path") is True,
+                        "candidate viewer path failed: " + viewer_summary(result.get("viewer_failures")))
+                require(re.fullmatch(r"[0-9a-f-]{36}", result.get("boot_id", "")), "candidate has no boot identity")
             result = self.guest(slot, "verify", kind, renderer["image_id"],
                 self.config["tls_build_arn"], self.config["tls_test_arn"], self.config["secret_region"],
-                *(["viewer-path"] if viewer else []))
-            require(result.get("guard") is True and result.get("frames") is True
-                    and result.get("sanitized") is True and result.get("tls_rotation") is True,
-                    "candidate failed the boot, renderer or security proof")
-            # every boot, cold, rebooted and resumed: the race it guards against is per boot
-            require(result.get("launch_path") is True,
-                    "candidate failed the launch-path proof (NIC before cloud-init, EC2 datasource, user data ran)")
-            require(all(result.get(key) == value for key, value in self.tls.items()),
-                    "the validation TLS identity changed during this build")
-            require(kind != "host" or result.get("phone_clone") is True, "candidate phone clone failed")
-            require(kind != "host" or result.get("windows_sandbox") is True, "candidate Windows sandbox failed")
-            require(not viewer or result.get("viewer_path") is True,
-                    "candidate viewer path failed: " + viewer_summary(result.get("viewer_failures")))
-            require(re.fullmatch(r"[0-9a-f-]{36}", result.get("boot_id", "")), "candidate has no boot identity")
+                *(["viewer-path"] if viewer else []), check=proof)
             boots.append(result["boot_id"])
         require(len(set(boots)) == 3, "cold boot, reboot and stop/start did not produce three boots")
         result["boot_ids"] = boots
