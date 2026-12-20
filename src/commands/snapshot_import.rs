@@ -590,7 +590,10 @@ pub(super) fn publish(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Res
 }
 
 /// [`publish`] without the sync. Returns `root`, open.
-pub(super) fn put_in_place(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<File> {
+pub(crate) fn put_in_place(root: &Path, staging: &Path, dir: &Path, tag: &str) -> Result<File> {
+    // Root's import into a store another user owns is that user's before it has its name
+    // (#2839, `storage::handover`).
+    crate::storage::handover::hand_staged_dir(staging, dir)?;
     let root_dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
     let name = |path: &Path| {
         path.file_name()
@@ -1266,13 +1269,11 @@ fn settle_image_disk(
         }
     );
     let digest = image_of_disk(host, described)?;
+    let fs =
+        crate::setup::storage::store_fs(dest.parent().context("an image disk has a directory")?);
     if let Some((temp, file)) = &staged {
         crate::setup::give_store_fd_to(file, temp.path(), crate::setup::sudo_invoker());
-        // A disk that is still arriving cannot survive a crash whole, synced or not.
-        if !arrival::is_incomplete(temp.path())? {
-            file.sync_all()
-                .with_context(|| format!("syncing {}", temp.path().display()))?;
-        }
+        arrival::prepare_staged(temp.path(), file, fs)?;
     }
     let _lock = crate::commands::podman::lock_image_cache_entries(&host.image_cache_dir, digest)
         .with_context(|| format!("locking the image of the image disk {}", dest.display()))?;
@@ -1298,22 +1299,20 @@ fn settle_image_disk(
         return Ok(false);
     };
 
-    arrival::discard_incomplete(dest)?;
-    let mut arriving = false;
-    let linked = if std::fs::symlink_metadata(dest).is_ok() {
-        Err(std::io::ErrorKind::AlreadyExists.into())
-    } else {
-        if arrival::is_incomplete(temp.path())? {
-            if let Some(sha256) = &described.sha256 {
-                arrival::declare(dest, &format!("sha256:{sha256}"), &file)?;
-            }
-            arriving = arrival::move_table(temp.path(), dest, |from, to| std::fs::rename(from, to))
-                .with_context(|| format!("moving the table of the pieces of {}", dest.display()))?;
-        }
-        std::fs::hard_link(temp.path(), dest)
-    };
-    let published = match linked {
-        Ok(()) => {
+    let owners = crate::reclaim::owner_dir_in(&host.data_dir)?;
+    let declared = described
+        .sha256
+        .as_ref()
+        .map(|sha256| format!("sha256:{sha256}"));
+    let published = match arrival::publish_staged(
+        temp.path(),
+        &file,
+        dest,
+        declared.as_deref(),
+        fs,
+        &owners,
+    )? {
+        arrival::Publication::Linked { arriving } => {
             if let Some(parent) = dest.parent() {
                 File::open(parent)
                     .and_then(|dir| dir.sync_all())
@@ -1321,12 +1320,8 @@ fn settle_image_disk(
             }
             // The digest of the bytes as they were written is the recorded identity
             // (`stage_external`), so the first restore need not read the disk to learn it.
-            if let Some(sha256) = described.sha256.as_ref().filter(|_| !arriving) {
-                if let Err(error) = crate::utils::remember_image_disk_digest(
-                    dest,
-                    &file,
-                    &format!("sha256:{sha256}"),
-                ) {
+            if let Some(sha256) = declared.as_ref().filter(|_| !arriving) {
+                if let Err(error) = crate::utils::remember_image_disk_digest(dest, &file, sha256) {
                     warn!(
                         path = %dest.display(),
                         error = %format!("{error:#}"),
@@ -1337,7 +1332,7 @@ fn settle_image_disk(
             }
             true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && !arriving => {
+        arrival::Publication::NameTaken => {
             info!(
                 path = %dest.display(),
                 "the image disk appeared on this host while its archive was imported; it is \
@@ -1349,14 +1344,9 @@ fn settle_image_disk(
                 described,
                 &found,
                 "another build of the image disk appeared on this host while the archive \
-                 was imported",
+                     was imported",
             )?;
             false
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("linking {} to {}", temp.path().display(), dest.display())
-            })
         }
     };
     // Removes the temporary's name, which is a second link when the copy was published,
@@ -4058,9 +4048,9 @@ mod tests {
             found[0]
         };
         let (sync, lock, link) = (
-            at("file.sync_all()"),
+            at("arrival::prepare_staged("),
             at("lock_image_cache_entries("),
-            at("hard_link("),
+            at("arrival::publish_staged("),
         );
         assert!(
             sync < lock,
