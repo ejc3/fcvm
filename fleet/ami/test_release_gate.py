@@ -487,6 +487,25 @@ class GateTests(unittest.TestCase):
         self.assertEqual(release_gate.unattributed(value, self.redacted(self.status())["placement"]),
                          "has no probe for at least one declared mode")
 
+    def test_an_off_release_probe_is_named_in_the_reason(self):
+        # #2827: four decisions on generation 38 said only that some probe was off the release's
+        # images, and the run logs could not say which. The reason names the mode, the tile and
+        # whether its host or its tile instance was off, never a digest.
+        placement = self.redacted(self.status())["placement"]
+        for named, kind in (({"hosts": ["i-0example0offhost"]}, "host"), ({"hosts": [], "instances": ["i-0example0offtile"]}, "tile instance")):
+            value = self.summary()
+            entry = dict(self.attribution(mode="windows"), tile="win:3",
+                         **{k: [self.digest(i) for i in v] for k, v in named.items()})
+            value["attribution"][3] = entry
+            with self.subTest(kind=kind):
+                reason = release_gate.unattributed(value, placement)
+                self.assertEqual(reason, f"has a probe served by a {kind} not on the release's images (windows win:3)")
+        # A tile id the gate would not print as is (it reaches the public log) is left out.
+        value = self.summary()
+        value["attribution"][3] = dict(self.attribution(hosts=["i-0example0offhost"], mode="windows"), tile="win:3 <b>\n")
+        self.assertEqual(release_gate.unattributed(value, placement),
+                         "has a probe served by a host not on the release's images (windows)")
+
     def test_a_summary_must_cover_every_image_mode_and_name_only_known_ones(self):
         base = self.summary("v4")
         for modes in (["wall", "phones", "windows", "minecraft"],                      # potato missing
