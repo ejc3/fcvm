@@ -2554,6 +2554,28 @@ fn public_router(engine: Arc<SharedEngine>) -> Router {
         .with_state(engine)
 }
 
+/// Units the base VM boots without (`systemd.mask=` on its kernel command line). Nothing in it
+/// uses them, and in its 128 MiB they left so little memory that the guest read its programs
+/// back from the disk again and again, the OOM killer ran, and the boot could take longer than
+/// the 90 s it has (#2818). The clones restore this guest, so they run without the units too.
+const BASE_MASKED_UNITS: [&str; 7] = [
+    "apport.service",
+    "e2scrub_reap.service",
+    "ModemManager.service",
+    "networkd-dispatcher.service",
+    "pollinate.service",
+    "udisks2.service",
+    "unattended-upgrades.service",
+];
+
+/// The base VM's `FCVM_BOOT_ARGS`: `own`, this process's, and the masks.
+fn base_boot_args(own: Option<String>) -> String {
+    own.into_iter()
+        .chain(BASE_MASKED_UNITS.map(|unit| format!("systemd.mask={unit}")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
 /// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
 /// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
@@ -2604,6 +2626,10 @@ async fn ensure_base_snapshot(
     .arg(vsock_tmp.path())
     .arg(image)
     .env("FCVM_DATA_DIR", store_dir)
+    .env(
+        "FCVM_BOOT_ARGS",
+        base_boot_args(std::env::var("FCVM_BOOT_ARGS").ok()),
+    )
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::piped())
@@ -4360,8 +4386,14 @@ exec sleep 30
         assert!(done.rec.d_pong_us >= 850_000, "{} us", done.rec.d_pong_us);
     }
 
+    #[test]
+    fn the_base_vm_keeps_boot_args_given_to_the_demo() {
+        let given = base_boot_args(Some("loglevel=7".into()));
+        assert_eq!(given, format!("loglevel=7 {}", base_boot_args(None)));
+    }
+
     #[tokio::test]
-    async fn ensure_base_snapshot_drains_large_stderr_without_deadlocking() {
+    async fn ensure_base_snapshot_masks_unused_units_and_drains_large_stderr() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4369,9 +4401,10 @@ exec sleep 30
         std::fs::create_dir_all(&store_dir).unwrap();
         let fake_fcvm = dir.path().join("fake-fcvm.sh");
         let vsock_record = dir.path().join("vsock-dir.txt");
+        let boot_args_record = dir.path().join("boot-args.txt");
 
         // Fake `fcvm` binary:
-        // - `podman run`: records `--vsock-dir`, writes 256 KiB to stderr (exceeding Linux's 64 KiB
+        // - `podman run`: records `--vsock-dir` and FCVM_BOOT_ARGS, writes 256 KiB to stderr (exceeding Linux's 64 KiB
         //   pipe buffer so an undrained stderr pipe deadlocks), then touches `stderr-flushed` and
         //   sleeps until stopped.
         // - `snapshot create`: writes `<FCVM_DATA_DIR>/snapshots/<tag>/config.json` and exits 0.
@@ -4390,6 +4423,7 @@ if [ "$sub" = "podman" ]; then
       shift
     fi
   done
+  printf '%s' "${{FCVM_BOOT_ARGS:-}}" > "{boot_args_record}"
   printf '%s' "$vdir" > "{vsock_record}"
   python3 -c 'import sys; sys.stderr.write("x" * 262144); sys.stderr.flush()'
   touch "$vdir/stderr-flushed"
@@ -4410,6 +4444,7 @@ elif [ "$sub" = "snapshot" ]; then
 fi
 exit 1
 "#,
+            boot_args_record = boot_args_record.display(),
             vsock_record = vsock_record.display()
         );
         std::fs::write(&fake_fcvm, script).unwrap();
@@ -4479,6 +4514,11 @@ exit 1
         vsock_helper.abort();
         let inner = res.expect("ensure_base_snapshot deadlocked on child stderr pipe");
         inner.expect("ensure_base_snapshot should succeed once stderr is drained");
+        let boot_args = std::fs::read_to_string(&boot_args_record).unwrap();
+        for unit in BASE_MASKED_UNITS {
+            let mask = format!("systemd.mask={unit}");
+            assert!(boot_args.split(' ').any(|arg| arg == mask), "{boot_args}");
+        }
         assert!(store_dir
             .join("snapshots")
             .join("starts-base")
