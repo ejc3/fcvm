@@ -130,6 +130,21 @@ impl Host {
         }
     }
 
+    /// Start `hold` and give it with the name of the memory, once it has said that.
+    async fn hold(&self, words: Words<'_>) -> Result<(tokio::process::Child, String)> {
+        let mut command = self.command("hold", words)?;
+        let mut child = command.stdout(Stdio::piped()).spawn()?;
+        let mut said = String::new();
+        let mut out = tokio::io::BufReader::new(child.stdout.take().context("its stdout")?);
+        let line = tokio::io::AsyncBufReadExt::read_line(&mut out, &mut said);
+        tokio::time::timeout(Duration::from_secs(120), line)
+            .await
+            .context("hold names no memory")??;
+        let said: serde_json::Value = serde_json::from_str(&said)?;
+        let memory = said["memory_base"].as_str().context("no memory_base")?;
+        Ok((child, memory.to_string()))
+    }
+
     /// An fcvm command that is this test's and not the service's.
     async fn fcvm(&self, args: &[&str]) -> Result<Vec<u8>> {
         let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
@@ -599,6 +614,45 @@ async fn test_image_bake_snapshots_and_restores_with_the_listed_commands() -> Re
     let read = host.in_container("last", "sha256sum /tmp/www/own").await?;
     assert_eq!(read, written);
     vm.stop().await;
+
+    // What a VM of it changed, saved without its memory and disks. The service publishes those
+    // files, so the VM starts from a copy of them, on memory that is held once for every VM of
+    // `last`.
+    let over = [
+        ("TAG", "last"),
+        ("NAME", "over"),
+        ("HOST_IPV6", "2001:db8::5"),
+    ];
+    let mut vm = host.start("restore", &over).await?;
+    let written = host.in_container("over", more).await?;
+    let pid = vm.pid.to_string();
+    host.run("save_overlay", &[("PID", &pid), ("TAG", "over")])
+        .await?;
+    let ended = tokio::time::timeout(Duration::from_secs(60), vm.child.wait()).await;
+    ended.context("--stop left the VM running")??;
+    let overlay = at("overlay");
+    std::fs::create_dir(&overlay)?;
+    for file in std::fs::read_dir(at("data/snapshots/over"))? {
+        let file = file?;
+        std::fs::copy(file.path(), Path::new(&overlay).join(file.file_name()))?;
+    }
+    host.run("delete", &[("TAG", "over")]).await?;
+    let (mut holder, memory) = host.hold(&[("TAG", "last")]).await?;
+    let import = [("DIR", &*overlay), ("BASE", "last"), ("TAG", "over")];
+    host.run("import_overlay", &import).await?;
+    let again = [
+        ("TAG", "over"),
+        ("NAME", "over"),
+        ("HOST_IPV6", "2001:db8::6"),
+        ("MEMORY", &*memory),
+    ];
+    let vm = host.start("restore_on_held_memory", &again).await?;
+    assert_eq!(vm.get("10080", "hook")?, "2001:db8::6");
+    let read = host.in_container("over", "sha256sum /tmp/www/own").await?;
+    assert_eq!(read, written);
+    vm.stop().await;
+    common::kill_process(holder.id().context("the memory is held no longer")?).await;
+    holder.wait().await?;
 
     let reads = std::fs::read_to_string(at("disk-reads"))?;
     let first = reads.lines().next().context("no disk read is recorded")?;
