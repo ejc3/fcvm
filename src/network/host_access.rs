@@ -8,9 +8,12 @@
 //! rule. pasta opens its sockets itself and takes no such rule, and the bridged and routed
 //! modes hand the guest's packets to the host's kernel, so [`require_enforceable`] refuses a
 //! limit there.
+//!
+//! `--allow-host-metadata`: without it, the egress proxy refuses a guest's connection to the
+//! host's instance metadata service, whatever the stack ([`HostReach`]).
 
 use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,41 @@ use super::pasta::{GUEST_GATEWAY_V4, GUEST_GATEWAY_V6};
 use super::rtnl::{Rtnl, RTN_LOCAL, RTN_UNICAST};
 use crate::cli::RootlessStack;
 use crate::firecracker::FcNetworkMode;
+
+/// The addresses at which a cloud instance reaches its metadata service, which hands out the
+/// credentials of the instance's role. A guest that connects through this host is the instance
+/// to that service.
+const HOST_METADATA: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+];
+
+/// What of the host a guest's connections through the egress proxy may reach. The default
+/// limits no port and refuses the metadata service.
+#[derive(Debug, Clone, Default)]
+pub struct HostReach {
+    /// `--host-loopback-ports`.
+    pub loopback_ports: Option<HostLoopbackPorts>,
+    /// `--allow-host-metadata`.
+    pub metadata: bool,
+}
+
+impl HostReach {
+    /// Whether a connection to `dest`, the address about to be dialed, may be opened. The guest
+    /// has resolved any name by now, so a name that stands for a refused address is refused.
+    pub fn check(&self, dest: IpAddr, port: u16) -> Result<()> {
+        // A socket connected to ::ffff:a.b.c.d sends IPv4 to a.b.c.d.
+        if !self.metadata && HOST_METADATA.contains(&dest.to_canonical()) {
+            bail!("the host's instance metadata service is refused without --allow-host-metadata");
+        }
+        match &self.loopback_ports {
+            Some(limit) => limit
+                .check(dest, Some(port))
+                .map_err(|why| anyhow::anyhow!("refused by --host-loopback-ports: {why}")),
+            None => Ok(()),
+        }
+    }
+}
 
 /// The host loopback ports a guest may reach, TCP and UDP, through its gateway (10.0.2.2,
 /// fd00::2). With a limit in force, whatever the list holds, every other address that is
@@ -211,6 +249,24 @@ mod tests {
 
     fn no_lookup(dest: IpAddr) -> std::io::Result<u8> {
         panic!("{dest} is decided without its route")
+    }
+
+    #[test]
+    fn the_metadata_service_is_refused_in_every_spelling_unless_allowed() {
+        let allowed = HostReach {
+            metadata: true,
+            ..HostReach::default()
+        };
+        for address in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] {
+            for port in [80, 443] {
+                let error = HostReach::default().check(ip(address), port).unwrap_err();
+                assert!(error.to_string().contains("--allow-host-metadata"));
+                allowed.check(ip(address), port).unwrap();
+            }
+        }
+        for address in ["169.254.169.253", "fd00:ec2::253", "10.0.2.2", "192.0.2.7"] {
+            HostReach::default().check(ip(address), 80).unwrap();
+        }
     }
 
     #[test]

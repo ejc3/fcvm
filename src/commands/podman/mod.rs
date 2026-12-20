@@ -1245,6 +1245,7 @@ fn snapshot_restore_args(
         // This run's own: the pre-start key does not hold it, so the snapshot's recorded
         // limit may be another run's.
         host_loopback_ports: args.host_loopback_ports.clone(),
+        allow_host_metadata: args.allow_host_metadata,
         exec: None,
         take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
@@ -2262,6 +2263,7 @@ async fn prepare_vm_for_lifecycle(
             run_host_ipv6(&args.env),
             host_proxy_identity().as_deref(),
             args.host_loopback_ports.as_ref(),
+            args.allow_host_metadata,
         );
 
         let mut prepare_target = None;
@@ -2974,9 +2976,12 @@ async fn prepare_vm_for_lifecycle(
     // Services use mutual TLS with client certs, not source IP matching.
     let egress_proxy_handle = if matches!(args.network, NetworkMode::Rootless) {
         let socket_path = vsock_socket_path.clone();
-        let limit = args.host_loopback_ports.clone();
+        let reach = crate::network::HostReach {
+            loopback_ports: args.host_loopback_ports.clone(),
+            metadata: args.allow_host_metadata,
+        };
         Some(crate::companion::spawn_task("egress proxy", async move {
-            crate::network::egress_proxy::run_egress_proxy(&socket_path, limit).await
+            crate::network::egress_proxy::run_egress_proxy(&socket_path, reach).await
         }))
     } else {
         None
@@ -3778,6 +3783,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             run_host_ipv6(&ctx.args.env),
                             host_proxy_identity().as_deref(),
                             ctx.args.host_loopback_ports.as_ref(),
+                            ctx.args.allow_host_metadata,
                         );
 
                     // Skip if startup snapshot already exists
@@ -5053,6 +5059,7 @@ mod tests {
             user: None,
             forward_localhost: vec![],
             host_loopback_ports: None,
+            allow_host_metadata: false,
             hugepages: false,
             portable_volumes: false,
             image_mode: None,
@@ -5587,7 +5594,7 @@ mod tests {
             let mut args = test_args();
             args.balloon = balloon;
             let key = key_for(&args, GuestBootInputs::default());
-            let startup = startup_snapshot_key(&key, args.balloon, None, None, None);
+            let startup = startup_snapshot_key(&key, args.balloon, None, None, None, false);
             (key, startup)
         };
         let (key_64, startup_64) = names(Some(64));
@@ -5613,7 +5620,7 @@ mod tests {
             "a run without --balloon keeps the startup name it had"
         );
         assert_eq!(
-            startup_snapshot_key("abc123def456", None, None, None, None),
+            startup_snapshot_key("abc123def456", None, None, None, None, false),
             "abc123def456-startup"
         );
     }
@@ -5631,7 +5638,7 @@ mod tests {
                 .unwrap_or_default();
             let key = key_for(&args, GuestBootInputs::default());
             let address = run_host_ipv6(&args.env);
-            let startup = startup_snapshot_key(&key, args.balloon, address, None, None);
+            let startup = startup_snapshot_key(&key, args.balloon, address, None, None, false);
             (key, startup)
         };
         let (key_a, startup_a) = names(Some("2001:db8:a::1"));
@@ -5654,6 +5661,7 @@ mod tests {
             Some("2001:db8:a::1".parse().unwrap()),
             proxy_identity(|_| Some("http://203.0.113.9:3128".to_string())).as_deref(),
             Some(&"1,2".parse().unwrap()),
+            true,
         ))
         .expect("the longest startup name is a valid snapshot name");
 
@@ -5665,15 +5673,15 @@ mod tests {
         };
         let podman = code(include_str!("mod.rs"));
         for call in [
-            "startup_snapshot_key(&startup_base,args.balloon,run_host_ipv6(&args.env),host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),)",
-            "startup_snapshot_key(base,ctx.args.balloon,run_host_ipv6(&ctx.args.env),host_proxy_identity().as_deref(),ctx.args.host_loopback_ports.as_ref(),)",
+            "startup_snapshot_key(&startup_base,args.balloon,run_host_ipv6(&args.env),host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),args.allow_host_metadata,)",
+            "startup_snapshot_key(base,ctx.args.balloon,run_host_ipv6(&ctx.args.env),host_proxy_identity().as_deref(),ctx.args.host_loopback_ports.as_ref(),ctx.args.allow_host_metadata,)",
         ] {
             assert!(podman.contains(call), "podman run no longer calls {call}");
         }
         assert_eq!(podman.matches("startup_snapshot_key(").count(), 2);
         assert!(
             code(include_str!("../snapshot.rs"))
-                .contains("startup_snapshot_key(base_key,args.balloon,args.host_ipv6,crate::commands::podman::host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),)"),
+                .contains("startup_snapshot_key(base_key,args.balloon,args.host_ipv6,crate::commands::podman::host_proxy_identity().as_deref(),args.host_loopback_ports.as_ref(),args.allow_host_metadata,)"),
             "a clone saves the startup snapshot under the address and proxies it restored with"
         );
     }
@@ -5694,7 +5702,7 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 12);
         let key = key_for(&test_args(), GuestBootInputs::default());
-        let startup_a = startup_snapshot_key(&key, None, None, Some(&a), None);
+        let startup_a = startup_snapshot_key(&key, None, None, Some(&a), None, false);
         assert_eq!(startup_a, format!("{key}-proxy{a}-startup"));
         assert!(
             !startup_a.contains("203.0.113"),
@@ -5702,12 +5710,37 @@ mod tests {
         );
         assert_ne!(
             startup_a,
-            startup_snapshot_key(&key, None, None, Some(&b), None)
+            startup_snapshot_key(&key, None, None, Some(&b), None, false)
         );
         assert_eq!(
-            startup_snapshot_key(&key, None, None, None, None),
+            startup_snapshot_key(&key, None, None, None, None, false),
             format!("{key}-startup")
         );
+    }
+
+    /// A startup snapshot holds a workload that started with or without the host's instance
+    /// metadata service, and keeps the fallback it chose without it, so a run with
+    /// --allow-host-metadata and one without share the pre-start snapshot, which is taken before
+    /// the workload starts, and have a startup snapshot each. A restore gets its own run's.
+    ///
+    /// RED BEFORE THE FIX: both runs named one startup snapshot.
+    #[test]
+    fn runs_with_and_without_host_metadata_share_the_pre_start_snapshot_and_not_the_startup_one() {
+        let names = |allowed: bool| {
+            let mut args = test_args();
+            args.allow_host_metadata = allowed;
+            let key = key_for(&args, GuestBootInputs::default());
+            let startup =
+                startup_snapshot_key(&key, None, None, None, None, args.allow_host_metadata);
+            let restore = snapshot_restore_args(&args, &key, None, (None, None));
+            assert_eq!(restore.allow_host_metadata, allowed);
+            (key, startup)
+        };
+        let (key_refused, startup_refused) = names(false);
+        let (key_allowed, startup_allowed) = names(true);
+        assert_eq!(key_refused, key_allowed);
+        assert_ne!(startup_refused, startup_allowed);
+        assert_eq!(startup_refused, format!("{key_refused}-startup"));
     }
 
     /// A startup snapshot holds a workload that ran while it could reach what its run's
@@ -5721,7 +5754,7 @@ mod tests {
             args.host_loopback_ports = limit.map(|ports| ports.parse().unwrap());
             let key = key_for(&args, GuestBootInputs::default());
             let limit = args.host_loopback_ports.as_ref();
-            let startup = startup_snapshot_key(&key, None, None, None, limit);
+            let startup = startup_snapshot_key(&key, None, None, None, limit, false);
             let restore = snapshot_restore_args(&args, &key, None, (None, None));
             assert_eq!(restore.host_loopback_ports.as_ref(), limit);
             assert!(!restore.inherit_recorded_hook);

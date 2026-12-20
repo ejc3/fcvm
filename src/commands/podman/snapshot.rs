@@ -49,12 +49,17 @@ pub async fn check_podman_snapshot(snapshot_key: &str) -> Option<SnapshotConfig>
 /// So does `--host-loopback-ports` (`limit`): a restore applies the restoring run's, but the
 /// container that already runs may hold what it read from a host port its own run allowed.
 /// The name carries a digest of the list.
+///
+/// And `--allow-host-metadata` (`host_metadata`): a restore applies the restoring run's, but a
+/// program that started while the instance metadata service was refused keeps the fallback it
+/// chose then, and one that was allowed keeps what it read.
 pub fn startup_snapshot_key(
     base_key: &str,
     balloon: Option<u32>,
     host_ipv6: Option<std::net::Ipv6Addr>,
     proxy: Option<&str>,
     limit: Option<&crate::network::HostLoopbackPorts>,
+    host_metadata: bool,
 ) -> String {
     let mut name = base_key.to_string();
     if let Some(target_mib) = balloon {
@@ -70,6 +75,9 @@ pub fn startup_snapshot_key(
         use sha2::{Digest, Sha256};
         let digest = hex::encode(Sha256::digest(limit.to_string()));
         name.push_str(&format!("-hostports{}", &digest[..12]));
+    }
+    if host_metadata {
+        name.push_str("-hostmetadata");
     }
     name.push_str("-startup");
     name
