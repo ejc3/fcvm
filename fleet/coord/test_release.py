@@ -2144,15 +2144,36 @@ class AttributionTests(unittest.TestCase):
         # A mode left out is probed only when the coordinator happens to list it, so its absence
         # passes: Starts was dark on prod for two days behind green smokes (#2704).
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        # Pages joins the required set once a Pages host serves (every renders image build failed until #2770).
-        required = tuple(m for m in smoke.MODES if m != "pages")
-        sites = {".github/workflows/fleet-viewer-smoke.yml": r"^\s+MODES: (\S+)$",
-                 ".github/workflows/fleet-prod-smoke.yml": r"^\s+MODES: (\S+)$"}
-        for path, pattern in sites.items():
+        # Staging probes every mode: the viewer smoke all but Pages, the Pages smoke Pages, since the
+        # release gate reads the viewer smoke and cannot attribute a Pages probe to a GPU release
+        # (Codex on #2815). Prod runs no renders host, so its smoke probes every mode but Pages.
+        def modes(path):
             with open(os.path.join(root, path)) as f:
-                found = re.findall(pattern, f.read(), re.M)
+                found = re.findall(r"^\s+MODES: (\S+)$", f.read(), re.M)
             self.assertEqual(len(found), 1, path)
-            self.assertEqual(sorted(found[0].split(",")), sorted(required), path)
+            return found[0].split(",")
+        viewer = modes(".github/workflows/fleet-viewer-smoke.yml")
+        pages = modes(".github/workflows/fleet-pages-smoke.yml")
+        self.assertEqual(pages, ["pages"])
+        self.assertNotIn("pages", viewer)
+        self.assertEqual(sorted(viewer + pages), sorted(smoke.MODES))
+        self.assertEqual(sorted(modes(".github/workflows/fleet-prod-smoke.yml")),
+                         sorted(m for m in smoke.MODES if m != "pages"))
+
+    def test_the_pages_smoke_runs_both_families_and_feeds_no_release(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, ".github/workflows/fleet-pages-smoke.yml")) as f:
+            text = f.read()
+        on = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("schedule:", on)
+        self.assertIn("workflow_dispatch:", on)
+        self.assertNotIn("workflow_call", on)
+        self.assertIn("--family v6 --modes", text)
+        self.assertIn("--family v4 --single-family --modes", text)
+        self.assertEqual(text.count("group: fleet-viewer-smoke"), 2)
+        for path in os.listdir(os.path.join(root, ".github/workflows")):
+            with open(os.path.join(root, ".github/workflows", path)) as f:
+                self.assertNotIn("fleet-pages-smoke.yml", f.read(), path)
 
     def test_starts_mode_is_discovered_and_probed_over_both_families(self):
         self.assertIn("starts", smoke.MODES)
