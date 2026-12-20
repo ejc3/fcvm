@@ -62,7 +62,14 @@ def associated_priority(sha, token, fetch=github_json):
     return priority_for_prs(fetch("commits/" + sha + "/pulls?per_page=100", token))
 
 
-def not_requestable(sha, token, fetch=github_json, named=False):
+def is_ancestor(sha, head="HEAD"):
+    """Whether sha is head or an ancestor of it, in this full-history checkout of main."""
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", sha, head], capture_output=True, text=True)
+    need(result.returncode in (0, 1), "git merge-base failed: " + result.stderr.strip()[:200])
+    return result.returncode == 0
+
+
+def not_requestable(sha, token, fetch=github_json, named=False, ancestor=is_ancestor):
     """Why this revision should not be requested now, or None.
 
     A revision the dispatcher named (workflow_dispatch's source_sha): requested when it is on main
@@ -77,19 +84,19 @@ def not_requestable(sha, token, fetch=github_json, named=False):
     before it (ci.yml's concurrency), so from 2026-11-12 21:16 no request was sent for a day
     while two revisions passed CI (ejc3/aws#823). It is skipped only when a newer revision of
     main has passed CI too, whose completion requested its own image."""
-    head = fetch("git/ref/heads/main", token).get("object", {}).get("sha")
-    need(isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head), "Invalid main revision")
     if named:
-        if head != sha:
-            comparison = fetch("compare/" + sha + "..." + head, token)
-            if comparison.get("status") != "ahead" or comparison.get("behind_by") != 0:
-                return "the named revision " + sha + " is not on main"
-        runs = fetch("actions/workflows/ci.yml/runs?branch=main&head_sha=" + sha + "&per_page=20", token)
+        # The dispatch checks out main (full history) and runs main's request.py, so main's
+        # history answers locally; the compare API's body (patches) outgrows github_json's cap.
+        if not ancestor(sha):
+            return "the named revision " + sha + " is not on main"
+        runs = fetch("actions/workflows/ci.yml/runs?branch=main&head_sha=" + sha + "&status=success&per_page=1", token)
         runs = runs.get("workflow_runs")
         need(isinstance(runs, list), "Invalid CI runs")
         if not any(r.get("conclusion") == "success" for r in runs):
             return "the named revision " + sha + " has no successful main CI run"
         return None
+    head = fetch("git/ref/heads/main", token).get("object", {}).get("sha")
+    need(isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head), "Invalid main revision")
     if head != sha:
         runs = fetch("actions/workflows/ci.yml/runs?branch=main&status=success&per_page=20", token)
         runs = runs.get("workflow_runs")

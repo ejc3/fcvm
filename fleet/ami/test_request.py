@@ -5,6 +5,7 @@ import datetime as dt
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -162,16 +163,44 @@ class RequestTests(unittest.TestCase):
         # 2026-12-19: a critical request could only name main's head, which a busy main never let
         # pass CI before the next merge; the dispatcher now names a green revision.
         green = [{"status": "completed", "conclusion": "success"}]
+        on_main = lambda sha: True
         # behind the head, with a newer revision that passed CI: still requested, since it was named
-        self.assertIsNone(request.not_requestable("a" * 40, "t", self.github("b" * 40, green, passed=["d" * 40],
-                                                                         descendants=["b" * 40, "d" * 40]), named=True))
-        self.assertIsNone(request.not_requestable("a" * 40, "t", self.github("a" * 40, green), named=True))
-        reason = request.not_requestable("a" * 40, "t", self.github("b" * 40, green), named=True)
+        self.assertIsNone(request.not_requestable("a" * 40, "t", self.github("b" * 40, green, passed=["d" * 40]),
+                                                  named=True, ancestor=on_main))
+        reason = request.not_requestable("a" * 40, "t", self.github("b" * 40, green), named=True, ancestor=lambda sha: False)
         self.assertIn("is not on main", reason)
+        # the CI query asks for a success only, so cancelled runs cannot push it off the page
+        asked = []
+        fetch = self.github("b" * 40, green)
+        request.not_requestable("a" * 40, "t", lambda p, t: asked.append(p) or fetch(p, t), named=True, ancestor=on_main)
+        self.assertIn("actions/workflows/ci.yml/runs?branch=main&head_sha=" + "a" * 40 + "&status=success&per_page=1", asked)
+        self.assertFalse([p for p in asked if p.startswith("compare/")])
         for runs in ([], [{"status": "in_progress", "conclusion": None}], [{"status": "completed", "conclusion": "failure"}]):
             with self.subTest(runs=runs):
-                reason = request.not_requestable("a" * 40, "t", self.github("b" * 40, runs, descendants=["b" * 40]), named=True)
+                reason = request.not_requestable("a" * 40, "t", self.github("b" * 40, runs), named=True, ancestor=on_main)
                 self.assertIn("no successful main CI run", reason)
+
+    def test_the_ancestor_check_reads_the_checkouts_history(self):
+        with tempfile.TemporaryDirectory() as root:
+            git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+                                            cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "one")
+            first = git("rev-parse", "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "two")
+            git("checkout", "-q", "-b", "side", first)
+            git("commit", "-q", "--allow-empty", "-m", "side")
+            side = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                self.assertTrue(request.is_ancestor(first))
+                self.assertFalse(request.is_ancestor(side))
+                with self.assertRaises(ValueError):
+                    request.is_ancestor("f" * 40)
+            finally:
+                os.chdir(cwd)
 
     def test_the_request_workflow_checks_a_named_revision_before_using_it(self):
         workflow = (Path(__file__).parents[2] / ".github/workflows/fleet-ami-pipeline.yml").read_text()
@@ -186,7 +215,11 @@ class RequestTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         self.assertIn("request.py --sha \"$SOURCE_SHA\" --priority \"$REQUEST_PRIORITY\" ${NAMED:+--named}", workflow)
-        self.assertEqual(workflow.count("inputs.source_sha || github.sha"), 3)
+        self.assertEqual(workflow.count("inputs.source_sha || github.sha"), 2)
+        # the checkout is main, never the named revision: an older request.py has no --named
+        checkout = workflow[workflow.index("actions/checkout@"):].split("\n      - ", 1)[0]
+        self.assertNotIn("source_sha", checkout)
+        self.assertIn("github.sha", checkout)
 
     def test_the_schedule_skips_a_head_whose_ci_still_runs(self):
         # the weekly schedule at 02:24 fired on 38d63412 while its CI ran (run 41377552783)
