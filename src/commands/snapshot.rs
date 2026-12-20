@@ -2325,7 +2325,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     if !vm_disk_path.exists() {
         anyhow::bail!("VM disk not found at {}", vm_disk_path.display());
     }
-    super::common::ensure_the_vms_disks_are_whole(&vm_disk_path)?;
+    let image_disk = vm_state.config.image_disk_path.as_deref();
+    super::common::ensure_the_vms_disks_are_whole(&vm_disk_path, image_disk)?;
     if let Some(parent) = &vm_state.config.snapshot_name {
         let memory = paths::snapshot_dir().join(parent).join("memory.bin");
         anyhow::ensure!(

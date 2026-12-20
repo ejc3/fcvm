@@ -46,7 +46,7 @@ fn get_filesystem_size(path: &Path) -> Option<String> {
 
 /// The filesystem family that holds a store directory, as far as setup cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreFs {
+pub(crate) enum StoreFs {
     Btrfs,
     /// A FUSE mount, which is what a nested guest sees of the host store
     /// (`--map`, served by fuse-pipe). `statfs` reports the FUSE magic whatever
@@ -57,7 +57,7 @@ enum StoreFs {
     Other,
 }
 
-fn store_fs(path: &Path) -> StoreFs {
+pub(crate) fn store_fs(path: &Path) -> StoreFs {
     match nix::sys::statfs::statfs(path) {
         Ok(fs) => store_fs_of(fs.filesystem_type()),
         Err(_) => StoreFs::Other,
