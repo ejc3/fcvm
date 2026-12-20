@@ -1163,7 +1163,8 @@ class PagesProbeTests(unittest.TestCase):
 
     def state(self, server=None, family="v4", pages=PAGES):
         port = f":{server.port}" if server else ""
-        renders = {"host": "i-0example0renders", "pages": [{"id": p, "url": f"https://{p}/"} for p in pages]}
+        renders = {"host": "i-0example0renders", "pages": [{"id": p, "url": f"https://{p}/"} for p in pages],
+                   "report": {"serving": True}, "report_at": 1}
         if family == "v4":
             renders["frame_url_v4"] = f"wss://renders-h1-abcd1234-v4.tiles.fcvm.dev{port}/frames"
         else:
@@ -1207,6 +1208,45 @@ class PagesProbeTests(unittest.TestCase):
                 self.assertEqual(jobs, [])
                 self.assertEqual([(f.mode, f.error[1]) for f in failed],
                                  [("pages", "the coordinator reports no tiles of this mode")])
+
+    def test_a_renders_host_is_running_only_once_it_has_reported(self):
+        # Codex on #2815: the coordinator publishes the frame names on hello, before the host's
+        # frame socket listens; the first report is what says it serves (fleet/PROTOCOL.md,
+        # report_at "absent before the first"). A legacy report without `serving` counts.
+        named = self.state()
+        named["renders"].pop("report"); named["renders"].pop("report_at")
+        self.assertFalse(smoke.settled(named, ("pages",)))
+        jobs, failed = smoke.sweep_jobs(named, ("pages",), "v4", None, "v-1", [])
+        self.assertEqual((jobs, [(f.mode, f.error[1]) for f in failed]), ([], [("pages", "the tile is not running")]))
+        for report in ({"serving": True}, {}):
+            ready = self.state()
+            ready["renders"]["report"] = report
+            with self.subTest(report=report):
+                self.assertTrue(smoke.settled(ready, ("pages",)))
+                self.assertEqual([j[0] for j in smoke.sweep_jobs(ready, ("pages",), "v4", None, "v-1", [])[0]], ["pages"])
+
+    def test_a_report_from_before_the_hosts_latest_hello_is_not_serving(self):
+        # Codex on #2815: a new connection replacing a held one keeps the old report
+        # (fleet/core/src/renders.rs agent_hello), so a restarted host read as serving at once.
+        stale = self.state()
+        stale["renders"]["report_at"] = 2000
+        stale["fleet"] = {"agents": {"since": 1, "hosts": [{"name": "i-0example0renders", "first_at": 1000, "last_at": 3000}]}}
+        self.assertFalse(smoke.settled(stale, ("pages",)))
+        # A report in the hello's own millisecond may be the old connection's (Codex on #2815):
+        # the host reports on a schedule, so the next one decides.
+        stale["renders"]["report_at"] = 3000
+        self.assertFalse(smoke.settled(stale, ("pages",)))
+        stale["renders"]["report_at"] = 3001
+        self.assertTrue(smoke.settled(stale, ("pages",)))
+
+    def test_a_renders_host_that_stopped_reporting_is_not_called_relaunched(self):
+        # Codex on #2815: an agent reconnecting without restarting its renders read as a relaunch.
+        before = self.state()
+        seen = smoke.Replacements([("pages", smoke.tiles_of(before, "pages")[0][1])])
+        after = self.state()
+        after["renders"].pop("report_at")
+        seen.see(after)
+        self.assertEqual(seen.found("pages", "renders"), "after the probe the renders host had not reported since its latest hello")
 
     def test_an_empty_page_list_fails(self):
         server = FakeRendersHost(self, "v4", (), {})
@@ -1405,6 +1445,7 @@ class ViewerPathFlowTests(unittest.TestCase):
                  "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
                             "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"},
                  "renders": {"host": "i-0example0renders", "pages": [{"id": "example.com", "url": "https://example.com/"}],
+                             "report": {}, "report_at": 1,
                              "frame_url": "wss://renders-h1-abcd1234.tiles.fcvm.dev/frames"}}
         class Live:
             def __init__(self, *a, **k):
@@ -2057,6 +2098,21 @@ class AttributionTests(unittest.TestCase):
         self.assertTrue(built, "ec2_aws.rs builds no Launched instance")
         self.assertTrue(all(f.startswith('format!("{region}/') for f in built), built)
 
+    def test_a_pages_only_sweep_probes_the_renders_host_and_nothing_else(self):
+        # Codex on #2815: fleet-pages-smoke.yml runs --modes pages, and the sweep also probed the
+        # serving aggregates and Starts, so a Starts outage failed the Pages smoke.
+        state = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "running", "host": "i-0example0host00a",
+                            "frame_url": "wss://fcvm-1-abcdefgh.tiles.fcvm.dev/frames"}],
+                 "aggregates": [{"id": "agg:fcvm", "half": "fcvm", "host": "i-0example0host00a", "tiles": ["fcvm:1"],
+                                 "frame_url": "wss://agg-fcvm-abcdefgh.tiles.fcvm.dev/frames"}],
+                 "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}}
+        jobs, failed = smoke.sweep_jobs(state, ("pages",), "v4", None, "v-1", [])
+        self.assertEqual({j[0] for j in jobs} | {f.mode for f in failed}, {"pages"})
+        # The viewer smoke keeps both: the aggregate always, Starts when it is not asked for by name.
+        jobs, _ = smoke.sweep_jobs(state, ("wall",), "v4", None, "v-1", [])
+        self.assertEqual({j[0] for j in jobs}, {"wall", "aggregate", "starts"})
+
     def test_the_agents_line_is_the_coordinators_registration_record_by_digest(self):
         # The release gate's no-agent verdict reads the coordinator's record of every host whose
         # agent registered since its start or resume (/live fleet.agents, fleet-core
@@ -2144,15 +2200,43 @@ class AttributionTests(unittest.TestCase):
         # A mode left out is probed only when the coordinator happens to list it, so its absence
         # passes: Starts was dark on prod for two days behind green smokes (#2704).
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        # Pages joins the required set once a Pages host serves (every renders image build failed until #2770).
-        required = tuple(m for m in smoke.MODES if m != "pages")
-        sites = {".github/workflows/fleet-viewer-smoke.yml": r"^\s+MODES: (\S+)$",
-                 ".github/workflows/fleet-prod-smoke.yml": r"^\s+MODES: (\S+)$"}
-        for path, pattern in sites.items():
+        # Staging probes every mode: the viewer smoke all but Pages, the Pages smoke Pages, since the
+        # release gate reads the viewer smoke and cannot attribute a Pages probe to a GPU release
+        # (Codex on #2815). Prod runs no renders host, so its smoke probes every mode but Pages.
+        def modes(path):
             with open(os.path.join(root, path)) as f:
-                found = re.findall(pattern, f.read(), re.M)
+                found = re.findall(r"^\s+MODES: (\S+)$", f.read(), re.M)
             self.assertEqual(len(found), 1, path)
-            self.assertEqual(sorted(found[0].split(",")), sorted(required), path)
+            return found[0].split(",")
+        viewer = modes(".github/workflows/fleet-viewer-smoke.yml")
+        pages = modes(".github/workflows/fleet-pages-smoke.yml")
+        self.assertEqual(pages, ["pages"])
+        self.assertNotIn("pages", viewer)
+        self.assertEqual(sorted(viewer + pages), sorted(smoke.MODES))
+        self.assertEqual(sorted(modes(".github/workflows/fleet-prod-smoke.yml")),
+                         sorted(m for m in smoke.MODES if m != "pages"))
+
+    def test_the_pages_smoke_runs_both_families_and_feeds_no_release(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, ".github/workflows/fleet-pages-smoke.yml")) as f:
+            text = f.read()
+        on = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("schedule:", on)
+        self.assertIn("workflow_dispatch:", on)
+        self.assertNotIn("workflow_call", on)
+        self.assertIn("--family v6 --modes", text)
+        self.assertIn("--family v4 --single-family --modes", text)
+        self.assertEqual(text.count("group: fleet-viewer-smoke"), 2)
+        # every job runs the pinned ffmpeg install before its probe: prove_pages decodes each
+        # screenshot. Codex on #2815: a comment naming the script passed the first form of this.
+        jobs = text.split("\n  ipv")[1:]
+        self.assertEqual(len(jobs), 2)
+        for job in jobs:
+            before = job.split("stage-smoke.py", 1)[0]
+            self.assertRegex(before, r"(?m)^\s+run: \S*fleet/coord/install-ffmpeg\.sh ", job[:20])
+        for path in os.listdir(os.path.join(root, ".github/workflows")):
+            with open(os.path.join(root, ".github/workflows", path)) as f:
+                self.assertNotIn("fleet-pages-smoke.yml", f.read(), path)
 
     def test_starts_mode_is_discovered_and_probed_over_both_families(self):
         self.assertIn("starts", smoke.MODES)

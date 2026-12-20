@@ -1,0 +1,101 @@
+name: Fleet Pages smoke
+
+# Pages mode on staging, as a viewer gets it: every page's screenshot on each side from the renders
+# host, over IPv6 and over an IPv4-only network (stage-smoke.py prove_pages). It is its own workflow
+# because the renders host sits outside the GPU image release's placement: the image release gate
+# (fleet-release-gate.yml) reads fleet-viewer-smoke.yml's summaries and cannot attribute a Pages
+# probe to the release, so Pages never enters that summary. Prod runs no renders host, so this
+# workflow checks staging only.
+
+on:
+  schedule:
+    - cron: '11 16 * * *'
+  workflow_dispatch:
+    inputs:
+      settle_seconds:
+        description: "How long each viewer waits for the renders host's tiles to run"
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+env:
+  MODES: pages
+
+jobs:
+  ipv6:
+    name: IPv6 viewer
+    if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64]
+    environment: fleet-stage-deploy
+    timeout-minutes: 60
+    # The viewer smoke's group: its relaunches and take-overs must not race these probes.
+    concurrency:
+      group: fleet-viewer-smoke
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Fix workspace permissions (pre-checkout)
+        run: sudo chown -R $USER:$USER ${{ github.workspace }}/fcvm 2>/dev/null || true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: fcvm
+          persist-credentials: false
+      # A static ffmpeg pinned by SHA-256 (fleet/coord/install-ffmpeg.sh): the probe decodes every screenshot.
+      - name: Install ffmpeg
+        run: ./fcvm/fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+      - name: Pages over IPv6
+        env:
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SETTLE_SECONDS: ${{ inputs.settle_seconds || 600 }}
+        run: |
+          set -o pipefail
+          case "$SETTLE_SECONDS" in ''|*[!0-9]*) echo "settle_seconds must be a whole number" >&2; exit 2;; esac
+          python3 -B fcvm/fleet/coord/stage-smoke.py --family v6 --modes "$MODES" --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
+      - name: Failing checks to the job summary
+        if: ${{ failure() }}
+        run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || exit 0
+          { echo "### v6 viewer: failing Pages checks"; echo; echo '| mode | tile | step | error |'; echo '|---|---|---|---|'
+            jq -r 'select(.ok == false or .status == "failed") | "| \(.mode // "-") | \(.tile // "-") | \(.step) | \(.error // .errorType) |"' "$RUNNER_TEMP/smoke.jsonl"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ipv4:
+    name: IPv4-only viewer
+    needs: ipv6
+    if: ${{ !cancelled() && github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: fleet-stage-deploy
+    timeout-minutes: 60
+    concurrency:
+      group: fleet-viewer-smoke
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install ffmpeg
+        run: fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+      - name: Pages over IPv4
+        env:
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SETTLE_SECONDS: ${{ inputs.settle_seconds || 600 }}
+        run: |
+          set -o pipefail
+          case "$SETTLE_SECONDS" in ''|*[!0-9]*) echo "settle_seconds must be a whole number" >&2; exit 2;; esac
+          python3 -B fleet/coord/stage-smoke.py --family v4 --single-family --modes "$MODES" --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
+      - name: Failing checks to the job summary
+        if: ${{ failure() }}
+        run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || exit 0
+          { echo "### v4 viewer: failing Pages checks"; echo; echo '| mode | tile | step | error |'; echo '|---|---|---|---|'
+            jq -r 'select(.ok == false or .status == "failed") | "| \(.mode // "-") | \(.tile // "-") | \(.step) | \(.error // .errorType) |"' "$RUNNER_TEMP/smoke.jsonl"
+          } >> "$GITHUB_STEP_SUMMARY"

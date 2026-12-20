@@ -717,10 +717,20 @@ def tiles_of(state, mode):
         view = state.get("renders")
         if not isinstance(view, dict) or not (view.get("frame_url") or view.get("frame_url_v4")):
             return None
+        # The coordinator publishes the frame names on hello, before the frame socket listens; the
+        # host serves once it has reported (`report_at`) after its latest hello, unless that report
+        # says `serving: false`. A hello replacing a held connection keeps the old report, and one
+        # in the same millisecond cannot be told from a new one; the host reports on a schedule.
+        report, at = view.get("report"), view.get("report_at")
+        hello = max((h.get("last_at") for h in ((state.get("fleet") or {}).get("agents") or {}).get("hosts") or []
+                     if isinstance(h, dict) and h.get("name") == view.get("host") and type(h.get("last_at")) is int),
+                    default=None)
+        reported = (type(at) is int and (hello is None or at > hello)
+                    and isinstance(report, dict) and report.get("serving") is not False)
         return [("fcvm", {
             "id": "renders",
             "half": "fcvm",
-            "phase": "running",
+            "phase": "running" if reported else "starting",
             "host": view.get("host"),
             "pages": view.get("pages"),
             "frame_url": view.get("frame_url"),
@@ -1411,7 +1421,12 @@ def sweep_jobs(state, modes, family, admit, viewer, resolvers):
     failed already for each tile the coordinator has no running stream of and each mode it reports
     nothing of."""
     jobs, failed = [], []
-    extra = ("aggregate",) + (("starts",) if "starts" not in modes and tiles_of(state, "starts") else ())
+    # A Pages-only run (fleet-pages-smoke.yml) checks the renders host and nothing else: the GPU
+    # host's aggregates and Starts belong to the viewer smoke.
+    if tuple(modes) == ("pages",):
+        extra = ()
+    else:
+        extra = ("aggregate",) + (("starts",) if "starts" not in modes and tiles_of(state, "starts") else ())
     for mode in tuple(modes) + extra:
         if mode == "potato":
             continue
@@ -2468,6 +2483,9 @@ class Replacements:
                     else:
                         why = "reported it failed"
                     self._found[key] = f"after the probe the coordinator {why} and launched the tile again"
+                elif mode == "pages" and t.get("phase") == "starting":
+                    # The host is the tile: an agent dialing again keeps its renders running.
+                    self._found[key] = "after the probe the renders host had not reported since its latest hello"
                 elif t.get("phase", "running") not in ("running", "borrowed"):
                     self._found[key] = "after the probe the coordinator launched the tile again"
                 elif t.get("vm") != vm:
