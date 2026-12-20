@@ -3935,8 +3935,9 @@ then finds every page present and the pin walks 3,072 huge pages instead of faul
 1.5 million 4 KiB copy-on-write pages on one thread. fcvm claims a spare: a file on
 `/dev/hugepages/fcvm-<uid>` (`FCVM_HUGEPAGE_SPARES_DIR`) whose pages were allocated,
 and so zeroed by the kernel, before the restore asked, on the GPU's NUMA node. It
-copies the memory file's data extents into the spare on eight threads (a hole stays
-the spare's zeros) and hands the file to Firecracker over a socket (the fork's
+copies the memory file's data extents into the spare on 16 threads (a hole stays
+the spare's zeros; a file whose holes take longer than 500 ms to find is copied whole
+from there on) and hands the file to Firecracker over a socket (the fork's
 `Prefilled` backend, ejc3/firecracker#24), which maps it shared with no userfaultfd.
 With no spare the restore allocates the file itself. Once the clone is acknowledged a
 detached `fcvm gpu spares fill` replaces the spare it used.

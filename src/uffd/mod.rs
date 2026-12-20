@@ -15,7 +15,7 @@ pub(crate) mod working_set;
 pub use arriving::ArrivingMemory;
 pub use base::{hold, hold_image, MemoryBase};
 pub use handler::UffdHandler;
-pub(crate) use holes::flush_for_hole_walk;
+pub(crate) use holes::{data_runs_from_page_cache, flush_for_hole_walk};
 pub use holes::{for_each_data_run, try_for_each_data_run};
 pub(crate) use release::staging_tag;
 pub use release::{mark_in_use, release_idle_snapshots, release_unless_in_use, Released};

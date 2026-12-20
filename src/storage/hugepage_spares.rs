@@ -64,6 +64,11 @@ pub const COPY_THREADS: usize = 8;
 /// 149. Sixteen reach the node's copy bandwidth.
 pub const FILL_THREADS: usize = 16;
 
+/// How long a fill looks for the source's holes before it copies the rest of the file whole. A
+/// file on disk needs a few microseconds for each run. A file of many dirty runs needs
+/// milliseconds for each (`crate::uffd::flush_for_hole_walk`), and copying its holes is faster.
+const FIND_HOLES: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The pool's directory: `FCVM_HUGEPAGE_SPARES_DIR`, else `/dev/hugepages/fcvm-<uid>`.
 pub fn default_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(DIR_ENV) {
@@ -568,7 +573,8 @@ pub struct FillStats {
 
 /// Copy `source`'s data into `dest`, a zeroed file at least as large, on `threads` threads,
 /// each run on the CPUs of `node` (the node `dest`'s pages are on) when one is given. A hole in
-/// `source` is skipped and reads as the destination's zeros.
+/// `source` is skipped and reads as the destination's zeros, or is copied as zeros when finding
+/// the holes takes longer than [`FIND_HOLES`].
 pub fn fill_from(
     dest: &File,
     source: &Path,
@@ -582,10 +588,13 @@ pub fn fill_from(
     if dest.metadata()?.len() < size {
         bail!("the hugepage file is smaller than {}", source.display());
     }
-    // The walk flushes the source first: a run still dirty in this kernel's page cache
-    // over FUSE (a nested L1) would read as a hole and stay zeros in guest memory.
-    let mut extents = Vec::new();
-    crate::uffd::for_each_data_run(&src, size, |start, end| extents.push((start, end - start)))?;
+    // The restore waits for this, so it does not wait for the source's dirty pages to reach the
+    // disk, except over FUSE (a nested L1), where such a page would read as a hole and stay zeros
+    // in guest memory.
+    let extents: Vec<(u64, u64)> = crate::uffd::data_runs_from_page_cache(&src, size, FIND_HOLES)?
+        .into_iter()
+        .map(|(start, end)| (start, end - start))
+        .collect();
     let data: u64 = extents.iter().map(|(_, len)| len).sum();
     // 32 MiB pieces, taken in turn by the threads.
     const PIECE: u64 = 32 << 20;
