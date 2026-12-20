@@ -19,6 +19,7 @@ pub mod overlay;
 pub mod pmem;
 pub mod pmem_store;
 pub mod prefault_list;
+pub mod sent_disk;
 pub mod snapshot;
 pub mod snapshot_archive;
 pub mod unpacked_archive;
