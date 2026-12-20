@@ -158,6 +158,36 @@ class RequestTests(unittest.TestCase):
                                                                    descendants=["d" * 40]))
         self.assertIn("d" * 40 + " passed CI", reason)
 
+    def test_a_named_revision_is_requested_when_on_main_with_its_own_ci_passed(self):
+        # 2026-12-19: a critical request could only name main's head, which a busy main never let
+        # pass CI before the next merge; the dispatcher now names a green revision.
+        green = [{"status": "completed", "conclusion": "success"}]
+        # behind the head, with a newer revision that passed CI: still requested, since it was named
+        self.assertIsNone(request.not_requestable("a" * 40, "t", self.github("b" * 40, green, passed=["d" * 40],
+                                                                         descendants=["b" * 40, "d" * 40]), named=True))
+        self.assertIsNone(request.not_requestable("a" * 40, "t", self.github("a" * 40, green), named=True))
+        reason = request.not_requestable("a" * 40, "t", self.github("b" * 40, green), named=True)
+        self.assertIn("is not on main", reason)
+        for runs in ([], [{"status": "in_progress", "conclusion": None}], [{"status": "completed", "conclusion": "failure"}]):
+            with self.subTest(runs=runs):
+                reason = request.not_requestable("a" * 40, "t", self.github("b" * 40, runs, descendants=["b" * 40]), named=True)
+                self.assertIn("no successful main CI run", reason)
+
+    def test_the_request_workflow_checks_a_named_revision_before_using_it(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows/fleet-ami-pipeline.yml").read_text()
+        name = "- name: Check the named revision"
+        self.assertLess(workflow.index(name), workflow.index("actions/checkout@"))
+        block = workflow[workflow.index(name):].split("\n      - ", 1)[0]
+        script = "\n".join(line[10:] for line in block.split("run: |\n", 1)[1].splitlines())
+        for named, ok in (("", True), ("a" * 40, True), ("a" * 39, False), ("--output=/tmp/x", False),
+                          ("main", False), ("A" * 40, False), ("a" * 40 + "\nb", False)):
+            with self.subTest(named=named):
+                result = subprocess.run(["bash", "-c", script], env={"NAMED": named, "PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        self.assertIn("request.py --sha \"$SOURCE_SHA\" --priority \"$REQUEST_PRIORITY\" ${NAMED:+--named}", workflow)
+        self.assertEqual(workflow.count("inputs.source_sha || github.sha"), 3)
+
     def test_the_schedule_skips_a_head_whose_ci_still_runs(self):
         # the weekly schedule at 02:24 fired on 38d63412 while its CI ran (run 41377552783)
         reason = request.not_requestable("a" * 40, "t", self.github("a" * 40, [{"status": "in_progress", "conclusion": None}]))

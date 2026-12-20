@@ -62,8 +62,13 @@ def associated_priority(sha, token, fetch=github_json):
     return priority_for_prs(fetch("commits/" + sha + "/pulls?per_page=100", token))
 
 
-def not_requestable(sha, token, fetch=github_json):
+def not_requestable(sha, token, fetch=github_json, named=False):
     """Why this revision should not be requested now, or None.
+
+    A revision the dispatcher named (workflow_dispatch's source_sha): requested when it is on main
+    and its own CI passed, whatever main has done since. A critical request otherwise names main's
+    head, whose CI a busy main cancels with every merge, so it could not go in at all
+    (2026-12-19: one waited three hours while two earlier revisions passed CI).
 
     The head of main: skipped while its own CI still runs (the weekly schedule can fire then),
     since that CI's completion requests it. A revision main has moved past: requested, because
@@ -74,6 +79,17 @@ def not_requestable(sha, token, fetch=github_json):
     main has passed CI too, whose completion requested its own image."""
     head = fetch("git/ref/heads/main", token).get("object", {}).get("sha")
     need(isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head), "Invalid main revision")
+    if named:
+        if head != sha:
+            comparison = fetch("compare/" + sha + "..." + head, token)
+            if comparison.get("status") != "ahead" or comparison.get("behind_by") != 0:
+                return "the named revision " + sha + " is not on main"
+        runs = fetch("actions/workflows/ci.yml/runs?branch=main&head_sha=" + sha + "&per_page=20", token)
+        runs = runs.get("workflow_runs")
+        need(isinstance(runs, list), "Invalid CI runs")
+        if not any(r.get("conclusion") == "success" for r in runs):
+            return "the named revision " + sha + " has no successful main CI run"
+        return None
     if head != sha:
         runs = fetch("actions/workflows/ci.yml/runs?branch=main&status=success&per_page=20", token)
         runs = runs.get("workflow_runs")
@@ -296,6 +312,8 @@ def state(function, token, now, fetch=github_json, run=subprocess.run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha")
+    parser.add_argument("--named", action="store_true",
+                        help="the dispatcher named this revision: on main with its own successful CI")
     parser.add_argument("--priority", choices=("auto", "normal", "critical"))
     parser.add_argument("--state", action="store_true")
     args = parser.parse_args()
@@ -305,7 +323,7 @@ def main():
         return
     need(args.sha and args.priority, "A request needs --sha and --priority")
     need(re.fullmatch(r"[0-9a-f]{40}", args.sha), "Invalid source commit")
-    skip = not_requestable(args.sha, os.environ["GH_TOKEN"])
+    skip = not_requestable(args.sha, os.environ["GH_TOKEN"], named=args.named)
     if skip:
         print(json.dumps({"requested_source_sha": args.sha, "skipped": skip}, sort_keys=True))
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
