@@ -2185,6 +2185,13 @@ pub struct SnapshotExportArgs {
     /// this the archive goes to stdout, which must not be a terminal.
     #[arg(long, value_name = "FILE")]
     pub output: Option<std::path::PathBuf>,
+
+    /// Leave the data of the image disk out of the stream, for a reader that has it from an
+    /// earlier export and puts it back in its place. DIGEST is the disk's `sha256` in the trailer
+    /// of that archive. Fails before the first byte of the stream unless this host has exported
+    /// the disk whole since it started, with that digest, and the disk is unchanged since.
+    #[arg(long, value_name = "DIGEST", conflicts_with = "output")]
+    pub without_image_disk: Option<String>,
 }
 
 #[derive(Args, Debug)]
