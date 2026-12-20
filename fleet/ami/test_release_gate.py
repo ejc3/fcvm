@@ -10,6 +10,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 import io
 import unittest
 from contextlib import redirect_stdout
@@ -630,11 +631,12 @@ class GateTests(unittest.TestCase):
 
     def test_the_smoke_runs_only_while_the_release_is_ready_and_its_verdicts_reach_the_decision(self):
         check = WORKFLOW.split("\n  check:\n", 1)[1].split("\n  promote:\n", 1)[0]
-        self.assertIn("    if: needs.status.outputs.ready == 'true'\n", check)
+        self.assertIn("    if: >-\n      needs.status.outputs.ready == 'true' || (needs.status.outputs.asleep == 'true'\n"
+                      "      && inputs.wake && inputs.generation == needs.status.outputs.generation)\n", check)
         smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
-        # Not while the release still settles; a sleeping fleet is woken for the next run.
+        # Not while the release still settles, nor on a sleeping fleet this run may not wake.
         self.assertIn("    if: needs.placement.outputs.unverified == 'true' && "
-                      "needs.placement.outputs.waiting == 'false'\n", smoke)
+                      "needs.placement.outputs.smoke == 'true'\n", smoke)
         decide = CHECK.split("\n  decide:\n", 1)[1]
         self.assertIn("if: ${{ !cancelled() && needs.placement.outputs.unverified == 'true' }}", decide)
         for line in ("BEFORE: ${{ needs.placement.outputs.status }}", "V4: ${{ needs.smoke.outputs.v4 }}",
@@ -678,7 +680,7 @@ class GateTests(unittest.TestCase):
         smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
         self.assertIn("    permissions:\n      contents: read\n      issues: write\n", smoke)
         check = WORKFLOW.split("\n  check:\n", 1)[1].split("\n  promote:\n", 1)[0]
-        self.assertIn("    permissions:\n      contents: read\n      id-token: write\n      issues: write\n", check)
+        self.assertIn("    permissions:\n      contents: read\n      id-token: write\n      issues: write\n      actions: read\n", check)
         # Without it at each level the viewers get an empty Access token (SmokeWorkflowTests).
         self.assertRegex(check, r"(?m)^    secrets: inherit$")
         self.assertRegex(smoke, r"(?m)^    secrets: inherit$")
@@ -703,6 +705,10 @@ class GateTests(unittest.TestCase):
             with self.subTest(status=status):
                 lines = self.outputs_of(["status"], Lambda(status))
                 self.assertEqual((lines["unverified"], lines["waiting"]), (unverified, waiting))
+                asleep = unverified == "true" and not status["placement"]["release_hosts"]
+                self.assertEqual(lines["asleep"], "true" if asleep else "false")
+                # A sleeping fleet is not smoked unless the run was started to wake it.
+                self.assertEqual(lines["smoke"], "false" if asleep or waiting == "true" else "true")
                 self.assertEqual(lines["generation"], "15" if unverified == "true" else "")
 
     def test_decide_says_whether_it_reached_a_verdict(self):
@@ -716,23 +722,42 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(self.outputs_of(argv, gate)["verdict"], verdict)
 
     class Gh:
-        """`gh` that lists the gate's dispatched runs from `titles` and records each dispatch."""
+        """`gh` that lists the gate's dispatched runs from `titles` and records each dispatch. An
+        entry is a title, or (title, created at in Unix time). `reported`: when a run failed with
+        the report that the wakes are used up."""
 
-        def __init__(self, titles=(), list_status=0):
-            self.titles, self.list_status, self.calls = list(titles), list_status, []
+        def __init__(self, titles=(), list_status=0, reported=()):
+            self.titles, self.list_status, self.calls, self.reported = list(titles), list_status, [], list(reported)
+            self.on_list = lambda: None
 
         def __call__(self, argv, **_):
             self.calls.append(argv)
             if argv[:3] == ["gh", "run", "list"]:
-                return mock.Mock(returncode=self.list_status, stderr="",
-                                 stdout=json.dumps([{"displayTitle": t} for t in self.titles]))
+                self.on_list()
+                rows = [self.listed(t) for t in self.titles]
+                if "--status" in argv:
+                    rows = [{"databaseId": n, "createdAt": self.stamp(t)} for n, t in enumerate(self.reported)]
+                return mock.Mock(returncode=self.list_status, stderr="", stdout=json.dumps(rows))
+            if argv[:3] == ["gh", "run", "view"]:
+                step = {"name": release_gate.GAVE_UP, "conclusion": "failure"}
+                return mock.Mock(returncode=0, stdout=json.dumps({"jobs": [{"name": "Look again soon", "steps": [step]}]}))
             assert argv[:3] == ["gh", "workflow", "run"], argv
             return mock.Mock(returncode=0, stdout="", stderr="")
 
-    def again(self, gh, generation="21", since="", now=10_000_000):
+        @staticmethod
+        def stamp(at):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+        @classmethod
+        def listed(cls, entry):
+            title, created = (entry, 0) if isinstance(entry, str) else entry
+            return {"displayTitle": title, "createdAt": cls.stamp(created)}
+
+    def again(self, gh, generation="21", since="", now=10_000_000, asleep="false", said=None):
         with mock.patch.object(release_gate.time, "time", return_value=now), \
-                mock.patch.object(release_gate.time, "sleep") as sleep, redirect_stdout(io.StringIO()):
-            self.assertEqual(release_gate.main(["again", "--generation", generation, "--since", since], run=gh), 0)
+                mock.patch.object(release_gate.time, "sleep") as sleep, redirect_stdout(said or io.StringIO()):
+            self.assertEqual(release_gate.main(["again", "--generation", generation, "--since", since,
+                                                "--asleep", asleep], run=gh), 0)
         return sleep, [c for c in gh.calls if c[:3] == ["gh", "workflow", "run"]]
 
     def test_an_unsettled_or_undecided_release_is_looked_at_again_for_two_hours(self):
@@ -757,8 +782,90 @@ class GateTests(unittest.TestCase):
                 sleep.assert_not_called()
         # No generation, or a history it cannot read: no dispatch (the bound cannot be checked).
         self.assertEqual(self.again(self.Gh(), generation="")[1], [])
-        with self.assertRaisesRegex(SystemExit, "listing"):
+        with self.assertRaisesRegex(SystemExit, "reading the gate's run history failed"):
             self.again(self.Gh(list_status=1))
+
+    @staticmethod
+    def wake(n, ago, generation=21, now=10_000_000):
+        return (f"Fleet image release gate: generation {generation} since {now - 90_000} wake {n}", now - ago)
+
+    def test_a_sleeping_fleet_is_woken_at_most_three_times_for_a_generation(self):
+        # A release can wait for its first look longer than two hours: its first wake has no such
+        # bound. Another generation's wakes are not its tries. The number is the highest one
+        # listed: the first wakes have left the newest 200 runs of a long history.
+        old = "Fleet image release gate: generation 21 since 9910000"
+        wake = self.wake
+        for titles, number in (([], 1), ([old], 1), ([wake(1, 600)], 2), ([wake(2, 600), wake(1, 1800)], 3),
+                               ([old] * 199 + [wake(2, 3000)], 3), ([wake(n, 600, generation=20) for n in (1, 2, 3)], 1)):
+            with self.subTest(titles=titles[-2:]):
+                _, dispatched = self.again(self.Gh(titles), asleep="true")
+                self.assertEqual([c[-2:] for c in dispatched], [["-f", f"wake={number}"]])
+        for titles in ([wake(3, 600), wake(2, 1800), wake(1, 3000)], [old] * 199 + [wake(3, 3000)], [wake(1, 5400)], [wake(1, 5340)]):
+            with self.subTest(titles=titles[-2:]):
+                self.assert_ends(titles, "true")
+
+    def test_the_wake_limit_counts_the_time_the_history_took_and_only_mains_runs(self):
+        # CodeRabbit on #2869. The list is asked for the main branch: the jobs of a run of another
+        # branch do not start, so its title spends nothing.
+        clock = [10_000_000 - 100]
+        gh = self.Gh([self.wake(1, 5300)])
+        gh.on_list = lambda: clock.__setitem__(0, 10_000_000 + 50)
+        with mock.patch.object(release_gate.time, "time", lambda: clock[0]), mock.patch.object(release_gate.time, "sleep"):
+            self.assertIn("gave_up", self.outputs_of(["again", "--generation", "21", "--asleep", "true"], gh))
+        self.assertEqual([c for c in gh.calls if c[1] == "workflow"], [])
+        self.assertEqual(gh.calls[0][gh.calls[0].index("--branch") + 1], "main")
+
+    def assert_ends(self, titles, asleep):
+        """No further run: the first run to find it hands the workflow the reason to fail with,
+        whoever started it, and the runs after that report only warn. A report from before this
+        generation's first wake is another generation's."""
+        for since in ("", "9910000"):
+            for reported, first in (([], True), ([10_000_000 - 60], False), ([10_000_000 - 80_000], True)):
+                gh = self.Gh(titles, reported=reported)
+                with tempfile.NamedTemporaryFile("r") as out, mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out.name}):
+                    said = io.StringIO()
+                    self.assertEqual(self.again(gh, since=since, asleep=asleep, said=said)[1], [])
+                    text = "generation 21 is unverified after [123] of 3 runs that could wake staging"
+                    self.assertRegex(out.read(), f"^gave_up={text}" if first else "^$")
+                    self.assertRegex(said.getvalue(), "^$" if first else f"^::warning::release_gate: {text}")
+
+    def test_only_a_run_started_for_it_wakes_a_sleeping_fleet_within_the_bounds(self):
+        # The check asks after its wait for the staging queue, so it judges by the time it is, not
+        # by what held when its run was dispatched.
+        asleep = self.status(generation=21, placement={"release_hosts": [], "release_tiles": []})
+        gh = lambda *titles, **k: self.Gh(titles, **k)
+        def smoke(gh, wake="2", generation="21", attempt="1"):
+            def run(argv, **_):
+                return Lambda(asleep)(argv) if argv[0] == "aws" else gh(argv)
+            with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": attempt}), \
+                    mock.patch.object(release_gate.time, "time", return_value=10_000_000):
+                return self.outputs_of(["status", "--settle-seconds", "360", "--wake", wake, "--for-generation", generation],
+                                       run)["smoke"]
+        wake = self.wake
+        self.assertEqual(smoke(gh(wake(1, 0)), wake="1"), "true")
+        self.assertEqual(smoke(gh(wake(2, 60), wake(1, 5399))), "true")
+        for name, value in (
+                ("late in the queue", smoke(gh(wake(2, 900), wake(1, 5400)))),
+                ("a rerun", smoke(gh(wake(2, 60), wake(1, 900)), attempt="2")),
+                ("a second run with the same number", smoke(gh(wake(2, 60), wake(2, 600), wake(1, 900)))),
+                ("a later wake began", smoke(gh(wake(3, 60), wake(2, 600), wake(1, 900)))),
+                ("a fourth wake", smoke(gh(wake(4, 60), wake(1, 900)), wake="4")),
+                ("another generation went live", smoke(gh(wake(1, 60, generation=20), wake(1, 600)), wake="1", generation="20")),
+                ("a scheduled run", smoke(gh(wake(1, 900)), wake="", generation="")),
+                ("an unread history", smoke(gh(wake(2, 60), wake(1, 900), list_status=1)))):
+            with self.subTest(name):
+                self.assertEqual(value, "false")
+
+    def test_an_unread_history_does_not_keep_a_live_release_from_its_check(self):
+        def run(argv, **_):
+            return Lambda(self.status())(argv) if argv[0] == "aws" else self.Gh(list_status=1)(argv)
+        self.assertEqual(self.outputs_of(["status", "--spaced"], run)["ready"], "true")
+
+    def test_the_gates_own_runs_end_two_hours_after_the_first_wake(self):
+        # However late the last wake was: every check is a viewer that keeps the fleet awake.
+        titles = [self.wake(3, 1800), self.wake(2, 3600), self.wake(1, 7199)]
+        self.assertEqual(len(self.again(self.Gh(titles))[1]), 1)
+        self.assert_ends([self.wake(3, 1801), self.wake(2, 3601), self.wake(1, 7200)], "false")
 
     def test_status_waits_for_a_settling_release_only_as_long_as_it_is_told(self):
         settling, ready = self.status(placement={"settled": False}), self.status()
@@ -788,11 +895,15 @@ class GateTests(unittest.TestCase):
         self.assertIn("      generation:\n        type: string\n", on)
         self.assertIn("      since:\n        type: string\n", on)
         # The title is the history the bound reads (release_gate.py TITLE).
+        self.assertIn("      wake:\n        type: string\n", on)
         name = re.search(r"^run-name: \"\$\{\{ inputs\.generation && format\('([^']+)', inputs\.generation, "
-                         r"inputs\.since\) \|\| '([^']+)' \}\}\"$", WORKFLOW, re.M)
+                         r"inputs\.since, inputs\.wake && format\('([^']+)', inputs\.wake\) \|\| ''\) "
+                         r"\|\| '([^']+)' \}\}\"$", WORKFLOW, re.M)
         self.assertIsNotNone(name)
-        self.assertRegex(name.group(1).format(21, 1234), release_gate.TITLE)
-        self.assertEqual(name.group(2), "Fleet image release gate")
+        self.assertEqual(release_gate.TITLE.fullmatch(name.group(1).format(21, 1234, "")).groups(), ("21", "1234", None))
+        self.assertEqual(release_gate.TITLE.fullmatch(name.group(1).format(21, 1234, name.group(2).format(2))).groups(),
+                         ("21", "1234", "2"))
+        self.assertEqual(name.group(3), "Fleet image release gate")
         again = WORKFLOW.split("\n  again:\n", 1)[1]
         self.assertIn("needs: [status, check]", again)
         for condition in ("!cancelled()", "needs.status.outputs.unverified == 'true'",
@@ -808,9 +919,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", promote), ["gh workflow run fleet-prod-promote.yml --ref main"])
         self.assertEqual(WORKFLOW.count("actions: write"), 2)
         self.assertIn("GH_TOKEN: ${{ github.token }}", again)
-        self.assertIn('release_gate.py again --generation "$GENERATION" --since "$SINCE"', again)
+        self.assertIn('release_gate.py again --generation "$GENERATION" --since "$SINCE" --asleep "$ASLEEP"', again)
         status = WORKFLOW.split("\n  status:\n", 1)[1].split("\n  check:\n", 1)[0]
-        for key in ("generation", "unverified", "waiting"):
+        for key in ("generation", "unverified", "waiting", "asleep"):
             self.assertIn(f"{key}: ${{{{ steps.gate.outputs.{key} }}}}", status)
         self.assertIn("      verdict:\n        value: ${{ jobs.decide.outputs.verdict }}\n", CHECK)
         decide = CHECK.split("\n  decide:\n", 1)[1]
@@ -1026,6 +1137,185 @@ class OneTurnTests(unittest.TestCase):
         block = (r"(?m)^    concurrency:\n      group: fleet-viewer-smoke\n      cancel-in-progress: false\n"
                  r"(?:      #.*\n)*      queue: max$")
         self.assertRegex(self.jobs("fleet-release-gate.yml")["check"], block)
+
+
+class SleepingStagingTests(unittest.TestCase):
+    """The gate's runs over twelve hours against a staging fleet that is asleep at first: a
+    scheduled run every 9 minutes and the runs the again job starts. Each job starts as the
+    workflows' own `if` lines say, with their release_gate.py commands. A check is a viewer for 5
+    minutes: it wakes the fleet, which sleeps 10 minutes after it."""
+
+    START, SCHEDULE, SMOKE, IDLE = 1_800_000_000, 540, 300, 600
+
+    class Blank(dict):
+        def __missing__(self, key):
+            return ""
+
+    @staticmethod
+    def starts(workflow, job, needs, inputs):
+        body = workflow.split(f"\n  {job}:\n", 1)[1]
+        text = " ".join(re.search(r"(?m)^    if: (?:>-\n)?((?:.+\n)(?:      .+\n)*)", body).group(1).split())
+        text = re.sub(r"^\$\{\{ | \}\}$", "", text)
+        text = text.replace("&&", " and ").replace("||", " or ").replace("!cancelled()", "True")
+        text = re.sub(r"needs\.(\w+)\.outputs\.(\w+)", r"needs['\1']['\2']", text)
+        text = re.sub(r"needs\.(\w+)\.result", r"needs['\1']['result']", text)
+        text = re.sub(r"inputs\.(\w+)", r"inputs['\1']", text)
+        return bool(eval(text, {"__builtins__": {}}, {"needs": needs, "inputs": inputs, "True": True}))
+
+    @staticmethod
+    def command(workflow, name, **values):
+        line = re.search(rf"(?m)^        run: python3 -B fleet/ami/release_gate\.py ({name}.*)$", workflow).group(1)
+        return [values[w.strip('"$')] if w.startswith('"$') else w for w in line.split()]
+
+    @staticmethod
+    def reads_agents(needs):
+        step = CHECK.split("      - name: Registered agents\n", 1)[1].split("\n      - ", 1)[0]
+        found = re.search(r"(?m)^        if: needs\.placement\.outputs\.(\w+) == '(\w+)'$", step)
+        return needs["placement"][found.group(1)] == found.group(2) if found else True
+
+    def play(self, comes_up=True, decides=True, displaced=lambda n, inputs: False, visit=None, waits=(), hours=12):
+        """(minute verified or None, minutes of the wakes, (from, to) minutes each check kept the
+        fleet up, minutes of the failed runs). `displaced`: whether a scheduled run takes the
+        place of the nth run the gate starts. `visit`: the minute somebody opens staging, from which
+        on it comes up. `waits`: how many seconds each check waits for the staging queue. Wakes by
+        a run that was not started for one are in self.unbudgeted."""
+        gate = GateTests()
+        gate.setUp()
+        self.addCleanup(gate.doCleanups)
+        clock, up_until, listed, queue = [0], [-1], [], []
+        wakes, spans, failed, tick, started, waits = [], [], [], 0, 0, list(waits)
+        self.unbudgeted = []
+        stamp = lambda t: GateTests.Gh.stamp(self.START + t)
+
+        def run(argv, **_):
+            if argv[0] == "aws":
+                hosts = {} if clock[0] < up_until[0] else {"release_hosts": [], "release_tiles": []}
+                return Lambda(gate.status(placement=hosts))(argv)
+            if argv[:3] == ["gh", "run", "list"]:
+                want = argv[argv.index("--status") + 1] if "--status" in argv else None
+                rows = [r for r in reversed(listed) if want is None or r["updatedAt"] and want in ("completed", r["conclusion"])]
+                rows = [r for r in rows if r["event"] == "workflow_dispatch" or "--event" not in argv]
+                return mock.Mock(returncode=0, stdout=json.dumps(rows[:int(argv[argv.index("--limit") + 1])]))
+            if argv[:3] == ["gh", "run", "view"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"jobs": listed[int(argv[3])]["jobs"]}))
+            assert argv[:3] == ["gh", "workflow", "run"], argv
+            queue.append(self.Blank(a.split("=", 1) for a in argv if "=" in a))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        def new(inputs, **more):
+            title = "Fleet image release gate"
+            if inputs:
+                title += f": generation {inputs['generation']} since {inputs['since']}"
+                title += f" wake {inputs['wake']}" if inputs["wake"] else ""
+            listed.append({"databaseId": len(listed), "displayTitle": title, "createdAt": stamp(clock[0]), "jobs": [],
+                           "event": "workflow_dispatch" if inputs else "schedule", "updatedAt": "", "conclusion": "", **more})
+            return listed[-1]
+
+        with mock.patch.object(release_gate.time, "time", lambda: self.START + clock[0]), \
+                mock.patch.object(release_gate.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            while clock[0] < hours * 3600:
+                if queue:
+                    started += 1
+                    if displaced(started, queue[0]):
+                        new(queue.pop(0), updatedAt=stamp(clock[0]), conclusion="cancelled")
+                else:
+                    clock[0] = max(clock[0], tick)
+                while tick <= clock[0]:
+                    tick += self.SCHEDULE
+                if visit is not None and clock[0] >= visit * 60:
+                    comes_up, up_until[0], visit = True, clock[0] + self.IDLE, None
+                inputs = queue.pop(0) if queue else self.Blank()
+                row = new(inputs)
+                needs = {"status": self.Blank(gate.outputs_of(self.command(WORKFLOW, "status"), run), result="success"),
+                         "check": self.Blank(result="skipped")}
+                clock[0] += 20
+                if self.starts(WORKFLOW, "check", needs, inputs):
+                    clock[0] += waits.pop(0) if waits else 0
+                    given = self.command(CHECK, "status", WAKE=inputs["wake"], GENERATION=inputs["generation"])
+                    placement = {"placement": self.Blank(gate.outputs_of(given, run))}
+                    begun, asleep = clock[0], clock[0] >= up_until[0]
+                    # The agent reader joins as a viewer too.
+                    viewers = [self.starts(CHECK, "smoke", placement, inputs), self.reads_agents(placement)]
+                    if any(viewers) and asleep:
+                        wakes.append(clock[0] // 60)
+                        if not (viewers[0] and inputs["wake"]):
+                            self.unbudgeted.append(clock[0] // 60)
+                    if viewers[0]:
+                        if decides and not asleep:
+                            return clock[0] // 60, wakes, spans, failed
+                        clock[0] += self.SMOKE
+                        if comes_up:
+                            up_until[0] = clock[0] + self.IDLE
+                            spans.append((begun // 60, up_until[0] // 60))
+                    row["jobs"].append({"name": "Release check / Verify or roll back", "conclusion": "success",
+                                        "completedAt": stamp(clock[0]), "steps": []})
+                    needs["check"] = self.Blank(result="success", verdict="none")
+                row["conclusion"] = "success"
+                if self.starts(WORKFLOW, "again", needs, inputs):
+                    asleep = needs["status"]["asleep"] == "true" and needs["check"]["result"] == "skipped"
+                    since = inputs["since"] if inputs["generation"] == needs["status"]["generation"] else ""
+                    argv = self.command(WORKFLOW, "again", GENERATION=needs["status"]["generation"], SINCE=since,
+                                        ASLEEP="true" if asleep else "false")
+                    if gate.outputs_of(argv, run).get("gave_up"):
+                        failed.append(clock[0] // 60)
+                        row["conclusion"] = "failure"
+                        row["jobs"].append({"name": "Look again soon", "conclusion": "failure", "completedAt": stamp(clock[0]),
+                                            "steps": [{"name": release_gate.GAVE_UP, "conclusion": "failure"}]})
+                row["updatedAt"] = stamp(clock[0])
+        return None, wakes, spans, failed
+
+    def test_a_release_that_finds_staging_asleep_is_woken_and_checked(self):
+        # Generation 40, 2026-12-20: released while staging slept. Every run read "no live host
+        # runs the release's host image", skipped the check and started nothing.
+        verified, wakes, _, failed = self.play()
+        self.assertIsNotNone(verified, "twelve hours without a check")
+        self.assertLess(verified, 15)
+        self.assertEqual((len(wakes), failed), (1, []))
+
+    def test_a_fleet_that_does_not_come_up_is_woken_three_times_and_reported_once(self):
+        verified, wakes, _, failed = self.play(comes_up=False)
+        self.assertEqual((verified, len(wakes), len(failed)), (None, 3, 1))
+
+    def test_the_report_is_made_when_a_scheduled_run_takes_the_place_of_the_gates_own(self):
+        # CodeRabbit on #2869: the run after the last wake waits in the workflow's group, where the
+        # next scheduled run replaces it.
+        after_wakes = lambda n, inputs: n > 4 and not inputs["wake"]
+        for name, shown in (("the last look", after_wakes), ("every look", lambda n, inputs: not inputs["wake"])):
+            for up in (False, True):
+                with self.subTest(displaced=name, comes_up=up):
+                    verified, wakes, _, failed = self.play(comes_up=up, decides=False, displaced=shown)
+                    self.assertEqual((verified, len(failed)), (None, 1))
+                    self.assertLessEqual(len(wakes), 3)
+
+    def test_checks_that_decide_nothing_do_not_keep_a_woken_fleet_up(self):
+        # The schedule's runs come closer together than the fleet's 10 idle minutes: once the two
+        # hours after the first wake are over, a check in each of them would keep it up for ever.
+        verified, wakes, spans, failed = self.play(decides=False)
+        self.assertEqual((verified, len(wakes), len(failed)), (None, 1, 1))
+        self.assertLess(max(end for _, end in spans) - wakes[0], 160)
+
+    def test_a_check_that_may_not_wake_the_fleet_sends_it_no_viewer(self):
+        # The fleet falls asleep while the second check waits for the staging queue. That check was
+        # not started to wake it, and the reader of the registered agents is a viewer as well.
+        verified, wakes, _, failed = self.play(waits=(0, 900))
+        self.assertEqual((self.unbudgeted, len(wakes), failed), ([], 2, []))
+        self.assertIsNotNone(verified)
+        # The second wake gets its turn only after the 90 minutes, and is not taken.
+        _, wakes, _, failed = self.play(comes_up=False, waits=(0, 6000))
+        self.assertEqual((self.unbudgeted, len(wakes), len(failed)), ([], 1, 1))
+
+    def test_a_visit_after_the_last_wake_gets_a_check_and_the_fleet_sleeps_again(self):
+        # CodeRabbit on #2869: the wakes can be used up long before the two hours.
+        self.assertIsNotNone(self.play(comes_up=False, visit=40)[0])
+        _, wakes, spans, failed = self.play(comes_up=False, decides=False, visit=40)
+        self.assertEqual((len(wakes), len(failed), len(spans)), (3, 1, 1))
+        self.assertLess(spans[0][1], 70)
+
+    def test_the_step_that_reports_carries_the_name_the_history_is_read_for(self):
+        again = WORKFLOW.split("\n  again:\n", 1)[1]
+        self.assertIn(f"      - name: {release_gate.GAVE_UP}\n        if: steps.again.outputs.gave_up != ''\n", again)
+        self.assertIn("      - id: again\n", again)
+        self.assertRegex(again, r"echo \"::error::release_gate: \$REASON\"\n +exit 1\n")
 
 
 if __name__ == "__main__":

@@ -116,6 +116,15 @@ inconclusive probe in either family, rolls it back to the previous release. Tran
 credential, runner and coordinator failures fail the smoke and decide nothing. The rules are in
 `release_gate.py`'s docstring.
 
+A release can find staging asleep, with no host to check. The gate then starts a run whose
+smoke wakes the fleet as a viewer does, and the run after it checks the release. It wakes
+staging at most three times for a generation (`WAKE_TRIES`), and its own runs end two hours
+after the first wake. Then one run fails with the reason, later scheduled runs warn, and the
+release waits for a visit or a deploy that wakes staging; the scheduled checks are then at
+least 20 minutes apart, so they do not keep the fleet up themselves. One
+wake starts what any viewer's does (one GPU host and the wall's eight EC2 tiles on 2026-12-20),
+and the fleet sleeps 10 minutes after the last check.
+
 ### The renders track
 
 Pages mode's host image is a build of its own: `pipeline.py` with `FLEET_AMI_TRACK=renders` (the
