@@ -6011,30 +6011,30 @@ async fn cmd_snapshot_run_inner(
         (&restore_completion_result, &args.prepare)
     {
         let is_uffd = use_uffd || implicit_uffd_handle.is_some();
-        if is_uffd {
+        let (mode, memory) = if is_uffd {
             info!(vm_id = %vm_id, vm_name = %vm_name, "VM cloned with UFFD memory");
-            println!(
-                "✓ VM '{}' cloned from snapshot '{}' (UFFD mode)",
-                vm_name, snapshot_name
-            );
-            if args.memory_from.is_some() {
-                println!("  Memory pages arrive while the VM runs");
+            let memory = if args.memory_from.is_some() {
+                "Memory pages arrive while the VM runs"
             } else if args.memory_base.is_some() {
-                println!("  Memory pages shared with the held snapshot");
+                "Memory pages shared with the held snapshot"
             } else if use_uffd {
-                println!("  Memory pages served on-demand by UFFD serve process");
+                "Memory pages served on-demand by UFFD serve process"
             } else {
-                println!("  Memory pages served on-demand from snapshot file");
-            }
+                "Memory pages served on-demand from snapshot file"
+            };
+            ("UFFD", memory)
         } else {
             info!(vm_id = %vm_id, vm_name = %vm_name, "VM cloned from snapshot files");
-            println!(
-                "✓ VM '{}' cloned from snapshot '{}' (direct mode)",
-                vm_name, snapshot_name
-            );
-            println!("  Memory loaded from file");
-        }
-        println!("  Disk uses CoW overlay");
+            ("direct", "Memory loaded from file")
+        };
+        crate::stdio::print(
+            crate::stdio::Stream::Out,
+            &format!(
+                "✓ VM '{vm_name}' cloned from snapshot '{snapshot_name}' ({mode} mode)\n  \
+                 {memory}\n  Disk uses CoW overlay"
+            ),
+        )
+        .await;
         let backend = if args.memory_from.is_some() {
             "uffd-arriving"
         } else if args.memory_base.is_some() {
@@ -6048,8 +6048,8 @@ async fn cmd_snapshot_run_inner(
         } else {
             "file"
         };
-        let written = crate::utils::write_whole_line(
-            &mut std::io::stdout(),
+        crate::stdio::print(
+            crate::stdio::Stream::Out,
             &restored_record(
                 &vm_name,
                 &snapshot_name,
@@ -6064,10 +6064,8 @@ async fn cmd_snapshot_run_inner(
                 guest_phases.as_deref(),
             )
             .to_string(),
-        );
-        if let Err(error) = written {
-            warn!(%error, "could not write the restored record to stdout");
-        }
+        )
+        .await;
     }
     crate::storage::arrival::drop_from_cache(arriving_disks);
     // The clone is acknowledged; replace the spare it used (once: a later failure finds
@@ -11244,7 +11242,7 @@ mod tests {
             waited < recorded,
             "the acknowledgement is recorded before it is waited for"
         );
-        let printed = at("cloned from snapshot '{}' (UFFD mode)");
+        let printed = at("cloned from snapshot '{snapshot_name}'");
         assert!(
             recorded < printed && recorded < at("&restored_record("),
             "the restored record is printed before the acknowledgement is recorded"

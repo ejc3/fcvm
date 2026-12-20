@@ -1892,11 +1892,16 @@ pub fn install_namespace_pre_exec(
 /// a harness reads from the start of a line ended up after a container stderr
 /// line that was still waiting for its newline, and the harness never saw it.
 pub fn write_whole_line(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
+    out.write_all(&whole_line(line))?;
+    out.flush()
+}
+
+/// `line` and its newline.
+pub(crate) fn whole_line(line: &str) -> Vec<u8> {
     let mut whole = Vec::with_capacity(line.len() + 1);
     whole.extend_from_slice(line.as_bytes());
     whole.push(b'\n');
-    out.write_all(&whole)?;
-    out.flush()
+    whole
 }
 
 /// Ctrl+C as a terminal sends it, SIGINT to this test process's whole process group, for
@@ -2259,7 +2264,12 @@ mod tests {
         }
         let snapshot = include_str!("commands/snapshot.rs");
         let snapshot = snapshot.split("#[cfg(test)]").next().unwrap();
-        for record in ["serve_ready_record(", "restored_record("] {
+        // The restored record is queued as one line: its VM is running, and the thread that
+        // prints it carries the VM's network (`stdio`).
+        for (record, printed_by) in [
+            ("serve_ready_record(", "write_whole_line("),
+            ("restored_record(", "stdio::print("),
+        ] {
             let calls: Vec<usize> = snapshot
                 .match_indices(record)
                 .map(|(i, _)| i)
@@ -2273,7 +2283,7 @@ mod tests {
                 }
                 let before = &snapshot[start..i];
                 assert!(
-                    before.contains("write_whole_line("),
+                    before.contains(printed_by),
                     "{record} is printed some other way"
                 );
                 // A record a caller waits for: a failed write is reported, not dropped.

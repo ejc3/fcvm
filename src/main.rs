@@ -142,38 +142,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(fcvm::cli::default_log_filter(&cli.cmd)));
 
-    // `log_internal_errors(false)` on both: when stderr's reader is gone, tracing-subscriber
-    // would report the failed write with eprintln!, which panics on the same broken stderr
-    // and kills fcvm mid-command (a VM's teardown included). Logs are lost; nothing else is.
-    // If --sub-process flag is set, disable timestamps AND level (subprocess mode)
-    // Parent process already shows timestamp and level, so subprocess just shows the message
-    // But KEEP target tags to show the nesting hierarchy!
-    // Otherwise, show full formatting (outermost process)
-    if cli.sub_process {
-        // Subprocesses NEVER have colors (their output is captured and re-logged)
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(std::io::stderr) // Logs to stderr, keep stdout clean for command output
-            .with_target(true) // KEEP targets to show nesting hierarchy
-            .without_time()
-            .with_level(false) // Disable level prefix too (INFO, DEBUG, etc.)
-            .with_ansi(false) // NEVER use ANSI in subprocesses
-            .log_internal_errors(false)
-            .try_init()
-            .ok();
-    } else {
-        // Parent process: only use colors when outputting to a TTY (not when piped to file)
-        use std::io::IsTerminal;
-        let use_color = std::io::stderr().is_terminal();
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(std::io::stderr) // Logs to stderr, keep stdout clean for command output
-            .with_target(true) // Show targets for all processes
-            .with_ansi(use_color) // Only use ANSI when outputting to TTY
-            .log_internal_errors(false)
-            .try_init()
-            .ok();
-    }
+    fcvm::stdio::init_logging(env_filter, cli.sub_process);
 
     // Bridge log crate (used by fuse-backend-rs) to tracing
     // This must be done AFTER setting up the tracing subscriber
