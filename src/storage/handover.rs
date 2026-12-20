@@ -126,10 +126,13 @@ fn is_chown_refused(error: &anyhow::Error) -> bool {
 
 /// Hand `dir` and what is in it to `heir`, at any depth.
 ///
-/// Every step goes through a descriptor opened without following a link, so a link in the
-/// tree is handed itself and nothing it points at is. Only entries this process owns are
-/// handed (what it made), and a regular file with another link is left as it is: handing it
-/// would hand that other name's file too.
+/// Every entry is opened once, without following a link (`O_PATH | O_NOFOLLOW`), and its
+/// type, owner and link count are read from that descriptor, which is also what is handed
+/// (`AT_EMPTY_PATH`): an entry renamed or replaced after it was looked at is not the one
+/// handed. A link in the tree is handed itself and nothing it points at is, except a memory
+/// file `snapshot create --memory-dir` made ([`hand_linked_memory`]). Only entries this
+/// process owns are handed (what it made), and a regular file with another link is left as
+/// it is: handing it would hand that other name's file too.
 pub fn hand_tree(dir: &Path, heir: Heir) -> Result<()> {
     let fd = nix::fcntl::open(
         dir,
@@ -137,7 +140,67 @@ pub fn hand_tree(dir: &Path, heir: Heir) -> Result<()> {
         Mode::empty(),
     )
     .with_context(|| format!("opening {}", dir.display()))?;
-    hand_dir(fd, dir, heir, nix::unistd::geteuid().as_raw())
+    let made_by = nix::unistd::geteuid().as_raw();
+    hand_linked_memory(&fd, dir, heir, made_by)?;
+    hand_dir(fd, dir, heir, made_by)
+}
+
+/// Give the entry open at `entry` to `heir`: the inode the descriptor holds, never a name
+/// looked up again.
+fn hand_bound(entry: &OwnedFd, heir: Heir) -> nix::Result<()> {
+    nix::unistd::fchownat(
+        entry,
+        "",
+        Some(nix::unistd::Uid::from_raw(heir.uid)),
+        Some(nix::unistd::Gid::from_raw(heir.gid)),
+        AtFlags::AT_EMPTY_PATH,
+    )
+}
+
+/// A snapshot made with `--memory-dir` has `memory.bin` as a link to a file outside the
+/// snapshot directory (`storage::disk::create_linked_memory_file`), and its removal
+/// (`storage::disk::remove_linked_memory_file`) takes that file only when its owner is the
+/// snapshot directory's. Handing the directory and not the file would leave the file behind
+/// at every delete, root's included, so the file goes with the directory: when the link names
+/// a file of that name pattern this process owns, with no other link.
+fn hand_linked_memory(dir: &OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
+    let memory = crate::storage::snapshot::SNAPSHOT_MEMORY_FILE;
+    let target = match nix::fcntl::readlinkat(dir, memory) {
+        Ok(target) => std::path::PathBuf::from(target),
+        // Not there, or not a link: the memory file is in the tree.
+        Err(nix::errno::Errno::ENOENT | nix::errno::Errno::EINVAL) => return Ok(()),
+        Err(errno) => {
+            return Err(errno).with_context(|| format!("reading {}", path.join(memory).display()))
+        }
+    };
+    let named = target.is_absolute()
+        && target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(crate::storage::disk::LINKED_MEMORY_PREFIX)
+                    && name.ends_with(".bin")
+            });
+    if !named {
+        return Ok(());
+    }
+    let file = match nix::fcntl::open(
+        &target,
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(nix::errno::Errno::ENOENT) => return Ok(()),
+        Err(errno) => return Err(errno).with_context(|| format!("opening {}", target.display())),
+    };
+    let stat =
+        nix::sys::stat::fstat(&file).with_context(|| format!("inspecting {}", target.display()))?;
+    if stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_uid == made_by && stat.st_nlink == 1
+    {
+        hand_bound(&file, heir)
+            .with_context(|| format!("giving {} to uid {}", target.display(), heir.uid))?;
+    }
+    Ok(())
 }
 
 fn hand_dir(dir: OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
@@ -156,21 +219,26 @@ fn hand_dir(dir: OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
     drop(entries);
     for name in names {
         let at = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-        let stat =
-            match nix::sys::stat::fstatat(&dir, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(stat) => stat,
-                // Removed meanwhile: nothing to hand.
-                Err(nix::errno::Errno::ENOENT) => continue,
-                Err(errno) => {
-                    return Err(errno).with_context(|| format!("inspecting {}", at.display()))
-                }
-            };
+        let entry = match nix::fcntl::openat(
+            &dir,
+            name.as_c_str(),
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(entry) => entry,
+            // Removed meanwhile: nothing to hand.
+            Err(nix::errno::Errno::ENOENT) => continue,
+            Err(errno) => return Err(errno).with_context(|| format!("opening {}", at.display())),
+        };
+        let stat = nix::sys::stat::fstat(&entry)
+            .with_context(|| format!("inspecting {}", at.display()))?;
         let kind = stat.st_mode & libc::S_IFMT;
         if kind == libc::S_IFDIR {
+            // The directory the descriptor holds, opened for reading through it.
             let child = nix::fcntl::openat(
-                &dir,
-                name.as_c_str(),
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                &entry,
+                ".",
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .with_context(|| format!("opening {}", at.display()))?;
@@ -179,14 +247,8 @@ fn hand_dir(dir: OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
         }
         let single = kind == libc::S_IFLNK || (kind == libc::S_IFREG && stat.st_nlink == 1);
         if stat.st_uid == made_by && single {
-            nix::unistd::fchownat(
-                &dir,
-                name.as_c_str(),
-                Some(nix::unistd::Uid::from_raw(heir.uid)),
-                Some(nix::unistd::Gid::from_raw(heir.gid)),
-                AtFlags::AT_SYMLINK_NOFOLLOW,
-            )
-            .with_context(|| format!("giving {} to uid {}", at.display(), heir.uid))?;
+            hand_bound(&entry, heir)
+                .with_context(|| format!("giving {} to uid {}", at.display(), heir.uid))?;
         }
     }
     let own =
@@ -299,6 +361,25 @@ mod tests {
         assert!(production("src/reclaim.rs").contains("open_shared_lock_file(&lock_path)"));
     }
 
+    /// The walk hands the inode it looked at: each entry is opened once with `O_PATH |
+    /// O_NOFOLLOW`, inspected with `fstat` on that descriptor and handed through it with
+    /// `AT_EMPTY_PATH`. A diff's staging is a snapshot of its parent's directory, which the
+    /// store's owner owns and can change while root walks it; a name inspected and then
+    /// handed by name again could be another file by the time it is handed. RED BEFORE THE
+    /// FIX: the walk inspected with `fstatat` and handed with `fchownat` by name.
+    #[test]
+    fn the_walk_hands_the_inode_it_inspected() {
+        let handover = production("src/storage/handover.rs");
+        let walk = body_of(&handover, "fn hand_dir(");
+        assert!(
+            !handover.contains("fstatat(") && !handover.contains("AT_SYMLINK_NOFOLLOW"),
+            "an entry is inspected and handed through one descriptor, not by name"
+        );
+        assert!(walk.contains("OFlag::O_PATH | OFlag::O_NOFOLLOW"));
+        assert!(walk.contains("hand_bound(&entry, heir)"));
+        assert!(body_of(&handover, "fn hand_bound(").contains("AtFlags::AT_EMPTY_PATH"));
+    }
+
     /// Root making a snapshot in a store another user owns hands the user every entry it
     /// makes there, before the entry has its name: the snapshot's `.lock` and `.stage-lock`,
     /// a created snapshot's directory and files (`atomic_replace_dir`, every memory create),
@@ -349,6 +430,11 @@ mod tests {
             );
         }
         let staging = stage("created");
+        // A `--memory-dir` create's memory file, outside the store, in a directory of root's.
+        let memory_dir = tempfile::tempdir().unwrap();
+        let linked = crate::storage::disk::linked_memory_target(memory_dir.path());
+        crate::storage::disk::create_linked_memory_file(&linked, &staging.join("memory.bin"))
+            .unwrap();
         crate::commands::common::atomic_replace_dir(&staging, &created)
             .await
             .unwrap();
@@ -378,6 +464,7 @@ mod tests {
             }
         }
         entries.push(beside);
+        entries.push(created.join("memory.bin"));
         for entry in &entries {
             let meta = std::fs::symlink_metadata(entry).unwrap();
             assert_eq!(
@@ -391,6 +478,18 @@ mod tests {
             std::fs::metadata("/etc/hostname").unwrap().uid(),
             0,
             "a link's target is not handed"
+        );
+        // The memory file goes with its snapshot, so a delete removes it: its removal takes
+        // a linked file only when its owner is the snapshot directory's.
+        assert_eq!(
+            std::fs::symlink_metadata(&linked).unwrap().uid(),
+            OWNER,
+            "owner of the linked memory file"
+        );
+        crate::storage::disk::remove_linked_memory_file(&created).unwrap();
+        assert!(
+            !linked.exists(),
+            "deleting the snapshot leaves its linked memory file"
         );
 
         // The owner locks each snapshot for deletion and removes it, as `snapshots delete`
