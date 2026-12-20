@@ -45,13 +45,20 @@ GUEST_STEPS = {"export-renderer": "export-renderer", "seal": "seal", "verify": "
 # then the build's own under FACTORY: the source upload, the TLS canaries, cleanup and the manifest.
 FACTORY = "factory"
 STAGES = frozenset({
-    "launch", "install", "security-update", "reboot", "stop-start", "prep", "build", "image", "trace", "bake",
-    "archive", "export-renderer", "stage-renderer", "wait-renderer", "export-store", "stage-store", "tile-tls",
-    "tile-ready", "renderer", "renders-record", "seal", "stop", "create-image", "verify", "verify-renders",
+    "launch", "install", "security-update", "reboot", "renders-store-reset", "stop-start", "prep", "build", "image",
+    "trace", "bake", "archive", "export-renderer", "stage-renderer", "wait-renderer", "export-store", "stage-store",
+    "tile-tls", "tile-ready", "renderer", "renders-record", "seal", "stop", "create-image", "verify", "verify-renders",
     "await-ready", "source", "tls", "cleanup", "manifest"})
 # The guest actions timed as stages of their own; `boot` and the archive's exports are parts of others.
 GUEST_STAGES = {"export-renderer", "export-store", "tile-tls", "tile-ready", "renderer", "renders-record", "seal",
                 "verify", "verify-renders"}
+# Why a renders builder reboots after all (the `rendersBoot` row): pipeline_guest.py BOOT_REASONS,
+# then the executor's own. Any other word is printed as `unlisted`.
+RENDERS_BOOT_REASONS = frozenset({"not-fcvm-kernel", "recorded-kernel", "grub-default", "grub-entry", "grubenv",
+                                  "grub-written", "unreadable", "query-failed", "boot-changed", "boot-set-changed",
+                                  "store-reset-failed"})
+BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 # The publisher refuses a larger manifest (ejc3/aws fcvm-fleet-ami-pipeline/publish.py); the stages
 # are left out of one they would push past it, and stay in the log rows.
 MANIFEST_LIMIT = 32768
@@ -121,6 +128,10 @@ def is_transport_error(error):
     return isinstance(error, OSError) or any(
         cls.__name__ in TRANSPORT_ERROR_NAMES and cls.__module__.startswith("botocore")
         for cls in type(error).__mro__)
+
+
+class StoreResetRefused(Exception):
+    """A renders builder's store reset answered with anything but a reset; the reboot resets it."""
 
 
 class BuilderCommandFailed(RuntimeError):
@@ -477,13 +488,16 @@ class Pipeline:
             except Exception:
                 print(json.dumps({row: {"kind": kind, "phase": phase, "archived": False}}), flush=True)
 
-    def security_update(self, slot):
+    def security_update(self, slot, *, reboot=True):
         # Only disposable factory instances. Upgrade before the NVIDIA module is
-        # built, then boot the installed kernel before either image recipe runs.
+        # built, then boot the installed kernel before either image recipe runs. A renders
+        # builder that already runs the kernel and line a reboot would boot does not reboot
+        # (renders_boot): the upgrade is on the root volume the image is made from either way.
         self.steps[slot] = "security-update"
         with self.timed(slot, "security-update"):
             self.upgrade(slot)
-        self.reboot(slot)
+        if reboot:
+            self.reboot(slot)
 
     def upgrade(self, slot):
         self.shell(slot, "\n".join([
@@ -562,10 +576,25 @@ class Pipeline:
         """Pages mode's host image (fleet/ami/renders/build.sh), on its own builder."""
         slot = "renders-build"
         self.launch(slot)
-        self.security_update(slot)
+        # The boot as the base image made it, before the upgrade changes anything on the root.
+        self.steps[slot] = "security-update"
+        booted = self.boot_state(slot, "booted")
+        self.security_update(slot, reboot=False)
+        # The upgrade may change what a reboot boots (a one-shot entry, a new default): the boot
+        # a reboot now makes must still be this one, or the upgrade's reboot runs as before.
+        reasons = self.boot_reasons(booted) or self.same_boot(slot, booted)
+        reuse = not reasons
+        if not reuse:
+            self.reboot(slot)
         self.phase(slot, "renders", "prep")
-        # into fcvm's host kernel, with the reference's boot line and the 2 MiB pool reserved
-        self.reboot(slot)
+        # into fcvm's host kernel, with the reference's boot line and the 2 MiB pool reserved,
+        # unless that is the boot this builder already runs
+        if reuse:
+            reasons = self.renders_boot(slot, booted)
+        print(json.dumps({"rendersBoot": {"reuse": reuse, "security_reboot": not reuse,
+                                          "prep_reboot": bool(reasons), "reasons": reasons}}), flush=True)
+        if reasons:
+            self.reboot(slot)
         self.phase(slot, "renders", "build")
         self.phase(slot, "renders", "bake")
         record = self.guest(slot, "renders-record")
@@ -581,6 +610,63 @@ class Pipeline:
         self.export_store(slot, "renders")
         self.guest(slot, "seal", "renders")
         return record, self.seal(slot)
+
+    def boot_state(self, slot, mode):
+        """pipeline_guest.py renders-boot-state on the builder, or None when the query failed or
+        its receipt is not JSON: a failed query proves nothing, and nothing unproven skips a
+        reboot. An uncertain delivery fails the build, as it does for every other command."""
+        try:
+            value = self.guest(slot, "renders-boot-state", mode, limit=ARCHIVE_SECONDS)
+        except (BuilderCommandFailed, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    @staticmethod
+    def boot_reasons(state):
+        """Why a reboot is needed, in RENDERS_BOOT_REASONS's words; [] only for a whole receipt
+        (a boot id, a digest, no reasons and reusable) that says a reboot repeats this boot."""
+        if state is None:
+            return ["query-failed"]
+        reasons = state.get("reasons")
+        whole = (isinstance(state.get("boot_id"), str) and BOOT_ID.fullmatch(state["boot_id"])
+                 and isinstance(state.get("boot_sha256"), str) and SHA256.fullmatch(state["boot_sha256"])
+                 and isinstance(reasons, list) and state.get("reusable") is (not reasons))
+        if not whole:
+            return ["unreadable"]
+        return [reason if isinstance(reason, str) and reason in RENDERS_BOOT_REASONS else "unlisted"
+                for reason in reasons[:8]]
+
+    def same_boot(self, slot, booted):
+        """[] when a reboot now would still boot this boot, on this boot; else the reasons."""
+        now = self.boot_state(slot, "next")
+        reasons = self.boot_reasons(now)
+        if not reasons and now["boot_id"] != booted["boot_id"]:
+            reasons = ["boot-changed"]
+        return reasons
+
+    def renders_boot(self, slot, booted):
+        """Whether a renders builder that booted a factory renders image (booted is reusable) must
+        reboot after prep: [] when a reboot would boot this boot again (the same boot, still
+        reusable, the same boot set: default GRUB entry, kernel files and every file prep writes
+        that acts at boot) and the store was reset as the reboot resets it; else the reasons."""
+        self.steps[slot] = "reboot"
+        now = self.boot_state(slot, "next")
+        reasons = self.boot_reasons(now)
+        if reasons:
+            return reasons
+        if now["boot_id"] != booted["boot_id"]:
+            return ["boot-changed"]
+        if now["boot_sha256"] != booted["boot_sha256"]:
+            return ["boot-set-changed"]
+        try:
+            # timed here, with its receipt, so a refused reset is a failed stage like a failed command
+            with self.timed(slot, "renders-store-reset"):
+                if self.guest(slot, "renders-store-reset") != {"store": "reset"}:
+                    raise StoreResetRefused("the store reset's receipt is not a reset")
+        except (BuilderCommandFailed, ValueError, StoreResetRefused):
+            # The reboot formats the store and restores it again.
+            return ["store-reset-failed"]
+        return []
 
     def verify_renders(self, record):
         """Three boots of the candidate (cold, reboot, stop/start), each the flavor's own check on

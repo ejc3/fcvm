@@ -139,6 +139,49 @@ one (`renders/build.sh` prep). `host-check.py boot` checks both files, that
 `systemd-modules-load.service` ran, and the order systemd resolved, and the launch-path proof
 checks the order the boot took on each of the three validation boots.
 
+The broker launches `renders-build` from the released renders image when there is one (ejc3/aws
+`dispatch.py`, `renders_base_image`), else from Canonical's. A builder from a renders image
+already runs fcvm's host kernel with the reference's boot line, and a reboot reboots into that
+same boot when nothing changed it, so `build_renders` asks the builder
+(`pipeline_guest.py renders-boot-state`) instead of rebooting blind:
+
+- Before the security update, `renders-boot-state booted` says whether this boot is one a reboot
+  repeats: the running kernel is an `-fcvm` kernel and the one `/etc/fcvm-fleet/renders-kernel`
+  names, grub.cfg's one literal default is prep's `GRUB_DEFAULT` for it and was written before
+  this boot started, one `linux` line of that entry is this boot's `/proc/cmdline`, and grubenv
+  holds no one-shot or fallback state (`next_entry`, `initrdfail`,
+  `initrdless_boot_fallback_triggered`). The default must be one double-quoted literal (GRUB's
+  `${next_entry}` one-shot aside), and the `linux` line compared is the one GRUB runs: Ubuntu's
+  initrdless branch, any other conditional matching nothing. The upgrade always runs;
+  `renders-boot-state next` then checks that a reboot would still make this boot, on this boot.
+  If both hold, the upgrade's reboot does not run (the packages are on the root the image is
+  made from either way); otherwise both reboots run as before, which is every build from
+  Canonical's image.
+- After prep, `renders-boot-state next` checks the same, on the same boot, and compares a
+  digest of the boot set: the default entry's text, the kernel's files and modules lists, and
+  everything prep writes that acts at boot (`RENDERS_BOOT_PATHS`: `/etc/systemd/system` but
+  snapd's own units, `/etc/fcvm-fleet`, `/usr/local/lib/fcvm-fleet`, the guard, sysctl, modules,
+  modprobe, udev, limits, `fuse.conf`, linger, and `ubuntu`'s groups). A new host kernel, a
+  regenerated initrd or any changed unit, script or `renders.conf` takes the reboot.
+- With the same boot set, `renders-store-reset` does to the store what the reboot does:
+  unmounts `/mnt/fcvm-btrfs` and runs `store.sh`, which formats the instance-store NVMe and
+  restores the base image's store, as at boot. It formats nothing while a file on the store is
+  open, the store is still mounted, or any mount namespace still has it, and it requires a new
+  filesystem id after (`store.sh` exits 0 on a store already mounted); a reset that fails takes
+  the reboot.
+
+A query or reset that fails, or whose receipt is not JSON or not whole (a boot id, a digest,
+the reasons, the verdict), takes the reboot. The GRUB checks read what Ubuntu 24.04's
+`update-grub` writes (`GRUB_ENTRY_LINES`, `pipeline_guest.py`) and take the reboot on anything
+else; they keep a build from running on a boot the image will not make. What keeps a wrong boot
+out of a published image is unchanged: the build phase's `host-check.py boot` and the three
+validation boots. The build phase starts with
+`host-check.py boot` as before, and validation boots the image three times. One
+`{"rendersBoot": {"reuse", "security_reboot", "prep_reboot", "reasons"}}` row says which path the
+build took, its reasons from `RENDERS_BOOT_REASONS` (`pipeline.py`). The GPU host keeps both
+reboots: its build phase records what the boot after prep read (`tile/resident.py`), and prep's
+IOMMU and `init=` boot line act there.
+
 Validation: the cold boot, the reboot and the stop/start each run the security proofs every image
 carries, the pool and store units up in order after the guard, the launch path, and
 `renders/host-check.py host` (the running kernel is the `-fcvm` kernel the build installed, the
