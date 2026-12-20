@@ -11,13 +11,15 @@ const SIZES = [
   { name: "phone-360", width: 360, height: 780, touch: true },
   { name: "narrow-701", width: 701, height: 900, touch: false },
   { name: "narrow-761", width: 761, height: 900, touch: false },
+  { name: "narrow-861", width: 861, height: 800, touch: false },
   { name: "narrow-901", width: 901, height: 800, touch: false },
+  { name: "narrow-921", width: 921, height: 800, touch: false },
   { name: "narrow-941", width: 941, height: 800, touch: false },
   { name: "desktop-1280", width: 1280, height: 800, touch: false },
   { name: "desktop-1728", width: 1728, height: 996, touch: false },
 ];
 
-const TOP_CONTROLS = "header a, header button, header [role=button], .hud-top a, .hud-top button, .hud-top [role=button], nav.mode-switch a, nav.mode-switch button";
+const TOP_CONTROLS = "header a, header button, header [role=button], .hud-top a, .hud-top button, .hud-top [role=button], nav.mode-switch a, nav.mode-switch button, [data-testid=explainer-open]";
 
 async function modes(page: Page): Promise<string[]> {
   await page.goto("/");
@@ -63,7 +65,7 @@ for (const size of SIZES) {
               if (coarse && r.height < 43.5) out.push(`${name} is ${Math.round(r.height)} px tall`);
             }
             // nothing in the row runs into the thing beside it
-            const row = Array.from(document.querySelectorAll("header .site, header h1, header .live, header button, header a")).map((el) => ({ el, r: el.getBoundingClientRect() })).filter(({ r }) => r.width > 0 && r.height > 0);
+            const row = Array.from(document.querySelectorAll("header .site, header h1, header .live, header button, header a, [data-testid=explainer-open]")).map((el) => ({ el, r: el.getBoundingClientRect() })).filter(({ r }) => r.width > 0 && r.height > 0);
             row.forEach((a, i) => {
               for (const b of row.slice(i + 1)) {
                 const x = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);

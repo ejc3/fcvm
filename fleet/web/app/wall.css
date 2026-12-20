@@ -104,7 +104,7 @@ h1, h2, h3, p { margin: 0; }
   .mode-link[aria-current="page"]::after { left: 7px; right: 7px; }
 }
 @media (max-width: 1020px) {
-  .hud-top .site { display: none; }
+  .hud-top .site, .top-bar .site { display: none; }
   .hud-top .status { margin-right: 0; }
 }
 @media (max-width: 940px) {

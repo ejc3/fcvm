@@ -26,7 +26,11 @@ const visible = (el: HTMLElement) => el.isConnected && el.getClientRects().lengt
 const RETURN_SELECTOR = "[data-explainer-return]";
 
 function remember(mode: ExplainerMode): void {
-  document.cookie = explainedCookie(mode, { secure: window.location.protocol === "https:" });
+  try {
+    document.cookie = explainedCookie(mode, { secure: window.location.protocol === "https:" });
+  } catch {
+    // The setter throws where cookies are blocked (a SecurityError): the server's cookie below is the one that counts then.
+  }
   // The lasting copy: the server's Set-Cookie keeps its year in Safari. A failure leaves the script's copy.
   void fetch("/explained", { method: "POST", body: mode, keepalive: true, credentials: "same-origin" }).catch(() => undefined);
 }
@@ -59,9 +63,15 @@ export function ExplainerProvider({ mode, startOpen, children }: { mode: Explain
     focusAfter.current = null;
   }, [open]);
 
+  // A control that goes while it holds focus (the wall's temporary icon, once the first snapshot
+  // brings its About panel) hands focus to a control that stays, rather than to the page.
   const register = useCallback((el: HTMLButtonElement | null) => {
-    if (el) buttons.current.add(el);
-    for (const b of buttons.current) if (!b.isConnected) buttons.current.delete(b);
+    if (el === null) return;
+    buttons.current.add(el);
+    return () => {
+      buttons.current.delete(el);
+      if (document.activeElement === el) [...document.querySelectorAll<HTMLElement>(RETURN_SELECTOR)].find(visible)?.focus();
+    };
   }, []);
 
   const value = useMemo(() => ({ mode, open, show, register }), [mode, open, show, register]);

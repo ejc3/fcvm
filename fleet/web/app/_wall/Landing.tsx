@@ -4,10 +4,12 @@
 // this?" control. One component for all five pages; the words come from core/landing.ts.
 
 import { createPortal } from "react-dom";
-import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useContext, useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { landingPanelText, type LandingView, type LegendEntry } from "../../core/index.ts";
 import "./landing.css";
-import { ExplainerButton } from "./ExplainerButton.tsx";
+import { ExplainerButton, ExplainerContext, RELEASE_HELD_EVENT } from "./ExplainerButton.tsx";
+
+export { RELEASE_HELD_EVENT };
 
 /**
  * The control and its panel keep their keys to themselves: a taken-over server's handlers listen on
@@ -24,7 +26,6 @@ const keepKeys = (e: ReactKeyboardEvent) => {
  * (the same as the window losing focus) when focus enters the control or the panel, and when the
  * panel opens. Minecraft's take-over listens; the other pages hold no keys.
  */
-export const RELEASE_HELD_EVENT = "fleet:release-held";
 const releaseHeld = () => window.dispatchEvent(new Event(RELEASE_HELD_EVENT));
 
 /** A legend mark, drawn with the Potato tiles' own phase styles. */
@@ -91,6 +92,12 @@ export function Landing({ landing, colour, sheet = "bottom" }: { landing: Landin
   const panelRef = useRef<HTMLDivElement | null>(null);
   const panelId = useId();
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
+  // The panel sits outside the explainer's inert wrapper, so it closes when the card opens (the
+  // card then has the focus and the Escape).
+  const explaining = useContext(ExplainerContext)?.open ?? false;
+  useEffect(() => {
+    if (explaining) setOpen(false);
+  }, [explaining]);
 
   useEffect(() => {
     if (!open) return;

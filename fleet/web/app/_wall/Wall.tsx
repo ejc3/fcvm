@@ -909,7 +909,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
             {live}
             <div className="actions">
               <GithubLink href={view.isolation.link.href} label={GITHUB_LABEL} />
-              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" data-explainer-return="" onClick={(e) => openDrawer("about", e.currentTarget)}>
+              <button type="button" className="icon-btn" aria-label="About this page" title="About this page" aria-expanded={drawerOn && drawerPanel === "about"} data-testid="menu" data-explainer-return={view.play ? "" : undefined} onClick={(e) => openDrawer("about", e.currentTarget)}>
                 <MenuIcon />
               </button>
             </div>
@@ -930,8 +930,8 @@ export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coo
           ) : null}
           {info}
           <Landing landing={view.landing} colour="" sheet="top" />
-          {/* The title's line has no room on a phone and the image stays at the top, so the switch sits under the image. */}
-          <ModeSwitch current="wall" showStarts={showStarts} />
+          {/* The title's line has no room on a phone and the image stays at the top, so the switch sits under the image. Its row has no room for the About icon: the card opens from What is this? (Landing.tsx). */}
+          <ModeSwitch current="wall" showStarts={showStarts} about={false} />
           <p className="rotate-hint" data-testid="rotate-hint">
             {view.rotateHint}
           </p>

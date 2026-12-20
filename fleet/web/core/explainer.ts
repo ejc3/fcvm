@@ -22,7 +22,7 @@
 //   (src/fleet/agent/windows.rs, fleet/PROTOCOL.md "Windows bridge"); reset when a borrow ends.
 // - minecraft: Pumpkin servers, many per core, each host's restored from one snapshot with the world
 //   loaded and the bots joined; fork is `snapshot create` of a running server restored into the
-//   next tile on its host; the game port is IPv6 only and Join names the version
+//   next available server on its host; the game port is IPv6 only and Join names the version
 //   (src/fleet/agent/minecraft.rs, docs/fleet/minecraft.md, core/minecraft.ts).
 // - pages: core/pages-text.ts, which holds the owner's words for the mode.
 // - starts: src/fleet/starts.rs (a clone per flip, PING with a fresh nonce over vsock, HMAC-checked
@@ -75,7 +75,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     listTitle: TRY,
     list: [
       "Press Restart all and compare how long each half takes to return.",
-      "Get your own GPU for a minute, with your own camera.",
+      "On desktop, where offered, borrow a GPU with your own camera.",
       "Open Direct the scene to write a word into the picture.",
     ],
   },
@@ -122,7 +122,7 @@ export const EXPLAINERS: Readonly<Record<ExplainerMode, Explainer>> = {
     ],
     listTitle: TRY,
     list: [
-      "Press Fork to snapshot a running server and restore the copy into the next tile on its host. The two worlds start the same, then drift apart.",
+      "Fork snapshots a running server and restores the copy into the next available server on its host. The two worlds start the same, then drift apart.",
       "Take over a server to drive one of its bots.",
       "With Minecraft Java Edition and an IPv6 connection, join a server: Join gives the address and the version.",
     ],

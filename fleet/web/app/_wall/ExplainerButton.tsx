@@ -5,7 +5,7 @@
 // page: the wall's About drawer, whose desktop row has no room for it, and the "What is this?"
 // panel (Landing.tsx), which also serves screens too narrow for it in the row.
 
-import { createContext, useContext } from "react";
+import { createContext, useContext, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { REOPEN, type ExplainerMode } from "../../core/explainer.ts";
 
 export interface ExplainerCtx {
@@ -14,8 +14,17 @@ export interface ExplainerCtx {
   /** Opens the card; closing it returns focus to `from` while that is on screen. */
   show: (from: HTMLElement | null) => void;
   /** The top row's control registers itself, so closing the card can return focus to it. */
-  register: (el: HTMLButtonElement | null) => void;
+  register: (el: HTMLButtonElement | null) => (() => void) | undefined;
 }
+
+/** The control keeps its keys to itself, as Landing.tsx's does: a taken-over server listens on the window, so Space here would jump. Space and Enter still activate it. */
+const keepKeys = (e: ReactKeyboardEvent) => {
+  if (e.key !== "Escape") e.stopPropagation();
+};
+
+/** The event that tells the page to let go of every key it holds (a taken-over server's handlers listen); Landing.tsx re-exports it. */
+export const RELEASE_HELD_EVENT = "fleet:release-held";
+const releaseHeld = () => window.dispatchEvent(new Event(RELEASE_HELD_EVENT));
 
 export const ExplainerContext = createContext<ExplainerCtx | null>(null);
 
@@ -45,6 +54,9 @@ export function ExplainerButton({ as = "icon", before }: { as?: "icon" | "text";
       aria-haspopup="dialog"
       aria-expanded={ctx.open}
       data-testid="explainer-open"
+      onKeyDown={keepKeys}
+      onKeyUp={keepKeys}
+      onFocus={releaseHeld}
       onClick={(ev) => open(ev.currentTarget)}
     >
       <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" focusable="false">
