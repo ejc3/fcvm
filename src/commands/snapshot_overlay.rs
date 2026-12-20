@@ -48,6 +48,7 @@ fn put_on(config: &mut SnapshotConfig, base: &SnapshotConfig, files: BTreeMap<St
     config.overlay_of = Some(OverlayOf {
         generation: base.generation_id,
         files,
+        on_disks: false,
     });
     config.parent_snapshot = None;
     config.disk_path = base.disk_path.clone();
@@ -149,6 +150,36 @@ pub(crate) fn ensure_base(config: &SnapshotConfig, name: &str) -> Result<()> {
          since",
         base.display()
     );
+    Ok(())
+}
+
+/// Where the disks of the snapshot in `dir` are, for a VM of it: beside its other files when
+/// `snapshot import --throwaway` put them there.
+pub(crate) fn find_disks(config: &mut SnapshotConfig, dir: &Path) -> Result<()> {
+    if config.overlay_of.as_ref().is_some_and(|of| of.on_disks) {
+        let name = config.disk_path.file_name().context("a disk has a name")?;
+        config.disk_path = snapshot_disk_dir(dir).join(name);
+    }
+    Ok(())
+}
+
+/// Take the disks of the snapshot `base` into `staging`, and put the overlay there on them.
+fn take_disks(base: &SnapshotConfig, staging: &Path) -> Result<()> {
+    let own = snapshot_disk_dir(staging);
+    let (names, disks): (Vec<_>, Vec<_>) = disks_of(base)?.into_iter().unzip();
+    crate::storage::disk::take_all(&disks, &own)?;
+    for (name, was) in names.into_iter().zip(disks) {
+        let started = Instant::now();
+        let is = own.join(was.file_name().context("a disk has a name")?);
+        let changed = overlay::put_disk(&is, staging, &name).with_context(|| {
+            format!(
+                "putting the overlay on the disk {name}, which {} does not have any more",
+                base.name
+            )
+        })?;
+        info!(disk = %name, ?changed, elapsed_ms = started.elapsed().as_millis() as u64,
+            "the overlay is on the disk");
+    }
     Ok(())
 }
 
@@ -329,7 +360,8 @@ impl OverlayDisks {
 
 /// Install the overlay in `from` as the snapshot `tag` on the snapshot `on`
 /// (`snapshot import --overlay`). `from` has the files that `snapshot create --overlay` wrote and
-/// may have others. `throwaway` links them and syncs nothing.
+/// may have others. `throwaway` links them, syncs nothing, and puts the overlay on the disks of
+/// `on`, which has none after that.
 pub(crate) async fn import(from: &Path, on: &str, tag: &str, throwaway: bool) -> Result<()> {
     crate::reclaim::reclaim_abandoned().await;
     install(
@@ -356,7 +388,8 @@ async fn install(
     validate_snapshot_name(on)?;
     validate_new_snapshot_name(tag)?;
     let (dir, base) = (snapshots.join(tag), snapshots.join(on));
-    let _locks = common::acquire_snapshot_create_generation_locks(&dir, Some(&base), false).await?;
+    let _locks =
+        common::acquire_snapshot_create_generation_locks(&dir, Some(&base), throwaway).await?;
     ensure!(
         std::fs::symlink_metadata(&dir).is_err(),
         "snapshot '{tag}' exists on this host ({}); delete it to import the overlay",
@@ -394,9 +427,14 @@ async fn install(
         let (from, staging, root) = (from.to_owned(), staging.clone(), snapshots.to_owned());
         let tag = tag.to_string();
         tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
+            let (started, mut config) = (Instant::now(), config);
             put_files(&from, &staging, &config, &base, throwaway)?;
             let checked = started.elapsed();
+            if throwaway {
+                take_disks(&base, &staging)?;
+                let of = config.overlay_of.as_mut().context("set before")?;
+                of.on_disks = true;
+            }
             let json = serde_json::to_vec_pretty(&config).context("serializing the config")?;
             std::fs::write(staging.join("config.json"), json).context("writing the config")?;
             if throwaway {
@@ -736,8 +774,66 @@ mod tests {
                 assert_eq!(std::fs::read(was).unwrap(), std::fs::read(is).unwrap());
             }
             let manager = SnapshotManager::new(snapshots.clone());
-            let (new, _) = manager.load_snapshot_for_restore(tag).await.unwrap();
+            let (mut new, _) = manager.load_snapshot_for_restore(tag).await.unwrap();
             ensure_base(&new, tag).unwrap();
+            assert_eq!(new.overlay_of.as_ref().unwrap().on_disks, throwaway);
+            assert_eq!(new.disk_path, one.disk_path, "it still names its base");
+            find_disks(&mut new, &snapshots.join(tag)).unwrap();
+            assert_eq!(new.disk_path != one.disk_path, throwaway);
+        }
+    }
+
+    /// The base's disk with the overlay on it is the new snapshot's, so its VM waits for neither.
+    /// The base has none after that, and a VM of it would find the pages of another one.
+    #[tokio::test]
+    async fn a_throwaway_import_takes_the_bases_disk_and_puts_the_overlay_on_it() {
+        use crate::storage::arrival::{is_incomplete, table_of, PRESENT};
+        // Which of the snapshot's directory and the directory of its disks are btrfs subvolumes: a
+        // rename out of one fails unless it moves a subvolume.
+        for (of_snapshot, of_disks, arriving) in [
+            (false, false, true),
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let tmp = btrfs_tempdir();
+            let snapshots = tmp.path().join("snapshots");
+            let dir = snapshots.join("one");
+            std::fs::create_dir(&snapshots).unwrap();
+            for (path, subvolume) in [(&dir, of_snapshot), (&dir.join("disk"), of_disks)] {
+                if subvolume {
+                    let made = crate::storage::disk::create_dir_or_subvolume(path).await;
+                    made.unwrap();
+                    assert!(crate::storage::disk::is_btrfs_subvolume(path));
+                } else {
+                    std::fs::create_dir(path).unwrap();
+                }
+            }
+            let one = base(&snapshots, "one");
+            let from = tmp.path().join("from");
+            saved(&one, &from);
+            if arriving {
+                // The first of two pieces is there. The overlay writes into no other.
+                let words = [1 << 19, PRESENT, 0].map(u32::to_ne_bytes);
+                std::fs::write(table_of(&one.disk_path), words.concat()).unwrap();
+            }
+            install(tmp.path(), &snapshots, &from, "one", "new", true)
+                .await
+                .unwrap();
+            let manager = SnapshotManager::new(snapshots.clone());
+            let (mut new, _) = manager.load_snapshot_for_restore("new").await.unwrap();
+            find_disks(&mut new, &snapshots.join("new")).unwrap();
+            let mut expected = vec![1; 1 << 20];
+            expected[PAGE..2 * PAGE].fill(2);
+            expected[9 * PAGE..10 * PAGE].fill(0);
+            assert!(std::fs::read(&new.disk_path).unwrap() == expected);
+            assert_eq!(is_incomplete(&new.disk_path).unwrap(), arriving);
+            assert!(!one.disk_path.exists() && !table_of(&one.disk_path).exists());
+            let vm = tmp.path().join("vm.raw");
+            let refused = crate::storage::disk::take_if_arriving(&one.disk_path, &vm);
+            let refused = format!("{:#}", refused.unwrap_err());
+            assert!(refused.contains("has no disk for another"), "{refused}");
         }
     }
 

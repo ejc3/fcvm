@@ -4307,6 +4307,10 @@ async fn cmd_snapshot_run_inner(
          and what changed is only on the VM's copy"
     );
     super::snapshot_overlay::ensure_base(&snapshot_config, &snapshot_name)?;
+    super::snapshot_overlay::find_disks(
+        &mut snapshot_config,
+        &paths::snapshot_dir().join(&snapshot_name),
+    )?;
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
@@ -5179,6 +5183,10 @@ async fn cmd_snapshot_run_inner(
         .overlay_of
         .as_ref()
         .map_or(snapshot_config.generation_id, |base| base.generation);
+    let overlay_is_on_disks = snapshot_config
+        .overlay_of
+        .as_ref()
+        .is_some_and(|of| of.on_disks);
     let memory_backend = if let Some((from, runs)) = arriving_memory {
         let nv2 = runtime_config
             .effective_firecracker_args()
@@ -5545,7 +5553,9 @@ async fn cmd_snapshot_run_inner(
         memory_backend,
         source_disk_path: snapshot_config.disk_path.clone(),
         disk_extents: snapshot_config.disk_extents,
-        ready_disk_of: args.memory_base.as_ref().map(|_| held_generation),
+        // That copy is of the base's disk, without the overlay.
+        ready_disk_of: (args.memory_base.is_some() && !overlay_is_on_disks)
+            .then_some(held_generation),
         original_vm_id,
         source_vsock_socket_path: snapshot_config.source_vsock_socket_path.clone(),
         vsock_target_dir: clone_vsock_base.parent().map(std::path::Path::to_path_buf),
@@ -5557,6 +5567,7 @@ async fn cmd_snapshot_run_inner(
         overlay: snapshot_config
             .overlay_of
             .as_ref()
+            .filter(|_| !overlay_is_on_disks)
             .map(|_| snapshot_dir.clone()),
         snapshot_dir: Some(snapshot_dir),
         cloud_hypervisor_version: snapshot_config.metadata.cloud_hypervisor_version.clone(),
@@ -9182,6 +9193,7 @@ mod tests {
         config.overlay_of = Some(crate::storage::snapshot::OverlayOf {
             generation: uuid::Uuid::new_v4(),
             files: Default::default(),
+            on_disks: false,
         });
         let refused = arriving_memory_runs(&config, "changed", "--memory-from").unwrap_err();
         assert!(

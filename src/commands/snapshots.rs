@@ -679,6 +679,7 @@ mod tests {
         overlay.overlay_of = Some(crate::storage::snapshot::OverlayOf {
             generation: base.generation_id,
             files: Default::default(),
+            on_disks: false,
         });
         write_config(root.path(), "overlay", &overlay);
 

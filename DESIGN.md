@@ -2507,6 +2507,10 @@ again, such as a container: on btrfs a copy and a sync both wait until the disk 
 was given before, and beside a base that is still arriving that can be gigabytes. The digests are
 checked in both cases.
 
+With `--throwaway` the import also moves the base's disks into the overlay's snapshot and puts the
+overlay on them, so a start of its VM does not wait for that. The base has no disks after that. A VM
+of it is refused, as when a clone took a disk that was still arriving.
+
 A disk that did not change has empty lists. One without lists is an error, since lists that were lost
 would otherwise leave the VM with the base's disk. The overlay has no disks of its own: its
 `config.json` names the base's, and the base's generation (`overlay_of`). A VM of it gets its disks as

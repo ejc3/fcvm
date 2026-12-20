@@ -2262,10 +2262,11 @@ pub struct SnapshotImportArgs {
     #[arg(long, requires = "overlay")]
     pub tag: Option<String>,
 
-    /// This machine is thrown away and nobody needs the overlay after a loss of power: link the
-    /// overlay's files instead of copying them, and do not wait until they are on the disk. DIR
-    /// has to be on the snapshot store's filesystem, and nobody may write to its files again.
-    /// Where the disk is busy with something else, a copy and a sync wait for all of that.
+    /// This machine is thrown away after the overlay's VM, and nobody needs the snapshots after a
+    /// loss of power. Put the overlay on BASE's disks now and not when its VM starts: BASE has no
+    /// disks after that. Link the overlay's files instead of copying them, and do not wait until
+    /// anything is on the disk. DIR has to be on the snapshot store's filesystem, and nobody may
+    /// write to its files again.
     #[arg(long, requires = "overlay")]
     pub throwaway: bool,
 }
