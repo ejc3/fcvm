@@ -39,6 +39,17 @@ smoke, publish = load("smoke", "stage-smoke.py"), load("publish", "publish.py")
 prod = load("prod_release", "prod_release.py")
 
 
+def _secure_explained(url, body, headers=None):
+    from email.message import Message
+    reply = Message()
+    reply["Set-Cookie"] = "fleet_explained_wall=1; Path=/; Max-Age=31536000; SameSite=Lax; Secure"
+    return 204, reply, b""
+
+
+# The tests that run `main` patch `get` and reach no network; its /explained check gets a good answer too.
+smoke.post = _secure_explained
+
+
 def ssl_context_raising(error):
     """A TLS context whose handshake raises `error`."""
     class Context:
@@ -1837,6 +1848,52 @@ class PartialFrameTests(unittest.TestCase):
             self.assertEqual(connection.message(100.0), (1, b"{}"))
 
 
+class ExplainedCheckRunsOnStagingOnlyTests(unittest.TestCase):
+    """main posts to /explained on staging and never on prod, whose page is public: the Access id
+    and secret go only to the staging origin."""
+
+    class Stop(Exception):
+        pass
+
+    def run_main(self, target, env, agents=False):
+        posts = []
+        def get(url, headers=None):
+            if url.endswith("/agent"):
+                raise self.Stop()  # the step after the cookie check: far enough
+            if not headers:
+                return 302, {"Location": "https://team.cloudflareaccess.com/login"}, b""
+            return 200, {}, b""
+        def post(url, body, headers=None):
+            posts.append((url, body, dict(headers or {})))
+            return _secure_explained(url, body, headers)
+        with patch.dict(os.environ, env), patch.object(smoke, "get", get), patch.object(smoke, "post", post), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(self.Stop):
+                smoke.main(family="v4", modes=(), relaunch=False, target=target, agents=agents)
+        return posts
+
+    def test_staging_posts_the_wall_dismissal_once(self):
+        posts = self.run_main("stage", {"STAGING_API_URL": "https://api.example.test",
+                                        "STAGING_ORIGIN": "https://stage.example.test",
+                                        "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"})
+        self.assertEqual([(url, body) for url, body, _ in posts], [("https://stage.example.test/explained", b"wall")])
+        self.assertEqual(posts[0][2]["CF-Access-Client-Id"], "synthetic-id")
+
+    def test_the_release_gates_agents_read_posts_nothing(self):
+        posts = self.run_main("stage", {"STAGING_API_URL": "https://api.example.test",
+                                        "STAGING_ORIGIN": "https://stage.example.test",
+                                        "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"},
+                              agents=True)
+        self.assertEqual(posts, [])
+
+    def test_prod_posts_nothing(self):
+        posts = self.run_main("prod", {"PROD_API_URL": "https://api.prod.example.test",
+                                       "PROD_ORIGIN": "https://site.example.test",
+                                       "PROD_PUBLIC_URL": "https://fleet-api.example.test",
+                                       "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"})
+        self.assertEqual(posts, [])
+
+
 class AccessCheckMessageTests(unittest.TestCase):
     ENV = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
            "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
@@ -1870,6 +1927,57 @@ class AccessCheckMessageTests(unittest.TestCase):
         self.assertIn("origin /", message)
         self.assertIn("503", message)
         self.assertNotIn("example.test", message)
+
+
+class ExplainedCookieTests(unittest.TestCase):
+    ORIGIN = "https://stage.example.test"
+
+    def answer(self, *cookies, code=204):
+        from email.message import Message
+        headers = Message()
+        for cookie in cookies:
+            headers["Set-Cookie"] = cookie
+        return lambda url, body, headers_=None: (code, headers, b"")
+
+    def failure(self, post):
+        with patch.object(smoke, "post", post):
+            with self.assertRaises(AssertionError) as caught:
+                smoke.prove_explained_cookie(self.ORIGIN, {})
+        return str(caught.exception)
+
+    def test_a_cookie_with_secure_passes(self):
+        cookie = "fleet_explained_wall=1; Path=/; Max-Age=31536000; SameSite=Lax; Secure"
+        with patch.object(smoke, "post", self.answer(cookie)):
+            smoke.prove_explained_cookie(self.ORIGIN, {})
+
+    def test_a_cookie_without_secure_fails(self):
+        message = self.failure(self.answer("fleet_explained_wall=1; Path=/; Max-Age=31536000; SameSite=Lax"))
+        self.assertIn("no Secure", message)
+
+    def test_a_secure_looking_value_is_not_the_attribute(self):
+        message = self.failure(self.answer("fleet_explained_wall=1; Path=/Secure; Max-Age=31536000; SameSite=Lax"))
+        self.assertIn("no Secure", message)
+
+    def test_a_value_other_than_1_or_a_cookie_that_does_not_last_fails(self):
+        self.assertIn("does not say 1", self.failure(self.answer("fleet_explained_wall=0; Path=/; Max-Age=31536000; Secure")))
+        for cookie in ("fleet_explained_wall=1; Path=/; Max-Age=0; Secure",
+                       "fleet_explained_wall=1; Path=/; Secure",
+                       "fleet_explained_wall=1; Path=/; Max-Age=31536000; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"):
+            with self.subTest(cookie=cookie):
+                self.assertIn("does not last", self.failure(self.answer(cookie)))
+
+    def test_the_status_failure_is_printed(self):
+        for code in (400, 503):
+            with self.subTest(code=code):
+                with patch.object(smoke, "post", self.answer(code=code)):
+                    with self.assertRaises(AssertionError) as caught:
+                        smoke.prove_explained_cookie(self.ORIGIN, {})
+                self.assertEqual(smoke.describe(caught.exception), f"POST /explained answered {code}, not 204")
+        self.assertIsNone(smoke.describe(AssertionError("POST /explained answered 503, not 204 https://x.example")))
+
+    def test_no_cookie_or_another_status_fails(self):
+        self.assertIn("no fleet_explained_wall cookie", self.failure(self.answer()))
+        self.assertIn("answered 400", self.failure(self.answer(code=400)))
 
 
 class SilentReleaseTests(unittest.TestCase):

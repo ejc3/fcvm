@@ -76,7 +76,7 @@ def describe(error):
     """Fixed text for an exception: one of this file's own messages, or an OS error's errno
     name; None for anything else (its text could name an endpoint)."""
     message = str(error)
-    if message in own_messages() or message in refused_relaunch_messages():
+    if message in own_messages() or message in refused_relaunch_messages() or EXPLAINED_STATUS.fullmatch(message):
         return message
     if isinstance(error, OSError) and error.errno in errno.errorcode:
         return errno.errorcode[error.errno]
@@ -1848,6 +1848,47 @@ def get(url, headers=None):
         return error.code, error.headers, b""
 
 
+def post(url, body, headers=None):
+    """A POST that follows no redirect: (status, headers, body) like `get`."""
+    opener = urllib.request.build_opener(NoRedirect)
+    request_headers = {"User-Agent": "fcvm-stage-smoke/1", "Content-Type": "text/plain", **(headers or {})}
+    request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.status, response.headers, response.read(65536)
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, b""
+
+
+# prove_explained_cookie's one interpolated message: a status code and nothing else, so `describe` may print it.
+EXPLAINED_STATUS = re.compile(r"POST /explained answered [1-5][0-9]{2}, not 204")
+
+
+def prove_explained_cookie(origin, headers):
+    """POST /explained answers with the mode's dismissal cookie, and the cookie carries Secure.
+    The route (fleet/web/app/explained/route.ts) leaves Secure off only when x-forwarded-proto
+    says http, so a hop that rewrites that header to http would send a cookie a browser keeps
+    on plain HTTP; the page on staging is https, so the cookie must say Secure."""
+    code, response_headers, _ = post(origin + "/explained", b"wall", headers)
+    if code != 204:
+        raise AssertionError(f"POST /explained answered {code}, not 204")
+    values = response_headers.get_all("Set-Cookie") or []
+    cookies = [v for v in values if v.startswith("fleet_explained_wall=")]
+    if not cookies:
+        raise AssertionError("POST /explained set no fleet_explained_wall cookie")
+    for cookie in cookies:
+        value, *attributes = (part.strip() for part in cookie.split(";"))
+        # The app counts a mode dismissed only when its cookie says 1 (fleet/web/core/explainer.ts DISMISSED).
+        if value != "fleet_explained_wall=1":
+            raise AssertionError("the dismissal cookie POST /explained sets does not say 1")
+        names = {a.split("=", 1)[0].strip().lower(): a.split("=", 1)[1].strip() if "=" in a else "" for a in attributes}
+        # A Max-Age of zero or less, or any Expires, deletes or dates the cookie instead of keeping it.
+        if "expires" in names or not names.get("max-age", "").isdigit() or int(names["max-age"]) <= 0:
+            raise AssertionError("the dismissal cookie POST /explained sets does not last")
+        if "secure" not in names:
+            raise AssertionError("the dismissal cookie POST /explained sets has no Secure attribute")
+
+
 def commit_attribution(api, headers, run):
     """Which commit this smoke tests: the coordinator's GET /version (its image's commit), beside the run's
     commit. A coordinator that cannot say is reported as unknown; a smoke never assumes it tested its run."""
@@ -1939,6 +1980,10 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             code, _, _ = get(url, headers)
             if code != 200:
                 raise AssertionError(f"authenticated staging request failed: {role} {path} answered {code}")
+        # --agents is the release gate's read of the agents record: nothing else may fail it.
+        if target != "prod" and not agents:
+            step("explained cookie check")
+            prove_explained_cookie(origin, headers)
         step("agents-only endpoint check")
         # Prod's /agent is on its public hostname (the Access hostname answers 404 there).
         agents_url = (os.environ["PROD_PUBLIC_URL"].rstrip("/") if target == "prod" else api) + "/agent"

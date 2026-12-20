@@ -110,7 +110,7 @@ test("while the card is open nothing behind it takes focus or sees a key", async
   expect(await page.evaluate(() => (window as unknown as { seen: string[] }).seen)).toEqual([]);
 });
 
-test("what the demo mounts while the card is open is behind it too: a sleeping fleet's Wake takes no focus and no Enter", async ({ page }) => {
+test("what the demo mounts while the card is open is behind it too: a sleeping fleet's Wake takes no focus and no Enter", { tag: "@webkit" }, async ({ page }) => {
   const power = async () => ((await mockState()).state as unknown as { fleet: { power: { state: string } } }).fleet.power.state;
   await page.goto(href("phones"));
   await hydrated(page);
@@ -282,6 +282,36 @@ test("a card opened by keyboard over Minecraft's open Join panel closes with one
   await expect(card(page)).toHaveCount(0);
   await expect(open).toBeFocused();
   await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
+});
+
+test("Join's Escape stands down under an inert ancestor: the panel stays open and the key goes on to the card", async ({ page }) => {
+  await page.goto(href("minecraft"));
+  await hydrated(page);
+  await page.getByTestId("explainer-close").click();
+  await expect(card(page)).toHaveCount(0);
+  await page.getByTestId("mc-join").filter({ visible: true }).first().click();
+  const panel = page.getByTestId("mc-join-panel");
+  await expect(panel).toBeVisible();
+  // Inert where the app sets it (Explainer.tsx's .explainer-page), without the card's context saying
+  // so: the page is inert in the render before the effect
+  // that closes the panel runs, and a key can arrive in that gap. A later listener, as the card's
+  // is, must still get the key.
+  await panel.evaluate((el) => {
+    const w = window as unknown as { escapes: number };
+    w.escapes = 0;
+    document.addEventListener("keydown", (e) => { if (e.code === "Escape") w.escapes++; });
+    el.closest(".explainer-page")!.setAttribute("inert", "");
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", bubbles: true }));
+  });
+  expect(await page.evaluate(() => (window as unknown as { escapes: number }).escapes)).toBe(1);
+  await expect(panel).toBeVisible();
+  // Not inert, the panel takes the Escape and the key goes no further.
+  await panel.evaluate((el) => {
+    el.closest(".explainer-page")!.removeAttribute("inert");
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", bubbles: true }));
+  });
+  await expect(panel).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { escapes: number }).escapes)).toBe(1);
 });
 
 test("at 320 px, where potato's row has no room for the control, its card opens from What is this?", async ({ page }) => {
