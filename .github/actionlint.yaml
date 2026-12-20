@@ -23,3 +23,6 @@ paths:
   .github/workflows/fleet-lambda-image.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/fleet-release-gate.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

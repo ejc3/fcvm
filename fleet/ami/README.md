@@ -104,13 +104,17 @@ manifest for validation and promotion results. Infrastructure, the main-only Git
 and the bootstrap enable sequence are owned by [`ejc3/aws`](https://github.com/ejc3/aws); no
 Terraform credentials belong in CI.
 
-After a promotion, `Fleet image release gate` (`.github/workflows/fleet-release-gate.yml`, run by
-the publisher's `fleet-release-promoted` dispatch and every 5 minutes as a fallback) runs the
-staging viewer smoke on IPv4 and IPv6 for the wall, phones, windows, minecraft and potato modes
-(`MODES`, `release_gate.py`). Both families passing verifies the release; a probe that a changed
-image answered with invalid application data, with no inconclusive probe in either family, rolls
-it back to the previous release. Transport, credential, runner and coordinator failures fail the
-smoke and decide nothing. The rules are in `release_gate.py`'s docstring.
+After a promotion, `Fleet image release gate` (`.github/workflows/fleet-release-gate.yml`, run
+by the publisher's `fleet-release-promoted` dispatch and every 5 minutes as a fallback) runs
+the staging viewer smoke on IPv4 and IPv6 for the wall, phones, windows, minecraft and potato
+modes (`MODES`, `release_gate.py`). The check (`fleet-release-check.yml`) is one turn in the
+queue every staging deploy and smoke waits in (the concurrency group `fleet-viewer-smoke`): the
+placement, both viewers and the decision run with no deploy and no other smoke between them. A
+placement that changes all the same decides nothing. Both families passing verifies the
+release; a probe that a changed image answered with invalid application data, with no
+inconclusive probe in either family, rolls it back to the previous release. Transport,
+credential, runner and coordinator failures fail the smoke and decide nothing. The rules are in
+`release_gate.py`'s docstring.
 
 ### The renders track
 

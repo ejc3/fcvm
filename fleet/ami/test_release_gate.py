@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of fleet/ami/release_gate.py and the workflow that runs it (fleet-release-gate.yml)."""
+"""Tests of fleet/ami/release_gate.py and the workflow that runs it (fleet-release-gate.yml and
+the fleet-release-check.yml it calls)."""
 import hashlib
 import subprocess
 import importlib.util
@@ -19,7 +20,9 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import release_gate  # noqa: E402
 
-WORKFLOW = (ROOT / ".github/workflows/fleet-release-gate.yml").read_text()
+WORKFLOWS = ROOT / ".github/workflows"
+WORKFLOW = (WORKFLOWS / "fleet-release-gate.yml").read_text()
+CHECK = (WORKFLOWS / "fleet-release-check.yml").read_text()
 
 
 class Lambda:
@@ -230,7 +233,7 @@ class GateTests(unittest.TestCase):
                 self.assertNotIn("rollback", [p.get("action") for p in gate.payloads])
 
     def test_the_decision_reads_the_coordinators_agents_after_the_smoke(self):
-        decide = WORKFLOW.split("\n  decide:\n", 1)[1]
+        decide = CHECK.split("\n  decide:\n", 1)[1]
         self.assertIn("python3 -B fleet/coord/stage-smoke.py --agents", decide)
         # The snapshot is selected as JSON (jq), not by matching its text, and the workflow's own
         # filter passes what stage-smoke.py --agents prints (Codex on #1925: a filter on a key the
@@ -531,11 +534,15 @@ class GateTests(unittest.TestCase):
         self.assertIn("    - cron: '*/5 * * * *'", on)
 
     def test_the_smoke_runs_only_while_the_release_is_ready_and_its_verdicts_reach_the_decision(self):
-        smoke = WORKFLOW.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
-        self.assertIn("if: needs.status.outputs.ready == 'true'", smoke)
-        decide = WORKFLOW.split("\n  decide:\n", 1)[1]
-        self.assertIn("if: ${{ !cancelled() && needs.status.outputs.ready == 'true' }}", decide)
-        for line in ("BEFORE: ${{ needs.status.outputs.status }}", "V4: ${{ needs.smoke.outputs.v4 }}",
+        check = WORKFLOW.split("\n  check:\n", 1)[1].split("\n  promote:\n", 1)[0]
+        self.assertIn("    if: needs.status.outputs.ready == 'true'\n", check)
+        smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
+        # Not while the release still settles; a sleeping fleet is woken for the next run.
+        self.assertIn("    if: needs.placement.outputs.unverified == 'true' && "
+                      "needs.placement.outputs.waiting == 'false'\n", smoke)
+        decide = CHECK.split("\n  decide:\n", 1)[1]
+        self.assertIn("if: ${{ !cancelled() && needs.placement.outputs.unverified == 'true' }}", decide)
+        for line in ("BEFORE: ${{ needs.placement.outputs.status }}", "V4: ${{ needs.smoke.outputs.v4 }}",
                      "V6: ${{ needs.smoke.outputs.v6 }}",
                      'release_gate.py decide --before "$BEFORE" --v4 "$V4" --v6 "$V6"'):
             self.assertIn(line, decide)
@@ -554,8 +561,8 @@ class GateTests(unittest.TestCase):
         # after the viewer path ran. That changes the placement captured before the probes, so a
         # smoke with relaunches could never reach a verdict. The gate's call turns them off, and
         # only the gate's: a deploy's and the daily smoke still relaunch.
-        smoke = WORKFLOW.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
-        self.assertIn("    with:\n      relaunch: false\n", smoke)
+        smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
+        self.assertIn("\n      relaunch: false\n", smoke)
         viewer = (ROOT / ".github/workflows/fleet-viewer-smoke.yml").read_text()
         call = viewer.split("  workflow_call:\n", 1)[1].split("\n  schedule:", 1)[0]
         self.assertIn("    inputs:\n", call)
@@ -573,8 +580,13 @@ class GateTests(unittest.TestCase):
     def test_the_smoke_call_grants_what_the_smoke_workflow_needs(self):
         # A called workflow cannot raise its caller's permissions: the smoke's report job opens an
         # issue, so the calling job grants issues: write, as the deploy workflows that call it do.
-        smoke = WORKFLOW.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
+        smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
         self.assertIn("    permissions:\n      contents: read\n      issues: write\n", smoke)
+        check = WORKFLOW.split("\n  check:\n", 1)[1].split("\n  promote:\n", 1)[0]
+        self.assertIn("    permissions:\n      contents: read\n      id-token: write\n      issues: write\n", check)
+        # Without it at each level the viewers get an empty Access token (SmokeWorkflowTests).
+        self.assertRegex(check, r"(?m)^    secrets: inherit$")
+        self.assertRegex(smoke, r"(?m)^    secrets: inherit$")
 
     def outputs_of(self, argv, gate):
         with tempfile.NamedTemporaryFile("r") as out, mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out.name}), \
@@ -653,6 +665,28 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "listing"):
             self.again(self.Gh(list_status=1))
 
+    def test_status_waits_for_a_settling_release_only_as_long_as_it_is_told(self):
+        settling, ready = self.status(placement={"settled": False}), self.status()
+        clock = [0.0]
+        with mock.patch.object(release_gate.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(release_gate.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            gate = Lambda(settling, settling, ready)
+            self.assertEqual(self.outputs_of(["status", "--settle-seconds", "360"], gate)["ready"], "true")
+            self.assertEqual((len(gate.payloads), clock[0]), (3, 40))
+            # Never settled: it says so at the limit, and the check decides nothing.
+            clock[0] = 0.0
+            gate = Lambda(*[settling] * 30)
+            lines = self.outputs_of(["status", "--settle-seconds", "360"], gate)
+            self.assertEqual((lines["ready"], lines["waiting"], clock[0]), ("false", "true", 360))
+            # Nothing a wait can change: a sleeping fleet, a verified release. The gate's cheap
+            # status job asks once.
+            for argv, status in ((["status", "--settle-seconds", "360"], self.status(placement={"release_hosts": []})),
+                                 (["status", "--settle-seconds", "360"], self.status(verified=True)),
+                                 (["status"], settling)):
+                clock[0] = 0.0
+                self.outputs_of(argv, Lambda(status))
+                self.assertEqual(clock[0], 0)
+
     def test_the_workflow_looks_again_only_at_an_unverified_release_and_only_that_job_may_dispatch(self):
         on = WORKFLOW.split("\non:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("  workflow_dispatch:\n    inputs:\n", on)
@@ -665,25 +699,26 @@ class GateTests(unittest.TestCase):
         self.assertRegex(name.group(1).format(21, 1234), release_gate.TITLE)
         self.assertEqual(name.group(2), "Fleet image release gate")
         again = WORKFLOW.split("\n  again:\n", 1)[1]
-        self.assertIn("needs: [status, smoke, decide]", again)
+        self.assertIn("needs: [status, check]", again)
         for condition in ("!cancelled()", "needs.status.outputs.unverified == 'true'",
-                          "needs.status.outputs.waiting == 'true'", "needs.decide.outputs.verdict == 'none'"):
+                          "needs.status.outputs.waiting == 'true'", "needs.check.outputs.verdict == 'none'"):
             self.assertIn(condition, again)
         self.assertIn("    permissions:\n      actions: write\n", again)
         # The other job that may dispatch starts the prod promotion after a verdict, and nothing else:
         # no checkout, no inputs, one fixed workflow.
         promote = WORKFLOW.split("\n  promote:\n", 1)[1].split("\n  again:\n", 1)[0]
         self.assertIn("    permissions:\n      actions: write\n", promote)
-        self.assertIn("needs.decide.outputs.verdict == 'verified'", promote)
+        self.assertIn("needs.check.outputs.verdict == 'verified'", promote)
         self.assertNotIn("uses:", promote)
         self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", promote), ["gh workflow run fleet-prod-promote.yml --ref main"])
         self.assertEqual(WORKFLOW.count("actions: write"), 2)
         self.assertIn("GH_TOKEN: ${{ github.token }}", again)
         self.assertIn('release_gate.py again --generation "$GENERATION" --since "$SINCE"', again)
-        status = WORKFLOW.split("\n  status:\n", 1)[1].split("\n  smoke:\n", 1)[0]
+        status = WORKFLOW.split("\n  status:\n", 1)[1].split("\n  check:\n", 1)[0]
         for key in ("generation", "unverified", "waiting"):
             self.assertIn(f"{key}: ${{{{ steps.gate.outputs.{key} }}}}", status)
-        decide = WORKFLOW.split("\n  decide:\n", 1)[1].split("\n  promote:\n", 1)[0]
+        self.assertIn("      verdict:\n        value: ${{ jobs.decide.outputs.verdict }}\n", CHECK)
+        decide = CHECK.split("\n  decide:\n", 1)[1]
         self.assertIn("verdict: ${{ steps.decide.outputs.verdict }}", decide)
         self.assertIn("id: decide", decide)
 
@@ -722,17 +757,6 @@ class GateTests(unittest.TestCase):
                     self.assertFalse((out / "ffmpeg").exists())
                     self.assertEqual(result.stdout, "")
 
-    def test_the_gates_smoke_shares_the_smokes_concurrency_group(self):
-        # Codex on #1949: a smoke in its own group runs beside a deploy, daily or manual smoke,
-        # whose tile relaunches move the placement the verdict is bound to and whose returned
-        # Minecraft borrows reset servers under the gate's probes.
-        smoke = WORKFLOW.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
-        self.assertNotRegex(smoke, r"\n      group:")
-        viewer = (ROOT / ".github/workflows/fleet-viewer-smoke.yml").read_text()
-        for job in ("ipv4", "ipv6"):
-            body = viewer.split(f"\n  {job}:\n", 1)[1].split("\n  ipv6:\n" if job == "ipv4" else "\n  report:\n", 1)[0]
-            self.assertIn("    concurrency:\n      group: fleet-viewer-smoke\n", body)
-
     def test_a_dispatched_run_hands_its_first_sighting_only_to_the_same_generation(self):
         # Codex on #1949: a run dispatched for generation N that finds N+1 live must not give N+1
         # generation N's first sighting, or N+1 starts with N's spent two hours.
@@ -744,8 +768,8 @@ class GateTests(unittest.TestCase):
         # Generation 21 (2026-11-18): no agent, so no tile ever ran and each family waited the
         # smoke's full 600 s, 20 of the 27 minutes of smoke. In 120 healthy family runs from
         # 2026-11-13 to 2026-11-18 the whole smoke, the wait included, took at most 290.3 s.
-        smoke = WORKFLOW.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
-        self.assertIn("\n      settle_seconds: 300\n", smoke)
+        smoke = CHECK.split("\n  smoke:\n", 1)[1].split("\n  decide:\n", 1)[0]
+        self.assertIn("\n      settle_seconds: ${{ needs.placement.outputs.ready == 'true' && 300 || 600 }}\n", smoke)
         viewer = (ROOT / ".github/workflows/fleet-viewer-smoke.yml").read_text()
         call = viewer.split("  workflow_call:\n", 1)[1].split("\n  schedule:", 1)[0]
         self.assertIn("      settle_seconds:\n        type: number\n        default: 600\n", call)
@@ -757,11 +781,156 @@ class GateTests(unittest.TestCase):
     def test_the_status_run_is_cheap(self):
         # It runs every 5 minutes and mostly finds the live generation verified: a GitHub-hosted
         # runner, a short limit, and a checkout of the one file it runs.
-        status = WORKFLOW.split("\n  status:\n", 1)[1].split("\n  smoke:\n", 1)[0]
+        status = WORKFLOW.split("\n  status:\n", 1)[1].split("\n  check:\n", 1)[0]
         self.assertIn("runs-on: ubuntu-24.04", status)
         self.assertIn("timeout-minutes: 5", status)
         self.assertIn("sparse-checkout: fleet/ami/release_gate.py", status)
         self.assertIn("sparse-checkout-cone-mode: false", status)
+
+
+class OneTurnTests(unittest.TestCase):
+    """The gate's run against the staging queue: every job of fleet-release-gate.yml and of the
+    workflows it calls, in the order their `needs` give, with the concurrency group each one runs
+    under, next to a coordinator deploy that waits in the group and whose smoke replaces a tile's
+    instance as soon as it gets its turn. The decision is release_gate.py's own."""
+
+    GROUP = "fleet-viewer-smoke"
+    HOST, TILE, REPLACED = "i-0example0host00a", "i-0example0tile00a", "i-0example0tile00b"
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"RELEASE_GATE": release_gate.FUNCTION}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def jobs(name):
+        body = (WORKFLOWS / name).read_text().split("\njobs:\n", 1)[1]
+        return {m.group(1): m.group(2)
+                for m in re.finditer(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body)}
+
+    @staticmethod
+    def group(body, inputs):
+        """The concurrency group a job asks for, or None."""
+        found = re.search(r"(?m)^    concurrency:\n      group: (.+)$", body)
+        if not found:
+            return None
+        value = found.group(1)
+        choice = re.fullmatch(r"\$\{\{ inputs\.(\w+) && format\('([^']+)', github\.run_id\) \|\| '([^']+)' \}\}", value)
+        if choice:
+            return choice.group(2).format(1) if inputs.get(choice.group(1)) == "true" else choice.group(3)
+        assert "${{" not in value, value
+        return value
+
+    def leaves(self, name, inputs=None, held=(), path=()):
+        """Every job that runs on a runner: its path of job names, and every (job path, group)
+        that is held while it runs."""
+        jobs, done, out = self.jobs(name), set(), []
+        while len(done) < len(jobs):
+            ready = []
+            for key, body in jobs.items():
+                needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", body)
+                if key not in done and all(n.strip() in done for n in (needs.group(1).split(",") if needs else [])):
+                    ready.append(key)
+            self.assertTrue(ready, f"{name}: a job needs itself")
+            for key in ready:
+                done.add(key)
+                body, here = jobs[key], (*path, key)
+                group = self.group(body, inputs or {})
+                holds = (*held, *([(here, group)] if group else []))
+                called = re.search(r"(?m)^    uses: \./\.github/workflows/(\S+)$", body)
+                if not called:
+                    out.append((here, holds))
+                    continue
+                given = re.search(r"(?m)^    with:\n((?:      .*\n?)+)", body)
+                given = dict(re.findall(r"(?m)^      (\w+): (.+)$", given.group(1))) if given else {}
+                out += self.leaves(called.group(1), given, holds, here)
+        return out
+
+    def run_gate(self, waiting=True, replaced_before=None):
+        """The gate's verdict. `waiting`: a deploy waits in the group from the start. A tile is
+        replaced when that deploy gets its turn, or just before the job `replaced_before` starts
+        (a Spot interruption, which waits for nobody)."""
+        world = {"tile": self.TILE}
+        digest = GateTests.digest
+
+        def status():
+            return {"generation": 38, "build_id": "fcvm-fleet-image-factory:example-build", "verified": False,
+                    "placement": {"current": True, "settled": True, "release_hosts": [self.HOST],
+                                  "release_tiles": [world["tile"]], "changed_kinds": ["host", "tile"],
+                                  "digest": hashlib.sha256(world["tile"].encode()).hexdigest()}}
+
+        def viewer(family):
+            entry = {"tile": "x", "ok": True, "verdict": "pass"}
+            entries = [{**entry, "mode": m, "hosts": [digest(self.HOST)], "instances": []} for m in release_gate.MODES]
+            entries.append({**entry, "mode": "wall", "hosts": [], "instances": [digest(world["tile"])]})
+            return json.dumps({"family": family, "modes": release_gate.MODES, "probes": len(entries), "failed": 0,
+                               "attribution": entries})
+
+        turn, statuses, summaries = None, {}, {}
+        for path, holds in self.leaves("fleet-release-gate.yml"):
+            job = path[-1]
+            if job in ("promote", "again", "image-request", "report"):
+                continue
+            holders = [owner for owner, group in holds if group == self.GROUP]
+            self.assertLessEqual(len(holders), 1, f"{'/'.join(path)} waits for the group its own caller holds")
+            holder = holders[0] if holders else None
+            if waiting and (holder is None or holder != turn) and statuses:
+                world["tile"], waiting = self.REPLACED, False
+            turn = holder
+            if job == replaced_before:
+                world["tile"] = self.REPLACED
+            if job in ("status", "placement"):
+                statuses[job] = release_gate.redact(status())
+            elif job in ("ipv4", "ipv6"):
+                summaries[job] = viewer("v" + job[-1])
+            else:
+                self.assertEqual(job, "decide")
+                file = "fleet-release-check.yml" if len(path) > 1 else "fleet-release-gate.yml"
+                before = re.search(r"BEFORE: \$\{\{ needs\.(\w+)\.outputs\.status \}\}", self.jobs(file)["decide"]).group(1)
+                gate = Lambda(status(), {"status": "verified"})
+                with redirect_stdout(io.StringIO()) as said:
+                    release_gate.main(["decide", "--before", json.dumps(statuses[before]),
+                                       "--v4", summaries["ipv4"], "--v6", summaries["ipv6"]], run=gate)
+                verdict = "verified" if [p["action"] for p in gate.payloads] == ["status", "verify"] else "none"
+                return verdict, said.getvalue()
+        self.fail("the gate never decided")
+
+    def test_a_deploy_that_waits_in_the_staging_queue_does_not_cost_the_release_its_verdict(self):
+        # Generation 38, 2026-12-20: runs 50588278384 and 50589140656 passed all 39 probes of each
+        # family and decided nothing, because each viewer queued for its own turn and a
+        # coordinator deploy's smoke relaunched a tile between them.
+        verdict, said = self.run_gate()
+        self.assertEqual(verdict, "verified", said)
+
+    def test_a_placement_that_changes_during_the_check_still_decides_nothing(self):
+        # Holding the queue keeps the staging jobs out, not a Spot interruption: a tile replaced
+        # between the placement and the first viewer, between the halves, or before the decision.
+        self.assertEqual(self.run_gate(waiting=False)[0], "verified")
+        for job in ("ipv6", "ipv4", "decide"):
+            with self.subTest(replaced_before=job):
+                verdict, said = self.run_gate(waiting=False, replaced_before=job)
+                self.assertEqual(verdict, "none")
+                self.assertIn("release_gate: no verdict: ", said)
+
+    def test_every_staging_job_outside_the_gate_takes_the_queues_group(self):
+        # Codex on #1949: a smoke in its own group runs beside a deploy, daily or manual smoke,
+        # whose tile relaunches move the placement and whose returned Minecraft borrows reset
+        # servers under the gate's probes. Only the release check, whose caller holds the group,
+        # may tell the viewers not to take it.
+        viewer = self.jobs("fleet-viewer-smoke.yml")
+        for job in ("ipv4", "ipv6"):
+            self.assertEqual(self.group(viewer[job], {}), self.GROUP)
+            self.assertNotEqual(self.group(viewer[job], {"group_held": "true"}), self.GROUP)
+        saying = sorted(p.name for p in WORKFLOWS.glob("*.yml") if re.search(r"(?m)^      group_held: ", p.read_text()))
+        self.assertEqual(saying, ["fleet-release-check.yml"])
+        callers = sorted(p.name for p in WORKFLOWS.glob("*.yml")
+                         if "uses: ./.github/workflows/fleet-release-check.yml" in p.read_text())
+        self.assertEqual(callers, ["fleet-release-gate.yml"])
+        self.assertIn("\non:\n  workflow_call:\n", CHECK)
+        self.assertNotIn("workflow_dispatch:", CHECK)
+        block = (r"(?m)^    concurrency:\n      group: fleet-viewer-smoke\n      cancel-in-progress: false\n"
+                 r"(?:      #.*\n)*      queue: max$")
+        self.assertRegex(self.jobs("fleet-release-gate.yml")["check"], block)
 
 
 if __name__ == "__main__":
