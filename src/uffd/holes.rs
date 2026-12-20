@@ -6,6 +6,9 @@ use std::fs::File;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use nix::sys::statfs::{
+    fstatfs, FsType, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
+};
 use nix::unistd::{lseek, Whence};
 use tracing::warn;
 
@@ -419,11 +422,19 @@ fn resident_run(
 /// `fsync` and `fdatasync`. FIEMAP goes to the file underneath
 /// ([`crate::storage::disk::write_back_dirty_pages`]). FUSE has none, and takes the `fdatasync`.
 pub(crate) fn flush_for_hole_walk(file: &File) -> Result<()> {
+    #[cfg(test)]
+    FLUSHES.with(|flushes| flushes.set(flushes.get() + 1));
     match crate::storage::disk::write_back_dirty_pages(file) {
         Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => file.sync_data(),
         written => written,
     }
     .context("flushing a file before walking its holes")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread called [`flush_for_hole_walk`].
+    static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Call `each(start, end)` for every data run of the first `len` bytes of `file`, in order,
@@ -471,7 +482,10 @@ pub(crate) fn data_runs_from_page_cache(
         runs.push((start, end));
         Ok(())
     };
-    if !page_cache_answers_seeks(file)? {
+    let filesystem = fstatfs(file)
+        .context("reading the filesystem type of a file before walking its holes")?
+        .filesystem_type();
+    if !page_cache_answers_seeks(filesystem) {
         try_for_each_data_run(file, len, each)?;
         return Ok(runs);
     }
@@ -482,23 +496,17 @@ pub(crate) fn data_runs_from_page_cache(
     Ok(runs)
 }
 
-/// Whether `SEEK_DATA` and `SEEK_HOLE` on `file` take a page that is dirty in the page cache for
-/// data. The local filesystems do. FUSE asks its server, which has not seen the page, and an
-/// overlay may be on FUSE, so every filesystem that is not named here is written out first.
-fn page_cache_answers_seeks(file: &File) -> Result<bool> {
-    use nix::sys::statfs::{
-        fstatfs, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
-    };
-    let filesystem = fstatfs(file)
-        .context("reading the filesystem type of a file before walking its holes")?
-        .filesystem_type();
-    Ok([
+/// Whether `SEEK_DATA` and `SEEK_HOLE` on `filesystem` take a page that is dirty in the page cache
+/// for data. The local filesystems do. FUSE asks its server, which has not seen the page, and an
+/// overlay may be on FUSE, so a file on a filesystem that is not named here is written out first.
+fn page_cache_answers_seeks(filesystem: FsType) -> bool {
+    [
         BTRFS_SUPER_MAGIC,
         EXT4_SUPER_MAGIC,
         TMPFS_MAGIC,
         XFS_SUPER_MAGIC,
     ]
-    .contains(&filesystem))
+    .contains(&filesystem)
 }
 
 /// Seek from data run to data run through the first `len` bytes of `file`, and stop before the
@@ -900,7 +908,7 @@ mod tests {
             position(
                 cached,
                 "data_runs_from_page_cache",
-                "if !page_cache_answers_seeks(file)?"
+                "if !page_cache_answers_seeks(filesystem)"
             ) < position(cached, "data_runs_from_page_cache", "seek_data_runs("),
             "a file on FUSE must be flushed before its first seek"
         );
@@ -935,6 +943,58 @@ mod tests {
             2,
             "a seek for data or a hole outside seek_data_runs needs a flush of its own"
         );
+    }
+
+    /// A GPU restore copies the memory file into its hugepages and waits for that copy. When a
+    /// fleet host wakes, its store was unpacked seconds before. The copy waited until the file had
+    /// reached the disk, and the phones took 17 to 19 s to restore, against 7 to 9 s before (#2829).
+    #[test]
+    fn a_fill_of_guest_memory_does_not_write_the_memory_file_out_first() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+
+        let page = host_page_size();
+        let len = 6 * page;
+        let memfd = memfd_with_pages(c"fcvm-holes-no-flush", 6, &[(1, 0xAB), (4, 0xCD)]);
+        let flushes = || FLUSHES.with(|flushes| flushes.take());
+        flushes();
+
+        let data = vec![(page, 2 * page), (4 * page, 5 * page)];
+        let runs = data_runs_from_page_cache(&memfd, len, Duration::MAX).unwrap();
+        assert_eq!((runs, flushes()), (data, 0));
+
+        let filled = memfd_with_pages(c"fcvm-holes-filled", 6, &[]);
+        let path = format!("/proc/self/fd/{}", memfd.as_raw_fd());
+        crate::storage::hugepage_spares::fill_from(&filled, path.as_ref(), 2, None).unwrap();
+        assert_eq!(flushes(), 0, "the fill wrote the memory file out first");
+        let content = |file: &File| {
+            let mut bytes = vec![0; len as usize];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        };
+        assert!(content(&filled) == content(&memfd));
+
+        // Control: the walk of every other caller does write it out.
+        for_each_data_run(&memfd, len, |_, _| {}).unwrap();
+        assert_eq!(flushes(), 1);
+    }
+
+    /// A fleet host's store is on btrfs. A page that is dirty on FUSE reads as a hole, and an
+    /// overlay can be on FUSE.
+    #[test]
+    fn only_local_filesystems_are_walked_without_writing_the_file_out() {
+        use nix::sys::statfs::{FUSE_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC};
+        for local in [
+            BTRFS_SUPER_MAGIC,
+            EXT4_SUPER_MAGIC,
+            TMPFS_MAGIC,
+            XFS_SUPER_MAGIC,
+        ] {
+            assert!(page_cache_answers_seeks(local), "{local:?}");
+        }
+        for other in [FUSE_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC] {
+            assert!(!page_cache_answers_seeks(other), "{other:?}");
+        }
     }
 
     /// With no time left for seeks, the rest of the file is one run, which the caller reads
