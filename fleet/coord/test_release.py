@@ -1232,7 +1232,11 @@ class PagesProbeTests(unittest.TestCase):
         stale["renders"]["report_at"] = 2000
         stale["fleet"] = {"agents": {"since": 1, "hosts": [{"name": "i-0example0renders", "first_at": 1000, "last_at": 3000}]}}
         self.assertFalse(smoke.settled(stale, ("pages",)))
+        # A report in the hello's own millisecond may be the old connection's (Codex on #2815):
+        # the host reports on a schedule, so the next one decides.
         stale["renders"]["report_at"] = 3000
+        self.assertFalse(smoke.settled(stale, ("pages",)))
+        stale["renders"]["report_at"] = 3001
         self.assertTrue(smoke.settled(stale, ("pages",)))
 
     def test_a_renders_host_that_stopped_reporting_is_not_called_relaunched(self):
