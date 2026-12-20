@@ -153,14 +153,16 @@ pub(crate) fn ensure_base(config: &SnapshotConfig, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The root disk that a VM of the snapshot in `dir` with this `config` gets, with the extra disks
-/// beside it. After `snapshot import --throwaway` it is in `dir`. `config.disk_path` names the disk
-/// of the base then too, and only that says which snapshot the base is.
-pub(crate) fn root_disk(config: &SnapshotConfig, dir: &Path) -> Result<PathBuf> {
+/// The root disk that a VM of the snapshot with this `config` gets, with the extra disks beside it.
+/// After `snapshot import --throwaway` it is in the snapshot's own directory. `config.disk_path`
+/// names the disk of the base then too, and only that says which snapshot the base is.
+pub(crate) fn root_disk(config: &SnapshotConfig) -> Result<PathBuf> {
     if !config.overlay_of.as_ref().is_some_and(|of| of.on_disks) {
         return Ok(config.disk_path.clone());
     }
     let name = config.disk_path.file_name().context("a disk has a name")?;
+    let dir = config.vmstate_path.parent();
+    let dir = dir.context("a snapshot's state has a directory")?;
     Ok(snapshot_disk_dir(dir).join(name))
 }
 
@@ -787,7 +789,7 @@ mod tests {
             ensure_base(&new, tag).unwrap();
             assert_eq!(new.overlay_of.as_ref().unwrap().on_disks, throwaway);
             assert_eq!(new.disk_path, one.disk_path, "it still names its base");
-            let disk = root_disk(&new, &snapshots.join(tag)).unwrap();
+            let disk = root_disk(&new).unwrap();
             assert_eq!(disk != one.disk_path, throwaway);
         }
     }
@@ -832,7 +834,7 @@ mod tests {
             .unwrap();
         let manager = SnapshotManager::new(snapshots.clone());
         let (new, _) = manager.load_snapshot_for_restore("new").await.unwrap();
-        let disk = root_disk(&new, &snapshots.join("new")).unwrap();
+        let disk = root_disk(&new).unwrap();
         assert_eq!(disk, snapshots.join("new/disk/disk.raw"));
         let found = crate::commands::snapshot_prefault::list_for(&new, false);
         assert_eq!(found, Some(list));
@@ -878,7 +880,7 @@ mod tests {
                 .unwrap();
             let manager = SnapshotManager::new(snapshots.clone());
             let (new, _) = manager.load_snapshot_for_restore("new").await.unwrap();
-            let disk = root_disk(&new, &snapshots.join("new")).unwrap();
+            let disk = root_disk(&new).unwrap();
             let mut expected = vec![1; 1 << 20];
             expected[PAGE..2 * PAGE].fill(2);
             expected[9 * PAGE..10 * PAGE].fill(0);
