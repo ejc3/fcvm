@@ -463,6 +463,34 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.decide(gate, v4=self.family("v4", failed=2), v6=self.family("v6")), 0)
         self.assertEqual([p["action"] for p in gate.payloads], ["status", "rollback"])
 
+    def test_a_smoke_that_also_probed_starts_still_decides(self):
+        # #2768 put Starts in the staging smoke's modes (2026-12-19 12:43); the gate then read every
+        # summary as missing, since its modes were no longer exactly the image modes, and the next
+        # release got "no verdict" whatever the probes found.
+        def with_starts(name, failed=0):
+            value = self.summary(name, failed)
+            value["attribution"].append(self.attribution(mode="starts"))
+            value["probes"] += 1
+            value["modes"] = value["modes"] + ["starts"]
+            return json.dumps(value)
+        gate = Lambda(self.status(), {"status": "verified", "pointer": {}, "hosts": {}})
+        self.assertEqual(self.decide(gate, v4=with_starts("v4"), v6=with_starts("v6")), 0)
+        self.assertEqual([p["action"] for p in gate.payloads], ["status", "verify"])
+        gate = Lambda(self.status(), {"status": "rolled_back", "pointer": {}, "hosts": {}})
+        self.assertEqual(self.decide(gate, v4=with_starts("v4", failed=2), v6=with_starts("v6")), 0)
+        self.assertEqual([p["action"] for p in gate.payloads], ["status", "rollback"])
+
+    def test_a_summary_must_cover_every_image_mode_and_name_only_known_ones(self):
+        base = self.summary("v4")
+        for modes in (["wall", "phones", "windows", "minecraft"],                      # potato missing
+                      base["modes"] + ["pages"],                                       # off the release
+                      base["modes"] + ["starts", "starts"],                            # repeated
+                      base["modes"] + ["kitesurf"]):
+            with self.subTest(modes=modes):
+                self.assertIsNone(release_gate.family_summary(json.dumps(dict(base, modes=modes)), "v4"))
+        self.assertIsNotNone(release_gate.family_summary(json.dumps(dict(base, modes=base["modes"] + ["starts"])), "v4"))
+        self.assertIsNotNone(release_gate.family_summary(json.dumps(base), "v4"))
+
     def test_a_family_summary_is_read_from_the_smoke_lines(self):
         lines = [json.dumps({"mode": "wall", "tile": "fcvm:1", "ok": True}), json.dumps(dict(self.SUMMARY, failed=2)),
                  json.dumps({"status": "failed", "step": "viewer path"})]

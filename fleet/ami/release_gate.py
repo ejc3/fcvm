@@ -44,6 +44,9 @@ import time
 
 FUNCTION = "fcvm-fleet-ami-release-gate"
 MODES = ["wall", "phones", "windows", "minecraft", "potato"]
+# Modes the staging smoke also probes that a release host serves: Starts runs on the GPU host
+# (#2768). Pages runs on the renders host, outside the release's placement, so it is not one.
+ALSO_PROBED = ["starts"]
 NOT_CURRENT = "a live host or tile runs an image other than the release's"
 NOT_SETTLED = "a live host is still coming up"
 
@@ -165,7 +168,8 @@ def family_summary(raw, family):
     if (isinstance(value, dict) and value.get("family") == family
             and type(value.get("probes")) is int and value["probes"] > 0
             and type(value.get("failed")) is int and 0 <= value["failed"] <= value["probes"]
-            and value.get("modes") == MODES):
+            and isinstance(value.get("modes"), list) and len(set(value["modes"])) == len(value["modes"])
+            and set(MODES) <= set(value["modes"]) <= set(MODES) | set(ALSO_PROBED)):
         return value
     return None
 
@@ -190,7 +194,7 @@ def unattributed(summary, placement):
         if not set(named[0]) <= hosts or not set(named[1]) <= tiles:
             return "has a probe served by a host or tile instance not on the release's images"
         mode, verdict, ok = entry.get("mode"), entry.get("verdict"), entry.get("ok")
-        if mode not in (*MODES, "aggregate", "starts"):
+        if mode not in (*MODES, "aggregate", *ALSO_PROBED):
             return "has a probe for an unknown mode"
         if verdict not in ("pass", "image_failure", "inconclusive") or ok is not (verdict == "pass"):
             return "has a probe without a valid verdict"
