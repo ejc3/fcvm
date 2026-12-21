@@ -403,8 +403,9 @@ class PipelineTests(unittest.TestCase):
         sealed = ["seal", "stop", "create-image"]
         self.assertEqual(by_slot, {
             pipeline.FACTORY: ["await-ready", "source", "tls", "cleanup", "manifest"],
-            "host-build": build + ["build", "archive", "export-renderer", "stage-renderer", "bake", "archive",
-                                   "export-store", "stage-store"] + sealed,
+            # The GPU host boots once before its build phase: the reboot after prep.
+            "host-build": ["launch", "install", "security-update", "prep", "archive", "reboot", "build", "archive",
+                           "export-renderer", "stage-renderer", "bake", "archive", "export-store", "stage-store"] + sealed,
             "tile-build": build + ["wait-renderer", "tile-tls", "image", "archive", "tile-ready", "renderer", "trace",
                                    "archive", "bake", "archive"] + sealed,
             "host-verify": ["launch", "install", "verify", "reboot", "verify", "stop-start", "verify"],
