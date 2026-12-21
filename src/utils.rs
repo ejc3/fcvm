@@ -115,6 +115,47 @@ impl DirEventSource for Option<DirWatch> {
     }
 }
 
+/// Set by a parent on an `fcvm` child, to the parent's pid, to tie the child to the parent's
+/// life. The child arms `PR_SET_PDEATHSIG` itself ([`exit_with_parent_from_env`]), so the
+/// parent needs no `pre_exec` hook, and without one std spawns with `posix_spawn` (vfork)
+/// instead of fork. A fork copies the parent's page tables while it holds the parent's
+/// `mmap_lock`, so forks of one process run one at a time: the Starts demo could fork about
+/// 400 clones a second however many threads called it.
+pub const EXIT_WITH_PARENT_ENV: &str = "FCVM_EXIT_WITH_PARENT";
+
+/// Arm `PR_SET_PDEATHSIG` (SIGTERM) when the parent asked for it through
+/// [`EXIT_WITH_PARENT_ENV`], and exit if that parent is already gone. Removes the variable, so
+/// this process's own children do not inherit it. Call it from `main` while the process has
+/// one thread. The signal comes when the parent THREAD that spawned this process exits.
+pub fn exit_with_parent_from_env() {
+    let Some(value) = std::env::var_os(EXIT_WITH_PARENT_ENV) else {
+        return;
+    };
+    std::env::remove_var(EXIT_WITH_PARENT_ENV);
+    if let Err(e) = arm_exit_with_parent(&value) {
+        eprintln!("[fcvm] {e}");
+        std::process::exit(1);
+    }
+}
+
+fn arm_exit_with_parent(value: &std::ffi::OsStr) -> anyhow::Result<()> {
+    let parent: libc::pid_t = value
+        .to_str()
+        .and_then(|v| v.parse().ok())
+        .with_context(|| format!("{EXIT_WITH_PARENT_ENV}={value:?} is not a pid"))?;
+    // SAFETY: plain syscalls on the calling thread.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) } != 0 {
+        anyhow::bail!("PR_SET_PDEATHSIG: {}", std::io::Error::last_os_error());
+    }
+    // SAFETY: getppid cannot fail.
+    let actual = unsafe { libc::getppid() };
+    anyhow::ensure!(
+        actual == parent,
+        "parent {parent} exited before this process armed PR_SET_PDEATHSIG (parent is now {actual})"
+    );
+    Ok(())
+}
+
 /// Open the lock file `path`, which many starts share (a snapshot's locks and reflink
 /// slots), for writing: an existing one without O_CREAT, and create it only when it is
 /// missing. An open with O_CREAT takes the directory's inode lock for writing even when the
@@ -1882,6 +1923,31 @@ pub fn install_namespace_pre_exec(
     Ok(())
 }
 
+/// Run `work`, which may wait for the disk, on tokio's blocking pool, and wait for it.
+///
+/// `snapshot run` has one runtime thread, which also carries its VM's network, so work that waits
+/// there stops that network. A caller that is dropped leaves nothing behind, as when it did
+/// the work in place: work that has not begun never runs, and work that has is waited for.
+pub(crate) async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    /// Takes work that has not begun, and waits for work that has: it holds the lock.
+    struct Settle<F>(std::sync::Arc<std::sync::Mutex<Option<F>>>);
+    impl<F> Drop for Settle<F> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+    let work = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+    let _settled = Settle(work.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        let mut work = work.lock().unwrap_or_else(|e| e.into_inner());
+        work.take().map(|work| work())
+    })
+    .await?;
+    Ok(done.expect("only a dropped caller takes the work back"))
+}
+
 /// Writes `line` and its newline to `out` with one `write_all`.
 ///
 /// A caller that sends stdout and stderr to the same file (`> log 2>&1`) reads
@@ -1892,11 +1958,36 @@ pub fn install_namespace_pre_exec(
 /// a harness reads from the start of a line ended up after a container stderr
 /// line that was still waiting for its newline, and the harness never saw it.
 pub fn write_whole_line(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
+    out.write_all(&whole_line(line))?;
+    out.flush()
+}
+
+/// `line` and its newline.
+pub(crate) fn whole_line(line: &str) -> Vec<u8> {
     let mut whole = Vec::with_capacity(line.len() + 1);
     whole.extend_from_slice(line.as_bytes());
     whole.push(b'\n');
-    out.write_all(&whole)?;
-    out.flush()
+    whole
+}
+
+/// A file at `path` that keeps its next writer waiting, as a busy disk can: a named pipe. The
+/// writer goes on after a message on the sender, or after ten seconds without one. The thread
+/// returns whether the message came, and what was written.
+#[cfg(test)]
+pub(crate) fn file_that_waits(
+    path: &Path,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    thread::JoinHandle<(bool, Vec<u8>)>,
+) {
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let path = path.to_path_buf();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let told = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        (told, std::fs::read(path).unwrap())
+    });
+    (go_on, reader)
 }
 
 /// Ctrl+C as a terminal sends it, SIGINT to this test process's whole process group, for
@@ -2259,7 +2350,12 @@ mod tests {
         }
         let snapshot = include_str!("commands/snapshot.rs");
         let snapshot = snapshot.split("#[cfg(test)]").next().unwrap();
-        for record in ["serve_ready_record(", "restored_record("] {
+        // The restored record is queued as one line: its VM is running, and the thread that
+        // prints it carries the VM's network (`stdio`).
+        for (record, printed_by) in [
+            ("serve_ready_record(", "write_whole_line("),
+            ("restored_record(", "stdio::print("),
+        ] {
             let calls: Vec<usize> = snapshot
                 .match_indices(record)
                 .map(|(i, _)| i)
@@ -2273,7 +2369,7 @@ mod tests {
                 }
                 let before = &snapshot[start..i];
                 assert!(
-                    before.contains("write_whole_line("),
+                    before.contains(printed_by),
                     "{record} is printed some other way"
                 );
                 // A record a caller waits for: a failed write is reported, not dropped.
@@ -2283,6 +2379,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A caller of `off_thread` that is dropped is not outlived by its work: work that runs is
+    /// waited for, and work that has not begun never does. An aborted listener's write
+    /// would otherwise land in a directory that teardown is removing.
+    #[test]
+    fn dropped_work_is_waited_for_or_never_begins() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let (finished, never_begun) = (
+            &*Box::leak(Box::new(AtomicBool::new(false))),
+            &*Box::leak(Box::new(AtomicBool::new(true))),
+        );
+        runtime.block_on(async {
+            let running = tokio::spawn(super::off_thread(move || {
+                begun.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                finished.store(true, SeqCst);
+            }));
+            // The pool's one thread is taken, so this one stays queued.
+            let queued = tokio::spawn(super::off_thread(|| never_begun.store(false, SeqCst)));
+            tokio::task::yield_now().await;
+            has_begun.recv().unwrap();
+            queued.abort();
+            assert!(queued.await.unwrap_err().is_cancelled());
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+            assert!(
+                finished.load(SeqCst),
+                "the caller is gone and its work still runs"
+            );
+        });
+        drop(runtime);
+        assert!(
+            never_begun.load(SeqCst),
+            "work ran after its caller was gone"
+        );
     }
 
     #[test]
@@ -2975,6 +3112,26 @@ mod tests {
             .await
             .expect("queued inotify event was lost")
             .expect("consume queued inotify event");
+    }
+
+    /// The child side of [`EXIT_WITH_PARENT_ENV`]: the parent's own pid arms SIGTERM on its
+    /// death; any other pid, or a value that is not a pid, is refused.
+    #[test]
+    fn exit_with_parent_arms_pdeathsig_only_for_the_actual_parent() {
+        // SAFETY: getppid cannot fail.
+        let parent = unsafe { libc::getppid() }.to_string();
+        arm_exit_with_parent(std::ffi::OsStr::new(&parent)).expect("the actual parent");
+        let mut sig: libc::c_int = 0;
+        // SAFETY: PR_GET_PDEATHSIG writes one int through the pointer.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut sig as *mut libc::c_int) },
+            0
+        );
+        assert_eq!(sig, libc::SIGTERM);
+        // SAFETY: getppid cannot fail.
+        let other = (unsafe { libc::getppid() } + 1).to_string();
+        assert!(arm_exit_with_parent(std::ffi::OsStr::new(&other)).is_err());
+        assert!(arm_exit_with_parent(std::ffi::OsStr::new("not-a-pid")).is_err());
     }
 
     #[test]

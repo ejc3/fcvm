@@ -34,6 +34,68 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
+/// Starts mode's admission slots on a host, over all its stores: at 32 in one store a start
+/// held its slot for 0.73 s on staging and the host verified 41 starts a second.
+pub const STARTS_MAX_INFLIGHT: usize = 128;
+
+/// The stores Starts mode spreads its clones over, each with its own namespace pool. Measured
+/// on a 96-core arm64 host with 32 slots a store: one store without a pool 41.5 verified
+/// starts a second, one with a pool 97.5, four with a pool each 147.9.
+pub const STARTS_STORES: usize = 4;
+
+/// Slots of each store's namespace pool: a store's admission slots plus as many again for the
+/// VMs being torn down (`hand_to_reaping`), and room for the pool's own resets.
+pub const STARTS_POOL_SLOTS: usize = 80;
+const _: () = assert!(STARTS_POOL_SLOTS >= 2 * STARTS_MAX_INFLIGHT / STARTS_STORES);
+
+/// The `fcvm fleet starts-demo` command the agent runs (`--listen` and the TLS arguments are
+/// added by the caller).
+fn starts_argv(
+    fcvm: &std::path::Path,
+    image: &str,
+    rate: u32,
+    memory_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<String>> {
+    // `--stores` is one comma-separated value: a comma in the path would split it into more
+    // stores, outside the data directory, each with its own admission slots.
+    anyhow::ensure!(
+        !data_dir.to_string_lossy().contains(','),
+        "Starts mode cannot use a data directory whose path has a comma: {}",
+        data_dir.display()
+    );
+    let stores: Vec<String> = (0..STARTS_STORES)
+        .map(|i| {
+            data_dir
+                .join("starts")
+                .join(format!("store-{i}"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let mut argv = vec![
+        fcvm.to_string_lossy().into_owned(),
+        "fleet".into(),
+        "starts-demo".into(),
+        "--idle-pause".into(),
+        "--image".into(),
+        image.to_string(),
+        "--rate".into(),
+        rate.to_string(),
+        "--stores".into(),
+        stores.join(","),
+        "--max-inflight-per-store".into(),
+        (STARTS_MAX_INFLIGHT / STARTS_STORES).to_string(),
+        "--netpool-slots".into(),
+        STARTS_POOL_SLOTS.to_string(),
+    ];
+    if !memory_dir.as_os_str().is_empty() {
+        argv.push("--remember-memory-dir".into());
+        argv.push(memory_dir.to_string_lossy().into_owned());
+    }
+    Ok(argv)
+}
+
 pub struct Agent {
     pub host: String,
     pub gpus: Vec<Gpu>,
@@ -787,22 +849,13 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     }
     let starts = if !args.renders {
         if let Some(image) = args.starts_image.as_ref() {
-            let mut argv = vec![
-                fcvm.to_string_lossy().into_owned(),
-                "fleet".into(),
-                "starts-demo".into(),
-                "--idle-pause".into(),
-                "--image".into(),
-                image.clone(),
-                "--rate".into(),
-                args.starts_rate.to_string(),
-                "--max-inflight-per-store".into(),
-                "32".into(),
-            ];
-            if !args.starts_memory_dir.as_os_str().is_empty() {
-                argv.push("--remember-memory-dir".into());
-                argv.push(args.starts_memory_dir.to_string_lossy().into_owned());
-            }
+            let argv = starts_argv(
+                &fcvm,
+                image,
+                args.starts_rate,
+                &args.starts_memory_dir,
+                &crate::paths::data_dir(),
+            )?;
             let v4_port = if tls_on {
                 args.tls_publish_base
                     .and_then(|b| ports::port(b, ports::Mode::Starts, 0).ok())
@@ -1562,6 +1615,42 @@ fn renders_conflict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn starts_runs_four_pooled_stores_sharing_128_slots() {
+        use crate::fleet::agent::starts_argv;
+        let argv = starts_argv(
+            std::path::Path::new("/usr/local/bin/fcvm"),
+            "localhost/fcvm-starts:fleet",
+            200,
+            std::path::Path::new("/dev/shm/fcvm-starts"),
+            std::path::Path::new("/data"),
+        )
+        .unwrap();
+        let value = |flag: &str| {
+            let i = argv
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("{flag} missing"));
+            argv[i + 1].clone()
+        };
+        assert_eq!(
+            value("--stores"),
+            "/data/starts/store-0,/data/starts/store-1,/data/starts/store-2,/data/starts/store-3"
+        );
+        assert_eq!(value("--max-inflight-per-store"), "32");
+        assert_eq!(value("--netpool-slots"), "80");
+        assert_eq!(value("--rate"), "200");
+        assert_eq!(value("--remember-memory-dir"), "/dev/shm/fcvm-starts");
+        let comma = starts_argv(
+            std::path::Path::new("/usr/local/bin/fcvm"),
+            "localhost/fcvm-starts:fleet",
+            200,
+            std::path::Path::new(""),
+            std::path::Path::new("/mnt/data,fast"),
+        );
+        assert!(comma.is_err(), "a comma would split --stores: {comma:?}");
+    }
+
     use super::renders_conflict;
 
     #[test]
