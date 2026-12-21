@@ -16,10 +16,11 @@
 //! `CAP_NET_ADMIN` in the namespace could change. Not read, with the reason:
 //!
 //! - Proxy neighbour entries, legacy xtables rules (iptables-legacy keeps its tables
-//!   outside nftables), traffic-control filters and classes, and a root queueing
-//!   discipline that was replaced: each takes a netlink or setsockopt request from inside
-//!   the namespace, which a guest's frames cannot make. An extra discipline (ingress,
-//!   clsact) is listed.
+//!   outside nftables), traffic-control filters and classes, a root queueing discipline
+//!   that was replaced, and addresses and routes of families other than IPv4 and IPv6
+//!   (multicast routing caches, MPLS routes): each takes a netlink or setsockopt request
+//!   from inside the namespace, which a guest's frames cannot make. An extra discipline
+//!   (ingress, clsact) is listed.
 //! - A link's attributes beyond its flags, MTU, MAC and bridge: its transmit queue
 //!   length, its offload features, a TAP's virtio-net header size. A VMM sets the header
 //!   size and the offloads on the TAP it attaches to, every time it attaches
@@ -62,6 +63,8 @@ const IFLA_MTU: u16 = 4;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
+const IFLA_EXT_MASK: u16 = 29;
+const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
@@ -160,9 +163,14 @@ pub fn fingerprint(tap: &str) -> Result<String> {
 
     // Links, and the index-to-name map every other table is printed through.
     let mut names = BTreeMap::new();
-    let links = rtnl
-        .dump(RTM_GETLINK, &[0u8; 16])
-        .context("listing links")?;
+    // Without the counters: the kernel sums every link's counters, and IPv6's, over every
+    // CPU while it holds `rtnl_mutex` (a link listing takes it on Linux 7.0 and 7.3), and
+    // nothing here reads them.
+    let mut request = [0u8; 16].to_vec();
+    request.extend_from_slice(&8u16.to_ne_bytes());
+    request.extend_from_slice(&IFLA_EXT_MASK.to_ne_bytes());
+    request.extend_from_slice(&RTEXT_FILTER_SKIP_STATS.to_ne_bytes());
+    let links = rtnl.dump(RTM_GETLINK, &request).context("listing links")?;
     for link in &links {
         let index = u32_at(&link.payload, 4);
         let name = attr(link, 16, IFLA_IFNAME).map(cstr).unwrap_or_default();
@@ -200,10 +208,20 @@ pub fn fingerprint(tap: &str) -> Result<String> {
         ));
     }
 
-    for entry in rtnl
-        .dump(RTM_GETADDR, &[0u8; 8])
-        .context("listing addresses")?
-    {
+    // Addresses and routes are listed one family at a time. A request for AF_UNSPEC is
+    // `rtnl_dump_all`, which holds `rtnl_mutex` while it runs every family's listing; the
+    // IPv4 and IPv6 listings asked for by name run without it (Linux 7.0 and 7.3), and a
+    // pool resetting thousands of namespaces queues on that one mutex.
+    let mut addresses = Vec::new();
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        let mut header = [0u8; 8];
+        header[0] = family as u8;
+        addresses.extend(
+            rtnl.dump(RTM_GETADDR, &header)
+                .with_context(|| format!("listing addresses of family {family}"))?,
+        );
+    }
+    for entry in addresses {
         let (family, prefix, scope) = (entry.payload[0], entry.payload[1], entry.payload[3]);
         let Some(local) = attr(&entry, 8, IFA_LOCAL).or_else(|| attr(&entry, 8, IFA_ADDRESS))
         else {
@@ -219,10 +237,16 @@ pub fn fingerprint(tap: &str) -> Result<String> {
         ));
     }
 
-    for route in rtnl
-        .dump(RTM_GETROUTE, &[0u8; 12])
-        .context("listing routes")?
-    {
+    let mut routes = Vec::new();
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        let mut header = [0u8; 12];
+        header[0] = family as u8;
+        routes.extend(
+            rtnl.dump(RTM_GETROUTE, &header)
+                .with_context(|| format!("listing routes of family {family}"))?,
+        );
+    }
+    for route in routes {
         let p = &route.payload;
         let (family, dst_len, protocol, scope, kind) = (p[0], p[1], p[5], p[6], p[7]);
         if u32_at(p, 8) & RTM_F_CLONED != 0 {

@@ -444,9 +444,10 @@ fn build_tun(
 /// - every adopted channel is dropped: the lessee is gone;
 /// - every TCP socket is destroyed ([`super::sock_destroy`]), so nothing retransmits to the
 ///   next guest;
-/// - every resolved neighbour entry is deleted, so no MAC a guest answered with survives,
-///   and every address the bridge learned on a port, which the kernel would otherwise
-///   drop up to a second after the port lost its carrier;
+/// - every resolved neighbour entry is deleted, so no MAC a guest answered with survives;
+/// - the bridge the namespace was built with (`bridge`) forgets every address it learned on
+///   a port, which the kernel would otherwise drop up to a second after the port lost its
+///   carrier;
 /// - every IPv4 address but loopback's is removed and added again, which makes its routes
 ///   anew: a path MTU from a guest's ICMP "fragmentation needed", or a redirect, is kept on
 ///   the route. Any other route through that link goes with its last address. IPv6 has no
@@ -458,6 +459,7 @@ fn build_tun(
 /// user namespace, and they are not sent to a guest.
 pub fn reset(
     lessees: &mut Vec<UnixStream>,
+    bridge: Option<&str>,
     tun_route: Option<&(std::net::Ipv4Addr, String)>,
 ) -> Result<()> {
     use super::rtnl::{Rtnl, RTM_GETNEIGH};
@@ -492,38 +494,19 @@ pub fn reset(
             }
         }
     }
-    const NDA_MASTER: u16 = 9;
-    const NTF_SELF: u8 = 0x02;
-    const NUD_PERMANENT: u16 = 0x80;
-    let mut header = [0u8; 12];
-    header[0] = libc::AF_BRIDGE as u8;
-    let learned = rtnl
-        .dump(RTM_GETNEIGH, &header)
-        .context("listing the bridge's learned addresses")?;
-    // The bridges that have learned an address: an entry of a bridge's table names its
-    // bridge, and one that is not a port's own or added to stay was learned. Each such
-    // bridge is told once to forget what it learned, which is a link change; deleting the
-    // entries one by one is refused in a user namespace on Linux 6.14
-    // (`Rtnl::flush_learned_addresses`).
-    let mut bridges = std::collections::BTreeSet::new();
-    for entry in learned {
-        let p = &entry.payload;
-        if p.len() < 12
-            || p[10] & NTF_SELF != 0
-            || u16::from_ne_bytes([p[8], p[9]]) & (NUD_PERMANENT | NUD_NOARP) != 0
-        {
-            continue;
-        }
-        if let Some((_, master)) = entry.attrs(12).into_iter().find(|(k, _)| *k == NDA_MASTER) {
-            if let Ok(index) = <[u8; 4]>::try_from(master) {
-                bridges.insert(u32::from_ne_bytes(index));
-            }
-        }
-    }
-    for bridge in bridges {
-        rtnl.flush_learned_addresses(bridge)
-            .context("having a bridge forget its learned addresses")?;
-    }
+    // Every address the bridge learned on a port goes in one request, which is a link change
+    // of the bridge; deleting the entries one by one is refused in a user namespace on Linux
+    // 6.14 (`Rtnl::flush_learned_addresses`). It is sent every time, without listing the
+    // bridge's table first: listing it (an AF_BRIDGE neighbour dump) takes `rtnl_mutex` for
+    // the whole walk on Linux 7.0 and 7.3, and after a lease the bridge has nearly always
+    // learned the guest, so the request was being sent anyway. A bridge this agent did not
+    // build is not flushed, and an address learned on one shows in the fingerprint's listing
+    // of every bridge's table, which gets the namespace destroyed.
+    let bridge = bridge.context("a reset before the namespace was built")?;
+    let bridge_index =
+        super::rtnl::link_index(bridge).with_context(|| format!("finding {bridge}"))?;
+    rtnl.flush_learned_addresses(bridge_index)
+        .with_context(|| format!("having bridge {bridge} forget its learned addresses"))?;
     rtnl.renew_addresses()
         .context("renewing the namespace's addresses")?;
     // Removing a device's last IPv4 address removes every IPv4 route through it, so a TUN
@@ -626,6 +609,8 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
     let mut tun: Option<OwnedFd> = None;
     // With a TUN: the guest's IPv4 address and the bridge its host route goes through.
     let mut tun_route: Option<(std::net::Ipv4Addr, String)> = None;
+    // The bridge the namespace was built with, which a reset flushes.
+    let mut bridge: Option<String> = None;
     loop {
         let mut fds: Vec<libc::pollfd> = std::iter::once(owner)
             .chain(lessees.iter())
@@ -687,7 +672,8 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                     .map(|(shape, made)| {
                         queue = made.queue;
                         tun = made.tun;
-                        tun_route = shape.tun.map(|tun| (tun.guest_v4, shape.bridge));
+                        tun_route = shape.tun.map(|tun| (tun.guest_v4, shape.bridge.clone()));
+                        bridge = Some(shape.bridge);
                     });
                 answer(owner, built.map(|()| Vec::new())).context("answering a build")?;
             }
@@ -736,7 +722,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
             RESET => {
                 answer(
                     owner,
-                    reset(&mut lessees, tun_route.as_ref()).map(|()| Vec::new()),
+                    reset(&mut lessees, bridge.as_deref(), tun_route.as_ref()).map(|()| Vec::new()),
                 )
                 .context("answering a reset")?;
             }

@@ -858,6 +858,59 @@ async fn a_namespace_with_a_foreign_route_is_destroyed() {
     pool.stop().await;
 }
 
+/// The fingerprint reads addresses and routes of both families: an address or a route a
+/// tenant's namespace did not have when it was built gets it destroyed, whichever family it
+/// is in. The fingerprint lists each family on its own (a listing of every family at once
+/// holds `rtnl_mutex`), so a family it stopped asking for would go unseen.
+#[tokio::test(flavor = "current_thread")]
+async fn a_namespace_with_a_foreign_address_or_route_of_either_family_is_destroyed() {
+    for change in [
+        &["-4", "address", "add", "192.0.2.5/32", "dev", "lo"][..],
+        &[
+            "-6",
+            "address",
+            "add",
+            "2001:db8::5/128",
+            "dev",
+            "lo",
+            "nodad",
+        ][..],
+        &["-6", "route", "add", "2001:db8:1::/64", "dev", "lo"][..],
+    ] {
+        let pool = Pool::start(1).await;
+        let lease = pool.claim().await.expect("a free namespace");
+        let holder = lease.grant.holder_pid;
+        let changed = std::process::Command::new("nsenter")
+            .args([
+                "--preserve-credentials",
+                "-U",
+                "-n",
+                "-t",
+                &holder.to_string(),
+                "--",
+                "ip",
+            ])
+            .args(change)
+            .status()
+            .expect("running ip in the namespace");
+        assert!(changed.success(), "ip {change:?}");
+        drop(lease);
+
+        // Back in the pool either way: reset and lent again, or destroyed and built anew.
+        let stats = pool
+            .wait_for("the namespace back", |s| {
+                s.ready == 1 && (s.resets == 1 || s.builds == 2)
+            })
+            .await;
+        assert_eq!(
+            (stats.destroys, stats.resets),
+            (1, 0),
+            "a namespace left with `ip {change:?}` was reset to be lent again"
+        );
+        pool.stop().await;
+    }
+}
+
 /// Invariant 4: the next tenant sees nothing of the last. The first tenant answers ARP
 /// with a MAC of its own choosing, takes a TCP connection from the namespace and leaves its
 /// data unacknowledged, reports a path MTU of 576, and starts a UDP flow through pasta to a
