@@ -1459,6 +1459,7 @@ command runs, and every child (Firecracker, holder, pasta) and every in-process 
 | | |
 |---|---|
 | where | for root, `fcvm.slice/fcvm-<pid>-<starttime>.scope` at the cgroup2 root, written to cgroupfs directly (`FCVM_CGROUP_PARENT` names another parent, `none` disables it); unprivileged with `FCVM_CGROUP_PARENT` unset, `fcvm.slice` inside the cgroup delegated to the caller |
+| joining one instead | `FCVM_CGROUP_JOIN` names an existing cgroup that fcvm moves into, making and removing nothing. The Starts demo spreads its clones over 16 lasting ones (`cgroup::shared_groups`): the kernel has one page LRU and lock per memory cgroup and NUMA node, and with every clone in one cgroup that lock bounded the starts (192 cores, 128 in flight: 842 verified starts/s in one cgroup, 1,203 in 16) |
 | why not systemd | `systemd-run --scope` cannot place a running process; `StartTransientUnit` needs a bus client and a running systemd, which containers and nested guests do not all have. A caller that wants a systemd unit starts fcvm in one (`systemd-run --scope ... env FCVM_CGROUP_PARENT=none fcvm ...`) |
 | oomd | outside the user slice, so a rule that kills a session scope does not kill the VM; a slice oomd watches is one `FCVM_CGROUP_PARENT` away |
 | confined callers | a cgroup namespace still confines (the root is the namespace's); a root caller in a sandbox slice leaves it unless `FCVM_CGROUP_PARENT` names that slice |

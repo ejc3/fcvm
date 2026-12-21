@@ -576,6 +576,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `FCVM_FORCE_UFFD` | unset | Set, `snapshot run --snapshot` restores through a memory server of its own |
 | `FCVM_SWEEP_EVERY_MS` | unset | How often a start sweeps for what killed fcvm processes left |
 | `FCVM_CGROUP_PARENT` | `fcvm.slice` | Parent of the cgroup each VM and memory server runs in; `none` keeps fcvm where it started |
+| `FCVM_CGROUP_JOIN` | unset | Existing cgroup, below the cgroup2 root, that a VM's fcvm joins instead of making one; not used with `--no-swap` |
 | `FCVM_IPV6_PREFIX` | unset | `--ipv6-prefix`: routed mode's prefix |
 | `FCVM_HOST_IPV6` | unset | `--host-ipv6` of `snapshot run`: the host identity address a clone takes |
 | `FCVM_ROOTLESS_STACK` | `pasta` | `--rootless-stack`: `pasta` or `tun` |
