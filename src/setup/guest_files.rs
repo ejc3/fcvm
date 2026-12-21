@@ -141,13 +141,32 @@ impl ReadFile {
 
     /// Give the copy its name, unless the store has a whole file there. A disk that an import left
     /// unfinished is replaced. For an image disk the caller holds the lock of the image.
-    pub(crate) fn put(self) -> Result<PathBuf> {
-        self.put_by(copy_beside)
+    /// `check` runs on the bytes first: on the copy before it is given its name, or on the file
+    /// the store already has. A refusal publishes nothing, and the copy is
+    /// removed with its temporary name, so a refused file is not kept in the store.
+    pub(crate) fn put_checked<T>(
+        self,
+        mut check: impl FnMut(&Path) -> Result<T>,
+    ) -> Result<(PathBuf, T)> {
+        let mut checked = None;
+        let stored = self.put_with(copy_beside, |path| {
+            checked = Some(check(path)?);
+            Ok(())
+        })?;
+        Ok((stored, checked.expect("the check ran on the stored file")))
     }
 
     fn put_by(
         self,
         copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+    ) -> Result<PathBuf> {
+        self.put_with(copy_beside, |_| Ok(()))
+    }
+
+    fn put_with(
+        self,
+        copy_beside: impl Fn(&std::fs::File, &Path, &Path) -> Result<(super::StoreTemp, std::fs::File)>,
+        mut check: impl FnMut(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
         let Self {
             given,
@@ -156,6 +175,7 @@ impl ReadFile {
             stored,
         } = self;
         if arrival::is_whole(&stored)? {
+            check(&stored)?;
             return Ok(stored);
         }
         arrival::discard_incomplete(&stored)?;
@@ -173,6 +193,7 @@ impl ReadFile {
                 (temp, copy)
             }
         };
+        check(temp.path())?;
         // A link and not a rename, which would replace a disk that another machine that shares the
         // store, which the lock does not reach, gave the name meanwhile (#2820).
         match std::fs::hard_link(temp.path(), &stored) {
@@ -182,6 +203,7 @@ impl ReadFile {
                     && arrival::is_whole(&stored)? =>
             {
                 info!(stored = %stored.display(), "the store has the file now; it is kept");
+                check(&stored)?;
                 return Ok(stored);
             }
             Err(error) => {

@@ -214,7 +214,16 @@ impl Target {
     fn mark_unrecordable(&self, why: &str) {
         let path = self.with_suffix(".unrecordable");
         remove_if_present(&self.provisional());
-        match std::fs::write(&path, format!("{why}\n")) {
+        let mut temporary = path.clone().into_os_string();
+        temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let temporary = PathBuf::from(temporary);
+        let written =
+            crate::storage::handover::write_private(&temporary, format!("{why}\n").as_bytes())
+                .and_then(|_| std::fs::rename(&temporary, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        match written {
             Ok(()) => tracing::info!(
                 sidecar = %self.sidecar.display(),
                 why,
@@ -331,7 +340,8 @@ fn publish_runs(target: &Target, runs: Vec<(u64, u64)>, provisional: bool) -> Re
     let mut temporary = destination.clone().into_os_string();
     temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let temporary = PathBuf::from(temporary);
-    std::fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
+    crate::storage::handover::write_private(&temporary, text.as_bytes())
+        .with_context(|| format!("writing {}", temporary.display()))?;
     std::fs::rename(&temporary, &destination).with_context(|| {
         let _ = std::fs::remove_file(&temporary);
         format!("installing {}", destination.display())
@@ -411,7 +421,7 @@ pub fn inherit(parent_text: &str, parent_len: u64, child: &Target) -> Result<usi
     let mut temporary = provisional.clone().into_os_string();
     temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let temporary = PathBuf::from(temporary);
-    std::fs::write(&temporary, parent_text)
+    crate::storage::handover::write_private(&temporary, parent_text.as_bytes())
         .with_context(|| format!("writing {}", temporary.display()))?;
     std::fs::rename(&temporary, &provisional).with_context(|| {
         let _ = std::fs::remove_file(&temporary);

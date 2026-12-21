@@ -182,9 +182,12 @@ out of a published image is unchanged: the build phase's `host-check.py boot` an
 validation boots. The build phase starts with
 `host-check.py boot` as before, and validation boots the image three times. One
 `{"rendersBoot": {"reuse", "security_reboot", "prep_reboot", "reasons"}}` row says which path the
-build took, its reasons from `RENDERS_BOOT_REASONS` (`pipeline.py`). The GPU host keeps both
-reboots: its build phase records what the boot after prep read (`tile/resident.py`), and prep's
-IOMMU and `init=` boot line act there.
+build took, its reasons from `RENDERS_BOOT_REASONS` (`pipeline.py`). The GPU host keeps the
+reboot after prep: its build phase records what that boot read (`tile/resident.py`), and prep's
+host kernel, IOMMU and `init=` boot line act there. It does not reboot after the security update:
+its prep builds nothing against the running kernel, and the reboot after prep boots the upgraded
+root before the build phase. On a g4dn.metal that reboot took 15.6 min (the image build of
+45dfe573b).
 
 Validation: the cold boot, the reboot and the stop/start each run the security proofs every image
 carries, the pool and store units up in order after the guard, the launch path, and

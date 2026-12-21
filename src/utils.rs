@@ -162,15 +162,40 @@ fn arm_exit_with_parent(value: &std::ffi::OsStr) -> anyhow::Result<()> {
 /// file exists (`lookup_open`), and on btrfs the holder of that lock can wait out a
 /// transaction commit, so every clone of a snapshot opening its locks that way took turns on
 /// the snapshot's directory (tests/test_start_dir_reads.rs). Never truncates.
+///
+/// A missing lock that root makes in a directory another user owns (a snapshot's lock in the
+/// snapshots directory of a store its owner owns) is that user's from the moment it has its
+/// name (`crate::storage::handover`): made under a private name, given to the directory's
+/// owner, then renamed into place. Made at its name as root's 0644, the owner could not open
+/// it for writing, and every later `snapshots prune` of the owner failed on it (#2839).
 pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path),
-        opened => opened,
+    use std::io::ErrorKind;
+    for _ in 0..LOCK_OPEN_ATTEMPTS {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            opened => return opened,
+        }
+        let heir = path
+            .parent()
+            .and_then(crate::storage::handover::heir_of_entries_in);
+        let Some(heir) = heir else {
+            return std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path);
+        };
+        match create_lock_file_staged(path, libc::O_NOFOLLOW, 0o644, Some(heir)) {
+            Ok(file) => return Ok(file),
+            // Made by another process between the two opens: open what it made.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
+    Err(std::io::Error::other(format!(
+        "{} was removed under each of {LOCK_OPEN_ATTEMPTS} opens",
+        path.display()
+    )))
 }
 
 /// Tests run a step between the opener's open and its check of what it opened, where another
@@ -270,17 +295,21 @@ fn check_opened_lock_file(
 /// before the opener gives up.
 const LOCK_OPEN_ATTEMPTS: usize = 64;
 
-/// Makes the lock `path`, which does not exist, with mode 0666 from the moment it has its
-/// name. A file created at `path` has the creator's umask mode until an fchmod, and a
+/// Makes the lock `path`, which does not exist, with mode `mode` (and, given `heir`, that
+/// user as its owner) from the moment it has its name. A file created at `path` has the creator's umask mode until an fchmod, and a
 /// second user opening it in between gets EACCES. So the file is made under a private name
 /// in the same directory, given its mode, and renamed to `path` with
 /// `renameat2(RENAME_NOREPLACE)` (EEXIST when another process was first; nothing is
 /// replaced), so the file never has two names. Where that flag is unsupported it is
 /// hard-linked and the private name unlinked after, and where that fails too the file is
-/// created at `path` and given its mode after, as before.
-fn create_lock_file_with_mode(
+/// created at `path` and given its mode (and owner) after, as before. A filesystem that
+/// refuses the owner (a fuse-pipe mapped store refuses chown) leaves the lock root's, with a
+/// warning: the owner's open of it then fails with EACCES, as it did before.
+fn create_lock_file_staged(
     path: &std::path::Path,
     flags: i32,
+    mode: u32,
+    heir: Option<crate::storage::handover::Heir>,
 ) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -309,8 +338,11 @@ fn create_lock_file_with_mode(
         .open(&temp)?;
     // The private name leaves in the same step the lock's name appears, so no opener sees
     // the file with two links (`check_opened_lock_file` refuses one).
+    if let Some(heir) = heir {
+        heir.hand_file_or_warn(&file, path);
+    }
     let placed = file
-        .set_permissions(std::fs::Permissions::from_mode(0o666))
+        .set_permissions(std::fs::Permissions::from_mode(mode))
         .and_then(|()| match rename_noreplace(&temp, path) {
             // The filesystem or kernel has no RENAME_NOREPLACE: link, and unlink after.
             Err(error)
@@ -331,13 +363,19 @@ fn create_lock_file_with_mode(
     match placed {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
-        // The last resort: the name first, the mode after.
-        Err(_) => std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o666)
-            .custom_flags(flags)
-            .open(path),
+        // The last resort: the name first, the mode and the owner after.
+        Err(_) => {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .custom_flags(flags)
+                .open(path)?;
+            if let Some(heir) = heir {
+                heir.hand_file_or_warn(&file, path);
+            }
+            Ok(file)
+        }
     }
 }
 
@@ -365,7 +403,7 @@ fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Re
 }
 
 /// Open or create a lock file that root and the store's owner both open, whichever of them
-/// creates it: mode 0666 set before the file has its name (`create_lock_file_with_mode`), so the umask does not decide it and no opener sees another mode (only
+/// creates it: mode 0666 set before the file has its name (`create_lock_file_staged`), so the umask does not decide it and no opener sees another mode (only
 /// the file's creator, or root, can change it; for anyone else the fchmod fails and changes
 /// nothing).
 ///
@@ -396,7 +434,7 @@ pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<s
         {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                match create_lock_file_with_mode(path, flags) {
+                match create_lock_file_staged(path, flags, 0o666, None) {
                     Ok(file) => file,
                     // Made by another process between the two opens: open what it made.
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
