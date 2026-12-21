@@ -1306,12 +1306,7 @@ fn undo_linked_memory_with(
         return remove();
     };
     let lock_path = crate::commands::common::snapshot_sibling(snapshot, "lock");
-    let lock = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-    {
+    let lock = match crate::utils::open_shared_lock_file(&lock_path) {
         Ok(lock) => lock,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return remove(),
         Err(error) => return Undo::Kept(format!("opening {}: {error}", lock_path.display())),

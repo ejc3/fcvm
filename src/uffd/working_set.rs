@@ -1187,12 +1187,7 @@ impl WorkingSetStore {
         generation_lock_path: &Path,
         workload: &WorkingSetKey,
     ) -> Result<Self> {
-        let generation_file = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(generation_lock_path)
+        let generation_file = crate::utils::open_shared_lock_file(generation_lock_path)
             .with_context(|| {
                 format!(
                     "opening snapshot generation lock {}",
@@ -1316,12 +1311,7 @@ impl WorkingSetStore {
         set: &PageSet,
     ) -> Result<()> {
         let (path, key) = Self::seed_target(mem_file_path, mem_len, generation_config_path)?;
-        let lock_file = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(sidecar_lock_path(&path))
+        let lock_file = crate::utils::open_shared_lock_file(&sidecar_lock_path(&path))
             .with_context(|| format!("opening the working-set lock for {}", path.display()))?;
         let lock = Flock::lock(lock_file, FlockArg::LockExclusive)
             .map_err(|(_, err)| err)
@@ -1609,12 +1599,7 @@ impl WorkingSetStore {
         // the image-identity check through the sidecar rename: checking first and locking
         // later leaves a check/use race in which a replacement generation receives the old
         // generation's bitmap.
-        let generation_file = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.generation_lock_path)
+        let generation_file = crate::utils::open_shared_lock_file(&self.generation_lock_path)
             .with_context(|| {
                 format!(
                     "opening snapshot generation lock {}",
@@ -1625,12 +1610,7 @@ impl WorkingSetStore {
             .map_err(|(_, err)| err)
             .context("locking snapshot generation for working-set publication")?;
 
-        let lock_file = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.lock_path)
+        let lock_file = crate::utils::open_shared_lock_file(&self.lock_path)
             .with_context(|| format!("opening working-set lock {}", self.lock_path.display()))?;
         let lock_arg = if nonblocking_sidecar {
             FlockArg::LockExclusiveNonblock
@@ -1863,6 +1843,9 @@ fn write_set(path: &Path, set: &PageSet, key: &ImageKey, mem_len: u64) -> Result
     let encoded = set.encode(key, mem_len);
     let write = || -> Result<()> {
         let mut f = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        if let Some(dir) = tmp.parent() {
+            crate::storage::handover::hand_new_file(&f, dir, &tmp);
+        }
         f.write_all(&encoded)
             .with_context(|| format!("writing {}", tmp.display()))?;
         f.sync_all()
