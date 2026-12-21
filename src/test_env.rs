@@ -73,14 +73,23 @@ mod tests {
     #[test]
     fn no_test_mutates_the_process_environment_outside_this_module() {
         let needles = [format!("{}_var(", "set"), format!("{}_var(", "remove")];
-        // (file name, exact source line) of every permitted production write.
-        // Listed here rather than excluded by location: there is exactly one,
-        // it runs before any thread exists, and a second one deserves to be
-        // read before it is added.
-        let production_writers = [(
-            "utils.rs",
-            format!(r#"unsafe {{ std::env::{}_var("PATH", updated) }};"#, "set"),
-        )];
+        // (path under src, exact source line) of every permitted production write, each
+        // allowed once.
+        // Listed here rather than excluded by location: each runs from `main`
+        // before any thread exists, and another one deserves to be read before
+        // it is added. The second takes `FCVM_EXIT_WITH_PARENT` out of the
+        // environment, so an fcvm this one starts does not arm its own
+        // parent-death signal against the wrong parent and exit.
+        let mut permitted = vec![
+            (
+                "utils.rs",
+                format!(r#"unsafe {{ std::env::{}_var("PATH", updated) }};"#, "set"),
+            ),
+            (
+                "utils.rs",
+                format!("std::env::{}_var(EXIT_WITH_PARENT_ENV);", "remove"),
+            ),
+        ];
 
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
@@ -103,29 +112,13 @@ mod tests {
         let mut offenders = Vec::new();
         for file in &files {
             let name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
+                .strip_prefix(&src)
+                .unwrap_or(file)
+                .display()
+                .to_string();
             let text = std::fs::read_to_string(file).expect("reading a crate source file");
-            for (index, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") || !needles.iter().any(|n| trimmed.contains(n)) {
-                    continue;
-                }
-                if production_writers
-                    .iter()
-                    .any(|(f, l)| *f == name && l == trimmed)
-                {
-                    continue;
-                }
-                offenders.push(format!(
-                    "{}:{}: {trimmed}",
-                    file.strip_prefix(&src).unwrap_or(file).display(),
-                    index + 1
-                ));
-            }
+            offenders.extend(environment_writes(&name, &text, &needles, &mut permitted));
         }
-
         assert!(
             offenders.is_empty(),
             "these lines mutate the process environment, which is undefined \
@@ -133,6 +126,48 @@ mod tests {
              the code under test as a parameter, or set it on a child with \
              Command::env:\n  {}",
             offenders.join("\n  ")
+        );
+    }
+
+    /// The lines of `text`, the source file `name`, that contain one of `needles`, less those
+    /// in `permitted`. A permitted line is taken out when it is met, so its copy is reported.
+    fn environment_writes(
+        name: &str,
+        text: &str,
+        needles: &[String],
+        permitted: &mut Vec<(&str, String)>,
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || !needles.iter().any(|n| trimmed.contains(n)) {
+                continue;
+            }
+            match permitted
+                .iter()
+                .position(|(file, allowed)| *file == name && allowed == trimmed)
+            {
+                Some(at) => {
+                    permitted.remove(at);
+                }
+                None => found.push(format!("{name}:{}: {trimmed}", index + 1)),
+            }
+        }
+        found
+    }
+
+    /// A permitted write is permitted once, in its own file: a copy of the line, and the same
+    /// line in another file of that name, are reported.
+    #[test]
+    fn a_permitted_environment_write_is_permitted_once_and_in_its_file() {
+        let needles = [format!("{}_var(", "remove")];
+        let line = format!("std::env::{}_var(KEY);", "remove");
+        let mut permitted = vec![("utils.rs", line.clone())];
+        assert!(environment_writes("fleet/utils.rs", &line, &needles, &mut permitted).len() == 1);
+        let twice = format!("{line}\n    {line}\n");
+        assert_eq!(
+            environment_writes("utils.rs", &twice, &needles, &mut permitted),
+            [format!("utils.rs:2: {line}")]
         );
     }
 

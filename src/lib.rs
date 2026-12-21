@@ -19,6 +19,7 @@ pub mod reclaim;
 pub mod runtime_dir;
 pub mod setup;
 pub mod state;
+pub mod stdio;
 pub mod storage;
 pub mod store_buckets;
 pub mod sweep;
