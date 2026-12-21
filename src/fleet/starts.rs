@@ -740,6 +740,43 @@ fn record_pong_sec(t_start_us: u64, rec: &VmRecord) -> u64 {
 /// Launch one real clone VM via `fcvm snapshot run` (holding a pre-acquired store permit),
 /// connect to its vsock port 5000, send `PING(nonce)`, verify `PONG(HMAC)` within `lease_ms`,
 /// tear down, and return the measured `CompletedVm` (carrying its `TeardownGuard`).
+/// The `fcvm snapshot run` of one start.
+///
+/// It runs with `FCVM_CGROUP_PARENT=none`, so the clone stays in the demo's cgroup instead of
+/// making and removing a scope of its own. Every scope is a directory under one parent, and at
+/// 512 starts in flight on a 192-core host the mkdir and rmdir waits on that directory's lock
+/// (76 ms per start) and `cgroup_mutex` (12 ms) cut the demo from 450.6 to 340.2 verified
+/// starts/s. A clone lives about a quarter of a second. Its memory is now counted in the demo's
+/// own cgroup (on a fleet host, the agent's delegated unit) instead of a scope under
+/// `fcvm.slice`; neither sets a memory limit.
+fn clone_command(
+    fcvm_bin: &Path,
+    snapshot: &str,
+    vm_name: &str,
+    vsock_dir: &Path,
+    store_dir: &Path,
+) -> Command {
+    let mut cmd = Command::new(fcvm_bin);
+    cmd.args([
+        "snapshot",
+        "run",
+        "--snapshot",
+        snapshot,
+        "--name",
+        vm_name,
+        "--no-dirty-tracking",
+    ])
+    .arg("--vsock-dir")
+    .arg(vsock_dir)
+    .env("FCVM_DATA_DIR", store_dir)
+    .env(crate::cgroup::PARENT_ENV, "none")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    cmd
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_real_vm_cycle(
     engine: &Arc<SharedEngine>,
@@ -869,23 +906,13 @@ async fn execute_real_vm_cycle(
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-{vm_seq}");
 
-    let mut cmd = Command::new(&cfg.fcvm_bin);
-    cmd.args([
-        "snapshot",
-        "run",
-        "--snapshot",
+    let mut cmd = clone_command(
+        &cfg.fcvm_bin,
         snapshot,
-        "--name",
         &vm_name,
-        "--no-dirty-tracking",
-    ])
-    .arg("--vsock-dir")
-    .arg(vsock_tmp.path())
-    .env("FCVM_DATA_DIR", store_dir)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .kill_on_drop(true);
+        vsock_tmp.path(),
+        store_dir,
+    );
     arm_pdeathsig(&mut cmd, libc::SIGTERM);
 
     let mut child = match cmd.spawn() {
@@ -3322,6 +3349,31 @@ mod tests {
         drop(reap);
         let _second_reap = handoff.await.unwrap();
         assert_eq!(admission.available_permits(), 1);
+    }
+
+    #[test]
+    fn a_clone_makes_no_cgroup_scope_of_its_own() {
+        let cmd = clone_command(
+            Path::new("/fcvm"),
+            "snap",
+            "starts-1",
+            Path::new("/vsock"),
+            Path::new("/store"),
+        );
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned())))
+            .collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::cgroup::PARENT_ENV)),
+            Some(&Some("none".into())),
+            "every start's clone runs in the demo's cgroup, not a scope under one shared parent"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("FCVM_DATA_DIR")),
+            Some(&Some("/store".into()))
+        );
     }
 
     #[test]
