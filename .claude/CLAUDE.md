@@ -4156,6 +4156,14 @@ separately.
   outstanding (`IN_FLIGHT_BYTES`), so on a cold cache a running clone's major fault waits
   behind at most that much (#986, #1069). Known limits, with numbers, are in the module doc:
   a minor-mode server starting on the same image drops what it loaded.
+- **Pages already copied leave the page cache while the host is short (`--uffd-give-back on`,
+  `FCVM_UFFD_GIVE_BACK`, off by default)** (`src/uffd/give_back.rs`): a copy-mode server keeps
+  every page it copied from mapped, up to the whole memory file beside the clone's own copy. On
+  a host short of memory the copies then reclaim those pages one by one. With the option a
+  thread looks at the stall time in the server cgroup's `memory.pressure` once a second and,
+  above 1 percent, gives back what the server has mapped (`MADV_PAGEOUT`, then
+  `MADV_DONTNEED`). A page another server maps, and a page read ahead of replay, stay. With
+  memory to spare it does nothing, so the file stays cached for the next restore.
 - **Idle snapshots leave the page cache when a server starts** (`src/uffd/release.rs`, #1066):
   a server that starts asks the kernel to drop the memory file of every other snapshot that
   nothing is reading (`posix_fadvise(POSIX_FADV_DONTNEED)`, on a detached thread).

@@ -24,8 +24,8 @@ use crate::storage::memory_runs::MemoryRuns;
 use crate::storage::overlay::{Overlay, MEMORY_NAME};
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
 use crate::uffd::{
-    record_window_from_env, FaultAround, Prefetch, ReplayLimit, ReplayThreads, ServeShape,
-    UffdBacking, UffdServer, WorkingSetKey, DEFAULT_PREFETCH_RECORD_WINDOW,
+    record_window_from_env, FaultAround, GiveBack, Prefetch, ReplayLimit, ReplayThreads,
+    ServeShape, UffdBacking, UffdServer, WorkingSetKey, DEFAULT_PREFETCH_RECORD_WINDOW,
 };
 use crate::volume::{SpawnedVolumes, VolumeConfig};
 
@@ -3593,6 +3593,12 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
         Some(count) => ReplayThreads::new(count)?,
         None => ReplayThreads::serve_default(),
     };
+    // Copy mode only: whether the memory file's pages are given back while the host is short
+    // of memory (--uffd-give-back / FCVM_UFFD_GIVE_BACK). Off unless asked for.
+    let give_back = match args.uffd_give_back.as_deref() {
+        Some(value) => GiveBack::parse(value)?,
+        None => GiveBack::Off,
+    };
     // The most of the recorded set one clone replays (--uffd-prefetch-max-mib /
     // FCVM_UFFD_PREFETCH_MAX_MIB). Unbounded unless asked for.
     let replay_limit = args
@@ -3621,6 +3627,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             record_window,
             fault_around,
             replay_threads,
+            give_back,
             replay_limit,
             working_set_key,
             nv2,
@@ -5497,6 +5504,7 @@ async fn cmd_snapshot_run_inner(
                 setup_try!(FaultAround::from_env())
             };
             let replay_threads = setup_try!(ReplayThreads::from_env());
+            let give_back = setup_try!(GiveBack::from_env());
             let replay_limit = setup_try!(ReplayLimit::from_env());
             let working_set_key = setup_try!(WorkingSetKey::from_env());
             info!(
@@ -5535,6 +5543,7 @@ async fn cmd_snapshot_run_inner(
                     record_window,
                     fault_around,
                     replay_threads,
+                    give_back,
                     replay_limit,
                     working_set_key,
                     nv2,

@@ -811,7 +811,7 @@ pub fn origin_procs() -> Option<&'static std::ffi::CStr> {
 }
 
 /// The cgroup2 path of this process, from `/proc/self/cgroup` (`0::<path>`).
-fn own_cgroup() -> Option<PathBuf> {
+pub(crate) fn own_cgroup() -> Option<PathBuf> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     text.lines()
         .find_map(|line| line.strip_prefix("0::"))

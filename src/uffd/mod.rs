@@ -1,6 +1,7 @@
 mod arriving;
 mod base;
 pub mod failure;
+mod give_back;
 mod handler;
 mod handover;
 mod holes;
@@ -14,6 +15,7 @@ pub(crate) mod working_set;
 
 pub use arriving::ArrivingMemory;
 pub use base::{hold, hold_image, MemoryBase};
+pub use give_back::GiveBack;
 pub use handler::UffdHandler;
 pub(crate) use holes::{data_runs_from_page_cache, flush_for_hole_walk};
 pub use holes::{for_each_data_run, try_for_each_data_run};

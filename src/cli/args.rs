@@ -2532,6 +2532,19 @@ pub struct SnapshotServeArgs {
     #[arg(long, value_name = "COUNT", env = "FCVM_UFFD_REPLAY_THREADS")]
     pub uffd_replay_threads: Option<u64>,
 
+    /// Give the memory file's cached pages back while the host is short of memory: `on` or
+    /// `off` (default). Copy mode only.
+    ///
+    /// A clone has its own copy of every page it was served, but the page of the memory file
+    /// stays in the page cache, mapped by this server. With `on`, a thread looks once a second
+    /// at how long this process's cgroup stalled for memory (`memory.pressure`, or
+    /// `/proc/pressure/memory`). When that was more than 1 percent of the second, it drops the
+    /// pages only this server has mapped and unmaps the rest. With memory to spare nothing is
+    /// given back. While it is short, a page that is needed again, also by another restore of
+    /// the snapshot, is read from disk again.
+    #[arg(long, value_name = "SETTING", env = "FCVM_UFFD_GIVE_BACK")]
+    pub uffd_give_back: Option<String>,
+
     /// Whether to record each clone's restore working set and replay it into the next one.
     ///
     /// - `on` (default): the pages a clone faults are recorded beside the snapshot and

@@ -14,6 +14,7 @@ use memmap2::MmapOptions;
 use userfaultfd::{Event, FaultKind, ReadWrite, Uffd};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
+use crate::uffd::give_back::{GiveBack, GiveBackThread};
 use crate::uffd::handover::{self, HandOver, Holes};
 use crate::uffd::holes::{HoleMap, MemfdHoles, MemfdRun, ResidentWindow};
 use crate::uffd::prefetch;
@@ -1444,6 +1445,9 @@ pub struct ServeShape {
     pub fault_around: FaultAround,
     /// Copy mode only: how many threads replay copies on. See [`ReplayThreads`].
     pub replay_threads: ReplayThreads,
+    /// Copy mode only: whether the memory file's pages are given back while the host is
+    /// short of memory. See [`GiveBack`].
+    pub give_back: GiveBack,
     /// The most of the recorded set one clone replays. See [`ReplayLimit`].
     pub replay_limit: ReplayLimit,
     /// Which workload's working set the clones record and replay. See [`WorkingSetKey`].
@@ -1474,6 +1478,9 @@ pub struct UffdServer {
     /// prefetch on: minor mode reads the whole image into its memfd at startup, and prefetch
     /// off loads no recorded set. Cancelling or dropping the server stops a running one.
     warmer: Option<Warmer>,
+    /// Gives the memory file's pages back while the host is short of memory, for as long as
+    /// the server lives. `Some` only with `--uffd-give-back on`.
+    _give_back: Option<GiveBackThread>,
     /// The memory file, marked in use (`uffd::release`) until this server is dropped: the
     /// descriptor the mark was taken on, so the mark depends on no duplicate.
     _in_use: Arc<File>,
@@ -1537,6 +1544,7 @@ impl UffdServer {
             record_window,
             fault_around,
             replay_threads,
+            give_back,
             replay_limit,
             working_set_key,
             nv2,
@@ -1560,6 +1568,13 @@ impl UffdServer {
                 target: "uffd",
                 fault_around_bytes = fault_around.bytes(),
                 "copy-mode fault-around is on"
+            );
+        }
+        // A minor-mode server reads the memory file once, into its memfd, and maps none of it.
+        if matches!(backing, UffdBacking::Minor { .. }) && give_back != GiveBack::Off {
+            anyhow::bail!(
+                "--uffd-give-back on needs --uffd-mode copy: a minor-mode server keeps no page \
+                 of the memory file mapped"
             );
         }
         // Write tracking installs every page itself, write-protected when a read faults it in;
@@ -1778,6 +1793,11 @@ impl UffdServer {
             _ => None,
         };
 
+        let give_back = match &source {
+            PageSource::Copy { mmap, .. } => GiveBackThread::start(&give_back, mmap, &snapshot_id),
+            PageSource::Minor { .. } => None,
+        };
+
         let server = Self {
             snapshot_id,
             socket_path: socket_path.to_path_buf(),
@@ -1790,6 +1810,7 @@ impl UffdServer {
             record_window,
             replay_limit,
             warmer,
+            _give_back: give_back,
             _in_use: mem_file,
             hole_walk: std::sync::Mutex::new(hole_walk),
             listener: std::sync::Mutex::new(None),
@@ -9015,6 +9036,17 @@ mod tests {
         }
 
         async fn serve(&self, backing: UffdBacking, prefetch: Prefetch) -> UffdServer {
+            self.serve_giving_back(backing, prefetch, GiveBack::Off)
+                .await
+                .unwrap()
+        }
+
+        async fn serve_giving_back(
+            &self,
+            backing: UffdBacking,
+            prefetch: Prefetch,
+            give_back: GiveBack,
+        ) -> Result<UffdServer> {
             UffdServer::new(
                 "warm".to_string(),
                 &self.image,
@@ -9027,6 +9059,7 @@ mod tests {
                     record_window: DEFAULT_PREFETCH_RECORD_WINDOW,
                     fault_around: FaultAround::OFF,
                     replay_threads: ReplayThreads::ONE,
+                    give_back,
                     replay_limit: ReplayLimit::NONE,
                     working_set_key: WorkingSetKey::UNKEYED,
                     nv2: false,
@@ -9034,7 +9067,6 @@ mod tests {
                 },
             )
             .await
-            .unwrap()
         }
 
         /// Map the image, evict it, and prove the recorded runs start out cold.
@@ -9060,6 +9092,53 @@ mod tests {
 
         assert!(server.warmer.is_some());
         assert_eq!(wait_until_resident(&mmap, &snapshot.recorded), Ok(()));
+    }
+
+    /// With `--uffd-give-back on` and a host short of memory, what the server has copied from
+    /// leaves the page cache. Without the option it stays, whatever the pressure file says.
+    /// Minor mode refuses the option.
+    #[tokio::test]
+    async fn a_copy_mode_server_gives_back_what_it_mapped_while_memory_is_short() {
+        use crate::uffd::give_back::PressureFile;
+        use crate::uffd::warmup::testing::{resident_pages, MIB};
+
+        let snapshot = RecordedSnapshot::new();
+        let pressure = snapshot.dir.path().join("memory.pressure");
+        let on = GiveBack::WhenShort(PressureFile::at(pressure.clone()));
+        let range = (2 * MIB, MIB);
+        let mut total_us = 0u64;
+        for (give_back, leaves) in [(GiveBack::Off, false), (on.clone(), true)] {
+            let (_image, look) = snapshot.cold();
+            let server = snapshot
+                .serve_giving_back(UffdBacking::Copy, Prefetch::Off, give_back)
+                .await
+                .unwrap();
+            let PageSource::Copy { mmap, .. } = &*server.source else {
+                panic!("a copy-mode server");
+            };
+            let bytes = &mmap[range.0 as usize..(range.0 + range.1) as usize];
+            std::hint::black_box(bytes.iter().step_by(4096).fold(0u8, |sum, b| sum ^ b));
+            assert!(resident_pages(&look, range.0, range.1) > 0, "control");
+            // Every quarter of a second the host has stalled for half a second more.
+            let mut looks = 0;
+            while resident_pages(&look, range.0, range.1) > 0
+                && looks < if leaves { 120 } else { 12 }
+            {
+                looks += 1;
+                total_us += 500_000;
+                let next = pressure.with_extension("next");
+                std::fs::write(&next, format!("some avg10=0.00 total={total_us}\n")).unwrap();
+                std::fs::rename(&next, &pressure).unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            assert_eq!(resident_pages(&look, range.0, range.1) == 0, leaves);
+        }
+
+        let minor = snapshot
+            .serve_giving_back(UffdBacking::Minor { hugepages: false }, Prefetch::Off, on)
+            .await;
+        let error = minor.err().expect("minor mode takes no --uffd-give-back");
+        assert!(format!("{error:#}").contains("--uffd-give-back on needs --uffd-mode copy"));
     }
 
     /// A server holds its memory file in use from `new()` until it is dropped, so the pass
@@ -12503,6 +12582,7 @@ mod tests {
                     record_window: Duration::ZERO,
                     fault_around: FaultAround::for_host_page(65536, 4096).unwrap(),
                     replay_threads: ReplayThreads::ONE,
+                    give_back: GiveBack::Off,
                     replay_limit: ReplayLimit::NONE,
                     working_set_key: WorkingSetKey::UNKEYED,
                     nv2: false,
@@ -14040,6 +14120,7 @@ mod tests {
                 record_window: DEFAULT_PREFETCH_RECORD_WINDOW,
                 fault_around: FaultAround::OFF,
                 replay_threads: ReplayThreads::ONE,
+                give_back: GiveBack::Off,
                 replay_limit: ReplayLimit::NONE,
                 working_set_key: start.clone(),
                 nv2: false,
@@ -18004,6 +18085,7 @@ mod tests {
                 record_window: Duration::ZERO,
                 fault_around: FaultAround::OFF,
                 replay_threads: ReplayThreads::ONE,
+                give_back: GiveBack::Off,
                 replay_limit: ReplayLimit::NONE,
                 working_set_key: WorkingSetKey::UNKEYED,
                 nv2: false,
@@ -18065,6 +18147,7 @@ mod tests {
                     record_window: Duration::ZERO,
                     fault_around: FaultAround::OFF,
                     replay_threads: ReplayThreads::ONE,
+                    give_back: GiveBack::Off,
                     replay_limit: ReplayLimit::NONE,
                     working_set_key: WorkingSetKey::UNKEYED,
                     nv2: false,
