@@ -770,6 +770,10 @@ fn clone_command(
     .arg(vsock_dir)
     .env("FCVM_DATA_DIR", store_dir)
     .env(crate::cgroup::PARENT_ENV, "none")
+    .env(
+        crate::utils::EXIT_WITH_PARENT_ENV,
+        std::process::id().to_string(),
+    )
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null())
@@ -913,7 +917,6 @@ async fn execute_real_vm_cycle(
         vsock_tmp.path(),
         store_dir,
     );
-    arm_pdeathsig(&mut cmd, libc::SIGTERM);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -3406,6 +3409,38 @@ mod tests {
         assert!(
             failed.contains("} else {\n        permit\n    };"),
             "a failed or expired start keeps its admission slot: {failed}"
+        );
+    }
+
+    /// The real start spawns its clone with no `pre_exec` hook, so std uses `posix_spawn`
+    /// (vfork) instead of fork, and the clone arms its own parent-death signal from
+    /// `FCVM_EXIT_WITH_PARENT`.
+    #[test]
+    fn the_real_start_spawns_its_clone_without_a_fork() {
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let build = body.find("clone_command(").unwrap();
+        let spawn = body[build..].find("cmd.spawn()").expect("the start spawns") + build;
+        assert!(
+            !body[build..spawn].contains("pre_exec")
+                && !body[build..spawn].contains("arm_pdeathsig"),
+            "a pre_exec hook on the clone's command makes std fork: {}",
+            &body[build..spawn]
+        );
+        let cmd = clone_command(
+            Path::new("/fcvm"),
+            "snap",
+            "starts-1",
+            Path::new("/vsock"),
+            Path::new("/store"),
+        );
+        let envs: HashMap<_, _> = cmd.as_std().get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::utils::EXIT_WITH_PARENT_ENV)),
+            Some(&Some(
+                std::ffi::OsString::from(std::process::id().to_string()).as_os_str()
+            ))
         );
     }
 
