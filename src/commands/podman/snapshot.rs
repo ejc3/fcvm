@@ -93,8 +93,8 @@ pub const PROXY_VARIABLES: [&str; 6] = [
     "NO_PROXY",
 ];
 
-/// A digest of the run's proxy variables for a startup snapshot's name (12 hex digits of
-/// SHA-256), or None when none is set. `env` reads one variable.
+/// A digest of the run's proxy variables and the relays' ports for a startup snapshot's name
+/// (12 hex digits of SHA-256), or None when no variable is set. `env` reads one variable.
 pub fn proxy_identity(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -108,6 +108,9 @@ pub fn proxy_identity(env: impl Fn(&str) -> Option<String>) -> Option<String> {
             hasher.update(b"\0");
         }
     }
+    // The workload's environment holds the relay's URL when the proxy is relayed.
+    hasher.update(crate::network::tcp_proxy::PROXY_RELAY_PORT.to_le_bytes());
+    hasher.update(crate::network::tcp_proxy::HTTPS_PROXY_RELAY_PORT.to_le_bytes());
     any.then(|| hex::encode(hasher.finalize())[..12].to_string())
 }
 
