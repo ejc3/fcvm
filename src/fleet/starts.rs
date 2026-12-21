@@ -721,6 +721,30 @@ fn try_acquire_store_permit(
     None
 }
 
+/// Wait for an admission permit of any store, until `deadline`: a free one at once (round robin),
+/// otherwise the first a store gives back. The Ping launcher waits here for the rest of its
+/// 50 ms tick instead of leaving a freed slot idle until the next tick: at 4 stores of 32 a slot
+/// was idle for 24 ms of its 106 ms cycle.
+async fn acquire_store_permit_until(
+    cfg: &WorkerConfig,
+    store_rr: &mut usize,
+    deadline: tokio::time::Instant,
+) -> Option<(usize, OwnedSemaphorePermit)> {
+    if let Some(got) = try_acquire_store_permit(cfg, store_rr) {
+        return Some(got);
+    }
+    let waits = cfg.stores.iter().enumerate().map(|(slot, (_, sem))| {
+        let sem = Arc::clone(sem);
+        Box::pin(async move { (slot, sem.acquire_owned().await) })
+    });
+    tokio::select! {
+        ((slot, permit), _, _) = futures_util::future::select_all(waits) => {
+            permit.ok().map(|p| (slot, p))
+        }
+        _ = tokio::time::sleep_until(deadline) => None,
+    }
+}
+
 /// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
 /// pool for its teardown instead: a slow reap then holds no admission, and the VMs alive at once
 /// stay within the admission slots plus the reaping slots. The reaping slot is taken first, so a
@@ -1471,6 +1495,9 @@ impl ShowSessionState {
     }
 }
 
+/// The launcher's pacing tick: each tick grants `rate / 20` starts.
+const LAUNCH_TICK: Duration = Duration::from_millis(50);
+
 /// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
 /// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
 /// `RESTORE -> GET -> SET -> SNAPSHOT --stop` lineages in Remember mode.
@@ -1482,7 +1509,7 @@ async fn run_launcher(
     tx: mpsc::Sender<CompletedVm>,
 ) {
     let rate = rate.max(1);
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut tick = tokio::time::interval(LAUNCH_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sweep_tile: u16 = 0;
     let mut store_rr: usize = 0;
@@ -1527,10 +1554,13 @@ async fn run_launcher(
 
         match mode {
             StartsMode::Ping => {
+                let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
                 for _ in 0..count {
                     // Acquire admission credit BEFORE spawning so overload drops opportunities
-                    // instead of building an unbounded queue of sleeping tasks.
-                    let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
+                    // instead of building an unbounded queue of sleeping tasks. A slot given back
+                    // before the tick ends is used at once.
+                    let Some((store_slot, permit)) =
+                        acquire_store_permit_until(&cfg, &mut store_rr, tick_end).await
                     else {
                         break;
                     };
@@ -3506,6 +3536,58 @@ mod tests {
                 std::ffi::OsString::from(std::process::id().to_string()).as_os_str()
             ))
         );
+    }
+
+    /// A launcher out of admission slots takes the next one a store gives back, before its
+    /// tick ends, instead of waiting for the next tick.
+    #[tokio::test]
+    async fn the_launcher_takes_a_slot_as_soon_as_a_store_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(dir.path(), None, 1, 1_000);
+        Arc::get_mut(&mut cfg)
+            .unwrap()
+            .stores
+            .push((dir.path().to_path_buf(), Arc::new(Semaphore::new(1))));
+        let held0 = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
+        let _held1 = cfg.stores[1].1.clone().try_acquire_owned().unwrap();
+        let waiter = {
+            let cfg = Arc::clone(&cfg);
+            tokio::spawn(async move {
+                let mut rr = 1;
+                acquire_store_permit_until(
+                    &cfg,
+                    &mut rr,
+                    tokio::time::Instant::now() + Duration::from_secs(120),
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "no store has a free slot yet");
+        drop(held0);
+        let (slot, _taken) = waiter
+            .await
+            .unwrap()
+            .expect("the slot store 0 gave back (hang guard: the 120 s deadline returns None)");
+        assert_eq!(slot, 0);
+        let mut rr = 0;
+        assert!(
+            acquire_store_permit_until(&cfg, &mut rr, tokio::time::Instant::now())
+                .await
+                .is_none()
+        );
+    }
+
+    /// The Ping launcher waits for a freed slot within its tick (`acquire_store_permit_until`)
+    /// instead of giving up the tick when every store is full.
+    #[test]
+    fn the_ping_launcher_waits_for_a_freed_slot_within_its_tick() {
+        let src = include_str!("starts.rs");
+        let launcher = &src[src.find("async fn run_launcher(").unwrap()..];
+        let ping = &launcher[launcher.find("StartsMode::Ping => {").unwrap()..];
+        let ping = &ping[..ping.find("StartsMode::Show =>").unwrap()];
+        assert!(ping.contains("acquire_store_permit_until(&cfg, &mut store_rr, tick_end).await"));
+        assert!(!ping.contains("try_acquire_store_permit("));
     }
 
     #[test]
