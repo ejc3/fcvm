@@ -555,6 +555,11 @@ class Pipeline:
         # built, then boot the installed kernel before either image recipe runs. A renders
         # builder that already runs the kernel and line a reboot would boot does not reboot
         # (renders_boot): the upgrade is on the root volume the image is made from either way.
+        # The GPU host does not reboot here either: its prep builds nothing against the running
+        # kernel, and its own reboot after prep boots fcvm's host kernel on the upgraded root
+        # before the build phase, which builds the NVIDIA module and checks the kernel
+        # (host/build.sh). On a g4dn.metal this reboot was 15.6 min of the critical path
+        # (the image build of 45dfe573b).
         self.steps[slot] = "security-update"
         with self.timed(slot, "security-update"):
             self.upgrade(slot)
@@ -599,7 +604,7 @@ class Pipeline:
     def build_host(self, renderer_ready=None):
         slot = "host-build"
         self.launch(slot)
-        self.security_update(slot)
+        self.security_update(slot, reboot=False)
         self.phase(slot, "host", "prep")
         self.reboot(slot)
         self.phase(slot, "host", "build")
