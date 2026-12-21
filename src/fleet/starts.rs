@@ -746,8 +746,9 @@ fn record_pong_sec(t_start_us: u64, rec: &VmRecord) -> u64 {
 /// making and removing a scope of its own. Every scope is a directory under one parent, and at
 /// 512 starts in flight on a 192-core host the mkdir and rmdir waits on that directory's lock
 /// (76 ms per start) and `cgroup_mutex` (12 ms) cut the demo from 450.6 to 340.2 verified
-/// starts/s. A clone lives about a quarter of a second, so its memory is charged to the demo's
-/// own unit, where the demo's limits are set.
+/// starts/s. A clone lives about a quarter of a second. Its memory is now counted in the demo's
+/// own cgroup (on a fleet host, the agent's delegated unit) instead of a scope under
+/// `fcvm.slice`; neither sets a memory limit.
 fn clone_command(
     fcvm_bin: &Path,
     snapshot: &str,
