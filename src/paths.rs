@@ -298,6 +298,31 @@ pub fn ensure_data_dir(data_dir: &Path) -> std::io::Result<()> {
     make_dir_holding(data_dir, crate::reclaim::AREA, 0o1777, 0o777)
 }
 
+/// [`ensure_data_dir`] for one of several data directories of one process on one btrfs: a missing
+/// one is made as a btrfs subvolume of its own, or as a directory where the filesystem makes
+/// none. A data directory that exists stays what it is.
+///
+/// btrfs keeps the inodes and extents of a subvolume in one tree with one root node, which every
+/// start locks: a clone's reflinked disk writes its extents there. Data directories that are
+/// plain directories share the tree of the subvolume around them.
+pub fn ensure_data_subvolume(data_dir: &Path) -> std::io::Result<()> {
+    make_outer_holding(
+        data_dir,
+        crate::reclaim::AREA,
+        0o1777,
+        0o777,
+        Outer::Subvolume,
+    )
+}
+
+/// What [`make_outer_holding`] makes `dir` as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outer {
+    Directory,
+    /// A btrfs subvolume, or a directory where one cannot be made.
+    Subvolume,
+}
+
 /// Make the directory `dir` (permission bits `mode`, less the umask), when it is missing,
 /// with the directory `child` (permission bits `child_mode`) already in it. Both are made
 /// under a name of their own beside `dir`, then renamed into place without replacing a
@@ -310,6 +335,17 @@ pub(crate) fn make_dir_holding(
     child: &str,
     child_mode: u32,
     mode: u32,
+) -> std::io::Result<()> {
+    make_outer_holding(dir, child, child_mode, mode, Outer::Directory)
+}
+
+/// [`make_dir_holding`], with `dir` made as `outer` says.
+fn make_outer_holding(
+    dir: &Path,
+    child: &str,
+    child_mode: u32,
+    mode: u32,
+    outer: Outer,
 ) -> std::io::Result<()> {
     let context = |error: std::io::Error, what: String| {
         std::io::Error::new(error.kind(), format!("{what}: {error}"))
@@ -351,8 +387,14 @@ pub(crate) fn make_dir_holding(
     // Everything below the parent is made and changed through descriptors, never by path,
     // so a directory another user swaps in for `staged` or `child` is never followed.
     // The outer directory keeps the umask's bits, as a mkdir does; only `child` is exact.
-    let staged_fd = mkdir_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
-        .map_err(|error| context(error, format!("creating {}", staged.display())))?;
+    let staged_os = std::ffi::OsStr::new(&staged_name);
+    let subvolume = outer == Outer::Subvolume && subvolume_at(&parent_fd, staged_os, mode, &staged);
+    let staged_fd = if subvolume {
+        open_dir_at(&parent_fd, staged_os)
+    } else {
+        mkdir_at(&parent_fd, staged_os, mode, || {})
+    }
+    .map_err(|error| context(error, format!("creating {}", staged.display())))?;
     let renamed = std::cell::Cell::new(false);
     let made = (|| -> std::io::Result<()> {
         let inner_fd = mkdir_exact_at(&staged_fd, std::ffi::OsStr::new(child), child_mode, || {
@@ -437,10 +479,41 @@ fn mkdir_at(
     mode: u32,
     between: impl FnOnce(),
 ) -> std::io::Result<std::os::fd::OwnedFd> {
-    use nix::fcntl::{openat, OFlag};
     use nix::sys::stat::{mkdirat, Mode};
     mkdirat(dirfd, name, Mode::from_bits_truncate(mode))?;
     between();
+    open_dir_at(dirfd, name)
+}
+
+/// Make the btrfs subvolume `name` in the directory `dirfd`, and say whether it was made. The
+/// kernel gives it the bits 0777 less the umask, as a mkdir with mode 0777 has, so any other
+/// `mode` is refused here. `shown` is its path, for the log.
+fn subvolume_at(
+    dirfd: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    mode: u32,
+    shown: &Path,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    debug_assert_eq!(mode, 0o777);
+    // Through the descriptor, so the parent is not looked up again.
+    let path = PathBuf::from(format!("/proc/self/fd/{}", dirfd.as_raw_fd())).join(name);
+    match crate::storage::disk::create_subvolume_blocking(&path) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(dir = %shown.display(), %error, "not a btrfs subvolume; making a directory");
+            false
+        }
+    }
+}
+
+/// The directory `name` in `dirfd` as a descriptor opened without following a symlink.
+fn open_dir_at(
+    dirfd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
     Ok(openat(
         dirfd,
         name,
@@ -1354,6 +1427,36 @@ mod data_dir_creation_tests {
                 & 0o7777,
             0o1777
         );
+    }
+
+    /// On btrfs a data directory asked for as a subvolume is one, holds its shared directory and
+    /// keeps the umask's bits, and nothing staged is left. One that exists as a directory stays
+    /// one, and off btrfs a plain directory is made.
+    #[test]
+    fn a_data_directory_asked_for_as_a_subvolume_is_one_on_btrfs() {
+        // A subvolume's root is always inode 256, which a directory made here is not.
+        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap());
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = crate::storage::disk::btrfs_tempdir();
+        let data = root.path().join("data");
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o027));
+        let made = ensure_data_subvolume(&data);
+        nix::sys::stat::umask(old);
+        made.unwrap();
+        assert_eq!(inode(&data), 256);
+        assert_eq!((mode(&data), mode(&data.join("reclaim"))), (0o750, 0o1777));
+        assert_eq!(names_in(root.path()), ["data"]);
+        ensure_data_subvolume(&data).unwrap();
+
+        let plain = root.path().join("plain");
+        ensure_data_dir(&plain).unwrap();
+        ensure_data_subvolume(&plain).unwrap();
+        assert_ne!(inode(&plain), 256);
+
+        let tmpfs = tempfile::tempdir_in("/dev/shm").unwrap();
+        let data = tmpfs.path().join("data");
+        ensure_data_subvolume(&data).unwrap();
+        assert_eq!(names_in(&data), ["reclaim"]);
     }
 
     /// A umask that clears owner-read still gets the shared directory its exact mode.

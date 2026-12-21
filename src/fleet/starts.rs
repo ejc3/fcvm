@@ -2932,7 +2932,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .collect();
 
     for (store_dir, _) in &stores {
-        crate::paths::ensure_data_dir(store_dir)
+        // Each store its own btrfs tree: the clones' disk reflinks take that tree's locks.
+        crate::paths::ensure_data_subvolume(store_dir)
             .with_context(|| format!("create store {}", store_dir.display()))?;
     }
     if let Some(mem_dir) = &args.remember_memory_dir {
@@ -3597,7 +3598,9 @@ mod tests {
         let src = include_str!("starts.rs");
         let body = &src[src.find("pub async fn run(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains("crate::paths::ensure_data_dir(store_dir)"));
+        // Each is a btrfs subvolume of its own, so the stores share no tree lock.
+        assert!(body.contains("crate::paths::ensure_data_subvolume(store_dir)"));
+        assert!(!body.contains("crate::paths::ensure_data_dir(store_dir)"));
         assert!(!body.contains("crate::paths::ensure_dir(store_dir)"));
     }
     #[tokio::test]
