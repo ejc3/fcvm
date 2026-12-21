@@ -2538,10 +2538,10 @@ pub struct SnapshotServeArgs {
     /// A clone has its own copy of every page it was served, but the page of the memory file
     /// stays in the page cache, mapped by this server. With `on`, a thread looks once a second
     /// at how long this process's cgroup stalled for memory (`memory.pressure`, or
-    /// `/proc/pressure/memory`). When that was more than 1 percent of the second, it drops the
-    /// pages only this server has mapped and unmaps the rest. With memory to spare nothing is
-    /// given back. While it is short, a page that is needed again, also by another restore of
-    /// the snapshot, is read from disk again.
+    /// `/proc/pressure/memory`). When that was more than 1 percent of the time twice in a row,
+    /// it drops the pages only this server has mapped and unmaps the rest. With memory to spare
+    /// nothing is given back. While it is short, a page that is needed again, also by another
+    /// restore of the snapshot, is read from disk again.
     #[arg(long, value_name = "SETTING", env = "FCVM_UFFD_GIVE_BACK")]
     pub uffd_give_back: Option<String>,
 

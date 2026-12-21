@@ -17,9 +17,11 @@
 //! 147 and 172 s.
 //!
 //! So a thread looks once a second at how long this server's cgroup stalled for memory
-//! ([`PressureFile`]). When that was more than [`SHORT`] of the time since its last look, it
-//! gives back every page the server has mapped. A host with memory to spare never gets there,
-//! so its restores and the cached file are as they are without the option.
+//! ([`PressureFile`]). When that was more than [`SHORT`] of the time at two looks in a row, it
+//! gives back every page the server has mapped. One stall alone is no shortage: a restore with
+//! memory to spare stalled once for 15 ms, and giving back for it kept the thread busy for
+//! 15 s. A host with memory to spare never gets there, so its restores and the cached file are
+//! as they are without the option.
 //!
 //! **What is given back is what the server has mapped, and no more.** `MADV_PAGEOUT` drops a
 //! clean file page that only this server maps, and leaves one another server maps too. Pages
@@ -211,6 +213,7 @@ impl Drop for GiveBackThread {
 fn run(pressure: &PressureFile, snapshot: &Mmap, stop: &Stop, id: &str) {
     let mut last = (Instant::now(), pressure.stalled());
     let (mut passes, mut busy) = (0u64, Duration::ZERO);
+    let mut was_short = false;
     while !stop.wait() {
         let now = (Instant::now(), pressure.stalled());
         let stalled = match (last.1, now.1) {
@@ -220,7 +223,9 @@ fn run(pressure: &PressureFile, snapshot: &Mmap, stop: &Stop, id: &str) {
         };
         let short = is_short(stalled, now.0 - last.0);
         last = now;
-        if !short {
+        // Two looks in a row: one stall alone is no shortage.
+        let before = std::mem::replace(&mut was_short, short);
+        if !(short && before) {
             continue;
         }
         if passes == 0 {
@@ -376,6 +381,24 @@ mod tests {
             stall(&image.pressure, total_us);
             std::thread::sleep(EVERY / 4);
         }
+    }
+
+    /// One stall, however long, that the next look does not see again gives nothing back.
+    #[test]
+    fn one_stall_alone_gives_nothing_back() {
+        let image = Image::cold();
+        let range = (0, 2 * MIB);
+        touch(&image.served, range);
+        let cached = image.cached(range);
+        assert!(cached > 0, "control: the pages are cached");
+
+        let option = GiveBack::WhenShort(PressureFile::at(image.pressure.clone()));
+        let _thread =
+            GiveBackThread::start(&option, &image.served, "test").expect("the option is on");
+        std::thread::sleep(EVERY / 2);
+        stall(&image.pressure, 500_000);
+        std::thread::sleep(3 * EVERY);
+        assert_eq!(image.cached(range), cached, "given back after one stall");
     }
 
     #[test]
