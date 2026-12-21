@@ -129,10 +129,16 @@ fn is_chown_refused(error: &anyhow::Error) -> bool {
 /// Every entry is opened once, without following a link (`O_PATH | O_NOFOLLOW`), and its
 /// type, owner and link count are read from that descriptor, which is also what is handed
 /// (`AT_EMPTY_PATH`): an entry renamed or replaced after it was looked at is not the one
-/// handed. A link in the tree is handed itself and nothing it points at is, except a memory
-/// file `snapshot create --memory-dir` made ([`hand_linked_memory`]). Only entries this
+/// handed. A link in the tree is handed itself and nothing it points at is. Only entries this
 /// process owns are handed (what it made), and a regular file with another link is left as
 /// it is: handing it would hand that other name's file too.
+///
+/// A snapshot made with `--memory-dir` is not handed at all and stays root's, its memory file
+/// with it. That file is in a directory only root can write, so the store's owner could not
+/// remove it, and `storage::disk::remove_linked_memory_file` takes it only when its owner is
+/// the snapshot directory's: a snapshot handed without its file would leave the file behind
+/// at every delete. The file is not handed either: the store's owner can write the store, so
+/// what the link names is not proof of which file this process made.
 pub fn hand_tree(dir: &Path, heir: Heir) -> Result<()> {
     let fd = nix::fcntl::open(
         dir,
@@ -141,7 +147,9 @@ pub fn hand_tree(dir: &Path, heir: Heir) -> Result<()> {
     )
     .with_context(|| format!("opening {}", dir.display()))?;
     let made_by = nix::unistd::geteuid().as_raw();
-    hand_linked_memory(&fd, dir, heir, made_by)?;
+    if memory_is_linked(&fd, dir)? {
+        return Ok(());
+    }
     hand_dir(fd, dir, heir, made_by)
 }
 
@@ -157,50 +165,18 @@ fn hand_bound(entry: &OwnedFd, heir: Heir) -> nix::Result<()> {
     )
 }
 
-/// A snapshot made with `--memory-dir` has `memory.bin` as a link to a file outside the
-/// snapshot directory (`storage::disk::create_linked_memory_file`), and its removal
-/// (`storage::disk::remove_linked_memory_file`) takes that file only when its owner is the
-/// snapshot directory's. Handing the directory and not the file would leave the file behind
-/// at every delete, root's included, so the file goes with the directory: when the link names
-/// a file of that name pattern this process owns, with no other link.
-fn hand_linked_memory(dir: &OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
+/// Whether the snapshot directory open at `dir` was made with `--memory-dir`: its
+/// `memory.bin` is a link to a file outside it (`storage::disk::create_linked_memory_file`).
+fn memory_is_linked(dir: &OwnedFd, path: &Path) -> Result<bool> {
     let memory = crate::storage::snapshot::SNAPSHOT_MEMORY_FILE;
-    let target = match nix::fcntl::readlinkat(dir, memory) {
-        Ok(target) => std::path::PathBuf::from(target),
+    match nix::fcntl::readlinkat(dir, memory) {
+        Ok(_) => Ok(true),
         // Not there, or not a link: the memory file is in the tree.
-        Err(nix::errno::Errno::ENOENT | nix::errno::Errno::EINVAL) => return Ok(()),
+        Err(nix::errno::Errno::ENOENT | nix::errno::Errno::EINVAL) => Ok(false),
         Err(errno) => {
-            return Err(errno).with_context(|| format!("reading {}", path.join(memory).display()))
+            Err(errno).with_context(|| format!("reading {}", path.join(memory).display()))
         }
-    };
-    let named = target.is_absolute()
-        && target
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.starts_with(crate::storage::disk::LINKED_MEMORY_PREFIX)
-                    && name.ends_with(".bin")
-            });
-    if !named {
-        return Ok(());
     }
-    let file = match nix::fcntl::open(
-        &target,
-        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(file) => file,
-        Err(nix::errno::Errno::ENOENT) => return Ok(()),
-        Err(errno) => return Err(errno).with_context(|| format!("opening {}", target.display())),
-    };
-    let stat =
-        nix::sys::stat::fstat(&file).with_context(|| format!("inspecting {}", target.display()))?;
-    if stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_uid == made_by && stat.st_nlink == 1
-    {
-        hand_bound(&file, heir)
-            .with_context(|| format!("giving {} to uid {}", target.display(), heir.uid))?;
-    }
-    Ok(())
 }
 
 fn hand_dir(dir: OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
@@ -430,11 +406,6 @@ mod tests {
             );
         }
         let staging = stage("created");
-        // A `--memory-dir` create's memory file, outside the store, in a directory of root's.
-        let memory_dir = tempfile::tempdir().unwrap();
-        let linked = crate::storage::disk::linked_memory_target(memory_dir.path());
-        crate::storage::disk::create_linked_memory_file(&linked, &staging.join("memory.bin"))
-            .unwrap();
         crate::commands::common::atomic_replace_dir(&staging, &created)
             .await
             .unwrap();
@@ -464,7 +435,6 @@ mod tests {
             }
         }
         entries.push(beside);
-        entries.push(created.join("memory.bin"));
         for entry in &entries {
             let meta = std::fs::symlink_metadata(entry).unwrap();
             assert_eq!(
@@ -479,19 +449,6 @@ mod tests {
             0,
             "a link's target is not handed"
         );
-        // The memory file goes with its snapshot, so a delete removes it: its removal takes
-        // a linked file only when its owner is the snapshot directory's.
-        assert_eq!(
-            std::fs::symlink_metadata(&linked).unwrap().uid(),
-            OWNER,
-            "owner of the linked memory file"
-        );
-        crate::storage::disk::remove_linked_memory_file(&created).unwrap();
-        assert!(
-            !linked.exists(),
-            "deleting the snapshot leaves its linked memory file"
-        );
-
         // The owner locks each snapshot for deletion and removes it, as `snapshots delete`
         // does.
         let script = "set -e; for tag in created imported; do \
@@ -506,5 +463,41 @@ mod tests {
             .unwrap();
         assert!(status.success(), "the owner's delete: {status}");
         assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 0);
+    }
+
+    /// A `--memory-dir` snapshot stays root's with its memory file, so root's delete removes
+    /// both, and whatever file its link names keeps its owner.
+    #[cfg(feature = "privileged-tests")]
+    #[tokio::test]
+    async fn a_snapshot_with_its_memory_outside_the_store_stays_roots() {
+        use std::os::unix::fs::MetadataExt;
+        const OWNER: u32 = 54321;
+        let data = tempfile::tempdir().unwrap();
+        let snapshots = data.path().join("snapshots");
+        std::fs::create_dir(&snapshots).unwrap();
+        std::os::unix::fs::chown(&snapshots, Some(OWNER), Some(OWNER)).unwrap();
+        let staging = snapshots.join("created.creating");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("config.json"), b"{}").unwrap();
+        let memory_dir = tempfile::tempdir().unwrap();
+        let linked = crate::storage::disk::linked_memory_target(memory_dir.path());
+        crate::storage::disk::create_linked_memory_file(&linked, &staging.join("memory.bin"))
+            .unwrap();
+        let created = snapshots.join("created");
+        crate::commands::common::atomic_replace_dir(&staging, &created)
+            .await
+            .unwrap();
+        for entry in [&created, &created.join("config.json"), &linked] {
+            assert_eq!(
+                std::fs::symlink_metadata(entry).unwrap().uid(),
+                0,
+                "owner of {}",
+                entry.display()
+            );
+        }
+        crate::storage::disk::remove_snapshot_dir(&created)
+            .await
+            .unwrap();
+        assert!(!linked.exists() && !created.exists());
     }
 }

@@ -1095,10 +1095,14 @@ impl StateManager {
 
     /// Publish the state written at `temp` as `state` (`publish_state`).
     fn publish(&self, temp: &Path, state: &Path) -> std::io::Result<()> {
-        let plain = *self
+        publish_state(temp, state, self.on_tmpfs())
+    }
+
+    /// Whether the states are on tmpfs (`rename_replaces`), where no write waits for a disk.
+    fn on_tmpfs(&self) -> bool {
+        *self
             .rename_replaces
-            .get_or_init(|| rename_replaces(self.dir()));
-        publish_state(temp, state, plain)
+            .get_or_init(|| rename_replaces(self.dir()))
     }
 
     /// Initialize state directory
@@ -2713,9 +2717,13 @@ impl StateManager {
     /// Returns `Ok(None)` without writing anything if the state file does not
     /// exist (e.g. the VM was deleted concurrently by `delete_state`), so a
     /// late update cannot resurrect a deleted VM's state file.
+    ///
+    /// The health monitor calls this at every check. The files are worked on off the calling
+    /// thread, unless they are on tmpfs: a disk can keep a write waiting, and the thread may be
+    /// the one that carries the VM's network.
     pub async fn update_state<F>(&self, vm_id: &str, mutate: F) -> Result<Option<VmState>>
     where
-        F: FnOnce(&mut VmState),
+        F: FnOnce(&mut VmState) + Send + 'static,
     {
         self.check_layout_for_read()?;
         let state_file = self.state_file(vm_id);
@@ -2733,72 +2741,85 @@ impl StateManager {
             return Ok(None);
         }
 
-        // Acquire exclusive lock (blocks if another process has lock)
-        let flock = lock_state_file(&lock_file, FlockArg::LockExclusive)
-            .context("acquiring exclusive lock for state update")?;
+        let on_tmpfs = self.on_tmpfs();
+        let vm_id = vm_id.to_string();
+        let update = move || -> Result<Option<VmState>> {
+            // Acquire exclusive lock (blocks if another process has lock)
+            let flock = lock_state_file(&lock_file, FlockArg::LockExclusive)
+                .context("acquiring exclusive lock for state update")?;
 
-        // CRITICAL: Hold lock across entire read-modify-write
-        let result: Result<Option<VmState>> = (|| {
-            // Load current state. The file may have been deleted while we
-            // waited for the lock (delete_state holds the same lock) - treat
-            // that as "nothing to update" rather than recreating it.
-            let state_json = match std::fs::read_to_string(&state_file) {
-                Ok(json) => json,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // We may have reopened the lock after a deleter retired
-                    // its inode. Retire this no-op lock under the same guard.
-                    remove_if_exists(&temp_file).context("deleting orphan temporary state")?;
-                    remove_if_exists(&lock_file).context("deleting unused state lock")?;
-                    tracing::debug!(
-                        vm_id = vm_id,
-                        path = %state_file.display(),
-                        "update_state: state file deleted concurrently, skipping update"
-                    );
-                    return Ok(None);
+            // CRITICAL: Hold lock across entire read-modify-write
+            let result: Result<Option<VmState>> = (|| {
+                // Load current state. The file may have been deleted while we
+                // waited for the lock (delete_state holds the same lock) - treat
+                // that as "nothing to update" rather than recreating it.
+                let state_json = match std::fs::read_to_string(&state_file) {
+                    Ok(json) => json,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // We may have reopened the lock after a deleter retired
+                        // its inode. Retire this no-op lock under the same guard.
+                        remove_if_exists(&temp_file).context("deleting orphan temporary state")?;
+                        remove_if_exists(&lock_file).context("deleting unused state lock")?;
+                        tracing::debug!(
+                            vm_id,
+                            path = %state_file.display(),
+                            "update_state: state file deleted concurrently, skipping update"
+                        );
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e).context("reading VM state for update"),
+                };
+                let mut state: VmState =
+                    serde_json::from_str(&state_json).context("parsing VM state for update")?;
+
+                // Apply caller's modification. An acknowledged restore stays acknowledged
+                // whatever the closure does, unless it made the state another process's:
+                // `snapshot create` relies on it never going back.
+                let mut before = Published::of(&state);
+                before.lifecycle_ready = false;
+                mutate(&mut state);
+                before.keep(&mut state);
+                state.last_updated = jiff::Timestamp::now();
+
+                // Write to temp file
+                let state_json = serde_json::to_string_pretty(&state)?;
+                std::fs::write(&temp_file, &state_json)
+                    .context("writing temp state file for update")?;
+
+                // Set permissions (world-readable so non-root can list VMs)
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let permissions = std::fs::Permissions::from_mode(0o644);
+                    std::fs::set_permissions(&temp_file, permissions)
+                        .context("setting file permissions on state file")?;
                 }
-                Err(e) => return Err(e).context("reading VM state for update"),
-            };
-            let mut state: VmState =
-                serde_json::from_str(&state_json).context("parsing VM state for update")?;
 
-            // Apply caller's modification. An acknowledged restore stays acknowledged
-            // whatever the closure does, unless it made the state another process's:
-            // `snapshot create` relies on it never going back.
-            let mut before = Published::of(&state);
-            before.lifecycle_ready = false;
-            mutate(&mut state);
-            before.keep(&mut state);
-            state.last_updated = jiff::Timestamp::now();
+                // Published whole (`publish_state`).
+                publish_state(&temp_file, &state_file, on_tmpfs)
+                    .context("renaming temp state file for update")?;
 
-            // Write to temp file
-            let state_json = serde_json::to_string_pretty(&state)?;
-            std::fs::write(&temp_file, &state_json)
-                .context("writing temp state file for update")?;
+                Ok(Some(state))
+            })();
 
-            // Set permissions (world-readable so non-root can list VMs)
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let permissions = std::fs::Permissions::from_mode(0o644);
-                std::fs::set_permissions(&temp_file, permissions)
-                    .context("setting file permissions on state file")?;
-            }
+            // Release lock (held until this point)
+            // NOTE: We intentionally do NOT delete lock files - see allocate_loopback_ip comment
+            flock
+                .unlock()
+                .map_err(|(_, err)| err)
+                .context("releasing lock after state update")?;
 
-            // Published whole (`publish_state`).
-            self.publish(&temp_file, &state_file)
-                .context("renaming temp state file for update")?;
-
-            Ok(Some(state))
-        })();
-
-        // Release lock (held until this point)
-        // NOTE: We intentionally do NOT delete lock files - see allocate_loopback_ip comment
-        flock
-            .unlock()
-            .map_err(|(_, err)| err)
-            .context("releasing lock after state update")?;
-
-        result
+            result
+        };
+        if on_tmpfs {
+            // Nothing here waits for a disk.
+            return update();
+        }
+        // One piece of work: with the lock held across an await, another task of this process
+        // could wait for it on the only runtime thread, and the holder would never go on.
+        crate::utils::off_thread(update)
+            .await
+            .context("updating a VM's state")?
     }
 
     /// Read VM state under the per-VM lock and hand it to `inspect`, still under the lock.
@@ -2885,16 +2906,16 @@ impl StateManager {
         health_status: super::HealthStatus,
         exit_code: Option<i32>,
     ) -> Result<Option<super::HealthStatus>> {
-        let mut previous_status = None;
-        self.update_state(vm_id, |state| {
-            previous_status = Some(state.health_status);
+        let (previous, previous_status) = std::sync::mpsc::channel();
+        self.update_state(vm_id, move |state| {
+            let _ = previous.send(state.health_status);
             state.health_status = health_status;
             if exit_code.is_some() {
                 state.exit_code = exit_code;
             }
         })
         .await?;
-        Ok(previous_status)
+        Ok(previous_status.try_recv().ok())
     }
 
     /// Record a host-side vsock transport reset for this VM by bumping the
@@ -5387,6 +5408,34 @@ mod tests {
         assert_eq!(second, "", "the second listing warned again");
     }
 
+    /// The health monitor's write of the state, which a disk can keep waiting, leaves the
+    /// runtime's thread to the other tasks. `snapshot run` has one, and its VM's network is one
+    /// of those tasks.
+    #[tokio::test]
+    async fn a_state_write_that_waits_for_the_disk_stops_no_other_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        // As on a disk, wherever the test's directory is.
+        manager.rename_replaces.set(false).unwrap();
+        let state = named_state("vm-waits", "waits");
+        manager.save_state(&state).await.unwrap();
+        let (go_on, written) = crate::utils::file_that_waits(&manager.temp_file("vm-waits"));
+        let (previous, ()) = tokio::join!(
+            manager.update_health_status("vm-waits", crate::state::HealthStatus::Healthy, None),
+            async {
+                let _ = go_on.send(());
+            }
+        );
+        let (others_ran, written) = written.join().unwrap();
+        assert!(
+            others_ran,
+            "the write of the state held the runtime's thread"
+        );
+        assert_eq!(previous.unwrap(), Some(state.health_status));
+        let written: VmState = serde_json::from_slice(&written).unwrap();
+        assert_eq!(written.health_status, crate::state::HealthStatus::Healthy);
+    }
+
     /// A writer killed between the exchange and the unlink leaves the new state published
     /// and the state it replaced at the temporary name. No reader takes that for the
     /// current state; the next write removes it, and so does the sweep once the VM's
@@ -5617,7 +5666,9 @@ mod tests {
 
     /// Hot single-VM state operations (`save_state`, `load_state`, `update_state`,
     /// `delete_state`) and runtime-dir removal must not spawn Tokio blocking-pool OS threads
-    /// (`clone`/`clone3`), which contend on kernel `tasklist_lock` at high start rates.
+    /// (`clone`/`clone3`), which contend on kernel `tasklist_lock` at high start rates. That
+    /// holds for states on tmpfs, where a host that starts many VMs has them; on a disk
+    /// `update_state` uses one, since a write there can wait.
     #[test]
     fn state_lifecycle_and_runtime_dir_spawn_no_os_threads() {
         const CHILD_ENV: &str = "FCVM_TEST_NO_CLONE_STATE_CHILD";
@@ -5639,6 +5690,8 @@ mod tests {
 
             rt.block_on(async {
                 let manager = StateManager::new(dir.path().to_path_buf());
+                // As on tmpfs, wherever the test's directory is.
+                manager.rename_replaces.set(true).unwrap();
                 manager.init().await.expect("init");
                 let state = named_state("vm-noclone", "noclone-slot");
                 manager.save_state(&state).await.expect("save_state");
