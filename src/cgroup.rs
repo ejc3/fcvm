@@ -140,6 +140,10 @@ use tracing::{debug, info, warn};
 pub const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
 /// Environment variable naming the scopes' parent below the root, or `none`.
 pub const PARENT_ENV: &str = "FCVM_CGROUP_PARENT";
+/// Environment variable naming an existing cgroup, as a path below the cgroup2 root, that this
+/// process joins instead of making a scope ([`join`]). For a launcher of many short VMs, which
+/// makes a few such groups once ([`shared_groups`]) and spreads its VMs over them.
+pub const JOIN_ENV: &str = "FCVM_CGROUP_JOIN";
 /// The default parent.
 pub const DEFAULT_PARENT: &str = "fcvm.slice";
 
@@ -770,6 +774,52 @@ pub fn enter(
     })
 }
 
+/// Make `count` cgroups `<DEFAULT_PARENT>/<name>-<k>`, each with a memory controller of its own,
+/// and return their paths below the root, for [`JOIN_ENV`]. They are kept: a later caller with
+/// the same `name` gets the same ones, and the sweep, which removes scopes, leaves them.
+///
+/// The kernel keeps a page LRU, with one lock, per memory cgroup and NUMA node. VMs that
+/// populate and free memory at a high rate in one cgroup serialize on that lock, and a scope for
+/// each VM costs a `mkdir` and an `rmdir` in one directory. A few lasting groups cost neither.
+pub fn shared_groups(h: &Hierarchy, name: &str, count: usize) -> Result<Vec<PathBuf>> {
+    let relative = PathBuf::from(DEFAULT_PARENT);
+    let parent = h.root.join(&relative);
+    if let Some(reason) = [&h.root, &parent]
+        .into_iter()
+        .filter(|level| level.exists())
+        .find_map(|level| no_domain_below(level))
+    {
+        bail!(reason);
+    }
+    let make = |path: &Path| match (h.mkdir)(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            Err(e).with_context(|| format!("creating {}", path.display()))
+        }
+        _ => Ok(()),
+    };
+    make(&parent)?;
+    enable_memory_below(&h.root, &parent)
+        .with_context(|| format!("enabling the memory controller below {}", parent.display()))?;
+    (0..count)
+        .map(|k| {
+            let group = format!("{name}-{k}");
+            make(&parent.join(&group))?;
+            Ok(relative.join(group))
+        })
+        .collect()
+}
+
+/// Move `pid` into the existing cgroup `group`, a path below the root ([`JOIN_ENV`]). Nothing is
+/// made, and nothing is moved back or removed when the process exits.
+fn join(h: &Hierarchy, group: &str, pid: u32) -> Result<()> {
+    let Placement::Under(relative) = Placement::from_env_value(Some(group))? else {
+        bail!("{JOIN_ENV}={group:?} names no cgroup");
+    };
+    let procs = h.root.join(relative).join("cgroup.procs");
+    write_interface(&procs, &pid.to_string())
+        .with_context(|| format!("writing {pid} to {}", procs.display()))
+}
+
 /// Whether `cmd` runs in a VM scope, and with what `--no-swap`: `podman run`, `podman
 /// prepare`, `snapshot run`, `snapshot serve` and `snapshot hold`, the commands that start a
 /// VMM or keep a guest's memory. Other commands stay where they are.
@@ -819,9 +869,17 @@ fn own_cgroup() -> Option<PathBuf> {
 }
 
 /// Enter this process's VM scope, first thing in a command that starts a VM or a memory
-/// server. `Ok(None)` when no scope could be entered and none is required; an error when
-/// `--no-swap` was asked for and cannot be honoured, or `FCVM_CGROUP_PARENT` is invalid.
+/// server. `Ok(None)` when no scope could be entered and none is required, or when the process
+/// joined the group [`JOIN_ENV`] names; an error when `--no-swap` was asked for and cannot be
+/// honoured, or `FCVM_CGROUP_PARENT` is invalid. `--no-swap` sets a limit on the VM's own scope,
+/// so it is not combined with a joined group: the scope is made as if none was named.
 pub fn enter_this_process(no_swap: bool) -> Result<Option<VmScope>> {
+    if let Some(group) = std::env::var(JOIN_ENV).ok().filter(|_| !no_swap) {
+        match join(&Hierarchy::system(), &group, std::process::id()) {
+            Ok(()) => return Ok(None),
+            Err(e) => warn!(error = %format!("{e:#}"), "did not join the cgroup {JOIN_ENV} names"),
+        }
+    }
     let value = std::env::var(PARENT_ENV).ok();
     let placement = Placement::from_env_value(value.as_deref())?;
     let pid = std::process::id();
@@ -1396,6 +1454,44 @@ mod tests {
         assert!(!parent.join("fcvm-200-9.scope").exists());
         assert!(parent.join("fcvm-50001-7.scope").exists());
         assert!(parent.join("fcvm-50000-7.scope").exists());
+    }
+
+    /// The groups a launcher spreads its VMs over: made once with a memory controller each, the
+    /// same ones for the next launcher, and never taken for a dead scope by the sweep. Joining
+    /// one moves the process there and makes nothing.
+    #[test]
+    fn shared_groups_are_made_once_and_joined_without_a_scope() {
+        let (_dir, h) = fake_root(true);
+        let groups = shared_groups(&h, "starts", 3).unwrap();
+        assert_eq!(
+            groups,
+            ["starts-0", "starts-1", "starts-2"].map(|g| Path::new("fcvm.slice").join(g))
+        );
+        for group in &groups {
+            assert!(h.root.join(group).join("memory.current").exists());
+        }
+        assert_eq!(shared_groups(&h, "starts", 3).unwrap(), groups);
+
+        join(&h, groups[1].to_str().unwrap(), 4242).unwrap();
+        let procs = |group: &Path| {
+            std::fs::read_to_string(h.root.join(group).join("cgroup.procs")).unwrap()
+        };
+        assert_eq!(procs(&groups[1]), "4242");
+        assert_eq!(procs(&groups[0]), "");
+        assert_eq!(
+            dead_scopes(&h.root.join(DEFAULT_PARENT), &nobody),
+            Vec::<PathBuf>::new()
+        );
+        assert!(join(&h, "fcvm.slice/starts-9", 4242).is_err());
+        assert!(join(&h, "../outside", 4242).is_err());
+        assert!(join(&h, "none", 4242).is_err());
+    }
+
+    /// Without a memory controller a group has no page LRU of its own, so none are made.
+    #[test]
+    fn shared_groups_need_the_memory_controller() {
+        let (_dir, h) = fake_root(false);
+        assert!(shared_groups(&h, "starts", 2).is_err());
     }
 
     fn default_placement() -> Placement {
