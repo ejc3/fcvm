@@ -74,13 +74,21 @@ mod tests {
     fn no_test_mutates_the_process_environment_outside_this_module() {
         let needles = [format!("{}_var(", "set"), format!("{}_var(", "remove")];
         // (file name, exact source line) of every permitted production write.
-        // Listed here rather than excluded by location: there is exactly one,
-        // it runs before any thread exists, and a second one deserves to be
-        // read before it is added.
-        let production_writers = [(
-            "utils.rs",
-            format!(r#"unsafe {{ std::env::{}_var("PATH", updated) }};"#, "set"),
-        )];
+        // Listed here rather than excluded by location: each runs from `main`
+        // before any thread exists, and another one deserves to be read before
+        // it is added. The second takes `FCVM_EXIT_WITH_PARENT` out of the
+        // environment, so an fcvm this one starts does not arm its own
+        // parent-death signal against the wrong parent and exit.
+        let production_writers = [
+            (
+                "utils.rs",
+                format!(r#"unsafe {{ std::env::{}_var("PATH", updated) }};"#, "set"),
+            ),
+            (
+                "utils.rs",
+                format!("std::env::{}_var(EXIT_WITH_PARENT_ENV);", "remove"),
+            ),
+        ];
 
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
