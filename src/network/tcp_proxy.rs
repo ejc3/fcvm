@@ -15,13 +15,16 @@ use tracing::{debug, info, warn};
 use super::source_limit::{is_relay_address, Counts, Source};
 use super::PortMapping;
 
-/// Port the proxy relay binds on inside the VM's network namespace.
+/// Port the proxy relay listens on: inside the VM's network namespace in routed mode, on the
+/// VM's veth address in the host's namespace in bridged mode.
 /// fc-agent connects to `gateway:<this_port>` for HTTP proxy access.
-/// Uses a high port to avoid colliding with common application ports (8080, 3128, etc.)
-/// that container processes might try to reach on the gateway.
-pub const PROXY_RELAY_PORT: u16 = 41480;
+/// It is away from common application ports (8080, 3128, etc.) that container processes
+/// might try to reach on the gateway, and below the ports the kernel assigns (32768 up by
+/// default): any host process listening on every address with a port the kernel chose could
+/// otherwise hold this number, and the bridged VM would not start (EADDRINUSE).
+pub const PROXY_RELAY_PORT: u16 = 31480;
 /// The port of the relay for the HTTPS proxy when it is not the HTTP one.
-pub const HTTPS_PROXY_RELAY_PORT: u16 = 41481;
+pub const HTTPS_PROXY_RELAY_PORT: u16 = 31481;
 
 /// Run a closure inside a network namespace, restoring the original namespace afterward.
 ///
@@ -1274,6 +1277,16 @@ mod tests {
         assert_eq!(addr.to_string(), "127.0.0.1:3128");
         let error = parse_proxy_addr("http://user:secret@no-such-host.invalid:3128").unwrap_err();
         assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+    }
+
+    /// The relays' fixed ports are below the kernel's default ephemeral range, so no socket
+    /// that asked for port 0 holds one when a bridged VM binds it in the host's namespace.
+    #[test]
+    fn the_relay_ports_are_never_assigned_by_the_kernel() {
+        for port in [PROXY_RELAY_PORT, HTTPS_PROXY_RELAY_PORT] {
+            assert!((1024..32768).contains(&port), "relay port {port}");
+        }
+        assert_ne!(PROXY_RELAY_PORT, HTTPS_PROXY_RELAY_PORT);
     }
 
     /// The guest's URL for a relay keeps the proxy's credentials and names the relay.
