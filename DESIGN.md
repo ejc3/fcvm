@@ -3333,6 +3333,86 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 - KVM handles scheduling efficiently
 - Minimal overhead when VMs are idle
 
+### Starts demo: where start->ready goes at 128 and 512 in flight
+
+Measured 2026-12-21 on one c8gd.metal-48xl (192 cores, stock 7.0.0-1018-aws), main at
+a5d241f41, `fcvm fleet starts-demo` as root with 8 stores, 16 or 64 clones in flight per store,
+192 pooled namespaces per store filled before load, a viewer connected, 30 s warm-up, then a
+60 s window whose receipts were fetched every second. A bpftrace script followed every clone
+the demo forked and stamped each step in the kernel. Receipts are joined to clones by name
+(`starts-<vm_seq>`); every verified receipt in the window joined (27,400 to 29,900 a cell).
+
+| step (p50 / p90 ms) | marker | 128 in flight | 512 in flight |
+|---|---|---|---|
+| spawn | demo fork to exec of `fcvm snapshot run` | 3.0 / 9.4 | 3.4 / 4.5 |
+| setup | exec to exec of the VMM | 13.6 / 39.8 | 11.5 / 17.6 |
+| vmm | VMM exec to its first bind | 1.1 / 1.9 | 1.0 / 1.4 |
+| load | first bind to first KVM_RUN (resume) | 18.6 / 37.9 | 14.9 / 22.9 |
+| guest | resume to the VMM writing `OK ` to the demo | 73.0 / 122.3 | 299.2 / 517.5 |
+| handoff | that `OK ` to the demo's `d_ready_us` | 45.1 / 75.1 | 152.7 / 401.0 |
+| ready | receipt `d_ready_us` | 166.1 / 225.7 | 500.4 / 874.5 |
+
+(One cell each, 128-h1 and 512-h1. Repeats: 128 ready 169.5, 512 ready 526.0 and 513.8 with the
+same split. Verified starts/s: 498 and 474.)
+
+fcvm's own stages do not grow. The two that grow are on the demo's side of the vsock socket.
+Splitting "guest" with the VMM's `accept4` and its read of `CONNECT ` (512-h1, 44,256 clones;
+128-h1 from a 15 s trace of 5,460):
+
+| p50 ms after resume | 128 | 512 |
+|---|---|---|
+| VMM binds the vsock socket (from `--vsock-dir`) | -0.6 | -0.6 |
+| VMM accepts the demo's connection | 48.6 | 157.2 |
+| VMM reads the demo's `CONNECT ` | 72.6 | 296.5 |
+| VMM writes `OK ` (the guest answered) | +0.1 after the read | +0.1 after the read |
+
+Of 512's 500 ms, about 157 ms passes before the demo connects to a socket that already exists,
+then 116 ms before it writes `CONNECT ` on the connected socket, then 153 ms before it reads the
+`OK `. At 128 the same three gaps are 49, 12 and 45 ms. The guest answers in 0.1 ms both times.
+
+Off-CPU time by kernel stack (sched_switch, 15 s per cell, every task a clone owns and every
+demo thread):
+
+- Clone tasks are not waiting for a CPU: runqueue time is under 0.2 ms a clone in every stage.
+  From resume to `OK `, the vCPU thread runs 27.7 ms (128) and 30.1 ms (512) and is then
+  blocked 44.9 and 299.0 ms: the guest is idle, waiting for the `CONNECT `. The VMM's main
+  thread sits in `ep_poll` for that time.
+- The demo's 32 tokio workers are mostly parked: 25.0 s/s (128) and 23.6 s/s (512) of thread
+  time in `futex_wait`. Of the rest, 1.88 and 1.28 s/s is `unix_seqpacket_recvmsg` under
+  `__sys_recvfrom`, which is consistent with std's `Command::spawn` waiting for the child's
+  exec while it holds a worker; 0.35 and 0.48 s/s is page faults waiting on the demo's
+  `mmap_lock` (`lock_mm_and_find_vma`), which `dup_mmap` holds for each fork. Runqueue time
+  is 10 and 3 ms/s.
+- The one demo wait that changes with concurrency is `ep_poll`: 65.5 ms/s at 128 and under
+  1.3 ms/s at 512. At 512 almost no worker sleeps in the I/O driver.
+
+All three demo-side gaps are the time from a readiness event to the task being polled again:
+`UnixStream::connect` awaits writable readiness after the kernel connect, `read_line` awaits
+readable readiness, and the poll for the socket's existence sleeps 2 ms between checks. With
+512 tasks each sleeping 2 ms, the driver has a timer due at least every few microseconds, so
+the worker that holds it never sleeps long in `epoll_wait`. The demo's tasks wait while its
+threads are idle and nothing in the kernel is contended. That points at the demo's runtime,
+not at fcvm or the host. The mechanism inside the runtime (a long global queue, the time
+driver, or workers blocked in `spawn` and page faults holding tasks in their local queues) is
+not measured yet.
+
+**Fix sketch (not implemented).** Two changes in `execute_real_vm_cycle`
+(`src/fleet/starts.rs`), measured each alone in one A/B before either lands:
+
+1. Wait for the socket without a 2 ms timer per clone: an inotify watch on the demo's vsock
+   directories, one for the demo, which wakes the clone's task when `vsock.sock` is created,
+   or `connect` retried on `ENOENT` from a single readiness source. This removes up to
+   256,000 timer expirations a second at 512 in flight.
+2. Take the fork off the async workers: run `cmd.spawn()` on a dedicated spawner thread (or
+   `spawn_blocking`), so a worker never waits in fork and exec while tasks sit in its queue.
+
+The measurement that picks between them is tokio's runtime metrics in the demo, per second:
+global queue depth, worker park and unpark counts, and the time from a task's wake to its
+poll. The A/B is the same cells (8 stores, 16 and 64 per store), reading `d_ready_us` and the
+three gaps above. These numbers are the demo's measuring path, so they bound what the demo
+reports, not how fast fcvm starts a clone: the p50s of a clone's own steps from fork to resume
+sum to 36 ms at 128 and 31 ms at 512.
+
 ---
 
 ## Security Considerations
