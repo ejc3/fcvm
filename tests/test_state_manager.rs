@@ -1591,7 +1591,9 @@ async fn readers_never_see_a_state_being_written() {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let written = writes.load(std::sync::atomic::Ordering::Relaxed);
                 manager
-                    .update_state("vm-busy", |state| state.exit_code = Some(written as i32))
+                    .update_state("vm-busy", move |state| {
+                        state.exit_code = Some(written as i32)
+                    })
                     .await
                     .unwrap()
                     .expect("the state is there");

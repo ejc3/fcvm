@@ -2379,25 +2379,26 @@ pub async fn publish_lifecycle_ready(
         expected_start
     );
 
-    let mut identity_matched = false;
-    let updated = state_manager
-        .update_state(&expected_vm_id, |state| {
-            if state.vm_id == expected_vm_id
+    let ours = {
+        let vm_id = expected_vm_id.clone();
+        move |state: &VmState| {
+            state.vm_id == vm_id
                 && state.pid == Some(expected_pid)
                 && state.pid_start_time == Some(expected_start)
-            {
+        }
+    };
+    let is_ours = ours.clone();
+    let updated = state_manager
+        .update_state(&expected_vm_id, move |state| {
+            if is_ours(state) {
                 state.lifecycle_ready = true;
-                identity_matched = true;
             }
         })
         .await
-        .context("publishing VM lifecycle readiness")?;
+        .context("publishing VM lifecycle readiness")?
+        .context("VM state disappeared before lifecycle readiness could be published")?;
     anyhow::ensure!(
-        updated.is_some(),
-        "VM state disappeared before lifecycle readiness could be published"
-    );
-    anyhow::ensure!(
-        identity_matched,
+        ours(&updated),
         "VM state identity changed before lifecycle readiness could be published"
     );
 
@@ -7370,22 +7371,17 @@ pub async fn publish_restore_acknowledged(
         identity.0.is_some() && identity.1.is_some(),
         "cannot record a restore's acknowledgement for a state without a process identity"
     );
-    let mut identity_matched = false;
     let updated = state_manager
-        .update_state(&vm_state.vm_id, |state| {
+        .update_state(&vm_state.vm_id, move |state| {
             if (state.pid, state.pid_start_time) == identity {
                 state.restore_acknowledged = true;
-                identity_matched = true;
             }
         })
         .await
-        .context("recording the restore's acknowledgement")?;
+        .context("recording the restore's acknowledgement")?
+        .context("VM state disappeared before the restore's acknowledgement could be recorded")?;
     anyhow::ensure!(
-        updated.is_some(),
-        "VM state disappeared before the restore's acknowledgement could be recorded"
-    );
-    anyhow::ensure!(
-        identity_matched,
+        (updated.pid, updated.pid_start_time) == identity,
         "VM state identity changed before the restore's acknowledgement could be recorded"
     );
     vm_state.restore_acknowledged = true;
@@ -8230,8 +8226,9 @@ async fn begin_source_boundary(
     vm_id: &str,
 ) -> Result<Option<String>> {
     let token = uuid::Uuid::new_v4().simple().to_string();
+    let recorded = token.clone();
     let written = state_manager
-        .update_state(vm_id, |state| state.boundary_token = Some(token.clone()))
+        .update_state(vm_id, |state| state.boundary_token = Some(recorded))
         .await
         .map_err(|error| {
             error.context(PrepareNotSent {
@@ -8568,7 +8565,7 @@ async fn record_source_gate_in(
     closed: bool,
 ) {
     match state_manager
-        .update_state(vm_id, |state| {
+        .update_state(vm_id, move |state| {
             state.network_gate_closed = closed;
             if !closed {
                 state.boundary_token = None;
@@ -12824,7 +12821,7 @@ mod tests {
         // An update that hands the state to another process does not hand it the flag.
         let start = clone.pid_start_time.unwrap();
         manager
-            .update_state(vm_id, |state| {
+            .update_state(vm_id, move |state| {
                 state.pid_start_time = Some(start + 1);
                 state.restore_acknowledged = false;
             })

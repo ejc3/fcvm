@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::types::{CacheRequest, CacheVerdict, LogLine, SharedCacheVerdict};
+use crate::stdio::{self, Stream};
 
 /// Upper bound on waiting for fc-agent to close the cache handshake connection.
 ///
@@ -136,7 +137,11 @@ pub(crate) async fn run_status_listener(
             if let Some(crate::health::ContainerStart::Running { healthcheck }) =
                 crate::health::ContainerStart::from_message(msg)
             {
-                crate::health::write_container_start(runtime_dir, healthcheck)?;
+                let dir = runtime_dir.to_path_buf();
+                crate::utils::off_thread(move || {
+                    crate::health::write_container_start(&dir, healthcheck)
+                })
+                .await??;
                 container_started.notify_one();
                 info!(vm_id = %vm_id, healthcheck, "Container ready notification received");
             } else if let Some(code_str) = msg.strip_prefix("exit:") {
@@ -145,7 +150,9 @@ pub(crate) async fn run_status_listener(
                 // guest reboot, and a monitor that saw it at once would persist Stopped
                 // and end, leaving the relaunched VM with no health monitor. It is read
                 // at the monitor's next poll, as before.
-                std::fs::write(&exit_file, format!("{}\n", code_str))
+                let (file, code) = (exit_file.clone(), format!("{code_str}\n"));
+                crate::utils::off_thread(move || std::fs::write(file, code))
+                    .await?
                     .with_context(|| format!("writing exit file: {:?}", exit_file))?;
                 info!(
                     vm_id = %vm_id,
@@ -939,67 +946,6 @@ async fn accept_unless_drained(
     }
 }
 
-/// Whether writes to `fd` can block on a downstream reader (pipe, socket, tty, etc.).
-///
-/// Regular files and `/dev/null` do not block on a peer consumer, so `run_output_listener`
-/// writes to them inline without spawning a helper thread. Pipes, sockets, terminals, and
-/// unknown descriptors offload blocking writes to a lazily-spawned writer thread so a
-/// stalled consumer cannot freeze a single-threaded Tokio runtime.
-fn stream_may_block(fd: libc::c_int) -> bool {
-    // SAFETY: fstat writes into a valid MaybeUninit stat buffer for `fd`.
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-        return true;
-    }
-    // SAFETY: fstat returned 0, so `st` is initialized.
-    let st = unsafe { st.assume_init() };
-    let file_type = st.st_mode & libc::S_IFMT;
-    if file_type == libc::S_IFREG {
-        return false;
-    }
-    if file_type == libc::S_IFCHR {
-        let mut null_st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: stat reads a static NUL-terminated path into a valid stat buffer.
-        if unsafe { libc::stat(c"/dev/null".as_ptr(), null_st.as_mut_ptr()) } == 0 {
-            // SAFETY: stat returned 0, so `null_st` is initialized.
-            let null_st = unsafe { null_st.assume_init() };
-            if st.st_dev == null_st.st_dev && st.st_rdev == null_st.st_rdev {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Bounded writer thread for blocking-mode stdout/stderr forwarding.
-///
-/// Capacity 64 preserves backpressure into the guest once the downstream pipe fills,
-/// while keeping blocking `write(2)` calls off the async runtime thread.
-struct BlockingOutputWriter {
-    tx: tokio::sync::mpsc::Sender<(bool, String)>,
-    done: tokio::sync::oneshot::Receiver<()>,
-}
-
-impl BlockingOutputWriter {
-    fn spawn() -> std::io::Result<Self> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, String)>(64);
-        let (done_tx, done) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("output-writer".into())
-            .spawn(move || {
-                while let Some((is_stdout, content)) = rx.blocking_recv() {
-                    if is_stdout {
-                        let _ = crate::utils::write_whole_line(&mut std::io::stdout(), &content);
-                    } else {
-                        let _ = crate::utils::write_whole_line(&mut std::io::stderr(), &content);
-                    }
-                }
-                let _ = done_tx.send(());
-            })?;
-        Ok(Self { tx, done })
-    }
-}
-
 /// The stream name of fc-agent's own lines on the output connection (`AGENT_STREAM` in
 /// fc-agent/src/output.rs).
 const AGENT_STREAM: &str = "agent";
@@ -1036,33 +982,6 @@ pub(crate) async fn run_output_listener(
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding output listener to {}", socket_path))?;
-
-    // In non-blocking mode, use a bounded channel + writer thread so the
-    // listener never blocks on stdout/stderr. Messages are dropped when the
-    // channel is full, preventing backpressure from cascading into the container.
-    let nb_tx = if non_blocking_output && emit_output {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, String)>(1024);
-        std::thread::Builder::new()
-            .name("output-writer".into())
-            .spawn(move || {
-                for (is_stdout, content) in rx {
-                    if is_stdout {
-                        let _ = crate::utils::write_whole_line(&mut std::io::stdout(), &content);
-                    } else {
-                        let _ = crate::utils::write_whole_line(&mut std::io::stderr(), &content);
-                    }
-                }
-            })
-            .expect("spawn output writer thread");
-        info!(vm_id = %vm_id, "Non-blocking output mode: dropping messages when pipe is full");
-        Some(tx)
-    } else {
-        None
-    };
-    let offload_blocking_writes = emit_output
-        && !non_blocking_output
-        && (stream_may_block(libc::STDOUT_FILENO) || stream_may_block(libc::STDERR_FILENO));
-    let mut blocking_writer: Option<BlockingOutputWriter> = None;
 
     info!(socket = %socket_path, "Output listener started");
 
@@ -1154,54 +1073,20 @@ pub(crate) async fn run_output_listener(
                                 crate::utils::log_agent_line(content);
                                 continue;
                             } else {
-                                // write_whole_line instead of println!/eprintln!: println!
-                                // panics on a write error, which kills the listener task
-                                // and stops draining the vsock, deadlocking the container.
-                                // It also writes the line in one call, so a record on the
-                                // other stream cannot land inside it.
-                                let is_stdout = stream == "stdout";
                                 // `podman prepare` reserves stdout for its single JSON result
                                 // and stderr for host diagnostics, so it forwards nothing here.
                                 // The line is still read and discarded, so a silenced guest
                                 // can never backpressure container startup.
                                 if emit_output {
-                                    if let Some(ref tx) = nb_tx {
-                                        // Non-blocking mode: try_send drops if channel full.
-                                        // Writer thread handles the blocking stdout write.
-                                        let _ = tx.try_send((is_stdout, content.to_string()));
-                                    } else if offload_blocking_writes {
-                                        if blocking_writer.is_none() {
-                                            match BlockingOutputWriter::spawn() {
-                                                Ok(writer) => blocking_writer = Some(writer),
-                                                Err(e) => {
-                                                    warn!(vm_id = %vm_id, error = %e, "Failed to spawn output writer thread; writing inline");
-                                                }
-                                            }
-                                        }
-                                        if let Some(ref writer) = blocking_writer {
-                                            let _ =
-                                                writer.tx.send((is_stdout, content.to_string())).await;
-                                        } else if is_stdout {
-                                            let _ = crate::utils::write_whole_line(
-                                                &mut std::io::stdout(),
-                                                content,
-                                            );
-                                        } else {
-                                            let _ = crate::utils::write_whole_line(
-                                                &mut std::io::stderr(),
-                                                content,
-                                            );
-                                        }
-                                    } else if is_stdout {
-                                        let _ = crate::utils::write_whole_line(
-                                            &mut std::io::stdout(),
-                                            content,
-                                        );
+                                    let to = if stream == "stdout" {
+                                        Stream::Out
                                     } else {
-                                        let _ = crate::utils::write_whole_line(
-                                            &mut std::io::stderr(),
-                                            content,
-                                        );
+                                        Stream::Err
+                                    };
+                                    if non_blocking_output {
+                                        stdio::print_or_drop(to, content);
+                                    } else {
+                                        stdio::print(to, content).await;
                                     }
                                 }
                                 lines_forwarded += 1;
@@ -1263,9 +1148,9 @@ pub(crate) async fn run_output_listener(
         }
     }
 
-    if let Some(writer) = blocking_writer {
-        drop(writer.tx);
-        let _ = writer.done.await;
+    if emit_output && !non_blocking_output {
+        stdio::written(Stream::Out).await;
+        stdio::written(Stream::Err).await;
     }
 
     // Clean up
@@ -1948,38 +1833,6 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    /// Without --non-blocking-output: blocking send blocks on a full channel.
-    /// This is what causes the backpressure deadlock in default mode.
-    #[test]
-    fn test_sync_channel_send_blocks_when_full() {
-        let (tx, _rx) = std::sync::mpsc::sync_channel::<String>(1);
-        tx.send("msg1".to_string()).unwrap();
-
-        let result = tx.try_send("msg2".to_string());
-        assert!(result.is_err(), "channel should be full");
-        assert!(matches!(
-            result.unwrap_err(),
-            std::sync::mpsc::TrySendError::Full(_)
-        ));
-    }
-
-    /// With --non-blocking-output: try_send drops messages when channel is full.
-    /// This prevents backpressure from cascading into the container.
-    #[test]
-    fn test_lossy_try_send_drops_on_full_channel() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, String)>(2);
-
-        tx.try_send((true, "line1".to_string())).unwrap();
-        tx.try_send((true, "line2".to_string())).unwrap();
-
-        let result = tx.try_send((true, "line3-dropped".to_string()));
-        assert!(result.is_err(), "try_send should fail on full channel");
-
-        assert_eq!(rx.recv().unwrap().1, "line1");
-        assert_eq!(rx.recv().unwrap().1, "line2");
-        assert!(rx.try_recv().is_err());
-    }
-
     /// Helper: spawn the output listener, wait for socket, return JoinHandle.
     async fn spawn_listener(
         socket_path: &std::path::Path,
@@ -2210,6 +2063,49 @@ mod tests {
             "default listener should be cancelled, not panicked: {:?}",
             err
         );
+    }
+
+    /// The marks of the container's start and exit are written off the runtime's thread. A write
+    /// that waited for the disk there stopped every other task, the VM's network included.
+    #[tokio::test]
+    async fn a_mark_that_waits_for_the_disk_stops_no_other_task() {
+        for (message, file, content) in [
+            ("ready\n", "container-ready.tmp", "ready\n"),
+            ("exit:3\n", "container-exit", "3\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (go_on, written) = crate::utils::file_that_waits(&dir.path().join(file));
+            let socket_path = dir.path().join("status.sock");
+            let listener = tokio::spawn({
+                let (socket, dir) = (socket_path.clone(), dir.path().to_path_buf());
+                async move {
+                    run_status_listener(
+                        socket.to_str().unwrap(),
+                        &dir,
+                        "vm-test",
+                        None,
+                        shared_cache_verdict(CacheVerdict::Pending),
+                        Arc::default(),
+                        Arc::default(),
+                        Arc::default(),
+                    )
+                    .await
+                }
+            });
+            while !socket_path.exists() {
+                tokio::task::yield_now().await;
+            }
+            let mut guest = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+            guest.write_all(message.as_bytes()).await.unwrap();
+            // The listener has the message long before this ends, and its write waits.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = go_on.send(());
+            let (others_ran, written) = written.join().unwrap();
+            assert!(others_ran, "the write of {file} held the runtime's thread");
+            assert_eq!(String::from_utf8(written).unwrap(), content);
+            listener.abort();
+            let _ = listener.await;
+        }
     }
 
     /// An exit notification does not wake the health monitor. A container can exit just
@@ -3207,9 +3103,9 @@ mod tests {
                     .expect("connect mock guest");
                 connected_rx.await.expect("listener accepted");
 
-                // Send 80 lines (> bounded channel capacity) from a spawned task so the
+                // Send more than `stdio` queues for a waiting stream, from a spawned task, so the
                 // listener hits the full stdout pipe and applies backpressure.
-                let line_count = 80usize;
+                let line_count = 800usize;
                 let payload = "p".repeat(512);
                 let sender_payload = payload.clone();
                 let sender = tokio::spawn(async move {

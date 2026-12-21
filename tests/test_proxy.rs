@@ -471,8 +471,8 @@ async fn test_bridged_separate_loopback_proxies() -> Result<()> {
             "a guest proxy URL names the guest's own loopback: {guest_http} {guest_https}"
         );
         anyhow::ensure!(
-            guest_http.contains(":41480") && guest_https.contains(":41481"),
-            "expected relays on ports 41480 and 41481: {guest_http} {guest_https}"
+            guest_http.contains(":31480") && guest_https.contains(":31481"),
+            "expected relays on ports 31480 and 31481: {guest_http} {guest_https}"
         );
 
         for (scheme, guest_url, server, other) in [
