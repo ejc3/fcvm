@@ -54,6 +54,22 @@ declare global {
 
 const at = (b: Box): CSSProperties => ({ left: b.x, top: b.y, width: b.w, height: b.h });
 
+/** The line under a phone. The text after the name is an element of its own, so a narrow screen can give it a second line (phones.css). */
+function PhoneLine({ label }: { label: string }) {
+  const [name, status] = label.split(" · ");
+  return (
+    <span className="phone-line">
+      {name}
+      {status === undefined ? null : (
+        <>
+          <i> · </i>
+          <em>{status}</em>
+        </>
+      )}
+    </span>
+  );
+}
+
 function Bezel({ card }: { card: PhoneCard }) {
   if (!card.bezel || card.bezelOpacity <= 0.001) return null;
   const p = card.pad;
@@ -650,7 +666,7 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
         {view.cards.map((c) =>
           c.labelBox && c.bezelOpacity > 0.001 ? (
             <div key={c.id} className="phone-label" style={{ ...at(c.labelBox), opacity: c.bezelOpacity }} data-testid={`phone-label-${c.id}`}>
-              <span>{c.label}</span>
+              <PhoneLine label={c.label} />
               {view.taps?.tileId === c.id && view.taps.note ? (
                 <span key={askedHere} className={`tap-note${askedHere > 0 ? " asked" : ""}`} data-testid="phone-tap-note">
                   {view.taps.note}
