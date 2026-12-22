@@ -236,6 +236,11 @@ archives = [
 #   guest runs, it gets its own copy of those that the list marks as written. With
 #   prefault_list_map KVM has all of the listed pages mapped for it too, on x86_64
 #   (`snapshot prefault-list`).
+# - the VMM stays on the kernel's global futex hash (PR_FUTEX_HASH). With a hash of its
+#   own, which Linux 6.16 and later give a process with threads, about 4 VMs in 10 that
+#   end soon after their start are destroyed by one kernel worker, one at a time, which falls
+#   behind at 200 VM starts/s (tests/test_futex_hash.rs). The gpu and phone profiles'
+#   pin does not have this.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
@@ -263,8 +268,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/prefault-list-b79c86e5"
-commit = "811bbd7a66be5204183e020aca8122b8cf96aad5"
+branch = "fcvm/futex-global-hash-811bbd7a"
+commit = "12ae9a5c3ae472a4f7b46c269e79a8cf86de8ee7"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
