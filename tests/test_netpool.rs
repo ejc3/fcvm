@@ -1046,6 +1046,45 @@ async fn a_terminated_pool_with_lent_and_ready_namespaces_exits_cleanly() {
     let _ = std::fs::remove_dir_all(&pool.data_dir);
 }
 
+/// A pool started with `--wait` while another still holds the data directory's lock (a demo
+/// restarted while its previous pool drains) serves once that one has stopped, instead of
+/// exiting.
+#[tokio::test(flavor = "current_thread")]
+async fn a_waiting_pool_serves_once_the_previous_one_has_stopped() {
+    let mut previous = Pool::start(1).await;
+    let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
+    command
+        .args(["netpool", "serve", "--slots", "1", "--wait"])
+        .env("FCVM_DATA_DIR", &previous.data_dir)
+        .env("RUST_LOG", "fcvm=info")
+        .stderr(Stdio::piped());
+    common::set_test_pdeathsig(&mut command);
+    let mut next = command.spawn().expect("starting the second pool");
+    let mut log = tokio::io::BufReader::new(next.stderr.take().unwrap()).lines();
+    let mut logged = async |what: &str| loop {
+        let line = tokio::time::timeout(Duration::from_secs(120), log.next_line())
+            .await
+            .unwrap_or_else(|_| panic!("the second pool never logged {what:?}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("the second pool exited before it logged {what:?}"));
+        eprintln!("second pool: {line}");
+        if line.contains(what) {
+            break;
+        }
+    };
+    logged("waiting for the pool that serves this data directory").await;
+
+    // SAFETY: kill takes no pointers; the pid is this test's own child.
+    unsafe { libc::kill(previous.pid as i32, libc::SIGTERM) };
+    let status = previous.child.wait().await.unwrap();
+    assert!(status.success(), "the first pool ended with {status}");
+    logged("namespace pool starting").await;
+
+    previous.pid = next.id().unwrap();
+    previous.child = next;
+    previous.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------
 // Tests with VMs.
 // ---------------------------------------------------------------------------------------

@@ -947,6 +947,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 - A clone with `--publish`, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before.
 - `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
 - Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
+- A second pool in a data directory exits with an error. With `--wait` it waits for the first to stop and then serves, so a service that is restarted while its previous pool still drains gets a pool.
 - A clone's state records its namespace as `netpool: {slot, generation}`; a generation of 2 or more is a recycled namespace.
 
 #### Recycled namespaces (`src/netpool/`)

@@ -99,6 +99,11 @@ pub struct NetpoolServeArgs {
         value_parser = clap::value_parser!(u64).range(..=crate::netpool::server::MAX_STOP_BUDGET_SECS)
     )]
     pub stop_budget_secs: u64,
+
+    /// Wait for a pool that already serves this data directory to stop, then serve. Without
+    /// it a second pool exits with an error.
+    #[arg(long)]
+    pub wait: bool,
 }
 
 // ============================================================================
