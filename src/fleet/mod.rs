@@ -36,6 +36,11 @@ pub async fn cmd_fleet(args: FleetArgs) -> Result<()> {
         FleetCommand::RendersBench(a) => renders::bench(*a).await,
         FleetCommand::RendersReap(a) => renders::reap::cmd(a).await,
         FleetCommand::RendersFrames(a) => renders::frames::cmd(a).await,
+        FleetCommand::GuestRules(a) => {
+            let prefix = agent::addr::Prefix::parse(&a.ipv6_prefix)?;
+            print!("{}", agent::guest_reach::rules_for(&prefix, true)?);
+            Ok(())
+        }
         FleetCommand::StartsDemo(a) => starts::run(*a).await,
     }
 }

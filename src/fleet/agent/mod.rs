@@ -3,6 +3,7 @@
 
 pub mod addr;
 pub mod dial;
+pub mod guest_reach;
 pub mod inventory;
 pub mod joinguard;
 pub mod minecraft;
@@ -1034,12 +1035,38 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     {
         addr::add_host_address(a).await?;
     }
-    let Some(url) = args.dial else {
+    // Before the first VM. A host whose modes are all rootless has no VM the rules are for.
+    let routed_vms = !agent.gpus.is_empty()
+        || !agent.phones.is_empty()
+        || agent.minecraft.is_some()
+        || agent.potato.is_some();
+    let reach = match &agent.cfg.ipv6_prefix {
+        Some(prefix) if routed_vms => {
+            Some(guest_reach::GuestReach::load(prefix, agent.potato.is_some()).await?)
+        }
+        _ => None,
+    };
+    let served = connect(agent, args.dial, &args.access_secret, &args.secret_region).await;
+    if let Some(reach) = reach {
+        reach.remove().await;
+    }
+    served
+}
+
+/// Serve the coordinator until its connection ends: the one at `dial`, reached with the
+/// credentials in `access_secret`, or the one on this process's standard input and output.
+async fn connect(
+    agent: Agent,
+    dial: Option<String>,
+    access_secret: &Option<String>,
+    secret_region: &Option<String>,
+) -> Result<()> {
+    let Some(url) = dial else {
         return serve(agent, tokio::io::stdin(), tokio::io::stdout()).await;
     };
     let mut headers = Vec::new();
-    if let Some(secret) = &args.access_secret {
-        let region = match &args.secret_region {
+    if let Some(secret) = access_secret {
+        let region = match secret_region {
             Some(r) => r.clone(),
             None => crate::fleet::coord::aws::imds("placement/region")
                 .await

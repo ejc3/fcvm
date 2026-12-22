@@ -463,6 +463,23 @@ def ordering(kind):
         need(started >= at, "a fleet service started before the guard")
 
 
+def guest_rules_proof():
+    """The running kernel and nft take the rules the installed fcvm's agent loads before its first
+    VM on a host with a potato ring, the longest set; an agent that cannot load them runs no VM.
+    The text is the binary's own. No agent runs on a validator yet, so the table is only this
+    proof's, and it is removed again."""
+    script = command(["fcvm", "fleet", "guest-rules", "--ipv6-prefix", "2001:db8::/80"]) + "\n"
+    table = re.match(r"add table (inet) ([a-z_]+)\n", script)
+    need(table, "the installed fcvm prints no rules for the fleet's guests")
+    def nft(*arguments, **kwargs):
+        return subprocess.run(["nft", *arguments], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60, **kwargs).returncode == 0
+    need(nft("-f", "-", input=script, text=True),
+         "the running kernel or nft refused the rules for the fleet's guests (nft_fib_inet, nftables)")
+    need(nft("delete", "table", *table.groups()), "the rules for the fleet's guests were not removed")
+    return True
+
+
 def host_proof(new, old):
     need(not Path("/etc/fcvm-fleet/agent.env").exists(), "validator enrolled in the live fleet")
     paths = sorted(Path("/sys/bus/pci/drivers/vfio-pci").glob("????:??:??.?"))
@@ -720,6 +737,8 @@ def verify(kind, expected_image, build_arn, test_arn, region, *proofs):
     guard()
     ordering(kind)
     launch_path_proof()
+    if kind == "host":
+        guest_rules_proof()
     need(renderer()["image_id"] == expected_image, "validated renderer differs from the paired build")
     old, new = secret(build_arn, region), secret(test_arn, region)
     need(cert_hash(old["cert"]) != cert_hash(new["cert"]) and old["scene_token"] != new["scene_token"],
@@ -735,7 +754,7 @@ def verify(kind, expected_image, build_arn, test_arn, region, *proofs):
         tls_proof(443, new)
         scene_proof(8080, new, old)
     return {**boot(), "guard": True, "frames": True, "launch_path": True, "phone_clone": kind == "host",
-            "windows_sandbox": kind == "host",
+            "guest_rules": kind == "host", "windows_sandbox": kind == "host",
             "viewer_path": viewer == [], **({"viewer_failures": viewer} if viewer else {}),
             "tls_rotation": True, "sanitized": True,
             "build_cert_sha256": cert_hash(old["cert"]), "test_cert_sha256": cert_hash(new["cert"])}
