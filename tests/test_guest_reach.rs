@@ -4,7 +4,7 @@
 //! Network namespaces stand in for the host, two VMs, two potato players and a machine beyond the
 //! host's uplink, linked as routed networking links them. Every connection is made first with no
 //! rules, so one that fails afterwards failed for them, and a blocked one has to move the counter
-//! of the rule that drops it.
+//! of the chain that drops it. A VM that only runs moves neither.
 
 #![cfg(feature = "privileged-tests")]
 
@@ -25,6 +25,8 @@ const GATEWAY: &str = "fe80::1";
 const SSH: u16 = 22;
 const PLAIN: u16 = 8080;
 const BALL: u16 = 7070;
+/// A wait longer than this hangs; the runner stops the whole test at 120 s without saying where.
+const HANG: Duration = Duration::from_secs(60);
 
 fn run(args: &[&str]) -> Result<String> {
     let output = Command::new(args[0])
@@ -192,34 +194,118 @@ impl Net {
         })
     }
 
-    /// Packets the rules have dropped.
-    fn dropped(&self) -> Result<u64> {
-        let rules = run(&[
-            "ip",
-            "netns",
-            "exec",
-            &self.ns("host"),
-            "nft",
-            "list",
-            "table",
-            "inet",
-            "fcvm_fleet_guests",
-        ])?;
-        Ok(rules
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("counter packets "))
-            .filter_map(|l| l.split(' ').next()?.parse::<u64>().ok())
-            .sum())
+    /// Run `nft` with `args` in the host's namespace.
+    fn nft(&self, args: &str) -> Result<String> {
+        let ns = self.ns("host");
+        let mut all = vec!["ip", "netns", "exec", &ns, "nft"];
+        all.extend(args.split_whitespace());
+        run(&all)
     }
 
-    /// Load the agent's rules in the host's namespace, as the agent does.
-    fn load(&self, ring: bool) -> Result<GuestReach> {
+    /// Packets `chain` has refused.
+    fn dropped(&self, chain: &str) -> Result<u64> {
+        let rules = self.nft(&format!("list chain inet fcvm_fleet_guests {chain}"))?;
+        rules
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("counter packets "))
+            .and_then(|l| l.split(' ').next()?.parse().ok())
+            .with_context(|| format!("no counter in {rules}"))
+    }
+
+    /// The loaded table's handle: each load makes a new one.
+    fn table(&self) -> Result<String> {
+        let rules = self.nft("-a list table inet fcvm_fleet_guests")?;
+        let first = rules.lines().next().unwrap_or_default();
+        Ok(first.rsplit(' ').next().unwrap_or_default().to_string())
+    }
+
+    /// An agent's rules in the host's namespace, loaded and kept as the agent does.
+    fn agent(&self, ring: bool) -> Result<Agent> {
         self.within("host", move || {
-            tokio::runtime::Builder::new_current_thread()
+            // Its worker thread, and so every nft it runs, is in this namespace too.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
                 .enable_all()
-                .build()?
-                .block_on(GuestReach::load(&Prefix::parse(PREFIX)?, ring))
+                .build()?;
+            let load =
+                runtime.spawn(async move { GuestReach::load(&Prefix::parse(PREFIX)?, ring).await });
+            let reach = runtime.block_on(load)??;
+            Ok(Agent { runtime, reach })
         })
+    }
+
+    /// Wait until `done`, which something else in the test brings about.
+    fn until(&self, what: &str, done: impl Fn(&Net) -> Result<bool>) -> Result<()> {
+        let guard = std::time::Instant::now() + HANG;
+        while !done(self)? {
+            anyhow::ensure!(std::time::Instant::now() < guard, "waited {HANG:?}: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+}
+
+/// An agent as far as its rules go. Dropped, it ends as by a signal: its table stays.
+struct Agent {
+    runtime: tokio::runtime::Runtime,
+    reach: GuestReach,
+}
+
+impl Agent {
+    /// End as with the coordinator's connection.
+    fn end(self) -> Result<()> {
+        let removed = self.runtime.spawn(self.reach.remove());
+        Ok(self.runtime.block_on(removed)?)
+    }
+}
+
+/// The IPv6 packets a link brings the host, before any rule sees them.
+struct Arrivals(UdpSocket);
+
+impl Arrivals {
+    /// Listen on `link`, in the calling thread's namespace.
+    fn on(link: u32) -> Result<Arrivals> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let protocol = (libc::ETH_P_IPV6 as u16).to_be();
+        // SAFETY: plain socket calls; the new descriptor has one owner, and `address` is a whole
+        // sockaddr_ll of the size passed.
+        let socket = unsafe {
+            let fd = libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                i32::from(protocol),
+            );
+            nix::errno::Errno::result(fd)?;
+            let fd = OwnedFd::from_raw_fd(fd);
+            let mut address: libc::sockaddr_ll = std::mem::zeroed();
+            address.sll_family = libc::AF_PACKET as u16;
+            address.sll_protocol = protocol;
+            address.sll_ifindex = link as i32;
+            nix::errno::Errno::result(libc::bind(
+                fd.as_raw_fd(),
+                (&raw const address).cast(),
+                size_of_val(&address) as u32,
+            ))?;
+            UdpSocket::from(fd)
+        };
+        socket.set_read_timeout(Some(HANG))?;
+        Ok(Arrivals(socket))
+    }
+
+    /// Wait for a router solicitation and a multicast group report.
+    fn solicitation_and_report(&self) -> Result<()> {
+        const ICMPV6: u8 = 58;
+        let (mut solicitation, mut report) = (false, false);
+        while !(solicitation && report) {
+            let mut p = [0; 128];
+            self.0
+                .recv(&mut p)
+                .context("a router solicitation and a group report")?;
+            // The report follows an 8-byte hop-by-hop header, the solicitation the IPv6 header.
+            solicitation |= p[6] == ICMPV6 && p[40] == 133;
+            report |= p[6] == 0 && p[40] == ICMPV6 && p[48] == 143;
+        }
+        Ok(())
     }
 }
 
@@ -254,15 +340,20 @@ const UNNEEDED: [(&str, &str, u16); 7] = [
 fn a_fleet_vm_reaches_what_its_mode_needs() -> Result<()> {
     let net = Net::new()?;
     let check = |(from, to, port): (&str, &str, u16), open: bool, when: &str| -> Result<()> {
-        let before = if open { 0 } else { net.dropped()? };
+        let chain = if [HOST, GATEWAY].contains(&to) {
+            "to_host"
+        } else {
+            "to_guest"
+        };
+        let before = if open { 0 } else { net.dropped(chain)? };
         anyhow::ensure!(
             net.opens(from, to, port)? == open,
             "{when}: {from} to [{to}]:{port} should {}open",
             if open { "" } else { "not " }
         );
         anyhow::ensure!(
-            open || net.dropped()? > before,
-            "{when}: {from} to [{to}]:{port} failed, but no rule dropped it"
+            open || net.dropped(chain)? > before,
+            "{when}: {from} to [{to}]:{port} failed, but {chain} did not refuse it"
         );
         Ok(())
     };
@@ -287,22 +378,49 @@ fn a_fleet_vm_reaches_what_its_mode_needs() -> Result<()> {
     // An IPv4 packet for the host's own address reaches a socket there.
     let told = net.within("host", || {
         let s = UdpSocket::bind((HOST_IPV4, 5000))?;
-        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        s.set_read_timeout(Some(HANG))?;
         Ok(s)
     })?;
-    let tell = || {
-        net.within("a", || {
-            let s = UdpSocket::bind("10.0.2.100:0")?;
-            s.send_to(b"x", (HOST_IPV4, 5000))?;
+    let tell = |from: &str, address: &'static str, word: &'static [u8]| {
+        net.within(from, move || {
+            UdpSocket::bind((address, 0))?.send_to(word, (HOST_IPV4, 5000))?;
             Ok(())
         })
     };
-    tell()?;
-    told.recv(&mut [0; 8]).context("IPv4 with no rules")?;
+    let heard = || -> Result<Vec<u8>> {
+        let mut word = [0; 8];
+        let n = told.recv(&mut word).context("the host's socket")?;
+        Ok(word[..n].to_vec())
+    };
+    tell("a", "10.0.2.100", b"guest")?;
+    anyhow::ensure!(heard()? == b"guest", "IPv4 with no rules");
 
     // Twice: an agent that starts after one that was killed finds the table there.
-    drop(net.load(true)?);
-    let rules = net.load(true)?;
+    drop(net.agent(true)?);
+    let agent = net.agent(true)?;
+    let loaded = net.table()?;
+    // What a VM's kernel sends by itself is no refusal: a link that comes up brings neighbour
+    // discovery, a router solicitation and group reports.
+    let refused = || Ok::<_, anyhow::Error>((net.dropped("to_host")?, net.dropped("to_guest")?));
+    let quiet = refused()?;
+    let arrivals = net.within("host", || {
+        Arrivals::on(nix::net::if_::if_nametoindex(
+            format!("{HOST_LINK_PREFIX}b").as_str(),
+        )?)
+    })?;
+    net.ip("b", "link set eth0 down")?;
+    net.ip("b", "link set eth0 up")?;
+    net.ip("b", &format!("addr add {B}/128 dev eth0 nodad"))?;
+    net.ip("b", &format!("-6 route add default via {GATEWAY} dev eth0"))?;
+    arrivals.solicitation_and_report()?;
+    // They have been through the rules once a later ping on the same link is answered.
+    ping("b")?;
+    let counted = refused()?;
+    anyhow::ensure!(
+        counted == quiet,
+        "a VM whose link came up was counted as refused: {quiet:?}, then {counted:?}"
+    );
+
     for c in NEEDED.into_iter().chain([RING]) {
         check(c, true, "a ring")?;
     }
@@ -310,30 +428,69 @@ fn a_fleet_vm_reaches_what_its_mode_needs() -> Result<()> {
         check(c, false, "a ring")?;
     }
     ping("a")?;
-    let before = net.dropped()?;
-    tell()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while net.dropped()? == before {
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "the IPv4 packet was not dropped"
-        );
+    // The guest's IPv4 packet never reaches the host's socket: the next word it hears is one the
+    // host itself sends after the guest's packet and a ping on the same link have come through.
+    let before = net.dropped("to_host")?;
+    tell("a", "10.0.2.100", b"guest")?;
+    ping("a")?;
+    tell("host", HOST_IPV4, b"host")?;
+    let word = heard()?;
+    anyhow::ensure!(
+        word == b"host",
+        "the guest's IPv4 packet reached the host: {}",
+        String::from_utf8_lossy(&word)
+    );
+    anyhow::ensure!(
+        net.dropped("to_host")? > before,
+        "the guest's IPv4 packet was not refused"
+    );
+
+    // A player's address opens the ball port only on that player's own link.
+    net.ip("a", &format!("addr add {P0}/128 dev eth0 nodad"))?;
+    net.ip(
+        "a",
+        &format!("-6 route add {P1}/128 via {GATEWAY} dev eth0 src {P0}"),
+    )?;
+    check(("a", P1, BALL), false, "with a player's address")?;
+    net.ip("a", &format!("-6 route del {P1}/128"))?;
+    net.ip("a", &format!("addr del {P0}/128 dev eth0"))?;
+    check(RING, true, "the player itself")?;
+
+    // The agent has checked its rules several times by now, and left them alone.
+    anyhow::ensure!(net.table()? == loaded, "rules in place were loaded again");
+    // Rules that go or change under a running agent come back.
+    for change in [
+        "flush ruleset",
+        "insert rule inet fcvm_fleet_guests to_guest accept",
+        "delete table inet fcvm_fleet_guests",
+    ] {
+        let before = net.table()?;
+        net.nft(change)?;
+        net.until(&format!("the rules after `{change}`"), |net| {
+            Ok(net.table().is_ok_and(|now| now != before))
+        })?;
+        check(UNNEEDED[0], false, change)?;
+        check(RING, true, change)?;
     }
 
+    // An agent that ends removes its own table, and not the one another agent has put in its place.
+    let second = net.agent(true)?;
+    let kept = net.table()?;
+    agent.end()?;
+    anyhow::ensure!(
+        net.table().is_ok_and(|now| now == kept),
+        "an agent's end took another agent's table"
+    );
+    second.end()?;
+    anyhow::ensure!(net.table().is_err(), "an agent's end left its table");
+
     // A host with no ring opens the ball port to nobody.
-    drop(rules);
-    let rules = net.load(false)?;
+    let agent = net.agent(false)?;
     check(RING, false, "no ring")?;
     check(NEEDED[1], true, "no ring")?;
 
     // Removed with the agent: what connected before connects again.
-    net.within("host", move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(rules.remove());
-        Ok(())
-    })?;
+    agent.end()?;
     for c in UNNEEDED {
         check(c, true, "after the agent")?;
     }

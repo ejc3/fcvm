@@ -5,30 +5,42 @@
 //! gives it, so no launch adds or removes one, and by a packet's flags and destination: none
 //! needs connection tracking, which every viewer's packet would otherwise pass through.
 //!
-//! The table is the fleet's, not routed networking's: `fcvm podman run --network routed` on its
-//! own leaves its VMs free to reach each other.
+//! They cover routed VMs: what one sends to the host's own addresses and to other routed VMs on
+//! the same host. They do not cover rootless VMs, whose traffic leaves through a process of the
+//! host, or VMs on another host, which are part of the internet here.
+//!
+//! The table is the fleet's, not routed networking's: `fcvm podman run --network routed` loads
+//! none. On a host where an agent has loaded it, it holds for every routed VM, also one run by
+//! hand, until it is removed or the host reboots.
 
 use super::addr::Prefix;
 use crate::network::routed::HOST_LINK_PREFIX;
 use anyhow::{bail, Context, Result};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::oneshot;
 
-/// The agent's table. It belongs to one agent: a host runs one.
+/// The agent's table. A host runs one agent; if there are two, the last to start has its table in
+/// place, and a table with the same rules serves both.
 const TABLE: &str = "inet fcvm_fleet_guests";
 
 /// The table's rules. `players`: the potato players' addresses, when the host runs a ring.
 ///
 /// To the host's own addresses a VM sends neighbour discovery for its link, pings and the errors
 /// a path needs, and its answers to connections the agent and the aggregator open. TCP that is
-/// not an opening SYN is let through for those; without a connection the host resets it.
+/// not an opening SYN is let through for those; without a connection the host resets it. Router
+/// solicitations and multicast group reports, which every kernel sends when a link comes up, get
+/// no answer and are let through so that the counters count refusals only.
 /// IPv4 has no use there: a routed VM's IPv4 ends in its own namespace.
+///
+/// A player's address counts only on the link the host routes it to (`fib`).
 fn table(players: Option<&str>) -> String {
     let link = format!("\"{HOST_LINK_PREFIX}*\"");
     let ring = players.map_or(String::new(), |players| {
         let port = fleet_potato::BALL_PORT;
         format!(
-            "    ip6 saddr {players} ip6 daddr {players} tcp dport {port} accept
-    ip6 saddr {players} ip6 daddr {players} tcp sport {port} tcp flags & (syn | ack) != syn accept
+            "    ip6 saddr {players} ip6 daddr {players} tcp dport {port} fib saddr . iif oif exists accept
+    ip6 saddr {players} ip6 daddr {players} tcp sport {port} tcp flags & (syn | ack) != syn fib saddr . iif oif exists accept
 "
         )
     });
@@ -38,6 +50,7 @@ fn table(players: Option<&str>) -> String {
     type filter hook input priority filter; policy accept;
     iifname != {link} accept
     icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, echo-request, echo-reply, destination-unreachable, packet-too-big, time-exceeded, parameter-problem }} accept
+    icmpv6 type {{ nd-router-solicit, mld-listener-report, mld-listener-done, mld2-listener-report }} accept
     meta nfproto ipv6 tcp flags & (syn | ack) != syn accept
     counter drop
   }}
@@ -61,44 +74,142 @@ pub fn load_script(players: Option<&str>) -> String {
     )
 }
 
-/// The table while the agent runs its VMs.
-pub struct GuestReach(());
+/// How often the agent checks that its rules are in place, as `joinguard::KEEP_EVERY`.
+const KEEP_EVERY: Duration = Duration::from_secs(2);
+/// How long one `nft` may take before it counts as failed.
+const NFT_LIMIT: Duration = Duration::from_secs(30);
+
+/// A table this agent has loaded.
+struct Loaded {
+    /// The kernel's number for it: every load makes a new one, so it names no other agent's table.
+    handle: u64,
+    /// Its rules, without counters, as `nft` lists them.
+    rules: String,
+}
+
+impl Loaded {
+    async fn new(script: &str) -> Result<Loaded> {
+        let handle = table_handle(&nft(&["-a", "-e"], script).await?)?;
+        Ok(Loaded {
+            handle,
+            rules: rules_now().await?,
+        })
+    }
+}
+
+/// The table's rules as they are now, without counters.
+async fn rules_now() -> Result<String> {
+    nft(&["-s"], &format!("list table {TABLE}\n")).await
+}
+
+/// The handle of the table a load made, from what `nft -a -e` echoes: the script adds the table
+/// twice, first to have one to delete.
+fn table_handle(echo: &str) -> Result<u64> {
+    echo.lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(&format!("add table {TABLE} # handle ")))
+        .and_then(|h| h.trim().parse().ok())
+        .with_context(|| format!("no handle for the table in nft's answer: {echo}"))
+}
+
+/// The table while the agent runs its VMs. A task checks it every [`KEEP_EVERY`] and loads it
+/// again if it is gone or changed; no launch does.
+pub struct GuestReach {
+    stop: oneshot::Sender<()>,
+    keeper: tokio::task::JoinHandle<Loaded>,
+}
 
 impl GuestReach {
     /// Load the table for the VMs of `prefix`, `ring` when potato players are among them.
     pub async fn load(prefix: &Prefix, ring: bool) -> Result<GuestReach> {
         let players = ring.then(|| prefix.players()).transpose()?;
-        nft(&load_script(players.as_deref())).await.context(
-            "loading the rules for what the host's VMs reach; the agent runs none without them",
-        )?;
+        let script = load_script(players.as_deref());
+        let loaded = match Loaded::new(&script).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "could not load the rules for what the host's VMs reach (needs nft, of the nftables package); the agent runs no VM without them");
+                return Err(e.context("loading the rules for what the host's VMs reach"));
+            }
+        };
         tracing::info!(ring, "each VM reaches what its mode needs on this host");
-        Ok(GuestReach(()))
+        let (stop, stopped) = oneshot::channel();
+        let keeper = tokio::spawn(keep(loaded, script, stopped));
+        Ok(GuestReach { stop, keeper })
     }
 
     /// Remove the table, once the last VM has stopped, when the agent ends with its connection.
-    /// An agent that ends by a signal, systemd's stop included, leaves it: no VM outlives the
-    /// agent, and the next one replaces it.
+    /// It goes by its handle, so another agent's table stays. An agent that ends by a signal,
+    /// systemd's stop included, leaves its table: no VM outlives the agent, and the next one
+    /// replaces it.
     pub async fn remove(self) {
-        if let Err(e) = nft(&format!("delete table {TABLE}\n")).await {
-            tracing::warn!(error = %format!("{e:#}"), "the VMs' rules were not removed; the next agent replaces them");
+        let _ = self.stop.send(());
+        let removed = async {
+            let handle = self.keeper.await.context("the task that kept them")?.handle;
+            nft(&[], &format!("delete table inet handle {handle}\n")).await
+        };
+        if let Err(e) = removed.await {
+            tracing::warn!(error = %format!("{e:#}"), "the agent's rules for its VMs were not there to remove; the next agent replaces any that are");
         }
     }
 }
 
-/// Run `script` as one nftables transaction.
-async fn nft(script: &str) -> Result<()> {
+/// Keep the rules of `loaded` in place until `stopped`, one `nft` at a time.
+async fn keep(mut loaded: Loaded, script: String, mut stopped: oneshot::Receiver<()>) -> Loaded {
+    let mut tick = tokio::time::interval(KEEP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // What the log last said since the rules were last found in place, so it says each once.
+    let mut said = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => return loaded,
+            _ = tick.tick() => {}
+        }
+        if rules_now().await.is_ok_and(|now| now == loaded.rules) {
+            said = None;
+            continue;
+        }
+        let back = match Loaded::new(&script).await {
+            Ok(again) => {
+                loaded = again;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        if said.replace(back.is_ok()) == Some(back.is_ok()) {
+            continue;
+        }
+        match back {
+            Ok(()) => tracing::error!(
+                "the rules for what the host's VMs reach were gone or changed; loaded them again"
+            ),
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), every = ?KEEP_EVERY, "the rules for what the host's VMs reach are gone or changed and could not be loaded; trying again")
+            }
+        }
+    }
+}
+
+/// Run `script` with `nft` as one transaction, and return what it prints.
+async fn nft(args: &[&str], script: &str) -> Result<String> {
     let mut child = crate::utils::helper_command("nft")
+        .args(args)
         .args(["-f", "-"])
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("running nft (the nftables package)")?;
     let mut stdin = child.stdin.take().context("nft's input")?;
-    stdin.write_all(script.as_bytes()).await?;
-    drop(stdin);
-    let out = child.wait_with_output().await?;
+    let ran = async {
+        stdin.write_all(script.as_bytes()).await?;
+        drop(stdin);
+        child.wait_with_output().await
+    };
+    let out = tokio::time::timeout(NFT_LIMIT, ran)
+        .await
+        .with_context(|| format!("nft took over {NFT_LIMIT:?}"))??;
     if !out.status.success() {
         bail!(
             "nft: {}: {}",
@@ -106,7 +217,7 @@ async fn nft(script: &str) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -128,6 +239,17 @@ mod tests {
                 "{l}"
             );
         }
+    }
+
+    #[test]
+    fn a_load_is_known_by_the_handle_of_the_table_it_made() {
+        let echo = "add table inet fcvm_fleet_guests # handle 3
+add table inet fcvm_fleet_guests # handle 4
+add chain inet fcvm_fleet_guests to_host { type filter hook input priority filter; policy accept; } # handle 1
+# new generation 2 by process 7 (nft)
+";
+        assert_eq!(table_handle(echo).unwrap(), 4);
+        assert!(table_handle("").is_err());
     }
 
     /// Nothing a launch runs touches the table: it is loaded once, before the first VM, and
