@@ -75,8 +75,9 @@ impl GuestReach {
         Ok(GuestReach(()))
     }
 
-    /// Remove the table, once the last VM has stopped. An agent that is killed leaves it, which
-    /// is where a VM of its would need it, and the next agent replaces it.
+    /// Remove the table, once the last VM has stopped, when the agent ends with its connection.
+    /// An agent that ends by a signal, systemd's stop included, leaves it: no VM outlives the
+    /// agent, and the next one replaces it.
     pub async fn remove(self) {
         if let Err(e) = nft(&format!("delete table {TABLE}\n")).await {
             tracing::warn!(error = %format!("{e:#}"), "the VMs' rules were not removed; the next agent replaces them");

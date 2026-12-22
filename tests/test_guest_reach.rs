@@ -137,9 +137,10 @@ impl Net {
         net.ip("host", &format!("addr add {HOST}/128 dev uplink nodad"))?;
         net.ip("host", &format!("addr add {HOST_IPV4}/24 dev uplink"))?;
         net.ip("out", "-6 route add default via 2001:db8:9::1")?;
-        // Ubuntu's setting, with a default route as a host has: a source any route leads to is taken.
-        net.sysctl("host", "net.ipv4.conf.all.rp_filter=2")?;
-        net.ip("host", "route add default via 192.0.2.2 dev uplink")?;
+        // A host that does not filter IPv4 by its source: with a filter the kernel itself drops what
+        // a link with no IPv4 address of its own brings.
+        net.sysctl("host", "net.ipv4.conf.all.rp_filter=0")?;
+        net.sysctl("host", "net.ipv4.conf.default.rp_filter=0")?;
         for (name, address) in GUESTS {
             net.add_guest(name, address)?;
         }
