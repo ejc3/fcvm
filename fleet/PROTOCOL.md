@@ -1131,7 +1131,8 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
 - The regions each host group launches in are part of the stored state. A coordinator started
   without a group's templates, or without one region of them, lists that region for the
   class's instances every 15 s once it owns the state object, terminates every one it finds,
-  and forgets the region when its lists have shown none for 120 s. A list or terminate that
+  and forgets the region when its lists have shown none for 190 s (a replaced coordinator may
+  run, and launch, for up to 130 s of them). A list or terminate that
   fails marks `scale-retired-<region>` (`scale-renders-retired-<region>`,
   `scale-starts-retired-<region>`) degraded and is tried again, and until the region is
   forgotten every start resumes the work. The spend meter prices those regions too; one it

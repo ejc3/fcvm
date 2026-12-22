@@ -1405,7 +1405,7 @@ pub fn start_with_clock(
     let now = clock();
     let launched: Vec<_> = groups
         .iter()
-        .map(|g| hosts::launched_before(&state.fleet.host_launches, g.class, now))
+        .map(|g| hosts::launched_before(&state.fleet.host_launches, g.class, &g.regions, now))
         .collect();
     // Kept in the state, so a later start without a group's templates still finds its hosts.
     for g in &groups {
@@ -1589,7 +1589,14 @@ pub fn no_wall(args: &FleetCoordArgs) -> bool {
         && args.ec2 == crate::cli::FleetEc2::None
         && args.lambda == crate::cli::FleetLambda::None
         && args.agent_cmds.is_empty()
-        && args.fixed_hosts.is_empty()
+        && fixed_hosts(&args.fixed_hosts).is_empty()
+}
+
+/// The names `--fixed-host` gives. An empty one, which an empty `FLEET_FIXED_HOSTS` parses to,
+/// names no host.
+pub fn fixed_hosts(names: &[String]) -> Vec<String> {
+    let names = names.iter().map(|h| h.trim());
+    names.filter(|h| !h.is_empty()).map(String::from).collect()
 }
 
 /// Whether this coordinator has a Starts host class: it was given a `--starts-template`.
@@ -1776,7 +1783,10 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     };
     // The host groups, checked before anything starts.
     let groups = host_groups(&args)?;
-    if let Some(id) = args.fixed_hosts.iter().find(|h| h.starts_with("i-")) {
+    if let Some(id) = fixed_hosts(&args.fixed_hosts)
+        .iter()
+        .find(|h| h.starts_with("i-"))
+    {
         bail!("--fixed-host {id} names an instance id, whose agent is checked by its tags and address; a fixed host is one the coordinator does not launch");
     }
     if args.ec2_aggregate_listen.is_some()
@@ -1898,7 +1908,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         Ok(Arc::new(driver))
     })?;
     if let Some(m) = &mut meter {
-        m.retire(groups.retired.iter().map(|r| r.region.clone()));
+        m.retire(&groups.retired);
     }
     // The renderers' scene token, from the certificate secret (fleet/PROTOCOL.md, "Access").
     let scene_token = match &args.tls_secret {
@@ -2013,7 +2023,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                         failures: Some(p.hello_failures.reporter()),
                     })
                     .collect(),
-                fixed: args.fixed_hosts.clone(),
+                fixed: fixed_hosts(&args.fixed_hosts),
                 fleet: args.fleet_name.clone(),
             }) as Arc<dyn agents::AgentIdentity>
         });
@@ -2441,6 +2451,29 @@ mod power_tests {
         }
         assert!(!super::no_wall(&coord(&[])));
         assert!(!super::no_wall(&coord(&["--sleep-when-idle"])));
+    }
+
+    /// An empty `FLEET_FIXED_HOSTS`, or an empty name in it, admits no host and is no wall.
+    #[test]
+    fn an_empty_fixed_host_names_no_host() {
+        let starts = [
+            "--starts-template",
+            "us-east-1:t",
+            "--starts-subnet",
+            "us-east-1:s",
+        ];
+        std::env::set_var("FLEET_FIXED_HOSTS", "");
+        let args = coord(&starts);
+        std::env::remove_var("FLEET_FIXED_HOSTS");
+        assert_eq!(
+            super::fixed_hosts(&args.fixed_hosts),
+            Vec::<String>::new(),
+            "{:?}",
+            args.fixed_hosts
+        );
+        assert!(super::no_wall(&args));
+        let args = coord(&["--fixed-host", "lab-box, ,lab-2"]);
+        assert_eq!(super::fixed_hosts(&args.fixed_hosts), ["lab-box", "lab-2"]);
     }
 
     #[test]

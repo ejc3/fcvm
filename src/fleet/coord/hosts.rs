@@ -102,6 +102,7 @@ use async_trait::async_trait;
 use fleet_core::event::ScaleInstance;
 use fleet_core::Event;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -315,6 +316,8 @@ pub struct RetiredHosts {
     pub class: HostClass,
     pub region: String,
     pub driver: Arc<dyn HostDriver>,
+    /// Set by [`retire`] when it is done with the region, which the spend meter then drops.
+    pub emptied: Arc<AtomicBool>,
 }
 
 /// What the coordinator does about its hosts: the groups it launches, and the regions it only
@@ -351,6 +354,7 @@ impl HostGroups {
                         class,
                         region: region.clone(),
                         driver: driver(class)?,
+                        emptied: Default::default(),
                     });
                 }
             }
@@ -748,16 +752,20 @@ pub async fn run(
     run_from(cfg, power, draining, hellos, owned, HashMap::new(), handle).await
 }
 
-/// The hosts of `class` that `launches` (`Fleet::host_launches`) holds at `now_ms`, for
-/// [`run_from`].
+/// The hosts of `class` in `regions` that `launches` (`Fleet::host_launches`) holds at
+/// `now_ms`, for [`run_from`]. Only the lists of its region drop a launch, so one in a region
+/// the group does not list is [`retire`]'s alone.
 pub fn launched_before(
     launches: &BTreeMap<String, fleet_core::state::HostLaunch>,
     class: HostClass,
+    regions: &[String],
     now_ms: u64,
 ) -> HashMap<String, Recent> {
     let now = Instant::now();
-    let of_class = launches.iter().filter(|(_, l)| l.class == class.purpose());
-    of_class
+    let of_group = launches
+        .iter()
+        .filter(|(_, l)| l.class == class.purpose() && regions.contains(&l.region));
+    of_group
         .filter_map(|(id, l)| {
             let age = Duration::from_millis(now_ms.saturating_sub(l.at));
             let recent = Recent {
@@ -1401,9 +1409,16 @@ pub async fn run_from(
 /// How often [`retire`] lists a region that shows no host, or cannot be listed.
 const RETIRE_CHECK: Duration = Duration::from_secs(15);
 
-/// How long a retired region's lists must show no host before it is done with: longer than
-/// [`LIST_GRACE`], so a host launched just before this coordinator started is seen.
-const RETIRE_QUIET: Duration = Duration::from_secs(120);
+/// How long the coordinator a deploy replaces may still run, and launch, beside this one. ECS
+/// takes it from its load balancer first (`deregistration_delay`, 10 s for the coordinators'
+/// target groups in ejc3/aws), then stops it, and kills it at the task's `stopTimeout`: unset
+/// there, so 30 s, and counted here at the 120 s that Fargate allows at most.
+const PREDECESSOR_DRAIN: Duration = Duration::from_secs(10 + 120);
+
+/// How long a retired region's lists must show no host before it is done with: the last launch
+/// of the coordinator before this one, and [`LIST_GRACE`] for the lists to name it.
+const RETIRE_QUIET: Duration =
+    Duration::from_secs(PREDECESSOR_DRAIN.as_secs() + LIST_GRACE.as_secs());
 
 /// Terminate every host of `r`'s class left in its region, then report the region empty
 /// (`Event::HostsRetired`) once its lists have shown none for [`RETIRE_QUIET`]. Starts once
@@ -1433,6 +1448,7 @@ pub async fn retire(r: RetiredHosts, mut owned: watch::Receiver<bool>, handle: H
                         healthy(&handle, &component).await;
                     }
                     tracing::info!(%region, class = class.noun(), "no host left in the region");
+                    r.emptied.store(true, Ordering::Relaxed);
                     handle
                         .send(Event::HostsRetired {
                             at: 0,

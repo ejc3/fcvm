@@ -5,10 +5,13 @@
 
 use fcvm::fleet::coord::hosts::{
     FakeHosts, Host, HostClass, HostConfig, HostDriver, HostGroups, HostSpread, Market,
+    RetiredHosts,
 };
 use fcvm::fleet::coord::spend::{self, Billed, MeterConfig, SpotPrice};
 use fcvm::fleet::coord::{start_with_clock, store, Handle};
+use fleet_core::state::HostLaunch;
 use fleet_core::{Config, State};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
@@ -170,7 +173,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 
 /// A deploy that takes away a class's templates, or one region of them, while a host runs
 /// there: the next coordinator terminates that host, launches none, and forgets the region
-/// once its lists have shown no host for two minutes.
+/// once its lists have shown no host for 190 s.
 #[tokio::test(start_paused = true)]
 async fn hosts_of_a_class_or_region_with_no_template_left_are_terminated() {
     for class in HostClass::ALL {
@@ -252,19 +255,71 @@ async fn a_host_launched_just_before_a_restart_is_not_launched_again() {
     }
 }
 
-/// EC2's prices and instances for the meter: one on-demand host in us-east-1, and `blind`
-/// regions that cannot be listed.
+/// The coordinator a deploy replaces can launch in a retired region until it is killed, up to
+/// 130 s after the next one starts, and the lists can leave that host out for a minute more:
+/// it is still terminated.
+#[tokio::test(start_paused = true)]
+async fn a_host_the_replaced_coordinator_launches_late_is_terminated() {
+    for class in HostClass::ALL {
+        let w = World::new(class);
+        let c = w.coordinator(&["us-east-1"], |_| ());
+        until("the region stored", || w.known().len() == 1).await;
+        c.crash().await;
+        let c = w.coordinator(&[], |_| ());
+        // Launched at 130 s, first listed at 185 s.
+        sleep(Duration::from_secs(185)).await;
+        w.left_running("us-east-1", "i-late");
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.present("us-east-1"), 0, "{class:?}: {:?}", w.ec2.calls());
+        until("the region forgotten", || w.known().is_empty()).await;
+        c.crash().await;
+    }
+}
+
+/// A launch recorded in a region the group no longer has is the retirement's: a sleeping
+/// group does not keep polling its other region for it.
+#[tokio::test(start_paused = true)]
+async fn a_launch_in_a_dropped_region_does_not_keep_a_sleeping_group_polling() {
+    for class in HostClass::ALL {
+        let w = World::new(class);
+        let c = w.coordinator(&["us-east-2"], |s| {
+            s.fleet.power.state = "asleep".into();
+            let launch = HostLaunch {
+                class: class.purpose().into(),
+                region: "us-east-1".into(),
+                on_demand: false,
+                zone: None,
+                at: EPOCH_MS,
+            };
+            s.fleet.host_launches.insert("i-old".into(), launch);
+        });
+        sleep(Duration::from_secs(900)).await;
+        let calls = w.ec2.calls();
+        let lists = calls.iter().filter(|c| *c == "list us-east-2").count();
+        assert!(
+            (1..=10).contains(&lists),
+            "{class:?}: {lists} lists in 900 s"
+        );
+        c.crash().await;
+    }
+}
+
+/// EC2's prices and instances for the meter: one on-demand host of `instance_type` in
+/// us-east-1, and the `blind` region, which cannot be listed.
 struct Meter {
     blind: &'static str,
+    instance_type: &'static str,
+    lists: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
 impl spend::MeterDriver for Meter {
     async fn instances(&self, region: &str) -> anyhow::Result<Vec<Billed>> {
+        self.lists.lock().unwrap().push(region.into());
         anyhow::ensure!(region != self.blind, "refused");
         let host = Billed {
             id: "i-left".into(),
-            instance_type: "g4dn.metal".into(),
+            instance_type: self.instance_type.into(),
             spot: false,
             zone: "us-east-1a".into(),
             tile: false,
@@ -281,32 +336,76 @@ impl spend::MeterDriver for Meter {
     }
 }
 
-/// A host in a region with no template left is charged until it is gone. A retired region
-/// that cannot be listed is not charged the launch cap, as a region with a template is.
+/// A coordinator of `class` in us-east-2, and a running meter of that region and of retired
+/// ones, us-east-1 among them.
+fn metered(
+    w: &World,
+    instance_type: &'static str,
+    blind: &'static str,
+) -> (Coordinator, Arc<Meter>, Vec<RetiredHosts>) {
+    let c = w.coordinator(&["us-east-2"], |_| ());
+    let meter = Arc::new(Meter {
+        blind,
+        instance_type,
+        lists: Default::default(),
+    });
+    let mut cfg = MeterConfig {
+        driver: meter.clone(),
+        regions: vec!["us-east-2".into()],
+        retired: Vec::new(),
+        on_demand: spend::on_demand_rates(&[]).unwrap(),
+        every: Duration::from_secs(30),
+        spot_ttl: Duration::from_secs(1800),
+        stale_after: Duration::from_secs(300),
+        cap_usd_per_hour: 1000.0,
+        lambda_usd_per_instance_hour: None,
+    };
+    let retired = ["us-east-1", "us-east-2"].map(|region| RetiredHosts {
+        class: w.class,
+        region: region.into(),
+        driver: w.ec2.clone(),
+        emptied: Default::default(),
+    });
+    cfg.retire(&retired);
+    tokio::spawn(spend::run(cfg, c.handle.clone()));
+    (c, meter, retired.into())
+}
+
+/// A host in a region with no template left is charged at its type's rate, the Starts host's
+/// too. A retired region that cannot be listed is not charged the launch cap, as a region
+/// with a template is.
 #[tokio::test(start_paused = true)]
 async fn a_retired_regions_host_is_metered() {
-    for (blind, instances) in [("", 1), ("us-east-1", 0)] {
-        let w = World::new(HostClass::Gpu);
-        let c = w.coordinator(&["us-east-2"], |_| ());
-        let mut cfg = MeterConfig {
-            driver: Arc::new(Meter { blind }),
-            regions: vec!["us-east-2".into()],
-            retired: Vec::new(),
-            on_demand: spend::on_demand_rates(&[]).unwrap(),
-            every: Duration::from_secs(30),
-            spot_ttl: Duration::from_secs(1800),
-            stale_after: Duration::from_secs(300),
-            cap_usd_per_hour: 1000.0,
-            lambda_usd_per_instance_hour: None,
-        };
-        cfg.retire(["us-east-1", "us-east-2"].map(String::from).into_iter());
-        assert_eq!(cfg.retired, ["us-east-1"], "us-east-2 is metered already");
-        tokio::spawn(spend::run(cfg, c.handle.clone()));
+    for (class, instance_type, blind, rate) in [
+        (HostClass::Gpu, "g4dn.metal", "", 7.824),
+        (HostClass::Starts, "c9gd.metal-48xl", "", 10.2528),
+        (HostClass::Gpu, "g4dn.metal", "us-east-1", 0.0),
+    ] {
+        let w = World::new(class);
+        let (c, _meter, _retired) = metered(&w, instance_type, blind);
         sleep(Duration::from_secs(900)).await;
         let spend = w.state().unwrap().fleet.spend;
-        assert_eq!(spend.instances, instances, "{spend:?}");
-        assert_eq!(spend.usd_per_hour > 0.0, instances == 1, "{spend:?}");
-        assert!(spend.usd_per_hour < 1000.0, "{spend:?}");
+        assert_eq!(spend.usd_per_hour, rate, "{class:?}: {spend:?}");
+        assert_eq!(spend.instances, u32::from(rate > 0.0), "{spend:?}");
         c.crash().await;
     }
+}
+
+/// Once a retired region is emptied the meter neither lists nor charges it. A region that a
+/// group still uses stays metered.
+#[tokio::test(start_paused = true)]
+async fn an_emptied_region_leaves_the_meter() {
+    let w = World::new(HostClass::Gpu);
+    let (c, meter, retired) = metered(&w, "g4dn.metal", "");
+    sleep(Duration::from_secs(60)).await;
+    for r in &retired {
+        r.emptied.store(true, Ordering::Relaxed);
+    }
+    sleep(Duration::from_secs(60)).await;
+    meter.lists.lock().unwrap().clear();
+    sleep(Duration::from_secs(60)).await;
+    let lists = meter.lists.lock().unwrap().clone();
+    assert_eq!(lists, ["us-east-2"; 2]);
+    assert_eq!(w.state().unwrap().fleet.spend.usd_per_hour, 0.0);
+    c.crash().await;
 }

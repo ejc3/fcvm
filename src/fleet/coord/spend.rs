@@ -21,7 +21,8 @@ use super::Handle;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use fleet_core::Event;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -109,7 +110,8 @@ pub struct MeterConfig {
     /// (`hosts::RetiredHosts`): listed and charged as `regions` are. One that cannot be listed
     /// is reported degraded and keeps its last charge, but does not put the fleet at its
     /// launch cap: the permission to list it may have gone with its templates.
-    pub retired: Vec<String>,
+    /// Dropped once its flag says [`super::hosts::retire`] is done with it.
+    pub retired: Vec<(String, Arc<AtomicBool>)>,
     /// On-demand USD per hour by instance type.
     pub on_demand: BTreeMap<String, f64>,
     pub every: Duration,
@@ -127,11 +129,13 @@ pub struct MeterConfig {
 }
 
 impl MeterConfig {
-    /// Meters `regions` as [`MeterConfig::retired`], but for those already metered.
-    pub fn retire(&mut self, regions: impl Iterator<Item = String>) {
-        for r in regions {
-            if !self.regions.contains(&r) && !self.retired.contains(&r) {
-                self.retired.push(r);
+    /// Meters the regions of `hosts` until each is emptied. The Starts host's types have a
+    /// rate only with its templates ([`fleet_rates`]), so a retired one brings them along.
+    pub fn retire(&mut self, hosts: &[super::hosts::RetiredHosts]) {
+        for h in hosts {
+            self.retired.push((h.region.clone(), h.emptied.clone()));
+            if h.class == super::hosts::HostClass::Starts {
+                add_starts_rates(&mut self.on_demand);
             }
         }
     }
@@ -220,11 +224,16 @@ pub fn stale_regions(
 pub fn fleet_rates(args: &crate::cli::FleetCoordArgs) -> Result<BTreeMap<String, f64>> {
     let mut rates = on_demand_rates(&args.spend_rates)?;
     if !args.starts_templates.is_empty() {
-        for (t, r) in STARTS_ON_DEMAND {
-            rates.entry(t.to_string()).or_insert(*r);
-        }
+        add_starts_rates(&mut rates);
     }
     Ok(rates)
+}
+
+/// The rates of [`STARTS_ON_DEMAND`] that `rates` does not hold.
+fn add_starts_rates(rates: &mut BTreeMap<String, f64>) {
+    for (t, r) in STARTS_ON_DEMAND {
+        rates.entry(t.to_string()).or_insert(*r);
+    }
 }
 
 /// `--spend-rates`: `<instance type>=<USD per hour>` on-demand rates, over the defaults.
@@ -449,7 +458,7 @@ pub fn meter(args: &crate::cli::FleetCoordArgs) -> Result<Option<MeterConfig>> {
 }
 
 /// List, price and report, every `cfg.every`, until the actor is gone.
-pub async fn run(cfg: MeterConfig, handle: Handle) {
+pub async fn run(mut cfg: MeterConfig, handle: Handle) {
     let mut listed: BTreeMap<String, Vec<Billed>> = BTreeMap::new();
     let mut listed_at: HashMap<String, Instant> = HashMap::new();
     let started = Instant::now();
@@ -462,7 +471,11 @@ pub async fn run(cfg: MeterConfig, handle: Handle) {
     loop {
         every.tick().await;
         let mut problems: Vec<String> = Vec::new();
-        for region in cfg.regions.iter().chain(&cfg.retired) {
+        cfg.retired.retain(|(_, e)| !e.load(Ordering::Relaxed));
+        let retired = cfg.retired.iter().map(|(r, _)| r);
+        let metered: BTreeSet<&String> = cfg.regions.iter().chain(retired).collect();
+        listed.retain(|r, _| metered.contains(r));
+        for region in metered {
             match cfg.driver.instances(region).await {
                 Ok(list) => {
                     listed.insert(region.clone(), list);
