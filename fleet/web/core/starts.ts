@@ -321,7 +321,9 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   }
   // A new host has been asked for the mode and scene the page shows: until it answers with a
   // keyframe in them, its frames in another mode do not move the page's mode or its board.
-  const holding = state.holdIdentity !== null && frame.mode !== state.holdIdentity.mode;
+  // Until it does, nothing from the new host paints or changes the page's scene: its ticks only
+  // count (they carry no scene, so a different one cannot be told from the same).
+  const holding = state.holdIdentity !== null;
   if (!holding) {
     state.mode = frame.mode;
     state.audioSyncActive = (frame.flags & STREAM_FLAG_AUDIO_SYNC) !== 0;
@@ -476,7 +478,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       revealAtMs: receipt.tPongUs / 1000 + state.playoutDelayMs,
       receipt,
       rawFlags:
-        state.appliedBoardMode !== null && frame.mode !== state.appliedBoardMode
+        holding || (state.appliedBoardMode !== null && frame.mode !== state.appliedBoardMode)
           ? rec.flags | REC_FLAG_STALE_BOARD
           : rec.flags,
     });

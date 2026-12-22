@@ -1742,4 +1742,54 @@ describe("the stream moves to another host", () => {
     expect(state.needsHydration).toBe(false);
     expect(state.tiles[5]!.glyph).toBe(66);
   });
+
+  it("keeps the page's scene and board while a new host in the same mode and another scene has not answered", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, keyframe({ mode: "show", sceneId: 1, flags: 0 }));
+    markStartsReconnect(state);
+    rebaseStartsClock(state);
+    state.holdIdentity = { mode: "show", sceneId: 1 };
+    const before = `${state.tiles[7]!.r},${state.tiles[7]!.g},${state.tiles[7]!.b},${state.tiles[7]!.glyph}`;
+    ingestStreamFrame(state, keyframe({ mode: "show", sceneId: 0, seq: 9, baseUs: 9_000_000 }));
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 10,
+      baseUs: 9_000_000,
+      records: [sampleRec({ tile: 7, tStartDu: 0, dReadyUs: 35_000, dPingUs: 0, dPongUs: 250 })],
+    });
+    ingestStreamFrame(state, {
+      kind: "summary",
+      mode: "show",
+      flags: 0,
+      seq: 11,
+      baseUs: 10_000_000,
+      summary: {
+        secUnix: 9,
+        verifiedCount: 1,
+        failedCount: 0,
+        p50StartToPongUs: 0,
+        p99StartToPongUs: 0,
+        p50PongRttUs: 0,
+        beatErrP50Us: 0,
+        beatErrP99Us: 0,
+        digestFnv64: 0n,
+        activeHosts: 1,
+        sceneId: 0,
+      },
+    });
+    advancePlayout(state, 9_500);
+    // The receipt counts; nothing of the new host's scene reaches the board or the scene.
+    expect(state.totalVerified).toBe(1);
+    expect(state.sceneId).toBe(1);
+    expect(`${state.tiles[7]!.r},${state.tiles[7]!.g},${state.tiles[7]!.b},${state.tiles[7]!.glyph}`).toBe(before);
+  });
+
+  it("lets go of a held identity when the client stops", () => {
+    const client = new StartsClient(null, null);
+    client.state.holdIdentity = { mode: "show", sceneId: 1 };
+    client.stop();
+    expect(client.state.holdIdentity).toBeNull();
+  });
 });

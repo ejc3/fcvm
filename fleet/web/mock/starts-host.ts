@@ -18,8 +18,10 @@ export class MockStartsHost {
   private readonly wss = new WebSocketServer({ noServer: true });
   port = 0;
 
-  constructor(rate: number, opts: { clockSkewMs?: number; firstSeq?: number } = {}) {
+  /** With `silent` the host accepts connections and sends nothing, as one whose stream has not begun. */
+  constructor(rate: number, opts: NonNullable<ConstructorParameters<typeof MockStarts>[1]> & { silent?: boolean } = {}) {
     this.engine = new MockStarts(rate, opts);
+    const silent = opts.silent === true;
     this.server = createServer((_req, res) => res.writeHead(404).end());
     this.server.on("upgrade", (req, socket, head) => {
       this.wss.handleUpgrade(req, socket, head, (ws) => {
@@ -38,7 +40,7 @@ export class MockStartsHost {
           this.open -= 1;
           this.sockets.delete(ws);
         });
-        this.engine.connect(ws);
+        if (!silent) this.engine.connect(ws);
       });
     });
   }

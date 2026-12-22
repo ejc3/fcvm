@@ -131,6 +131,7 @@ export function Starts({
 
   useEffect(() => {
     if (!fleetClient) return;
+    fleetClient.setStartsShown(true);
     fleetClient.start();
     const sendVis = () => fleetClient.setVisible(document.visibilityState === "visible");
     sendVis();
@@ -189,6 +190,11 @@ export function Starts({
   // One client for the page's life: it keeps the board and the session count when the list of
   // hosts changes, and moves to the host the list puts first.
   const client = useMemo(() => new StartsClient(null, null, undefined, admitTokenRef.current), []);
+
+  useEffect(() => {
+    // Losing the seat closes the sockets; a coordinator that names no hosts leaves them be.
+    client.setAdmitted(!admissionBlocked);
+  }, [client, admissionBlocked]);
 
   useEffect(() => {
     client.setHosts(startsHosts);

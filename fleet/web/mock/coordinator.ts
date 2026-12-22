@@ -340,6 +340,7 @@ export class MockCoordinator {
   private broadcast: { url: string; late: boolean } | null = null;
   /** How many pages hold a seat at once (`/mock/seats`), all behind one address; null: everyone. */
   private seats: number | null = null;
+  private lockedOut = false;
   private restoresTotal = 0;
   private scrubsTotal = 0;
   /** Unix ms of each restore in the last hour. */
@@ -777,13 +778,13 @@ export class MockCoordinator {
   }
 
   private sendsAdmission(): boolean {
-    return this.broadcast !== null || this.minecraft !== null || this.sitekey !== null;
+    return this.broadcast !== null || this.minecraft !== null || this.sitekey !== null || this.lockedOut;
   }
 
   /** The admission message (PROTOCOL.md, "admission"): a seat and a direct token, or for a late viewer the broadcast alone. */
   private admissionFor(c: Client): Record<string, unknown> {
     const expires = this.now() + 600_000;
-    const unseated = c.late || !c.verified || (this.seats !== null && c.seat === null);
+    const unseated = c.late || !c.verified || this.lockedOut || (this.seats !== null && c.seat === null);
     const movable = unseated && c.verified && c.browser !== null && this.seated().some((x) => x.browser === c.browser);
     const reason = !c.verified
       ? "One check first, then the live video."
@@ -1963,6 +1964,14 @@ export class MockCoordinator {
         body((b) => {
           this.broadcast = typeof b["url"] === "string" ? { url: b["url"], late: b["late"] === true } : null;
           // Connected pages hear of it at once; each keeps the admission it connected with.
+          for (const c of this.clients) this.sendTo(c, this.admissionFor(c));
+          return { ok: true };
+        });
+        return;
+      case "/mock/lock":
+        body((b) => {
+          // Tests: every page loses its seat (`locked: true`), or gets it back, and hears so at once.
+          this.lockedOut = b["locked"] === true;
           for (const c of this.clients) this.sendTo(c, this.admissionFor(c));
           return { ok: true };
         });

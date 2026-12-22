@@ -18,7 +18,7 @@ async function newHost(
   rate: number,
   name: string,
   kind: "starts" | "gpu",
-  opts: { clockSkewMs?: number; firstSeq?: number } = {},
+  opts: ConstructorParameters<typeof MockStartsHost>[1] = {},
   stream = true,
 ): Promise<{ host: MockStartsHost; entry: Entry }> {
   const host = new MockStartsHost(rate, opts);
@@ -291,6 +291,143 @@ test("a page that is shown no host's names keeps its board", async ({ page }) =>
   await expect.poll(async () => (await client(page)).changes, { timeout: 30_000 }).toBeGreaterThan(before);
   gpu.host.dropConnections();
   await expect.poll(async () => (await client(page)).connected).toBe(false);
+  const w = await watched(page);
+  expect(w.blank).toBe(0);
+  expect(w.fell).toBe(0);
+});
+
+test("a host change after the serving socket drops carries the viewer's choices to the new host", async ({ page }) => {
+  const a = await newHost(200, "starts-a", "starts");
+  const b = await newHost(200, "starts-b", "starts");
+  await setHosts([a.entry]);
+  await openStarts(page);
+  await waitServing(page, a.entry.url!);
+  await waitForBoard(page, 100);
+  await page.getByTestId("starts-mode-show").click();
+  await page.evaluate(() => {
+    const c = window.__starts!.client;
+    c.sendScene(1);
+    c.sendAudioSync(true);
+  });
+  const shown = () =>
+    page.evaluate(() => {
+      const s = window.__starts!.client.state;
+      return [s.mode, s.sceneId, s.ramDiskMode, s.audioSyncActive];
+    });
+  await expect.poll(shown).toEqual(["show", 1, true, true]);
+  await watchBoard(page);
+
+  // The list moves to the other host and the first goes away: the page reaches it through a
+  // dropped socket, not through a try beside the serving one.
+  await setHosts([b.entry]);
+  await a.host.stop();
+  await waitServing(page, b.entry.url!);
+  await expect.poll(() => b.host.received.map((m) => m["type"])).toEqual(expect.arrayContaining(["mode", "scene", "audio_sync"]));
+  const sent = Object.fromEntries(b.host.received.filter((m) => m["type"] !== "sync").map((m) => [m["type"], m]));
+  expect(sent["mode"]).toMatchObject({ mode: "show" });
+  expect(sent["scene"]).toMatchObject({ scene_id: 1 });
+  expect(sent["audio_sync"]).toMatchObject({ enabled: true });
+  await expect.poll(shown, { timeout: 30_000 }).toEqual(["show", 1, true, true]);
+  const w = await watched(page);
+  expect(w.blank).toBe(0);
+  expect(w.fell).toBe(0);
+});
+
+test("a new host in another Show scene that has not answered paints nothing and changes no scene", async ({ page }) => {
+  const a = await newHost(200, "starts-a", "starts", { mode: "show", sceneId: 1 });
+  await setHosts([a.entry]);
+  await openStarts(page);
+  await waitServing(page, a.entry.url!);
+  await waitForBoard(page, 100);
+  const scene = () => page.evaluate(() => window.__starts!.client.state.sceneId);
+  await expect.poll(scene).toBe(1);
+
+  // Show on scene 0, and deaf to the page's request for scene 1.
+  const b = await newHost(1050, "starts-b", "starts", { mode: "show", sceneId: 0, ignoreChoices: true });
+  await setHosts([b.entry, a.entry]);
+  await waitServing(page, b.entry.url!);
+  await expect.poll(() => b.host.received.map((m) => m["type"])).toContain("scene");
+  // Its receipts are counted, and the board and the scene stay the page's own.
+  const board = () =>
+    page.evaluate(() => {
+      const st = window.__starts!.client;
+      return { total: st.state.totalVerified, scene: st.state.sceneId, faces: st.state.tiles.map((t) => `${t.r},${t.g},${t.b},${t.glyph}`).join("|") };
+    });
+  const first = await board();
+  await expect.poll(async () => (await board()).total, { timeout: 30_000 }).toBeGreaterThan(first.total + 1000);
+  const later = await board();
+  expect(later.scene).toBe(1);
+  await framesDrawn(page, 1).catch(() => {});
+  expect((await board()).faces).toBe(later.faces);
+  expect(await page.evaluate(() => window.__starts!.client.state.lastSummary?.sceneId)).toBe(0);
+});
+
+test("a page that loses its seat stops streaming; a coordinator that lists no hosts does not stop it", async ({ page }) => {
+  const a = await newHost(200, "starts-a", "starts");
+  await setHosts([a.entry]);
+  await openStarts(page);
+  await waitServing(page, a.entry.url!);
+  await waitForBoard(page, 100);
+  await setHosts([]);
+  await expect.poll(async () => (await client(page)).changes, { timeout: 30_000 }).toBeGreaterThan(0);
+  expect((await client(page)).connected).toBe(true);
+  expect(a.host.open).toBe(1);
+  await setHosts([a.entry]);
+
+  const lock = (locked: boolean) => fetch(`${COORD}/mock/lock`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ locked }) });
+  await watchBoard(page);
+  await lock(true);
+  await expect.poll(async () => (await client(page)).connected, { timeout: 30_000 }).toBe(false);
+  await expect.poll(() => a.host.open).toBe(0);
+  const before = a.host.accepted;
+  // The board stays drawn, and the page does not go back to the host while it has no seat.
+  expect((await watched(page)).blank).toBe(0);
+  await lock(false);
+  await expect.poll(async () => (await client(page)).connected, { timeout: 30_000 }).toBe(true);
+  expect(a.host.accepted).toBe(before + 1);
+});
+
+test("the serving socket dropping starts again at the top of the list, and moves on only when a try fails", async ({ page }) => {
+  const c = await newHost(200, "starts-c", "starts");
+  const b = await newHost(200, "starts-b", "starts");
+  await setHosts([b.entry, c.entry]);
+  await openStarts(page);
+  await waitServing(page, b.entry.url!);
+  await waitForBoard(page, 100);
+
+  // A is listed first but is not up: the try beside the serving socket fails.
+  const lateA = new MockStartsHost(200);
+  const aUrl = await lateA.start();
+  await lateA.stop();
+  const aEntry: Entry = { host: "starts-a", kind: "starts", url: aUrl, v4_url: null };
+  await setHosts([aEntry, b.entry, c.entry]);
+  await expect.poll(async () => (await client(page)).failures, { timeout: 30_000 }).toBeGreaterThan(0);
+
+  // A comes up, and B drops before the page's next try: it goes to A, not on to C.
+  const a = new MockStartsHost(200);
+  hosts.push(a);
+  await a.start("127.0.0.1", Number(new URL(aUrl).port));
+  b.host.dropConnections();
+  await waitServing(page, aEntry.url!);
+  expect(c.host.accepted).toBe(0);
+});
+
+test("a host reached through a dropped socket that sends no keyframe is given up, and the next in the list serves", async ({ page }) => {
+  const a = await newHost(200, "starts-a", "starts");
+  await setHosts([a.entry]);
+  await openStarts(page);
+  await waitServing(page, a.entry.url!);
+  await waitForBoard(page, 100);
+  await watchBoard(page);
+
+  const silent = await newHost(200, "starts-silent", "starts", { silent: true });
+  await setHosts([silent.entry, a.entry]);
+  a.host.dropConnections();
+  await expect.poll(() => silent.host.accepted, { timeout: 30_000 }).toBeGreaterThan(0);
+  // The silent host never sends a board: the page takes the next host in the list, and the board it had stays.
+  await expect.poll(() => a.host.accepted, { timeout: 60_000 }).toBeGreaterThan(1);
+  await waitServing(page, a.entry.url!);
+  await expect.poll(async () => (await client(page)).connected, { timeout: 30_000 }).toBe(true);
   const w = await watched(page);
   expect(w.blank).toBe(0);
   expect(w.fell).toBe(0);

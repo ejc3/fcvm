@@ -14,6 +14,10 @@ export default defineConfig({
   projects: [{ name: "hosts-starts", use: { ...devices["Desktop Chrome"], viewport, deviceScaleFactor: 1 } }],
   webServer: {
     ...mockServer,
+    // The page runs under `next dev`, which mounts it in React's strict mode (setup, cleanup,
+    // setup), as development does; the first compile of the page takes a while.
+    command: "node scripts/dev-mock.ts",
+    timeout: 180_000,
     url: `http://localhost:${PORTS.web}/`,
     env: { ...mockServer.env, FLEET_MOCK_HOST: "127.0.0.2" },
   },

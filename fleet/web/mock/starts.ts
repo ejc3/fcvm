@@ -104,7 +104,23 @@ export class MockStarts {
   private readonly targetRate: number;
 
   /** `clockSkewMs` and `firstSeq` give a host a clock and sequence numbers of its own, as two hosts have. */
-  constructor(targetRate = 1000, { clockSkewMs = 0, firstSeq = 1 }: { clockSkewMs?: number; firstSeq?: number } = {}) {
+  private readonly ignoreChoices: boolean;
+
+  /**
+   * `mode` and `sceneId` start a host somewhere other than Ping; `ignoreChoices` makes it deaf to a
+   * page's mode, scene, RAM disk and audio sync messages, as a host that has not answered yet.
+   */
+  constructor(
+    targetRate = 1000,
+    {
+      clockSkewMs = 0,
+      firstSeq = 1,
+      mode = "ping",
+      sceneId = 0,
+      ignoreChoices = false,
+    }: { clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; ignoreChoices?: boolean } = {},
+  ) {
+    this.ignoreChoices = ignoreChoices;
     this.epochBaseMs = Date.now() + clockSkewMs;
     this.seq = firstSeq;
     this.targetRate = Math.max(20, Math.min(2000, targetRate));
@@ -135,6 +151,11 @@ export class MockStarts {
         phase: 2,
         nextStepAtMs: nowMs + 450 + ((i * 67) % 900),
       });
+    }
+    if (mode === "show") {
+      this.mode = "show";
+      this.sceneId = sceneId;
+      this.pendingDeltas = diffBoardFrames(this.board, renderSceneFrame(sceneId, 0));
     }
   }
 
@@ -253,6 +274,7 @@ export class MockStarts {
       if (ws.readyState === ws.OPEN) ws.send(reply);
       return;
     }
+    if (this.ignoreChoices && (type === "mode" || type === "scene" || type === "ram_disk" || type === "audio_sync")) return;
     if (type === "mode") {
       const m = msg["mode"];
       if (m === "ping" || m === "remember" || m === "show") {
