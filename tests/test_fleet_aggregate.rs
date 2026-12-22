@@ -1480,9 +1480,8 @@ async fn each_tile_reconnect_carries_a_token_made_for_it() {
     );
 }
 
-/// Before its first layout an aggregator does not know whether streams need a token, so its
-/// public listener serves none: a socket opened then would keep its frames after a layout
-/// with keys arrives. A layout without keys serves anyone.
+/// Before its first layout an aggregator has no key to admit anyone with, so its public listener
+/// opens no socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_public_listener_serves_nothing_before_the_first_layout() {
     use fcvm::fleet::aggregate::public_router;
