@@ -84,7 +84,7 @@
 <header class="hero">
   <div class="wrap">
     <h1>Disk-only clone</h1>
-    <p class="sub">Cold-boot fresh, fully independent VMs from a captured disk — with a free choice of memory size, CPU, and hugepages.</p>
+    <p class="sub">Cold-boot fresh, fully independent VMs from a captured disk, with no memory image to restore.</p>
     <div class="tags">
       <span class="tag">fcvm design</span>
       <span class="tag">issue #625</span>
@@ -111,7 +111,9 @@
     <code>configure_and_boot_firecracker</code> primitive, so a guest <code>reboot</code>
     relaunches the VM from its own disk — semantically identical to a disk-only clone
     cold boot. The capture path (freeze → reflink → unfreeze, no vCPU pause) shipped as
-    designed. See <code>DESIGN.md → Storage &amp; Cloning</code> for the as-built reference.
+    designed. <code>snapshot run</code> did not gain the proposed <code>--tag</code>,
+    <code>--memory</code>, <code>--cpu</code>, <code>--hugepages</code> or <code>--env</code>
+    options, so the sections below that offer them describe the proposal. See <code>DESIGN.md → Storage &amp; Cloning</code> for the as-built reference.
   </div>
 </div>
 
@@ -136,14 +138,14 @@
   <h2>TL;DR</h2>
   <p class="lead">fcvm's existing <code>snapshot</code> commands clone a <b>running VM's memory + disk</b> and resume it mid-execution via a UFFD page server. <b>Disk-only clone</b> captures <b>only the disk</b> at a consistent point and <b>cold-boots brand-new VMs</b> from it — no memory image, no UFFD, no shared state. Each clone is a fully independent machine that boots its kernel from scratch and re-launches the container against the prepared filesystem.</p>
   <div class="panel">
-    <pre><code># capture only the disk of a running VM (paused briefly for a consistent reflink)
+    <pre><code># capture only the disk of a running VM (filesystem frozen briefly, no vCPU pause)
 fcvm snapshot create --pid &lt;vm_pid&gt; --tag base --disk-only
 
-# cold-boot independent copies — memory/cpu/hugepages chosen freely at run time
-fcvm snapshot run --tag base --name c1 --hugepages --memory 8192 --cpu 4
-fcvm snapshot run --tag base --name c2          # another fresh, independent copy</code></pre>
+# cold-boot independent copies from the captured disk
+fcvm snapshot run --snapshot base --name c1
+fcvm snapshot run --snapshot base --name c2     # another fresh, independent copy</code></pre>
   </div>
-  <p class="src">Proposed CLI. This work introduces <code>--disk-only</code> on <code>snapshot create</code> and promotes <code>--tag</code> + <code>--memory/--cpu/--hugepages/--env</code> onto <code>snapshot run</code> (today's run uses <code>--snapshot</code> with cpu/mem internal-only — see <a href="#prs">P4</a>).</p>
+  <p class="src">These are the commands as shipped. A disk-only clone takes its CPU count, memory size and hugepages setting from the captured VM. The design below proposed <code>--tag</code> and <code>--memory/--cpu/--hugepages/--env</code> on <code>snapshot run</code>; those were not built (see <a href="#prs">P4</a>).</p>
   <p>The headline architectural finding: <b>this feature already exists as the empty cell of a 2×2 matrix.</b> The cold-boot path and the snapshot-restore path <em>already share</em> the same disk-reflink machinery (<code>DiskManager::create_cow_disk</code>). Disk-only clone is <span class="yes">(captured disk) × (cold boot)</span> — a combination the current code never wires up, but every piece of which is already built and tested. The design's job is to make that matrix explicit instead of adding a fourth ad-hoc path.</p>
   <div class="callout ok"><p><b>Review provenance:</b> this design was hardened by two adversarial passes (local codex + <code>/code-review</code>) before any code was written. They caught four would-be data-loss / broken-build bugs — missing guest <b>quiescing</b>, an unmodeled <b>container-state</b> collision, ungated <b>image resolution</b>, and an over-broad <b>overlay rejection</b> — now folded into the abstraction, risks, and PR plan below. Findings and fixes are flagged inline with <span class="src">(codex-flagged)</span>.</p></div>
 </section>
@@ -329,7 +331,7 @@ fcvm snapshot run --tag base --name c2          # another fresh, independent cop
     <tr><td><code>kernel_profile</code></td><td>a nested/btrfs-profile source must cold-boot under the SAME kernel, not the default</td><td>chosen each run (<span class="src">mod.rs:220,278</span>), never persisted — <code>rootfs_type</code> alone is insufficient</td></tr>
     <tr><td><code>privileged</code>, <code>rootfs_type</code>, <code>non_blocking_output</code></td><td>reproduce the boot plan</td><td>not persisted</td></tr>
   </table>
-  <div class="callout"><p><b>Env vars are intentionally NOT persisted</b> (they may hold secrets; state files are world-readable — <span class="src">mod.rs:613–614, types.rs:109</span>). Disk-only run therefore <b>re-supplies env at run time</b> via a new <code>--env</code> on <code>snapshot run</code>, never baking secrets into the snapshot directory.</p></div>
+  <div class="callout"><p><b>Env vars are intentionally NOT persisted</b> (they may hold secrets; state files are world-readable — <span class="src">mod.rs:613–614, types.rs:109</span>). The proposal was therefore to <b>re-supply env at run time</b> through a new <code>--env</code> on <code>snapshot run</code>, never baking secrets into the snapshot directory. That option was not built.</p></div>
 </section>
 
 <section id="hugepages">
@@ -355,7 +357,7 @@ MachineConfig {
 }</code></pre>
     </div>
   </div>
-  <p><code>--hugepages</code>, <code>--memory</code>, and <code>--cpu</code> are <em>already</em> implemented for the fresh-boot path; the disk-only run just exposes them on <code>snapshot run</code> and lets them flow through unchanged. The only existing guard that still applies is the 2 MiB memory-alignment check for hugepages (<span class="src">mod.rs:162</span>).</p>
+  <p><code>--hugepages</code>, <code>--memory</code>, and <code>--cpu</code> are <em>already</em> implemented for the fresh-boot path; the proposal was to expose them on <code>snapshot run</code> for a disk-only clone, which was not built: the clone takes all three from the captured VM. The only existing guard that still applies is the 2 MiB memory-alignment check for hugepages (<span class="src">mod.rs:162</span>).</p>
 </section>
 
 <section id="risks">
@@ -368,7 +370,7 @@ MachineConfig {
     <li class="panel" style="padding-left:20px"><b>Clone needs the original host image tag.</b> <span class="src">(codex-flagged)</span> <code>prepare_vm</code> always resolves/exports the image. Mitigation: gate image-resolution + localhost-export (mod.rs:320,451) on <code>rootfs_override</code> — a rootfs-baked clone needs neither.</li>
     <li class="panel" style="padding-left:20px"><b>Separate-store (localhost-overlay) image not in the rootfs.</b> Mitigation: v1 rejects only when a <b>separate read-only overlay store device was actually attached</b> (the effective delivery, recorded in metadata) — never the raw <code>resolve_image_mode()</code>, which defaults to Overlay even for remote pulls that bake into the rootfs; v2 re-attaches the content-addressed store.</li>
     <li class="panel" style="padding-left:20px"><b>Wrong kernel for a nested/btrfs-profile source.</b> Mitigation: persist <code>kernel_profile</code> in metadata and cold-boot under it; <code>rootfs_type</code> alone is insufficient.</li>
-    <li class="panel" style="padding-left:20px"><b>Secrets leaking into a world-readable snapshot.</b> Mitigation: env vars are never persisted; re-supplied at run time via <code>--env</code>.</li>
+    <li class="panel" style="padding-left:20px"><b>Secrets leaking into a world-readable snapshot.</b> Mitigation: env vars are never persisted. The proposed <code>--env</code> to re-supply them at run time was not built.</li>
     <li class="panel" style="padding-left:20px"><b>Footgun: <code>--pid</code> (UFFD) on a DiskOnly tag.</b> Mitigation: dispatch rejects it; a DiskOnly tag has no memory image to serve.</li>
   </ol>
 </section>

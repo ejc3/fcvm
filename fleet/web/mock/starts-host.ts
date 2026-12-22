@@ -22,7 +22,10 @@ export class MockStartsHost {
   constructor(rate: number, opts: NonNullable<ConstructorParameters<typeof MockStarts>[1]> & { silent?: boolean } = {}) {
     this.engine = new MockStarts(rate, opts);
     const silent = opts.silent === true;
-    this.server = createServer((_req, res) => res.writeHead(404).end());
+    this.server = createServer((req, res) => {
+      if (req.url === "/starts/audit") this.engine.serveAudit(req, res);
+      else res.writeHead(404).end();
+    });
     this.server.on("upgrade", (req, socket, head) => {
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         this.accepted += 1;

@@ -42,7 +42,7 @@ pub async fn supervise_with(
         .no_proxy()
         .build()
         .expect("an HTTP client");
-    let base = format!("http://{}", connect_addr(&listen));
+    let base = format!("http://{listen}");
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -131,17 +131,6 @@ pub async fn supervise_with(
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));
-    }
-}
-
-/// Where to reach a listen address from this host: an unspecified address means loopback.
-pub fn connect_addr(listen: &str) -> String {
-    if let Some(port) = listen.strip_prefix("0.0.0.0:") {
-        format!("127.0.0.1:{port}")
-    } else if let Some(port) = listen.strip_prefix("[::]:") {
-        format!("[::1]:{port}")
-    } else {
-        listen.to_string()
     }
 }
 
