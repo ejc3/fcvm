@@ -2535,7 +2535,7 @@ class HarnessOutputFeedsTheAnalyzer(unittest.TestCase):
 # starts a Firecracker-named child that dies with it and a helper that exits at
 # once, then publishes a ready clone state with a loopback endpoint.
 set -eu
-{state_fixture.SH_STATE_PATH}if [ "${{1:-}}" = --version ]; then echo "fcvm fake"; exit 0; fi
+{state_fixture.SH_STATE_PATH}{state_fixture.SH_PUBLISH_STATE}if [ "${{1:-}}" = --version ]; then echo "fcvm fake"; exit 0; fi
 if [ "$2" = serve ]; then
     exec python3 -c {shlex.quote(serve)} "$(fixture_state_path {state_dir} serve-$$)" "$3" "$5"
 fi
@@ -2551,9 +2551,7 @@ sp=$(fixture_state_path {state_dir} "$vm")
 rt={os.path.dirname(state_dir)}/vm/$(printf %s "$vm" | sha256sum | cut -c1-2)/${{vm:3:12}}
 mkdir -p "$rt"
 printf '{{"vm_id":"%s","name":"%s","pid":%d,"pid_start_time":%d,"lifecycle_ready":true,"config":{{"vm_runtime_dir":"%s","network":{{"loopback_ip":"127.0.0.1"}}}}}}\\n' \\
-    "$vm" "$name" $$ "${{fields[19]}}" "$rt" > "$sp.tmp"
-: > "$sp.lock"
-mv "$sp.tmp" "$sp"
+    "$vm" "$name" $$ "${{fields[19]}}" "$rt" | fixture_publish_state "$sp"
 wait
 """)
         chromium = self._stub(os.path.join(d, "bin", "chromium"), """#!/bin/bash
