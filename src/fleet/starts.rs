@@ -461,8 +461,8 @@ impl SharedEngine {
         *self.admit_token.lock().unwrap() = Some(token);
     }
 
-    fn set_admit_keys(&self, keys: Vec<String>) {
-        self.gate.set(&keys);
+    fn set_admit_keys(&self, keys: Vec<String>) -> bool {
+        self.gate.set(&keys)
     }
 
     fn mark_keyframe_dirty(&self) {
@@ -2646,21 +2646,24 @@ async fn post_admit_keys_handler(
     headers: HeaderMap,
     State(engine): State<Arc<SharedEngine>>,
     Json(keys): Json<Vec<String>>,
-) -> StatusCode {
+) -> Response {
     let required = engine.admit_token.lock().unwrap().clone();
     if let Some(expected) = required {
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         if !crate::fleet::plain::bearer_is(auth, &expected) {
-            return StatusCode::FORBIDDEN;
+            return StatusCode::FORBIDDEN.into_response();
         }
     }
-    engine.set_admit_keys(keys);
-    if engine.gate.ready() {
-        StatusCode::OK
+    if engine.set_admit_keys(keys) {
+        StatusCode::OK.into_response()
     } else {
-        StatusCode::UNPROCESSABLE_ENTITY
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no usable key in the list; the keys held are unchanged",
+        )
+            .into_response()
     }
 }
 
@@ -5084,6 +5087,18 @@ exit 1
         }
     }
 
+    /// The next text of the type `wanted` over the socket.
+    async fn next_of(ws: &mut ViewerWs, wanted: &str) -> serde_json::Value {
+        loop {
+            if let WsMsg::Text(t) = ws.next().await.unwrap().unwrap() {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == wanted {
+                    return v;
+                }
+            }
+        }
+    }
+
     /// The answer to `ask` over the socket: the first text of its type.
     async fn answer(ws: &mut ViewerWs, ask: serde_json::Value) -> serde_json::Value {
         ws.send(WsMsg::Text(ask.to_string().into())).await.unwrap();
@@ -5091,17 +5106,7 @@ exit 1
             "sync" => "sync_reply",
             other => other,
         };
-        let read = async {
-            loop {
-                if let WsMsg::Text(t) = ws.next().await.unwrap().unwrap() {
-                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == wanted {
-                        return v;
-                    }
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(60), read)
+        tokio::time::timeout(Duration::from_secs(60), next_of(ws, wanted))
             .await
             .expect("the host answers")
     }
@@ -5157,20 +5162,16 @@ exit 1
     #[tokio::test]
     async fn the_audit_needs_a_grant_of_an_open_socket() {
         use crate::fleet::coord::admission::AdmitKey;
-        let engine = SharedEngine::new_with_simulated(1, true);
-        engine.require_admit_token("secret-agent-token".into());
-        engine
-            .audit_by_sec
-            .lock()
-            .unwrap()
-            .extend([(100, vec![a_receipt(5)]), (101, vec![a_receipt(6)])]);
         let key = AdmitKey([7; 32]);
-        for app in [
-            public_router(Arc::clone(&engine)),
-            build_router(Arc::clone(&engine)),
-        ] {
-            engine.set_admit_keys(vec![]);
-            let addr = serve_router(app).await;
+        for router in [public_router, build_router] {
+            let engine = SharedEngine::new_with_simulated(1, true);
+            engine.require_admit_token("secret-agent-token".into());
+            engine
+                .audit_by_sec
+                .lock()
+                .unwrap()
+                .extend([(100, vec![a_receipt(5)]), (101, vec![a_receipt(6)])]);
+            let addr = serve_router(router(Arc::clone(&engine))).await;
             let refused = StatusCode::UNAUTHORIZED;
             assert_eq!(audit(addr, "?sec=100", None).await.0, refused, "no keys");
             engine.set_admit_keys(vec![key.hex()]);
@@ -5212,7 +5213,19 @@ exit 1
         }
     }
 
-    /// A socket gets a burst of grants and then one a second; over that the answer has none.
+    /// Three at once, then one for each second that passes, and never more than three saved up.
+    #[tokio::test(start_paused = true)]
+    async fn an_audit_allowance_is_three_and_then_one_a_second() {
+        let mut a = AuditAllowance::new();
+        let mut taken = || (0..5).filter(|_| a.take()).count();
+        assert_eq!(taken(), 3);
+        for (wait_ms, more) in [(0, 0), (999, 0), (1, 1), (2_500, 2), (3_600_000, 3)] {
+            tokio::time::advance(Duration::from_millis(wait_ms)).await;
+            assert_eq!(taken(), more, "after {wait_ms} ms more");
+        }
+    }
+
+    /// The host keeps a socket to that allowance; over it the answer has no grant.
     #[tokio::test]
     async fn a_socket_is_given_a_bounded_number_of_audit_grants() {
         use crate::fleet::coord::admission::AdmitKey;
@@ -5224,15 +5237,19 @@ exit 1
         let mut ws = admitted_viewer(addr, &key, "v-1").await;
         let sync = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
         assert_eq!(sync["audit"], true, "the host says it answers audit");
-        let mut given = 0;
-        for _ in 0..20 {
-            let a = answer(&mut ws, serde_json::json!({"type": "audit", "sec": 100})).await;
-            given += usize::from(a["grant"].is_string());
+        // The clock stands still but for what the test adds: nothing else here has a timer.
+        tokio::time::pause();
+        for given in [3, 1] {
+            let mut grants = 0;
+            for _ in 0..20 {
+                let ask = serde_json::json!({"type": "audit", "sec": 100});
+                ws.send(WsMsg::Text(ask.to_string().into())).await.unwrap();
+                let a = next_of(&mut ws, "audit").await;
+                grants += usize::from(a["grant"].is_string());
+            }
+            assert_eq!(grants, given);
+            tokio::time::advance(Duration::from_secs(1)).await;
         }
-        assert!(
-            (3..=8).contains(&given),
-            "{given} grants of 20 asked at once"
-        );
     }
 
     /// No keys, whether none came or an empty or unusable list did, admits nobody to the public
@@ -5255,6 +5272,48 @@ exit 1
                     .unwrap_or_else(|| panic!("opened: supervised {supervised}, keys {keys:?}"));
                 assert!(e.to_string().contains("503"), "{e}");
             }
+        }
+    }
+
+    /// A posted list with no usable key is refused with 422 and changes nothing: a viewer with
+    /// a token of the key held is still admitted.
+    #[tokio::test]
+    async fn a_list_without_a_usable_key_leaves_the_keys_held() {
+        use crate::fleet::coord::admission::AdmitKey;
+        let engine = SharedEngine::new_with_simulated(1, true);
+        engine.require_admit_token("secret-agent-token".into());
+        let private = serve_router(build_router(Arc::clone(&engine))).await;
+        let public = serve_router(public_router(Arc::clone(&engine))).await;
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let post = |keys: Vec<String>| {
+            let r = http
+                .post(format!("http://{private}/admit-keys"))
+                .bearer_auth("secret-agent-token")
+                .json(&keys);
+            async move {
+                let r = r.send().await.unwrap();
+                (r.status().as_u16(), r.text().await.unwrap())
+            }
+        };
+        let key = AdmitKey([7; 32]);
+        assert_eq!(
+            post(vec!["zz".into()]).await.0,
+            422,
+            "none held, none given"
+        );
+        assert_eq!(post(vec![key.hex()]).await.0, 200);
+        for keys in [vec![], vec!["zz".to_string()]] {
+            let (status, said) = post(keys).await;
+            assert_eq!(status, 422);
+            assert!(
+                said.contains("no usable key") && !said.contains("zz"),
+                "{said}"
+            );
+            assert!(engine.gate.ready(), "the key held is gone");
+            admitted_viewer(public, &key, "v-1").await;
         }
     }
 

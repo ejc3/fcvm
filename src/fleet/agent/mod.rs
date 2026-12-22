@@ -229,10 +229,37 @@ impl StartsCfg {
     }
 }
 
+/// Post the admission keys to the demo at `base`, or say why it did not take them.
+async fn post_admit_keys(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    keys: &[String],
+) -> Result<(), String> {
+    let r = http
+        .post(format!("{base}/admit-keys"))
+        .bearer_auth(token)
+        .json(&keys)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = r.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(format!("{status}: {}", r.text().await.unwrap_or_default()))
+}
+
+/// The first wait before admission keys the demo did not take are posted again; it doubles up to
+/// [`KEYS_RETRY_MOST`] until it takes them or a scene brings others.
+const KEYS_RETRY: Duration = Duration::from_millis(250);
+const KEYS_RETRY_MOST: Duration = Duration::from_secs(30);
+
 /// Keep `argv` (`fcvm fleet starts-demo ...`; `--listen <listen>` is added) running, push the
 /// coordinator's admission keys from `scene_rx` whenever the child starts or the scene rotates,
-/// call `on_ready` when `/healthz` answers, and call `on_stopped` whenever a previously ready
-/// child exits or fails to restart so the coordinator retracts stale endpoints.
+/// call `on_ready` when it has taken them, and call `on_stopped` whenever a previously ready
+/// child exits or fails to restart so the coordinator retracts stale endpoints. A ready child
+/// that refuses a later list stays ready: it keeps the keys it has and the viewers they admit.
 async fn supervise_starts(
     argv: Vec<String>,
     listen: String,
@@ -297,19 +324,17 @@ async fn supervise_starts(
                 .map(|s| s.admit_keys.clone());
             let mut initial_keys_delivered = false;
             let mut retry_after: Option<tokio::time::Instant> = None;
+            let mut wait = KEYS_RETRY;
+            // Why the last post failed: logged once until it changes.
+            let mut refused: Option<String> = None;
             loop {
                 if retry_after.is_none() {
                     if let Some(keys) = pending_keys.clone() {
-                        match http
-                            .post(format!("{base}/admit-keys"))
-                            .bearer_auth(&token)
-                            .json(&keys)
-                            .send()
-                            .await
-                            .and_then(|r| r.error_for_status())
-                        {
-                            Ok(_) => {
+                        match post_admit_keys(&http, &base, &token, &keys).await {
+                            Ok(()) => {
                                 pending_keys = None;
+                                refused = None;
+                                wait = KEYS_RETRY;
                                 initial_keys_delivered = true;
                                 if !reported_ready {
                                     on_ready();
@@ -317,12 +342,15 @@ async fn supervise_starts(
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "admit keys not posted to starts-demo; retrying"
-                                );
-                                retry_after =
-                                    Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                                if refused.as_ref() != Some(&e) {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "starts-demo did not take the admission keys; retrying"
+                                    );
+                                    refused = Some(e);
+                                }
+                                retry_after = Some(tokio::time::Instant::now() + wait);
+                                wait = (wait * 2).min(KEYS_RETRY_MOST);
                             }
                         }
                     }
@@ -345,8 +373,12 @@ async fn supervise_starts(
                             .as_ref()
                             .map(|s| s.admit_keys.clone())
                         {
-                            pending_keys = Some(keys);
-                            retry_after = None;
+                            // A scene comes for other reasons too: the same keys wait their turn.
+                            if pending_keys.as_ref() != Some(&keys) {
+                                pending_keys = Some(keys);
+                                retry_after = None;
+                                wait = KEYS_RETRY;
+                            }
                         }
                     }
                     _ = async {
@@ -1862,6 +1894,68 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
             "expected admit_keys posted, got {posted:?}"
         );
         assert_no_server_is_left(listen_addr).await;
+    }
+
+    /// Keys the demo refuses are posted again after waits that double, not four times a second.
+    /// The waits are measured where they can only be too short: a sleep is never early.
+    #[tokio::test]
+    async fn supervise_starts_backs_off_while_the_keys_are_refused() {
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+        let dir = tempfile::tempdir().unwrap();
+        let times = dir.path().join("posts");
+        let (command, alive) = python_stand_in(
+            dir.path(),
+            &format!(
+                r#"import http.server, sys, time
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        with open({times:?}, "a") as f: f.write(str(time.monotonic()) + "\n")
+        self.send_response(422); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                times = times.to_string_lossy()
+            ),
+        );
+        let mut scene =
+            fleet_core::protocol::SharedScene::new(&fleet_core::scene::Scene::new(0), 16.0 / 9.0);
+        scene.admit_keys = vec!["zz".into()];
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene));
+        let sup = tokio::spawn(super::supervise_starts(
+            command,
+            listen_addr.to_string(),
+            scene_rx,
+            || panic!("ready without keys"),
+            || {},
+        ));
+        let posts = || -> Vec<f64> {
+            std::fs::read_to_string(&times)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.parse().unwrap())
+                .collect()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while posts().len() < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("five posts");
+        assert!(!sup.is_finished());
+        sup.abort();
+        drop((scene_tx, alive));
+        assert_no_server_is_left(listen_addr).await;
+        let p = posts();
+        let waits: Vec<f64> = p.windows(2).map(|w| w[1] - w[0]).collect();
+        for (wait, least) in waits.iter().zip([0.25, 0.5, 1.0, 2.0]) {
+            assert!(*wait >= least * 0.99, "{waits:?}");
+        }
     }
 
     #[tokio::test]
