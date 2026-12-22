@@ -254,8 +254,9 @@ impl PmemStore {
     /// FUSE server without RENAME2 cannot do, and the hand-over needs a filesystem where root
     /// can chown. Where either is missing, a run under sudo cannot create the store: one run
     /// without sudo, with the same data_dir, creates its directories in place, and later runs
-    /// under sudo use them. Without sudo nothing is handed over and the directories are
-    /// created at their own names.
+    /// under sudo use them. Root without a sudo invoker makes them for the owner of the data
+    /// directory (`make_for_owner`). Any other run without sudo hands nothing over and
+    /// creates the directories at their own names.
     pub fn open(data_dir: &Path) -> Result<Self> {
         Self::open_with(data_dir, crate::setup::sudo_invoker(), CreateSteps::REAL)
     }
@@ -267,6 +268,9 @@ impl PmemStore {
         let data = open_data_dir(data_dir)?
             .with_context(|| format!("data directory {} vanished", data_dir.display()))?;
         let pmem_path = data_dir.join("pmem");
+        if invoker.is_none() {
+            make_for_owner(&data, "pmem", &pmem_path)?;
+        }
         // A store directory this call creates gets its tmp before it is published.
         let (pmem, _) =
             open_or_create_dir(&data, "pmem", &pmem_path, invoker, steps, |pmem, at| {
@@ -277,6 +281,9 @@ impl PmemStore {
         // still lack it, because another run created that directory in place and has not
         // made its tmp yet.
         let tmp_path = pmem_path.join("tmp");
+        if invoker.is_none() {
+            make_for_owner(&pmem, "tmp", &tmp_path)?;
+        }
         let (tmp, _) = open_or_create_dir(&pmem, "tmp", &tmp_path, invoker, steps, leave_empty)?;
         let dir = canonical_store_dir(data_dir, &pmem, Some(&tmp))?;
         Ok(Self {
@@ -1167,6 +1174,28 @@ fn open_or_create_dir(
     Ok((dir, created))
 }
 
+/// Make the directory `name` under `parent`, when it is missing, for the owner of `parent`,
+/// when this process is root and the owner is not (`storage::handover::make_dir_for`), so
+/// that the owner of a store can use it whoever ran first. A directory that cannot be handed
+/// over is logged and left for the caller to make in place.
+fn make_for_owner(parent: &File, name: &str, path: &Path) -> Result<()> {
+    let Some(heir) = crate::storage::handover::heir_in(&parent.metadata()?) else {
+        return Ok(());
+    };
+    if open_existing_dir(parent, name, path)?.is_none() {
+        if let Err(error) =
+            crate::storage::handover::make_dir_for(parent, OsStr::new(name), path, heir)
+        {
+            warn!(
+                dir = %path.display(),
+                error = %format!("{error:#}"),
+                "cannot make a pmem store directory for the owner of the data directory"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `open_or_create_dir` for the sudo invoker `invoker`: open the directory at `name`, or
 /// publish a new one there (`publish_new_dir`), or open the one another run published there
 /// first.
@@ -1392,7 +1421,7 @@ fn finish_created_dir(
             path.display()
         ))
     };
-    let umask = process_umask().map_err(FinishError::Failed)?;
+    let umask = crate::utils::process_umask().map_err(FinishError::Failed)?;
     let metadata = dir
         .metadata()
         .with_context(|| format!("reading {}", path.display()))
@@ -1453,18 +1482,6 @@ impl FinishError {
             Self::NotCreated(error) | Self::Failed(error) => error,
         }
     }
-}
-
-/// The process's umask, from the `Umask:` line of /proc/self/status. umask(2) reads it only
-/// by replacing it, which would change the mode of files other threads create meanwhile.
-fn process_umask() -> Result<u32> {
-    let status =
-        std::fs::read_to_string("/proc/self/status").context("reading /proc/self/status")?;
-    let field = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Umask:"))
-        .context("/proc/self/status has no Umask line")?;
-    u32::from_str_radix(field.trim(), 8).with_context(|| format!("parsing the umask {field:?}"))
 }
 
 /// The entries of the directory `dir` other than `.` and `..`, read as they are needed
@@ -3309,7 +3326,7 @@ mod tests {
         const INVOKER: u32 = 2000;
         let invoker = user(INVOKER, INVOKER);
         let data = tempfile::tempdir().unwrap();
-        let final_mode = 0o777 & !process_umask().unwrap();
+        let final_mode = 0o777 & !crate::utils::process_umask().unwrap();
         let finals = [data.path().join("pmem"), data.path().join("pmem/tmp")];
         let found = |path: &Path| match std::fs::symlink_metadata(path) {
             Ok(metadata) => Some((metadata.uid(), metadata.gid(), metadata.mode() & 0o7777)),
