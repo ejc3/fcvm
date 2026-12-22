@@ -13,6 +13,7 @@ request.py          asks the factory for a build of a main commit (fleet-ami-pip
 pipeline.py         the factory's build of one track, run in AWS CodeBuild through the image broker
 pipeline_guest.py   the proofs run on the builders and validators
 release_gate.py     the release gate's client (fleet-release-gate.yml)
+lambda_call.py      the `aws lambda invoke` both make, tried again and logged by error code only
 build-ami.sh        the builder commands by hand (launch, push, env, start, wait, image, ...)
 measure-boot.sh     an image's boot, from the launch request, as the coordinator sees it
 check.sh            offline checks of the recipes

@@ -45,8 +45,10 @@ import re
 import os
 import subprocess
 import sys
-import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # when a test loads this file by path
+from lambda_call import lambda_call  # noqa: E402
 
 FUNCTION = "fcvm-fleet-ami-release-gate"
 MODES = ["wall", "phones", "windows", "minecraft", "potato"]
@@ -104,43 +106,21 @@ KEEP_AWAKE_SECONDS = 30 * 60
 IPV6_VIEWER = "/ IPv6 viewer"
 SMOKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../coord/stage-smoke.py")
 
-# Seconds between attempts at a gate call the CLI could not complete (a throttle from the
-# function's one reserved execution, a network error). Every gate action is safe to repeat:
-# status reads, verify records the same receipt, and the gate answers a repeated rollback of a
-# committed receipt with the committed answer (ejc3/aws publish.py `gate`).
-INVOKE_WAITS = (5, 15, 30, 60)
 # Longer than the gate function's own 900 s timeout, so the CLI waits for a long rollback
 # instead of invoking the function again while it runs.
 READ_TIMEOUT = 905
 # A verdict is asked for again while Terraform or a publisher holds the lock it needs.
 BUSY_ATTEMPTS = 11
 BUSY_WAIT = 60
-# Only the error code of a failed call is printed: the CLI's message can name resources.
-ERROR_CODE = re.compile(r"An error occurred \(([A-Za-z]+)\)")
 
 
 def invoke(payload, run=subprocess.run):
+    """One gate call, made again when the CLI could not complete it. Every gate action is safe to
+    repeat: status reads, verify records the same receipt, and the gate answers a repeated rollback
+    of a committed receipt with the committed answer (ejc3/aws publish.py `gate`)."""
     if os.environ.get("RELEASE_GATE") != FUNCTION:
         raise SystemExit(f"release_gate: RELEASE_GATE must name {FUNCTION}")
-    with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "response.json")
-        for attempt, wait in enumerate((*INVOKE_WAITS, None), 1):
-            result = run(["aws", "lambda", "invoke", "--function-name", FUNCTION, "--cli-binary-format", "raw-in-base64-out",
-                          "--cli-read-timeout", str(READ_TIMEOUT),
-                          "--payload", json.dumps(payload, separators=(",", ":")), out], capture_output=True, text=True)
-            if result.returncode == 0:
-                break
-            code = ERROR_CODE.search(result.stderr or "")
-            why = f"invoking {FUNCTION} failed (exit {result.returncode}, {code.group(1) if code else 'no error code'})"
-            if wait is None:
-                raise SystemExit(f"release_gate: {why} after {attempt} attempts")
-            print(f"release_gate: {why}; attempt {attempt}, trying again in {wait} s", file=sys.stderr, flush=True)
-            time.sleep(wait)
-        meta = json.loads(result.stdout or "{}")
-        if meta.get("FunctionError"):
-            raise SystemExit(f"release_gate: {FUNCTION} raised {meta['FunctionError']}")
-        with open(out) as handle:
-            return json.load(handle)
+    return lambda_call("release_gate", FUNCTION, FUNCTION, payload, ("--cli-read-timeout", str(READ_TIMEOUT)), run)
 
 
 def verdict_call(payload, run=subprocess.run):

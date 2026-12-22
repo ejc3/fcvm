@@ -12,8 +12,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import urllib.request
+
+from lambda_call import lambda_call
 
 CRITICAL_LABELS = {"critical", "security:critical", "priority:critical", "priority:p0", "p0"}
 STATUSES = {"queued", "building", "preempting", "awaiting-publish", "promoted",
@@ -137,20 +138,12 @@ def request_digest(content, priority, run_id, now):
 def call(function, payload, run=subprocess.run):
     need(re.fullmatch(r"arn:aws:lambda:us-west-1:[0-9]{12}:function:[A-Za-z0-9_-]+:request", function),
          "Expected the fixed request alias")
-    with tempfile.TemporaryDirectory(prefix="fcvm-image-request-") as directory:
-        target = Path(directory) / "response.json"
-        command = ["aws", "lambda", "invoke", "--region", "us-west-1", "--function-name", function,
-                   "--cli-binary-format", "raw-in-base64-out", "--payload", json.dumps(payload),
-                   "--output", "json", "--no-cli-pager", str(target)]
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("AWS_ENDPOINT_URL")}
-        # Admission is idempotent by input key. Bounded CLI retries can safely
-        # handle the serialized request alias without replaying an EC2 launch.
-        environment.update(AWS_RETRY_MODE="standard", AWS_MAX_ATTEMPTS="6", AWS_PAGER="")
-        result = run(command, check=True, capture_output=True, text=True, timeout=120, env=environment)
-        transport = json.loads(result.stdout)
-        need(transport.get("StatusCode") == 200 and not transport.get("FunctionError"), "Image request failed")
-        need(target.stat().st_size <= 65536, "Image response is too large")
-        return json.loads(target.read_text())
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("AWS_ENDPOINT_URL")}
+    # Admission is idempotent by input key and a status only reads, so a repeated call cannot
+    # replay an EC2 launch. lambda_call.py's waits outlast the CLI's own three attempts.
+    environment.update(AWS_RETRY_MODE="standard", AWS_MAX_ATTEMPTS="3", AWS_PAGER="")
+    return lambda_call("image request", "the image factory", function, payload,
+                       ("--region", "us-west-1", "--output", "json", "--no-cli-pager"), run, timeout=120, env=environment)
 
 
 def invoke(function, payload, run=subprocess.run):

@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -21,6 +22,7 @@ from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+import lambda_call  # noqa: E402
 import release_gate  # noqa: E402
 
 WORKFLOWS = ROOT / ".github/workflows"
@@ -216,7 +218,7 @@ class GateTests(unittest.TestCase):
         # the gate answers a repeated rollback of a committed receipt with the committed answer.
         throttled = ("\nAn error occurred (TooManyRequestsException) when calling the Invoke operation "
                      "(reached max retries: 4): Rate Exceeded.\n")
-        for failures in (1, len(release_gate.INVOKE_WAITS)):
+        for failures in (1, len(lambda_call.WAITS)):
             with self.subTest(failures=failures):
                 inner = Lambda(self.status(), {"status": "rolled_back", "pointer": {}, "hosts": {}})
                 calls = []
@@ -231,7 +233,7 @@ class GateTests(unittest.TestCase):
                         mock.patch.object(sys, "stderr", err), redirect_stdout(io.StringIO()):
                     self.assertEqual(self.decide(gate, v4=self.family("v4", failed=1)), 0)
                 self.assertEqual(calls, ["status"] + ["rollback"] * (failures + 1))
-                self.assertEqual([c.args[0] for c in sleep.call_args_list], list(release_gate.INVOKE_WAITS[:failures]))
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], list(lambda_call.WAITS[:failures]))
                 self.assertIn("TooManyRequestsException", err.getvalue())
                 self.assertNotIn("Rate Exceeded", err.getvalue())
         # A call that never completes stops after the last wait and fails the job.
@@ -239,7 +241,7 @@ class GateTests(unittest.TestCase):
         with mock.patch.object(release_gate.time, "sleep"), mock.patch.object(sys, "stderr", io.StringIO()):
             with self.assertRaisesRegex(SystemExit, r"exit 254, TooManyRequestsException"):
                 release_gate.invoke({"action": "status"}, failing)
-        self.assertEqual(failing.call_count, len(release_gate.INVOKE_WAITS) + 1)
+        self.assertEqual(failing.call_count, len(lambda_call.WAITS) + 1)
 
     def test_a_gate_call_waits_for_the_function_rather_than_invoking_it_again(self):
         # The gate function runs up to 900 s with one reserved execution (ejc3/aws
@@ -1095,12 +1097,27 @@ class GateTests(unittest.TestCase):
 
     def test_the_status_run_is_cheap(self):
         # It runs every 5 minutes and mostly finds the live generation verified: a GitHub-hosted
-        # runner, a short limit, and a checkout of the one file it runs.
+        # runner, a short limit, and a checkout of the files it runs.
         status = WORKFLOW.split("\n  status:\n", 1)[1].split("\n  check:\n", 1)[0]
         self.assertIn("runs-on: ubuntu-24.04", status)
         self.assertIn("timeout-minutes: 5", status)
-        self.assertIn("sparse-checkout: fleet/ami/release_gate.py", status)
         self.assertIn("sparse-checkout-cone-mode: false", status)
+
+    def test_a_sparse_checkout_holds_every_file_its_script_needs(self):
+        # The script runs from a directory holding only what the workflow checked out.
+        found = 0
+        for text in (WORKFLOW, CHECK):
+            for block in re.findall(r"sparse-checkout: \|\n((?: {12}\S+\n)+)", text):
+                files = block.split()
+                script = next(f for f in files if not f.endswith("lambda_call.py"))
+                with self.subTest(script=script), tempfile.TemporaryDirectory() as tmp:
+                    for name in files:
+                        shutil.copy(HERE.parents[1] / name, tmp)
+                    done = subprocess.run([sys.executable, "-B", os.path.join(tmp, os.path.basename(script)), "--help"],
+                                          capture_output=True, text=True)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                found += 1
+        self.assertEqual(found, len(re.findall(r"sparse-checkout:", WORKFLOW + CHECK)))
 
 
 class OneTurnTests(unittest.TestCase):
