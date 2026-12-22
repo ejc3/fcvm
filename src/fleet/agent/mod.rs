@@ -187,6 +187,8 @@ impl AggregateCfg {
 /// The host's Starts split-flap showcase (`fcvm fleet starts-demo`).
 #[derive(Debug, Clone)]
 pub struct StartsCfg {
+    /// The host runs nothing else (`--starts-only`), and its hello says so.
+    pub only: bool,
     /// Its private listener (`--listen <publish ip>:<port>`): `/healthz` and host-local readers.
     pub port: u16,
     /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
@@ -453,17 +455,24 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         Some(spec) => inventory::parse_gpus(spec)?,
         None => inventory::vfio_gpus(&args.sysfs_root)?,
     };
-    // Pages mode's host offers nothing of the wall's: the coordinator refuses a hello that
-    // says both (`hello_fits`), so say so here, before anything starts.
-    if args.renders {
-        if let Some(conflict) = renders_conflict(
+    // Pages mode's host and a Starts-only host offer nothing of the wall's: the coordinator
+    // refuses a hello that says both (`hello_fits`), so say so here, before anything starts.
+    let not_the_walls = if args.renders {
+        Some("--renders runs pages mode")
+    } else if args.starts_only {
+        Some("--starts-only runs only the Starts demo")
+    } else {
+        None
+    };
+    if let Some(role) = not_the_walls {
+        if let Some(conflict) = wall_conflict(
             gpus.len(),
             args.phones,
             args.windows,
             args.minecraft,
             args.potato_players,
         ) {
-            anyhow::bail!("--renders runs pages mode and offers nothing of the wall's, but this agent has {conflict}");
+            anyhow::bail!("{role} and offers nothing of the wall's, but this agent has {conflict}");
         }
     }
     // Phones mode: the last --phones GPUs run phones, the rest the wall.
@@ -848,11 +857,11 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         );
     }
     let starts = if !args.renders {
-        if let Some(image) = args.starts_image.as_ref() {
+        if let (Some(image), Some(rate)) = (args.starts_image.as_ref(), args.starts_rate) {
             let argv = starts_argv(
                 &fcvm,
                 image,
-                args.starts_rate,
+                rate,
                 &args.starts_memory_dir,
                 &crate::paths::data_dir(),
             )?;
@@ -873,6 +882,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 ipv6,
             });
             Some(StartsCfg {
+                only: args.starts_only,
                 port: args.starts_port,
                 argv,
                 public,
@@ -1193,6 +1203,7 @@ where
         minecraft: agent.minecraft.as_ref().map_or(0, |m| m.count),
         minecraft_server: agent.minecraft.as_ref().and_then(|m| m.server.clone()),
         renders: agent.renders.as_ref().map(|r| r.host.clone()),
+        starts_only: agent.starts.as_ref().is_some_and(|s| s.only),
     })
     .ok();
     let (renders_tx, renders_rx) = watch::channel(None);
@@ -1590,9 +1601,10 @@ fn assign(
     }
 }
 
-/// What an agent started with `--renders` also has of the wall's (the GPUs the host binds to
-/// vfio-pci, or another mode's count), as the coordinator's `hello_fits` words it.
-fn renders_conflict(
+/// What an agent started with `--renders` or `--starts-only` also has of the wall's (the GPUs
+/// the host binds to vfio-pci, or another mode's count), as the coordinator's `hello_fits`
+/// words it.
+fn wall_conflict(
     gpus: usize,
     phones: usize,
     windows: u32,
@@ -1651,23 +1663,23 @@ mod tests {
         assert!(comma.is_err(), "a comma would split --stores: {comma:?}");
     }
 
-    use super::renders_conflict;
+    use super::wall_conflict;
 
     #[test]
-    fn a_renders_agent_refuses_the_walls_gpus_and_other_modes_at_its_start() {
-        assert_eq!(renders_conflict(0, 0, 0, 0, 0), None);
+    fn an_agent_off_the_wall_refuses_the_walls_gpus_and_other_modes_at_its_start() {
+        assert_eq!(wall_conflict(0, 0, 0, 0, 0), None);
         assert_eq!(
-            renders_conflict(2, 0, 0, 0, 0).as_deref(),
+            wall_conflict(2, 0, 0, 0, 0).as_deref(),
             Some("2 GPUs bound to vfio-pci")
         );
         assert_eq!(
-            renders_conflict(0, 1, 3, 0, 4).as_deref(),
+            wall_conflict(0, 1, 3, 0, 4).as_deref(),
             Some("1 phones, 3 Windows sandboxes, 4 potato players")
         );
         let source = include_str!("mod.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         let refuse = source
-            .find("if let Some(conflict) = renders_conflict(")
+            .find("if let Some(conflict) = wall_conflict(")
             .unwrap();
         let phones = source.find("let phones = gpus.split_off").unwrap();
         assert!(refuse < phones, "refused before the GPUs are split");

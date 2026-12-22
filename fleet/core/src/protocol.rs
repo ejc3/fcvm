@@ -30,11 +30,13 @@ pub enum ClientMsg {
     },
     /// Whether the page is visible; a hidden page is not an active viewer. `minecraft`: the
     /// page shows Minecraft mode and takes the servers' status rows (`minecraft_status`), which
-    /// no other page is sent.
+    /// no other page is sent. `starts`: the page shows Starts mode.
     Visibility {
         visible: bool,
         #[serde(default)]
         minecraft: bool,
+        #[serde(default)]
+        starts: bool,
     },
     /// The seat ticket a page kept from an earlier connection, as its first message (a URL
     /// would carry it into proxy and access logs). Later ones are ignored. `returning`: the
@@ -380,6 +382,10 @@ pub enum AgentMsg {
         /// The pages the host renders and its CPUs a side (pages mode); none runs none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         renders: Option<crate::renders::RendersHost>,
+        /// The host runs only the Starts demo (`AgentMsg::Starts` says where): it is no host
+        /// of the wall and offers nothing of the wall's.
+        #[serde(default, skip_serializing_if = "is_false")]
+        starts_only: bool,
     },
     /// Windows mode: the host's Windows image, its age and the gold snapshot's state, sent
     /// after the hello and whenever any of it changes.

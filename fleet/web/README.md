@@ -602,7 +602,7 @@ only when it is not `std`. `/media/wall-reel.json` (`{recorded_at, duration_s, m
 
 **The coordinator's names, held by a test.** `core/test/contract.test.ts` parses the
 coordinator's own snapshot states: the `final_view` of each vector in
-`fleet/core/tests/vectors` (46 of them), copied into `core/test/fixtures/coordinator.json` by
+`fleet/core/tests/vectors` (47 of them), copied into `core/test/fixtures/coordinator.json` by
 `node scripts/coordinator-fixture.ts <vectors dir> <commit>`. It fails when a field the page
 keeps is missing from them or holds another value, and when the page sends an intent the
 coordinator does not know. `core/test/fixture-current.test.ts` fails when a vector changed
