@@ -72,9 +72,10 @@ pub(super) const LIMITS: Limits = Limits {
 };
 
 impl Limits {
-    /// How long after the VMM handed over its memory, or after the last fault it sent, the
-    /// server has given the VM up when the sender is not there, is silent, or does not send
-    /// that page: the longer of the two waits, and the tick that looks at them.
+    /// How long after the VMM handed over its memory, or after the first fault on a page that
+    /// is still missing, the server has given the VM up when the sender is not there, is
+    /// silent, or does not send that page: the longer of the two waits, and the tick that looks
+    /// at them.
     const fn give_up(&self) -> Duration {
         let longest = if self.silence.as_nanos() > self.page.as_nanos() {
             self.silence
@@ -629,6 +630,15 @@ impl Memory {
         Ok(())
     }
 
+    /// Note that a vCPU waits for `page`. False if one did already: the page limit counts from
+    /// the first fault on it, until the page comes or is given back.
+    fn wait_for(&self, page: u64) -> bool {
+        let mut waiting = lock(&self.waiting);
+        let new = !waiting.contains_key(&page);
+        waiting.entry(page).or_insert_with(|| self.clock.now());
+        new
+    }
+
     fn answer(&self, address: u64) -> Result<Answer> {
         let offset = self
             .offset(address)
@@ -637,7 +647,7 @@ impl Memory {
         let given_back = self.removed.get(page);
         if !given_back && self.runs.covers(offset, PAGE) && !self.done.get(page) {
             // The copy that brings the page wakes the vCPU.
-            let new = lock(&self.waiting).insert(page, self.clock.now()).is_none();
+            let new = self.wait_for(page);
             self.waits.fetch_add(u64::from(new), Relaxed);
             return Ok(if new {
                 Answer::Wanted(offset)
@@ -1657,12 +1667,7 @@ mod tests {
             let why = why.as_str();
             let mut vm = Vm::start(*limits);
             // The page whose last byte is the last that `whole` sends, and one before it.
-            // A second vCPU that faults on the same page restarts the time that the page has been
-            // waited for, at a moment the test cannot see. So the case that moves the clock
-            // past the page limit has one vCPU, whose fault is answered before the sender hears
-            // of it.
-            let touches = if limits.page < QUICK.page { 1 } else { 2 };
-            let waiting: Vec<_> = (0..touches).map(|_| vm.touch(P)).collect();
+            let waiting = [vm.touch(P), vm.touch(P)];
             let from = vm.from.clone();
             let (time, memory) = (Arc::clone(&vm.time), Arc::clone(&vm.serving.memory));
             let end = *end;
@@ -1688,6 +1693,29 @@ mod tests {
                 thread.join().unwrap();
             }
         }
+    }
+
+    /// The page limit counts from the first fault on a page, whichever vCPU faults later, and a
+    /// page that is waited for again after it came or was given back starts afresh.
+    #[test]
+    fn the_page_limit_counts_from_the_first_fault_on_the_page() {
+        let (_, mut memory, _dir) = Vm::memory(QUICK);
+        let time = Arc::new(AtomicU64::new(0));
+        memory.clock.set = Some(Arc::clone(&time));
+        let since = |page| lock(&memory.waiting)[&page];
+        assert!(memory.wait_for(1));
+        time.store(100, SeqCst);
+        assert!(!memory.wait_for(1), "a second vCPU is not a new wait");
+        assert_eq!(since(1), Duration::ZERO, "the second fault moved the time");
+        time.store(150, SeqCst);
+        assert!(memory.wait_for(2));
+        // The page came: the check drops it, and a later wait starts at its own time.
+        memory.done.set(1);
+        memory.check_time().unwrap();
+        time.store(200, SeqCst);
+        assert!(memory.wait_for(1));
+        assert_eq!(since(1), Duration::from_millis(200));
+        assert_eq!(since(2), Duration::from_millis(150));
     }
 
     /// A VM whose sender never connects is given up with that reason, while a vCPU waits for a
