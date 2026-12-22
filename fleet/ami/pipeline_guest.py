@@ -1073,7 +1073,7 @@ def starts_unit_proof():
         env = Path(tmp, "starts-agent.env")
         env.write_text('FLEET_AGENT_ARGS="--stdio"\n')
         command = unit_command(STARTS_UNIT.read_text(), str(env), STARTS_UNIT_CHECK, STARTS_AGENT_ENV)
-        # The agent's log names the host's addresses: it stays on the validator, in its journal's place.
+        # The agent's log names the host's addresses: it is never returned.
         with open(Path(tmp, "agent.log"), "wb") as log:
             agent = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
             messages = queue.Queue()
