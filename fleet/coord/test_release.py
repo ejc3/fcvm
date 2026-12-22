@@ -5002,6 +5002,15 @@ class ProdWorkflowTests(unittest.TestCase):
         for test in tests:
             self.assertTrue(any(fnmatch.fnmatchcase(f"tests/{test}.rs", p) for p in patterns), test)
 
+    def test_a_change_to_the_smoke_or_an_action_it_uses_runs_the_deploys_that_run_it(self):
+        used = set(re.findall(r"uses: \./(?:fcvm/)?(\.github/actions/\S+)", self.text("fleet-viewer-smoke.yml")))
+        self.assertTrue(used)
+        for name in ("fleet-coordinator-deploy.yml", "fleet-web-deploy.yml"):
+            patterns = re.findall(r"^      - '([^']+)'", self.text(name), re.M)
+            for path in (".github/workflows/fleet-viewer-smoke.yml", *(f"{action}/action.yml" for action in sorted(used))):
+                with self.subTest(workflow=name, path=path):
+                    self.assertTrue(any(fnmatch.fnmatchcase(path, p) for p in patterns))
+
 
 class NoBroadcastAnswerTest(unittest.TestCase):
     """A playback request that brings no broadcast URL names what /live answered (#1988: a prod

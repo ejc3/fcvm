@@ -232,13 +232,14 @@ while IFS= read -r f; do
   # They hash the sources the images are built from (the workspace's crates, Cargo.toml,
   # .cargo, the Makefile and the cargo-target scripts), read the kernel tables in
   # rootfs-config.toml, the recorded renders campaign and the scripts that ran it, and
-  # every workflow, and fleet/core and fleet/potato, which the arms above send elsewhere. A
+  # every workflow and the action that installs the smoke's ffmpeg, and fleet/core and
+  # fleet/potato, which the arms above send elsewhere. A
   # change to one of these can fail them, so it runs the job. A pull request that moved the
   # host kernel in rootfs-config.toml ran without the job and left the default branch
   # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
   # tracked file its tests opened is not sent here.
   case "$f" in
-    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-trust-class.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/core/pages-frames.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|.github/actions/smoke-ffmpeg/*|scripts/cargo-target-*.sh|scripts/ci-trust-class.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/core/pages-frames.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
       fleet=true; echo "the fleet renderer's tests read it: $f" ;;
   esac
   # A fourth: whether the bench harness's tests read it. They pin constants, texts and
