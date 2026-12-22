@@ -1163,7 +1163,8 @@ fn stage_external<'a>(
                     found == *recorded,
                     "the image disk the archive carries for {} is not the build the snapshot \
                      was taken against: its SHA-256 is {found} and the snapshot records \
-                     {recorded}",
+                     {recorded}. An archive that `fcvm snapshot export --without-image-disk` \
+                     wrote reads like this too until the disk's data is put back in its place",
                     path.display()
                 );
             }
@@ -1992,8 +1993,9 @@ mod tests {
     use super::*;
     use crate::commands::snapshot_export::export_snapshot;
     use crate::commands::snapshot_export::tests::{
-        data_runs, fake_snapshot, fake_snapshot_with, fake_snapshot_with_externals, names_in,
-        pattern, Externals, Fake, IMAGE_DISK_LEN, MEMORY_LEN, MIB, PAGE, PMEM_LEN, TAG,
+        data_runs, export_with_and_without_image_disk, fake_snapshot, fake_snapshot_with,
+        fake_snapshot_with_externals, names_in, pattern, Externals, Fake, IMAGE_DISK_LEN,
+        MEMORY_LEN, MIB, PAGE, PMEM_LEN, TAG,
     };
     use crate::storage::snapshot_archive::ArchiveWriter;
     use crate::storage::SnapshotManager;
@@ -3724,6 +3726,68 @@ mod tests {
             !externals.image_disk.exists() && !entry.exists(),
             "an archive that did not verify published an external file"
         );
+    }
+
+    /// An archive that an export wrote without its image disk's data is refused with what is
+    /// missing, how much of it and where it goes, read from a pipe or at offsets, by a host
+    /// that has the disk and by one that does not. RED BEFORE THE FIX: every message said only
+    /// that the archive "was cut short" (#2905).
+    #[tokio::test]
+    async fn an_archive_without_its_image_disks_data_says_what_is_missing_and_where() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        let (whole, short, data) = export_with_and_without_image_disk(&fake, &externals).await;
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        let what = format!(
+            "put those {} bytes in at byte {} of the archive",
+            data.len(),
+            data.start
+        );
+        let at_offsets = |archive: &[u8]| {
+            let archive: Arc<[u8]> = archive.into();
+            ArchiveInput::OpenAt(Arc::new(move |at| {
+                let mut input = Cursor::new(archive.clone());
+                input.set_position(at);
+                Ok(input)
+            }))
+        };
+
+        for has_the_disk in [true, false] {
+            if !has_the_disk {
+                remove_externals(&fake, &externals);
+            }
+            let error = super::import_snapshot(&host_of(&fake), at_offsets(&short))
+                .await
+                .unwrap_err();
+            for message in [
+                failure_that_leaves_nothing(&fake, short.clone()).await,
+                format!("{error:#}"),
+            ] {
+                assert!(
+                    message.contains("--without-image-disk") && message.contains(&what),
+                    "the host has the disk: {has_the_disk}: {message}"
+                );
+            }
+            assert_eq!(external_temporaries(&fake), Vec::<String>::new());
+        }
+
+        // With as many bytes behind it as were left out, the disk is read to its end, from
+        // the wrong bytes.
+        let misplaced = [&short[..], &whole[data.clone()]].concat();
+        let message = failure_that_leaves_nothing(&fake, misplaced).await;
+        assert!(message.contains("--without-image-disk"), "{message}");
+
+        // An archive that ends before the disk's data is only cut short.
+        let message = failure_that_leaves_nothing(&fake, whole[..data.start / 2].to_vec()).await;
+        assert!(message.contains("cut short"), "{message}");
+        assert!(!message.contains("--without-image-disk"), "{message}");
+
+        // Control: what the message says to do makes it an archive that imports.
+        let (before, after) = short.split_at(data.start);
+        let put_back = [before, &whole[data], after].concat();
+        import_snapshot(&host_of(&fake), Cursor::new(put_back))
+            .await
+            .unwrap();
+        remove_snapshot_dir(&fake.dir()).await.unwrap();
     }
 
     /// An import parked once every external file is staged and before the archive has

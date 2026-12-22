@@ -2840,6 +2840,22 @@ pub(crate) mod tests {
         (archive, disk.unwrap().sha256.clone())
     }
 
+    /// A whole export of `fake`, one without its image disk's data, and where the data is in
+    /// the whole one.
+    pub(crate) async fn export_with_and_without_image_disk(
+        fake: &Fake,
+        externals: &Externals,
+    ) -> (Vec<u8>, Vec<u8>, std::ops::Range<usize>) {
+        settle(&externals.image_disk);
+        let (whole, digest) = export_whole(fake).await;
+        let (short, _) = export_snapshot_with(&fake.host, TAG, Vec::new(), without(&digest))
+            .await
+            .unwrap();
+        let data = image_disk_data(&whole);
+        assert_eq!(short.len(), whole.len() - data.len());
+        (whole, short, data)
+    }
+
     /// The archive without the image disk's data is the whole one once the data is put back.
     #[tokio::test]
     async fn an_image_disk_that_is_known_is_left_out_and_every_other_byte_is_the_same() {

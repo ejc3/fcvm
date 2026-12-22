@@ -81,6 +81,11 @@ pub struct Config {
     /// fleet sleeps after `idle_scale_down_secs` with no active viewer and wakes on one.
     #[serde(default)]
     pub power_managed: bool,
+    /// Nothing this coordinator runs or admits can render the wall: pages mode's host or the
+    /// Starts host is all it launches. A wake then has no image to wait for. Set from the
+    /// running flags at every start and resume, as `starts_class` is.
+    #[serde(default)]
+    pub no_wall: bool,
     /// The coordinator was started with a Starts host class (`--starts-template`). Set from the
     /// running flags at every start and resume, never from stored state (`State::resumed`).
     #[serde(default)]
@@ -285,6 +290,7 @@ impl Default for Config {
             claim_cooldown_secs: 120,
             max_borrowed: None,
             power_managed: false,
+            no_wall: false,
             starts_class: false,
             idle_scale_down_secs: 600,
             sleep_without_new_viewer_secs: 3600,
@@ -769,6 +775,23 @@ pub struct StartsDemand {
     pub idle_since: Option<u64>,
 }
 
+/// How long an instance EC2 launched may be missing from its lists, which are eventually
+/// consistent: until then the launch's own answer counts it (`Fleet::host_launches`).
+pub const HOST_LAUNCH_KEEP_MS: u64 = 60_000;
+
+/// A host the coordinator launched, as the launch's answer said.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostLaunch {
+    /// Its class's `Purpose` tag.
+    pub class: String,
+    pub region: String,
+    pub on_demand: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// Unix ms the launch was recorded.
+    pub at: u64,
+}
+
 /// The part of the state compared after each event to decide whether the version moves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fleet {
@@ -937,6 +960,17 @@ pub struct Fleet {
     /// when it cannot say, or the coordinator launches none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hosts: Option<std::collections::BTreeSet<String>>,
+    /// The regions each host class may have instances in, by the class's `Purpose` tag: those
+    /// its launcher was started with, kept after the class's templates (or one region of
+    /// them) are taken away until a listing shows no host left there (`Event::HostsRetired`).
+    /// A coordinator started without them still lists, terminates and meters what runs there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_regions: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The hosts the coordinator launched in the last [`HOST_LAUNCH_KEEP_MS`], by instance id:
+    /// EC2's lists may not name them yet, so a coordinator that starts meanwhile counts them
+    /// from here instead of launching their like again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_launches: BTreeMap<String, HostLaunch>,
     /// Every host whose agent registered, since this coordinator started or resumed.
     #[serde(default)]
     pub registrations: Registrations,
@@ -1075,6 +1109,8 @@ impl State {
                 potato: Default::default(),
                 renders: Default::default(),
                 expected_hosts: None,
+                host_regions: BTreeMap::new(),
+                host_launches: BTreeMap::new(),
                 registrations: Registrations {
                     since: now_ms,
                     hosts: BTreeMap::new(),
