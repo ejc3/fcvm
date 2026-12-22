@@ -2739,16 +2739,18 @@ figures.
 
 The host boots from an arm64 image of its own, built and validated by the image factory
 (`fleet/ami/renders`, `fleet/ami/README.md`, "The renders track") on the type it runs on,
-m8gd.metal-24xl. The image makes a host the configuration the recorded figures were measured on:
+m8gd.metal-24xl. The image makes a host the configuration the recorded figures were measured on, but
+for `numa=off` on the boot line:
 
 - fcvm's arm64 host kernel (`make install-host-kernel`), booted with
-  `kvm-arm.mode=nested numa=off arm64.nv2`. The three are `RENDERS_BOOT_PARAMS` in
+  `kvm-arm.mode=nested arm64.nv2`. The two are `RENDERS_BOOT_PARAMS` in
   `fleet/ami/renders/renders.conf`, which the build writes to GRUB after `make
-  install-host-kernel`, in place of the host kernel's own `boot_args` (which leave out
-  `numa=off`); the build and every validation boot fail on another kernel, on a missing one of the
-  three, or on any parameter other than them and the base image's (`RENDERS_BOOT_BASE_KEYS`: the
-  boot loader's and the cloud image's). A test holds every parameter the campaign's host record
-  keeps to one of the three or refused, so none can be present without being recorded.
+  install-host-kernel`; the build and every validation boot fail on another kernel, on a missing
+  one of the two, or on any parameter other than them and the base image's
+  (`RENDERS_BOOT_BASE_KEYS`: the boot loader's and the cloud image's). A test holds every parameter
+  the campaign's host record keeps to one of the two or refused, so none can be present without
+  being recorded. The campaign's own line also had `numa=off`; it was left out on an A/B of the two
+  lines, not on a new campaign (`fleet/ami/README.md`, "The boot line").
 - The NIC driver (ENA) stays a module of the arm64 host kernel, the kernel the reference was
   measured on: its config is the running Ubuntu kernel's, which has ENA `=m`, and
   `kernel/host-arm64.conf` does not pin it. The host boots without an initramfs, as Ubuntu's image
@@ -2778,11 +2780,14 @@ m8gd.metal-24xl. The image makes a host the configuration the recorded figures w
   `/etc/fcvm-fleet/renders.env`, written at build from `renders.conf`. `RENDERS_FRAME_ARGS` in that
   file is where the frame server's options go.
 
-The image runs the reference's Kitesurf commit and boot line, and the image's other settings that
+The image runs the reference's Kitesurf commit and, but for `numa=off`, its boot line, and the image's other settings that
 the campaign's summary and host records carry (the most renders in flight per side, the pool, the
 instance type, the host kernel's version) are read from them by `fleet/ami/test_pipeline.py`. When
-either the Kitesurf commit or the boot line changes, the reference is measured again: a new
+either the Kitesurf commit or the boot line changes otherwise, the reference is measured again: a new
 campaign, whose summary the test then reads.
+
+The same image also runs a host of the Starts demo alone, chosen by the file the host's user data
+writes (`fleet/ami/README.md`, "The Starts role").
 
 The image publishes only after `make test-fleet-renders-agent` has passed every case on its cold
 boot, and the check's running case has passed on the agent unit's own words (its settings,

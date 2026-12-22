@@ -1,7 +1,8 @@
 # fleet/ami
 
 The fleet's machine images: the GPU host and the EC2 tile, built and published as a pair, and
-pages mode's arm64 renders host, built and published on a track of its own. They are built in the
+pages mode's arm64 renders host, built and published on a track of its own, whose image also runs
+a host of the Starts demo alone ("The Starts role"). They are built in the
 fcvm-fleet account in us-west-2 (the factory, and `build-ami.sh` by default) and copied to
 us-east-1, the staging fleet's region, when published. This README also covers
 `fleet/tools/gpubox.sh`, which leases a GPU host for one task's work. Every G instance that is
@@ -127,12 +128,24 @@ commit, Kitesurf's commit (`RENDERS_KITESURF_REV` in `renders/renders.conf`: the
 campaign's, which `test_pipeline.py` reads from `bench/chromium/results/renders-*-summary.json`
 together with the pool, the most renders in flight, the instance type, the kernel version and every
 run's boot line), the engine bundle's sha256, the kernel release and the boot line. The image runs
-the reference's Kitesurf commit and boot line; changing either means measuring the reference
-again. It shares no renderer, slot, candidate or manifest field with the pair, so neither
+the reference's Kitesurf commit, and its boot line but for `numa=off` ("The boot line", below);
+any other change of either means measuring the reference again. It shares no renderer, slot, candidate or manifest field with the pair, so neither
 track's failure publishes or holds the other, and a Kitesurf re-pin can publish a renders image
 without new GPU images. Its store goes to `factory/<input>/renders/store/`. It publishes to a
 release pointer of its own; the publisher, the pointer and the dispatcher's slots are
 ejc3/aws's.
+
+**The boot line.** The recorded campaign ran on `kvm-arm.mode=nested numa=off arm64.nv2`. The
+image boots `kvm-arm.mode=nested arm64.nv2`, and the 17-regime campaign was not run again on it.
+The Starts role needs the change: its hosts have two NUMA nodes, and with `numa=off` a start there
+cost 0.398 CPU-s against 0.174 (`d69c3c2bd`). For pages mode the evidence is an A/B of the two
+lines on the campaign's type, one kernel, four boots in the order old, new, old, new
+(`bench/chromium/results/renders-20261222-bootline-ab`, `comparison.txt`): one NUMA node on every
+boot, and all ten fcvm figures inside the repeat spread. Of the seven Kitesurf figures one, the
+held page mean, differs by more than its spread (0.5%, 6.45 ms against 6.10 ms).
+`test_pipeline.py` (`boot_line_problems`) allows this one difference from the campaign's line and
+requires that record: both lines, each on at least two boots of the campaign's type, each boot
+with one node. Any other line fails until a campaign has measured it.
 
 The NIC driver (ENA) is a module of the arm64 host kernel, whose config is the running Ubuntu
 kernel's (`=m` there; `kernel/host-arm64.conf` does not pin it), and the image boots without an
@@ -194,13 +207,19 @@ carries, the pool and store units up in order after the guard, the launch path, 
 `renders/host-check.py host` (the running kernel is the `-fcvm` kernel the build installed, the
 boot line holds each of `RENDERS_BOOT_PARAMS` and nothing but them and the base image's
 parameters, `RENDERS_BOOT_BASE_KEYS`, 34,000 pages of 2 MiB reserved, `/dev/kvm`, the units
-enabled, the agent's environment, Kitesurf's sealed tree, the bundle and the snapshot). The cold
+enabled, the agent's environment, Kitesurf's sealed tree, the bundle, the snapshot, and the Starts
+role's environment and guest image). The cold
 boot also runs `make test-fleet-renders-agent` with every case the check defines, and the agent
 unit's own words: `systemd-analyze verify` on the installed unit, then the check's running case
 (hello, renders on both sides, an overlay, frames, frames while serving, a stop with nothing
 left: `AGENT_CHECK_RUNNING_CASES`, `pipeline_guest.py`) on a transient unit with the
 installed unit's `[Service]` settings and `ExecStart`, the image's `renders.env`, and a validation
-`agent.env` whose only argument is `--stdio`. Each verdict is decided from the proof's raw result
+`agent.env` whose only argument is `--stdio`. Last it runs the Starts unit's own words the same way
+(`starts_unit_proof`), with the coordinator's side played by the proof: the hello must say
+`starts_only` and offer nothing of the wall's, the agent must report the board served, a viewer of
+it must get `STARTS_RECEIPTS` (128) verified receipts, and the agent must end with its connection
+and leave no VM. The validator has 96 CPUs and the role's host 192, so this proves that the role
+works and says nothing of its rate. Each verdict is decided from the proof's raw result
 (exit status, problem or case list); the record carries each failure (a fixed sentence where its
 text cannot be kept) and their count, a pass without its count does not publish, and no manifest
 is written on a failure.
@@ -277,17 +296,50 @@ Built by `renders/build.sh` phases prep, build and bake. At boot:
 - `fcvm-fleet-renders-address.service` writes the frame socket's addresses for the agent;
   `fcvm-fleet-renders-nic.service` puts the NIC's interrupts on the harness's CPUs, and a timer
   re-checks them once a minute (`fcvm-fleet-renders-nic-check.timer`).
+- `fcvm-fleet-starts-agent.service` is enabled and runs only where the host's boot wrote
+  `/etc/fcvm-fleet/starts-agent.env` ("The Starts role", below).
 - `fcvm-fleet-renders-agent.service` is enabled and runs `fcvm fleet agent $FLEET_AGENT_ARGS
   $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS $RENDERS_ADDRESS_ARGS` as `ubuntu` where the host's
   boot wrote `/etc/fcvm-fleet/agent.env`, with `renders_bench.sh`'s unit properties.
-- The root carries fcvm's arm64 host kernel (GRUB's default, `kvm-arm.mode=nested numa=off
+- The root carries fcvm's arm64 host kernel (GRUB's default, `kvm-arm.mode=nested
   arm64.nv2`), `/usr/local/bin/fcvm`, the checkout at the build's commit (the module's `--bench`
-  and `--corpus`), and `/etc/fcvm-fleet/renders.conf`, `renders.env` and `renders-build.json`.
+  and `--corpus`), the Starts guest image in root's podman store, and
+  `/etc/fcvm-fleet/renders.conf`, `renders.env`, `starts.env` and `renders-build.json`.
 
 `renders/renders.conf` holds every value the renders image's build, units and check share: the
 boot line, the pool, the CPU sets (0-39, 40-79, 80-95), the most renders in flight per side (40
 and 48), the frame socket's options (`RENDERS_FRAME_ARGS`), the paths and the snapshot tag.
 `renders/host-check.py agent-env` writes the agent's `renders.env` from it.
+
+#### The Starts role
+
+The same image runs a host that serves only the Starts demo (`fcvm fleet agent --starts-only`,
+fleet/PROTOCOL.md, "Starts mode"). The file the host's user data writes chooses the role, and
+neither role's agent runs on the other's host:
+
+| user data writes | units that run |
+|---|---|
+| `/etc/fcvm-fleet/agent.env` | `fcvm-fleet-renders-address.service`, `fcvm-fleet-renders-agent.service` |
+| `/etc/fcvm-fleet/starts-agent.env` | `fcvm-fleet-starts-agent.service` |
+| neither (a validation boot) | none of the three |
+
+- With both files the host is pages mode's.
+- Either file holds one line, `FLEET_AGENT_ARGS=`, with what names the stack: `--dial`,
+  `--access-secret`, `--tls-secret`, `--secret-region`, `--spot-notice-url` and
+  `--store-ready-file`. Each unit refuses any other option (`host-check.py user-data`,
+  `starts-user-data`). As for pages mode, the user data starts the unit after writing the file.
+- `starts.env` holds the rest, written at build by `host-check.py starts-env` from `renders.conf`.
+  `STARTS_RATE` there is the only place that sets the role's rate.
+- The host needs what the agent reads from the metadata service: a delegated IPv6 prefix (the demo
+  is served on 443 of `<prefix>::2000`, which the agent adds) and a public IPv4 address (the front
+  on 443).
+- The agent runs as root in a delegated cgroup: the demo spreads its clones over cgroups of its
+  own, and the guest image is in root's podman store.
+- The demo makes its base snapshots when it starts, on the host's own CPU. The image carries none:
+  its builder is a Graviton4, a Starts host may be a Graviton5, and nothing checks that a snapshot
+  restores on another CPU model.
+- The 2 MiB pool stays reserved and the NIC stays pinned to CPUs 80 to 95, as for pages mode; the
+  demo uses neither.
 
 ## Building by hand
 
