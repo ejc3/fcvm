@@ -216,10 +216,12 @@ restore) and Show (scenes in which each changed flap runs a microVM). A start co
 the guest answers the backend's fresh nonce with an HMAC and the backend verifies it
 (`fleet/starts/src/lib.rs`; `next_nonce` and the verification in `src/fleet/starts.rs`). The
 backend is `fcvm fleet starts-demo` (`src/fleet/starts.rs`): a 20 Hz binary stream on
-`/starts/v1` and the receipts of any second as NDJSON on `/starts/audit`; the page checks each
+`/starts/v1` and the receipts of a recent second as NDJSON on `/starts/audit`, for a grant
+given over the stream's socket (fleet/PROTOCOL.md, "Content of an admitted socket"); the page checks each
 second's digest against the records it received. On a deployed fleet the view reads the
 backend's address from the coordinator's state (`starts.url`, `starts.v4_url`);
-`FLEET_STARTS_URL` names one instead, and the link is hidden when there is neither a
+`FLEET_STARTS_URL` names one instead: the page sends no admission there, so it must be the
+demo's own listener on loopback, or a proxy to it, and not a fleet host's name. The link is hidden when there is neither a
 coordinator nor that variable (`app/page.tsx`). The mock always runs a simulated feed, at
 `FLEET_MOCK_STARTS_RATE` starts a second (1000, `mock/coordinator.ts`).
 

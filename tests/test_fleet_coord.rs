@@ -9381,7 +9381,15 @@ async fn a_poster_plan_names_no_agents_own_url_once_names_are_published() {
     let (handle, _server, _zone, agent) = subzone_fixture().await;
     // The tile's report follows the aggregator's on one connection, so a plan that names a
     // source was made with both applied.
-    report_aggregate(&agent, None, None);
+    agent
+        .to_coord
+        .send(AgentMsg::Aggregate {
+            frame_url: "ws://127.0.0.1:20300/frames".into(),
+            ipv6: None,
+            ipv4: None,
+            v4_port: None,
+        })
+        .unwrap();
     report_slot(&agent, 1, Some("2001:db8::2"), Some("192.0.2.10"));
     let plan = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
