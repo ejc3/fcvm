@@ -10,6 +10,7 @@ import {
   BOARD_ROWS,
   BOARD_TILES,
   FLAP_PALETTE,
+  fmtVmDuration,
   REMEMBER_COLS,
   REMEMBER_COUNT,
   REMEMBER_ROWS,
@@ -1077,7 +1078,7 @@ export function Starts({
                             <span className="starts-wf-pong" style={{ width: `${Math.max(1.5, (r.pongRttUs / waterfallMaxUs) * 100)}%` }} />
                             <span className="starts-wf-gone" style={{ width: `${(r.teardownUs / waterfallMaxUs) * 100}%` }} />
                           </span>
-                          <span className="starts-wf-ms">{(r.startToPongUs / 1000).toFixed(1)} ms</span>
+                          <span className="starts-wf-ms">{fmtVmDuration(r.startToPongUs)}</span>
                         </button>
                       ))
                     )}

@@ -46,7 +46,9 @@ REPO = os.path.realpath(os.path.dirname(os.path.dirname(HERE)))
 RESULTS = os.path.join(HERE, "results")
 # bench/boot-race keeps its campaigns' raw files the same way, with its manifests beside its runs.
 BOOT_RACE_RESULTS = os.path.join(REPO, "bench", "boot-race", "results")
-MANIFEST_DIRS = (RESULTS, BOOT_RACE_RESULTS)
+# bench/start-rate too, a campaign of cells per directory.
+START_RATE_RESULTS = os.path.join(REPO, "bench", "start-rate", "results")
+MANIFEST_DIRS = (RESULTS, BOOT_RACE_RESULTS, START_RATE_RESULTS)
 MANIFEST_GLOB = " or ".join(os.path.join(d, "records-*.json") for d in MANIFEST_DIRS)
 RECORDS_ENV = "FCVM_BENCH_RECORDS"
 RECORDS_REPOSITORY = "ejc3/fcvm-bench-records"
@@ -55,7 +57,8 @@ RECORDS_REPOSITORY = "ejc3/fcvm-bench-records"
 # twice that, rounded up to a power of two.
 CAP_BYTES = 512 * 1024
 # The directories that hold benchmark records, relative to the repository.
-RECORD_DIRS = ("bench/chromium/results", "bench/chromium/report/evidence", "bench/boot-race/results")
+RECORD_DIRS = ("bench/chromium/results", "bench/chromium/report/evidence", "bench/boot-race/results",
+               "bench/start-rate/results")
 # The raw files of a run, by path inside the run directory. Everything else a
 # run commits (its indexes, evidence, provenance and summaries) stays.
 RAW = (
@@ -89,6 +92,11 @@ BOOT_RACE_RAW = (
     "samples.jsonl",
     "lambda-reports.json",
 )
+
+
+# A bench/start-rate campaign goes to the records repository whole: its report, the scripts that made and
+# recompute its numbers, and its cells. redact.py, kept with it, made the public copy.
+START_RATE_RAW = ("*",)
 
 
 # The raw files of a pages-mode campaign (results/renders-<id>, one directory per run of
@@ -271,15 +279,17 @@ def run_raw_files(run_dir):
     """The committed raw files of one run directory, repository-relative."""
     prefix = os.path.relpath(os.path.realpath(run_dir), REPO).replace(os.sep, "/") + "/"
     boot_race = os.path.relpath(BOOT_RACE_RESULTS, REPO).replace(os.sep, "/") + "/"
+    start_rate = os.path.relpath(START_RATE_RESULTS, REPO).replace(os.sep, "/") + "/"
     renders = os.path.relpath(RESULTS, REPO).replace(os.sep, "/") + "/renders-"
-    patterns = BOOT_RACE_RAW if prefix.startswith(boot_race) else RENDERS_RAW if prefix.startswith(renders) else RAW
+    patterns = (BOOT_RACE_RAW if prefix.startswith(boot_race) else START_RATE_RAW if prefix.startswith(start_rate)
+                else RENDERS_RAW if prefix.startswith(renders) else RAW)
     return [p for p in committed_files(prefix) if is_raw(p[len(prefix):], patterns)]
 
 
 def results_dir(run_dirs):
     """The results directory the runs belong to, where their manifest goes."""
-    found = {BOOT_RACE_RESULTS if os.path.realpath(d).startswith(os.path.realpath(BOOT_RACE_RESULTS) + os.sep)
-             else RESULTS for d in run_dirs}
+    found = {next((r for r in (BOOT_RACE_RESULTS, START_RATE_RESULTS)
+                   if os.path.realpath(d).startswith(os.path.realpath(r) + os.sep)), RESULTS) for d in run_dirs}
     if len(found) != 1:
         raise SystemExit("one manifest covers runs of one results directory")
     return found.pop()

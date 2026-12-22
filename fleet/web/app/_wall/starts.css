@@ -270,9 +270,9 @@
   letter-spacing: 0.08em;
   color: var(--fcvm-soft, #cfe8ff);
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  /* Beside Pause on a phone the heading takes a second line rather than losing its end. */
+  text-wrap: balance;
 }
 
 .starts-bezel-actions {
@@ -572,7 +572,8 @@
   background: transparent;
   width: 100%;
   display: grid;
-  grid-template-columns: 60px minmax(0, 1fr) 58px;
+  /* The last column holds "99999.9 ms" in the row's mono, so no value wraps it or moves the bar. */
+  grid-template-columns: 60px minmax(0, 1fr) 10ch;
   align-items: center;
   gap: 8px;
   font-family: var(--mono, "IBM Plex Mono", ui-monospace, monospace);
@@ -592,6 +593,7 @@
 
 .starts-wf-ms {
   text-align: right;
+  white-space: nowrap;
   color: var(--text, #e8eaed);
 }
 

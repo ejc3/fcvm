@@ -2731,6 +2731,54 @@ fn public_router(engine: Arc<SharedEngine>) -> Router {
         .with_state(engine)
 }
 
+/// Make the store `store_dir` when it is missing, as a subvolume of its own: with the stores
+/// on the data directory's tree, a `snapshot create` beside 750 starts a second spent 343 to 453 ms
+/// at the median in its disk step, against 29 to 32 ms with them apart (#2913).
+fn ensure_store(store_dir: &Path) -> Result<crate::paths::DataDirKind> {
+    crate::paths::ensure_data_subvolume(store_dir)
+        .with_context(|| format!("create store {}", store_dir.display()))
+}
+
+/// The log target of [`report_store`], which `fcvm fleet starts-demo`'s default log filter
+/// raises to info (`cli::default_log_filter`).
+pub const STORE_LOG_TARGET: &str = "fcvm::fleet::starts::store";
+
+/// Say once what kind of store `store` is, so a host's stores can be told apart from its log.
+/// A filesystem that has no subvolumes (the ioctl answers ENOTTY, EOPNOTSUPP or ENOSYS) is
+/// expected off btrfs and logs at info; any other refusal logs at warn with its text. Either
+/// way the store is the directory that was made.
+pub fn report_store(store: &Path, kind: &crate::paths::DataDirKind) {
+    use crate::paths::DataDirKind::*;
+    let store = store.display();
+    match kind {
+        NewSubvolume => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: new btrfs subvolume")
+        }
+        ExistingSubvolume => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: existing btrfs subvolume")
+        }
+        ExistingDirectory => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: existing directory, left as it is")
+        }
+        NewDirectory { fallback: None } => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: new directory")
+        }
+        NewDirectory {
+            fallback: Some(error),
+        } => {
+            let none = matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS)
+            );
+            if none {
+                tracing::info!(target: STORE_LOG_TARGET, %store, %error, "starts store: new directory, this filesystem has no subvolumes");
+            } else {
+                tracing::warn!(target: STORE_LOG_TARGET, %store, %error, "starts store: new directory, a subvolume could not be made");
+            }
+        }
+    }
+}
+
 /// The base VM's memory, and so every clone's. With the units below masked, a 128 MiB guest held
 /// 40 MiB of page cache with 1 MiB free; a clone reread its files after restore and wrote 50 MiB
 /// of guest memory in its first 2 s, over the write set's bound (`storage::write_set`), so no
@@ -3046,8 +3094,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .collect();
 
     for (store_dir, _) in &stores {
-        crate::paths::ensure_data_dir(store_dir)
-            .with_context(|| format!("create store {}", store_dir.display()))?;
+        let kind = ensure_store(store_dir)?;
+        report_store(store_dir, &kind);
     }
     if let Some(mem_dir) = &args.remember_memory_dir {
         crate::paths::ensure_dir(mem_dir)
@@ -3465,7 +3513,7 @@ mod tests {
         let fake = fake_fcvm(
             dir,
             &format!(
-                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(readlink /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
+                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(stat -L -c %d:%i /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
                 started.display()
             ),
         );
@@ -3475,11 +3523,14 @@ mod tests {
     /// What a pool of `slots` in `store` writes: its arguments, its data directory, its log
     /// filter, and its standard error, which is this process's.
     fn pool_line(slots: usize, store: &Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let stderr = std::fs::metadata("/proc/self/fd/2").unwrap();
         format!(
-            "netpool serve --slots {slots} --wait|{}|{}|{}",
+            "netpool serve --slots {slots} --wait|{}|{}|{}:{}",
             store.display(),
             crate::netpool::server::SUPERVISED_LOG,
-            std::fs::read_link("/proc/self/fd/2").unwrap().display()
+            stderr.dev(),
+            stderr.ino()
         )
     }
 
@@ -3898,9 +3949,24 @@ mod tests {
         let src = include_str!("starts.rs");
         let body = &src[src.find("pub async fn run(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains("crate::paths::ensure_data_dir(store_dir)"));
+        assert!(body.contains("ensure_store(store_dir)?"));
         assert!(!body.contains("crate::paths::ensure_dir(store_dir)"));
     }
+    #[test]
+    fn a_store_is_a_subvolume_of_its_own() {
+        // Every clone reflinks its disk and unlinks it again in its store. On the data
+        // directory's own tree those queue on one root lock with every other VM's disk work.
+        let dir = crate::storage::disk::btrfs_tempdir();
+        let store = dir.path().join("starts/store-0");
+        assert!(matches!(
+            ensure_store(&store).unwrap(),
+            crate::paths::DataDirKind::NewSubvolume
+        ));
+        assert!(crate::storage::disk::is_btrfs_subvolume(&store));
+        assert!(store.join(crate::reclaim::AREA).is_dir());
+        ensure_store(&store).unwrap();
+    }
+
     #[tokio::test]
     async fn try_acquire_store_permit_skips_when_all_stores_saturated() {
         let dir = tempfile::tempdir().unwrap();
