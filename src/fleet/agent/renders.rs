@@ -17,6 +17,8 @@
 //! the next order; the agent and its connection go on.
 
 use crate::cli::FleetRendersBenchArgs;
+use crate::fleet::coord::admission::AdmitKey;
+use crate::fleet::renders::frames::FrameKeys;
 use crate::fleet::renders::{Bounds, Signals};
 use anyhow::Context as _;
 use fleet_core::protocol::AgentMsg;
@@ -189,14 +191,18 @@ pub struct RendersCfg {
     pub start: StartModule,
     pub report_every: Duration,
     pub retry_after: Duration,
+    /// The coordinator's admission keys, which every scene brings, for the module's frame socket.
+    pub keys: Arc<watch::Sender<FrameKeys>>,
 }
 
 impl RendersCfg {
     /// The module run with `args` (renders-bench's options) and the fcvm binary `exe`, with no
     /// signal handler: the agent's SIGTERM must end the agent, and the reaper then removes
     /// what the module made.
-    pub fn module(args: FleetRendersBenchArgs, exe: PathBuf, host: RendersHost) -> Self {
+    pub fn module(mut args: FleetRendersBenchArgs, exe: PathBuf, host: RendersHost) -> Self {
         let window_ms = u64::from(args.window_s) * 1000;
+        let (keys, given) = watch::channel(FrameKeys::default());
+        args.frames_keys = Some(given);
         let args = Arc::new(args);
         let start: StartModule = Arc::new(move |orders, reports| {
             let (args, exe) = (args.clone(), exe.clone());
@@ -224,7 +230,23 @@ impl RendersCfg {
             start,
             report_every: REPORT_EVERY,
             retry_after: RETRY_AFTER,
+            keys: Arc::new(keys),
         }
+    }
+
+    /// Take a scene's admission keys. A module that runs is given them at once. A list with no
+    /// usable key changes nothing, so a frame process started again has the keys the last had.
+    pub fn admit_keys(&self, keys: &[String]) {
+        if !keys.iter().any(|k| AdmitKey::from_hex(k).is_some()) {
+            return;
+        }
+        self.keys.send_if_modified(|held| {
+            let changed = held.0 != keys;
+            if changed {
+                *held = FrameKeys(keys.to_vec());
+            }
+            changed
+        });
     }
 
     /// The summary while no module renders: every page waiting, nothing in flight, and why
@@ -590,6 +612,7 @@ mod tests {
             start,
             report_every: REPORT_EVERY,
             retry_after: RETRY_AFTER,
+            keys: Arc::new(watch::channel(FrameKeys::default()).0),
         };
         (f, cfg)
     }
@@ -1146,6 +1169,12 @@ mod tests {
         use crate::fleet::lines::{spawn_writer, LineReader};
         use fleet_core::protocol::CoordMsg;
         let (f, cfg) = fake(0);
+        let keys = cfg.keys.subscribe();
+        let held = vec!["5b".repeat(32)];
+        for list in [held.clone(), vec![], vec!["zz".into()]] {
+            cfg.admit_keys(&list);
+            assert_eq!(keys.borrow().0, held, "after {list:?}");
+        }
         let agent = super::super::Agent {
             host: "renders-host".into(),
             gpus: vec![],
@@ -1206,13 +1235,25 @@ mod tests {
             panic!("the hello first");
         };
         assert_eq!(renders, Some(host()));
+        // The scene's admission keys go to the module's frame socket. An order after it on the
+        // same connection shows when it was read.
+        let mut scene = fleet_core::protocol::SharedScene::new(
+            &fleet_core::scene::Scene::new(1_000),
+            16.0 / 9.0,
+        );
+        scene.admit_keys = vec!["5a".repeat(32)];
+        to_agent.send(CoordMsg::Scene(scene.clone())).unwrap();
         to_agent
             .send(CoordMsg::Renders {
                 order: order(true, Some(2)).unwrap(),
             })
             .unwrap();
+        let mut first = true;
         loop {
             if let AgentMsg::Renders(r) = recv(&mut from_agent).await {
+                if std::mem::take(&mut first) {
+                    assert_eq!(keys.borrow().0, scene.admit_keys);
+                }
                 assert_eq!(r.at, 1000);
                 break;
             }

@@ -43,24 +43,11 @@ export function startsSocketUrl(coordUrl: string): string {
 }
 
 /** Derive the `/starts/audit` HTTP URL from either a `/starts/v1` or `/live` URL pathname. */
-export function startsAuditUrl(coordUrl: string, secUnix: number): string {
-  const sec = Math.max(0, Math.floor(secUnix));
-  try {
-    const u = new URL(coordUrl);
-    if (u.protocol === "wss:") u.protocol = "https:";
-    else if (u.protocol === "ws:") u.protocol = "http:";
-    if (/\/starts\/v1$/i.test(u.pathname) || /\/live$/i.test(u.pathname)) {
-      u.pathname = u.pathname.replace(/\/(?:starts\/v1|live)$/i, "/starts/audit");
-    }
-    u.search = `?sec=${sec}`;
-    u.hash = "";
-    return u.toString();
-  } catch {
-    const pathOnly = (coordUrl.split(/[?#]/, 1)[0] ?? coordUrl)
-      .replace(/^wss:/i, "https:")
-      .replace(/^ws:/i, "http:");
-    return `${pathOnly.replace(/\/(?:starts\/v1|live)$/i, "/starts/audit")}?sec=${sec}`;
-  }
+export function startsAuditUrl(coordUrl: string): string {
+  return startsSocketUrl(coordUrl)
+    .replace(/^wss:/i, "https:")
+    .replace(/^ws:/i, "http:")
+    .replace(/\/starts\/v1$/i, "/starts/audit");
 }
 
 /** One host that serves the board, and the stream URLs it answers on, in the order to try them. */
@@ -95,6 +82,8 @@ interface Conn {
   syncId: number;
   /** Opened on another host than the page's last: it serves once its first keyframe is adopted. */
   pendingAdopt?: boolean;
+  /** Takes the socket's `audit` answers, by second, while one is asked for. */
+  auditAsked: Map<number, (grant: string | null) => void>;
 }
 
 /** A try at the hosts the list puts ahead of the one serving, one URL after another. */
@@ -110,6 +99,9 @@ export const STARTS_KEYFRAME_DEADLINE_MS = 5000;
 export const STARTS_SWITCH_RETRY_MS = 5000;
 /** How long a new host has to answer the mode and scene the page asked it for. */
 export const STARTS_ADOPT_DEADLINE_MS = 5000;
+
+/** How long a host has to answer for a second's receipts, its socket's opening included. */
+export const STARTS_AUDIT_DEADLINE_MS = 10_000;
 
 export interface StartsTimings {
   keyframeDeadlineMs: number;
@@ -192,9 +184,70 @@ export class StartsClient {
     this.hudCache = buildHudSnapshot(this.state);
   }
 
-  /** Whether a receipt's audit endpoint is one of the hosts the page still lists or serves from. */
+  /** The hosts that said they give a second's receipts (`audit` in their `sync_reply`). */
+  private auditHosts = new Set<string>();
+
+  /** Whether a receipt's host gives receipts and is one the page still lists or serves from. */
   hasAuditOrigin(origin: string): boolean {
-    return origin !== "" && (this.serving?.entry.coordUrl === origin || this.order.some((e) => e.coordUrl === origin));
+    return this.auditHosts.has(origin) && (this.serving?.entry.coordUrl === origin || this.order.some((e) => e.coordUrl === origin));
+  }
+
+  /** The fetches of receipts that run now, by host and second: asked for twice, one is one fetch. */
+  private audits = new Map<string, Promise<string | null>>();
+
+  /**
+   * The receipts of one second from the host at `origin`, as NDJSON: empty when the host keeps
+   * none of that second, null when it could not be fetched. The host gives a grant over a socket it admitted, for one fetch while that socket is
+   * open (fleet/PROTOCOL.md, "Content of an admitted socket"): the serving socket when it is that
+   * host's, else one opened for this.
+   */
+  fetchAudit(origin: string, sec: number): Promise<string | null> {
+    const key = `${sec} ${origin}`;
+    let running = this.audits.get(key);
+    if (running === undefined) {
+      running = this.getAudit(origin, sec).finally(() => this.audits.delete(key));
+      this.audits.set(key, running);
+    }
+    return running;
+  }
+
+  private async getAudit(origin: string, sec: number): Promise<string | null> {
+    const until = AbortSignal.timeout(STARTS_AUDIT_DEADLINE_MS);
+    const serving = this.serving;
+    const own = serving !== null && serving.opened && serving.entry.coordUrl === origin ? null : this.newConn({ host: "", coordUrl: origin }, false, () => {});
+    const conn = own ?? serving!;
+    // Takes this fetch's listeners off the socket, which may be the serving one.
+    const done = new AbortController();
+    const { signal } = done;
+    try {
+      const grant = await new Promise<string | null>((resolve) => {
+        const ask = () => this.sendOn(conn, { type: "audit", sec });
+        until.addEventListener("abort", () => resolve(null), { signal });
+        conn.ws.addEventListener("close", () => resolve(null), { signal });
+        conn.auditAsked.set(sec, resolve);
+        if (own === null) {
+          ask();
+          return;
+        }
+        own.ws.addEventListener("message", (ev) => {
+          if (typeof ev.data === "string") this.onText(own, ev.data);
+        });
+        own.ws.addEventListener("error", () => resolve(null), { signal });
+        own.ws.addEventListener("open", () => {
+          if (this.admitToken !== null) this.sendOn(own, { admit: this.admitToken });
+          ask();
+        });
+      });
+      if (grant === null) return null;
+      const r = await fetch(startsAuditUrl(origin), { headers: { authorization: `Bearer ${grant}` }, cache: "no-store", signal: until });
+      return r.ok ? await r.text() : null;
+    } catch {
+      return null;
+    } finally {
+      done.abort();
+      conn.auditAsked.delete(sec);
+      if (own !== null) this.close(own);
+    }
   }
 
   /** Update the direct admission token used on subsequent connections without closing the live socket. */
@@ -366,6 +419,7 @@ export class StartsClient {
       keyTimer: null,
       syncTimer: null,
       syncId: 1,
+      auditAsked: new Map(),
     };
     if (withDeadline) {
       conn.openTimer = setTimeout(() => {
@@ -437,7 +491,12 @@ export class StartsClient {
   private onText(conn: Conn, data: string): void {
     try {
       const msg = JSON.parse(data) as Record<string, unknown>;
-      if (msg["type"] === "sync_reply") this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
+      if (msg["type"] === "sync_reply") {
+        if (msg["audit"] === true) this.auditHosts.add(conn.entry.coordUrl);
+        this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
+      } else if (msg["type"] === "audit") {
+        conn.auditAsked.get(Number(msg["sec"]))?.(typeof msg["grant"] === "string" ? msg["grant"] : null);
+      }
     } catch {
       // ignore malformed text frame
     }
