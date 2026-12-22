@@ -1787,12 +1787,7 @@ export class MockCoordinator {
       this.media(req, res, url.pathname.slice("/media/".length));
       return;
     }
-    if (req.method === "GET" && url.pathname === "/starts/audit") {
-      const sec = Number(url.searchParams.get("sec") ?? "0");
-      const body = this.starts.auditNdjson(Number.isFinite(sec) ? sec : 0);
-      res.writeHead(200, { "content-type": "application/x-ndjson", "access-control-allow-origin": "*", "cache-control": "no-store" }).end(body);
-      return;
-    }
+    if (url.pathname === "/starts/audit") return this.starts.serveAudit(req, res);
     if (req.method === "GET" && url.pathname === "/poster.jpg") {
       // The real coordinator holds its poster in memory and answers 404 until it has one
       // (after a restart, before any scene was captured).

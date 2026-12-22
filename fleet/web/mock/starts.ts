@@ -3,7 +3,8 @@
 // 36 stateful SHA-256 snapshot-restore lineages in Remember mode, and sparse delta-tile
 // split-flap animations in Show mode.
 
-import { createHash } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createHash, randomUUID } from "node:crypto";
 import type { WebSocket } from "ws";
 import {
   BOARD_COLS,
@@ -197,9 +198,25 @@ export class MockStarts {
     ws.on("error", () => this.clients.delete(ws));
   }
 
-  auditNdjson(sec: number): string {
-    const list = this.auditBySec.get(sec) ?? [];
-    return list.map((r) => JSON.stringify(r)).join("\n") + (list.length ? "\n" : "");
+  /** Grants given and not used: each opens one second's receipts once, while its socket is open. */
+  private readonly auditGrants = new Map<string, { ws: WebSocket; sec: number }>();
+
+  /** `GET /starts/audit` (and its preflight), as the backend answers it. */
+  serveAudit(req: IncomingMessage, res: ServerResponse): void {
+    const open = { "access-control-allow-origin": "*", "cache-control": "no-store" };
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { ...open, "access-control-allow-methods": "GET", "access-control-allow-headers": "authorization", "access-control-max-age": "86400" }).end();
+      return;
+    }
+    const grant = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
+    const given = this.auditGrants.get(grant);
+    this.auditGrants.delete(grant);
+    if (given === undefined || given.ws.readyState !== given.ws.OPEN) {
+      res.writeHead(401, open).end();
+      return;
+    }
+    const list = this.auditBySec.get(given.sec) ?? [];
+    res.writeHead(200, { ...open, "content-type": "application/x-ndjson" }).end(list.map((r) => `${JSON.stringify(r)}\n`).join(""));
   }
 
   private streamFlags(): number {
@@ -270,8 +287,17 @@ export class MockStarts {
         id: msg["id"] ?? 0,
         t_client_ms: msg["t_client_ms"] ?? 0,
         t_coord_ms: this.coordNowMs(),
+        audit: true,
       });
       if (ws.readyState === ws.OPEN) ws.send(reply);
+      return;
+    }
+    if (type === "audit") {
+      const sec = Number(msg["sec"]);
+      const grant = randomUUID();
+      this.auditGrants.set(grant, { ws, sec });
+      ws.once("close", () => this.auditGrants.delete(grant));
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "audit", sec, grant }));
       return;
     }
     if (this.ignoreChoices && (type === "mode" || type === "scene" || type === "ram_disk" || type === "audio_sync")) return;

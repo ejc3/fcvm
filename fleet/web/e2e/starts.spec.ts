@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 
 test("starts mode renders 1,000/s verified split-flap stream across Ping, Remember, and Show", async ({ page }) => {
   const errors: string[] = [];
@@ -63,13 +63,12 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
 
   if (shots) await page.screenshot({ path: `${shots}/starts-inspector.png` });
 
-  // Verify the /starts/audit NDJSON link returns real verified records.
-  const auditHref = await page.locator('a:has-text("Audit NDJSON")').first().getAttribute("href");
-  expect(auditHref).toBeTruthy();
-  const auditRes = await page.request.get(auditHref!);
-  expect(auditRes.status()).toBe(200);
-  const auditLines = (await auditRes.text()).trim().split("\n").filter(Boolean);
+  // One click on the audit gives the second's verified records, as a file.
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Audit NDJSON" }).first().click()]);
+  expect(download.suggestedFilename()).toMatch(/^starts-audit-\d+\.ndjson$/);
+  const auditLines = readFileSync((await download.path())!, "utf8").trim().split("\n").filter(Boolean);
   expect(auditLines.length).toBeGreaterThan(10);
+  expect(JSON.parse(auditLines[0]!)).toHaveProperty("tile");
 
   await page.getByTestId("starts-inspector-close").click();
   await expect(page.getByTestId("starts-inspector")).toHaveCount(0);

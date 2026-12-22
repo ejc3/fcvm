@@ -30,6 +30,7 @@ Failure output carries no URL, host name or token: tile ids, the mode, the famil
 """
 import ast
 import base64
+import contextlib
 import errno
 import functools
 import hashlib
@@ -136,7 +137,9 @@ def no_broadcast_answer(answered, errors):
 
 
 class WebSocketClosed(RuntimeError):
-    """The peer closed the connection, distinct from a malformed WebSocket message."""
+    """The peer closed the connection, distinct from a malformed WebSocket message. `code` is the
+    close frame's, None without one."""
+    code = None
 
 
 # A /live connection that is gone: closed by its peer, or dropped under TLS (an SSLEOFError
@@ -243,7 +246,9 @@ class Socket:
                 raise RuntimeError("oversized WebSocket message")
             payload = self.exact(n, deadline)
             if opcode == 8:
-                raise WebSocketClosed("WebSocket closed")
+                closed = WebSocketClosed("WebSocket closed")
+                closed.code = struct.unpack(">H", payload[:2])[0] if n >= 2 else None
+                raise closed
             if opcode == 9:
                 self.send(payload, 10)
                 continue
@@ -258,6 +263,19 @@ class Socket:
             data += payload
             if a & 128:
                 return first_opcode, data
+
+    def gone(self, deadline):
+        """Read to the connection's end, which the peer makes; False when `deadline` came first."""
+        while time.monotonic() < deadline:
+            self.s.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                if not self.s.recv(65536):
+                    return True
+            except TimeoutError:
+                return False
+            except OSError:
+                return True
+        return False
 
     def close(self):
         self.s.close()
@@ -1129,6 +1147,191 @@ def prove_starts(connection, deadline, probe, least=1):
     raise TimeoutError("the starts stream sent no verified VM receipt in time")
 
 
+# How long a host's grant lasts unused (GRANT_SECS in src/fleet/socket_content.rs), and how long the
+# expiry check holds one past it.
+GRANT_SECONDS = 60
+GRANT_PAST_SECONDS = 3
+# The most any answer of the checks below is waited for: a hang guard.
+ADMISSION_CHECK_SECONDS = 60
+
+
+def forge(token, viewer=None, expired=False):
+    """`token` (v1.<expiry>.<viewer>.<mac>) with a mac of random bytes, or its own mac over another
+    viewer or an expiry that has passed: never one a host made."""
+    version, expiry, rest = token.split(".", 2)
+    name, mac = rest.rsplit(".", 1)
+    if viewer is None and not expired:
+        mac = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+    return ".".join((version, str(int(time.time()) - 60) if expired else expiry, viewer or name, mac))
+
+
+def refused_socket(connect, first, probe):
+    """A viewer's socket whose first message is `first` (None: it sends none) gets nothing and is
+    closed with 1008. Anything else fails: a frame, a text, another close, or no close in time."""
+    connection = connect()
+    try:
+        if first is not None:
+            connection.send(first)
+        try:
+            connection.message(time.monotonic() + ADMISSION_CHECK_SECONDS)
+        except WebSocketClosed as closed:
+            if closed.code != 1008:
+                probe.seen = {"closeCode": closed.code}
+                raise AssertionError("a socket without a valid admission was not refused with 1008")
+            return
+        except TimeoutError:
+            raise AssertionError("a socket without a valid admission was left open") from None
+        raise AssertionError("a socket without a valid admission was served")
+    finally:
+        connection.close()
+
+
+def refused_content(fetch, path, bearer, probe):
+    """A fetch with `bearer` (None: no Authorization header) is answered 401 with no body."""
+    status, body = fetch(path, {} if bearer is None else {"Authorization": "Bearer " + bearer})
+    if status != 401 or body:
+        probe.seen = {"status": status, "bytes": len(body)}
+        raise AssertionError("content of an admitted socket was not refused to a fetch without its grant")
+
+
+def starts_answer(connection, message, wanted, deadline):
+    """The Starts host's text answer to `message`: the first of type `wanted`."""
+    connection.send(message)
+    while True:
+        opcode, payload = connection.message(deadline)
+        if opcode == 1:
+            answer = json.loads(payload)
+            if isinstance(answer, dict) and answer.get("type") == wanted:
+                return answer
+
+
+def verified_second(connection, deadline):
+    """The second of a verified receipt in the stream, as the host buckets them: its pong's."""
+    while True:
+        opcode, payload = connection.message(deadline)
+        if opcode != 2 or payload[:4] != b"FSTR" or payload[5] != 0:
+            continue
+        base_us = struct.unpack_from("<Q", payload, 16)[0]
+        for i in range(struct.unpack_from("<H", payload, 24)[0]):
+            at = 26 + i * 44
+            start_du, ready_us, ping_us, pong_us = struct.unpack_from("<iIII", payload, at + 16)
+            if (payload[at + 7] & 1) and not (payload[at + 7] & 16):
+                return max(0, base_us + start_du + ready_us + ping_us + pong_us) // 1_000_000
+
+
+def refused_admissions(connect, admit, probe):
+    """The host's socket opens to nobody without a valid admission: none at all, another first
+    message, a forged one, and one whose viewer or expiry was changed are each refused."""
+    if admit is None:
+        raise AssertionError("the coordinator gave no admission to check refusals with")
+    probe.step = "a socket without a valid admission"
+    for first in (None, {"type": "sync", "id": 1, "t_client_ms": 0}, {"admit": forge(admit)},
+                  {"admit": forge(admit, viewer="v-0")}, {"admit": forge(admit, expired=True)}):
+        refused_socket(connect, first, probe)
+
+
+def prove_grants(connection, probe, connect, fetch, path, admit, grant, one_a_viewer, expiry):
+    """What `path` gives belongs to the socket a grant came over (fleet/PROTOCOL.md, "Content of an
+    admitted socket"): `grant(connection)` is a new one, which opens its content once, and nothing
+    else does: no grant, a forged one, the admission itself, a used one, one of another socket's,
+    one whose socket has ended and, with `expiry`, one held past its minute. With `one_a_viewer` a
+    second socket of the smoke's one viewer closes the first, as the host's protocol says. Returns
+    the content first given and the socket that is still open."""
+    def opened(of, bearer=None):
+        # A 404 is a grant taken for content that has gone since (an image its tile moved on from).
+        by = time.monotonic() + ADMISSION_CHECK_SECONDS
+        while True:
+            bearer = bearer or grant(of)
+            status, body = fetch(path, {"Authorization": "Bearer " + bearer})
+            if status == 200:
+                return bearer, body
+            if status != 404 or time.monotonic() > by:
+                probe.seen = {"status": status}
+                raise AssertionError("the host did not give an admitted socket's content for its grant")
+            bearer = None
+    probe.step = "content with its grant"
+    mine, body = opened(connection)
+    probe.step = "content without its grant"
+    for bearer in (None, forge(mine), forge(mine, viewer="x.1.1"), admit, mine):
+        refused_content(fetch, path, bearer, probe)
+    probe.step = "content with another socket's grant"
+    held = grant(connection)
+    other = connect()
+    other.send({"admit": admit})
+    theirs = grant(other)
+    refused_content(fetch, path, held.rsplit(".", 1)[0] + "." + theirs.rsplit(".", 1)[1], probe)
+    if one_a_viewer:
+        ended, left = connection, other
+        try:
+            by = time.monotonic() + ADMISSION_CHECK_SECONDS
+            while True:
+                ended.message(by)
+        except WebSocketClosed as closed:
+            if closed.code != 1008:
+                probe.seen = {"closeCode": closed.code}
+                raise AssertionError("a viewer's older socket was not closed with 1008") from None
+        except TimeoutError:
+            raise AssertionError("a viewer's older socket was left open") from None
+        last = held
+        opened(other, theirs)
+    else:
+        ended, left = other, connection
+        last = grant(other)
+        # Refused above, not spent: each still opens its own.
+        opened(other, theirs)
+        opened(connection, held)
+        ended.send(struct.pack(">H", 1000), 8)
+    if not ended.gone(time.monotonic() + ADMISSION_CHECK_SECONDS):
+        raise AssertionError("the host left a closed socket open")
+    ended.close()
+    refused_content(fetch, path, last, probe)
+    if expiry:
+        probe.step = "content with an expired grant"
+        late = grant(left)
+        until = time.monotonic() + GRANT_SECONDS + GRANT_PAST_SECONDS
+        while time.monotonic() < until:
+            with contextlib.suppress(TimeoutError):
+                left.message(until)
+        refused_content(fetch, path, late, probe)
+        # The socket is open still: it was the grant that ended.
+        opened(left)
+    return body, left
+
+
+def prove_audit(connection, probe, connect, fetch, admit, always=False, expiry=False):
+    """A Starts host's receipts (`GET /starts/audit`) belong to an admitted socket, and its stream
+    opens to nobody else. `connect()` opens a socket to the host, `fetch(path, headers)` gives a
+    status and a body.
+
+    A host that does not say it gives grants (`audit` in its sync reply) has an image from before
+    them: that fails with `always`, and otherwise nothing is checked and the output says so."""
+    deadline = lambda: time.monotonic() + ADMISSION_CHECK_SECONDS
+    probe.step = "the host gives grants"
+    if starts_answer(connection, {"type": "sync", "id": 2, "t_client_ms": 0}, "sync_reply", deadline()).get("audit") is not True:
+        if always:
+            raise AssertionError("the Starts host gives no grants for its receipts")
+        return {"admissionChecks": "not run: the host gives no grants"}
+    refused_admissions(connect, admit, probe)
+    probe.step = "a second's receipts"
+    second = verified_second(connection, deadline())
+
+    def grant(of):
+        given = starts_answer(of, {"type": "audit", "sec": second}, "audit", deadline()).get("grant")
+        if not isinstance(given, str) or not given:
+            raise AssertionError("the Starts host gave an admitted socket no grant")
+        return given
+
+    body, _ = prove_grants(connection, probe, connect, fetch, "/starts/audit", admit, grant, False, expiry)
+    probe.step = "a second's receipts"
+    try:
+        receipts = [json.loads(line) for line in body.splitlines()]
+    except ValueError:
+        raise AssertionError("a second's receipts are not NDJSON") from None
+    if not receipts or not all(isinstance(r, dict) and "mac_tag" in r for r in receipts):
+        raise AssertionError("a second's receipts hold no receipt")
+    return {"admissionChecks": "passed", "receipts": len(receipts), **({"expiryChecked": True} if expiry else {})}
+
+
 # The rate the Starts host exists for (fleet/starts: 1,000 verified starts a second), measured over
 # the stream's own seconds: the first STARTS_WARM_SECONDS summaries are warm-up, the next
 # STARTS_WINDOW_SECONDS are counted.
@@ -1257,14 +1460,14 @@ def decode_picture(body):
     return width, height, picture
 
 
-def shot_fetcher(open_tls, host, port):
-    """GET a frame socket's image as the page does: over HTTPS from the socket's own name and
+def content_fetcher(open_tls, host, port):
+    """GET what belongs to a socket as the page does: over HTTPS from the socket's own name and
     port (`open_tls`, in the probe's family); its status and body."""
-    def fetch(path):
+    def fetch(path, headers=None):
         connection = http.client.HTTPSConnection(host, port, timeout=CONNECT_SECONDS)
         connection.sock = open_tls(host, port)
         try:
-            connection.request("GET", path, headers={"User-Agent": "fcvm-stage-smoke/1"})
+            connection.request("GET", path, headers={"User-Agent": "fcvm-stage-smoke/1", **(headers or {})})
             response = connection.getresponse()
             return response.status, response.read(SHOT_LIMIT)
         finally:
@@ -1433,11 +1636,12 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
                 connection.send({"viewer": viewer})
             if mode == "pages":
                 probe.detail = prove_pages(connection, time.monotonic() + PAGES_PROBE_SECONDS, probe,
-                                           shot_fetcher(open_tls, host, port), tile.get("pages"))
-            elif mode == "starts" and rate:
-                probe.detail = prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe)
+                                           content_fetcher(open_tls, host, port), tile.get("pages"))
             elif mode == "starts":
-                probe.detail = prove_starts(connection, deadline, probe)
+                probe.detail = (prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe) if rate
+                                else prove_starts(connection, deadline, probe))
+                probe.detail.update(prove_audit(connection, probe, lambda: Socket(socket_url, opener=open_tls),
+                                                content_fetcher(open_tls, host, port), admit, always=rate, expiry=rate))
             elif mode == "minecraft":
                 probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)
                 if takeover:

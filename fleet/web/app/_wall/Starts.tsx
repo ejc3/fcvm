@@ -29,7 +29,7 @@ import { WakeCard } from "./Overlays.tsx";
 import { VerifyCard } from "./Turnstile.tsx";
 import { WallClient } from "./wall-client.ts";
 import { useMedia } from "./hooks.ts";
-import { startsAuditUrl, StartsClient, type StartsHostUrls } from "./starts-client.ts";
+import { StartsClient, type StartsHostUrls } from "./starts-client.ts";
 import { SplitFlapBoardRenderer } from "./starts-gl.ts";
 import { StartsAudioEngine } from "./starts-audio.ts";
 import "./starts.css";
@@ -232,6 +232,7 @@ export function Starts({
   const [btOffsetMs, setBtOffsetMs] = useState(0);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [queuedFeedback, setQueuedFeedback] = useState<string | null>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<SplitFlapBoardRenderer | null>(null);
@@ -525,6 +526,20 @@ export function Starts({
   // endpoint to link to, so the link is left out.
   const auditOrigin = hud.selectedReceipt ? hud.selectedReceipt.auditOrigin : hud.lastSummaryOrigin;
   const auditLinkable = auditSec !== null && client.hasAuditOrigin(auditOrigin);
+  const onAudit = async () => {
+    if (auditSec === null || auditBusy) return;
+    setAuditBusy(true);
+    const receipts = await client.fetchAudit(auditOrigin, auditSec);
+    setAuditBusy(false);
+    if (receipts === null) return;
+    // A file, as a browser takes a link to NDJSON: no window to be blocked, and none left blank.
+    const url = URL.createObjectURL(new Blob([receipts], { type: "application/x-ndjson" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `starts-audit-${auditSec}.ndjson`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
 
   // Unified waterfall scale across visible rows so bar widths compare honestly.
   const waterfallRows = hud.waterfall.slice(-10).reverse();
@@ -1014,14 +1029,9 @@ export function Starts({
                     {copyState === "copied" ? "Copied JSON" : copyState === "failed" ? "Copy failed" : "Copy JSON"}
                   </button>
                   {auditLinkable ? (
-                    <a
-                      className="starts-btn"
-                      href={startsAuditUrl(auditOrigin, auditSec)}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
+                    <button type="button" className="starts-btn" disabled={auditBusy} onClick={() => void onAudit()}>
                       Audit NDJSON
-                    </a>
+                    </button>
                   ) : null}
                 </div>
               </div>
@@ -1071,14 +1081,9 @@ export function Starts({
                         : "Awaiting 1 Hz audit digest"}
                   </span>
                   {auditLinkable ? (
-                    <a
-                      className="starts-link"
-                      href={startsAuditUrl(auditOrigin, auditSec)}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
+                    <button type="button" className="starts-link" disabled={auditBusy} onClick={() => void onAudit()}>
                       Audit NDJSON
-                    </a>
+                    </button>
                   ) : null}
                 </div>
               </div>

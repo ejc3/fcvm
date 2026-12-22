@@ -2376,6 +2376,7 @@ class AttributionTests(unittest.TestCase):
                     (2, keyframe),
                     (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
                     (2, tick),
+                    (1, json.dumps({"type": "sync_reply", "id": 2, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
                 ]
             def send(self, msg):
                 admit_sent.append(msg)
@@ -2390,6 +2391,92 @@ class AttributionTests(unittest.TestCase):
             admit_sent and admit_sent[0] == {"admit": "direct-tok-1"},
             f"expected first starts message to be admit token, got {admit_sent!r}",
         )
+
+    def audit_host(self, *holes, grants=True):
+        """A Starts host's sockets and receipts in memory, as src/fleet/starts.rs answers them, with
+        `holes` in its checks: (connect, fetch, admission)."""
+        admission = "v1.%d.v-1.%s" % (time.time() + 600, "m" * 43)
+        rec = struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, 1, 1, 1, 0, 100, 50, 20, 10, 1, 1)
+        tick = b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, 7_000_000, 1) + rec
+        given, clock = {}, [0.0]
+
+        class Conn:
+            def __init__(self, admitted=False):
+                self.admitted, self.out, self.open, self.n = admitted, [], True, 0
+
+            def send(self, m, opcode=1):
+                if opcode == 8:
+                    self.open = "closed socket" in holes
+                elif not self.admitted:
+                    self.admitted = "admission" in holes or m == {"admit": admission}
+                    if not self.admitted:
+                        self.out.append(None)
+                elif m["type"] == "sync":
+                    self.out.append((1, json.dumps({"type": "sync_reply", "id": m["id"], **({"audit": True} if grants else {})}).encode()))
+                elif m["type"] == "audit":
+                    self.n += 1
+                    grant = "v1.%d.starts-audit.%d.%d.%s" % (time.time() + 60, id(self), self.n, ("%x" % id(self))[-8:] + "s" * 35)
+                    given[grant] = [self, m["sec"], clock[0] + 60]
+                    self.out.append((1, json.dumps({"type": "audit", "sec": m["sec"], "grant": grant}).encode()))
+
+            def message(self, deadline):
+                if self.out and self.out[0] is None or not self.admitted:
+                    if "admission" in holes:
+                        return 2, tick
+                    closed = smoke.WebSocketClosed("WebSocket closed")
+                    closed.code = 1000 if "close code" in holes else 1008
+                    raise closed
+                if self.out:
+                    return self.out.pop(0)
+                clock[0] += 5
+                return 2, tick
+
+            def gone(self, _deadline):
+                return True
+
+            def close(self):
+                self.open = False
+
+        def fetch(path, headers):
+            self.assertEqual(path, "/starts/audit")
+            bearer = headers.get("Authorization", "").removeprefix("Bearer ")
+            ok = 200, b'{"tile":0,"mac_tag":1}\n'
+            found = given.get(bearer)
+            if found and found[0].open and (clock[0] < found[2] or "expired" in holes):
+                if "used" not in holes:
+                    del given[bearer]
+                return ok
+            if found and not found[0].open and "closed socket" in holes:
+                return ok
+            open_to = ("nothing" in holes and not bearer or "own admission" in holes and bearer == admission
+                       or "forged" in holes and bearer.startswith("v1.") and bearer != admission)
+            return ok if open_to else (503, b"") if "status" in holes else (401, b"")
+
+        return Conn, fetch, admission, clock
+
+    def prove(self, *holes, grants=True, always=True, expiry=True, admit=True):
+        connect, fetch, admission, clock = self.audit_host(*holes, grants=grants)
+        probe = smoke.Probe("starts", "starts", "v4")
+        with patch.object(smoke.time, "monotonic", lambda: clock[0]):
+            return smoke.prove_audit(connect(admitted=True), probe, connect, fetch, admission if admit else None,
+                                     always=always, expiry=expiry)
+
+    def test_a_starts_hosts_receipts_are_refused_without_a_grant_of_an_open_socket(self):
+        self.assertEqual(self.prove(), {"admissionChecks": "passed", "receipts": 1, "expiryChecked": True})
+        for hole, words in (("admission", "was served"), ("close code", "not refused with 1008"),
+                            ("nothing", "without its grant"), ("forged", "without its grant"), ("own admission", "without its grant"),
+                            ("used", "without its grant"), ("closed socket", "without its grant"),
+                            ("expired", "without its grant"), ("status", "without its grant")):
+            with self.subTest(hole=hole), self.assertRaisesRegex(AssertionError, words):
+                self.prove(hole)
+        # A check that cannot run fails: no admission to forge from.
+        with self.assertRaisesRegex(AssertionError, "no admission to check"):
+            self.prove(admit=False)
+
+    def test_a_host_from_before_grants_is_said_so_and_fails_where_it_must_have_them(self):
+        self.assertEqual(self.prove(grants=False, always=False), {"admissionChecks": "not run: the host gives no grants"})
+        with self.assertRaisesRegex(AssertionError, "gives no grants"):
+            self.prove(grants=False)
 
     def test_the_summary_line_holds_digests_and_no_line_holds_an_id(self):
         clock, current = [0.0], [{"potato": {"capacity": 96, "host": "i-0example0host00b",

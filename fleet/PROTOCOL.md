@@ -2047,6 +2047,35 @@ A host runs only this demo when its agent has `--starts-only`, and its hello the
 The viewer smokes probe the first `gpu` entry, whose host is part of the image release they
 decide.
 
+`/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
+first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
+host has no admission key, an empty list of them included. The demo's plain listener, on
+loopback, asks for no admission.
+
+#### Content of an admitted socket
+
+What a page fetches over HTTP from a host it streams from belongs to its socket
+(`src/fleet/socket_content.rs`). The host gives a grant over the socket; the page presents it as
+`Authorization: Bearer <grant>`, never in the URL, which logs and caches keep. A grant opens one
+thing, once, within 60 s, while the socket it was given over is open. It is made and checked as a
+direct token, with a key the process makes for that path alone, so it opens nothing on another
+path, host or socket, and an admission is no grant. Any other request is answered `401` with no
+body, whatever is wrong with it. The path is constant and the grant names the thing, so a browser
+asks its CORS preflight once (`OPTIONS`: `204`, `Access-Control-Allow-Headers: authorization`,
+`Access-Control-Max-Age: 86400`). Every answer is `Cache-Control: no-store`.
+
+`GET /starts/audit` gives one second's receipts, a `VmRecord` a line as NDJSON (empty for a
+second the host no longer has; it keeps 15):
+
+- the page sends `{"type": "audit", "sec": <unix s>}` on its `/starts/v1` socket;
+- the host answers `{"type": "audit", "sec": <unix s>, "grant": "<grant>"}`, with `grant` null
+  past the socket's allowance (3 at once, then one a second);
+- a host that answers `audit` says `"audit": true` in every `sync_reply`, and the page offers the
+  receipts only of such a host.
+
+For a receipt of a listed host that is not the one serving the board, the page opens a second
+socket there, asks, fetches and closes it. The receipts are saved as a file.
+
 ## Agent
 
 `fcvm fleet agent` runs on a GPU host, one per host. It speaks newline-delimited JSON:
