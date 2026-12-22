@@ -72,10 +72,13 @@ enum Cmd {
         #[arg(long)]
         server: String,
     },
-    /// The restore hook: tell the running tile it was restored (POST /restored on PORT).
+    /// The restore hook: tell the running tile it was restored (POST /restored on PORT, with the
+    /// scene token of the TLS file in a fleet run).
     Restored {
         #[arg(long, env = "PORT", default_value_t = 8080)]
         port: u16,
+        #[arg(long, env = "TLS_CERT_FILE")]
+        tls_cert_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -110,7 +113,10 @@ async fn main() -> Result<()> {
         } => {
             let sc = pumpkin::ServerCfg::tile(bin, dir, mc_port, seed, view_distance);
             let t = tile::Tile::new(tile_cfg(&common, format!("127.0.0.1:{mc_port}")));
-            let tls = Arc::new(server::Tls::default());
+            let tls = Arc::new(server::Tls {
+                file: tls_cert_file.clone(),
+                ..Default::default()
+            });
             let app = server::App {
                 tile: t.clone(),
                 tls: tls.clone(),
@@ -146,20 +152,10 @@ async fn main() -> Result<()> {
                 _ = bots::run(t.clone()) => anyhow::bail!("the bots ended"),
             }
         }
-        Cmd::Restored { port } => {
-            // Plain HTTP/1.1 over loopback; no client library for one request.
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-            s.write_all(b"POST /restored HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await?;
-            let mut out = String::new();
-            s.read_to_string(&mut out).await?;
-            anyhow::ensure!(
-                out.starts_with("HTTP/1.1 200"),
-                "the tile refused: {}",
-                out.lines().next().unwrap_or("")
-            );
-            Ok(())
-        }
+        Cmd::Restored {
+            port,
+            tls_cert_file,
+        } => server::tell_restored(port, tls_cert_file.as_deref()).await,
         Cmd::Bots { common, server } => {
             let t = tile::Tile::new(tile_cfg(&common, server.clone()));
             t.times.lock().server_listening = Some(tile::unix_ms());

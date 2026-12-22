@@ -4463,7 +4463,8 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
   "generation": 7, "admit_keys": ["<hex>", ...], "driver": "v-12" | null, "driver_until":
   <unix ms> | null}`. `driver` and `driver_until` are the assignment's (Minecraft mode, above).
   `400` names a refused field; any other field is refused.
-- `POST /restored` (plain `PORT` only, never TLS): the restore hook, `mctile restored`, which
+- `POST /restored` (plain `PORT` only, never TLS; the scene token in a fleet run, read again
+  from the TLS file when it is not the one the tile holds): the restore hook, `mctile restored`, which
   the agent's `fcvm snapshot run --on-restore` runs in the container before the clone takes
   connections. The tile drops the scene it was copied with: no driver, and in a fleet run no
   view opens (`503`) until the agent posts the tile's own scene. It only takes access away.

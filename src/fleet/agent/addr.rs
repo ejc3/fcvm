@@ -8,6 +8,8 @@ use std::net::Ipv6Addr;
 
 /// Potato players' addresses start here in the host's prefix.
 pub const PLAYER_BASE: u128 = 0x1000;
+/// The length of the block from [`PLAYER_BASE`] up to [`STARTS_HOST_OFFSET`].
+const PLAYER_BLOCK_LEN: u32 = 116;
 /// Starts mode's host TLS listener address offset in the host's prefix (`<prefix>::2000`),
 /// clear of the aggregator (`::1`), slots (`::2..`), and potato players (`::1000..`).
 pub const STARTS_HOST_OFFSET: u128 = 0x2000;
@@ -59,10 +61,16 @@ impl Prefix {
     pub fn player_address(&self, n: u32) -> Result<Ipv6Addr> {
         let host_bits = 128 - u32::from(self.len);
         let k = u128::from(n) + PLAYER_BASE;
-        if host_bits < 128 && k >> host_bits != 0 {
+        if k >= STARTS_HOST_OFFSET || (host_bits < 128 && k >> host_bits != 0) {
             bail!("{self} has no address for potato player {n}");
         }
         Ok(Ipv6Addr::from(self.base | k))
+    }
+
+    /// The block of the prefix every potato player's address is in, `<prefix>::1000/116`, and
+    /// nothing else's.
+    pub fn players(&self) -> Result<String> {
+        Ok(format!("{}/{PLAYER_BLOCK_LEN}", self.player_address(0)?))
     }
 
     /// The address of the slot on the GPU at `index` in the host's inventory.
@@ -218,6 +226,9 @@ mod tests {
             p.player_address(95).unwrap().to_string(),
             "2001:db8:1:2:3::105f"
         );
+        assert_eq!(p.players().unwrap(), "2001:db8:1:2:3::1000/116");
+        assert!(p.player_address(0xfff).is_ok());
+        assert!(p.player_address(0x1000).is_err(), "past the players' block");
         let small = Prefix::parse("2001:db8::/116").unwrap();
         assert!(small.player_address(0).is_err(), "a /116 has no ::1000");
     }
