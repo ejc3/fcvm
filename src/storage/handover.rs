@@ -34,6 +34,9 @@ use anyhow::{Context, Result};
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::Mode;
 
+/// The prefix of a directory [`make_dir_for`] is making, before it is renamed to its name.
+pub const STAGED_PREFIX: &str = ".fcvm-staged.";
+
 /// The user that root hands what it makes in one directory to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heir {
@@ -78,16 +81,28 @@ impl OwnedDir {
         })
     }
 
-    /// Whether the entry `name` of this directory is the open file `file`.
-    fn holds(&self, name: &OsStr, file: &impl AsFd) -> nix::Result<bool> {
-        let entry = nix::fcntl::openat(
+    /// Give the open file `file` to the owner, if it is what this directory holds at `name` and
+    /// a regular file with no other name, which would be given away too. A directory is
+    /// never handed after it is made: [`make_dir_for`] makes it for its owner.
+    fn hand_entry(&self, name: &OsStr, file: &impl AsFd) -> Result<()> {
+        let held = nix::fcntl::openat(
             &self.dir,
             name,
             OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
-        )?;
-        let (entry, file) = (nix::sys::stat::fstat(&entry)?, nix::sys::stat::fstat(file)?);
-        Ok((entry.st_dev, entry.st_ino) == (file.st_dev, file.st_ino))
+        )
+        .context("looking for it in the directory its path names now")?;
+        let (held, stat) = (nix::sys::stat::fstat(&held)?, nix::sys::stat::fstat(file)?);
+        anyhow::ensure!(
+            (held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino),
+            "it is not in the directory its path names now"
+        );
+        anyhow::ensure!(
+            stat.st_mode & libc::S_IFMT == libc::S_IFREG,
+            "it is not a regular file"
+        );
+        anyhow::ensure!(stat.st_nlink == 1, "it has another name");
+        Ok(self.heir.hand_file(file)?)
     }
 }
 
@@ -131,39 +146,30 @@ impl Heir {
         )
         .map_err(std::io::Error::from)
     }
+}
 
-    /// [`Heir::hand_file`], logging a refusal: a fuse-pipe mapped store refuses chown, and
-    /// what is made there stays root's, as it did before.
-    pub fn hand_file_or_warn(&self, file: &impl AsFd, path: &Path) {
-        if let Err(error) = self.hand_file(file) {
-            tracing::warn!(
-                path = %path.display(),
-                uid = self.uid,
-                %error,
-                "cannot hand a file root made to the owner of its directory"
-            );
-        }
+/// Hand the open file `file`, just made at `path`, to the owner of the directory it is in when this process is root and the owner is not ([`OwnedDir`]), before the caller
+/// renames it into place. One that is not in the directory `path` leads to now, and a file
+/// with another name, stay root's. That, and a refused chown (a fuse-pipe mapped store), is
+/// logged.
+pub fn hand_new_file(file: &impl AsFd, path: &Path) {
+    if let Err(error) = try_hand_new_file(file, path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %format!("{error:#}"),
+            "cannot hand what root made to the owner of its directory, so it stays root's"
+        );
     }
 }
 
-/// Hand the open file `file`, just made at the private name `path`, to the owner of the
-/// directory it is in when this process is root and the owner is not ([`OwnedDir`]), before
-/// the caller renames it into place. A file that is not in the directory `path` leads to now
-/// stays root's: the path led somewhere else when it was made.
-pub fn hand_new_file(file: &impl AsFd, path: &Path) {
+/// [`hand_new_file`], returning what it would log.
+pub fn try_hand_new_file(file: &impl AsFd, path: &Path) -> Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
+        return Ok(());
     };
-    let Some(owned) = OwnedDir::open(dir) else {
-        return;
-    };
-    match owned.holds(name, file) {
-        Ok(true) => owned.heir.hand_file_or_warn(file, path),
-        held => tracing::warn!(
-            path = %path.display(),
-            ?held,
-            "a file root made is not in the directory its path names now, so it stays root's"
-        ),
+    match OwnedDir::open(dir) {
+        Some(owned) => owned.hand_entry(name, file),
+        None => Ok(()),
     }
 }
 
@@ -180,25 +186,54 @@ pub fn hand_new_file(file: &impl AsFd, path: &Path) {
 ///
 /// Any other failure is returned with nothing made at `name`.
 pub fn make_dir_for(parent: &impl AsFd, name: &OsStr, path: &Path, heir: Heir) -> Result<()> {
-    make_dir_for_with(parent, name, path, heir, |_| {}, || {})
+    make_dir_for_with(parent, name, path, heir, None, |_| {}, || {})
+}
+
+/// The directory `dir`, open, for root to make a directory in that it gives to `heir`, whose
+/// owner is known from elsewhere than `dir` (the owner of a store, for its runtime directory).
+///
+/// In a directory of `heir`'s own nothing is given away that is not theirs to have. Any other
+/// directory (`/run`, an operator's base) has to be reached without following a link: `heir`
+/// can put one in a directory above, and root would make them a directory wherever it leads.
+pub fn open_to_make_for(dir: &Path, heir: Heir) -> Result<OwnedFd> {
+    if let Some(owned) = OwnedDir::open(dir).filter(|owned| owned.heir.uid == heir.uid) {
+        return Ok(owned.dir);
+    }
+    let how = nix::fcntl::OpenHow::new()
+        .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS);
+    nix::fcntl::openat2(nix::fcntl::AT_FDCWD, dir, how).map_err(|errno| {
+        let opening = format!("opening {}", dir.display());
+        anyhow::Error::new(errno).context(if errno == nix::errno::Errno::ELOOP {
+            format!(
+                "{opening} to make a directory for uid {} in it: it is not theirs, so it must \
+                 be named by a path without symbolic links",
+                heir.uid
+            )
+        } else {
+            opening
+        })
+    })
 }
 
 /// [`make_dir_for`], calling `made` with the private name right after the mkdir and
-/// `publishing` right before the rename (for tests).
-fn make_dir_for_with(
+/// `publishing` right before the rename (for tests). With `exactly` the directory has those
+/// permission bits, whatever the umask and the parent say.
+pub fn make_dir_for_with(
     parent: &impl AsFd,
     name: &OsStr,
     path: &Path,
     heir: Heir,
+    exactly: Option<u32>,
     made: impl FnOnce(&str),
     publishing: impl FnOnce(),
 ) -> Result<()> {
-    let staged = format!(".fcvm-staged.{}", uuid::Uuid::new_v4().simple());
+    let staged = format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4().simple());
     let context = || format!("making {} for uid {}", path.display(), heir.uid);
-    let mode = 0o777 & !crate::utils::process_umask()?;
     nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::S_IRWXU).with_context(context)?;
     made(&staged);
-    let published = (|| -> Result<()> {
+    // Whether it was renamed to `name`, so nothing is left at the private name.
+    let published = (|| -> Result<bool> {
         let dir = nix::fcntl::openat(
             parent,
             staged.as_str(),
@@ -210,8 +245,11 @@ fn make_dir_for_with(
             is_new_dir(&dir, &stat)?,
             "the directory at its private name is not the one just made"
         );
-        // A setgid parent passes the bit on, and a plain mkdir keeps it.
-        let bits = mode | (stat.st_mode & libc::S_ISGID);
+        let bits = match exactly {
+            Some(bits) => bits,
+            // A setgid parent passes the bit on, and a plain mkdir keeps it.
+            None => 0o777 & !crate::utils::process_umask()? | (stat.st_mode & libc::S_ISGID),
+        };
         nix::sys::stat::fchmod(&dir, Mode::from_bits_truncate(bits))?;
         heir.hand_file(&dir)?;
         publishing();
@@ -222,21 +260,114 @@ fn make_dir_for_with(
             name,
             nix::fcntl::RenameFlags::RENAME_NOREPLACE,
         ) {
-            Ok(()) | Err(nix::errno::Errno::EEXIST) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(nix::errno::Errno::EEXIST) => Ok(false),
             Err(errno) => Err(errno.into()),
         }
     })();
-    // Gone after the rename. Only an empty directory can be removed.
-    let _ = nix::unistd::unlinkat(
-        parent,
-        staged.as_str(),
-        nix::unistd::UnlinkatFlags::RemoveDir,
-    );
-    published.with_context(context)
+    if !matches!(published, Ok(true)) {
+        // Only an empty directory can be removed.
+        let _ = nix::unistd::unlinkat(
+            parent,
+            staged.as_str(),
+            nix::unistd::UnlinkatFlags::RemoveDir,
+        );
+    }
+    published.map(drop).with_context(context)
 }
 
-/// Whether the directory open at `dir`, whose `fstat` is `stat`, is as [`make_dir_for`]'s
-/// mkdir leaves it: this process's, closed to everyone else, and empty. Whoever owns the
+/// Make the file `name` in the open directory `dir`, holding `contents`, mode 0644 whatever
+/// the umask, and return it. AlreadyExists when anything is at `name`, a link included:
+/// nothing that is there is opened or changed. The file is written and given its mode through
+/// the descriptor that made it, so what is at `name` by then does not matter.
+///
+/// `name` can be a path when `dir` is `AT_FDCWD`; the directories in it are followed.
+pub fn write_new_file(
+    dir: &impl AsFd,
+    name: &Path,
+    contents: &[u8],
+) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    let file = nix::fcntl::openat(
+        dir,
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?;
+    let mut file = std::fs::File::from(file);
+    file.write_all(contents)?;
+    nix::sys::stat::fchmod(&file, Mode::from_bits_truncate(0o644))?;
+    Ok(file)
+}
+
+/// Make the directory `name` in the open directory `parent`, mode 0755, with one file in it:
+/// `file`, holding `contents` ([`write_new_file`]). With `heir`, both are that user's.
+///
+/// The order is what makes it safe in a directory `heir` owns:
+///
+/// 1. mkdir at `name` with no access for anyone else. AlreadyExists when anything is there.
+/// 2. Open it without following a link, and look that it is the directory just made
+///    ([`ensure_new_dir`]): `heir` can put another at `name` in between.
+/// 3. Make the file in it, through that descriptor, with its contents and its mode.
+/// 4. Give the directory its mode, the file its owner and the directory its owner, through
+///    their descriptors.
+///
+/// So the directory is empty, or gains a name, only while it is this process's, and nothing
+/// in it is opened after it is `heir`'s. On an error what was made stays at `name`, for the
+/// caller to remove. A refused chown (a fuse-pipe mapped store) is logged and leaves this
+/// process the owner.
+///
+/// `name` can be a path when `parent` is `AT_FDCWD`. `made` runs after step 1 (for tests).
+pub fn make_dir_with_file(
+    parent: &impl AsFd,
+    name: &Path,
+    heir: Option<Heir>,
+    file: &Path,
+    contents: &[u8],
+    made: impl FnOnce(),
+) -> std::io::Result<()> {
+    nix::sys::stat::mkdirat(parent, name, Mode::S_IRWXU)?;
+    made();
+    let dir = nix::fcntl::openat(
+        parent,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    if let Some(heir) = heir {
+        ensure_new_dir(&dir, heir.uid)?;
+    }
+    let file = write_new_file(&dir, file, contents)?;
+    nix::sys::stat::fchmod(&dir, Mode::from_bits_truncate(0o755))?;
+    if let Some(heir) = heir {
+        if let Err(error) = heir.hand_file(&file).and_then(|()| heir.hand_file(&dir)) {
+            tracing::warn!(
+                name = %name.display(),
+                uid = heir.uid,
+                %error,
+                "cannot hand what root made to the owner of its directory, so it stays root's"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Fail unless the directory open at `dir`, made for `uid` in a directory of theirs and opened
+/// by its name, is the one just made ([`is_new_dir`]). One that is `uid`'s passes: a mapped
+/// store can make what root makes the store owner's from the start, and what is then made in
+/// it or changed was to be theirs anyway.
+pub(crate) fn ensure_new_dir(dir: &OwnedFd, uid: u32) -> std::io::Result<()> {
+    let stat = nix::sys::stat::fstat(dir)?;
+    if stat.st_uid == uid || is_new_dir(dir, &stat)? {
+        return Ok(());
+    }
+    Err(std::io::Error::other(
+        "the directory at its name is not the one just made",
+    ))
+}
+
+/// Whether the directory open at `dir`, whose `fstat` is `stat`, is as the mkdir of
+/// [`make_dir_for`] and [`make_dir_with_file`] leaves it: this process's, closed to everyone else, and empty. Whoever owns the
 /// parent can put another directory at the private name before it is opened. One they do not
 /// own but can write, such as a shared sticky directory, has bits this refuses.
 fn is_new_dir(dir: &OwnedFd, stat: &nix::sys::stat::FileStat) -> nix::Result<bool> {
@@ -482,7 +613,15 @@ mod tests {
         };
         let path = store.join("snapshots");
         let make = |made: &dyn Fn(&str), publishing: &dyn Fn()| {
-            super::make_dir_for_with(&parent, "snapshots".as_ref(), &path, heir, made, publishing)
+            super::make_dir_for_with(
+                &parent,
+                "snapshots".as_ref(),
+                &path,
+                heir,
+                None,
+                made,
+                publishing,
+            )
         };
         let names = || {
             let mut names: Vec<_> = std::fs::read_dir(&store)
@@ -608,6 +747,57 @@ mod tests {
         assert!(production("src/storage/prefault_list.rs").contains("hand_new_file("));
         assert!(production("src/uffd/release.rs").contains("open_shared_lock_file(&lock)"));
         assert!(production("src/reclaim.rs").contains("open_shared_lock_file(&lock_path)"));
+    }
+
+    /// What fcvm writes in the state and runtime directories, whose owner can put a link at any
+    /// name in them, it writes through a descriptor of the file or directory it made
+    /// (`write_new_file`, `make_dir_with_file`, `mkdir_exact_at`), and it opens their locks with
+    /// `open_lock_file_for_all_users`. RED BEFORE THE FIX: 18 calls that name a path.
+    #[test]
+    fn state_and_runtime_files_are_made_and_changed_through_descriptors() {
+        let mut by_path = Vec::new();
+        for file in [
+            "src/state/manager.rs",
+            "src/runtime_dir.rs",
+            "src/store_buckets.rs",
+        ] {
+            let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+                .unwrap_or_else(|e| panic!("reading {file}: {e}"));
+            let end = source.find("\nmod tests {").expect("a test module");
+            for (at, line) in source[..end].lines().enumerate() {
+                let calls = [
+                    "fs::write(",
+                    "File::create(",
+                    ".create(true)",
+                    "fs::set_permissions(",
+                    "fs::create_dir(",
+                    "fchownat(",
+                    "fchmodat(",
+                ];
+                if calls.iter().any(|call| line.contains(call)) {
+                    by_path.push(format!("{file}:{}: {}", at + 1, line.trim()));
+                }
+            }
+        }
+        assert!(by_path.is_empty(), "{by_path:#?}");
+    }
+
+    /// The token is in the claim, and both have their modes, before the claim changes hands.
+    /// RED BEFORE THE FIX: the claim was handed empty and the token written into it by path.
+    #[test]
+    fn a_directory_changes_hands_with_its_file_in_it() {
+        let handover = production("src/storage/handover.rs");
+        let make = body_of(&handover, "pub fn make_dir_with_file(");
+        let at = |step: &str| make.find(step).unwrap_or_else(|| panic!("no {step}"));
+        let steps = [
+            at("mkdirat("),
+            at("ensure_new_dir("),
+            at("write_new_file(&dir"),
+            at("fchmod(&dir"),
+            at("hand_file(&file)"),
+            at("hand_file(&dir)"),
+        ];
+        assert!(steps.is_sorted(), "{steps:?}");
     }
 
     /// The walk hands the inode it looked at: each entry is opened once with `O_PATH |

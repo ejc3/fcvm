@@ -78,7 +78,7 @@
 use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// The tmpfs where root makes each user's base, `fcvm-<uid>`.
@@ -642,25 +642,6 @@ fn place_dir(runtime: &RuntimeDir) -> Result<&Path> {
     })
 }
 
-/// Give the directory `dir`, just made by root, to `owner`. Through a descriptor opened
-/// without following links, so a link planted at the path cannot have something else
-/// given away.
-fn hand_to(dir: &Path, owner: (u32, u32)) -> Result<()> {
-    use nix::fcntl::OFlag;
-    let fd = nix::fcntl::open(
-        dir,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )
-    .with_context(|| format!("opening {}", dir.display()))?;
-    nix::unistd::fchown(
-        &fd,
-        Some(nix::unistd::Uid::from_raw(owner.0)),
-        Some(nix::unistd::Gid::from_raw(owner.1)),
-    )
-    .with_context(|| format!("giving {} to uid {}", dir.display(), owner.0))
-}
-
 /// Make the directory `dir` with `mode` if it is missing, and when root makes it for
 /// another user's store, give it to that user. One that exists is used as it is.
 ///
@@ -675,12 +656,8 @@ fn make_dir(dir: &Path, mode: u32, owner: (u32, u32), host: &Host) -> Result<()>
     if host.euid == 0 && owner.0 != 0 {
         return make_owned_dir(dir, mode, owner);
     }
-    match std::fs::DirBuilder::new().mode(mode).create(dir) {
-        Ok(()) => {
-            // The umask cleared some of the bits.
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("setting the mode of {}", dir.display()))
-        }
+    match crate::paths::mkdir_exact_at(&nix::fcntl::AT_FDCWD, dir.as_os_str(), mode, || {}) {
+        Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error).with_context(|| format!("making {}", dir.display())),
     }
@@ -698,53 +675,23 @@ fn make_owned_dir(dir: &Path, mode: u32, owner: (u32, u32)) -> Result<()> {
     let name = dir
         .file_name()
         .with_context(|| format!("{} has no name", dir.display()))?;
-    let staging = parent.join(format!(
-        ".{}.staging.{}",
-        name.to_string_lossy(),
-        uuid::Uuid::new_v4()
-    ));
-    let made = (|| -> Result<()> {
-        std::fs::DirBuilder::new()
-            .mode(mode)
-            .create(&staging)
-            .with_context(|| format!("making {}", staging.display()))?;
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("setting the mode of {}", staging.display()))?;
-        hand_to(&staging, owner)?;
-        #[cfg(test)]
-        give_away_hook::run(dir);
-        match rename_noreplace(&staging, dir) {
-            Ok(()) => Ok(()),
-            // Another command made it first.
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
-            Err(error) => Err(error)
-                .with_context(|| format!("renaming {} to {}", staging.display(), dir.display())),
-        }
-    })();
-    let _ = std::fs::remove_dir(&staging);
-    made
-}
-
-/// `rename(from, to)` that fails with EEXIST instead of replacing what is at `to`.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both are NUL-terminated paths that outlive the call.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    let heir = crate::storage::handover::Heir {
+        uid: owner.0,
+        gid: owner.1,
     };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    let parent = crate::storage::handover::open_to_make_for(parent, heir)?;
+    crate::storage::handover::make_dir_for_with(
+        &parent,
+        name,
+        dir,
+        heir,
+        Some(mode),
+        |_| {},
+        || {
+            #[cfg(test)]
+            give_away_hook::run(dir);
+        },
+    )
 }
 
 /// A test's look at the moment root has made a directory for its owner and given it away,
@@ -830,18 +777,14 @@ pub fn make_own_vm_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("reading {}", vm_dir.display()))?
         .uid();
     check_dir(&vm_dir.join(bucket), &[holder, 0])?;
-    std::fs::DirBuilder::new()
-        .mode(0o755)
-        .create(dir)
+    crate::paths::mkdir_exact_at(&nix::fcntl::AT_FDCWD, dir.as_os_str(), 0o755, || {})
+        .map(drop)
         .with_context(|| {
             format!(
                 "creating the VM's runtime directory {} (one that exists is another VM's)",
                 dir.display()
             )
-        })?;
-    // The umask may have cleared bits, never added them; set the mode it asked for.
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("setting the mode of {}", dir.display()))
+        })
 }
 
 /// Make this boot's runtime directory, its place and for a place under a base the base,
@@ -1053,13 +996,10 @@ pub fn remove_earlier_boots_as_root(data_dir: &Path, runtime: Option<&Path>, hos
 /// boot at most, and one cut short by a host crash would have every command refuse the
 /// store until someone removed it.
 fn publish(path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write;
     let dir = path.parent().context("a marker has a directory")?;
     let temp = dir.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(content)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        let file = crate::storage::handover::write_new_file(&nix::fcntl::AT_FDCWD, &temp, content)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)?;
         std::fs::File::open(dir)?.sync_all()
@@ -1085,12 +1025,7 @@ fn remove_old_entries(store: &Path) -> Result<()> {
     let mut _names = None;
     if !scan.layout_1.is_empty() {
         let path = store.join("names.lock");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o666)
-            .open(&path)
+        let file = crate::utils::open_lock_file_for_all_users(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         _names = Some(Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(
             |(_, error)| {
@@ -1241,18 +1176,16 @@ pub fn bind(
     let owner = store_owner(data_dir)?;
     make_dir(&store, 0o755, owner, host)?;
     let lock_path = store.join(BINDING_LOCK);
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o666)
-        .open(&lock_path)
-        .or_else(|_| std::fs::File::open(&lock_path))
+    // Root and the store's owner can each open one the other made. One an older fcvm made
+    // under a umask that kept the other from writing it is opened for reading.
+    let lock_file = crate::utils::open_lock_file_for_all_users(&lock_path)
+        .or_else(|_| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&lock_path)
+        })
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    // Whatever the umask, so root and the store's owner can each open one the other made.
-    // It fails for the one who does not own the file, which changes nothing.
-    let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o666));
     let _lock = Flock::lock(lock_file, FlockArg::LockExclusive)
         .map_err(|(_, error)| error)
         .with_context(|| format!("locking {}", lock_path.display()))?;
@@ -1472,6 +1405,7 @@ fn orphaned(dir: &Path, this_boot: &std::ffi::OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn host(boot: &str) -> Host {
         Host {
@@ -1640,6 +1574,26 @@ mod tests {
             vm,
             "found"
         );
+    }
+
+    /// A link at the binding lock's name is refused. RED BEFORE THE FIX: the lock was opened
+    /// through it, and the file it led to made writable by everyone.
+    #[test]
+    fn a_link_at_the_binding_locks_name_is_not_followed() {
+        let fixture = Fixture::new();
+        let kept = fixture.data.join("kept");
+        std::fs::create_dir(fixture.store()).unwrap();
+        std::fs::write(&kept, "").unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&kept, fixture.store().join(BINDING_LOCK)).unwrap();
+        let bound = bind(
+            &fixture.data,
+            &fixture.runtime(),
+            Access::Write,
+            &host("boot-1"),
+        );
+        let mode = std::fs::metadata(&kept).unwrap().mode() & 0o7777;
+        assert_eq!((mode, bound.is_err()), (0o600, true));
     }
 
     /// A VM's own runtime directory is 0755 whatever the umask. RED BEFORE THE FIX
@@ -2581,5 +2535,68 @@ mod tests {
         // directory.
         remove_orphans(&fixture.on_store(&boot));
         assert!(fixture.data.exists() && fixture.store().exists());
+    }
+
+    /// Root makes a runtime directory for the store's owner, whom it read before. A link of
+    /// theirs above it that leads to a directory of root's gets them nothing there; one that
+    /// leads to a directory of their own is followed. RED BEFORE THE FIX: the directory was
+    /// made and given to them where the link leads.
+    #[cfg(feature = "privileged-tests")]
+    #[test]
+    fn a_link_of_the_owners_gets_no_directory_made_in_a_directory_of_roots() {
+        use std::os::unix::fs::{chown, symlink, MetadataExt};
+        const OWNER: u32 = 54321;
+        let root = tempfile::tempdir().unwrap();
+        let (theirs, victim) = (root.path().join("theirs"), root.path().join("victim"));
+        let target = theirs.join("target");
+        for dir in [&theirs, &victim, &target] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        chown(&theirs, Some(OWNER), Some(OWNER)).unwrap();
+        chown(&target, Some(OWNER), Some(OWNER)).unwrap();
+        let host = Host {
+            boot_id: "boot-1".to_string(),
+            euid: 0,
+        };
+        let make = |dir: &Path| make_dir(dir, 0o755, (OWNER, OWNER), &host);
+
+        symlink(&victim, theirs.join("run")).unwrap();
+        let refused = make(&theirs.join("run/boot-1"));
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "given away");
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("without symbolic links"), "{error}");
+        // Only a link is answered with that advice.
+        let missing = root.path().join("missing");
+        let error = format!("{:#}", make(&missing.join("boot-1")).unwrap_err());
+        assert!(
+            error.contains(&format!("opening {}", missing.display())),
+            "{error}"
+        );
+        assert!(!error.contains("symbolic links"), "{error}");
+
+        // The parent swapped once it is open: the directory is made in the one opened.
+        let (store, aside) = (theirs.join("store"), theirs.join("aside"));
+        std::fs::create_dir(&store).unwrap();
+        chown(&store, Some(OWNER), Some(OWNER)).unwrap();
+        let (from, to, link) = (store.clone(), aside.clone(), victim.clone());
+        crate::storage::handover::owner_read_hook::set(move || {
+            std::fs::rename(&from, &to).unwrap();
+            symlink(&link, &from).unwrap();
+        });
+        make(&store.join("run")).unwrap();
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "given away");
+        assert_eq!(std::fs::metadata(aside.join("run")).unwrap().uid(), OWNER);
+
+        // Controls: a link to a directory of their own, and a directory of root's by its path.
+        symlink(&target, theirs.join("own")).unwrap();
+        for dir in [theirs.join("own/boot-1"), victim.join("fcvm-54321")] {
+            make(&dir).unwrap();
+            let meta = std::fs::metadata(&dir).unwrap();
+            assert_eq!(
+                (meta.uid(), meta.mode() & 0o7777),
+                (OWNER, 0o755),
+                "{dir:?}"
+            );
+        }
     }
 }
