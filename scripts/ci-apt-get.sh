@@ -67,8 +67,13 @@
 # `install` runs twice: `apt-get --download-only install ...` under the limit, which writes
 # archives and never runs dpkg (a kill leaves only partial files that the next run discards),
 # then the real install without a limit, which finds every archive in the cache. `update` is
-# limited as a whole: it only downloads lists into a partial directory. Commands that already
-# only print or simulate (--print-uris, --download-only, -s) are not split. 0 turns a limit off.
+# limited as a whole: it only downloads lists into a partial directory. A command that already
+# downloads only (--download-only, -d) runs once, under the same limit. Commands that only print
+# or simulate (--print-uris, -s) are not split and have no limit. 0 turns a limit off.
+#
+# When the job moves to the primary archive, the *.deb files in the directory given with
+# -o Dir::Cache::archives= are removed: apt takes a file already there on its size alone, and
+# the caller verified them against the plan of the archive it has just left.
 #
 # Any other failure, a lock still held at the deadline, a refusal with no regional mirror to
 # replace, or a refusal from the primary archive after its tries returns apt-get's own exit
@@ -150,15 +155,18 @@ run_apt() {
 # Run the command with its time limits: `update` as a whole, `install` as a download-only
 # step under the limit and then the install itself without one.
 run_command() {
-  local has_install= splittable=1 a
+  local has_install= splittable=1 download_only= a
   for a in "$@"; do
     case "$a" in
       install) has_install=1 ;;
-      --print-uris | --download-only | -d | -s | --simulate | --just-print | --dry-run | --no-act) splittable= ;;
+      --download-only | -d) download_only=1 ;;
+      --print-uris | -s | --simulate | --just-print | --dry-run | --no-act) splittable= ;;
     esac
   done
   if [ -n "$is_update" ]; then
     limit=$update_limit run_apt "$@"
+  elif [ -n "$has_install" ] && [ -n "$splittable" ] && [ -n "$download_only" ]; then
+    limit=$download_limit run_apt "$@"
   elif [ -n "$has_install" ] && [ -n "$splittable" ] && [ "$download_limit" != 0 ]; then
     limit=$download_limit run_apt --download-only "$@" || return $?
     limit=0 run_apt "$@"
@@ -171,6 +179,19 @@ run_command() {
 # "E: Failed to fetch" lines.
 refused() {
   grep -qE '[[:space:]]5[0-9]{2}  [A-Z]' "$out"
+}
+
+# Remove the *.deb files of the archives directory named on the command line.
+drop_restored_archives() {
+  local a dir= f
+  for a in "$@"; do
+    case "$a" in Dir::Cache::archives=*) dir=${a#Dir::Cache::archives=} ;; esac
+  done
+  [ -n "$dir" ] || return 0
+  for f in "$dir"/*.deb; do
+    [ -e "$f" ] || continue
+    $sudo_cmd rm -f "$f"
+  done
 }
 
 use_primary_archive() {
@@ -250,6 +271,7 @@ while :; do
     if [ ${#mirror_opts[@]} -eq 0 ] && make_primary_archive_sources; then
       echo "ci-apt-get: a fetch from ${host:-the mirror} did not finish within the time limit (apt-get was stopped, no package was unpacked); using the primary Ubuntu archive for the rest of this job ($fallback)" >&2
       use_primary_archive
+      drop_restored_archives "$@"
       need_update=1
       tries=0
       slow_tries=0
@@ -272,6 +294,7 @@ while :; do
   if [ ${#mirror_opts[@]} -eq 0 ] && make_primary_archive_sources; then
     echo "ci-apt-get: the regional mirror refused $tries tries; using the primary Ubuntu archive for the rest of this job ($fallback)" >&2
     use_primary_archive
+    drop_restored_archives "$@"
     need_update=1
     tries=0
     continue
