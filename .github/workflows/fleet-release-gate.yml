@@ -15,8 +15,12 @@ name: Fleet image release gate
 # already verified a run ends after the status job. A run that finds the live generation
 # unverified and still settling, or that decides nothing, starts the next run a minute later
 # (the again job), for two hours after the gate first saw that generation.
-# The title of a run the again job started records that first sighting (release_gate.py TITLE).
-run-name: "${{ inputs.generation && format('Fleet image release gate: generation {0} since {1}', inputs.generation, inputs.since) || 'Fleet image release gate' }}"
+# A run that finds staging asleep, with no host of the release to smoke, starts a run that may
+# wake it as a viewer does (the wake input): at most three per generation, and the again job's
+# runs then end two hours after the first of them (release_gate.py WAKE_TRIES). The schedule's
+# later runs leave 20 minutes between checks, so that they do not keep the fleet up (QUIET_SECONDS).
+# The title of a run the again job started records that first sighting and the wake (release_gate.py TITLE).
+run-name: "${{ inputs.generation && format('Fleet image release gate: generation {0} since {1}{2}', inputs.generation, inputs.since, inputs.wake && format(' wake {0}', inputs.wake) || '') || 'Fleet image release gate' }}"
 
 on:
   repository_dispatch:
@@ -28,6 +32,10 @@ on:
         type: string
         required: false
       since:
+        type: string
+        required: false
+      # Which wake of this generation the run may spend, empty for none.
+      wake:
         type: string
         required: false
   schedule:
@@ -50,6 +58,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read
     outputs:
       # ready: the live generation is unverified and its placement can carry a verdict (every live
       # host and tile on the release's images, settled, at least one release host). It says only
@@ -60,6 +69,8 @@ jobs:
       generation: ${{ steps.gate.outputs.generation }}
       unverified: ${{ steps.gate.outputs.unverified }}
       waiting: ${{ steps.gate.outputs.waiting }}
+      # asleep: it is not ready because no live host runs it.
+      asleep: ${{ steps.gate.outputs.asleep }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -74,15 +85,20 @@ jobs:
       - id: gate
         env:
           RELEASE_GATE: ${{ vars.RELEASE_GATE }}
-        run: python3 -B fleet/ami/release_gate.py status
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 -B fleet/ami/release_gate.py status --spaced
 
   check:
     name: Release check
     needs: status
     # Only while every live host and tile runs the release and has settled: a smoke on a host
     # still on the previous image, or still coming up, says nothing about this one, and the next
-    # run tries again.
-    if: needs.status.outputs.ready == 'true'
+    # run tries again. A run started to wake the fleet checks a sleeping one too: the smoke wakes
+    # it, the check decides nothing, and the next run finds it awake.
+    if: >-
+      needs.status.outputs.ready == 'true' || (needs.status.outputs.asleep == 'true'
+      && inputs.wake && inputs.generation == needs.status.outputs.generation)
     # The whole check holds the staging smokes' group: the placement read before the probes, both
     # viewers, and the decision. When each viewer took the group for itself, the coordinator
     # deploys and smokes waiting in it ran between the two and replaced a tile's instance, and a
@@ -99,7 +115,11 @@ jobs:
       contents: read
       id-token: write
       issues: write
+      actions: read
     uses: ./.github/workflows/fleet-release-check.yml
+    with:
+      generation: ${{ inputs.generation }}
+      wake: ${{ inputs.wake }}
     secrets: inherit
 
   # A verified generation is a new candidate for production (fleet-prod-promote.yml), which decides
@@ -121,10 +141,12 @@ jobs:
   again:
     name: Look again soon
     needs: [status, check]
-    # The live generation is unverified and either still settling or this run decided nothing.
+    # The live generation is unverified and either still settling, or this run decided nothing, or
+    # it found no host of the release and was not allowed to wake one.
     if: >-
       ${{ !cancelled() && needs.status.result == 'success' && needs.status.outputs.unverified == 'true'
-      && (needs.status.outputs.waiting == 'true' || needs.check.outputs.verdict == 'none') }}
+      && (needs.status.outputs.waiting == 'true' || needs.check.outputs.verdict == 'none'
+      || (needs.status.outputs.asleep == 'true' && needs.check.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # Only this job may start a run: workflow_dispatch from the job token starts one.
@@ -136,14 +158,24 @@ jobs:
           persist-credentials: false
           sparse-checkout: fleet/ami/release_gate.py
           sparse-checkout-cone-mode: false
-      - env:
+      - id: again
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           GENERATION: ${{ needs.status.outputs.generation }}
           # A run dispatched for an older generation must not hand its first sighting to a newer
           # release, which would start with that generation's spent two hours.
           SINCE: ${{ inputs.generation == needs.status.outputs.generation && inputs.since || '' }}
-        run: python3 -B fleet/ami/release_gate.py again --generation "$GENERATION" --since "$SINCE"
+          ASLEEP: ${{ needs.status.outputs.asleep == 'true' && needs.check.result == 'skipped' }}
+        run: python3 -B fleet/ami/release_gate.py again --generation "$GENERATION" --since "$SINCE" --asleep "$ASLEEP"
+      # Its name is the record that this was reported (release_gate.py GAVE_UP).
+      - name: Report that staging's wakes are used up
+        if: steps.again.outputs.gave_up != ''
+        env:
+          REASON: ${{ steps.again.outputs.gave_up }}
+        run: |
+          echo "::error::release_gate: $REASON"
+          exit 1
 
   # A failed image build left no public trace: the previous image stays live and the gate has nothing
   # to do. This says how old the newest request is and what became of it (fleet/ami/request.py state),
