@@ -404,7 +404,7 @@ class StubStatePublication(unittest.TestCase):
             with open(state) as f:
                 self.assertEqual(json.load(f), {"pid": 1})
 
-    def test_every_stub_publishes_through_the_shared_function(self):
+    def test_no_test_file_makes_a_state_lock_by_hand(self):
         here = os.path.dirname(os.path.abspath(__file__))
         # A shell line that makes a lock by hand. A snapshot generation lock is
         # not a state lock.

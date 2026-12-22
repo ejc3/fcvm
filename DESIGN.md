@@ -3301,7 +3301,7 @@ The fuse-pipe library passes the pjdfstest POSIX compliance suite. Tests run via
 
 ### Clone Speed
 
-**Goal**: <1 second from `fcvm clone` to ready
+**Goal**: <1 second from `fcvm snapshot run` to ready
 
 **Breakdown**:
 - Snapshot load: ~200ms

@@ -138,15 +138,16 @@ fn readme_only_names_targets_that_exist() {
     );
 }
 
-/// The text of a document with its code spans ending in a backtick, so a command
-/// quoted in prose ends where its span does. HTML tags are removed and the
-/// entities a command line can hold are decoded.
-fn document_text(path: &Path) -> String {
-    let doc = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    if path.extension().is_none_or(|extension| extension != "html") {
-        return doc;
+/// The text of a document with each code span on one line and ending in a
+/// backtick, so a command quoted in prose ends where its span does. HTML tags
+/// are removed and the entities a command line can hold are decoded.
+fn document_text(doc: &str, html: bool) -> String {
+    if !html {
+        return unwrap_markdown_spans(doc);
     }
-    let marked = doc.replace("</code>", "`").replace("<br>", "\n");
+    let marked = unwrap_html_spans(doc)
+        .replace("</code>", "`")
+        .replace("<br>", "\n");
     let mut text = String::new();
     let mut rest = marked.as_str();
     while let Some(open) = rest.find('<') {
@@ -167,7 +168,69 @@ fn document_text(path: &Path) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&nbsp;", " ")
         .replace("&amp;", "&")
+}
+
+/// Join the lines of a backtick span outside a fenced block. A blank line ends
+/// any span left open.
+fn unwrap_markdown_spans(doc: &str) -> String {
+    let mut text = String::new();
+    let (mut fenced, mut open) = (false, false);
+    for line in doc.lines() {
+        let fence = line.trim_start().starts_with("```");
+        if fence || fenced || line.trim().is_empty() {
+            if open {
+                text.push('\n');
+            }
+            open = false;
+            fenced ^= fence;
+            text.push_str(line);
+            text.push('\n');
+            continue;
+        }
+        let runs = line
+            .split(|c| c != '`')
+            .filter(|run| !run.is_empty())
+            .count();
+        open ^= runs % 2 == 1;
+        text.push_str(line);
+        // A continuation keeps its newline for the join that reads it.
+        let wraps = open && !line.trim_end().ends_with('\\');
+        text.push(if wraps { ' ' } else { '\n' });
+    }
+    text
+}
+
+/// Join the lines of each `code` element that is not inside a `pre`, where a
+/// newline separates commands.
+fn unwrap_html_spans(page: &str) -> String {
+    let mut text = String::new();
+    let mut rest = page;
+    loop {
+        let code = [rest.find("<code>"), rest.find("<code ")]
+            .into_iter()
+            .flatten()
+            .min();
+        let (at, end, join) = match (rest.find("<pre"), code) {
+            (Some(pre), code) if code.is_none_or(|code| pre < code) => (pre, "</pre>", false),
+            (_, Some(code)) => (code, "</code>", true),
+            _ => break,
+        };
+        let length = rest[at..]
+            .find(end)
+            .map_or(rest.len() - at, |n| n + end.len());
+        text.push_str(&rest[..at]);
+        let element = &rest[at..at + length];
+        if join {
+            text.push_str(&element.replace('\n', " "));
+        } else {
+            text.push_str(element);
+        }
+        rest = &rest[at + length..];
+    }
+    text.push_str(rest);
+    text
 }
 
 /// `text` up to the first `)` it did not open, which closes the prose around a
@@ -185,52 +248,145 @@ fn until_unopened_parenthesis(text: &str) -> &str {
     text
 }
 
+/// `text` with each line that ends in a `\` joined to the next, whatever spaces
+/// or carriage return follow the `\`.
+fn join_continuations(text: &str) -> String {
+    let mut joined = String::new();
+    for line in text.lines() {
+        match line.trim_end().strip_suffix('\\') {
+            Some(start) => {
+                joined.push_str(start);
+                joined.push(' ');
+            }
+            None => {
+                joined.push_str(line);
+                joined.push('\n');
+            }
+        }
+    }
+    joined
+}
+
+/// The argument of `command` that a `--flag` or `-f` token names, and whether the
+/// token after it is its value.
+fn argument<'a>(command: &'a clap::Command, token: &str) -> Option<(&'a clap::Arg, bool)> {
+    let takes = |arg: &clap::Arg| arg.get_action().takes_values();
+    if let Some(long) = token.strip_prefix("--") {
+        let (name, attached) = long
+            .split_once('=')
+            .map_or((long, false), |(name, _)| (name, true));
+        let name: String = name
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let arg = command.get_arguments().find(|arg| {
+            arg.get_long_and_visible_aliases()
+                .is_some_and(|names| names.contains(&name.as_str()))
+        })?;
+        return Some((arg, takes(arg) && !attached));
+    }
+    // A cluster such as `-it`: the first flag in it that takes a value ends it.
+    let mut letters = token.strip_prefix('-')?.chars();
+    let mut found = None;
+    while let Some(letter) = letters.next() {
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_short() == Some(letter))?;
+        found = Some((arg, takes(arg) && letters.as_str().is_empty()));
+        if takes(arg) {
+            break;
+        }
+    }
+    found
+}
+
+/// How many positional arguments `command` reads before every later token is
+/// the guest's: up to the one before its trailing argument, which is `podman
+/// run`'s image, or that argument's first word where nothing precedes it, as in
+/// `exec`.
+fn positionals_before_the_guest(command: &clap::Command) -> Option<usize> {
+    let trailing = command
+        .get_arguments()
+        .find(|arg| arg.is_trailing_var_arg_set())?;
+    Some(trailing.get_index()?.saturating_sub(1).max(1))
+}
+
 /// Every `fcvm <subcommand> ... --flag` in `text`, as (command, flag). A command
 /// ends at its line (a trailing `\` continues it), its code span, a comment, a
-/// pipe, a list operator or the `--` that hands the rest to the guest.
+/// pipe, a list operator, the `--` that hands the rest to the guest, or the
+/// arguments that are the guest's without one.
 fn documented_fcvm_flags(cli: &clap::Command, text: &str) -> Vec<(String, Option<String>)> {
-    let text = text.replace("\\\n", " ");
     let mut found = Vec::new();
-    for line in text.lines() {
-        for (at, _) in line.match_indices("fcvm ") {
-            if line[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c)) {
+    for line in join_continuations(text).lines() {
+        for (at, _) in line.match_indices("fcvm") {
+            let after = &line[at + 4..];
+            if !after.starts_with(char::is_whitespace)
+                || line[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c))
+            {
                 continue;
             }
             let command_line =
-                until_unopened_parenthesis(line[at + 5..].split('`').next().unwrap_or_default());
+                until_unopened_parenthesis(after.split('`').next().unwrap_or_default());
+            let command_line = command_line.split("&&").next().unwrap_or_default();
+            let command_line = command_line.split(';').next().unwrap_or_default();
             let mut command = cli;
             let mut names = String::from("fcvm");
             let mut tokens = command_line.split_whitespace().peekable();
-            while let Some(next) = tokens
-                .peek()
-                .and_then(|token| command.find_subcommand(token))
-            {
-                command = next;
-                names = format!("{names} {}", next.get_name());
-                tokens.next();
+            while let Some(token) = tokens.peek() {
+                if let Some(next) = command.find_subcommand(token) {
+                    command = next;
+                    names = format!("{names} {}", next.get_name());
+                    tokens.next();
+                    continue;
+                }
+                match argument(command, token) {
+                    Some((arg, value)) if arg.is_global_set() => {
+                        tokens.next();
+                        if value {
+                            tokens.next();
+                        }
+                    }
+                    _ => break,
+                }
             }
             if names == "fcvm" {
                 continue;
             }
             found.push((names.clone(), None));
-            for token in tokens {
-                if ["--", "|", "||", "&&", ";", "#", "&"].contains(&token) {
+            let limit = positionals_before_the_guest(command);
+            let (mut positionals, mut depth) = (0, 0i32);
+            while let Some(token) = tokens.next() {
+                // Inside brackets a `|` is a choice between flags, not a pipe.
+                if ["--", "||", "#", "&"].contains(&token) || (token == "|" && depth <= 0) {
                     break;
                 }
-                let token = token.trim_start_matches('[');
-                let Some(long) = token.strip_prefix("--") else {
+                depth += token.matches(['(', '[']).count() as i32;
+                depth -= token.matches([')', ']']).count() as i32;
+                if token == "|" {
                     continue;
-                };
-                let long: String = long
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                    .collect();
-                let known = command.get_arguments().any(|arg| {
-                    arg.get_long_and_visible_aliases()
-                        .is_some_and(|names| names.contains(&long.as_str()))
-                });
-                if !known {
-                    found.push((names.clone(), Some(format!("--{long}"))));
+                }
+                let flag = token.trim_start_matches(['[', '(', '"', '\'']);
+                if !flag.starts_with('-') {
+                    positionals += 1;
+                    if limit.is_some_and(|limit| positionals > limit) {
+                        break;
+                    }
+                    continue;
+                }
+                let guest = limit.is_some_and(|limit| positionals >= limit);
+                match argument(command, flag) {
+                    Some((_, true)) => {
+                        tokens.next();
+                    }
+                    Some(_) => {}
+                    None if flag.starts_with("--") && !guest => {
+                        let long: String = flag[2..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .collect();
+                        found.push((names.clone(), Some(format!("--{long}"))));
+                    }
+                    None => {}
                 }
             }
         }
@@ -263,13 +419,21 @@ fn documented_fcvm_commands_only_pass_flags_that_exist() {
 
     let mut unknown = Vec::new();
     let mut html_commands = 0;
+    let mut unread = Vec::new();
     for path in &documents {
-        for (command, flag) in documented_fcvm_flags(&cli, &document_text(path)) {
+        let doc =
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let html = path.extension().is_some_and(|e| e == "html");
+        let before = html_commands;
+        for (command, flag) in documented_fcvm_flags(&cli, &document_text(&doc, html)) {
             match flag {
                 Some(flag) => unknown.push(format!("{}: {command} {flag}", path.display())),
-                None if path.extension().is_some_and(|e| e == "html") => html_commands += 1,
+                None if html => html_commands += 1,
                 None => {}
             }
+        }
+        if html && html_commands == before && code_names_fcvm(&doc) {
+            unread.push(path.display().to_string());
         }
     }
     assert!(
@@ -277,10 +441,143 @@ fn documented_fcvm_commands_only_pass_flags_that_exist() {
         "the scan found no `fcvm` command in any HTML page, so it is not reading them"
     );
     assert!(
+        unread.is_empty(),
+        "these pages have `fcvm ` in a code element and the scan read no command from them: \
+         {unread:?}"
+    );
+    assert!(
         unknown.is_empty(),
         "documented fcvm commands pass flags the command line does not take:\n{}",
         unknown.join("\n")
     );
+}
+
+/// Whether an HTML page has `fcvm ` in a `code` or `pre` element.
+fn code_names_fcvm(page: &str) -> bool {
+    [("<pre", "</pre>"), ("<code", "</code>")]
+        .iter()
+        .any(|(open, close)| {
+            page.split(open).skip(1).any(|rest| {
+                let element = format!("{open}{}", rest.split(close).next().unwrap_or_default());
+                document_text(&element, true)
+                    .split("fcvm")
+                    .skip(1)
+                    .any(|after| after.starts_with(char::is_whitespace))
+            })
+        })
+}
+
+/// The flags the scan reports as unknown in `doc`, each as "command --flag".
+fn unknown_flags(doc: &str, html: bool) -> Vec<String> {
+    let mut cli = <fcvm::cli::Cli as clap::CommandFactory>::command();
+    cli.build();
+    documented_fcvm_flags(&cli, &document_text(doc, html))
+        .into_iter()
+        .filter_map(|(command, flag)| Some(format!("{command} {}", flag?)))
+        .collect()
+}
+
+const NOPE: &str = "fcvm snapshot run --nope";
+
+#[test]
+fn a_code_span_that_wraps_is_read_to_its_end() {
+    assert_eq!(
+        unknown_flags(
+            "by `fcvm snapshot run --snapshot TAG\n--nope SOCK`, and",
+            false
+        ),
+        [NOPE]
+    );
+    assert_eq!(
+        unknown_flags("<p><code>fcvm snapshot run\n--nope</code></p>", true),
+        [NOPE]
+    );
+    // The span's end is still the command's end, and a fenced line its own.
+    assert!(unknown_flags("`fcvm snapshot run\n--name a` then `--nope`", false).is_empty());
+    assert!(unknown_flags("```\nfcvm snapshot run\nls --nope\n```\n", false).is_empty());
+    assert!(unknown_flags("<pre><code>fcvm snapshot run\nls --nope</code></pre>", true).is_empty());
+}
+
+#[test]
+fn a_continuation_followed_by_spaces_or_a_carriage_return_is_joined() {
+    for end in ["\\  \n", "\\\r\n"] {
+        let doc = format!("```\nfcvm snapshot run {end}  --nope\n```\n");
+        assert_eq!(unknown_flags(&doc, false), [NOPE], "{end:?}");
+    }
+}
+
+#[test]
+fn a_global_flag_before_the_subcommand_does_not_hide_the_command() {
+    assert_eq!(
+        unknown_flags("`fcvm --sub-process snapshot run --nope`", false),
+        [NOPE]
+    );
+}
+
+#[test]
+fn words_separated_by_a_tab_or_nbsp_are_one_command() {
+    assert_eq!(
+        unknown_flags("`fcvm\tsnapshot\trun\t--nope`", false),
+        [NOPE]
+    );
+    assert_eq!(
+        unknown_flags("<code>fcvm&nbsp;snapshot&nbsp;run&nbsp;--nope</code>", true),
+        [NOPE]
+    );
+}
+
+#[test]
+fn a_flag_inside_parentheses_or_quotes_is_checked() {
+    for flag in [
+        "(--nope)",
+        "\"--nope\"",
+        "'--nope'",
+        "(--name a | --nope b)",
+        "[--name a | --nope]",
+    ] {
+        let doc = format!("`fcvm snapshot run {flag}`");
+        assert_eq!(unknown_flags(&doc, false), [NOPE], "{flag}");
+    }
+}
+
+#[test]
+fn a_page_with_fcvm_in_a_code_element_is_recognised() {
+    assert!(code_names_fcvm("<pre><code># x\nfcvm ls</code></pre>"));
+    assert!(code_names_fcvm("<p><code>fcvm&nbsp;ls</code></p>"));
+    assert!(!code_names_fcvm(
+        "<p>fcvm restores <code>memory.bin</code> of ejc3/fcvm</p>"
+    ));
+}
+
+#[test]
+fn flags_after_a_trailing_argument_belong_to_the_container() {
+    for command in [
+        "fcvm podman run --name x alpine:latest ls --color",
+        "fcvm podman run --cpu 2 -it alpine:latest --color",
+        "fcvm exec --name x ls --color",
+        "fcvm exec --name x -it -w /tmp sh -c --color",
+    ] {
+        assert!(
+            unknown_flags(&format!("`{command}`"), false).is_empty(),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        unknown_flags("`fcvm podman run --name x --env A=b --nope alpine`", false),
+        ["fcvm podman run --nope"]
+    );
+    assert_eq!(
+        unknown_flags("`fcvm exec --nope ls`", false),
+        ["fcvm exec --nope"]
+    );
+}
+
+#[test]
+fn an_operator_without_a_space_ends_a_command() {
+    for joined in ["&&", ";"] {
+        let doc = format!("`fcvm snapshot run --name a{joined} fcvm ls --json`");
+        assert!(unknown_flags(&doc, false).is_empty(), "{joined}");
+    }
 }
 
 /// Collect targets from backticked `make <target>` spans only, so prose such as
