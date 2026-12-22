@@ -1360,6 +1360,13 @@ pub struct FleetRendersBenchArgs {
     pub frames_front_token: Option<crate::fleet::renders::wire::FrontToken>,
     #[arg(long)]
     pub frames_tls_file: Option<std::path::PathBuf>,
+    /// The frame socket's admission keys for a module run on its own: a file with a JSON list of
+    /// 32-byte keys in hex. Under the agent the coordinator's keys are used, and this is refused
+    #[arg(long)]
+    pub frames_admit_file: Option<std::path::PathBuf>,
+    /// The coordinator's admission keys as they change: the agent's, never an option
+    #[arg(skip)]
+    pub frames_keys: Option<tokio::sync::watch::Receiver<crate::fleet::renders::frames::FrameKeys>>,
     /// Wait at this stage until the module is ended: the host checks' option
     /// (renders_teardown_check.py, renders_agent_check.py). Under the agent, an order to stop
     /// or the end of the connection ends a module held at a stage of its start (`cgroups` to

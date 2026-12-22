@@ -8,6 +8,7 @@ against a stand-in agent process, its arguments, and renders_bench.sh's agent co
 import base64
 import contextlib
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -102,13 +103,17 @@ def tiny_jpeg(width, height):
 
 
 class StandInFrames:
-    """The frame socket as fleet/PROTOCOL.md "The frame socket" describes it, small: a hello,
-    renders of every tile held to each connection's want, the images, and 8 connections at
-    most (the source being loopback for all of them)."""
+    """The frame socket as fleet/PROTOCOL.md "The frame socket" describes it, small: the
+    admission it needs first, a hello, renders of every tile held to each connection's want with a
+    grant each, the images for those, one socket a viewer, and 8 connections at most (the source
+    being loopback for all of them). `holes` names the checks it does not make."""
 
     def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=(), wrong_hash=False, hold_s=None,
-                 no_images=False, fail_with=None, render_s=0.0):
+                 no_images=False, fail_with=None, render_s=0.0, holes=()):
         import socketserver
+        self.admission, self.holes = check.Admission(), holes
+        # of each grant unused, its socket and image; of each viewer, its socket
+        self.grants, self.viewers = {}, {}
         self.pages = pages
         # with hold_s, an image connection answers every request it is sent (keep-alive) and is
         # reset after hold_s seconds, as the frame socket's write deadline resets a stalled one
@@ -152,14 +157,16 @@ class StandInFrames:
             head += chunk
         line = head.split(b"\r\n")[0].decode()
         path = line.split()[1]
-        if path.startswith("/shot/") and self.hold_s is not None:
+        if path == "/shot" and self.hold_s is not None:
             self.hold_images(sock, head)
             return
-        if path.startswith("/shot/"):
-            side, page, file = path[len("/shot/"):].split("/")
-            sha = file[:-4]
-            if (side, page) in self.missing_first:
-                self.missing_first.discard((side, page))
+        if path == "/shot":
+            tile, sha = self.redeem(head)
+            if sha is None:
+                sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            if tile in self.missing_first:
+                self.missing_first.discard(tile)
                 sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
             body = self.bodies.get(sha)
@@ -190,6 +197,41 @@ class StandInFrames:
             with self.lock:
                 self.open -= 1
 
+    def redeem(self, head):
+        """The tile and sha256 the request's grant opens, or (None, None)."""
+        auth = [l.split(b" ", 2)[2].decode() for l in head.split(b"\r\n") if l.startswith(b"Authorization: Bearer ")]
+        grant = auth[0] if auth else None
+        with self.lock:
+            given = self.grants.get(grant)
+            if given is None:
+                anyway = next(iter(self.bodies)) if "grant" in self.holes else None
+                return None, anyway
+            if "used" not in self.holes:
+                del self.grants[grant]
+        return given[1:]
+
+    def admitted(self, sock):
+        """The viewer a socket's first message names with a good admission, or None."""
+        sock.settimeout(0.3)
+        try:
+            data = sock.recv(4096)
+        except socket.timeout:
+            return None
+        try:
+            n, at = data[1] & 0x7F, 2
+            if n == 126:
+                n, at = struct.unpack(">H", data[2:4])[0], 4
+            mask, payload = data[at:at + 4], data[at + 4:at + 4 + n]
+            signed, mac = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))["admit"].rsplit(".", 1)
+            _, expiry, viewer = signed.split(".", 2)
+        except (ValueError, KeyError, IndexError):
+            return None
+        good = base64.urlsafe_b64encode(hmac.new(self.admission.key, signed.encode(), hashlib.sha256).digest())
+        return viewer if mac == good.decode().rstrip("=") and int(expiry) > time.time() else None
+
+    def close(self, sock):
+        sock.sendall(b"\x88\x02" + struct.pack(">H", 1008))
+
     def hold_images(self, sock, data):
         def reset():
             try:
@@ -207,7 +249,10 @@ class StandInFrames:
                         return
                     data += chunk
                 head, data = data.split(b"\r\n\r\n", 1)
-                sha = head.split(b"\r\n")[0].decode().split()[1].rsplit("/", 1)[1][:-4]
+                _, sha = self.redeem(head)
+                if sha is None:
+                    sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    continue
                 body = self.bodies.get(sha)
                 if body is None:
                     sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
@@ -226,8 +271,30 @@ class StandInFrames:
         sock.sendall(head + data)
 
     def run(self, sock):
+        viewer = self.admitted(sock)
+        if viewer is None and "socket" not in self.holes:
+            self.close(sock)
+            return
+        with self.lock:
+            older, self.viewers[viewer] = self.viewers.get(viewer), sock
+        if older is not None and "older" not in self.holes:
+            self.end_grants(older)
+            with contextlib.suppress(OSError):
+                self.close(older)
+                older.shutdown(socket.SHUT_RDWR)
+        try:
+            self.serve_viewer(sock)
+        finally:
+            self.end_grants(sock)
+
+    def end_grants(self, sock):
+        if "ended" not in self.holes:
+            with self.lock:
+                self.grants = {g: v for g, v in self.grants.items() if v[0] is not sock}
+
+    def serve_viewer(self, sock):
         self.send(sock, {"type": "hello", "v": 1, "pages": self.pages, "sides": ["fcvm", "kitesurf"],
-                         "shot": "/shot/{side}/{page}/{sha256}.jpg"})
+                         "shot": "/shot"})
         per_tile = 0.5
         last = {}
         sock.settimeout(0.01)
@@ -268,9 +335,14 @@ class StandInFrames:
                                          "ms": 300.0, "ok": False, "error": self.fail_with,
                                          "level": 1, "skipped": 0})
                         continue
+                    grant = f"v1.{int(time.time()) + 60}.image.{seq}.{os.urandom(32).hex()}"
+                    with self.lock:
+                        self.grants[grant] = (sock, (side, page), sha)
                     self.send(sock, {"type": "render", "side": side, "page": page, "seq": seq, "at": 1,
-                                     "ms": 300.0, "ok": True, "sha256": sha, "bytes": len(body),
-                                     "level": 1, "skipped": 0})
+                                     "ms": 300.0, "ok": True, "sha256": sha,
+                                     # with hold_s one image unread is said to stall its connection
+                                     "bytes": check.STALLS + 1 if self.hold_s is not None else len(body),
+                                     "level": 1, "skipped": 0, "grant": grant})
 
 
 class FramesCase(unittest.TestCase):
@@ -283,7 +355,7 @@ class FramesCase(unittest.TestCase):
         return frames
 
     def run_case(self, frames, viewport="1280x720"):
-        return check.frames_case(frames.addr, 2, ["fcvm", "kitesurf"], viewport, 20, window_s=1.0)
+        return check.frames_case(frames.addr, frames.admission, 2, ["fcvm", "kitesurf"], viewport, 20, window_s=1.0)
 
     def test_a_frame_socket_as_documented_passes(self):
         # a busy tile's first image already gone is tried again at its next render
@@ -297,7 +369,7 @@ class FramesCase(unittest.TestCase):
         # 4 tiles rendering once in 4 s each, 1 a second: above the 5 s want's cap of 0.8 a
         # second by a fifth only, so that want did not halve the rate (#2760)
         frames = self.stand_in(render_s=4.0)
-        row = check.frames_case(frames.addr, 2, ["fcvm", "kitesurf"], "1280x720", 20, window_s=8.0)
+        row = check.frames_case(frames.addr, frames.admission, 2, ["fcvm", "kitesurf"], "1280x720", 20, window_s=8.0)
         self.assertEqual(row["problems"], [])
         self.assertGreater(row["rate"][0], 0)
 
@@ -315,15 +387,41 @@ class FramesCase(unittest.TestCase):
         row = self.run_case(self.stand_in(per_source=4))
         self.assertIn("refused after 4 connections, not 8", " ".join(row["problems"]))
 
-    def test_an_image_whose_hash_is_not_its_paths_is_caught(self):
+    def test_an_image_whose_hash_is_not_its_renders_is_caught(self):
         row = self.run_case(self.stand_in(wrong_hash=True))
-        self.assertIn("sha256 is not the one its path names", " ".join(row["problems"]))
+        self.assertIn("sha256 is not its render's", " ".join(row["problems"]))
+
+    def test_a_socket_that_gives_anything_without_an_admission_or_a_grant_is_caught(self):
+        for hole, words in (("socket", "a socket with an expired admission was served"),
+                            ("grant", "an image with no grant answered 200"),
+                            ("used", "an image with a used grant answered 200"),
+                            ("older", "a viewer's older socket was left open"),
+                            ("ended", "a closed socket's grant answered 200")):
+            with self.subTest(hole=hole):
+                frames = self.stand_in(holes=(hole,))
+                found = " ".join(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0))
+                self.assertIn(words, found)
+        frames = self.stand_in()
+        self.assertEqual(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0), [])
+
+    def test_an_admission_is_signed_as_the_coordinator_signs_it(self):
+        # src/fleet/coord/admission.rs direct_token
+        admission = check.Admission(bytes([7]) * 32)
+        signed, mac = admission.first("v-1")["admit"].rsplit(".", 1)
+        self.assertRegex(signed, r"^v1\.\d+\.v-1$")
+        self.assertEqual(base64.urlsafe_b64decode(mac + "="), hmac.new(bytes([7]) * 32, signed.encode(), "sha256").digest())
+        self.assertEqual(json.loads(admission.scene())["admit_keys"], ["07" * 32])
+        # its own viewer each time, and no key of the check's in what a viewer sends
+        self.assertNotEqual(admission.first()["admit"].split(".")[2], admission.first()["admit"].split(".")[2])
 
     def test_the_viewer_command_counts_what_it_was_sent(self):
         frames = self.stand_in()
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(check.main(["viewer", frames.addr, "--seconds", "1.5", "--want", "200"]), 0)
+        with tempfile.NamedTemporaryFile("w") as keys, contextlib.redirect_stdout(out):
+            json.dump([frames.admission.key.hex()], keys)
+            keys.flush()
+            self.assertEqual(check.main(["viewer", frames.addr, "--seconds", "1.5", "--want", "200",
+                                         "--admit-file", keys.name]), 0)
         last = json.loads(out.getvalue().splitlines()[-1])
         self.assertTrue(last["done"])
         self.assertGreater(last["renders"], 0)
@@ -345,7 +443,7 @@ class FramesCase(unittest.TestCase):
                 handle.write(json.dumps({"frames_restarts": 0}) + "\n")
             with open(os.path.join(tmp, "report.json"), "w") as handle:
                 json.dump({"at": 1, "sides": {"fcvm": {"renders_per_s": 40.0}, "kitesurf": {"renders_per_s": 30.0}}}, handle)
-            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=4.0, sources=2, per_source_n=6, settle_s=0,
+            row = check.frames_bound_case(frames.addr, frames.admission, cg, tmp, hold_s=4.0, sources=2, per_source_n=6, settle_s=0,
                                           floor=8)
         self.assertEqual(row["problems"], [])
         self.assertTrue(row["ok"])
@@ -391,7 +489,7 @@ class FramesCase(unittest.TestCase):
         front = check.Front(frames.addr)
         with tempfile.TemporaryDirectory() as tmp:
             cg = self.cgroups(tmp)
-            row = check.frames_bound_front_case(front, "127.0.0.1:9", cg, tmp, hold_s=3.0, sources=2,
+            row = check.frames_bound_front_case(front, "127.0.0.1:9", frames.admission, cg, tmp, hold_s=3.0, sources=2,
                                                 per_source_n=6, settle_s=0, drain_s=10.0, floor=12)
         self.assertEqual(row["problems"], [])
         self.assertEqual((row["held"], row["refused"]), (12, 0))
@@ -403,7 +501,7 @@ class FramesCase(unittest.TestCase):
         # the direct arm records the agent's peak too
         with tempfile.TemporaryDirectory() as tmp:
             cg = self.cgroups(tmp)
-            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=2.0, sources=1, per_source_n=4, settle_s=0,
+            row = check.frames_bound_case(frames.addr, frames.admission, cg, tmp, hold_s=2.0, sources=1, per_source_n=4, settle_s=0,
                                           floor=1)
         self.assertEqual(row["agent_memory_peak"], 400000000)
 
@@ -411,16 +509,17 @@ class FramesCase(unittest.TestCase):
         frames = self.stand_in(per_source=1000, hold_s=6.0, no_images=True)
         with tempfile.TemporaryDirectory() as tmp:
             cg = self.cgroups(tmp)
-            row = check.frames_bound_front_case(check.Front(frames.addr), "127.0.0.1:9", cg, tmp, hold_s=1.0,
+            row = check.frames_bound_front_case(check.Front(frames.addr), "127.0.0.1:9", frames.admission, cg, tmp, hold_s=1.0,
                                                 sources=2, per_source_n=6, settle_s=0, drain_s=1.0, floor=12)
         self.assertFalse(row["ok"])
-        self.assertEqual(row["held"], 0)
-        self.assertIn("held 0 connections, under its floor of 12 (12 refused)", " ".join(row["problems"]))
+        # its sockets, two a source
+        self.assertEqual(row["held"], 4)
+        self.assertIn("held 4 connections, under its floor of 12 (8 refused)", " ".join(row["problems"]))
         # the direct arm on a socket that holds nothing open
         frames = self.stand_in(per_source=1000)
         with tempfile.TemporaryDirectory() as tmp:
             cg = self.cgroups(tmp)
-            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=1.0, sources=2, per_source_n=6, settle_s=0,
+            row = check.frames_bound_case(frames.addr, frames.admission, cg, tmp, hold_s=1.0, sources=2, per_source_n=6, settle_s=0,
                                           floor=12)
         self.assertFalse(row["ok"])
         self.assertIn("by less than its floor of 12", " ".join(row["problems"]))
@@ -442,6 +541,9 @@ class FramesCase(unittest.TestCase):
                 text = handle.read()
             return text[text.index(f"pub const {name}"):].split("=", 1)[1].split(";", 1)[0].strip()
         self.assertEqual(int(const("src/fleet/renders/wire.rs", "MAX_OPEN:")), check.FRAMES_MAX_OPEN)
+        self.assertEqual(int(const("src/fleet/renders/frames.rs", "MAX_PER_SOURCE:")), check.SOCKETS_PER_SOURCE)
+        self.assertEqual(int(const("src/fleet/renders/frames.rs", "MAX_CONNECTIONS:")), check.SOCKETS)
+        self.assertEqual(const("src/fleet/renders/wire.rs", "SEND_BUFFER:"), "128 * 1024")
         self.assertEqual(const("src/fleet/agent/sni.rs", "MAX_RENDERS_RELAYED:"),
                          "crate::fleet::renders::wire::MAX_OPEN")
         self.assertEqual(check.FRONT_MAX_RENDERS_RELAYED, check.FRAMES_MAX_OPEN)
@@ -452,36 +554,25 @@ class FramesCase(unittest.TestCase):
         # the default floods can reach them: 40 sources of 64 past each floor
         self.assertGreaterEqual(40 * 64, check.FRONT_FLOOR)
 
-    def test_an_image_gone_between_two_reads_is_asked_for_again_by_its_latest_path(self):
-        # the tile has moved on from a.jpg by the time it is asked for
+    def test_an_image_gone_between_two_reads_is_asked_for_again_with_the_latest_grant(self):
+        # the tile has moved on from a's image by the time it is asked for
         client, server = socket.socketpair()
-        current = ["/shot/fcvm/x/a.jpg"]
-
-        def latest():
-            return current[0]
-
-        asked = []
+        grants, asked = ["a", "b"], []
 
         def serve():
             data = b""
-            for _ in range(2):
+            for answer in (b"404 Not Found\r\nContent-Length: 0\r\n\r\n", b"200 OK\r\nContent-Length: 2\r\n\r\nok"):
                 while b"\r\n\r\n" not in data:
                     data += server.recv(4096)
                 head, data = data.split(b"\r\n\r\n", 1)
-                path = head.split()[1].decode()
-                asked.append(path)
-                if path.endswith("a.jpg"):
-                    current[0] = "/shot/fcvm/x/b.jpg"
-                    server.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                else:
-                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    return
+                asked.append(head.decode())
+                server.sendall(b"HTTP/1.1 " + answer)
 
         t = threading.Thread(target=serve, daemon=True)
         t.start()
-        self.assertEqual(check.get_image(client, "x", latest), 200)
+        self.assertEqual(check.get_image(client, "x", "/shot", lambda: grants.pop(0)), 200)
         t.join(5)
-        self.assertEqual(asked, ["/shot/fcvm/x/a.jpg", "/shot/fcvm/x/b.jpg"])
+        self.assertEqual(asked, [f"GET /shot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {g}" for g in "ab"])
         client.close()
         server.close()
 
@@ -520,12 +611,10 @@ class FramesCase(unittest.TestCase):
 
     def test_the_hello_is_read_as_documented(self):
         hello = {"type": "hello", "v": 1, "pages": self.PAGES, "sides": ["fcvm", "kitesurf"],
-                 "shot": "/shot/{side}/{page}/{sha256}.jpg"}
+                 "shot": "/shot"}
         self.assertEqual(check.frame_hello_problems(hello, 2), [])
         self.assertIn("2 pages in the hello, not 1", " ".join(check.frame_hello_problems(hello, 1)))
         self.assertTrue(check.frame_hello_problems(None, 2))
-        self.assertEqual(check.shot_path(hello, {"side": "fcvm", "page": "example.com", "sha256": "ab"}),
-                         "/shot/fcvm/example.com/ab.jpg")
         self.assertEqual(check.jpeg_size(tiny_jpeg(1280, 720)), (1280, 720))
         self.assertIsNone(check.jpeg_size(b"not a jpeg"))
 
@@ -714,7 +803,7 @@ class FailureDiagnostics(unittest.TestCase):
     def test_the_frames_case_names_a_failed_renders_error(self):
         frames = StandInFrames(FramesCase.PAGES, fail_with="Boom: the page")
         self.addCleanup(frames.stop)
-        row = check.frames_case(frames.addr, 2, ["fcvm", "kitesurf"], "1280x720", 2, window_s=0.5)
+        row = check.frames_case(frames.addr, frames.admission, 2, ["fcvm", "kitesurf"], "1280x720", 2, window_s=0.5)
         self.assertFalse(row["ok"])
         self.assertIn("a failed render on fcvm: 'Boom: the page'", row["problems"])
 

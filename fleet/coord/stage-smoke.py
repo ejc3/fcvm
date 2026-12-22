@@ -1478,7 +1478,7 @@ def content_fetcher(open_tls, host, port):
 def prove_pages(connection, deadline, probe, fetch, listed):
     """A renders host's frame socket (fleet/PROTOCOL.md, "The frame socket"): its hello, and for
     every page it lists on each side the page draws, a render made since the connection whose
-    image (`fetch(path)`) is the one the render names and decodes to a picture of a page's size
+    image (`fetch(path, headers)` with the render's grant) is the one the render names and decodes to a picture of a page's size
     that is not flat. Like the page, it fetches a tile's latest render: before each fetch it reads
     every message already sent. A flat picture, or a 404 (the tile has moved on), is followed by
     the tile's next render. `listed`, the coordinator's pages, must be the host's. Failures name
@@ -1507,13 +1507,13 @@ def prove_pages(connection, deadline, probe, fetch, listed):
     if [p.get("id") if isinstance(p, dict) else None for p in listed] != ids:
         raise AssertionError("the renders host's pages are not the coordinator's")
     shot, at = hello.get("shot"), hello.get("at")
-    if not isinstance(shot, str) or not shot.startswith("/") or any(k not in shot for k in ("{side}", "{page}", "{sha256}")):
+    if not isinstance(shot, str) or not shot.startswith("/"):
         raise AssertionError("the frame socket's hello names no image path")
     if type(at) not in (int, float):
         raise AssertionError("the frame socket's hello carries no time")
     index = {page: i for i, page in enumerate(ids)}
     want = [(side, page) for side in PAGES_SIDES for page in ids]
-    # By tile not yet shown: the sha256 of its latest render made since the connection.
+    # By tile not yet shown: its latest render made since the connection, by sha256 and grant.
     pending, shown, flat, rendered = {}, {}, {}, set()
     kept = not_found = served = 0
 
@@ -1540,7 +1540,10 @@ def prove_pages(connection, deadline, probe, fetch, listed):
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
             probe.seen = {"page": index[key[1]], "side": key[0]}
             raise AssertionError("a render names no image")
-        pending[key] = sha
+        if not isinstance(m.get("grant"), str) or not m["grant"]:
+            probe.seen = {"page": index[key[1]], "side": key[0]}
+            raise AssertionError("a render carries no grant for its image")
+        pending[key] = sha, m["grant"]
 
     probe.step = "a picture of every page on each side"
     while len(shown) < len(want) and time.monotonic() < deadline:
@@ -1558,13 +1561,11 @@ def prove_pages(connection, deadline, probe, fetch, listed):
         if not pending:
             continue
         key = next(iter(pending))
-        sha = pending.pop(key)
+        sha, grant = pending.pop(key)
         # A fetch, hash or decode failure below names this tile; a 404, a flat picture or a pass
         # clears it, so a later failure of something else does not name it.
         probe.seen = {"page": index[key[1]], "side": key[0]}
-        path = (shot.replace("{side}", urllib.parse.quote(key[0], safe=""))
-                .replace("{page}", urllib.parse.quote(key[1], safe="")).replace("{sha256}", sha))
-        status, body = fetch(path)
+        status, body = fetch(shot, {"Authorization": "Bearer " + grant})
         if status == 404:
             not_found += 1
             probe.seen = None
@@ -1613,6 +1614,23 @@ def prove_pages(connection, deadline, probe, fetch, listed):
     raise TimeoutError("a page's tile sent no picture in time")
 
 
+def prove_pages_grants(connection, probe, connect, fetch, admit):
+    """A renders host's images belong to an admitted socket (prove_grants), and its frame socket
+    opens to nobody else. Always checked: no renders host is from before it."""
+    refused_admissions(connect, admit, probe)
+
+    def grant(of):
+        by = time.monotonic() + ADMISSION_CHECK_SECONDS
+        while True:
+            opcode, payload = of.message(by)
+            m = json.loads(payload) if opcode == 1 else None
+            if isinstance(m, dict) and m.get("type") == "render" and isinstance(m.get("grant"), str):
+                return m["grant"]
+
+    prove_grants(connection, probe, connect, fetch, "/shot", admit, grant, True, True)
+    return {"admissionChecks": "passed", "expiryChecked": True}
+
+
 def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
     viewer has borrowed; `rate` makes a Starts probe measure the host's rate."""
@@ -1629,14 +1647,15 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         connection = Socket(socket_url, opener=open_tls)
         try:
             deadline = time.monotonic() + PROBE_SECONDS
-            # The frame socket of Pages mode takes no direct token: the page sends it none.
-            if admit is not None and mode != "pages":
+            if admit is not None:
                 connection.send({"admit": admit})
             elif mode == "minecraft":
                 connection.send({"viewer": viewer})
             if mode == "pages":
                 probe.detail = prove_pages(connection, time.monotonic() + PAGES_PROBE_SECONDS, probe,
                                            content_fetcher(open_tls, host, port), tile.get("pages"))
+                probe.detail.update(prove_pages_grants(connection, probe, lambda: Socket(socket_url, opener=open_tls),
+                                                       content_fetcher(open_tls, host, port), admit))
             elif mode == "starts":
                 probe.detail = (prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe) if rate
                                 else prove_starts(connection, deadline, probe))

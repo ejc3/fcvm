@@ -1205,7 +1205,8 @@ where
     })
     .ok();
     let (renders_tx, renders_rx) = watch::channel(None);
-    let renders_task = agent.renders.clone().map(|cfg| {
+    let renders = agent.renders.clone();
+    let renders_task = renders.clone().map(|cfg| {
         let out = out.clone();
         tokio::spawn(renders::run(cfg, renders_rx, out))
     });
@@ -1320,6 +1321,9 @@ where
         };
         match msg {
             CoordMsg::Scene(s) => {
+                if let Some(r) = &renders {
+                    r.admit_keys(&s.admit_keys);
+                }
                 scene_tx.send_replace(Some(s));
             }
             CoordMsg::Budget(b) => {
