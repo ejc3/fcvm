@@ -2687,3 +2687,175 @@ async fn a_tile_granted_every_pixel_is_posted_its_own_budget() {
     );
     c.close().await;
 }
+
+/// The test's own fcvm dies with the test (SIGKILL on the parent's death, the parent rechecked
+/// after the fork), as tests/common/mod.rs::set_test_pdeathsig does for the VM tests.
+fn arm_test_pdeathsig(cmd: &mut tokio::process::Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: two async-signal-safe calls in the forked child; nothing allocated.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `fcvm fleet agent --stdio` with `args`, and an fcvm that can start nothing.
+fn starts_agent(args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+    cmd.args(["fleet", "agent", "--stdio", "--host", "s1", "--image", "x"])
+        .args(["--base-port", "1", "--sysfs-root", "/nonexistent-sysfs"])
+        .args(["--fcvm", "/bin/false", "--starts-memory-dir", ""])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    arm_test_pdeathsig(&mut cmd);
+    cmd
+}
+
+/// A host that runs only the Starts demo says so in its hello, with nothing of the wall's.
+#[tokio::test]
+async fn a_starts_only_agent_says_so_in_its_hello() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    for only in [true, false] {
+        let mut words = vec!["--starts-image", "starts", "--starts-rate", "1050"];
+        if only {
+            words.push("--starts-only");
+        }
+        let mut child = starts_agent(&words).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = tokio::time::timeout(Duration::from_secs(120), lines.next_line())
+            .await
+            .expect("the agent's hello")
+            .unwrap()
+            .expect("the agent stopped before its hello");
+        let AgentMsg::Hello {
+            starts_only,
+            gpus,
+            capacity,
+            ..
+        } = serde_json::from_str(&line).unwrap()
+        else {
+            panic!("not a hello: {line}");
+        };
+        assert_eq!((starts_only, gpus.len(), capacity), (only, 0, 0));
+        drop(stdin);
+        tokio::time::timeout(Duration::from_secs(120), child.wait())
+            .await
+            .expect("the agent stops with its connection")
+            .unwrap();
+    }
+}
+
+/// It refuses what belongs to the wall before anything starts, and the rate has no default:
+/// each host image writes its own.
+#[tokio::test]
+async fn a_starts_only_agent_refuses_the_walls_and_a_rate_must_be_given() {
+    let only = [
+        "--starts-image",
+        "starts",
+        "--starts-rate",
+        "1050",
+        "--starts-only",
+    ];
+    let refused = |more: &'static [&'static str]| async move {
+        let args: Vec<&str> = only.iter().chain(more).copied().collect();
+        let out = tokio::time::timeout(Duration::from_secs(120), starts_agent(&args).output())
+            .await
+            .expect("the agent refuses its arguments and exits")
+            .unwrap();
+        assert!(!out.status.success(), "{more:?} was accepted");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for (more, said) in [
+        (
+            &["--gpus", "0000:01:00.0=Tesla T4"][..],
+            "1 GPUs bound to vfio-pci",
+        ),
+        (&["--potato-players", "4"][..], "4 potato players"),
+        (&["--minecraft", "2"][..], "2 Minecraft servers"),
+    ] {
+        let err = refused(more).await;
+        assert!(err.contains("--starts-only"), "{err}");
+        assert!(err.contains(said), "{said}: {err}");
+    }
+    let err = refused(&["--renders", "--renders-arg=--corpus=/x"]).await;
+    assert!(err.contains("cannot be used with"), "{err}");
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        agent: fcvm::cli::FleetAgentArgs,
+    }
+    let parse = |words: &str| {
+        let argv = "fleet-agent --stdio --image x --base-port 1"
+            .split(' ')
+            .chain(words.split_whitespace());
+        <Cli as clap::Parser>::try_parse_from(argv).map(|c| c.agent)
+    };
+    assert!(
+        parse("--starts-image starts").is_err(),
+        "no rate is assumed"
+    );
+    assert!(parse("--starts-only").is_err(), "nothing to run");
+    // What the GPU host's image writes for its agent.
+    let build = include_str!("../fleet/ami/host/build.sh");
+    let words = build
+        .split_once("STARTS_AGENT_ARGS=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("the image writes the agent's Starts words")
+        .0;
+    let agent = parse(words).unwrap_or_else(|e| panic!("{words}: {e}"));
+    assert_eq!(agent.starts_rate, Some(300));
+    assert!(!agent.starts_only);
+}
+
+/// The words the renders image's build writes for its Starts role (starts.env, from
+/// fleet/ami/renders/renders.conf) are ones this agent takes, and make a Starts-only host of it.
+#[test]
+fn the_renders_images_starts_words_make_a_starts_only_agent() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        agent: fcvm::cli::FleetAgentArgs,
+    }
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/fleet/ami/renders");
+    let script = "import importlib.util, pathlib, sys\n\
+        spec = importlib.util.spec_from_file_location('c', sys.argv[1] + '/host-check.py')\n\
+        c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)\n\
+        print(c.starts_env(c.read_conf(pathlib.Path(sys.argv[1], 'renders.conf').read_text())))";
+    let out = std::process::Command::new("python3")
+        .args(["-B", "-c", script, recipe])
+        .output()
+        .expect("python3 runs the image's own check");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = String::from_utf8(out.stdout).unwrap();
+    let words = env
+        .split_once("STARTS_AGENT_ARGS=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("starts.env holds the agent's words")
+        .0;
+    // The unit's words with a validation boot's connection, the only other argument there.
+    let argv = ["fleet-agent", "--stdio"]
+        .into_iter()
+        .chain(words.split_whitespace());
+    let agent = <Cli as clap::Parser>::try_parse_from(argv)
+        .unwrap_or_else(|e| panic!("{words}: {e}"))
+        .agent;
+    assert!(agent.starts_only && agent.starts_image.is_some() && agent.starts_rate.is_some());
+    assert!(agent.ipv6_prefix_from_imds && agent.public_ipv4_from_imds);
+    assert!(!agent.renders && agent.gpus.is_none() && agent.aggregate_port.is_none());
+}

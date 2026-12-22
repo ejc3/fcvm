@@ -859,7 +859,7 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
     let mut last_playback: Option<std::time::Instant> = None;
     // The visibility an unverified page reported last, applied when it joins: a background tab
     // whose check passes on its own sends nothing more until it is shown.
-    let mut visible_before_join: Option<bool> = None;
+    let mut before_join: Option<(bool, bool)> = None;
     loop {
         let msg = match pending.take() {
             Some(m) => m,
@@ -915,16 +915,21 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                 }
             }
             // An unverified connection is not a viewer, so it is neither active nor hidden.
-            Ok(ClientMsg::Visibility { visible, minecraft }) => {
+            Ok(ClientMsg::Visibility {
+                visible,
+                minecraft,
+                starts,
+            }) => {
                 wants_minecraft.store(minecraft, Ordering::Relaxed);
                 if !verified.load(Ordering::SeqCst) {
-                    visible_before_join = Some(visible);
+                    before_join = Some((visible, starts));
                 } else {
                     app.handle
                         .send(Event::Visibility {
                             at: 0,
                             viewer: viewer.clone(),
                             visible,
+                            starts,
                         })
                         .await;
                 }
@@ -971,12 +976,14 @@ async fn viewer(socket: WebSocket, app: App, who: Client, page: Page) {
                             returning,
                         })
                         .await;
-                    if visible_before_join == Some(false) {
+                    // A viewer joins visible and on no mode's page.
+                    if let Some((visible, starts)) = before_join.filter(|m| *m != (true, false)) {
                         app.handle
                             .send(Event::Visibility {
                                 at: 0,
                                 viewer: viewer.clone(),
-                                visible: false,
+                                visible,
+                                starts,
                             })
                             .await;
                     }

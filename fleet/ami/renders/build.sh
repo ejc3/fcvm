@@ -9,7 +9,8 @@
 #   build.sh build   on that kernel only: fcvm at $FCVM_COMMIT (make build, make setup-default),
 #                    the bench image, Kitesurf at renders.conf's RENDERS_KITESURF_REV (the
 #                    recorded campaign's commit) and its production bundle, the agent's environment, and one run of the agent check, which
-#                    makes the module's snapshot
+#                    makes the module's snapshot; and the Starts role's guest image, in root's
+#                    podman store, with its agent's environment
 #   build.sh bake    packs the store into /var/lib/fcvm-fleet/store/ (host/store-pack.py), checks
 #                    the host and cleans up for imaging
 #
@@ -161,17 +162,19 @@ X
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
     "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
+    "$HERE/fcvm-fleet-starts-agent.service" \
     "$HERE/fcvm-fleet-renders-nic.service" "$HERE/fcvm-fleet-renders-nic-check.service" \
     "$HERE/fcvm-fleet-renders-nic-check.timer" /etc/systemd/system/
   systemctl daemon-reload
-  # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
-  # agent.env.
+  # The pool at the next boot's start, the store after it, and the agent of the role whose file a
+  # host's boot wrote (agent.env, or starts-agent.env).
   systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service \
     fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service \
     fcvm-fleet-renders-nic-check.timer
   # reenable: the store wants the agent, and a builder from a base image still holds the
   # multi-user.target symlink an older image enabled.
   systemctl reenable fcvm-fleet-renders-agent.service
+  systemctl reenable fcvm-fleet-starts-agent.service
   # irqbalance would move the NIC's interrupts off the harness's CPUs (fcvm-fleet-renders-nic.service):
   # the image runs none, whether or not the base image carries it.
   if systemctl cat irqbalance.service >/dev/null 2>&1; then
@@ -254,6 +257,15 @@ build)
   # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
   # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
   bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
+  step starts-image
+  # The Starts role's guest, in root's store for its agent, as the GPU host's build puts it there.
+  # The demo makes its base snapshots when it starts on a host; none is made here.
+  as_user "cd $SRC && make starts-image STARTS_IMAGE=$STARTS_IMAGE"
+  as_user "podman save --format oci-archive $STARTS_IMAGE -o /mnt/fcvm-btrfs/starts.oci.tar"
+  podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar
+  rm -f /mnt/fcvm-btrfs/starts.oci.tar
+  python3 "$HERE/host-check.py" starts-env > /etc/fcvm-fleet/starts.env
+  cat /etc/fcvm-fleet/starts.env
   step kitesurf
   bg_wait fleet-ami-kitesurf "$L/kitesurf.log"
   step agent-env
@@ -280,10 +292,12 @@ bake)
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
     "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
+    "$HERE/fcvm-fleet-starts-agent.service" \
     "$HERE/fcvm-fleet-renders-nic.service" "$HERE/fcvm-fleet-renders-nic-check.service" \
     "$HERE/fcvm-fleet-renders-nic-check.timer" /etc/systemd/system/
   systemctl daemon-reload
   [ -s /etc/fcvm-fleet/renders.env ] || { echo "no /etc/fcvm-fleet/renders.env: run the build phase"; exit 1; }
+  [ -s /etc/fcvm-fleet/starts.env ] || { echo "no /etc/fcvm-fleet/starts.env: run the build phase"; exit 1; }
   [ -s /etc/fcvm-fleet/renders-build.json ] || { echo "no /etc/fcvm-fleet/renders-build.json: run the build phase"; exit 1; }
   step prune
   # Where the store's parts are fetched at boot; they are copied there when the image is published.
@@ -303,10 +317,11 @@ bake)
   # Kitesurf's tarballs, npm and pnpm caches, Bazel's download cache and Bazelisk are the build's
   # alone; the engines run from src (its node_modules hold their own files) and the bundle from
   # Bazel's output root, which stays whole. Lock files are packed: an exclude's "*" crosses "/",
-  # and Kitesurf tracks lock files that its seal covers.
+  # and Kitesurf tracks lock files that its seal covers. The Starts demo's stores and base
+  # snapshots are made on each host, on its own CPU.
   python3 "$HERE/../host/store-pack.py" /mnt/fcvm-btrfs /var/lib/fcvm-fleet/store "${STORE_PARTS:-16}" \
       --exclude=./vm-disks --exclude=./state --exclude=./cache --exclude='./cargo-target*' \
-      --exclude=./renders --exclude='./snapshots/*/disk-shards' \
+      --exclude=./renders --exclude=./starts --exclude='./snapshots/*/disk-shards' \
       --exclude=./kitesurf/downloads --exclude=./kitesurf/npm-cache --exclude=./kitesurf/pnpm-store \
       --exclude=./kitesurf/cache --exclude=./kitesurf/bazelisk
   ls -la /var/lib/fcvm-fleet/store

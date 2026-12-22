@@ -132,7 +132,8 @@ ssm() { # id, command: print output, return the command's exit status
   local cid st code
   cid=$(A ssm send-command --instance-ids "$1" --document-name AWS-RunShellScript \
         --parameters "$(jq -nc --arg c "$2" --arg t "${GPUBOX_TIMEOUT:-3600}" '{commands:[$c], executionTimeout:[$t]}')" \
-        --timeout-seconds 600 --query Command.CommandId --output text)
+        --timeout-seconds 600 --query Command.CommandId --output text) \
+    || { say "$1 took no command (SSM may not reach it yet: gpubox.sh wait $1)"; return 1; }
   while :; do
     st=$(A ssm get-command-invocation --command-id "$cid" --instance-id "$1" --query Status --output text 2>/dev/null || echo Pending)
     case "$st" in Pending|InProgress|Delayed) sleep 2 ;; *) break ;; esac

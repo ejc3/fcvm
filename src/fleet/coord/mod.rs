@@ -166,6 +166,9 @@ pub struct Outputs {
     pub broadcast_layout: watch::Sender<Option<Layout>>,
     /// The fleet's power state (`awake`, `asleep`, `waking`).
     pub power: watch::Sender<String>,
+    /// The Starts host's power state: `awake` while the state wants one (`StartsDemand`),
+    /// else `asleep`.
+    pub starts_power: watch::Sender<String>,
     /// Spot interruption notices for the host launcher, by host name (the instance id of a
     /// host the coordinator launched).
     pub draining: DrainNotices,
@@ -225,6 +228,15 @@ pub struct Actor {
 pub fn admission_keys(gate: &admission::Gate) -> (Vec<String>, Vec<String>) {
     let key = gate.key.hex();
     (vec![key.clone()], vec![key])
+}
+
+/// The power state the Starts host's launcher follows.
+fn starts_power(state: &State) -> &'static str {
+    if state.fleet.starts_demand.wanted {
+        "awake"
+    } else {
+        "asleep"
+    }
 }
 
 pub fn snapshot_of(state: &State) -> Arc<Snapshot> {
@@ -484,12 +496,19 @@ impl Actor {
             *cur = power.clone();
             changed
         });
-        // The wall's hosts and pages mode's host: each launcher keeps the notices of its own
-        // instances.
+        let starts_power = starts_power(&self.state);
+        self.out.starts_power.send_if_modified(|cur| {
+            let changed = *cur != starts_power;
+            *cur = starts_power.to_string();
+            changed
+        });
+        // The wall's hosts, the Starts-only hosts and pages mode's host: each launcher keeps
+        // the notices of its own instances.
         let f = &self.state.fleet;
         self.out.draining.publish(
             f.hosts
                 .iter()
+                .chain(&f.starts_hosts)
                 .filter(|(_, h)| h.draining)
                 .map(|(name, _)| name.clone())
                 .chain(
@@ -1320,9 +1339,9 @@ pub fn start_with_lambda(
     )
 }
 
-/// [`start_with_lambda`] with any number of host groups (`groups`): the GPU hosts and pages
-/// mode's host, each launched and terminated by its own [`hosts::run`] over the same power
-/// state.
+/// [`start_with_lambda`] with any number of host groups (`groups`): the GPU hosts, pages
+/// mode's host and the Starts host, each launched and terminated by its own [`hosts::run`],
+/// the first two over the fleet's power state and the last over the demand for it.
 pub fn start_with_groups(
     state: State,
     store: Option<store::StoreTx>,
@@ -1331,6 +1350,30 @@ pub fn start_with_groups(
     ec2_aggregate_local: Option<String>,
     groups: Vec<hosts::HostConfig>,
     names: Option<Names>,
+) -> (Handle, tokio::task::JoinHandle<()>) {
+    start_with_clock(
+        state,
+        store,
+        ec2,
+        lambda,
+        ec2_aggregate_local,
+        groups,
+        names,
+        Box::new(now_ms),
+    )
+}
+
+/// [`start_with_groups`] with the clock (Unix ms) the events are stamped by.
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_clock(
+    state: State,
+    store: Option<store::StoreTx>,
+    ec2: Option<Arc<dyn ec2::Ec2Driver>>,
+    lambda: Option<Arc<dyn ec2::Ec2Driver>>,
+    ec2_aggregate_local: Option<String>,
+    groups: Vec<hosts::HostConfig>,
+    names: Option<Names>,
+    clock: Box<dyn Fn() -> u64 + Send>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
     let (cmds, rx) = mpsc::channel(4096);
     let (snap_tx, snap_rx) = watch::channel(Arc::new(Snapshot {
@@ -1342,6 +1385,7 @@ pub fn start_with_groups(
     let (ec2_layout_tx, ec2_layout_rx) = watch::channel(None);
     let (broadcast_layout_tx, broadcast_layout_rx) = watch::channel(None);
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
+    let (starts_power_tx, starts_power_rx) = watch::channel(starts_power(&state).to_string());
     let mut draining_tx = DrainNotices::default();
     let draining_rx: Vec<_> = groups.iter().map(|_| draining_tx.subscribe()).collect();
     let mut hellos_tx = AgentHellos::default();
@@ -1361,6 +1405,7 @@ pub fn start_with_groups(
             ec2_layout: ec2_layout_tx,
             broadcast_layout: broadcast_layout_tx,
             power: power_tx,
+            starts_power: starts_power_tx,
             draining: draining_tx,
             hellos: hellos_tx,
             scene: scene_tx,
@@ -1369,7 +1414,7 @@ pub fn start_with_groups(
             store,
             owned: owned_tx,
         },
-        Box::new(now_ms),
+        clock,
     );
     let actor = Actor {
         ec2_aggregate_local,
@@ -1428,9 +1473,14 @@ pub fn start_with_groups(
         });
     }
     for ((cfg, draining), hellos) in groups.into_iter().zip(draining_rx).zip(hellos_rx) {
+        // The Starts host runs while it is watched, the other classes while the fleet is awake.
+        let power = match cfg.class {
+            hosts::HostClass::Starts => starts_power_rx.clone(),
+            hosts::HostClass::Gpu | hosts::HostClass::Renders => power_rx.clone(),
+        };
         tokio::spawn(hosts::run(
             cfg,
-            power_rx.clone(),
+            power,
             draining,
             hellos,
             hosts_owned.clone(),
@@ -1495,17 +1545,20 @@ pub fn admin_router(handle: Handle) -> axum::Router {
         .with_state(handle)
 }
 
-/// Whether the fleet sleeps with no active viewer: it launches its GPU hosts or pages mode's
-/// host, or it was told to sleep on fixed hosts.
+/// Whether the fleet sleeps with no active viewer: it launches its GPU hosts, pages mode's
+/// host or the Starts host, or it was told to sleep on fixed hosts.
 pub fn power_managed(args: &FleetCoordArgs) -> bool {
-    !args.host_templates.is_empty() || !args.renders_templates.is_empty() || args.sleep_when_idle
+    !args.host_templates.is_empty()
+        || !args.renders_templates.is_empty()
+        || !args.starts_templates.is_empty()
+        || args.sleep_when_idle
 }
 
 /// The most on-demand hosts pages mode's group runs: its one host, when spot is refused.
 pub const RENDERS_ON_DEMAND_MAX: u32 = 1;
 
 /// A host group's driver, launching only the types `rates` prices: the table the meter uses
-/// (`spend::on_demand_rates`, the built-in rates and `--spend-rates`). Every group's driver is
+/// (`spend::fleet_rates`, the built-in rates and `--spend-rates`). Every group's driver is
 /// made here, so no group launches by another table.
 fn priced_driver(
     args: &FleetCoordArgs,
@@ -1515,6 +1568,7 @@ fn priced_driver(
     let (templates, subnets) = match class {
         hosts::HostClass::Gpu => (&args.host_templates, &args.host_subnets),
         hosts::HostClass::Renders => (&args.renders_templates, &args.renders_subnets),
+        hosts::HostClass::Starts => (&args.starts_templates, &args.starts_subnets),
     };
     Ok(
         hosts::AwsHosts::for_class(templates, subnets, args.fleet_name.clone(), class)?
@@ -1522,13 +1576,14 @@ fn priced_driver(
     )
 }
 
-/// The host groups the coordinator launches: the GPU hosts with `--host-template`, and pages
+/// The host groups the coordinator launches: the GPU hosts with `--host-template`, pages
 /// mode's host with `--renders-template` (one host while awake, in the templates' one
-/// region). Each lists and launches only its own class's instances.
+/// region) and the Starts host with `--starts-template` (one spot host while it is watched,
+/// in the templates' one region). Each lists and launches only its own class's instances.
 pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
     let mut groups = Vec::new();
     // Each group launches only types this table prices (hosts::unpriced_launch).
-    let rates = spend::on_demand_rates(&args.spend_rates)?;
+    let rates = spend::fleet_rates(args)?;
     if args.host_templates.is_empty() {
         anyhow::ensure!(
             args.host_subnets.is_empty(),
@@ -1583,6 +1638,39 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             // No boot-to-hello time is measured for pages mode's host.
             agent_deadline: None,
             console_probe: None,
+            hello_failures: Default::default(),
+        });
+    }
+    if args.starts_templates.is_empty() {
+        anyhow::ensure!(
+            args.starts_subnets.is_empty(),
+            "--starts-subnet needs a --starts-template"
+        );
+    } else {
+        let driver = priced_driver(args, hosts::HostClass::Starts, &rates)?;
+        let regions = driver.regions();
+        anyhow::ensure!(
+            regions.len() == 1,
+            "--starts-template names {}: Starts mode has one host, in one region",
+            regions.join(", ")
+        );
+        groups.push(hosts::HostConfig {
+            class: hosts::HostClass::Starts,
+            regions,
+            driver: Arc::new(driver),
+            awake_hosts: 1,
+            spread: hosts::HostSpread::None,
+            // Spot only: the GPU hosts serve the mode when it is refused.
+            on_demand_max: 0,
+            poll: Duration::from_secs(2),
+            liveness: Duration::from_secs(15),
+            // Its viewers have the GPU hosts' board meanwhile.
+            capacity_retry: Duration::from_secs(60),
+            lost_launch_ttl: Duration::from_secs(120),
+            // As the GPU hosts': a silent host must not bill for a whole visit, and any metal
+            // host can boot with no NIC (#2766).
+            agent_deadline: Some(Duration::from_secs(300)),
+            console_probe: Some(Duration::from_secs(30)),
             hello_failures: Default::default(),
         });
     }
@@ -2387,7 +2475,7 @@ mod power_tests {
     }
 
     /// Every host group's driver prices launches by the meter's table: a type given with
-    /// `--spend-rates` may launch, in both groups, and one given nowhere may not.
+    /// `--spend-rates` may launch, in every group, and one given nowhere may not.
     #[test]
     fn a_host_groups_driver_prices_by_the_spend_rates() {
         let base = [
@@ -2399,15 +2487,20 @@ mod power_tests {
             "us-east-2:fcvm-fleet-renders-arm64",
             "--renders-subnet",
             "us-east-2:subnet-0123456789abcdef1",
+            "--starts-template",
+            "us-east-1:fcvm-fleet-starts-arm64",
+            "--starts-subnet",
+            "us-east-1:subnet-0123456789abcdef2",
         ];
         let mut with = base.to_vec();
         with.extend(["--spend-rates", "x9z.metal=3.5"]);
         for class in [
             super::hosts::HostClass::Gpu,
             super::hosts::HostClass::Renders,
+            super::hosts::HostClass::Starts,
         ] {
             let args = coord(&with);
-            let rates = super::spend::on_demand_rates(&args.spend_rates).unwrap();
+            let rates = super::spend::fleet_rates(&args).unwrap();
             let d = super::priced_driver(&args, class, &rates).unwrap();
             assert!(d.prices("x9z.metal"), "{class:?}");
             assert!(
@@ -2415,7 +2508,7 @@ mod power_tests {
                 "{class:?}"
             );
             let args = coord(&base);
-            let rates = super::spend::on_demand_rates(&args.spend_rates).unwrap();
+            let rates = super::spend::fleet_rates(&args).unwrap();
             assert!(!super::priced_driver(&args, class, &rates)
                 .unwrap()
                 .prices("x9z.metal"));
@@ -2428,7 +2521,7 @@ mod power_tests {
             !groups.contains("AwsHosts::"),
             "host_groups makes its drivers with priced_driver"
         );
-        assert_eq!(groups.matches("priced_driver(").count(), 2);
+        assert_eq!(groups.matches("priced_driver(").count(), 3);
     }
 
     /// With pages mode's templates the fleet sleeps (its host must not run with no viewer),
@@ -2475,6 +2568,56 @@ mod power_tests {
             .to_string();
         assert!(e.contains("one region"), "{e}");
         assert!(super::host_groups(&coord(&["--renders-subnet", "us-east-2:subnet-1"])).is_err());
+    }
+
+    /// The Starts host's templates make one more group, in the one region they name: one spot
+    /// host, never on demand, asked for again a minute after a refusal, and given up on when
+    /// silent as a GPU host is. Without them there is no such group, and its types have no
+    /// rate, so nothing a fleet without it is charged changes.
+    #[test]
+    fn the_starts_templates_make_a_spot_only_host_group() {
+        use super::hosts::HostClass;
+        use std::time::Duration;
+        let gpu = [
+            "--host-template",
+            "us-east-1:fcvm-fleet-host-x86_64",
+            "--host-subnet",
+            "us-east-1:subnet-0123456789abcdef0",
+        ];
+        let starts = [
+            "--starts-template",
+            "us-east-1:fcvm-fleet-starts-arm64",
+            "--starts-subnet",
+            "us-east-1:subnet-0123456789abcdef1",
+        ];
+        assert!(super::power_managed(&coord(&starts)));
+        let without = coord(&gpu);
+        assert_eq!(super::host_groups(&without).unwrap().len(), 1);
+        let rates = super::spend::fleet_rates(&without).unwrap();
+        assert!(!rates.contains_key("c9gd.metal-48xl"), "{rates:?}");
+        let mut both = gpu.to_vec();
+        both.extend(starts);
+        let groups = super::host_groups(&coord(&both)).unwrap();
+        let classes: Vec<HostClass> = groups.iter().map(|g| g.class).collect();
+        assert_eq!(classes, [HostClass::Gpu, HostClass::Starts]);
+        let s = &groups[1];
+        assert_eq!(s.regions, ["us-east-1"]);
+        assert_eq!((s.awake_hosts, s.on_demand_max), (1, 0));
+        assert_eq!(s.capacity_retry, Duration::from_secs(60));
+        assert_eq!(s.agent_deadline, Some(Duration::from_secs(300)));
+        assert_eq!(s.console_probe, Some(Duration::from_secs(30)));
+        let two_regions = [
+            "--starts-template",
+            "us-east-1:a,us-west-2:b",
+            "--starts-subnet",
+            "us-east-1:subnet-1,us-west-2:subnet-2",
+        ];
+        let e = super::host_groups(&coord(&two_regions))
+            .err()
+            .expect("two regions refused")
+            .to_string();
+        assert!(e.contains("one region"), "{e}");
+        assert!(super::host_groups(&coord(&["--starts-subnet", "us-east-1:subnet-1"])).is_err());
     }
 
     #[test]
@@ -2547,6 +2690,7 @@ mod store_tests {
             ec2_layout: watch::channel(None).0,
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
             draining: Default::default(),
             hellos: Default::default(),
             scene: watch::channel(None).0,
@@ -2614,6 +2758,7 @@ mod store_tests {
             ec2_layout: watch::channel(None).0,
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
             draining: Default::default(),
             hellos: Default::default(),
             scene: watch::channel(None).0,
@@ -2720,6 +2865,7 @@ mod store_tests {
             ec2_layout: watch::channel(None).0,
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
+            starts_power: watch::channel(String::new()).0,
             draining: Default::default(),
             hellos: Default::default(),
             scene: watch::channel(None).0,

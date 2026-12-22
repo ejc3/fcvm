@@ -14,10 +14,14 @@ import {
   markStartsReconnect,
   pinSpecificReceipt,
   pinTileSelection,
+  rebaseStartsClock,
   setFollowSelectedTile,
   type InspectedVmReceipt,
   type LiveTry,
+  STREAM_FLAG_AUDIO_SYNC,
+  STREAM_FLAG_RAM_DISK,
   type StartsEngineState,
+  type StreamFrame,
   type StartsHudSnapshot,
   type StartsSubMode,
 } from "../../core/index.ts";
@@ -59,52 +63,132 @@ export function startsAuditUrl(coordUrl: string, secUnix: number): string {
   }
 }
 
+/** One host that serves the board, and the stream URLs it answers on, in the order to try them. */
+export interface StartsHostUrls {
+  host: string;
+  urls: readonly string[];
+}
+
+/** One URL to try, and the host it belongs to. */
+interface Entry {
+  host: string;
+  coordUrl: string;
+}
+
+/** The estimate of the host's clock behind one socket. */
+interface Clock {
+  /** Estimated `coordMs - performance.now()` offset from minimum-RTT sync probes. */
+  offsetMs: number | null;
+  bestRttMs: number;
+}
+
+interface Conn {
+  ws: WebSocket;
+  entry: Entry;
+  url: string;
+  clock: Clock;
+  opened: boolean;
+  ended: boolean;
+  openTimer: ReturnType<typeof setTimeout> | null;
+  keyTimer: ReturnType<typeof setTimeout> | null;
+  syncTimer: ReturnType<typeof setInterval> | null;
+  syncId: number;
+  /** Opened on another host than the page's last: it serves once its first keyframe is adopted. */
+  pendingAdopt?: boolean;
+}
+
+/** A try at the hosts the list puts ahead of the one serving, one URL after another. */
+interface Attempt {
+  queue: readonly Entry[];
+  next: number;
+  conn: Conn | null;
+}
+
+/** How long a new socket has, once open, to send its first keyframe before the try is given up. */
+export const STARTS_KEYFRAME_DEADLINE_MS = 5000;
+/** How long after a failed try at a host ahead of the serving one the next try waits. */
+export const STARTS_SWITCH_RETRY_MS = 5000;
+/** How long a new host has to answer the mode and scene the page asked it for. */
+export const STARTS_ADOPT_DEADLINE_MS = 5000;
+
+export interface StartsTimings {
+  keyframeDeadlineMs: number;
+  switchRetryMs: number;
+  adoptDeadlineMs: number;
+}
+
+/**
+ * The page's one Starts stream. It keeps one state for the page's life and one socket serving it.
+ * When the ordered list of hosts puts another host first, it opens that host's socket beside the
+ * serving one and moves over at the new socket's first keyframe, so the board is never cleared
+ * and the session count never falls. A try that fails leaves the serving socket in place; each
+ * host is tried in list order, each of its URLs in the order given, before the next host.
+ */
 export class StartsClient {
   readonly state: StartsEngineState = createStartsState();
-  private readonly candidates: readonly string[];
+  private order: Entry[];
+  private hostsKey: string;
   private admitToken: string | null;
   private tryState: LiveTry = FIRST_LIVE_TRY;
   private readonly openDeadlineMs: number;
+  private readonly timings: StartsTimings;
   url: string;
   auditBaseCoordUrl: string;
 
-  private ws: WebSocket | null = null;
-  private stopped = false;
+  /** The socket the board comes from, once it has opened. */
+  private serving: Conn | null = null;
+  /** The socket being opened to take the place of a lost one (nothing is serving yet). */
+  private connecting: Conn | null = null;
+  /** The try at a host ahead of the serving one, and the wait before the next. */
+  private attempt: Attempt | null = null;
+  private switchRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private switchRounds = 0;
+  private adoptTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = true;
+  /** The seat is lost (another tab holds it): nothing connects, whatever the list names. */
+  private locked = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private openTimer: ReturnType<typeof setTimeout> | null = null;
-  private syncTimer: ReturnType<typeof setInterval> | null = null;
-  private syncId = 1;
+  /** The serving socket's clock estimate. */
+  private clock: Clock = { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY };
+  /** The host the last serving socket was on, to tell a reconnect from a move. */
+  private lastHost: string | null = null;
 
-  /** Estimated `coordMs - performance.now()` offset from minimum-RTT sync probes. */
-  private clockOffsetMs: number | null = null;
-  private bestRttMs = Number.POSITIVE_INFINITY;
   rttMs: number | null = null;
   connected = false;
+  /** How many times the list of hosts changed, and how many tries at a host ahead of the serving one failed. */
+  hostListChanges = 0;
+  switchFailures = 0;
   framesReceived = 0;
   private hasConnectedOnce = false;
 
   private hudListeners = new Set<() => void>();
   private hudCache: StartsHudSnapshot;
 
+  /** `coordUrl` and `directUrl` are two URLs of one host, `directUrl` tried first; `setHosts` replaces them. */
   constructor(
     coordUrl: string | null,
     directUrl: string | null,
     openDeadlineMs = LIVE_OPEN_DEADLINE_MS,
     admitToken: string | null = null,
+    timings: Partial<StartsTimings> = {},
   ) {
     this.admitToken = admitToken;
-    if (coordUrl === null && directUrl === null) {
-      this.candidates = [];
-      this.auditBaseCoordUrl = "";
-      this.url = "";
-    } else {
+    const first: StartsHostUrls[] = [];
+    if (coordUrl !== null || directUrl !== null) {
       const a = directUrl ?? coordUrl!;
       const b = coordUrl && coordUrl !== a ? coordUrl : null;
-      this.candidates = b ? [a, b] : [a];
-      this.auditBaseCoordUrl = a;
-      this.url = startsSocketUrl(a);
+      first.push({ host: "", urls: b ? [a, b] : [a] });
     }
+    this.order = flatten(first);
+    this.hostsKey = JSON.stringify(first);
+    this.auditBaseCoordUrl = this.order[0]?.coordUrl ?? "";
+    this.url = this.order[0] ? startsSocketUrl(this.order[0].coordUrl) : "";
     this.openDeadlineMs = openDeadlineMs;
+    this.timings = {
+      keyframeDeadlineMs: timings.keyframeDeadlineMs ?? STARTS_KEYFRAME_DEADLINE_MS,
+      switchRetryMs: timings.switchRetryMs ?? STARTS_SWITCH_RETRY_MS,
+      adoptDeadlineMs: timings.adoptDeadlineMs ?? STARTS_ADOPT_DEADLINE_MS,
+    };
     this.hudCache = buildHudSnapshot(this.state);
   }
 
@@ -113,26 +197,73 @@ export class StartsClient {
     this.admitToken = token;
   }
 
+  /**
+   * Whether this page may stream. Losing admission closes every socket and holds the page off the
+   * hosts until it is back; a coordinator that lists no hosts (`setHosts([])`) does neither.
+   */
+  setAdmitted(admitted: boolean): void {
+    if (admitted === !this.locked) return;
+    this.locked = !admitted;
+    if (!this.locked) {
+      if (!this.stopped && this.serving === null && this.connecting === null && this.order.length > 0) {
+        this.tryState = FIRST_LIVE_TRY;
+        this.connect();
+      }
+      return;
+    }
+    this.releaseSockets();
+    this.emitHud();
+  }
+
+  /**
+   * The hosts that serve the board, in the order to try them. A list that puts the serving host
+   * first changes nothing. Otherwise the hosts ahead of it are tried beside it, and the stream
+   * moves to the first that sends a keyframe; the serving socket stays until then.
+   */
+  setHosts(hosts: readonly StartsHostUrls[]): void {
+    const key = JSON.stringify(hosts);
+    if (key === this.hostsKey) return;
+    this.hostsKey = key;
+    this.hostListChanges += 1;
+    this.switchRounds = 0;
+    this.order = flatten(hosts);
+    if (this.stopped || this.locked) return;
+    if (this.serving !== null) {
+      this.reconsider();
+      return;
+    }
+    this.cancelAttempt();
+    this.dropConnecting();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.tryState = FIRST_LIVE_TRY;
+    this.connect();
+  }
+
   start(): void {
     this.stopped = false;
-    this.connect();
+    if (this.serving === null && this.connecting === null) this.connect();
   }
 
   stop(): void {
     this.stopped = true;
+    this.releaseSockets();
+  }
+
+  /** Close every socket and timer; the board and the counts stay. */
+  private releaseSockets(): void {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
-    if (this.openTimer !== null) clearTimeout(this.openTimer);
-    if (this.syncTimer !== null) clearInterval(this.syncTimer);
     this.reconnectTimer = null;
-    this.openTimer = null;
-    this.syncTimer = null;
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore
-      }
-      this.ws = null;
+    this.cancelAttempt();
+    this.dropConnecting();
+    if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
+    this.state.holdIdentity = null;
+    if (this.serving) {
+      this.close(this.serving);
+      this.serving = null;
     }
     this.connected = false;
     this.state.connected = false;
@@ -152,8 +283,8 @@ export class StartsClient {
 
   /** Current coordinator monotonic clock in ms using RTT-filtered sync offset. */
   playoutCoordNowMs(): number {
-    if (this.clockOffsetMs !== null) {
-      return performance.now() + this.clockOffsetMs;
+    if (this.clock.offsetMs !== null) {
+      return performance.now() + this.clock.offsetMs;
     }
     return this.state.latestCoordMs + this.state.playoutDelayMs;
   }
@@ -199,89 +330,177 @@ export class StartsClient {
   }
 
   private sendJson(obj: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(obj));
+    this.sendOn(this.serving, obj);
+  }
+
+  private sendOn(conn: Conn | null, obj: Record<string, unknown>): void {
+    if (conn && conn.ws.readyState === WebSocket.OPEN) {
+      conn.ws.send(JSON.stringify(obj));
     }
   }
 
-  private sendSync(): void {
-    this.sendJson({ type: "sync", id: this.syncId++, t_client_ms: performance.now() });
+  private sendSync(conn: Conn): void {
+    this.sendOn(conn, { type: "sync", id: conn.syncId++, t_client_ms: performance.now() });
   }
 
-  private connect(): void {
-    if (this.stopped || this.candidates.length === 0) return;
-    const activeCoord = this.candidates[this.tryState.index] ?? this.candidates[0]!;
-    this.auditBaseCoordUrl = activeCoord;
-    this.url = startsSocketUrl(activeCoord);
-    const ws = new WebSocket(this.url);
+  // ---- sockets ---------------------------------------------------------------
+
+  private newConn(entry: Entry, withDeadline: boolean, onEnd: (conn: Conn) => void): Conn {
+    const url = startsSocketUrl(entry.coordUrl);
+    const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    this.ws = ws;
-    let settled = false;
-
-    const failAndAdvance = () => {
-      if (settled || this.ws !== ws) return;
-      settled = true;
-      if (this.openTimer !== null) {
-        clearTimeout(this.openTimer);
-        this.openTimer = null;
-      }
-      if (this.syncTimer !== null) {
-        clearInterval(this.syncTimer);
-        this.syncTimer = null;
-      }
-      this.connected = false;
-      this.state.connected = false;
-      this.ws = null;
-      this.emitHud();
-      if (this.stopped) return;
-      const step = afterLiveFailure(this.tryState, this.candidates.length);
-      this.tryState = step.next;
-      if (step.now) {
-        this.connect();
-      } else {
-        this.reconnectTimer = setTimeout(() => this.connect(), 1000);
-      }
+    const conn: Conn = {
+      ws,
+      entry,
+      url,
+      clock: { offsetMs: null, bestRttMs: Number.POSITIVE_INFINITY },
+      opened: false,
+      ended: false,
+      openTimer: null,
+      keyTimer: null,
+      syncTimer: null,
+      syncId: 1,
     };
-
-    if (this.candidates.length > 1) {
-      this.openTimer = setTimeout(() => {
-        if (this.ws !== ws || this.connected) return;
+    if (withDeadline) {
+      conn.openTimer = setTimeout(() => {
+        if (conn.opened || conn.ended) return;
         try {
           ws.close();
         } catch {
           // ignore
         }
-        failAndAdvance();
+        onEnd(conn);
       }, this.openDeadlineMs);
     }
+    ws.addEventListener("close", () => onEnd(conn));
+    // The close handler ends a socket that opened; one that never opened may not fire it.
+    ws.addEventListener("error", () => {
+      if (!conn.opened) onEnd(conn);
+    });
+    return conn;
+  }
+
+  /** Stop a socket's timers and close it; its handlers see `ended` and do nothing. */
+  private close(conn: Conn): void {
+    conn.ended = true;
+    if (conn.openTimer !== null) clearTimeout(conn.openTimer);
+    if (conn.keyTimer !== null) clearTimeout(conn.keyTimer);
+    if (conn.syncTimer !== null) clearInterval(conn.syncTimer);
+    conn.openTimer = null;
+    conn.keyTimer = null;
+    conn.syncTimer = null;
+    try {
+      conn.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private dropConnecting(): void {
+    if (this.connecting) {
+      this.close(this.connecting);
+      this.connecting = null;
+    }
+  }
+
+  private cancelAttempt(): void {
+    if (this.attempt?.conn) this.close(this.attempt.conn);
+    this.attempt = null;
+    if (this.switchRetryTimer !== null) clearTimeout(this.switchRetryTimer);
+    this.switchRetryTimer = null;
+  }
+
+  private beginSync(conn: Conn): void {
+    this.sendSync(conn);
+    conn.syncTimer = setInterval(() => this.sendSync(conn), 2000);
+  }
+
+  private onSyncReply(conn: Conn, clock: Clock, msg: Record<string, unknown>): void {
+    const tSend = Number(msg["t_client_ms"]);
+    const tCoord = Number(msg["t_coord_ms"]);
+    const tRecv = performance.now();
+    const rtt = Math.max(0, tRecv - tSend);
+    const offset = tCoord - (tSend + rtt * 0.5);
+    if (conn === this.serving) this.rttMs = rtt;
+    if (clock.offsetMs === null || rtt <= clock.bestRttMs * 1.15) {
+      clock.bestRttMs = Math.min(clock.bestRttMs, rtt);
+      clock.offsetMs = clock.offsetMs === null ? offset : clock.offsetMs * 0.7 + offset * 0.3;
+    }
+  }
+
+  private onText(conn: Conn, data: string): void {
+    try {
+      const msg = JSON.parse(data) as Record<string, unknown>;
+      if (msg["type"] === "sync_reply") this.onSyncReply(conn, conn === this.serving ? this.clock : conn.clock, msg);
+    } catch {
+      // ignore malformed text frame
+    }
+  }
+
+  // ---- the socket that serves, opened when none does ---------------------------
+
+  private connect(): void {
+    if (this.stopped || this.locked || this.order.length === 0 || this.connecting !== null) return;
+    const entry = this.order[this.tryState.index] ?? this.order[0]!;
+    this.auditBaseCoordUrl = entry.coordUrl;
+    this.url = startsSocketUrl(entry.coordUrl);
+    const conn = this.newConn(entry, this.order.length > 1, (c) => this.onServeEnd(c));
+    this.connecting = conn;
+    const ws = conn.ws;
 
     ws.addEventListener("open", () => {
-      if (this.ws !== ws) return;
-      if (this.openTimer !== null) {
-        clearTimeout(this.openTimer);
-        this.openTimer = null;
-      }
+      if (conn.ended || this.connecting !== conn) return;
+      if (conn.openTimer !== null) clearTimeout(conn.openTimer);
+      conn.openTimer = null;
+      conn.opened = true;
+      this.connecting = null;
+      this.serving = conn;
+      this.cancelAttempt();
       this.connected = true;
       this.state.connected = true;
-      if (this.hasConnectedOnce) {
-        markStartsReconnect(this.state);
-      }
+      const moved = this.lastHost !== null && this.lastHost !== entry.host;
+      if (this.hasConnectedOnce) markStartsReconnect(this.state);
       this.hasConnectedOnce = true;
+      if (moved) {
+        // A host change goes the one way every host change goes: `moveTo`, at this socket's
+        // first keyframe, which rebases the clock and gives the new host the viewer's choices.
+        conn.pendingAdopt = true;
+        conn.keyTimer = setTimeout(() => {
+          conn.keyTimer = null;
+          try {
+            conn.ws.close();
+          } catch {
+            // ignore
+          }
+          this.onServeEnd(conn);
+        }, this.timings.keyframeDeadlineMs);
+      } else {
+        this.lastHost = entry.host;
+      }
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
-      this.bestRttMs = Number.POSITIVE_INFINITY;
+      this.clock = moved ? conn.clock : { offsetMs: this.clock.offsetMs, bestRttMs: Number.POSITIVE_INFINITY };
+      conn.clock = this.clock;
       if (this.admitToken !== null) {
         this.sendJson({ admit: this.admitToken });
       }
-      this.sendSync();
-      this.syncTimer = setInterval(() => this.sendSync(), 2000);
+      this.beginSync(conn);
       this.emitHud();
+      this.reconsider(false);
     });
 
     ws.addEventListener("message", (ev) => {
-      if (this.ws !== ws) return;
+      if (conn.ended) return;
       if (ev.data instanceof ArrayBuffer) {
         const frame = decodeStreamFrame(new Uint8Array(ev.data));
         if (!frame) return;
+        if (conn.pendingAdopt) {
+          // Nothing of the new host reaches the page before its first keyframe.
+          if (frame.kind === "keyframe") {
+            conn.pendingAdopt = false;
+            this.moveTo(conn, frame);
+          }
+          return;
+        }
         this.framesReceived += 1;
         ingestStreamFrame(this.state, frame);
         if (frame.kind === "summary" || frame.kind === "keyframe" || frame.kind === "gap") {
@@ -289,35 +508,201 @@ export class StartsClient {
         }
         return;
       }
-      if (typeof ev.data === "string") {
-        try {
-          const msg = JSON.parse(ev.data) as Record<string, unknown>;
-          if (msg["type"] === "sync_reply") {
-            const tSend = Number(msg["t_client_ms"]);
-            const tCoord = Number(msg["t_coord_ms"]);
-            const tRecv = performance.now();
-            const rtt = Math.max(0, tRecv - tSend);
-            const offset = tCoord - (tSend + rtt * 0.5);
-            this.rttMs = rtt;
-            if (this.clockOffsetMs === null || rtt <= this.bestRttMs * 1.15) {
-              this.bestRttMs = Math.min(this.bestRttMs, rtt);
-              this.clockOffsetMs =
-                this.clockOffsetMs === null ? offset : this.clockOffsetMs * 0.7 + offset * 0.3;
-            }
-          }
-        } catch {
-          // ignore malformed text frame
-        }
-      }
-    });
-
-    ws.addEventListener("close", () => {
-      failAndAdvance();
-    });
-
-    ws.addEventListener("error", () => {
-      // close handler triggers fallback/reconnect; invoke failAndAdvance in case close does not fire
-      if (!this.connected) failAndAdvance();
+      if (typeof ev.data === "string") this.onText(conn, ev.data);
     });
   }
+
+  private onServeEnd(conn: Conn): void {
+    if (conn.ended) return;
+    const wasServing = this.serving === conn;
+    let advance = true;
+    let wait = false;
+    if (!wasServing && this.connecting !== conn) return;
+    this.close(conn);
+    if (wasServing) {
+      this.serving = null;
+      this.cancelAttempt();
+      // The list is tried again from the top; only a socket that never delivered a board moves on.
+      const at = this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl);
+      advance = conn.pendingAdopt === true;
+      this.tryState = advance && at >= 0 ? { index: at, failedInRow: 0 } : FIRST_LIVE_TRY;
+      if (!advance && this.order[0]?.coordUrl === conn.entry.coordUrl) wait = true;
+    } else {
+      this.connecting = null;
+    }
+    this.connected = false;
+    this.state.connected = false;
+    this.emitHud();
+    if (this.stopped || this.locked) return;
+    if (this.order.length === 0) return;
+    let now = !wait;
+    if (advance) {
+      const step = afterLiveFailure(this.tryState, this.order.length);
+      this.tryState = step.next;
+      now = step.now;
+    }
+    if (now) {
+      this.connect();
+    } else {
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, 1000);
+    }
+  }
+
+  // ---- moving to a host ahead of the serving one -------------------------------
+
+  /** Whether the list puts a host ahead of the serving one; if so, try those hosts, once. */
+  private reconsider(now = true): void {
+    if (this.stopped || this.serving === null) return;
+    const hosts = [...new Set(this.order.map((e) => e.host))];
+    const at = hosts.indexOf(this.serving.entry.host);
+    const ahead = at < 0 ? hosts : hosts.slice(0, at);
+    const queue = this.order.filter((e) => ahead.includes(e.host));
+    const key = JSON.stringify(queue);
+    if (queue.length === 0) {
+      this.cancelAttempt();
+      return;
+    }
+    if (this.attempt !== null && JSON.stringify(this.attempt.queue) === key) return;
+    this.cancelAttempt();
+    if (!now) {
+      this.armSwitchRetry();
+      return;
+    }
+    this.attempt = { queue, next: 0, conn: null };
+    this.tryNext();
+  }
+
+  /** Try the hosts ahead again after a wait that doubles with each round that failed, up to 16 times the base. */
+  private armSwitchRetry(): void {
+    if (this.switchRetryTimer !== null) return;
+    const delay = this.timings.switchRetryMs * 2 ** Math.min(this.switchRounds, 4);
+    this.switchRounds += 1;
+    this.switchRetryTimer = setTimeout(() => {
+      this.switchRetryTimer = null;
+      this.reconsider();
+    }, delay);
+  }
+
+  private tryNext(): void {
+    const a = this.attempt;
+    if (a === null || this.stopped) return;
+    const entry = a.queue[a.next++];
+    if (entry === undefined) {
+      // Every URL of every host ahead failed; the serving socket stays, and the list is tried again later.
+      this.attempt = null;
+      this.armSwitchRetry();
+      return;
+    }
+    const conn = this.newConn(entry, true, (c) => this.onTryEnd(c));
+    a.conn = conn;
+    const ws = conn.ws;
+    ws.addEventListener("open", () => {
+      if (conn.ended || this.attempt?.conn !== conn) return;
+      if (conn.openTimer !== null) clearTimeout(conn.openTimer);
+      conn.openTimer = null;
+      conn.opened = true;
+      conn.keyTimer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        this.onTryEnd(conn);
+      }, this.timings.keyframeDeadlineMs);
+      if (this.admitToken !== null) this.sendOn(conn, { admit: this.admitToken });
+      this.beginSync(conn);
+    });
+    ws.addEventListener("message", (ev) => {
+      if (conn.ended) return;
+      if (typeof ev.data === "string") {
+        this.onText(conn, ev.data);
+        return;
+      }
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      if (this.serving === conn) {
+        const frame = decodeStreamFrame(new Uint8Array(ev.data));
+        if (!frame) return;
+        this.framesReceived += 1;
+        ingestStreamFrame(this.state, frame);
+        if (frame.kind === "summary" || frame.kind === "keyframe" || frame.kind === "gap") this.emitHud();
+        return;
+      }
+      if (this.attempt?.conn !== conn) return;
+      const frame = decodeStreamFrame(new Uint8Array(ev.data));
+      if (frame && frame.kind === "keyframe") this.moveTo(conn, frame);
+    });
+  }
+
+  private onTryEnd(conn: Conn): void {
+    if (conn.ended) return;
+    if (this.serving === conn) {
+      this.onServeEnd(conn);
+      return;
+    }
+    this.close(conn);
+    if (this.attempt?.conn !== conn) return;
+    this.switchFailures += 1;
+    this.attempt.conn = null;
+    this.emitHud();
+    this.tryNext();
+  }
+
+  /** The new socket's first keyframe is in: it serves from here, and the old one is let go. */
+  private moveTo(conn: Conn, first: Extract<StreamFrame, { kind: "keyframe" }>): void {
+    const old = this.serving;
+    const prev = {
+      mode: this.state.mode,
+      sceneId: this.state.sceneId,
+      ram: this.state.ramDiskMode,
+      audio: this.state.audioSyncActive,
+      shown: this.state.appliedBoardMode !== null,
+    };
+    this.attempt = null;
+    this.switchRounds = 0;
+    if (conn.keyTimer !== null) clearTimeout(conn.keyTimer);
+    conn.keyTimer = null;
+    if (this.switchRetryTimer !== null) clearTimeout(this.switchRetryTimer);
+    this.switchRetryTimer = null;
+    if (old && old !== conn) this.close(old);
+    this.serving = conn;
+    this.connecting = null;
+    this.url = conn.url;
+    this.auditBaseCoordUrl = conn.entry.coordUrl;
+    this.lastHost = conn.entry.host;
+    this.clock = conn.clock;
+    this.connected = true;
+    this.state.connected = true;
+    markStartsReconnect(this.state);
+    rebaseStartsClock(this.state);
+    this.tryState = { index: this.order.findIndex((e) => e.coordUrl === conn.entry.coordUrl), failedInRow: 0 };
+    if (this.tryState.index < 0) this.tryState = FIRST_LIVE_TRY;
+    // What the viewer chose is the page's, not the host's: tell the new host where they differ.
+    if (prev.shown) {
+      if (first.mode !== prev.mode) this.sendJson({ type: "mode", mode: prev.mode });
+      if (first.sceneId !== prev.sceneId) this.sendJson({ type: "scene", scene_id: prev.sceneId });
+      if (((first.flags & STREAM_FLAG_RAM_DISK) !== 0) !== prev.ram) this.sendJson({ type: "ram_disk", enabled: prev.ram });
+      if (((first.flags & STREAM_FLAG_AUDIO_SYNC) !== 0) !== prev.audio) this.sendJson({ type: "audio_sync", enabled: prev.audio });
+      if (first.mode !== prev.mode || first.sceneId !== prev.sceneId) {
+        this.state.holdIdentity = { mode: prev.mode, sceneId: prev.sceneId };
+        if (this.adoptTimer !== null) clearTimeout(this.adoptTimer);
+        this.adoptTimer = setTimeout(() => {
+          this.adoptTimer = null;
+          this.state.holdIdentity = null;
+        }, this.timings.adoptDeadlineMs);
+      }
+    }
+    this.framesReceived += 1;
+    ingestStreamFrame(this.state, first);
+    this.emitHud();
+    this.reconsider(false);
+  }
+}
+
+function flatten(hosts: readonly StartsHostUrls[]): Entry[] {
+  const out: Entry[] = [];
+  for (const h of hosts) for (const coordUrl of h.urls) out.push({ host: h.host, coordUrl });
+  return out;
 }

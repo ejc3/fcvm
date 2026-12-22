@@ -576,6 +576,33 @@ earlier build and is not quoted. `test_report_one_campaign.py` holds the page to
 | Memory | four phases, every fit within the harness's own cross-basis gate, including the HTML extraction phase at 4 vCPUs that the 2026-10-26 runs at 2 and 8 vCPUs could not publish. |
 | Preflight retry | r2-c2's first attempt was refused by the 1-minute load gate before any golden; its retry is the imported record. |
 
+## Pages boot line, `numa=off` against none: renders-20261222-bootline-ab (#2885)
+
+Four cells on one m8gd.metal-24xl, a1 b1 a2 b2 (A: `kvm-arm.mode=nested numa=off arm64.nv2`, B:
+`kvm-arm.mode=nested arm64.nv2`), host kernel 7.3.8-fcvm-43c13c1cb444, fcvm 104a569ca, Kitesurf f964846eb.
+Only GRUB's line changed between boots. Each cell ran `held` (15 and 38 in flight, 360 s, scored after 60 s)
+and `one-fcvm` (180 s, scored after 30 s), each after a quiet minute (99% idle or more), with 34,000 2 MiB
+pages reserved on the fresh boot. Rows and samples are in the records repository, listed in
+`results/records-renders-20261222-bootline-ab.json`; `comparison.txt` has every figure per cell.
+
+Rule, fixed before the run: a figure moved if |mean(B) - mean(A)| exceeds the larger of |a1 - a2| and
+|b1 - b2|.
+
+What holds:
+- The host has one NUMA node on the stock kernel and on each cell's boot, with and without `numa=off`
+  (`numa-nodes.txt`). The line cannot change the topology on this type.
+- Every fcvm figure is inside the repeat spread: held 23.94 against 23.91 renders/s (spreads 0.16 and 0.07),
+  page mean 625.8 against 627.0 ms (3.8 and 2.1), CPU 1400.1 against 1402.3 ms per render (9.3 and 4.2);
+  one-fcvm median 276.1 against 287.5 ms (0.2 and 14.4).
+- One Kitesurf figure crosses the rule: held page mean 1176.2 against 1182.7 ms, a difference of 6.45 ms
+  (0.5%) against a larger spread of 6.10 ms. Kitesurf's side runs no fcvm code.
+- 17 figures were compared, with two repeats a line, so the spread is itself a two-point estimate.
+
+What it does not show:
+- Anything about a two-node host. The change is meant for that case, and this type cannot test it.
+- The 17-regime campaign on the new line. `renders.conf` and the recorded campaign are not changed by this run.
+- A longer-run effect: each cell is 6 min held and 3 min one-in-flight.
+
 ## Binding requirements for any future run
 
 Unchanged from the previous ledger, plus:

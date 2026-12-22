@@ -506,13 +506,14 @@ pub struct View {
     /// while no host runs the mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renders: Option<crate::renders::RendersView>,
-    /// Starts mode (`?mode=starts`): the split-flap microVM demo's stream URLs on the fleet
-    /// host. Absent until a host publishes Starts.
+    /// Starts mode (`?mode=starts`): the split-flap microVM demo's stream URLs on the hosts
+    /// that serve it. Absent until a host publishes Starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starts: Option<StartsView>,
 }
 
-/// Starts mode's published stream endpoints (`wss://.../starts/v1`).
+/// Starts mode's published stream endpoints (`wss://.../starts/v1`). `host`, `url` and `v4_url`
+/// name the first of `hosts`.
 #[derive(Debug, Clone, Serialize)]
 pub struct StartsView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,6 +522,28 @@ pub struct StartsView {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v4_url: Option<String>,
+    /// Every host that serves the board, in the order a page tries them.
+    pub hosts: Vec<StartsHostView>,
+}
+
+/// One host that serves the Starts board: at least one of its URLs is there.
+#[derive(Debug, Clone, Serialize)]
+pub struct StartsHostView {
+    pub host: String,
+    pub kind: StartsHostKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v4_url: Option<String>,
+}
+
+/// What a host that serves the Starts board is: one that runs only that demo, or one of the
+/// wall's GPU hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartsHostKind {
+    Starts,
+    Gpu,
 }
 
 impl PhonesView {
@@ -933,21 +956,43 @@ pub fn view(state: &State) -> View {
     }
 }
 
+/// The hosts that serve the Starts board, in the order a page tries them: the hosts that run
+/// only the demo, then the wall's GPU hosts. A Starts-only host with one of its two names
+/// missing goes last, so a fault in one family leaves every viewer on a GPU host.
 fn starts_view(state: &State) -> Option<StartsView> {
-    for h in state.fleet.hosts.values() {
-        if h.draining {
-            continue;
-        }
+    let f = &state.fleet;
+    let listed = |h: &Host, kind| {
         let (url, v4_url) = host_starts_urls(state, h);
-        if url.is_some() || v4_url.is_some() {
-            return Some(StartsView {
-                host: Some(h.name.clone()),
-                url,
-                v4_url,
-            });
-        }
-    }
-    None
+        let serves = !h.draining && (url.is_some() || v4_url.is_some());
+        serves.then(|| StartsHostView {
+            host: h.name.clone(),
+            kind,
+            url,
+            v4_url,
+        })
+    };
+    // Without published names a host has only the URL it reported.
+    let whole = |h: &StartsHostView| {
+        !state.config.names_published || (h.url.is_some() && h.v4_url.is_some())
+    };
+    let (mut hosts, one_family): (Vec<_>, Vec<_>) = f
+        .starts_hosts
+        .values()
+        .filter_map(|h| listed(h, StartsHostKind::Starts))
+        .partition(whole);
+    hosts.extend(
+        f.hosts
+            .values()
+            .filter_map(|h| listed(h, StartsHostKind::Gpu)),
+    );
+    hosts.extend(one_family);
+    let first = hosts.first()?;
+    Some(StartsView {
+        host: Some(first.host.clone()),
+        url: first.url.clone(),
+        v4_url: first.v4_url.clone(),
+        hosts,
+    })
 }
 
 /// Each phone's place in the phones' image, by phone number, and the image's aspect.

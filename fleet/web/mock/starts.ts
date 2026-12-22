@@ -76,7 +76,7 @@ export class MockStarts {
   private ramDiskMode = true;
   private audioSyncActive = false;
 
-  private seq = 1;
+  private seq: number;
   private vmSeq = 1;
   private sweepTile = 0;
   private sceneStep = 0;
@@ -100,10 +100,29 @@ export class MockStarts {
   private nextPid = 12000;
 
   private readonly startMono = performance.now();
-  private readonly epochBaseMs = Date.now();
+  private readonly epochBaseMs: number;
   private readonly targetRate: number;
 
-  constructor(targetRate = 1000) {
+  /** `clockSkewMs` and `firstSeq` give a host a clock and sequence numbers of its own, as two hosts have. */
+  private readonly ignoreChoices: boolean;
+
+  /**
+   * `mode` and `sceneId` start a host somewhere other than Ping; `ignoreChoices` makes it deaf to a
+   * page's mode, scene, RAM disk and audio sync messages, as a host that has not answered yet.
+   */
+  constructor(
+    targetRate = 1000,
+    {
+      clockSkewMs = 0,
+      firstSeq = 1,
+      mode = "ping",
+      sceneId = 0,
+      ignoreChoices = false,
+    }: { clockSkewMs?: number; firstSeq?: number; mode?: StartsSubMode; sceneId?: number; ignoreChoices?: boolean } = {},
+  ) {
+    this.ignoreChoices = ignoreChoices;
+    this.epochBaseMs = Date.now() + clockSkewMs;
+    this.seq = firstSeq;
     this.targetRate = Math.max(20, Math.min(2000, targetRate));
     // Initialize board to dark charcoal Solari background
     for (let i = 0; i < BOARD_TILES; i++) {
@@ -132,6 +151,11 @@ export class MockStarts {
         phase: 2,
         nextStepAtMs: nowMs + 450 + ((i * 67) % 900),
       });
+    }
+    if (mode === "show") {
+      this.mode = "show";
+      this.sceneId = sceneId;
+      this.pendingDeltas = diffBoardFrames(this.board, renderSceneFrame(sceneId, 0));
     }
   }
 
@@ -250,6 +274,7 @@ export class MockStarts {
       if (ws.readyState === ws.OPEN) ws.send(reply);
       return;
     }
+    if (this.ignoreChoices && (type === "mode" || type === "scene" || type === "ram_disk" || type === "audio_sync")) return;
     if (type === "mode") {
       const m = msg["mode"];
       if (m === "ping" || m === "remember" || m === "show") {

@@ -261,6 +261,8 @@ case "$args" in
   *" ec2 reboot-instances "*) touch "$FAKE_LOG.rebooted" ;;
   *" ec2 describe-instance-status "*) [ -z "${FAKE_STATUS_SLOW:-}" ] || sleep "$FAKE_STATUS_SLOW"; echo "${FAKE_SYSTEM_STATUS:-ok}" ;;
   *" ssm send-command "*) [ -n "${FAKE_SSM:-}" ] || { echo "fake aws: unexpected $*" >&2; exit 1; }; if [ -e "$FAKE_LOG.rebooted" ]; then echo cmd-after; else echo cmd-before; fi ;;
+  # An empty command id is refused, as the CLI's parameter validation does.
+  *" ssm get-command-invocation "*"--command-id  --"*) echo "Parameter validation failed: Invalid length for parameter CommandId" >&2; exit 252 ;;
   *" ssm get-command-invocation "*"--query Status "*)
     [ -z "${FAKE_SSM_SLOW:-}" ] || sleep "$FAKE_SSM_SLOW"
     case "$args" in *cmd-after*) [ -z "${FAKE_SSM_STUCK:-}" ] || { echo Pending; exit 0; } ;; esac; echo Success ;;
@@ -291,6 +293,8 @@ case "$args" in
     [ "$(cat "$FAKE_S3/$key.etag" 2>/dev/null)" = "$want" ] || { echo "An error occurred (PreconditionFailed)" >&2; exit 254; }
     rm -f "$FAKE_S3/$key" "$FAKE_S3/$key.etag" ;;
   *" s3 cp "*"- s3://"*) [ -z "${FAKE_LEDGER_WRITE_FAIL:-}" ] || exit 1; key=$(sed -n 's|.*- s3://[^/]*/\([^ ]*\).*|\1|p' <<<"$args"); mkdir -p "$FAKE_S3/$(dirname "$key")"; cat > "$FAKE_S3/$key" ;;
+  *" s3 cp --only-show-errors "*|*" s3 rm --only-show-errors "*) : ;;
+  *" s3 presign "*) echo https://assets.example/object ;;
   *) echo "fake aws: unexpected $*" >&2; exit 1 ;;
 esac
 """
@@ -682,6 +686,18 @@ esac""",
         r, _, ends = self.gpubox("down", "i-fakebox", FAKE_BOX_REGION="us-east-2", GPUBOX_REGION=None)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(ends, [])
+
+    def test_a_box_that_takes_no_command_yet_fails_the_call(self):
+        # 2026-12-21: `copy` to a box that SSM did not reach yet never returned. send-command was
+        # refused, and the status of a command with no id was read as Pending every 2 s for good.
+        for args in (["copy", "/dev/null", "i-fakebox:/tmp/x"], ["run", "i-fakebox", "true"]):
+            with self.subTest(args=args):
+                r, _, _ = self.gpubox(*args)
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                self.assertIn("i-fakebox took no command", r.stderr)
+                self.assertEqual([c for c in r.calls if " get-command-invocation " in c], [])
+                removed = [c for c in r.calls if " s3 rm " in c]
+                self.assertEqual(len(removed), 1 if args[0] == "copy" else 0, "the asset bucket keeps the upload")
 
     def test_list_shows_both_regions(self):
         for home in ("us-west-2", "us-east-1"):

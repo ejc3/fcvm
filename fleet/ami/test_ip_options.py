@@ -25,7 +25,7 @@ class GuardContractTests(unittest.TestCase):
     def test_public_units_require_successful_guard_before_start(self):
         for relative in ("host/fcvm-fleet-agent.service", "host/fcvm-fleet-store.service",
                          "tile/fcvm-fleet-renderer.service", "tile/fcvm-fleet-nginx.service",
-                         "renders/fcvm-fleet-renders-agent.service"):
+                         "renders/fcvm-fleet-renders-agent.service", "renders/fcvm-fleet-starts-agent.service"):
             with self.subTest(unit=relative):
                 unit = (AMI / relative).read_text().split("[Unit]\n", 1)[1].split("[Service]", 1)[0]
                 for key in ("Requires", "After"):
@@ -195,7 +195,7 @@ else: sys.exit(91)
         command = json.loads(calls[proof][calls[proof].index("--parameters") + 1])["commands"][0]
         for kind, names in (("host", ("fcvm-fleet-agent.service", "fcvm-fleet-store.service")),
                             ("tile", ("fcvm-fleet-renderer.service", "fcvm-fleet-nginx.service")),
-                            ("renders", ("fcvm-fleet-renders-agent.service",))):
+                            ("renders", ("fcvm-fleet-renders-agent.service", "fcvm-fleet-starts-agent.service"))):
             for name in names:
                 self.assertIn(name + "=" + hashlib.sha256((AMI / kind / name).read_bytes()).hexdigest(), command)
         tags = calls[create][calls[create].index("--tag-specifications") + 1:]
@@ -396,7 +396,7 @@ else: sys.exit(91)
             consumers = {name: AMI / kind / name for kind, names in (
                 ("host", ("fcvm-fleet-agent.service", "fcvm-fleet-store.service")),
                 ("tile", ("fcvm-fleet-renderer.service", "fcvm-fleet-nginx.service")),
-                ("renders", ("fcvm-fleet-renders-agent.service",))) for name in names}
+                ("renders", ("fcvm-fleet-renders-agent.service", "fcvm-fleet-starts-agent.service"))) for name in names}
             files = {"/etc/systemd/system/" + GUARD: unit}
             for name, source in consumers.items():
                 fragment = Path(temporary) / name
@@ -415,7 +415,9 @@ else: sys.exit(91)
                     dropins[name] = canonical
             loaded = ({"fcvm-fleet-agent.service", "fcvm-fleet-store.service"} if family == "host" else
                       {"fcvm-fleet-renderer.service", "fcvm-fleet-nginx.service"} if family == "tile" else
-                      {"fcvm-fleet-renders-agent.service", "fcvm-fleet-store.service"} if family == "renders" else
+                      {"fcvm-fleet-renders-agent.service", "fcvm-fleet-starts-agent.service", "fcvm-fleet-store.service"}
+                      if family == "renders" else
+                      {"fcvm-fleet-renders-agent.service", "fcvm-fleet-store.service"} if family == "renders-without-starts" else
                       {"fcvm-fleet-agent.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service"}
                       if family == "host+renders" else
                       {"fcvm-fleet-renders-agent.service"} if family == "renders-partial" else
@@ -489,8 +491,8 @@ else: sys.exit(91)
             with self.subTest(family=family):
                 self.assertTrue(self.remote_proof(family=family))
         # The renders image shares the store unit with the GPU host: a renders agent without the
-        # store, or both agents at once, is no image of either.
-        for family in ("partial", "renders-partial", "host+renders"):
+        # store or the Starts role's agent, or both images' agents at once, is no image of either.
+        for family in ("partial", "renders-partial", "renders-without-starts", "host+renders"):
             with self.subTest(family=family), self.assertRaises(SystemExit):
                 self.remote_proof(family=family)
 
@@ -518,7 +520,7 @@ else: sys.exit(91)
     def test_remote_verifier_rejects_consumer_commands_or_untrusted_configuration(self):
         for family, names in (("host", ("fcvm-fleet-agent.service", "fcvm-fleet-store.service")),
                               ("tile", ("fcvm-fleet-renderer.service", "fcvm-fleet-nginx.service")),
-                              ("renders", ("fcvm-fleet-renders-agent.service", "fcvm-fleet-store.service"))):
+                              ("renders", ("fcvm-fleet-renders-agent.service", "fcvm-fleet-starts-agent.service", "fcvm-fleet-store.service"))):
             for name in names:
                 for change in ("command-dropin", "unknown-dropin", "fragment", "pending-reload"):
                     with self.subTest(unit=name, change=change), self.assertRaises(SystemExit):
@@ -527,7 +529,7 @@ else: sys.exit(91)
     def test_remote_verifier_accepts_only_the_exact_known_guard_dependency_dropin(self):
         for family, names in (("host", ("fcvm-fleet-agent.service", "fcvm-fleet-store.service")),
                               ("tile", ("fcvm-fleet-renderer.service", "fcvm-fleet-nginx.service")),
-                              ("renders", ("fcvm-fleet-renders-agent.service", "fcvm-fleet-store.service"))):
+                              ("renders", ("fcvm-fleet-renders-agent.service", "fcvm-fleet-starts-agent.service", "fcvm-fleet-store.service"))):
             for name in names:
                 with self.subTest(unit=name):
                     self.assertTrue(self.remote_proof(family=family, consumer_change=(name, "guard-only")))

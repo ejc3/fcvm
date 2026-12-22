@@ -178,7 +178,12 @@ pub fn zone_of(state: &State, apex: &str) -> Zone {
         .hosts
         .values()
         .filter_map(|h| h.aggregate_published.as_ref())
-        .chain(f.hosts.values().filter_map(|h| h.starts_published.as_ref()))
+        .chain(
+            f.hosts
+                .values()
+                .chain(f.starts_hosts.values())
+                .filter_map(|h| h.starts_published.as_ref()),
+        )
         .chain(f.ec2_aggregate_published.as_ref())
         .chain(
             f.renders
@@ -1083,62 +1088,81 @@ impl Authority {
 mod tests {
     use super::*;
 
-    /// Pages mode's host's frame socket is a fact of the DNS task, `renders-<host>`, with
-    /// the addresses its hello gave; once its names are published the subzone answers them,
-    /// AAAA for the label and A for its `-v4` name.
+    /// Pages mode's host's frame socket (`renders-<host>`, the addresses its hello gave) and a
+    /// Starts-only host's board (`starts-<host>`, the addresses its agent reported) are facts
+    /// of the DNS task; once their names are published the subzone answers them, AAAA for the
+    /// label and A for its `-v4` name.
     #[test]
-    fn the_zone_answers_the_renders_hosts_names() {
-        let hello: fleet_core::Event = serde_json::from_value(serde_json::json!({
-            "type": "agent", "at": 1000, "host": "i-0123456789abcdef0",
-            "msg": {"type": "hello", "host": "i-0123456789abcdef0", "arch": "aarch64",
-                "capacity": 0, "gpus": [], "renders": {"cpus": 40, "pages": [],
-                "ipv6": "2001:db8:7:7::5", "ipv4": "198.51.100.5", "v4_port": 8443}}
-        }))
-        .unwrap();
-        let config = fleet_core::Config {
-            names_published: true,
-            ..fleet_core::Config::default()
+    fn the_zone_answers_the_names_of_the_hosts_off_the_wall() {
+        let host = "i-0123456789abcdef0";
+        let agent = |at: u64, msg: serde_json::Value| -> fleet_core::Event {
+            serde_json::from_value(serde_json::json!({
+                "type": "agent", "at": at, "host": host, "msg": msg
+            }))
+            .unwrap()
         };
-        let state = fleet_core::apply(State::new(config, 0), &hello);
-        let apex = "tiles.fcvm.example";
-        let fact = super::super::dns::facts(&state)
-            .into_iter()
-            .find(|f| f.id == "renders-i-0123456789abcdef0")
-            .expect("the renders host is a fact");
-        assert!(super::super::dns::needs_names(apex, &fact));
-        assert_eq!(fact.v4_port, Some(8443));
-        let names = super::super::dns::names(
-            apex,
-            "renders-i-0123456789abcdef0-abcdefgh",
-            fact.generation,
-            fact.ipv6.as_deref(),
-            fact.ipv4.as_deref(),
-            fact.v4_port,
-        );
-        let state = fleet_core::apply(
-            state,
-            &fleet_core::Event::Published {
-                at: 2000,
-                slot: fact.id.clone(),
-                names,
-            },
-        );
-        let z = zone_of(&state, apex);
-        let label = "renders-i-0123456789abcdef0-abcdefgh";
-        assert_eq!(
-            z.aaaa.get(&format!("{label}.{apex}")),
-            Some(&vec!["2001:db8:7:7::5".parse::<Ipv6Addr>().unwrap()])
-        );
-        assert_eq!(
-            z.a.get(&format!("{label}-v4.{apex}")),
-            Some(&vec!["198.51.100.5".parse::<Ipv4Addr>().unwrap()])
-        );
-        // Published for exactly these addresses: no new names are needed.
-        let fact = super::super::dns::facts(&state)
-            .into_iter()
-            .find(|f| f.id == "renders-i-0123456789abcdef0")
-            .unwrap();
-        assert!(!super::super::dns::needs_names(apex, &fact));
+        let hello = |role: &str, value: serde_json::Value| {
+            let mut m = serde_json::json!({"type": "hello", "host": host, "arch": "aarch64",
+                "capacity": 0, "gpus": []});
+            m[role] = value;
+            agent(1000, m)
+        };
+        let renders = serde_json::json!({"cpus": 40, "pages": [],
+            "ipv6": "2001:db8:7:7::5", "ipv4": "198.51.100.5", "v4_port": 8443});
+        let starts = serde_json::json!({"type": "starts", "stream_url": "ws://127.0.0.1:1/starts/v1",
+            "ipv6": "2001:db8:7:7::5", "ipv4": "198.51.100.5", "v4_port": 8443});
+        for (id, events) in [
+            (format!("renders-{host}"), vec![hello("renders", renders)]),
+            (
+                format!("starts-{host}"),
+                vec![hello("starts_only", true.into()), agent(1001, starts)],
+            ),
+        ] {
+            let config = fleet_core::Config {
+                names_published: true,
+                ..fleet_core::Config::default()
+            };
+            let state = events.iter().fold(State::new(config, 0), fleet_core::apply);
+            let apex = "tiles.fcvm.example";
+            let fact = super::super::dns::facts(&state)
+                .into_iter()
+                .find(|f| f.id == id)
+                .unwrap_or_else(|| panic!("{id} is no fact"));
+            assert!(super::super::dns::needs_names(apex, &fact));
+            assert_eq!(fact.v4_port, Some(8443));
+            let label = format!("{id}-abcdefgh");
+            let names = super::super::dns::names(
+                apex,
+                &label,
+                fact.generation,
+                fact.ipv6.as_deref(),
+                fact.ipv4.as_deref(),
+                fact.v4_port,
+            );
+            let state = fleet_core::apply(
+                state,
+                &fleet_core::Event::Published {
+                    at: 2000,
+                    slot: fact.id.clone(),
+                    names,
+                },
+            );
+            let z = zone_of(&state, apex);
+            assert_eq!(
+                z.aaaa.get(&format!("{label}.{apex}")),
+                Some(&vec!["2001:db8:7:7::5".parse::<Ipv6Addr>().unwrap()])
+            );
+            assert_eq!(
+                z.a.get(&format!("{label}-v4.{apex}")),
+                Some(&vec!["198.51.100.5".parse::<Ipv4Addr>().unwrap()])
+            );
+            // Published for exactly these addresses: no new names are needed.
+            let fact = super::super::dns::facts(&state)
+                .into_iter()
+                .find(|f| f.id == id)
+                .unwrap();
+            assert!(!super::super::dns::needs_names(apex, &fact));
+        }
     }
 
     /// Logs written while `f` runs on this thread (and by tasks a current-thread runtime runs

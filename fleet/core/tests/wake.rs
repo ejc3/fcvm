@@ -40,6 +40,7 @@ fn visible(at: u64, viewer: &str, visible: bool) -> Event {
         at,
         viewer: viewer.into(),
         visible,
+        starts: false,
     }
 }
 

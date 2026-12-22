@@ -4,9 +4,9 @@
 //!
 //! A dialed agent names its host in its hello, and the coordinator checks that name
 //! ([`AgentIdentity`]): with host templates configured, it must be an EC2 instance of this
-//! fleet's hosts (`Purpose=fcvm-fleet-host`, or `Purpose=fcvm-fleet-renders` for pages mode's
-//! host, and `Fleet=<--fleet-name>`, pending or running), and
-//! the connection must come from that instance (its public IPv4 address, or one of its IPv6
+//! fleet's hosts (`Purpose=fcvm-fleet-host`, `Purpose=fcvm-fleet-renders` for pages mode's
+//! host or `Purpose=fcvm-fleet-starts` for the Starts host, and `Fleet=<--fleet-name>`,
+//! pending or running), and the connection must come from that instance (its public IPv4 address, or one of its IPv6
 //! addresses or delegated prefixes, as `CF-Connecting-IP` names it). A host of another fleet
 //! cannot join, and a machine holding a stolen agent token cannot pass for a host by naming
 //! its instance id, which snapshots show. A refusal is logged at warn with
@@ -46,19 +46,30 @@ pub trait AgentIdentity: Send + Sync {
 
 /// Whether a hello fits the class of the instance its agent runs on: pages mode's host says
 /// it runs the mode and offers nothing of the wall's, and a GPU host does not say it runs the
-/// mode. `Err` names the class and what the hello said.
+/// mode. The Starts host says it runs only that demo and offers nothing of the wall's, and no
+/// other host says so. `Err` names the class and what the hello said.
 pub fn hello_fits(class: HostClass, hello: &AgentMsg) -> std::result::Result<(), String> {
-    let AgentMsg::Hello { host, renders, .. } = hello else {
+    let AgentMsg::Hello {
+        host,
+        renders,
+        starts_only,
+        ..
+    } = hello
+    else {
         return Err("not a hello".into());
     };
     let wall = wall_offers(hello);
-    let said = match (class, renders.is_some()) {
-        (HostClass::Renders, false) => Some("no renders".to_string()),
-        (HostClass::Renders, true) if !wall.is_empty() => {
-            Some(format!("renders and {}", wall.join(", ")))
-        }
-        (HostClass::Gpu, true) => Some("renders".to_string()),
-        _ => None,
+    let and_wall =
+        |role: &str| (!wall.is_empty()).then(|| format!("{role} and {}", wall.join(", ")));
+    let said = match (class, renders.is_some(), *starts_only) {
+        (HostClass::Gpu, false, false) => None,
+        (HostClass::Renders, true, false) => and_wall("renders"),
+        (HostClass::Starts, false, true) => and_wall("Starts only"),
+        (HostClass::Renders, false, false) => Some("no renders".to_string()),
+        (HostClass::Starts, _, false) => Some("not Starts only".to_string()),
+        (HostClass::Starts, true, true) => Some("Starts only and renders".to_string()),
+        (_, _, true) => Some("Starts only".to_string()),
+        (HostClass::Gpu, true, false) => Some("renders".to_string()),
     };
     match said {
         None => Ok(()),
@@ -97,16 +108,22 @@ fn wall_offers(hello: &AgentMsg) -> Vec<String> {
     .collect()
 }
 
-/// What a pages-mode hello offers of the wall's, which the coordinator ignores for a host
-/// that says it runs pages mode; `None` for any other hello. Said in the log when no host
-/// class is checked (no launch templates), where `hello_fits` does not refuse it.
+/// What the hello of a host that is not one of the wall's (it says pages mode, or Starts
+/// only) offers of the wall's, which the coordinator ignores; `None` for any other hello.
+/// Said in the log when no host class is checked (no launch templates), where `hello_fits`
+/// does not refuse it.
 fn ignored_wall_offers(hello: &AgentMsg) -> Option<String> {
     let AgentMsg::Hello {
-        renders: Some(_), ..
+        renders,
+        starts_only,
+        ..
     } = hello
     else {
         return None;
     };
+    if renders.is_none() && !starts_only {
+        return None;
+    }
     let wall = wall_offers(hello);
     (!wall.is_empty()).then(|| wall.join(", "))
 }
@@ -124,8 +141,9 @@ pub struct FleetGroup {
 
 /// An agent's host must be one of this fleet's hosts: an EC2 instance, pending or running,
 /// that a group's driver lists in one of the group's regions (`Purpose=fcvm-fleet-host` for
-/// the GPU hosts, `Purpose=fcvm-fleet-renders` for pages mode's host, and
-/// `Fleet=<fleet>`). Every group's regions are listed at once, and the first listing that
+/// the GPU hosts, `Purpose=fcvm-fleet-renders` for pages mode's host,
+/// `Purpose=fcvm-fleet-starts` for the Starts host, and `Fleet=<fleet>`). Every group's
+/// regions are listed at once, and the first listing that
 /// names the host decides, so a hello waits for its own region's listing, not the slowest. A
 /// region whose listing fails is passed over and reported to its group's launcher; a host
 /// found nowhere is refused once every listing has answered, naming the failed listings, and
@@ -276,7 +294,7 @@ where
     {
         tracing::warn!(
             host = %host,
-            "the hello says pages mode and also offers {ignored}: the wall's are ignored, and no host class is checked here"
+            "the hello says pages mode or Starts only and also offers {ignored}: the wall's are ignored, and no host class is checked here"
         );
     }
     let (host_name, minecraft_servers) = match &hello {
@@ -466,6 +484,10 @@ mod tests {
             None
         );
         assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"starts_only": true, "gpus": t4}))),
+            Some("1 GPU".to_string())
+        );
+        assert_eq!(
             ignored_wall_offers(&hello(serde_json::json!({"gpus": t4}))),
             None
         );
@@ -476,7 +498,8 @@ mod tests {
 
     /// The class of the instance an agent runs on decides what its hello may say. Pages
     /// mode's host carries `renders` and nothing of the wall's (no GPU, phone, sandbox,
-    /// server or potato player); a GPU host carries no `renders`. The refusal names the class
+    /// server or potato player); a GPU host carries no `renders`; the Starts host, and no
+    /// other, carries `starts_only`, and nothing of the wall's. The refusal names the class
     /// and what the hello said.
     #[test]
     fn a_hello_must_fit_its_instance_class() {
@@ -488,6 +511,11 @@ mod tests {
         )
         .is_ok());
         assert!(hello_fits(HostClass::Gpu, &hello(serde_json::json!({"gpus": t4}))).is_ok());
+        assert!(hello_fits(
+            HostClass::Starts,
+            &hello(serde_json::json!({"starts_only": true}))
+        )
+        .is_ok());
         for (class, h, said) in [
             (HostClass::Renders, serde_json::json!({}), "no renders"),
             (
@@ -514,6 +542,32 @@ mod tests {
                 HostClass::Gpu,
                 serde_json::json!({"renders": pages}),
                 "renders",
+            ),
+            (
+                HostClass::Gpu,
+                serde_json::json!({"starts_only": true}),
+                "Starts only",
+            ),
+            (
+                HostClass::Renders,
+                serde_json::json!({"renders": pages, "starts_only": true}),
+                "Starts only",
+            ),
+            (HostClass::Starts, serde_json::json!({}), "not Starts only"),
+            (
+                HostClass::Starts,
+                serde_json::json!({"renders": pages}),
+                "not Starts only",
+            ),
+            (
+                HostClass::Starts,
+                serde_json::json!({"starts_only": true, "renders": pages}),
+                "renders",
+            ),
+            (
+                HostClass::Starts,
+                serde_json::json!({"starts_only": true, "gpus": t4, "minecraft": 2}),
+                "1 GPU, 2 Minecraft servers",
             ),
         ] {
             let e = hello_fits(class, &hello(h.clone())).expect_err(&h.to_string());

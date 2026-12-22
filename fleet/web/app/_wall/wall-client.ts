@@ -195,6 +195,7 @@ export class WallClient {
 
   /**
    * `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility.
+   * `starts`: this page is the Starts page, which says so with its visibility (see `setStartsShown`).
    * `link`: how its streams' budget follows the link. `waits`: this page has no broadcast, so the
    * coordinator seats it as soon as there is room.
    */
@@ -202,22 +203,38 @@ export class WallClient {
     url: string,
     probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles,
     directUrl: string | null = null,
-    { minecraft = false, link = WALL_LINK, waits = false }: { minecraft?: boolean; link?: LinkPolicy; waits?: boolean } = {},
+    { minecraft = false, starts = false, link = WALL_LINK, waits = false }: { minecraft?: boolean; starts?: boolean; link?: LinkPolicy; waits?: boolean } = {},
   ) {
     this.link = new LinkBudget(link);
     this.linkBudgetBps = this.link.budgetBps;
     this.urls = directUrl === null ? [url] : [directUrl, url];
     this.probeTiles = probeTiles;
     this.minecraft = minecraft;
+    this.startsShown = starts ? true : null;
     this.waits = waits;
   }
 
   private readonly minecraft: boolean;
   private readonly waits: boolean;
+  /** Null on every page but the Starts page; there, whether it still shows Starts. */
+  private startsShown: boolean | null;
 
-  /** The visibility message: a page that shows Minecraft mode says so, and only then (an older coordinator ignores it). */
+  /**
+   * The visibility message: a page that shows Minecraft mode says so, and only then (an older
+   * coordinator ignores it). The Starts page says `starts: true` while it is visible and shows
+   * Starts, and `starts: false` once it is hidden or has left the mode.
+   */
   private visibilityText(): string {
-    return JSON.stringify(this.minecraft ? { type: "visibility", visible: this.visible, minecraft: true } : { type: "visibility", visible: this.visible });
+    const base = { type: "visibility", visible: this.visible };
+    if (this.startsShown !== null) return JSON.stringify({ ...base, starts: this.startsShown && this.visible });
+    return JSON.stringify(this.minecraft ? { ...base, minecraft: true } : base);
+  }
+
+  /** The Starts page no longer shows Starts (it is leaving the mode): say so now, while the socket is open. */
+  setStartsShown(shown: boolean): void {
+    if (this.startsShown === null) return;
+    this.startsShown = shown;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(this.visibilityText());
   }
 
   // ---- store ------------------------------------------------------------------

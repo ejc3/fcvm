@@ -875,6 +875,7 @@ mod tests {
             minecraft: 0,
             minecraft_server: None,
             renders: Some(host.clone()),
+            starts_only: false,
         };
         let mut wall = Wall::new(host.pages.clone(), SearchParams::default(), 30_000, 1_000);
         wall.order(
