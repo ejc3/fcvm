@@ -121,3 +121,142 @@ fn a_host_that_says_hello_in_the_other_role_moves() {
     let s = apply(s, &agent(T + 3, "h1", as_gpu));
     assert!(s.fleet.hosts.contains_key("h1") && s.fleet.starts_hosts.is_empty());
 }
+
+fn shows(at: u64, viewer: &str, visible: bool, starts: bool) -> Event {
+    Event::Visibility {
+        at,
+        viewer: viewer.into(),
+        visible,
+        starts,
+    }
+}
+
+fn wanted(s: &State) -> bool {
+    s.fleet.starts_demand.wanted
+}
+
+/// An awake fleet with a viewer of the wall, at `T + 70 s`.
+fn watched_wall() -> State {
+    let s = State::new(config(), T);
+    [
+        joined(T + 70_000, "wall"),
+        shows(T + 70_000, "wall", true, false),
+    ]
+    .iter()
+    .fold(s, apply)
+}
+
+#[test]
+fn a_visible_starts_viewer_wants_a_host_for_as_long_as_it_watches_and_the_linger() {
+    let s = watched_wall();
+    assert!(!wanted(&s), "a wall viewer wants none");
+    // Not admitted yet (it never joined): nothing.
+    let s = apply(s, &shows(T + 71_000, "v1", true, true));
+    assert!(!wanted(&s));
+    // Joined, but its page is hidden: nothing.
+    let s = apply(s, &joined(T + 72_000, "v1"));
+    let s = apply(s, &shows(T + 72_000, "v1", false, true));
+    assert!(!wanted(&s));
+    let s = apply(s, &shows(T + 73_000, "v1", true, true));
+    assert!(wanted(&s));
+    // Each way of leaving starts the linger; coming back within it ends it.
+    let left = [
+        shows(T + 80_000, "v1", false, true),
+        shows(T + 80_000, "v1", true, false),
+        Event::ViewerLeft {
+            at: T + 80_000,
+            viewer: "v1".into(),
+        },
+    ];
+    for left in left {
+        let s = apply(s.clone(), &left);
+        let s = apply(s, &Event::Tick { at: T + 199_999 });
+        assert!(wanted(&s), "{left:?}: 1 ms short of the linger");
+        let back = [
+            joined(T + 199_999, "v2"),
+            shows(T + 199_999, "v2", true, true),
+            Event::Tick { at: T + 400_000 },
+        ];
+        let back = back.iter().fold(s.clone(), apply);
+        assert!(wanted(&back), "{left:?}: another viewer keeps it");
+        let s = apply(s, &Event::Tick { at: T + 200_000 });
+        assert!(!wanted(&s), "{left:?}: 120 s after the last one");
+    }
+}
+
+#[test]
+fn a_sleeping_fleet_wants_no_starts_host_whoever_watches() {
+    let open = |s: State| {
+        [
+            joined(T + 71_000, "v1"),
+            shows(T + 71_000, "v1", true, true),
+        ]
+        .iter()
+        .fold(s, apply)
+    };
+    // The day's spend ceiling, with the viewer still there.
+    let s = State::new(
+        Config {
+            daily_spend_usd: Some(1.0),
+            ..config()
+        },
+        T,
+    );
+    let burn = |at, usd_per_hour| Event::Burn {
+        at,
+        usd_per_hour,
+        instances: 1,
+        by_backing: Default::default(),
+    };
+    let s = open(s);
+    assert!(wanted(&s));
+    let s = apply(s, &burn(T + 72_000, 3600.0));
+    assert_eq!(s.fleet.power.state, "asleep");
+    assert!(!wanted(&s), "at once, not after the linger");
+    // An idle fleet sleeps before a linger that outlasts it.
+    let s = open(State::new(config(), T));
+    let s = apply(s, &shows(T + 72_000, "v1", false, true));
+    let s = apply(s, &Event::Tick { at: T + 132_000 });
+    assert_eq!(s.fleet.power.state, "asleep");
+    assert!(!wanted(&s));
+}
+
+/// The demand is stored, and a restarted coordinator gives the pages that watched the whole
+/// linger to come back in.
+#[test]
+fn a_restart_keeps_the_demand_for_the_pages_that_reconnect() {
+    let s = [
+        joined(T + 71_000, "v1"),
+        shows(T + 71_000, "v1", true, true),
+    ]
+    .iter()
+    .fold(watched_wall(), apply);
+    let stored = serde_json::to_vec(&s).unwrap();
+    let restart = T + 1_000_000;
+    let s = serde_json::from_slice::<State>(&stored)
+        .unwrap()
+        .resumed(config(), restart);
+    assert!(s.fleet.starts_viewers.is_empty());
+    let s = apply(s, &joined(restart + 1, "wall"));
+    let s = apply(
+        s,
+        &Event::Tick {
+            at: restart + 119_999,
+        },
+    );
+    assert!(wanted(&s));
+    let back = [
+        joined(restart + 119_999, "v1"),
+        shows(restart + 119_999, "v1", true, true),
+        Event::Tick {
+            at: restart + 500_000,
+        },
+    ];
+    assert!(wanted(&back.iter().fold(s.clone(), apply)));
+    assert!(!wanted(&apply(
+        s,
+        &Event::Tick {
+            at: restart + 120_000
+        }
+    )));
+}
