@@ -655,7 +655,7 @@ export class MockCoordinator {
     this.clients.add(client);
     this.sendTo(client, { type: "hello", viewer: client.viewer, ...(this.sitekey ? { turnstile: this.sitekey } : {}) });
     // The coordinator sends every connection its admission; the mock sends one when a test asks
-    // for a broadcast, when it runs Minecraft servers, whose view sockets take only a direct token,
+    // for a broadcast, when it runs Minecraft servers or a renders host, whose sockets take only a direct token,
     // and with Turnstile on, where a connection is seated only once it passes. With limited seats
     // it comes after the seat message, which says whose browser this is.
     if (this.sendsAdmission() && this.seats === null) this.sendTo(client, this.admissionFor(client));
@@ -779,7 +779,7 @@ export class MockCoordinator {
   }
 
   private sendsAdmission(): boolean {
-    return this.broadcast !== null || this.minecraft !== null || this.sitekey !== null || this.lockedOut;
+    return this.broadcast !== null || this.minecraft !== null || this.renders !== null || this.sitekey !== null || this.lockedOut;
   }
 
   /** The admission message (PROTOCOL.md, "admission"): a seat and a direct token, or for a late viewer the broadcast alone. */
@@ -1787,12 +1787,7 @@ export class MockCoordinator {
       this.media(req, res, url.pathname.slice("/media/".length));
       return;
     }
-    if (req.method === "GET" && url.pathname === "/starts/audit") {
-      const sec = Number(url.searchParams.get("sec") ?? "0");
-      const body = this.starts.auditNdjson(Number.isFinite(sec) ? sec : 0);
-      res.writeHead(200, { "content-type": "application/x-ndjson", "access-control-allow-origin": "*", "cache-control": "no-store" }).end(body);
-      return;
-    }
+    if (url.pathname === "/starts/audit") return this.starts.serveAudit(req, res);
     if (req.method === "GET" && url.pathname === "/poster.jpg") {
       // The real coordinator holds its poster in memory and answers 404 until it has one
       // (after a restart, before any scene was captured).

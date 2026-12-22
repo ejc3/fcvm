@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
 import { pagesText, pagesView, type CurveSideView, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
+import { NoVideoCard } from "./NoVideoCard.tsx";
 import { PagesClient } from "./pages-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
@@ -415,7 +416,7 @@ function Reference({ v }: { v: PagesView }) {
 
 export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   // No wall streams: the coordinator for the state, the host's own socket for the frames.
-  const client = useMemo(() => new WallClient(coordUrl, () => [], directUrl), [coordUrl, directUrl]);
+  const client = useMemo(() => new WallClient(coordUrl, () => [], directUrl, { waits: true }), [coordUrl, directUrl]);
   const frames = useMemo(() => new PagesClient(), []);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const fs = useSyncExternalStore(frames.subscribe, frames.getState, frames.getState);
@@ -450,9 +451,11 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
   // The host's socket follows the coordinator's state of the mode; an asleep fleet runs no host.
   const renders = state.accepted?.renders ?? null;
   const awake = state.accepted?.fleet.power.state === "awake";
+  // Every socket there starts with this page's seat: without one, or hidden for long, it has none open.
+  const admission = state.ui.suspended ? null : (state.admission?.direct?.value ?? null);
   useEffect(() => {
-    frames.update(awake ? renders : null);
-  }, [frames, renders, awake]);
+    frames.update(awake ? renders : null, admission);
+  }, [frames, renders, awake, admission]);
 
   const view = useMemo(
     () => pagesView({ state, now: now || localNow(), frames: fs.frames, link: fs.link, images: fs.images, lastRenders: fs.lastRenders, phone }),
@@ -503,6 +506,11 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
       {view.sleep ? (
         <div className="pages-sleep" data-shared="">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
+        </div>
+      ) : null}
+      {view.noVideo ? (
+        <div className="pages-no-video" data-shared="">
+          <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} />
         </div>
       ) : null}
       {view.controls ? <Controls v={view} client={client} /> : null}

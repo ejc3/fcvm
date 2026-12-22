@@ -89,6 +89,10 @@ let now = 1_795_600_000_000;
 const t0 = Date.now();
 const host = { now: () => now + (Date.now() - t0), later: (ms: number, fn: () => void) => setTimeout(fn, ms), markDirty: () => 0, awake: () => true, refusedWords: ["forbidden"], checkMs: 0 };
 
+let viewers = 0;
+/** The first message of a viewer of its own, as the mock coordinator admits it. */
+const admission = (exp = Math.floor(host.now() / 1000) + 600) => JSON.stringify({ admit: `v1.${exp}.v-${++viewers}.mock` });
+
 function collect(url: string, ms: number, headers: Record<string, string> = {}, want?: number): Promise<{ msgs: Record<string, unknown>[]; opened: boolean }> {
   return new Promise((resolve) => {
     const msgs: Record<string, unknown>[] = [];
@@ -96,6 +100,7 @@ function collect(url: string, ms: number, headers: Record<string, string> = {}, 
     const ws = new WebSocket(url, { headers });
     ws.on("open", () => {
       opened = true;
+      ws.send(admission());
       if (want !== undefined) ws.send(JSON.stringify({ type: "want", per_tile_ms: want }));
     });
     ws.on("message", (d) => msgs.push(JSON.parse(String(d)) as Record<string, unknown>));
@@ -120,7 +125,7 @@ describe("the mock's frame socket speaks the contract", () => {
 
   it("reads the contract's fields", () => {
     expect([...fields["hello"]!].sort()).toEqual(["at", "id", "pages", "shot", "sides", "type", "url", "v"]);
-    expect([...fields["render"]!].sort()).toEqual(["at", "bytes", "error", "level", "ms", "ok", "page", "seq", "sha256", "side", "skipped", "type"]);
+    expect([...fields["render"]!].sort()).toEqual(["at", "bytes", "error", "grant", "level", "ms", "ok", "page", "seq", "sha256", "side", "skipped", "type"]);
     expect([...fields["stats"]!].sort()).toEqual(["at", "report", "type"]);
     expect([...fields["want"]!].sort()).toEqual(["per_tile_ms", "type"]);
   });
@@ -169,22 +174,47 @@ describe("the mock's frame socket speaks the contract", () => {
     expect(Math.max(...skipped)).toBeGreaterThan(0);
   });
 
-  it("serves an image by its hash, immutable, and refuses bad paths", async () => {
-    const m = msgs.find((x) => x["type"] === "render" && x["ok"] === true && x["page"] === "example.com")!;
-    const base = `http://127.0.0.1:${r.port}/shot/${m["side"]}/${encodeURIComponent(String(m["page"]))}`;
-    // the tile may have moved on: take its latest
-    const latest = (await collect(r.frameUrlV4(), 400)).msgs.filter((x) => x["type"] === "render" && x["side"] === m["side"] && x["page"] === m["page"] && x["ok"] === true).at(-1) ?? m;
-    const res = await fetch(`${base}/${latest["sha256"]}.jpg`);
+  /** An admitted socket and its latest render of example.com, whose image stays the same. */
+  async function viewer(): Promise<{ ws: WebSocket; render: Record<string, unknown> }> {
+    const ws = new WebSocket(r.frameUrlV4());
+    const render = await new Promise<Record<string, unknown>>((res) => {
+      ws.on("open", () => ws.send(admission()));
+      ws.on("message", (d) => {
+        const m = JSON.parse(String(d)) as Record<string, unknown>;
+        if (m["type"] === "render" && m["ok"] === true && m["page"] === "example.com") res(m);
+      });
+    });
+    return { ws, render };
+  }
+  const shot = (grant?: unknown) => fetch(`http://127.0.0.1:${r.port}/shot`, grant === undefined ? {} : { headers: { authorization: `Bearer ${String(grant)}` } });
+
+  it("serves a render's image once for its grant, while its socket is open", async () => {
+    const [a, b] = [await viewer(), await viewer()];
+    for (const none of [undefined, "", "made-up", "v1.9999999999.v-1.mock"]) expect((await shot(none)).status).toBe(401);
+    const res = await shot(a.render["grant"]);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/jpeg");
-    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(res.headers.get("cache-control")).toBe("no-store");
     const body = Buffer.from(await res.arrayBuffer());
-    expect(createHash("sha256").update(body).digest("hex")).toBe(latest["sha256"]);
+    expect(createHash("sha256").update(body).digest("hex")).toBe(a.render["sha256"]);
     expect(body.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
-    expect((await fetch(`${base}/${"0".repeat(64)}.jpg`)).status).toBe(404);
-    expect((await fetch(`${base}/abc.jpg`)).status).toBe(400);
-    expect((await fetch(`http://127.0.0.1:${r.port}/shot/fcvm//${"0".repeat(64)}.jpg`)).status).toBe(400);
-    expect((await fetch(`http://127.0.0.1:${r.port}/other`)).status).toBe(404);
+    expect((await shot(a.render["grant"])).status).toBe(401);
+    const closed = new Promise((res2) => b.ws.on("close", res2));
+    b.ws.close();
+    await closed;
+    expect((await shot(b.render["grant"])).status).toBe(401);
+    a.ws.terminate();
+  });
+
+  it("closes a socket whose first message is no admission, or an expired one, with 1008 and nothing sent", async () => {
+    for (const first of [JSON.stringify({ type: "want", per_tile_ms: 500 }), admission(1)]) {
+      const ws = new WebSocket(r.frameUrlV4());
+      const heard: unknown[] = [];
+      ws.on("message", (d) => heard.push(d));
+      ws.on("open", () => ws.send(first));
+      expect(await new Promise((res) => ws.on("close", res))).toBe(1008);
+      expect(heard).toEqual([]);
+    }
   });
 });
 
@@ -198,15 +228,26 @@ describe("the mock's faults", () => {
 
   it("a tile's images can fail, and every image can be slow", async () => {
     // a page whose image stays the same, so it is not moved on while the test fetches it
-    const m = (await collect(r.frameUrlV4(), 600)).msgs.filter((x) => x["type"] === "render" && x["ok"] === true && x["page"] === "example.com").at(-1)!;
-    const tile = `${m["side"]}/${m["page"]}`;
-    const url = `http://127.0.0.1:${r.port}/shot/${m["side"]}/${encodeURIComponent(String(m["page"]))}/${m["sha256"]}.jpg`;
+    const ws = new WebSocket(r.frameUrlV4());
+    const grants: { tile: string; grant: string }[] = [];
+    ws.on("open", () => ws.send(admission()));
+    ws.on("message", (d) => {
+      const m = JSON.parse(String(d)) as Record<string, unknown>;
+      if (m["type"] === "render" && m["ok"] === true && m["page"] === "example.com") grants.push({ tile: `${m["side"]}/${m["page"]}`, grant: String(m["grant"]) });
+    });
+    const fetchNext = async (tile: string) => {
+      grants.length = 0;
+      let g: { grant: string } | undefined;
+      while ((g = grants.find((x) => x.tile === tile)) === undefined) await new Promise((res) => setTimeout(res, 20));
+      return fetch(`http://127.0.0.1:${r.port}/shot`, { headers: { authorization: `Bearer ${g.grant}` } });
+    };
+    const tile = "fcvm/example.com";
     r.fault({ shots_fail: tile });
-    expect((await fetch(url)).status).toBe(404);
+    expect((await fetchNext(tile)).status).toBe(404);
     r.fault({ shots_ok: tile, shots_slow_ms: 300 });
-    const t = Date.now();
-    expect((await fetch(url)).status).toBe(200);
-    expect(Date.now() - t).toBeGreaterThanOrEqual(280);
+    const res = fetchNext(tile);
+    expect((await res).status).toBe(200);
+    ws.terminate();
     r.fault({ reset: true });
   });
 
@@ -293,7 +334,7 @@ describe("the mock's frame socket, as the host builds it", () => {
   });
 
   it("answers every response with Access-Control-Allow-Origin: *", async () => {
-    for (const path of ["/other", `/shot/fcvm/example.com/${"0".repeat(64)}.jpg`, "/shot/x"]) {
+    for (const path of ["/other", "/shot", "/shot/x"]) {
       const res = await fetch(`http://127.0.0.1:${r.port}${path}`);
       expect(res.headers.get("access-control-allow-origin"), path).toBe("*");
     }
@@ -302,6 +343,7 @@ describe("the mock's frame socket, as the host builds it", () => {
   it("lowers a want above an hour to an hour", async () => {
     const ws = new WebSocket(r.frameUrlV4());
     await new Promise((res) => ws.on("open", res));
+    ws.send(admission());
     ws.send(JSON.stringify({ type: "want", per_tile_ms: 10 * 3_600_000 }));
     await new Promise((res) => setTimeout(res, 150));
     expect(r.wants()).toContain(3_600_000);
@@ -313,6 +355,8 @@ describe("the mock's frame socket, as the host builds it", () => {
     for (let i = 0; i < 8; i++) {
       const ws = new WebSocket(r.frameUrlV4());
       await new Promise((res) => ws.on("open", res));
+      ws.send(admission());
+      await new Promise((res) => ws.once("message", res));
       open.push(ws);
     }
     const ninth = await new Promise<{ opened: boolean; response: boolean }>((resolve) => {

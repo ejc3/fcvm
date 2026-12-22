@@ -2,12 +2,12 @@
 """Measure a host aggregator through the coordinator: latency added over the tiles, CPU,
 output bitrate, and whether the joined region is seamless.
 
-    aggrun.py ws://<coordinator>/live OUT [SECONDS]
+    aggrun.py ws://<coordinator>/live OUT [SECONDS [HEIGHT]]
 
 Needs the renderer's tools (fleet/renderer/tools) for its frame client, Pillow and the
 ffmpeg CLI. Writes OUT/aggregate.json and the images it compares.
 """
-import json, os, subprocess, sys, threading, time, urllib.request
+import json, os, sys, threading, time, urllib.request
 sys.path.insert(0, os.environ.get("FLEETCLIENT_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "renderer", "tools")))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleetclient as fc  # noqa: E402
@@ -18,6 +18,8 @@ from PIL import Image  # noqa: E402
 
 URL, OUT = sys.argv[1], sys.argv[2]
 SECS = float(sys.argv[3]) if len(sys.argv) > 3 else 30.0
+# The aggregator's --image-height: what every stream here is read at.
+HEIGHT = int(sys.argv[4]) if len(sys.argv) > 4 else 1080
 # The camera is the coordinator's director: 7 s holds joined by flights, so a measurement
 # of SECONDS covers both; the director's state at its end is recorded.
 os.makedirs(OUT, exist_ok=True)
@@ -37,27 +39,20 @@ ah = "127.0.0.1"
 log("aggregate", agg["id"], "rect", agg["rect"], "tiles", agg["tiles"])
 agg_pid = require_listening_pid(ap)
 image_aspect = st["image_aspect"]
-layout = json.loads(urllib.request.urlopen(f"http://{ah}:{ap}/layout", timeout=5).read())
-# Reach each tile the way the aggregator does (its host-local plain URL): the snapshot's
-# frame URLs can be the slots' TLS names.
-local = {lt["id"]: lt["url"] for lt in layout["tiles"] if lt.get("url")}
-for t_ in tiles.values():
-    if t_.get("slot") in local:
-        t_["frame_url"] = local[t_["slot"]]
 
 # --- latency, bitrate, CPU over SECS ---------------------------------------------------
 first = tiles[agg["tiles"][0]]
 th, tp = hostport(first["frame_url"])
 th = "127.0.0.1"
-tile_h = round(1080 * first["rect"]["h"]) & ~1
-a = Recorder(ah, ap, 1080)
+tile_h = round(HEIGHT * first["rect"]["h"]) & ~1
+a = Recorder(ah, ap, HEIGHT)
 d = Recorder(th, tp, tile_h)
 # Every tile directly, at the height the aggregator asks for: direct mode's total.
 directs = []
 for tid in agg["tiles"]:
     t_ = tiles[tid]
     _h, _p = hostport(t_["frame_url"])
-    directs.append(Recorder("127.0.0.1", _p, round(1080 * t_["rect"]["h"]) & ~1))
+    directs.append(Recorder("127.0.0.1", _p, round(HEIGHT * t_["rect"]["h"]) & ~1))
 time.sleep(3)  # let both streams settle
 a.recv.clear(); d.recv.clear(); a.bytes = 0; d.bytes = 0
 for r_ in directs:
@@ -75,7 +70,7 @@ common = sorted(set(a.recv) & set(d.recv))
 added = sorted((a.recv[t] - d.recv[t]) * 1000 for t in common)
 pct = lambda xs, q: xs[min(len(xs) - 1, round((len(xs) - 1) * q))] if xs else None
 res = {
-    "region": agg["rect"], "tiles": len(agg["tiles"]), "header": a.header, "seconds": round(span, 1),
+    "image_height": HEIGHT, "region": agg["rect"], "tiles": len(agg["tiles"]), "header": a.header, "seconds": round(span, 1),
     "nudges": v.snap["state"]["nudges"],
     "aggregate_kbps": round(a.bytes * 8 / span / 1000), "tile_kbps": round(d.bytes * 8 / span / 1000),
     "direct_total_kbps": round(sum(r_.bytes for r_ in directs) * 8 / span / 1000),
@@ -86,43 +81,15 @@ res = {
 log("aggregate", res["aggregate_kbps"], "kbps;", "added over a direct tile p50", res["added_ms_vs_direct_tile"]["p50"],
     "ms; cpu", res["cpu_cores"], "cores")
 
-# --- the same tiles at about 1080p worth of pixels -----------------------------------
-# A second aggregator for the same layout, with the image tall enough that the region
-# holds about 1920 x 1080 pixels.
-fcvm_bin = os.environ.get("FCVM", "fcvm")
+# The aggregator's image height at which the region holds about 1920 x 1080 pixels, for a second
+# run (aggrun.sh AGG_HEIGHT): region pixels = (region.w * aspect * H) x (region.h * H).
 region = agg["rect"]
-# region pixels = (region.w * aspect * H) x (region.h * H)
-H2 = int((1920 * 1080 / (region["w"] * image_aspect * region["h"])) ** 0.5) & ~1
-p2 = subprocess.Popen([fcvm_bin, "fleet", "aggregate", "--listen", "127.0.0.1:20202", "--image-height", str(H2)],
-                      stdout=subprocess.DEVNULL, stderr=open(os.path.join(OUT, "aggregate-1080p.log"), "w"))
-for _ in range(100):
-    try:
-        urllib.request.urlopen("http://127.0.0.1:20202/healthz", timeout=1)
-        break
-    except OSError:
-        time.sleep(0.1)
-req = urllib.request.Request("http://127.0.0.1:20202/layout", data=json.dumps(layout).encode(),
-                             headers={"Content-Type": "application/json"}, method="POST")
-urllib.request.urlopen(req, timeout=5)
-b = Recorder("127.0.0.1", 20202, H2)
-time.sleep(5)
-b.bytes = 0
-cb0, _ = proc_cpu(p2.pid)
-tb = time.time()
-time.sleep(SECS / 2)
-cb1, _ = proc_cpu(p2.pid)
-spanb = time.time() - tb
-stats_b = json.loads(urllib.request.urlopen("http://127.0.0.1:20202/stats", timeout=5).read())
-b.stop = True
-res["at_1080p_pixels"] = {"image_height": H2, "header": b.header, "kbps": round(b.bytes * 8 / spanb / 1000),
-                          "processes": proc_cpu(p2.pid)[1],
-                          "cpu_cores": round((cb1 - cb0) / spanb, 2), "stats": stats_b}
-p2.terminate()
-log("1080p-equivalent:", b.header and (b.header["width"], b.header["height"]), res["at_1080p_pixels"]["kbps"], "kbps")
+res["height_for_1080p_pixels"] = int((1920 * 1080 / (region["w"] * image_aspect * region["h"])) ** 0.5) & ~1
+log("AGG_HEIGHT for about 1920 x 1080 pixels:", res["height_for_1080p_pixels"])
 
 # --- seams: the aggregate frame at T against the renderers' unencoded tiles ----------
 T = round((time.time() * 1000 - st["scene"]["epoch_unix_ms"]) / 1000 * 30 + 5 * 30) / 30
-rec = Recorder(ah, ap, 1080, keep_until=T)
+rec = Recorder(ah, ap, HEIGHT, keep_until=T)
 raws = {}
 
 
@@ -200,7 +167,7 @@ log("seams:", res["seams"])
 json.dump(res, open(os.path.join(OUT, "aggregate.json"), "w"), indent=1)
 
 # --- a tile relaunching inside the region: the stream goes on, the tile black ---------
-rel = Recorder(ah, ap, 1080)
+rel = Recorder(ah, ap, HEIGHT)
 time.sleep(2)
 before = json.loads(urllib.request.urlopen(f"http://{ah}:{ap}/stats", timeout=5).read())
 v2 = Live()

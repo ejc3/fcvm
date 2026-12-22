@@ -1,7 +1,8 @@
 name: Fleet Pages smoke
 
 # Pages mode on staging, as a viewer gets it: every page's screenshot on each side from the renders
-# host, over IPv6 and over an IPv4-only network (stage-smoke.py prove_pages). It is its own workflow
+# host, over IPv6 and over an IPv4-only network (stage-smoke.py prove_pages), and nothing of it for
+# anyone without a viewer's own admission and grants (prove_pages_grants). It is its own workflow
 # because the renders host sits outside the GPU image release's placement: the image release gate
 # (fleet-release-gate.yml) reads fleet-viewer-smoke.yml's summaries and cannot attribute a Pages
 # probe to the release, so Pages never enters that summary. Prod runs no renders host, so this

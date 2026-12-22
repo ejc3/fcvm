@@ -99,6 +99,11 @@ pub struct NetpoolServeArgs {
         value_parser = clap::value_parser!(u64).range(..=crate::netpool::server::MAX_STOP_BUDGET_SECS)
     )]
     pub stop_budget_secs: u64,
+
+    /// Wait for a pool that already serves this data directory to stop, then serve. Without
+    /// it a second pool exits with an error.
+    #[arg(long)]
+    pub wait: bool,
 }
 
 // ============================================================================
@@ -241,8 +246,9 @@ pub enum FleetCommand {
 
 #[derive(Args, Debug)]
 pub struct FleetStartsDemoArgs {
-    /// Address to serve `/starts/v1` (WebSocket), `/starts/audit` (NDJSON) and `/healthz` on
-    #[arg(long, default_value = "0.0.0.0:8090")]
+    /// Loopback address to serve `/starts/v1` (WebSocket), `/starts/audit` (NDJSON) and
+    /// `/healthz` on without TLS
+    #[arg(long, default_value = "127.0.0.1:8090")]
     pub listen: String,
 
     /// Target verified starts per second in Ping mode
@@ -289,7 +295,8 @@ pub struct FleetStartsDemoArgs {
     pub max_inflight_per_store: usize,
 
     /// Run a namespace pool (`fcvm netpool serve --slots N`) in each store, so a start takes a
-    /// recycled namespace instead of building one. 0 runs none.
+    /// recycled namespace instead of building one. A `--remember-store` of its own gets one of
+    /// at most twice the VMs Remember admits. 0 runs none.
     #[arg(long, default_value_t = 0)]
     pub netpool_slots: usize,
 
@@ -315,7 +322,7 @@ pub enum FleetAggregateCodec {
 #[derive(Args, Debug)]
 #[command(args_override_self = true)]
 pub struct FleetAggregateArgs {
-    /// Address to serve /frames, /layout, /stats and /healthz on
+    /// Loopback address to serve /frames, /layout (POST), /stats and /healthz on without TLS
     #[arg(long)]
     pub listen: String,
 
@@ -459,13 +466,14 @@ pub struct FleetCoordArgs {
     #[arg(long = "allowed-origin")]
     pub allowed_origins: Vec<String>,
 
-    /// Run the EC2 half's aggregator on this address (its layout, stats and a stream for
-    /// the coordinator); browsers reach it at --ec2-aggregate-url, or with
-    /// --ec2-aggregate-tls at its published names
+    /// Run the EC2 half's aggregator, its plain listener (its layout, stats and a stream for
+    /// the coordinator) on this loopback address. Browsers reach it with --ec2-aggregate-tls at
+    /// its published names, or at --ec2-aggregate-url
     #[arg(long)]
     pub ec2_aggregate_listen: Option<String>,
 
-    /// The EC2 half's aggregator frame WebSocket as browsers reach it
+    /// The EC2 half's aggregator frame WebSocket as browsers reach it without published names:
+    /// its loopback address for one on this machine (a local run), or a proxy in front of it
     #[arg(long, requires = "ec2_aggregate_listen")]
     pub ec2_aggregate_url: Option<String>,
 
@@ -485,7 +493,7 @@ pub struct FleetCoordArgs {
     pub aggregate_args: Vec<String>,
 
     /// Run the broadcast (one composite of the whole wall pushed to a live ingest, Amazon
-    /// IVS): its aggregator's layout and stats listener. Needs --broadcast-secret or
+    /// IVS): its aggregator's layout and stats listener, a loopback address. Needs --broadcast-secret or
     /// --broadcast-file. The aggregator runs while the image has a tile.
     #[arg(long)]
     pub broadcast_listen: Option<String>,
@@ -657,6 +665,13 @@ pub struct FleetCoordArgs {
         value_delimiter = ','
     )]
     pub starts_subnets: Vec<crate::fleet::coord::hosts::Regional>,
+
+    /// A host the coordinator does not launch whose agent dials it (the agent's --host name,
+    /// repeatable). Needed beside any --host-template, --renders-template or --starts-template,
+    /// with which every other dialing host must be an instance the coordinator launched. The
+    /// name is all that is checked, so protect /agent with --agent-access-aud
+    #[arg(long = "fixed-host", env = "FLEET_FIXED_HOSTS", value_delimiter = ',')]
+    pub fixed_hosts: Vec<String>,
 
     /// Sleep with no active viewer (no tiles, every VM stopped) and wake for the next one,
     /// on hosts the coordinator does not launch (a fixed host, a test box). Implied by any
@@ -982,7 +997,7 @@ pub struct FleetAgentArgs {
     #[arg(long, default_value_t = 300)]
     pub start_timeout_secs: u64,
 
-    /// Run this host's aggregator on this port (published on --publish-ip): it joins the
+    /// Run this host's aggregator, its plain listener on this port of loopback: it joins the
     /// host's tiles into one stream
     #[arg(long)]
     pub aggregate_port: Option<u16>,
@@ -1358,6 +1373,13 @@ pub struct FleetRendersBenchArgs {
     pub frames_front_token: Option<crate::fleet::renders::wire::FrontToken>,
     #[arg(long)]
     pub frames_tls_file: Option<std::path::PathBuf>,
+    /// The frame socket's admission keys for a module run on its own: a file with a JSON list of
+    /// 32-byte keys in hex. Under the agent the coordinator's keys are used, and this is refused
+    #[arg(long)]
+    pub frames_admit_file: Option<std::path::PathBuf>,
+    /// The coordinator's admission keys as they change: the agent's, never an option
+    #[arg(skip)]
+    pub frames_keys: Option<tokio::sync::watch::Receiver<crate::fleet::renders::frames::FrameKeys>>,
     /// Wait at this stage until the module is ended: the host checks' option
     /// (renders_teardown_check.py, renders_agent_check.py). Under the agent, an order to stop
     /// or the end of the connection ends a module held at a stage of its start (`cgroups` to
@@ -2218,7 +2240,8 @@ pub struct SnapshotExportArgs {
     pub output: Option<std::path::PathBuf>,
 
     /// Leave the data of the image disk out of the stream, for a reader that has it from an
-    /// earlier export and puts it back in its place. DIGEST is the disk's `sha256` in the trailer
+    /// earlier export and puts it back in its place. `fcvm snapshot import` refuses the archive
+    /// until that is done. DIGEST is the disk's `sha256` in the trailer
     /// of that archive. Fails before the first byte of the stream unless this host has exported
     /// the disk whole since it started, with that digest, and the disk is unchanged since.
     #[arg(long, value_name = "DIGEST", conflicts_with = "output")]

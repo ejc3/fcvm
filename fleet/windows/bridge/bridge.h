@@ -54,7 +54,6 @@ class Bridge : public FrameSource, public RdpSink {
   std::string health_json() override;
   bool admits(const std::string& token) override;
   bool requires_admit() override;
-  bool has_scene() override;
   bool serves_action() override { return true; }
   int post_action(const std::string& body, std::string* reply) override;
 
@@ -97,7 +96,6 @@ class Bridge : public FrameSource, public RdpSink {
   std::vector<std::shared_ptr<Subscriber>> subs_;
   int next_id_ = 1;
   BridgeScene scene_;
-  uint64_t scene_version_ = 0;
   std::vector<std::string> admit_keys_;
   // the encoder thread's own
   std::map<int, Enc> encs_;

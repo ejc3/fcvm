@@ -929,18 +929,26 @@ fn trusting(pem: &str) -> Arc<rustls::ClientConfig> {
     )
 }
 
-/// Open `/frames` at `addr` over TLS as `wss://<name>/frames`, trusting only `pem`. It
-/// passes its own connector, so it calls tokio-tungstenite directly.
+/// The admission key of the listener [`open_wss`] opens streams on.
+const WSS_KEY: fcvm::fleet::coord::admission::AdmitKey =
+    fcvm::fleet::coord::admission::AdmitKey([6; 32]);
+
+/// Open `/frames` at `addr` over TLS as `wss://<name>/frames`, trusting only `pem`, admitted as a
+/// viewer of its own. It passes its own connector, so it calls tokio-tungstenite directly.
 #[allow(clippy::disallowed_methods)]
 async fn open_wss(addr: std::net::SocketAddr, name: &str, pem: &str) -> anyhow::Result<Ws> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
-    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+    let (mut ws, _) = tokio_tungstenite::client_async_tls_with_config(
         format!("wss://{name}:{}/frames", addr.port()),
         tcp,
         None,
         Some(tokio_tungstenite::Connector::Rustls(trusting(pem))),
     )
     .await?;
+    let viewer = uuid::Uuid::new_v4().simple().to_string();
+    let token = WSS_KEY.direct_token(&viewer, now_ms() / 1000 + 600);
+    let first = fcvm::fleet::aggregate::admit_first_message(&token);
+    ws.send(Message::Text(first.into())).await?;
     Ok(ws)
 }
 
@@ -970,7 +978,7 @@ async fn the_public_listener_serves_frames_with_tls_and_no_control_routes() {
         }],
         generation: 1,
         from_frame: 0,
-        admit_keys: Vec::new(),
+        admit_keys: vec![WSS_KEY.hex()],
     });
     let cancel = CancellationToken::new();
     let opts = Options {
@@ -1108,7 +1116,17 @@ async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
             w: 1.0,
             h: 1.0,
         },
-        tiles: vec![],
+        // One black tile, which the stats name once the layout runs.
+        tiles: vec![TileSpec {
+            id: "posted".into(),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            url: None,
+        }],
         generation: 0,
         from_frame: 0,
         admit_keys: Vec::new(),
@@ -1116,22 +1134,23 @@ async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
     tx.send(Some(layout.clone())).unwrap();
     until(true).await;
     // The supervisor posts the layout once the child answers.
-    let mut posted: Option<Layout> = None;
+    let mut tile = serde_json::Value::Null;
     for _ in 0..100 {
-        posted = http
-            .get(format!("http://{listen}/layout"))
+        let stats: serde_json::Value = http
+            .get(format!("http://{listen}/stats"))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        if posted.is_some() {
+        tile = stats["tiles"][0]["id"].clone();
+        if !tile.is_null() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(posted, Some(layout.clone()));
+    assert_eq!(tile, "posted");
     tx.send(None).unwrap();
     until(false).await;
     tx.send(Some(layout)).unwrap();
@@ -1461,9 +1480,8 @@ async fn each_tile_reconnect_carries_a_token_made_for_it() {
     );
 }
 
-/// Before its first layout an aggregator does not know whether streams need a token, so its
-/// public listener serves none: a socket opened then would keep its frames after a layout
-/// with keys arrives. A layout without keys serves anyone.
+/// Before its first layout an aggregator has no key to admit anyone with, so its public listener
+/// opens no socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_public_listener_serves_nothing_before_the_first_layout() {
     use fcvm::fleet::aggregate::public_router;
@@ -1494,7 +1512,7 @@ async fn the_public_listener_serves_nothing_before_the_first_layout() {
         tiles: vec![],
         generation: 0,
         from_frame: 0,
-        admit_keys: Vec::new(),
+        admit_keys: vec![WSS_KEY.hex()],
     });
     assert!(
         fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
@@ -1506,7 +1524,7 @@ async fn the_public_listener_serves_nothing_before_the_first_layout() {
 /// The public listener streams once per viewer: a newer stream with a token naming the same
 /// viewer (a reload, or the page's refreshed token) closes the older with 1008, and other
 /// viewers keep theirs. Past its cap a new viewer is closed with 1013; a viewer that already
-/// streams still replaces its own. Without admission keys streams are counted, never replaced.
+/// streams still replaces its own. Without an admission key it serves nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_public_listener_streams_once_per_viewer_and_up_to_its_cap() {
     use fcvm::fleet::aggregate::{admit_first_message, public_router};
@@ -1601,18 +1619,16 @@ async fn the_public_listener_streams_once_per_viewer_and_up_to_its_cap() {
     drop((a3, b));
     until(&shared, 0).await;
 
-    let open_shared = Shared::new();
-    open_shared.set_layout(layout(Vec::new()));
-    open_shared.set_stream_cap(2);
-    let addr = serve(open_shared.clone()).await;
-    let mut x = open(addr, None).await;
-    let mut y = open(addr, None).await;
-    until(&open_shared, 2).await;
-    let mut z = open(addr, None).await;
-    assert_eq!(
-        closed_with(&mut z).await,
-        Some(1013),
-        "a third anonymous stream"
-    );
-    assert!(still_open(&mut x).await && still_open(&mut y).await);
+    // A layout without a key, or with none that is one, opens it to nobody.
+    for keys in [Vec::new(), vec!["not a key".to_string()]] {
+        shared.set_layout(layout(keys.clone()));
+        let e = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == 503),
+            "{keys:?}: {e}"
+        );
+        assert_eq!(shared.open_streams(), 0);
+    }
 }

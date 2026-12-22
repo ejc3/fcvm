@@ -192,6 +192,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
                     serve.slots,
                     serve.rootless_stack,
                     std::time::Duration::from_secs(serve.stop_budget_secs),
+                    serve.wait,
                 )
                 .await
             }

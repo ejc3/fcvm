@@ -131,8 +131,8 @@ pub struct Agent {
 /// The host's aggregator.
 #[derive(Debug, Clone)]
 pub struct AggregateCfg {
-    /// Its private listener (`--listen <publish ip>:<port>`): the layout, the stats, and the
-    /// stream for host-local readers.
+    /// Its plain listener's port on loopback (`--listen`): the layout, the stats, and the
+    /// stream for readers on this host.
     pub port: u16,
     /// The command (`fcvm fleet aggregate ...`; `--listen` and the TLS arguments are added).
     pub argv: Vec<String>,
@@ -154,9 +154,10 @@ pub struct AggregatePublic {
 }
 
 impl AggregateCfg {
-    /// The aggregator's command with its listeners.
+    /// The aggregator's command with its listeners: the plain one on loopback, those that serve
+    /// browsers (TLS) on `publish_ip` and its own IPv6 address.
     pub fn command(&self, publish_ip: &str) -> (Vec<String>, String) {
-        let listen = format!("{}:{}", bracket(publish_ip), self.port);
+        let listen = crate::fleet::plain::listen_addr(publish_ip, self.port);
         let mut argv = self.argv.clone();
         if let Some(p) = &self.public {
             argv.push("--tls-file".into());
@@ -189,7 +190,7 @@ impl AggregateCfg {
 pub struct StartsCfg {
     /// The host runs nothing else (`--starts-only`), and its hello says so.
     pub only: bool,
-    /// Its private listener (`--listen <publish ip>:<port>`): `/healthz` and host-local readers.
+    /// Its plain listener's port on loopback (`--listen`): `/healthz` and readers on this host.
     pub port: u16,
     /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
     pub argv: Vec<String>,
@@ -198,9 +199,9 @@ pub struct StartsCfg {
 }
 
 impl StartsCfg {
-    /// The starts-demo command with its listeners.
+    /// The starts-demo command with its listeners, as [`AggregateCfg::command`]'s.
     pub fn command(&self, publish_ip: &str) -> (Vec<String>, String) {
-        let listen = format!("{}:{}", bracket(publish_ip), self.port);
+        let listen = crate::fleet::plain::listen_addr(publish_ip, self.port);
         let mut argv = self.argv.clone();
         if let Some(p) = &self.public {
             argv.push("--tls-file".into());
@@ -228,10 +229,50 @@ impl StartsCfg {
     }
 }
 
+/// Post the admission keys to the demo at `base`, or say why it did not take them.
+async fn post_admit_keys(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    keys: &[String],
+) -> Result<(), String> {
+    let r = http
+        .post(format!("{base}/admit-keys"))
+        .bearer_auth(token)
+        .json(&keys)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = r.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(format!("{status}: {}", r.text().await.unwrap_or_default()))
+}
+
+/// The keys to give the demo for a scene's `keys`: a list with no usable one gives way to the last
+/// that had one (`held`), so a demo started again admits the viewers the one before it did.
+fn demo_keys(held: &mut Vec<String>, keys: Vec<String>) -> Vec<String> {
+    if crate::fleet::coord::admission::AdmitKey::any_in(&keys) {
+        held.clone_from(&keys);
+    }
+    if held.is_empty() {
+        keys
+    } else {
+        held.clone()
+    }
+}
+
+/// The first wait before admission keys the demo did not take are posted again; it doubles up to
+/// [`KEYS_RETRY_MOST`] until it takes them or a scene brings others.
+const KEYS_RETRY: Duration = Duration::from_millis(250);
+const KEYS_RETRY_MOST: Duration = Duration::from_secs(30);
+
 /// Keep `argv` (`fcvm fleet starts-demo ...`; `--listen <listen>` is added) running, push the
 /// coordinator's admission keys from `scene_rx` whenever the child starts or the scene rotates,
-/// call `on_ready` when `/healthz` answers, and call `on_stopped` whenever a previously ready
-/// child exits or fails to restart so the coordinator retracts stale endpoints.
+/// call `on_ready` when it has taken them, and call `on_stopped` whenever a previously ready
+/// child exits or fails to restart so the coordinator retracts stale endpoints. A ready child
+/// that refuses a later list stays ready: it keeps the keys it has and the viewers they admit.
 async fn supervise_starts(
     argv: Vec<String>,
     listen: String,
@@ -243,13 +284,11 @@ async fn supervise_starts(
         .no_proxy()
         .build()
         .expect("an HTTP client");
-    let base = format!(
-        "http://{}",
-        crate::fleet::aggregate::child::connect_addr(&listen)
-    );
+    let base = format!("http://{listen}");
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut backoff = Duration::from_secs(1);
     let mut reported_ready = false;
+    let mut held = Vec::new();
     loop {
         let started = std::time::Instant::now();
         let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -296,22 +335,20 @@ async fn supervise_starts(
             let mut pending_keys = scene_rx
                 .borrow_and_update()
                 .as_ref()
-                .map(|s| s.admit_keys.clone());
+                .map(|s| demo_keys(&mut held, s.admit_keys.clone()));
             let mut initial_keys_delivered = false;
             let mut retry_after: Option<tokio::time::Instant> = None;
+            let mut wait = KEYS_RETRY;
+            // Why the last post failed: logged once until it changes.
+            let mut refused: Option<String> = None;
             loop {
                 if retry_after.is_none() {
                     if let Some(keys) = pending_keys.clone() {
-                        match http
-                            .post(format!("{base}/admit-keys"))
-                            .bearer_auth(&token)
-                            .json(&keys)
-                            .send()
-                            .await
-                            .and_then(|r| r.error_for_status())
-                        {
-                            Ok(_) => {
+                        match post_admit_keys(&http, &base, &token, &keys).await {
+                            Ok(()) => {
                                 pending_keys = None;
+                                refused = None;
+                                wait = KEYS_RETRY;
                                 initial_keys_delivered = true;
                                 if !reported_ready {
                                     on_ready();
@@ -319,12 +356,15 @@ async fn supervise_starts(
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "admit keys not posted to starts-demo; retrying"
-                                );
-                                retry_after =
-                                    Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                                if refused.as_ref() != Some(&e) {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "starts-demo did not take the admission keys; retrying"
+                                    );
+                                    refused = Some(e);
+                                }
+                                retry_after = Some(tokio::time::Instant::now() + wait);
+                                wait = (wait * 2).min(KEYS_RETRY_MOST);
                             }
                         }
                     }
@@ -345,10 +385,14 @@ async fn supervise_starts(
                         if let Some(keys) = scene_rx
                             .borrow_and_update()
                             .as_ref()
-                            .map(|s| s.admit_keys.clone())
+                            .map(|s| demo_keys(&mut held, s.admit_keys.clone()))
                         {
-                            pending_keys = Some(keys);
-                            retry_after = None;
+                            // A scene comes for other reasons too: the same keys wait their turn.
+                            if pending_keys.as_ref() != Some(&keys) {
+                                pending_keys = Some(keys);
+                                retry_after = None;
+                                wait = KEYS_RETRY;
+                            }
                         }
                     }
                     _ = async {
@@ -1207,7 +1251,8 @@ where
     })
     .ok();
     let (renders_tx, renders_rx) = watch::channel(None);
-    let renders_task = agent.renders.clone().map(|cfg| {
+    let renders = agent.renders.clone();
+    let renders_task = renders.clone().map(|cfg| {
         let out = out.clone();
         tokio::spawn(renders::run(cfg, renders_rx, out))
     });
@@ -1273,7 +1318,7 @@ where
     let (layout_tx, layout_rx) = watch::channel::<Option<Layout>>(None);
     let aggregator = agent.aggregate.clone().map(|a| {
         let (argv, listen) = a.command(&cfg.publish_ip);
-        let report = a.report(slot::frame_url(&cfg.frame_host, a.port));
+        let report = a.report(format!("ws://{listen}/frames"));
         let out = out.clone();
         tokio::spawn(crate::fleet::aggregate::child::supervise(
             argv,
@@ -1286,8 +1331,7 @@ where
     });
     let starts_task = agent.starts.clone().map(|s| {
         let (argv, listen) = s.command(&cfg.publish_ip);
-        let stream_url = format!("ws://{}:{}/starts/v1", bracket(&cfg.frame_host), s.port);
-        let report = s.report(stream_url);
+        let report = s.report(format!("ws://{listen}/starts/v1"));
         let out_ready = out.clone();
         let out_stopped = out.clone();
         tokio::spawn(supervise_starts(
@@ -1323,6 +1367,9 @@ where
         };
         match msg {
             CoordMsg::Scene(s) => {
+                if let Some(r) = &renders {
+                    r.admit_keys(&s.admit_keys);
+                }
                 scene_tx.send_replace(Some(s));
             }
             CoordMsg::Budget(b) => {
@@ -1685,6 +1732,50 @@ mod tests {
         assert!(refuse < phones, "refused before the GPUs are split");
     }
 
+    /// The aggregator's and starts-demo's plain listeners are on loopback whatever the host
+    /// publishes on, and their TLS ones on the publish address and their own IPv6 address.
+    #[test]
+    fn the_plain_listeners_are_on_loopback() {
+        let public = super::AggregatePublic {
+            tls_file: "/run/tls.json".into(),
+            v4_port: 20216,
+            ipv4: Some("192.0.2.7".into()),
+            ipv6: Some("2001:db8::1".parse().unwrap()),
+        };
+        for publish_ip in ["0.0.0.0", "192.0.2.7", "::"] {
+            let aggregate = super::AggregateCfg {
+                port: 20300,
+                argv: vec!["fcvm".into()],
+                public: Some(public.clone()),
+            }
+            .command(publish_ip);
+            let starts = super::StartsCfg {
+                only: false,
+                port: 20310,
+                argv: vec!["fcvm".into()],
+                public: Some(public.clone()),
+            }
+            .command(publish_ip);
+            for ((argv, listen), port) in [(aggregate, 20300), (starts, 20310)] {
+                assert_eq!(listen, format!("127.0.0.1:{port}"), "{publish_ip}");
+                assert!(!argv.contains(&"--listen".to_string()), "{argv:?}");
+                let tls: Vec<&String> = argv
+                    .iter()
+                    .zip(argv.iter().skip(1))
+                    .filter(|(a, _)| *a == "--tls-listen")
+                    .map(|(_, v)| v)
+                    .collect();
+                assert_eq!(
+                    tls,
+                    [
+                        &format!("{}:20216", super::bracket(publish_ip)),
+                        &"[2001:db8::1]:443".to_string()
+                    ]
+                );
+            }
+        }
+    }
+
     /// A Python stand-in for starts-demo in `dir`: its command, and a file that keeps it alive.
     /// It exits when that file is closed, by the test or by the kernel when the test dies.
     ///
@@ -1817,6 +1908,144 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
             "expected admit_keys posted, got {posted:?}"
         );
         assert_no_server_is_left(listen_addr).await;
+    }
+
+    /// A demo started again is given the last usable keys, not a later list with none.
+    #[tokio::test]
+    async fn a_starts_demo_started_again_gets_the_last_usable_keys() {
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+        let dir = tempfile::tempdir().unwrap();
+        let posts = dir.path().join("posts");
+        let (command, alive) = python_stand_in(
+            dir.path(),
+            &format!(
+                r#"import http.server, os, sys
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/exit": os._exit(0)
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        with open({posts:?}, "a") as f: f.write(str(os.getpid()) + " " + body + "\n")
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                posts = posts.to_string_lossy()
+            ),
+        );
+        let mut scene =
+            fleet_core::protocol::SharedScene::new(&fleet_core::scene::Scene::new(0), 16.0 / 9.0);
+        let usable = "5a".repeat(32);
+        scene.admit_keys = vec![usable.clone()];
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene.clone()));
+        let sup = tokio::spawn(super::supervise_starts(
+            command,
+            listen_addr.to_string(),
+            scene_rx,
+            || {},
+            || {},
+        ));
+        // The first list each demo was posted, by its process id.
+        let firsts = || -> Vec<(String, String)> {
+            let mut seen: Vec<(String, String)> = Vec::new();
+            for l in std::fs::read_to_string(&posts).unwrap_or_default().lines() {
+                let (pid, body) = l.split_once(' ').unwrap();
+                if seen.iter().all(|(p, _)| p != pid) {
+                    seen.push((pid.into(), body.into()));
+                }
+            }
+            seen
+        };
+        let demos = |n: usize| {
+            let firsts = &firsts;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                    while firsts().len() < n {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("a demo that was given keys");
+            }
+        };
+        demos(1).await;
+        scene.admit_keys = vec!["zz".into()];
+        scene_tx.send_replace(Some(scene));
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let _ = http.get(format!("http://{listen_addr}/exit")).send().await;
+        demos(2).await;
+        sup.abort();
+        drop((scene_tx, alive));
+        assert_no_server_is_left(listen_addr).await;
+        assert!(firsts()[1].1.contains(&usable), "{:?}", firsts());
+    }
+
+    /// Keys the demo refuses are posted again after waits that double, not four times a second.
+    /// The waits are measured where they can only be too short: a sleep is never early.
+    #[tokio::test]
+    async fn supervise_starts_backs_off_while_the_keys_are_refused() {
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+        let dir = tempfile::tempdir().unwrap();
+        let times = dir.path().join("posts");
+        let (command, alive) = python_stand_in(
+            dir.path(),
+            &format!(
+                r#"import http.server, sys, time
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        with open({times:?}, "a") as f: f.write(str(time.monotonic()) + "\n")
+        self.send_response(422); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                times = times.to_string_lossy()
+            ),
+        );
+        let mut scene =
+            fleet_core::protocol::SharedScene::new(&fleet_core::scene::Scene::new(0), 16.0 / 9.0);
+        scene.admit_keys = vec!["zz".into()];
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene));
+        let sup = tokio::spawn(super::supervise_starts(
+            command,
+            listen_addr.to_string(),
+            scene_rx,
+            || panic!("ready without keys"),
+            || {},
+        ));
+        let posts = || -> Vec<f64> {
+            std::fs::read_to_string(&times)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.parse().unwrap())
+                .collect()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while posts().len() < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("five posts");
+        assert!(!sup.is_finished());
+        sup.abort();
+        drop((scene_tx, alive));
+        assert_no_server_is_left(listen_addr).await;
+        let p = posts();
+        let waits: Vec<f64> = p.windows(2).map(|w| w[1] - w[0]).collect();
+        for (wait, least) in waits.iter().zip([0.25, 0.5, 1.0, 2.0]) {
+            assert!(*wait >= least * 0.99, "{waits:?}");
+        }
     }
 
     #[tokio::test]

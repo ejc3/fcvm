@@ -4,6 +4,7 @@
 // slow image, the recorded table, the mode's words, and a 360 px screen.
 
 import { expect, test, type Page } from "@playwright/test";
+import { NO_VIDEO_TILE } from "../core/novideo.ts";
 import { referenceRows } from "../core/pages.ts";
 import { isPageText, UNREACHABLE, WAITING } from "../core/pages-text.ts";
 import { RENDERS_REFERENCE } from "../core/renders-reference.gen.ts";
@@ -129,6 +130,52 @@ test("a draining host (state.renders.draining): every tile says so while its soc
   await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(2 * r.pages.length, { timeout: 3000 });
   expect(await page.evaluate(() => window.__pages!.frames.getState().link)).toMatchObject({ phase: "connecting", round: 0, family: "v6" });
   await admin("/mock/renders", { reset: true });
+});
+
+test("a host that refuses this viewer's admission reads as unreachable, and shows no picture", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await admin("/mock/renders", { refuse_admission: true });
+  await openPages(page);
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(2 * r.pages.length, { timeout: 30_000 });
+  await expect(page.getByTestId("pg-img")).toHaveCount(0);
+  await admin("/mock/renders", { refuse_admission: false });
+  await expect(page.getByTestId("pg-img").first()).toBeVisible({ timeout: 30_000 });
+});
+
+test("a full house: the page says why it is dark and opens no socket, then one press moves the seat from this browser's other tab", async ({ browser }) => {
+  await admin("/mock/seats", { seats: 1 });
+  const mine = await browser.newContext();
+  const stranger = await browser.newContext();
+  const images = (p: Page) => p.getByTestId("pg-img").count();
+  const saying = (p: Page, words: string) => p.locator(`[data-testid="pg-tile"][data-status="${words}"]`).count();
+  try {
+    const total = 2 * (await mockRenders())!.pages.length;
+    const first = await mine.newPage();
+    await openPages(first);
+    await expect.poll(() => images(first), { timeout: 20_000 }).toBeGreaterThan(0);
+
+    const late = await stranger.newPage();
+    await openPages(late);
+    await expect(late.getByTestId("no-video")).toHaveText("1 pages on your network are showing live video, the most one network may have. It starts here by itself as soon as there is room.");
+    await expect(late.getByTestId("watch-here")).toHaveCount(0);
+    await expect.poll(() => saying(late, NO_VIDEO_TILE)).toBe(total);
+    expect(await late.evaluate(() => window.__pages!.frames.opens)).toEqual([]);
+
+    const second = await mine.newPage();
+    await openPages(second);
+    await second.getByRole("button", { name: "Watch here instead" }).click();
+    await expect.poll(() => images(second), { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(second.getByTestId("no-video")).toHaveCount(0);
+    // The tab it moved from keeps its last images under the words, and tries nothing.
+    await expect(first.getByTestId("no-video")).toContainText("You moved the live video to another tab.");
+    await expect.poll(() => saying(first, NO_VIDEO_TILE)).toBe(total);
+    expect(await saying(first, UNREACHABLE)).toBe(0);
+    expect(await first.evaluate(() => window.__pages!.frames.getState().link.phase)).toBe("none");
+  } finally {
+    await mine.close();
+    await stranger.close();
+    await admin("/mock/seats", { seats: null });
+  }
 });
 
 test("with no IPv6 the IPv4 name is used", async ({ page }) => {
