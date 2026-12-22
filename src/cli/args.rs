@@ -638,9 +638,29 @@ pub struct FleetCoordArgs {
     )]
     pub renders_subnets: Vec<crate::fleet::coord::hosts::Regional>,
 
+    /// A launch template of the Starts host (`<region>:<name>`, repeatable, one region). With
+    /// any, the coordinator runs one such CPU host while a visible viewer shows Starts mode
+    /// and 120 s longer, on spot only: the GPU hosts serve the mode until it does and
+    /// whenever spot is refused. Its instances are tagged `Purpose=fcvm-fleet-starts`.
+    #[arg(
+        long = "starts-template",
+        env = "FLEET_STARTS_TEMPLATES",
+        value_delimiter = ','
+    )]
+    pub starts_templates: Vec<crate::fleet::coord::hosts::Regional>,
+
+    /// A subnet the Starts host may launch in (`<region>:<subnet id>`, repeatable); the
+    /// region of the --starts-template needs at least one
+    #[arg(
+        long = "starts-subnet",
+        env = "FLEET_STARTS_SUBNETS",
+        value_delimiter = ','
+    )]
+    pub starts_subnets: Vec<crate::fleet::coord::hosts::Regional>,
+
     /// Sleep with no active viewer (no tiles, every VM stopped) and wake for the next one,
     /// on hosts the coordinator does not launch (a fixed host, a test box). Implied by any
-    /// --host-template or --renders-template.
+    /// --host-template, --renders-template or --starts-template.
     #[arg(long)]
     pub sleep_when_idle: bool,
 

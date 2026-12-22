@@ -755,6 +755,15 @@ pub fn gpu_key(host: &str, sbdf: &str) -> String {
     format!("{host}/{sbdf}")
 }
 
+/// Whether a host that runs only the Starts demo is wanted (`crate::apply`'s `starts_step`).
+/// The launcher of those hosts follows `wanted`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartsDemand {
+    pub wanted: bool,
+    /// Wanted with no visible viewer of the mode since then.
+    pub idle_since: Option<u64>,
+}
+
 /// The part of the state compared after each event to decide whether the version moves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fleet {
@@ -834,6 +843,12 @@ pub struct Fleet {
     /// Viewers whose page reported it is hidden; they do not count as active.
     #[serde(default)]
     pub hidden: std::collections::BTreeSet<String>,
+    /// Viewers whose page shows Starts mode, hidden or not.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub starts_viewers: std::collections::BTreeSet<String>,
+    /// Whether the fleet should run a host for the Starts demo alone.
+    #[serde(default)]
+    pub starts_demand: StartsDemand,
     /// fcvm slots whose VM is starting before they join the wall.
     #[serde(default)]
     pub warming: std::collections::BTreeSet<u32>,
@@ -1019,6 +1034,8 @@ impl State {
                 quarantined: BTreeMap::new(),
                 released_reports: BTreeMap::new(),
                 hidden: Default::default(),
+                starts_viewers: Default::default(),
+                starts_demand: StartsDemand::default(),
                 warming: Default::default(),
                 power: Power {
                     last_arrival_at: Some(now_ms),
@@ -1144,6 +1161,12 @@ impl State {
         // Viewer ids restart with the process, so which were hidden means nothing now.
         f.viewers.clear();
         f.hidden.clear();
+        f.starts_viewers.clear();
+        // The pages that kept a Starts host are reconnecting: it has the whole linger again
+        // for them, or every deploy would terminate a host in use.
+        if f.starts_demand.wanted {
+            f.starts_demand.idle_since = Some(now_ms);
+        }
         f.degraded.clear();
         // The hour without a new viewer runs on across a restart: the pages that reconnect
         // to the new process are not arrivals.

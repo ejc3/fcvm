@@ -42,6 +42,9 @@ pub const EC2_LAUNCH_WINDOW_MS: u64 = 600_000;
 /// (`--ec2-tiles`) in 10 minutes, one every two minutes, or 40 single relaunches. The owner's
 /// scheduled races (`--race-every`) are not counted.
 pub const EC2_LAUNCH_BUDGET: usize = 40;
+/// How long a Starts host is kept after the last visible viewer of the mode: a reload, a
+/// switch to another mode and back, or a locked phone does not cost a boot.
+pub const STARTS_LINGER_MS: u64 = 120_000;
 
 /// Give `before` the bookkeeping of `after`: state that nobody sees and that a tick moves on
 /// its own (the per-client limits it forgets, the budget's round clock, smoothed fit and
@@ -84,6 +87,7 @@ pub fn apply(mut state: State, event: &Event) -> State {
     if state.fleet.power.state != power {
         retile(&mut state.fleet, &state.config, event.at());
     }
+    starts_step(&mut state.fleet, event.at());
     let mut before = before;
     same_bookkeeping(&mut before, &state.fleet);
     let changed = receipt.is_some() || state.fleet != before;
@@ -340,7 +344,10 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             None
         }
         Event::Visibility {
-            viewer, visible, ..
+            viewer,
+            visible,
+            starts,
+            ..
         } => {
             let f = &mut state.fleet;
             if f.viewers.contains_key(viewer) {
@@ -348,6 +355,11 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     f.hidden.remove(viewer);
                 } else {
                     f.hidden.insert(viewer.clone());
+                }
+                if *starts {
+                    f.starts_viewers.insert(viewer.clone());
+                } else {
+                    f.starts_viewers.remove(viewer);
                 }
             }
             None
@@ -485,6 +497,7 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
         Event::ViewerLeft { viewer, .. } => {
             state.fleet.viewers.remove(viewer);
             state.fleet.hidden.remove(viewer);
+            state.fleet.starts_viewers.remove(viewer);
             // A viewer that leaves gives its GPU back.
             let mine: Vec<u32> = state
                 .fleet
@@ -858,6 +871,23 @@ fn image_complete(f: &Fleet) -> bool {
             .values()
             .chain(f.lambda.values())
             .all(|s| running(s) || s.observed.phase == "waiting_capacity")
+}
+
+/// A host for the Starts demo alone is wanted while a visible viewer shows the mode and the
+/// fleet does not sleep, and [`STARTS_LINGER_MS`] longer; asleep, at once not.
+fn starts_step(f: &mut Fleet, at: u64) {
+    let watched = f.starts_viewers.iter().any(|v| !f.hidden.contains(v));
+    let d = &mut f.starts_demand;
+    if f.power.state == "asleep" {
+        *d = StartsDemand::default();
+    } else if watched {
+        *d = StartsDemand {
+            wanted: true,
+            idle_since: None,
+        };
+    } else if d.wanted && at >= *d.idle_since.get_or_insert(at) + STARTS_LINGER_MS {
+        *d = StartsDemand::default();
+    }
 }
 
 /// Sleep after `idle_scale_down_secs` with no active viewer, or once no viewer has arrived

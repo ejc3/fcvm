@@ -302,10 +302,11 @@ bake)
   rm -rf /var/lib/fcvm-fleet/store
   # Kitesurf's tarballs, npm and pnpm caches, Bazel's download cache and Bazelisk are the build's
   # alone; the engines run from src (its node_modules hold their own files) and the bundle from
-  # Bazel's output root, which stays whole.
+  # Bazel's output root, which stays whole. Lock files are packed: an exclude's "*" crosses "/",
+  # and Kitesurf tracks lock files that its seal covers.
   python3 "$HERE/../host/store-pack.py" /mnt/fcvm-btrfs /var/lib/fcvm-fleet/store "${STORE_PARTS:-16}" \
       --exclude=./vm-disks --exclude=./state --exclude=./cache --exclude='./cargo-target*' \
-      --exclude='./*.lock' --exclude=./renders --exclude='./snapshots/*/disk-shards' \
+      --exclude=./renders --exclude='./snapshots/*/disk-shards' \
       --exclude=./kitesurf/downloads --exclude=./kitesurf/npm-cache --exclude=./kitesurf/pnpm-store \
       --exclude=./kitesurf/cache --exclude=./kitesurf/bazelisk
   ls -la /var/lib/fcvm-fleet/store

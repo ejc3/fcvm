@@ -1,11 +1,14 @@
-//! The GPU hosts, and pages mode's host. The coordinator launches and terminates them
+//! The GPU hosts, pages mode's host and the Starts host. The coordinator launches and terminates them
 //! itself, from the launch templates of each host group ([`HostConfig`]): none while the
 //! fleet is asleep, `awake_hosts` in all its regions together otherwise. Each group runs its
 //! own [`run`] over the same power state, and lists, launches and terminates only its own
 //! class's instances ([`HostClass`]), so its on-demand count and cap and its degraded
 //! component are its own. Pages mode's host group is one host in one region, with an
 //! on-demand cap of one; it reports nothing a wake's record or the wall's tiling counts GPU
-//! hosts by.
+//! hosts by. The Starts host's group is one spot host in one region, never on demand, and
+//! follows the demand for it instead of the power state: awake while a visible viewer shows
+//! Starts mode and 120 s longer, asleep otherwise and while the fleet sleeps
+//! (`fleet_core::state::StartsDemand`). It reports nothing of the wall's either.
 //!
 //! A group's regions are preferences, in the order given (`--host-template`, the first
 //! template of each region places it). A group short of hosts asks EC2 for the shortfall on
@@ -24,7 +27,8 @@
 //! (no capacity in either market, or the on-demand cap reached) asks again after
 //! `capacity_retry`, spot in the first region first. A launch left short by the account's
 //! quota (`VcpuLimitExceeded`, `MaxSpotInstanceCountExceeded`) also marks the coordinator
-//! degraded (`scale` for the GPU hosts, `scale-renders` for pages mode's host). Hosts over
+//! degraded (`scale` for the GPU hosts, `scale-renders` for pages mode's host,
+//! `scale-starts` for the Starts host). Hosts over
 //! `awake_hosts` are terminated on demand first, pending before running, and in a later
 //! region before an earlier one; only the hosts of regions listed in the pass count for it.
 //! Asleep, every host of the fleet is terminated; the next wake tries spot first again. With
@@ -35,8 +39,8 @@
 //! refused spot launch about 10 s after that, and never moved a spot group's capacity to on
 //! demand itself.
 //!
-//! Hosts are found by their tags (`Purpose=fcvm-fleet-host`, or `fcvm-fleet-renders` for
-//! pages mode's host, and `Fleet=<fleet>`), so a restarted coordinator keeps the hosts an
+//! Hosts are found by their tags (`Purpose=fcvm-fleet-host`, `fcvm-fleet-renders` for
+//! pages mode's host or `fcvm-fleet-starts` for the Starts host, and `Fleet=<fleet>`), so a restarted coordinator keeps the hosts an
 //! earlier one launched. A host that is reclaimed (spot) or
 //! stops is replaced: the regions are listed every `poll` while a wake's hosts come up and
 //! every `liveness` while they run. An instance just launched counts as pending while lists
@@ -145,6 +149,9 @@ pub enum HostClass {
     /// The CPU host that runs pages mode alone (`--renders-template`): no GPU, no place on
     /// the wall and no part in a wake's record.
     Renders,
+    /// The CPU host that runs the Starts demo alone (`--starts-template`), only while it is
+    /// watched: no GPU, no place on the wall and no part in a wake's record.
+    Starts,
 }
 
 impl HostClass {
@@ -153,6 +160,7 @@ impl HostClass {
         match self {
             HostClass::Gpu => "fcvm-fleet-host",
             HostClass::Renders => "fcvm-fleet-renders",
+            HostClass::Starts => "fcvm-fleet-starts",
         }
     }
 
@@ -161,6 +169,7 @@ impl HostClass {
         match self {
             HostClass::Gpu => "scale",
             HostClass::Renders => "scale-renders",
+            HostClass::Starts => "scale-starts",
         }
     }
 
@@ -169,6 +178,7 @@ impl HostClass {
         match self {
             HostClass::Gpu => "GPU host",
             HostClass::Renders => "renders host",
+            HostClass::Starts => "Starts host",
         }
     }
 
@@ -177,6 +187,7 @@ impl HostClass {
         match self {
             HostClass::Gpu => ("--host-template", "--host-subnet"),
             HostClass::Renders => ("--renders-template", "--renders-subnet"),
+            HostClass::Starts => ("--starts-template", "--starts-subnet"),
         }
     }
 }
@@ -1176,8 +1187,8 @@ pub async fn run(
         }
         // The hosts kept for the awake capacity, once every region is listed and holds that
         // many: the side then needs no place for a GPU no connected host listed (#1517).
-        // Only the GPU hosts are the wall's: pages mode's host has no GPU, and is no host of
-        // a wake's record.
+        // Only the GPU hosts are the wall's: pages mode's host and the Starts host have no
+        // GPU, and are no hosts of a wake's record.
         let gpu = cfg.class == HostClass::Gpu;
         let expected = expected_hosts(&listed, want, &leaving);
         if gpu && last_expected.as_ref() != Some(&expected) {
