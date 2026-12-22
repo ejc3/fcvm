@@ -87,7 +87,7 @@ pub fn record(dir: &Path, memory: &PageTable) -> Result<Used> {
     let new = dir.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
     let install = || -> Result<()> {
         let mut file = File::create_new(&new)?;
-        crate::storage::handover::hand_new_file(&file, dir, &new);
+        crate::storage::handover::hand_new_file(&file, &new);
         file.write_all(&bytes_of(&id, &entries))?;
         file.sync_all()?;
         Ok(std::fs::rename(&new, dir.join(FILE))?)

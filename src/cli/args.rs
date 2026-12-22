@@ -660,6 +660,13 @@ pub struct FleetCoordArgs {
     )]
     pub starts_subnets: Vec<crate::fleet::coord::hosts::Regional>,
 
+    /// A host the coordinator does not launch whose agent dials it (the agent's --host name,
+    /// repeatable). Needed beside any --host-template, --renders-template or --starts-template,
+    /// with which every other dialing host must be an instance the coordinator launched. The
+    /// name is all that is checked, so protect /agent with --agent-access-aud
+    #[arg(long = "fixed-host", env = "FLEET_FIXED_HOSTS", value_delimiter = ',')]
+    pub fixed_hosts: Vec<String>,
+
     /// Sleep with no active viewer (no tiles, every VM stopped) and wake for the next one,
     /// on hosts the coordinator does not launch (a fixed host, a test box). Implied by any
     /// --host-template, --renders-template or --starts-template.
@@ -2227,7 +2234,8 @@ pub struct SnapshotExportArgs {
     pub output: Option<std::path::PathBuf>,
 
     /// Leave the data of the image disk out of the stream, for a reader that has it from an
-    /// earlier export and puts it back in its place. DIGEST is the disk's `sha256` in the trailer
+    /// earlier export and puts it back in its place. `fcvm snapshot import` refuses the archive
+    /// until that is done. DIGEST is the disk's `sha256` in the trailer
     /// of that archive. Fails before the first byte of the stream unless this host has exported
     /// the disk whole since it started, with that digest, and the disk is unchanged since.
     #[arg(long, value_name = "DIGEST", conflicts_with = "output")]
