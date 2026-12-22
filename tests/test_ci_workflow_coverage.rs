@@ -4119,10 +4119,26 @@ fn workflow_jobs_reach_apt_only_through_the_script() {
                          to the primary archive, and only the script does that.",
                         line.trim()
                     );
-                    assert!(
-                        step.get("working-directory").is_none(),
-                        "{file}: job `{job_label}` calls {helper} from a step with a \
-                         working-directory, where that path does not resolve"
+                    // Where the step runs: its own directory, else the job's default, else the
+                    // workflow's. fleet-web-reads runs in fleet/web unless a step says `.`.
+                    let default = |of: &Value| {
+                        of.get("defaults")?
+                            .get("run")?
+                            .get("working-directory")?
+                            .as_str()
+                            .map(str::to_string)
+                    };
+                    let runs_in = step
+                        .get("working-directory")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| default(job))
+                        .or_else(|| default(&wf))
+                        .unwrap_or_else(|| ".".into());
+                    assert_eq!(
+                        runs_in, ".",
+                        "{file}: job `{job_label}` calls {helper} from `{runs_in}`, where that \
+                         path does not resolve"
                     );
                     // sudo resets the environment: without RUNNER_TEMP the call does not see
                     // the fallback the job's other calls moved to.
