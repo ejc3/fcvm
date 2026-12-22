@@ -1046,6 +1046,19 @@ def starts_talk(receive, send, receipts=starts_receipts):
     return ["the Starts agent sent no report that the demo is served"]
 
 
+def vms_running(proc=Path("/proc")):
+    """The Firecracker processes on this host that have not ended, by the name the kernel keeps of
+    their binary (the store's firecracker-<profile>-<sha>.bin, cut to 15 characters)."""
+    count = 0
+    for stat_file in proc.glob("[0-9]*/stat"):
+        try:
+            name, _, rest = stat_file.read_text().partition("(")[2].rpartition(")")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        count += name.startswith("firecracker") and rest.split()[0] not in ("Z", "X")
+    return count
+
+
 def starts_unit_proof():
     """(passed, failures): the image's own Starts unit, as a Starts host starts it.
     systemd-analyze verify accepts the installed unit, and its own words ([Service] settings,
@@ -1102,10 +1115,11 @@ def starts_unit_proof():
                     agent.kill()
                     agent.wait()
         # The clones are in cgroups of their own, outside the unit's: each ends with its parent.
-        left = subprocess.run(["pgrep", "-x", "firecracker"], stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, timeout=60).stdout.split()
+        deadline = time.monotonic() + STARTS_STOP_SECONDS
+        while (left := vms_running()) and time.monotonic() < deadline:
+            time.sleep(0.5)
         if left:
-            failures.append(f"the Starts agent left {len(left)} VMs running")
+            failures.append(f"the Starts agent left {left} VMs running")
     return not failures, failures
 
 

@@ -4762,33 +4762,50 @@ class StartsUnitProofTests(unittest.TestCase):
                     self.assertEqual(guest.plain(failures), failures)
             self.assertTrue(guest.starts_receipts("ws://127.0.0.1:1/starts/v1"))
 
-    def proof(self, *, verify=0, talk=(), code=0, left="", script="cat >/dev/null"):
+    def proof(self, *, verify=0, talk=(), code=0, left=0, script="cat >/dev/null"):
         """starts_unit_proof with `script` for the transient unit."""
         ran = []
         def run(argv, **kwargs):
             ran.append(argv)
             if argv[0] == "systemd-analyze":
                 return SimpleNamespace(returncode=verify, stdout="", stderr="")
-            if argv[0] == "pgrep":
-                return SimpleNamespace(returncode=0 if left else 1, stdout=left, stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         real = tempfile.TemporaryDirectory
         with real() as directory, patch.object(guest, "STARTS_UNIT", RENDERS / "fcvm-fleet-starts-agent.service"), \
                 patch.object(guest.tempfile, "TemporaryDirectory", lambda dir=None: real(dir=directory)), \
                 patch.object(guest, "unit_command", lambda *a: ["bash", "-c", script + f"; exit {code}"]), \
                 patch.object(guest, "starts_talk", lambda *a: list(talk)), patch.object(guest, "STARTS_STOP_SECONDS", 2), \
+                patch.object(guest, "vms_running", lambda: left), \
                 patch.object(guest.subprocess, "run", side_effect=run):
             return guest.starts_unit_proof(), ran
 
     def test_the_proof_ends_the_unit_and_counts_what_it_left(self):
         self.assertEqual(self.proof()[0], (True, []))
-        for case in ({"verify": 1}, {"talk": ["no hello"]}, {"code": 3}, {"left": "12\n13\n"}, {"script": "exec sleep 60"}):
+        for case in ({"verify": 1}, {"talk": ["no hello"]}, {"code": 3}, {"left": 2}, {"script": "exec sleep 60"}):
             with self.subTest(case=case):
                 (ok, failures), ran = self.proof(**case)
                 self.assertIs(ok, False)
                 self.assertEqual(len(failures), 1, failures)
                 self.assertEqual(guest.plain(failures), failures)
         self.assertIn(["systemctl", "stop", guest.STARTS_UNIT_CHECK], ran)
+
+    def test_a_running_vm_is_counted_by_the_name_the_kernel_keeps(self):
+        # A clone's Firecracker is the store's firecracker-<profile>-<sha>.bin, whose name the
+        # kernel cuts to 15 characters: `pgrep -x firecracker` found none of 46 on a host.
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory, "firecracker-default-0123456789ab.bin")
+            shutil.copy(shutil.which("sleep"), binary)
+            before = guest.vms_running()
+            vm = subprocess.Popen([str(binary), "600"])
+            try:
+                self.assertEqual(guest.vms_running(), before + 1)
+                vm.kill()
+                # dead and not yet waited for: no VM
+                os.waitid(os.P_PID, vm.pid, os.WEXITED | os.WNOWAIT)
+                self.assertEqual(guest.vms_running(), before)
+            finally:
+                vm.kill()
+                vm.wait()
 
 
 class RendersGuestTests(unittest.TestCase):
