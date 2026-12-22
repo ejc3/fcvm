@@ -364,7 +364,7 @@ build)
   podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar
   rm -f /mnt/fcvm-btrfs/starts.oci.tar
   # The rate is this host's: it shares its cores with the wall and the other modes.
-  printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet --starts-rate 200"\n' > /etc/fcvm-fleet/starts.env
+  printf 'STARTS_AGENT_ARGS="--starts-image localhost/fcvm-starts:fleet --starts-rate 300"\n' > /etc/fcvm-fleet/starts.env
   step minecraft-image
   # Minecraft mode: the tile image, in root's store for the agent (--minecraft), started after
   # the checkout. The agent makes its gold snapshot when it starts.

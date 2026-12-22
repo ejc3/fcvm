@@ -2815,6 +2815,6 @@ async fn a_starts_only_agent_refuses_the_walls_and_a_rate_must_be_given() {
         .expect("the image writes the agent's Starts words")
         .0;
     let agent = parse(words).unwrap_or_else(|e| panic!("{words}: {e}"));
-    assert_eq!(agent.starts_rate, Some(200));
+    assert_eq!(agent.starts_rate, Some(300));
     assert!(!agent.starts_only);
 }
