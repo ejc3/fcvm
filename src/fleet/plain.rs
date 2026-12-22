@@ -17,17 +17,22 @@ pub fn listen_addr(publish_ip: &str, port: u16) -> String {
     std::net::SocketAddr::new(ip, port).to_string()
 }
 
-/// Bind a plain listener, which must be on loopback: every address `addr` names is.
-pub async fn bind(addr: &str) -> Result<TcpListener> {
+/// The addresses `option`'s value names for a plain listener, which must all be on loopback.
+pub async fn addresses(option: &str, addr: &str) -> Result<Vec<std::net::SocketAddr>> {
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(addr)
         .await
-        .with_context(|| format!("--listen {addr}"))?
+        .with_context(|| format!("{option} {addr}"))?
         .collect();
     anyhow::ensure!(
         !addrs.is_empty() && addrs.iter().all(|a| a.ip().to_canonical().is_loopback()),
-        "--listen {addr} is not a loopback address; --tls-listen serves other machines"
+        "{option} {addr} is not a loopback address: other machines are served over TLS"
     );
-    TcpListener::bind(&addrs[..])
+    Ok(addrs)
+}
+
+/// Bind the plain listener of `--listen`.
+pub async fn bind(addr: &str) -> Result<TcpListener> {
+    TcpListener::bind(&addresses("--listen", addr).await?[..])
         .await
         .with_context(|| format!("listening on {addr}"))
 }

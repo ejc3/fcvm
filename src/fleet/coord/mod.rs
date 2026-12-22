@@ -1795,6 +1795,16 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     {
         bail!("--ec2-aggregate-listen needs --ec2-aggregate-url or --ec2-aggregate-tls (how browsers reach it)");
     }
+    // The aggregators run beside the coordinator, which would refuse any other `--listen` at
+    // every start.
+    for (option, addr) in [
+        ("--ec2-aggregate-listen", &args.ec2_aggregate_listen),
+        ("--broadcast-listen", &args.broadcast_listen),
+    ] {
+        if let Some(addr) = addr {
+            crate::fleet::plain::addresses(option, addr).await?;
+        }
+    }
     let secrets_region = || {
         args.secrets_region
             .clone()
@@ -2002,12 +2012,10 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             )))
         }
     };
-    let ec2_local = args.ec2_aggregate_listen.as_ref().map(|l| {
-        format!(
-            "ws://{}/frames",
-            crate::fleet::aggregate::child::connect_addr(l)
-        )
-    });
+    let ec2_local = args
+        .ec2_aggregate_listen
+        .as_ref()
+        .map(|l| format!("ws://{l}/frames"));
     // With host templates the coordinator launches its hosts, so a dialed agent must be on one
     // of them or on a fixed host named to it.
     let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.launched.is_empty())
@@ -2486,6 +2494,32 @@ mod power_tests {
             "--host-subnet",
             "us-east-1:subnet-0123456789abcdef0"
         ])));
+    }
+
+    /// The aggregators the coordinator runs beside itself listen on loopback: another address is
+    /// refused at its start, naming the option, not left to a child that exits at every start.
+    #[tokio::test]
+    async fn an_aggregator_listener_off_loopback_is_refused_at_the_start() {
+        for (option, with) in [
+            (
+                "--ec2-aggregate-listen",
+                ["--ec2-aggregate-url", "ws://192.0.2.7:1/frames"],
+            ),
+            ("--broadcast-listen", ["--broadcast-file", "/nonexistent"]),
+        ] {
+            for addr in ["0.0.0.0:20300", "[::]:20300", "192.0.2.7:20300"] {
+                let args = coord(&[option, addr, with[0], with[1]]);
+                let e = tokio::time::timeout(std::time::Duration::from_secs(60), super::run(args))
+                    .await
+                    .expect("the coordinator started with it")
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    e.starts_with(&format!("{option} {addr} is not a loopback address")),
+                    "{e}"
+                );
+            }
+        }
     }
 
     /// The two limits of the arrival rule come from their flags or from the environment (the
