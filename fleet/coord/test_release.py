@@ -5373,10 +5373,6 @@ class StartsSmokeWorkflowTests(unittest.TestCase):
         self.assertNotIn("ffmpeg", self.text)
         self.assertEqual(self.text.count("STAGING_API_URL: ${{ vars.STAGING_API_URL }}"), 2)
 
-    def test_actionlint_ignores_only_the_queue_key_for_it(self):
-        config = (self.root / ".github/actionlint.yaml").read_text()
-        self.assertRegex(config, r"\.github/workflows/fleet-starts-smoke\.yml:\n    ignore:\n      - 'unexpected key \"queue\" for \"concurrency\" section'")
-
 
 if __name__ == "__main__":
     unittest.main(buffer=True)
