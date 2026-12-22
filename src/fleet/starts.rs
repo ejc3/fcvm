@@ -3465,7 +3465,7 @@ mod tests {
         let fake = fake_fcvm(
             dir,
             &format!(
-                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(readlink /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
+                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(stat -L -c %d:%i /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
                 started.display()
             ),
         );
@@ -3475,11 +3475,14 @@ mod tests {
     /// What a pool of `slots` in `store` writes: its arguments, its data directory, its log
     /// filter, and its standard error, which is this process's.
     fn pool_line(slots: usize, store: &Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let stderr = std::fs::metadata("/proc/self/fd/2").unwrap();
         format!(
-            "netpool serve --slots {slots} --wait|{}|{}|{}",
+            "netpool serve --slots {slots} --wait|{}|{}|{}:{}",
             store.display(),
             crate::netpool::server::SUPERVISED_LOG,
-            std::fs::read_link("/proc/self/fd/2").unwrap().display()
+            stderr.dev(),
+            stderr.ino()
         )
     }
 
