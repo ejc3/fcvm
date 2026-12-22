@@ -648,7 +648,10 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   slots run. Once every placed tile of both halves runs it is `awake`; `last_wake` gives
   the wake's start, when it was complete (`awake_at`), the tiles rendering then (`gpus`,
   both halves; an EC2 place without an instance is not one) and the time between (`ms`);
-  `wakes` keeps the last 20. The EC2 half can make the image complete before a GPU host's agent has said hello (a host's slots are placed
+  `wakes` keeps the last 20. A coordinator that launches pages mode's or the Starts host
+  and has nothing that renders the wall (no `--host-template`, EC2 or Lambda tile,
+  `--agent-cmd` or `--fixed-host`) is `awake` at the event after `woke_at`, with no
+  `last_wake` entry and no race scheduled. The EC2 half can make the image complete before a GPU host's agent has said hello (a host's slots are placed
   only then), so the hosts' phases keep being recorded after the fleet is `awake`, until
   every host of the wake has `tiles_rendering`. The coordinator logs each step at info
   (`wake: started`, `wake: host phase`, `wake: host boot` with the hello's boot times,
@@ -662,13 +665,13 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   viewers: then it wakes at once, the two limits above do not sleep it, and
   `sleep_without_arrival_at` applies only after the window ends.
 - `fleet.spend` is present with `--daily-spend-usd`: today's spend against the ceiling, per
-  UTC day. The coordinator's meter prices every GPU host and EC2 tile instance the fleet runs
+  UTC day. The coordinator's meter prices every host (GPU, pages mode's and Starts) and EC2 tile the fleet runs
   every 30 s (spot at the current spot price of its type in its zone, on demand at its
   on-demand rate) and the state integrates that burn rate: `usd_today` is what the day
   cost through `at` (Unix ms of the last meter report, null before the first),
   `usd_per_hour` the current burn of `instances` instances, `ceiling_usd` the ceiling,
-  `by_backing` (present when the meter splits its rate) each backing's part, `hosts`, `ec2`
-  and `lambda`, with its own `usd_today` and `usd_per_hour` (the total alone trips the
+  `by_backing` (present when the meter splits its rate) each backing's part, `hosts` (the
+  hosts of every class), `ec2` and `lambda`, with its own `usd_today` and `usd_per_hour` (the total alone trips the
   ceiling). The meter splits it with `--lambda aws`. The Lambda tiles' instances are not
   visible to the fleet's role, so each Lambda tile is charged two g4dn.xlarge instances at
   the on-demand rate plus the Managed Instances management fee ($0.051285 an hour for a
@@ -2091,7 +2094,10 @@ Starts region, and the connection
 must come from that instance: its public IPv4 address, one of its IPv6 addresses, or an
 address in one of its delegated IPv6 prefixes (the source is `CF-Connecting-IP` with
 `--trust-cf-connecting-ip`, which a coordinator behind Cloudflare needs for this, else the
-peer address). Instance ids appear in snapshots, so the name alone proves nothing. Any other
+peer address). Instance ids appear in snapshots, so the name alone proves nothing. A host
+the coordinator does not launch is admitted by its name, given as `--fixed-host` (also
+`FLEET_FIXED_HOSTS`, comma separated; not an instance id): nothing else about it is checked,
+and its hello must fit a GPU host's. Any other
 name (another fleet's instance, a terminated one, no instance), a connection from elsewhere,
 or a listing that fails, closes the connection before the hello is applied, and the agent
 dials again. So does a hello that does not fit the class of the instance: an agent on a

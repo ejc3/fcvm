@@ -1499,6 +1499,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
                 failures: None,
             },
         ],
+        fixed: Vec::new(),
         fleet: "prod".into(),
     };
     let c = coordinator_with(Opts {
@@ -1651,6 +1652,7 @@ async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
                 regions: vec!["us-east-1".into()],
                 failures: None,
             }],
+            fixed: Vec::new(),
             fleet: "prod".into(),
         };
         let c = coordinator_with(Opts {

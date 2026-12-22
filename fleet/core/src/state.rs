@@ -81,6 +81,11 @@ pub struct Config {
     /// fleet sleeps after `idle_scale_down_secs` with no active viewer and wakes on one.
     #[serde(default)]
     pub power_managed: bool,
+    /// Nothing this coordinator runs or admits can render the wall: pages mode's host or the
+    /// Starts host is all it launches. A wake then has no image to wait for. Set from the
+    /// running flags at every start and resume, as `starts_class` is.
+    #[serde(default)]
+    pub no_wall: bool,
     /// The coordinator was started with a Starts host class (`--starts-template`). Set from the
     /// running flags at every start and resume, never from stored state (`State::resumed`).
     #[serde(default)]
@@ -285,6 +290,7 @@ impl Default for Config {
             claim_cooldown_secs: 120,
             max_borrowed: None,
             power_managed: false,
+            no_wall: false,
             starts_class: false,
             idle_scale_down_secs: 600,
             sleep_without_new_viewer_secs: 3600,

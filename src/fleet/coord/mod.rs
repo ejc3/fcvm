@@ -1580,6 +1580,18 @@ pub fn power_managed(args: &FleetCoordArgs) -> bool {
         || args.sleep_when_idle
 }
 
+/// Whether nothing can render the wall: the only hosts it launches are pages mode's and the
+/// Starts host, it has no EC2 or Lambda tile and starts no agent, and no fixed host may dial
+/// it (with a host group every other name is refused).
+pub fn no_wall(args: &FleetCoordArgs) -> bool {
+    !(args.renders_templates.is_empty() && args.starts_templates.is_empty())
+        && args.host_templates.is_empty()
+        && args.ec2 == crate::cli::FleetEc2::None
+        && args.lambda == crate::cli::FleetLambda::None
+        && args.agent_cmds.is_empty()
+        && args.fixed_hosts.is_empty()
+}
+
 /// Whether this coordinator has a Starts host class: it was given a `--starts-template`.
 pub fn starts_class(args: &FleetCoordArgs) -> bool {
     !args.starts_templates.is_empty()
@@ -1764,6 +1776,9 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     };
     // The host groups, checked before anything starts.
     let groups = host_groups(&args)?;
+    if let Some(id) = args.fixed_hosts.iter().find(|h| h.starts_with("i-")) {
+        bail!("--fixed-host {id} names an instance id, whose agent is checked by its tags and address; a fixed host is one the coordinator does not launch");
+    }
     if args.ec2_aggregate_listen.is_some()
         && args.ec2_aggregate_url.is_none()
         && !args.ec2_aggregate_tls
@@ -1804,6 +1819,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         camera_seed: args.camera_seed,
         max_borrowed: args.max_borrowed,
         power_managed: power_managed(&args),
+        no_wall: no_wall(&args),
         starts_class: starts_class(&args),
         idle_scale_down_secs: args.idle_scale_down,
         sleep_without_new_viewer_secs: args.sleep_without_new_viewer,
@@ -1982,8 +1998,8 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             crate::fleet::aggregate::child::connect_addr(l)
         )
     });
-    // With host templates the coordinator launches its GPU hosts, so a dialed agent must be on
-    // one of them.
+    // With host templates the coordinator launches its hosts, so a dialed agent must be on one
+    // of them or on a fixed host named to it.
     let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.launched.is_empty())
         .then(|| {
             Arc::new(agents::FleetHosts {
@@ -1997,6 +2013,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                         failures: Some(p.hello_failures.reporter()),
                     })
                     .collect(),
+                fixed: args.fixed_hosts.clone(),
                 fleet: args.fleet_name.clone(),
             }) as Arc<dyn agents::AgentIdentity>
         });
@@ -2397,6 +2414,33 @@ mod power_tests {
             },
             _ => panic!("fleet"),
         }
+    }
+
+    /// Pages mode's or the Starts host alone leaves no wall to wait for; anything that can
+    /// render one, launched, started or admitted, does not.
+    #[test]
+    fn a_coordinator_with_only_pages_or_starts_hosts_has_no_wall() {
+        for class in ["renders", "starts"] {
+            let (template, subnet) = (format!("--{class}-template"), format!("--{class}-subnet"));
+            let group = [template.as_str(), "us-east-1:t", &subnet, "us-east-1:s"];
+            assert!(super::no_wall(&coord(&group)), "{class}");
+            for wall in [
+                vec![
+                    "--host-template",
+                    "us-east-1:t",
+                    "--host-subnet",
+                    "us-east-1:s",
+                ],
+                vec!["--ec2", "fake"],
+                vec!["--agent-cmd", "fcvm fleet agent --stdio"],
+                vec!["--fixed-host", "lab-box"],
+            ] {
+                let args = [&group[..], &wall].concat();
+                assert!(!super::no_wall(&coord(&args)), "{class} {wall:?}");
+            }
+        }
+        assert!(!super::no_wall(&coord(&[])));
+        assert!(!super::no_wall(&coord(&["--sleep-when-idle"])));
     }
 
     #[test]
