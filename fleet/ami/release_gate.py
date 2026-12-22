@@ -12,9 +12,13 @@ the placement has moved (ejc3/aws#862). Instance ids are never printed or handed
 replaces them by digests (attribution_digest), the form the smoke records them in.
 
     release_gate.py status [--settle-seconds N]  (N: ask again while the release is still settling)
+    release_gate.py status --spaced              (not ready while QUIET_SECONDS holds a check back)
+    release_gate.py status --settle-seconds N --wake NUMBER --for-generation N
+                                               (in the check: whether it may wake a sleeping fleet)
     release_gate.py summary SMOKE.jsonl        (in each smoke family's job)
     release_gate.py decide --before STATUS --v4 SUMMARY --v6 SUMMARY
-    release_gate.py again --generation N --since UNIX_TIME   (start the next gate run soon)
+    release_gate.py again --generation N --since UNIX_TIME [--asleep true]
+                                               (start the next gate run soon)
 
 Only a verdict the release caused decides anything:
 - both families ran every mode's probes (each reported its summary line),
@@ -33,6 +37,7 @@ The rollback includes the failing family's hashed host and tile attribution so t
 validate it again against the live placement under the publication lock.
 """
 import argparse
+import calendar
 import hashlib
 import json
 import re
@@ -49,6 +54,7 @@ MODES = ["wall", "phones", "windows", "minecraft", "potato"]
 ALSO_PROBED = ["starts"]
 NOT_CURRENT = "a live host or tile runs an image other than the release's"
 NOT_SETTLED = "a live host is still coming up"
+NO_HOST = "no live host runs the release's host image"
 OFF_RELEASE = "has a probe served by a"
 
 # An unverified generation that is still settling, or whose run decided nothing, is looked at
@@ -61,8 +67,29 @@ WORKFLOW_FILE = "fleet-release-gate.yml"
 AGAIN_DELAY = 60
 SETTLE_POLL = 20  # seconds between two looks at a placement that is still settling
 AGAIN_SECONDS = 2 * 3600
-TITLE = re.compile(r"Fleet image release gate: generation ([0-9]+) since ([0-9]+)")
+TITLE = re.compile(r"Fleet image release gate: generation ([0-9]+) since ([0-9]+)(?: wake ([0-9]+))?")
 
+# A release that finds staging asleep has no host to smoke, and nothing else wakes staging for it:
+# generation 40 (2026-12-20) stood unverified with every run skipping the check. A look that
+# finds no release host therefore starts one run that may wake the fleet: its check's smoke
+# connects as a viewer, and the run after it finds the hosts up. Each wake starts a GPU host, and
+# each check keeps it up, so both are bounded per generation: at most WAKE_TRIES such runs, none
+# later than WAKE_SECONDS after the first, and no further run of the gate's own AGAIN_SECONDS
+# after the first. The half hour between the two leaves the last wake time for its check. A run's
+# title carries its number, so the bounds are read from the history. A cancelled run counts too:
+# one whose job hit its time limit is listed as cancelled and has woken the fleet. The check asks
+# may_wake once it has its turn on staging, and its smoke wakes nothing without a yes.
+WAKE_TRIES = 3
+WAKE_SECONDS = 90 * 60
+# The step that fails when those bounds are used up. Its name is the record, in the history, that
+# this was reported: the first run to find them used up fails, whoever started it, and later ones
+# only warn.
+GAVE_UP = "Report that staging's wakes are used up"
+# The schedule goes on after that, and its runs come closer together than the 10 minutes the
+# fleet stays up after a viewer: a check in each would keep up a fleet the gate itself woke. So
+# from then on a run checks only when no check ended in the last QUIET_SECONDS. A fleet still up
+# after them is kept up by somebody else.
+QUIET_SECONDS = 20 * 60
 
 # Seconds between attempts at a gate call the CLI could not complete (a throttle from the
 # function's one reserved execution, a network error). Every gate action is safe to repeat:
@@ -151,7 +178,7 @@ def placement_problem(status):
         if not isinstance(p.get(key), list) or not all(isinstance(i, str) and DIGEST.fullmatch(i) for i in p[key]):
             return f"the placement does not list its {key}"
     if not p["release_hosts"]:
-        return "no live host runs the release's host image"
+        return NO_HOST
     if not isinstance(p.get("digest"), str) or not p["digest"]:
         return "the placement has no digest"
     kinds = p.get("changed_kinds")
@@ -344,33 +371,121 @@ def decide(before, v4, v6, run, agents=""):
     return payload, None
 
 
-def again(generation, since, run=subprocess.run):
-    """Dispatch the next gate run for an unverified `generation`, unless the gate first saw it
-    AGAIN_SECONDS ago or more."""
-    if not re.fullmatch(r"[1-9][0-9]*", generation or ""):
-        print("release_gate: no unverified generation; the schedule looks again")
-        return 0
-    now = int(time.time())
-    seen = [now] + ([int(since)] if re.fullmatch(r"[0-9]+", since or "") else [])
-    listed = run(["gh", "run", "list", "--workflow", WORKFLOW_FILE, "--event", "workflow_dispatch",
-                  "--limit", "200", "--json", "displayTitle"], capture_output=True, text=True)
-    if listed.returncode != 0:
-        raise SystemExit(f"release_gate: listing the gate's runs failed (exit {listed.returncode}); "
-                         "without them the two-hour bound cannot be checked")
-    for item in json.loads(listed.stdout or "[]"):
+class HistoryUnread(SystemExit):
+    """The gate's own run history could not be read."""
+
+
+def gh_json(run, *argv):
+    result = run(["gh", "run", *argv], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise HistoryUnread(f"release_gate: reading the gate's run history failed (gh run {argv[0]}, exit "
+                            f"{result.returncode}); without it neither the two-hour bound nor the wakes can be checked")
+    return json.loads(result.stdout or "[]")
+
+
+def unix(text):
+    """GitHub's timestamp in Unix time."""
+    return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def history(generation, run):
+    """What the titles of the gate's dispatched runs say of `generation`: when it was first seen (a
+    list), and each listed wake as (number, when it began). A run of another branch is not the
+    gate's: its jobs do not start."""
+    seen, wakes = [], []
+    for item in gh_json(run, "list", "--workflow", WORKFLOW_FILE, "--event", "workflow_dispatch",
+                        "--branch", "main", "--limit", "200", "--json", "displayTitle,createdAt"):
         match = TITLE.fullmatch(str(item.get("displayTitle", "")) if isinstance(item, dict) else "")
         if match and match.group(1) == generation:
             seen.append(int(match.group(2)))
-    first = min(t for t in seen if t <= now)
-    if now - first >= AGAIN_SECONDS:
+            if match.group(3):
+                wakes.append((int(match.group(3)), unix(item["createdAt"])))
+    return seen, wakes
+
+
+def jobs_of(runs, run):
+    for item in runs:
+        yield from gh_json(run, "view", str(item["databaseId"]), "--json", "jobs")["jobs"]
+
+
+def gave_up(wakes, run):
+    """Whether a run since the first of `wakes` reported that they are used up."""
+    if not wakes:
+        return False
+    failed = gh_json(run, "list", "--workflow", WORKFLOW_FILE, "--status", "failure", "--limit", "50",
+                     "--json", "databaseId,createdAt")
+    begun = min(at for _, at in wakes)
+    return any(step["name"] == GAVE_UP and step["conclusion"] == "failure"
+               for job in jobs_of([f for f in failed if unix(f["createdAt"]) >= begun], run) for step in job["steps"])
+
+
+def checked_lately(now, run):
+    """Whether a job of any gate run's release check ended in the last QUIET_SECONDS."""
+    recent = [r for r in gh_json(run, "list", "--workflow", WORKFLOW_FILE, "--status", "completed", "--limit", "50",
+                                 "--json", "databaseId,updatedAt") if now - unix(r["updatedAt"]) < QUIET_SECONDS]
+    return any(job["name"].startswith("Release check /") and job["conclusion"] != "skipped"
+               and now - unix(job["completedAt"]) < QUIET_SECONDS for job in jobs_of(recent, run))
+
+
+def may_wake(generation, authority, number, run):
+    """Why this check may not wake the sleeping fleet for the live `generation`, or None when it
+    may. `authority` and `number` are the generation and the wake its run was started with. It is
+    asked once the check has its turn on staging, which can be long after the run began."""
+    if not re.fullmatch(r"[1-9][0-9]*", number or ""):
+        return "this run was not started to wake it"
+    if authority != generation:
+        return f"this run was started to wake it for generation {authority}"
+    if os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+        return "this run is a rerun, and its wake is spent"
+    try:
+        wakes = history(generation, run)[1]
+    except HistoryUnread as unread:
+        return str(unread)
+    # Its own title is the only one with this number or a higher one.
+    if int(number) > WAKE_TRIES or sum(n >= int(number) for n, _ in wakes) != 1:
+        return f"wake {number} is not the next of {WAKE_TRIES}"
+    if int(time.time()) - min(at for _, at in wakes) >= WAKE_SECONDS:
+        return f"the first wake was {WAKE_SECONDS // 60} minutes ago or more"
+    return None
+
+
+def again(generation, since, run=subprocess.run, asleep=False):
+    """Dispatch the next gate run for an unverified `generation`, unless the gate first saw it
+    AGAIN_SECONDS ago or more. `asleep`: this run found no release host and woke none, so the
+    next one may wake the fleet. From a generation's first wake on, AGAIN_SECONDS count from that
+    wake, and the first run to find the wakes or the time used up hands the workflow the reason
+    to fail with (gave_up)."""
+    if not re.fullmatch(r"[1-9][0-9]*", generation or ""):
+        print("release_gate: no unverified generation; the schedule looks again")
+        return 0
+    earlier, wakes = history(generation, run)
+    now = int(time.time())
+    seen = [now] + ([int(since)] if re.fullmatch(r"[0-9]+", since or "") else [])
+    first = min(t for t in seen + earlier if t <= now)
+    # The highest number, not how many are listed: older runs leave the list.
+    last = max((n for n, _ in wakes), default=0)
+    spent = now - min(at for _, at in wakes) if wakes else 0
+    if wakes and (spent >= AGAIN_SECONDS
+                  or asleep and (last >= WAKE_TRIES or spent + AGAIN_DELAY >= WAKE_SECONDS)):
+        stuck = (f"generation {generation} is unverified after {last} of {WAKE_TRIES} runs that could wake staging, "
+                 f"the first {spent // 60} minutes ago; the gate wakes it no more. See the Release check jobs of "
+                 "those runs. A visit or a deploy that wakes staging still lets the gate check it")
+        if gave_up(wakes, run):
+            print(f"::warning::release_gate: {stuck}")
+        else:
+            outputs({"gave_up": stuck})
+        return 0
+    if not asleep and not wakes and now - first >= AGAIN_SECONDS:
         print(f"release_gate: generation {generation} first seen {now - first} s ago; the schedule looks again")
         return 0
     time.sleep(AGAIN_DELAY)
     result = run(["gh", "workflow", "run", WORKFLOW_FILE, "--ref", "main",
-                  "-f", f"generation={generation}", "-f", f"since={first}"], capture_output=True, text=True)
+                  "-f", f"generation={generation}", "-f", f"since={first}",
+                  *(["-f", f"wake={last + 1}"] if asleep else [])], capture_output=True, text=True)
     if result.returncode != 0:
         raise SystemExit(f"release_gate: dispatching the next gate run failed (exit {result.returncode})")
-    print(f"release_gate: generation {generation} unverified for {now - first} s; started the next gate run")
+    print(f"release_gate: generation {generation} unverified for {now - first} s; started the next gate run"
+          + (f", which may wake staging (wake {last + 1} of {WAKE_TRIES})" if asleep else ""))
     return 0
 
 
@@ -379,6 +494,9 @@ def main(argv=None, run=subprocess.run):
     sub = parser.add_subparsers(dest="command", required=True)
     s = sub.add_parser("status")
     s.add_argument("--settle-seconds", type=int, default=0)
+    s.add_argument("--spaced", action="store_true")
+    s.add_argument("--wake", default="")
+    s.add_argument("--for-generation", default="")
     summary = sub.add_parser("summary")
     summary.add_argument("smoke")
     d = sub.add_parser("decide")
@@ -389,9 +507,10 @@ def main(argv=None, run=subprocess.run):
     a = sub.add_parser("again")
     a.add_argument("--generation", default="")
     a.add_argument("--since", default="")
+    a.add_argument("--asleep", default="")
     args = parser.parse_args(argv)
     if args.command == "again":
-        return again(args.generation, args.since, run)
+        return again(args.generation, args.since, run, args.asleep == "true")
     if args.command == "status":
         until = time.monotonic() + args.settle_seconds
         while True:
@@ -405,9 +524,26 @@ def main(argv=None, run=subprocess.run):
                 break
             time.sleep(SETTLE_POLL)
         print(json.dumps(status))
+        live = str(receipt(status)["generation"]) if unverified else ""
+        asleep = unverified and problem == NO_HOST
+        if ready and args.spaced:
+            try:
+                held = gave_up(history(live, run)[1], run) and checked_lately(int(time.time()), run)
+            except HistoryUnread as unread:
+                # A staging that is up gets its check, as if no wake were recorded.
+                print(f"::warning::{unread}; checking all the same")
+                held = False
+            if held:
+                print(f"release_gate: no check now: the gate gave up waking staging for generation {live}, and a check "
+                      f"ended less than {QUIET_SECONDS // 60} minutes ago")
+                ready = False
+        refused = may_wake(live, args.for_generation, args.wake, run) if asleep and not args.spaced else None
+        if refused:
+            print(f"release_gate: staging is asleep and this check does not wake it: {refused}")
         outputs({"ready": "true" if ready else "false", "status": json.dumps(status, separators=(",", ":")),
-                 "generation": receipt(status)["generation"] if unverified else "",
-                 "unverified": "true" if unverified else "false", "waiting": "true" if waiting else "false"})
+                 "generation": live,
+                 "unverified": "true" if unverified else "false", "waiting": "true" if waiting else "false",
+                 "asleep": "true" if asleep else "false", "smoke": "false" if waiting or refused else "true"})
         return 0
     if args.command == "summary":
         last = ""
