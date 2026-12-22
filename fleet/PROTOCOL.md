@@ -648,7 +648,10 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   slots run. Once every placed tile of both halves runs it is `awake`; `last_wake` gives
   the wake's start, when it was complete (`awake_at`), the tiles rendering then (`gpus`,
   both halves; an EC2 place without an instance is not one) and the time between (`ms`);
-  `wakes` keeps the last 20. The EC2 half can make the image complete before a GPU host's agent has said hello (a host's slots are placed
+  `wakes` keeps the last 20. A coordinator that launches pages mode's or the Starts host
+  and has nothing that renders the wall (no `--host-template`, EC2 or Lambda tile,
+  `--agent-cmd` or `--fixed-host`) is `awake` at the event after `woke_at`, with no
+  `last_wake` entry and no race scheduled. The EC2 half can make the image complete before a GPU host's agent has said hello (a host's slots are placed
   only then), so the hosts' phases keep being recorded after the fleet is `awake`, until
   every host of the wake has `tiles_rendering`. The coordinator logs each step at info
   (`wake: started`, `wake: host phase`, `wake: host boot` with the hello's boot times,
@@ -662,13 +665,13 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   viewers: then it wakes at once, the two limits above do not sleep it, and
   `sleep_without_arrival_at` applies only after the window ends.
 - `fleet.spend` is present with `--daily-spend-usd`: today's spend against the ceiling, per
-  UTC day. The coordinator's meter prices every GPU host and EC2 tile instance the fleet runs
+  UTC day. The coordinator's meter prices every host (GPU, pages mode's and Starts) and EC2 tile the fleet runs
   every 30 s (spot at the current spot price of its type in its zone, on demand at its
   on-demand rate) and the state integrates that burn rate: `usd_today` is what the day
   cost through `at` (Unix ms of the last meter report, null before the first),
   `usd_per_hour` the current burn of `instances` instances, `ceiling_usd` the ceiling,
-  `by_backing` (present when the meter splits its rate) each backing's part, `hosts`, `ec2`
-  and `lambda`, with its own `usd_today` and `usd_per_hour` (the total alone trips the
+  `by_backing` (present when the meter splits its rate) each backing's part, `hosts` (the
+  hosts of every class), `ec2` and `lambda`, with its own `usd_today` and `usd_per_hour` (the total alone trips the
   ceiling). The meter splits it with `--lambda aws`. The Lambda tiles' instances are not
   visible to the fleet's role, so each Lambda tile is charged two g4dn.xlarge instances at
   the on-demand rate plus the Managed Instances management fee ($0.051285 an hour for a
@@ -787,7 +790,7 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
 ```
 
 - `--broadcast-listen` runs the broadcast (docs/fleet/ARCHITECTURE.md, "Broadcast mode"): an
-  aggregator child (this address is its layout and stats listener) whose layout is the
+  aggregator child (this loopback address is its layout and stats listener) whose layout is the
   whole image, every placed tile read directly at its published IPv6 name. It runs while a
   tile is placed and is stopped while none is (asleep), and pushes to the ingest URL of
   `--broadcast-secret` (a Secrets Manager secret, read in `--secrets-region`) or
@@ -1000,7 +1003,9 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   on 443) like a host aggregator. A non-root process binds 443 only where the task lowers
   `net.ipv4.ip_unprivileged_port_start` (it covers IPv6 too). With published names the
   EC2 aggregate's `frame_url`/`frame_url_v4` are those names, else null;
-  `--ec2-aggregate-url` is used only without the subzone.
+  `--ec2-aggregate-url` is used only without the subzone, for a browser on the same machine or
+  a proxy in front of the aggregator: `--ec2-aggregate-listen`, like `--broadcast-listen`, must be
+  a loopback address, and the coordinator refuses to start with another.
 
 ### Certificate
 
@@ -1119,6 +1124,23 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   instances are tagged `Purpose=fcvm-fleet-starts`, a failed call or a quota refusal marks
   `scale-starts` degraded and logs `EC2 refused a Starts host launch`, and it takes no part in
   a wake's record or the hosts the fcvm side waits for ("Starts mode").
+- Each host a group launches is recorded in the stored state for 60 s, with its class, region,
+  market and zone. EC2's lists may not name a new instance for some seconds, and a coordinator
+  that starts meanwhile counts the recorded host toward its group instead of launching another.
+  The record is written after EC2 answers, at the next store write (within a second or so): a
+  coordinator killed before that leaves the next one to launch a second host, and to terminate
+  the excess once the lists name both.
+- The regions each host group launches in are part of the stored state. A coordinator started
+  without a group's templates, or without one region of them, lists that region for the
+  class's instances every 15 s once it owns the state object, terminates every one it finds,
+  and forgets the region when its lists have shown none for 190 s (a replaced coordinator may
+  run, and launch, for up to 130 s of them). A list or terminate that
+  fails marks `scale-retired-<region>` (`scale-renders-retired-<region>`,
+  `scale-starts-retired-<region>`) degraded and is tried again, and until the region is
+  forgotten every start resumes the work. The spend meter prices those regions too; one it
+  cannot list marks `spend` degraded and keeps its last charge, but does not charge the launch
+  cap. A region is known only once a coordinator that stores regions has run with its
+  templates.
 - `--admin-listen` serves the operator's endpoint, `POST /quarantine/release` with
   `{"host": "<host>", "sbdf": "0000:05:00.0"}`, which returns a quarantined GPU to
   rotation. It has no authentication, so the coordinator refuses to start when the address
@@ -1816,7 +1838,24 @@ in `renders-harness/frames` and feeds on its standard input (`src/fleet/renders/
   front ("The IPv4 front"), which routes `renders-<host>-<token>-v4` to the socket's port in the
   `renders` range of `fleet/published-ports.json`.
 - Images are fetched over HTTPS from the same host name and port as the socket the page is
-  connected to: `wss:` becomes `https:` and the path the image's path.
+  connected to: `wss:` becomes `https:`, and the path is the hello's `shot`.
+
+A viewer is admitted as at the fleet's other host sockets. Its first message is the coordinator's
+admission, within 5 s:
+
+```json
+{"admit":"v1.1795624130.v-17.<mac>"}
+```
+
+Anything else, a token that has expired and one made with a key the coordinator no longer sends
+among them, closes the socket with 1008 before anything is sent. The token is checked when the
+socket opens, not while it runs: new keys leave the sockets that are open. One socket a viewer: a
+newer one closes the older with 1008. The keys come with the coordinator's scene; the agent gives
+them to the module, and the module to the frame process on its standard input, at its start and at
+every change, never in an argument, the environment or a log. Without a key the socket answers
+`503` (`{"error":"no admission keys yet"}`), no image is given, and the process does not say it
+serves. A later list with no usable key changes nothing. Every listener asks for the admission, the plain one of the host
+checks too. A module run without an agent reads its keys from `--frames-admit-file`, a JSON list.
 
 The coordinator carries no frames. Everything a viewer needs when it cannot reach the host (the
 roster, the URLs, the last report and its age) is in `/live` `state.renders`. The socket runs
@@ -1826,24 +1865,25 @@ Messages are JSON text frames, each an object with a `type`. Either end ignores 
 not know and fields it does not know. Host to viewer:
 
 - `hello`, once, first. `pages` is the roster in the wall's order, the same as
-  `state.renders.pages`; `shot` is the path template of an image; `at` is when it was sent
+  `state.renders.pages`; `shot` is the path every image is fetched from; `at` is when it was sent
   (Unix ms, the host's clock). The host sends a new connection the latest report and renders it
   has kept, whatever their age, so a viewer that has kept none reads one made well before `at`
   as kept, not news (`KEPT_BEFORE_HELLO_MS` in `fleet/web/core/pages-frames.ts`).
 
   ```json
-  {"type":"hello","v":1,"at":1795623530000,"pages":[{"id":"example.com","url":"https://example.com/"}],"sides":["fcvm","kitesurf"],"shot":"/shot/{side}/{page}/{sha256}.jpg"}
+  {"type":"hello","v":1,"at":1795623530000,"pages":[{"id":"example.com","url":"https://example.com/"}],"sides":["fcvm","kitesurf"],"shot":"/shot"}
   ```
 
 - `render`, one per completed render this connection is sent. `seq` counts the side's renders;
   `at` is when the answer arrived (Unix ms, the host's clock); `ms` is the render's time; `level`
   is the side's renders in flight then; `sha256` and `bytes` are the screenshot's (absent when
-  `ok` is false, which carries `error`, a short text, instead); `skipped` is how many renders of
+  `ok` is false, which carries `error`, a short text, instead), and `grant` is what the image is
+  fetched with; `skipped` is how many renders of
   this tile completed since the last one this connection was sent. Right after the hello, each
   tile that has rendered is sent its latest render, with `skipped` 0.
 
   ```json
-  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","bytes":17377,"level":15,"skipped":0}
+  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","grant":"v1.1795623590.image.4.812.<mac>","bytes":17377,"level":15,"skipped":0}
   ```
 
 - `stats`, about once a second (and once right after the hello): `report` has the shape of
@@ -1864,13 +1904,15 @@ Viewer to host:
   {"type":"want","per_tile_ms":500}
   ```
 
-`GET /shot/<side>/<page>/<sha256>.jpg` answers `200`, `Content-Type: image/jpeg`,
-`Cache-Control: public, max-age=31536000, immutable`: the screenshot as the renderer returned it
-(1280x720, JPEG quality 80; 17 to 160 KB a page in the recorded campaign). Each tile keeps its four
-most recent distinct images: an image the tile no longer shows is there until the tile has moved
-on four images further (four other images have been its latest since), and answers `404` after
-that. The same image again is not a further one. Any other path answers `404`; a path with `..`,
-an empty part, or a `sha256` that is not 64 hex digits is `400`. There is no thumbnail in version
+`GET /shot` with a render's `grant` (`Authorization: Bearer <grant>`; "Content of an admitted
+socket" under "Starts mode") answers `200`, `Content-Type: image/jpeg`, `Cache-Control: no-store`:
+the screenshot as the renderer returned it (1280x720, JPEG quality 80; 17 to 160 KB a page in the
+recorded campaign). The grant opens that image once, within 60 s, while the socket it came over is
+open; a socket keeps at most 16 unused ones a tile, the newest. Any other request for `/shot` is
+`401` with no body. Each tile keeps its four most recent distinct images: an image the tile no
+longer shows is there until the tile has moved on four images further (four other images have been
+its latest since), and answers `404` after that. The same image again is not a further one. Any
+other path answers `404`. There is no thumbnail in version
 1: the page fetches an image only when a tile's `sha256` changes, and no more often than its own
 cap for the tile.
 
@@ -1910,7 +1952,7 @@ one IPv4 address to the socket, as a coarse guard, and 2048 in all ("The IPv4 fr
 (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10, 0/8) are not counted per source;
 loopback is (nothing relays viewers to the socket over it). Image requests count as connections,
 not as WebSockets.
-A page turns a refusal of either kind, a `503` or a closed connection, into the tile text `Cannot
+A page turns a refusal of any kind, a `503`, a `1008` or a closed connection, into the tile text `Cannot
 reach this tile. Trying again.` and retries, as it does a failed connect or fetch.
 
 Every phase of a connection has a deadline (`src/fleet/renders/wire.rs`):
@@ -1959,7 +2001,8 @@ itself, not yet measured (`renders_agent_check.py` records the cgroup's `memory.
 to relay (GPU slots, phones, Windows sandboxes, Minecraft servers, an aggregator). GPU hosts set no
 limit on the agent, and their places' relays keep the kernel's sockets.
 
-No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator):
+No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator),
+since it is the admission that opens them:
 every response the socket's router makes carries `Access-Control-Allow-Origin: *`, the `101` and
 the router's own rejections included. A connection closed at accept, at a deadline, or by hyper
 for a head it cannot parse gets no such response.
@@ -2014,8 +2057,8 @@ What the page does with it:
   - a later image is being fetched: the tile keeps showing the image it has until the new one has
     loaded, then swaps. It never shows an empty frame between two images;
   - a fetch fails (a network error, or `404` because the tile has moved four images on): the tile
-    keeps the image it has, if any, and fetches the image of the tile's newest `render` at its
-    next turn under the cap. With no image yet, or after three fetches in a row have failed, the
+    keeps the image it has, if any, and fetches the image of the tile's next `render`, which brings a
+    grant, at its next turn under the cap. With no image yet, or after three fetches in a row have failed, the
     tile says `Cannot reach this tile. Trying again.` over what it has, and goes on trying at the
     cap; the text goes when a fetch succeeds.
 
@@ -2047,6 +2090,37 @@ A host runs only this demo when its agent has `--starts-only`, and its hello the
 The viewer smokes probe the first `gpu` entry, whose host is part of the image release they
 decide.
 
+`/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
+first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
+host has no admission key. A later list with no usable key (`POST /admit-keys`: `422`) changes
+nothing: the demo keeps the keys it has, the host goes on reporting it, and its agent posts the
+list again after waits that double from 250 ms to 30 s. The demo's plain listener, on
+loopback, asks for no admission.
+
+#### Content of an admitted socket
+
+What a page fetches over HTTP from a host it streams from belongs to its socket
+(`src/fleet/socket_content.rs`). The host gives a grant over the socket; the page presents it as
+`Authorization: Bearer <grant>`, never in the URL, which logs and caches keep. A grant opens one
+thing, once, within 60 s, while the socket it was given over is open. It is made and checked as a
+direct token, with a key the process makes for that path alone, so it opens nothing on another
+path, host or socket, and an admission is no grant. A `GET` without such a grant is answered `401` with no
+body, whatever is wrong with it, and another method `405`. The path is constant and the grant names the thing, so a browser
+asks its CORS preflight once (`OPTIONS`: `204`, `Access-Control-Allow-Headers: authorization`,
+`Access-Control-Max-Age: 86400`). Every answer is `Cache-Control: no-store`.
+
+`GET /starts/audit` gives one second's receipts, a `VmRecord` a line as NDJSON (empty for a
+second the host no longer has; it keeps 15):
+
+- the page sends `{"type": "audit", "sec": <unix s>}` on its `/starts/v1` socket;
+- the host answers `{"type": "audit", "sec": <unix s>, "grant": "<grant>"}`, with `grant` null
+  past the socket's allowance (3 at once, then one a second);
+- a host that answers `audit` says `"audit": true` in every `sync_reply`, and the page offers the
+  receipts only of such a host.
+
+For a receipt of a listed host that is not the one serving the board, the page opens a second
+socket there, asks, fetches and closes it. The receipts are saved as a file.
+
 ## Agent
 
 `fcvm fleet agent` runs on a GPU host, one per host. It speaks newline-delimited JSON:
@@ -2075,7 +2149,10 @@ Starts region, and the connection
 must come from that instance: its public IPv4 address, one of its IPv6 addresses, or an
 address in one of its delegated IPv6 prefixes (the source is `CF-Connecting-IP` with
 `--trust-cf-connecting-ip`, which a coordinator behind Cloudflare needs for this, else the
-peer address). Instance ids appear in snapshots, so the name alone proves nothing. Any other
+peer address). Instance ids appear in snapshots, so the name alone proves nothing. A host
+the coordinator does not launch is admitted by its name, given as `--fixed-host` (also
+`FLEET_FIXED_HOSTS`, comma separated; not an instance id): nothing else about it is checked,
+and its hello must fit a GPU host's. Any other
 name (another fleet's instance, a terminated one, no instance), a connection from elsewhere,
 or a listing that fails, closes the connection before the hello is applied, and the agent
 dials again. So does a hello that does not fit the class of the instance: an agent on a

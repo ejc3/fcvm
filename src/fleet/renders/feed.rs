@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use fleet_core::renders::RendersPage;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
-use super::frames::{Feed, Render};
+use super::frames::{Feed, FrameKeys, Render};
 use crate::fleet::cpuset::Join;
 
 #[derive(Default)]
@@ -125,6 +125,9 @@ pub struct Spec {
     /// The IPv4 front's token, given to the process in its environment
     /// ([`super::wire::FRONT_TOKEN_ENV`]) when it listens behind the front.
     pub front_token: Option<super::wire::FrontToken>,
+    /// The coordinator's admission keys, given to the process on its standard input, now and at
+    /// every change: never in its arguments, its environment or a log.
+    pub keys: watch::Receiver<FrameKeys>,
 }
 
 impl Spec {
@@ -159,8 +162,9 @@ impl Spec {
 /// kernel doubles what is set: 2 x 128 KiB to send, 2 x 16 KiB to receive, 288 KiB; pipelined
 /// requests wait there, hyper reads no further while it answers one). A WebSocket holds up to
 /// 260 KiB more for its message buffers. 2048 connections, 256 of them WebSockets, hold at most
-/// 2048 x 418 KiB + 256 x 260 KiB = 901 MiB; with the process itself and the store's pages
-/// that it reads, 1280 MiB. At the limit the kernel kills the process and the feed starts it
+/// 2048 x 418 KiB + 256 x 260 KiB = 901 MiB, and their unused grants (16 for each of 28 tiles,
+/// under 0.5 KiB each) 56 MiB; with the process itself and the store's pages that it reads,
+/// 1280 MiB. At the limit the kernel kills the process and the feed starts it
 /// again.
 pub const MEMORY_MAX: u64 = 1280 << 20;
 
@@ -191,9 +195,15 @@ pub async fn write_lines<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Feed `to` from `cell` until a write fails or `ended` resolves: the roster, everything the
-/// cell holds, then what changes.
-pub async fn feed<W, E>(cell: &Cell, pages: &[RendersPage], to: &mut W, ended: E) -> Result<()>
+/// Feed `to` from `cell` and `keys` until a write fails or `ended` resolves: the roster, the
+/// admission keys, everything the cell holds, then what changes.
+pub async fn feed<W, E>(
+    cell: &Cell,
+    pages: &[RendersPage],
+    mut keys: watch::Receiver<FrameKeys>,
+    to: &mut W,
+    ended: E,
+) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
     E: std::future::Future<Output = String>,
@@ -202,7 +212,10 @@ where
     let roster = Feed::Roster {
         pages: pages.to_vec(),
     };
-    let mut lines = vec![roster];
+    let admit = |keys: &mut watch::Receiver<FrameKeys>| Feed::Admit {
+        keys: keys.borrow_and_update().clone(),
+    };
+    let mut lines = vec![roster, admit(&mut keys)];
     lines.extend(cell.take(true));
     loop {
         if !lines.is_empty() {
@@ -213,9 +226,10 @@ where
         }
         tokio::select! {
             why = &mut ended => bail!("{why}"),
-            _ = cell.changed() => {}
+            _ = cell.changed() => lines = cell.take(false),
+            // The last keys stay when nobody can change them any more.
+            Ok(()) = keys.changed() => lines = vec![admit(&mut keys)],
         }
-        lines = cell.take(false);
     }
 }
 
@@ -272,7 +286,7 @@ async fn run_once(spec: &Spec, cell: &Cell, serving: &AtomicBool) -> Result<()> 
             },
         }
     };
-    feed(cell, &spec.pages, &mut stdin, exited).await
+    feed(cell, &spec.pages, spec.keys.clone(), &mut stdin, exited).await
 }
 
 /// What the frame process prints on its standard output once a listener is bound.
@@ -336,6 +350,11 @@ mod tests {
     use futures_util::StreamExt;
     use tokio::io::AsyncBufReadExt;
 
+    /// Admission keys that never change.
+    fn some_keys() -> watch::Receiver<FrameKeys> {
+        watch::channel(FrameKeys(vec!["5a".repeat(32)])).1
+    }
+
     /// The lines a reader of the feed gets, as they are written.
     fn lines<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         from: R,
@@ -363,10 +382,11 @@ mod tests {
         let (mut to, from) = tokio::io::duplex(1 << 16);
         let mut got = lines(from);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (rotate, keys) = watch::channel(FrameKeys(vec!["old".into()]));
         let feeding = {
             let (cell, p) = (cell.clone(), p.clone());
             tokio::spawn(async move {
-                feed(&cell, &p, &mut to, async move {
+                feed(&cell, &p, keys, &mut to, async move {
                     let _ = stopped.await;
                     "stopped".to_string()
                 })
@@ -375,6 +395,10 @@ mod tests {
         };
         let roster = got.recv().await.unwrap();
         assert_eq!(roster, Feed::Roster { pages: p.clone() });
+        let admit = |k: &str| Feed::Admit {
+            keys: FrameKeys(vec![k.into()]),
+        };
+        assert_eq!(got.recv().await.unwrap(), admit("old"));
         assert!(
             matches!(got.recv().await.unwrap(), Feed::Render { n: 5, render } if render.seq == 5)
         );
@@ -387,6 +411,15 @@ mod tests {
             Feed::Render { n, render } => assert_eq!((n, render.seq, render.ok), (1, 9, false)),
             other => panic!("{other:?}"),
         }
+        // New keys go at once, and the feed goes on when nobody can send more.
+        rotate.send_replace(FrameKeys(vec!["new".into()]));
+        assert_eq!(got.recv().await.unwrap(), admit("new"));
+        drop(rotate);
+        cell.render(2, render(1, &p[0], 10, true));
+        assert!(matches!(
+            got.recv().await.unwrap(),
+            Feed::Render { n: 2, .. }
+        ));
         let _ = stop.send(());
         assert!(feeding.await.unwrap().is_err());
         // a process started again gets everything once more
@@ -410,7 +443,14 @@ mod tests {
         {
             let (cell, p) = (cell.clone(), p.clone());
             tokio::spawn(async move {
-                feed(&cell, &p, &mut to, std::future::pending::<String>()).await
+                feed(
+                    &cell,
+                    &p,
+                    some_keys(),
+                    &mut to,
+                    std::future::pending::<String>(),
+                )
+                .await
             });
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -572,6 +612,7 @@ mod tests {
             log: dir.path().join("frames.log"),
             pages: pages(1),
             front_token: Some(crate::fleet::renders::wire::TEST_TOKEN),
+            keys: some_keys(),
         };
         let restarts = Arc::new(AtomicU64::new(0));
         let serving = Arc::new(AtomicBool::new(false));
@@ -630,6 +671,7 @@ mod tests {
             log: log.clone(),
             pages: pages(1),
             front_token: None,
+            keys: some_keys(),
         };
         let serving = Arc::new(AtomicBool::new(false));
         let task = {
@@ -668,6 +710,7 @@ mod tests {
             log: dir.path().join("frames.log"),
             pages: pages(1),
             front_token: None,
+            keys: some_keys(),
         };
         let serving = Arc::new(AtomicBool::new(false));
         let task = {
