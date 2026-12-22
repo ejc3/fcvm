@@ -1392,7 +1392,8 @@ def quota_codes():
 
 # The coordinator component that scales the hosts serving a mode, and the hosts' name
 # (src/fleet/coord/hosts.rs HostClass::component and noun): Pages runs on the renders host, every
-# other mode on the GPU hosts (#2819).
+# other mode on the GPU hosts (#2819). Starts too: the smoke probes a GPU host's board, so the
+# Starts host's component (`scale-starts`) is no cause here.
 SCALING = {"pages": ("scale-renders", "renders host")}
 GPU_SCALING = ("scale", "GPU host")
 

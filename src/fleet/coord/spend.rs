@@ -1,9 +1,9 @@
 //! The spend meter (`--daily-spend-usd`): what the fleet's EC2 instances cost per hour, reported
 //! to the state as `Event::Burn`; the ledger and the forced sleep are `fleet_core::spend`.
 //!
-//! Every [`MeterConfig::every`] the meter lists this fleet's GPU hosts, pages mode's host and
-//! EC2 tiles in every region it launches in (`DescribeInstances`, `tag:Fleet=<fleet>`,
-//! `tag:Purpose` host, tile or renders, pending to shutting-down) and prices each one: a spot
+//! Every [`MeterConfig::every`] the meter lists this fleet's GPU hosts, pages mode's host, the
+//! Starts host and EC2 tiles in every region it launches in (`DescribeInstances`,
+//! `tag:Fleet=<fleet>`, `tag:Purpose` host, tile, renders or starts, pending to shutting-down) and prices each one: a spot
 //! instance at the current spot price of its type in its availability zone
 //! (`DescribeSpotPriceHistory`, cached for
 //! [`MeterConfig::spot_ttl`]), an on-demand one at its type's on-demand rate
@@ -41,6 +41,13 @@ pub const DEFAULT_ON_DEMAND: &[(&str, f64)] = &[
     ("m8gd.metal-24xl", 5.53536),
 ];
 
+/// The Starts host's types: US East (N. Virginia) Linux on-demand list prices, USD per hour
+/// (AWS Price List API, read 2026-12-22). They are in the table only with a
+/// `--starts-template` ([`fleet_rates`]): dearer than every other type, they would otherwise
+/// raise what a fleet without that host is charged for an unpriced type or an unlisted region.
+pub const STARTS_ON_DEMAND: &[(&str, f64)] =
+    &[("c8gd.metal-48xl", 9.40608), ("c9gd.metal-48xl", 10.2528)];
+
 /// The instance states the meter charges for: from launch until the instance is gone or
 /// stopped. A pending instance is not billed yet; it is counted so a wake's launches show at
 /// once.
@@ -53,8 +60,8 @@ pub struct Billed {
     pub instance_type: String,
     pub spot: bool,
     pub zone: String,
-    /// An EC2 tile (`Purpose=fcvm-fleet-tile`); otherwise a host (a GPU host, or pages
-    /// mode's host).
+    /// An EC2 tile (`Purpose=fcvm-fleet-tile`); otherwise a host (a GPU host, pages mode's
+    /// host or the Starts host).
     pub tile: bool,
 }
 
@@ -136,8 +143,8 @@ pub const STALE_AFTER: Duration = Duration::from_secs(300);
 
 /// The most the fleet can be running: for each host region the awake hosts and the
 /// replacement a spot interruption notice launches (the awake hosts are a total across the
-/// regions, so this bounds them from above), pages mode's host and a replacement
-/// beside one still shutting down, and with EC2 tiles each tile plus a relaunch in flight,
+/// regions, so this bounds them from above), pages mode's host and the Starts host, each with
+/// a replacement beside one still shutting down, and with EC2 tiles each tile plus a relaunch in flight,
 /// all at the highest on-demand rate known.
 pub fn launch_cap_usd_per_hour(
     args: &crate::cli::FleetCoordArgs,
@@ -150,12 +157,16 @@ pub fn launch_cap_usd_per_hour(
         .collect();
     host_regions.sort();
     host_regions.dedup();
-    let renders = if args.renders_templates.is_empty() {
-        0.0
-    } else {
-        2.0
+    let one_host = |templates: &[super::hosts::Regional]| {
+        if templates.is_empty() {
+            0.0
+        } else {
+            2.0
+        }
     };
-    let hosts = host_regions.len() as f64 * (args.awake_hosts as f64 + 1.0) + renders;
+    let hosts = host_regions.len() as f64 * (args.awake_hosts as f64 + 1.0)
+        + one_host(&args.renders_templates)
+        + one_host(&args.starts_templates);
     let lambda_tiles = if args.lambda == crate::cli::FleetLambda::Aws {
         args.lambda_tiles.min(args.ec2_tiles)
     } else {
@@ -186,6 +197,18 @@ pub fn stale_regions(
         .filter(|r| now.duration_since(listed_at.get(*r).copied().unwrap_or(started)) >= bound)
         .cloned()
         .collect()
+}
+
+/// The on-demand rates of the coordinator's fleet: [`on_demand_rates`], and with a
+/// `--starts-template` those of [`STARTS_ON_DEMAND`] that `--spend-rates` does not set.
+pub fn fleet_rates(args: &crate::cli::FleetCoordArgs) -> Result<BTreeMap<String, f64>> {
+    let mut rates = on_demand_rates(&args.spend_rates)?;
+    if !args.starts_templates.is_empty() {
+        for (t, r) in STARTS_ON_DEMAND {
+            rates.entry(t.to_string()).or_insert(*r);
+        }
+    }
+    Ok(rates)
 }
 
 /// `--spend-rates`: `<instance type>=<USD per hour>` on-demand rates, over the defaults.
@@ -376,12 +399,13 @@ pub fn meter(args: &crate::cli::FleetCoordArgs) -> Result<Option<MeterConfig>> {
     );
     anyhow::ensure!(
         super::power_managed(args),
-        "--daily-spend-usd sleeps the fleet at the ceiling, so it needs --host-template, --renders-template or --sleep-when-idle"
+        "--daily-spend-usd sleeps the fleet at the ceiling, so it needs --host-template, --renders-template, --starts-template or --sleep-when-idle"
     );
     let mut regions: Vec<String> = args
         .host_templates
         .iter()
         .chain(&args.renders_templates)
+        .chain(&args.starts_templates)
         .map(|t| t.region.clone())
         .collect();
     if args.ec2 == crate::cli::FleetEc2::Aws {
@@ -391,9 +415,9 @@ pub fn meter(args: &crate::cli::FleetCoordArgs) -> Result<Option<MeterConfig>> {
     regions.dedup();
     anyhow::ensure!(
         !regions.is_empty(),
-        "--daily-spend-usd meters the instances the coordinator launches: it needs --host-template, --renders-template or --ec2 aws"
+        "--daily-spend-usd meters the instances the coordinator launches: it needs --host-template, --renders-template, --starts-template or --ec2 aws"
     );
-    let on_demand = on_demand_rates(&args.spend_rates)?;
+    let on_demand = fleet_rates(args)?;
     Ok(Some(MeterConfig {
         driver: Arc::new(AwsMeter::new(args.fleet_name.clone())?),
         regions,
@@ -701,6 +725,10 @@ impl MeterDriver for AwsMeter {
             p(
                 "Filter.2.Value.3",
                 super::hosts::HostClass::Renders.purpose(),
+            ),
+            p(
+                "Filter.2.Value.4",
+                super::hosts::HostClass::Starts.purpose(),
             ),
             p("Filter.3.Name", "instance-state-name"),
         ];
@@ -1178,6 +1206,37 @@ mod tests {
             },
             _ => panic!("fleet"),
         }
+    }
+
+    /// The Starts host is metered in its own region at its types' rates, and the launch cap
+    /// holds it and a replacement beside one still shutting down.
+    #[test]
+    fn the_meter_prices_the_starts_host_and_its_cap_holds_two() {
+        let mut args = vec![
+            "--host-template",
+            "us-east-2:fcvm-fleet-host-x86_64",
+            "--host-subnet",
+            "us-east-2:subnet-0123456789abcdef0",
+            "--daily-spend-usd",
+            "750",
+        ];
+        let without = meter(&coord(&args)).unwrap().unwrap();
+        // One GPU host and its replacement, at the dearest type such a fleet runs.
+        assert!((without.cap_usd_per_hour - 2.0 * 7.824).abs() < 1e-9);
+        args.extend([
+            "--starts-template",
+            "us-east-1:fcvm-fleet-starts-arm64",
+            "--starts-subnet",
+            "us-east-1:subnet-0123456789abcdef1",
+        ]);
+        let with = meter(&coord(&args)).unwrap().unwrap();
+        assert_eq!(with.regions, ["us-east-1", "us-east-2"]);
+        assert_eq!(with.on_demand["c9gd.metal-48xl"], 10.2528);
+        assert_eq!(with.on_demand["c8gd.metal-48xl"], 9.40608);
+        assert!((with.cap_usd_per_hour - 4.0 * 10.2528).abs() < 1e-9);
+        args.extend(["--spend-rates", "c9gd.metal-48xl=11"]);
+        let given = meter(&coord(&args)).unwrap().unwrap();
+        assert_eq!(given.on_demand["c9gd.metal-48xl"], 11.0);
     }
 
     #[test]

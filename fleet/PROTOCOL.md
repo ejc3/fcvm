@@ -598,7 +598,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   through `fleet/coord/stage-smoke.py --agents`): a release host absent from it never
   registered since `since`.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
-  hosts (`--host-template`) or pages mode's host (`--renders-template`), or with
+  hosts (`--host-template`), pages mode's host (`--renders-template`) or the Starts host
+  (`--starts-template`), or with
   `--sleep-when-idle` on hosts it does not launch (a
   fixed host, a test box); without either it stays `awake`. After
   `--idle-scale-down` seconds (default 600) with no active viewer (`viewers.active`), or
@@ -763,6 +764,7 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
                  [--host-template <region>:<template>... --host-subnet <region>:<subnet id>...]
                  [--awake-hosts 1] [--host-spread none|az] [--host-on-demand-max 8] [--idle-scale-down 600]
                  [--renders-template <region>:<template>... --renders-subnet <region>:<subnet id>...]
+                 [--starts-template <region>:<template>... --starts-subnet <region>:<subnet id>...]
                  [--sleep-without-new-viewer 3600] [--min-wake-remaining 600]
                  [--history-idle 60]
                  [--daily-spend-usd <usd> [--spend-rates <instance type>=<usd per hour>,...]]
@@ -796,24 +798,26 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
 
 - `--daily-spend-usd` (also `FLEET_DAILY_SPEND_USD`) is the most the fleet may spend in one
   UTC day, in USD (`fleet.spend` above); off without it. It needs a fleet that sleeps
-  (`--host-template`, `--renders-template` or `--sleep-when-idle`) and instances to meter
-  (`--host-template`, `--renders-template` or `--ec2 aws`). Every 30 s the meter lists the
-  instances tagged `Fleet=<--fleet-name>` and `Purpose` `fcvm-fleet-host`, `fcvm-fleet-tile`
-  or `fcvm-fleet-renders` in every host, renders and tile region
+  (`--host-template`, `--renders-template`, `--starts-template` or `--sleep-when-idle`) and
+  instances to meter (`--host-template`, `--renders-template`, `--starts-template` or `--ec2
+  aws`). Every 30 s the meter lists the instances tagged `Fleet=<--fleet-name>` and `Purpose`
+  `fcvm-fleet-host`, `fcvm-fleet-tile`, `fcvm-fleet-renders` or `fcvm-fleet-starts` in every
+  host, renders, Starts and tile region
   (`DescribeInstances`, pending to shutting-down) and prices each: spot at the current spot
   price of its type in its zone (`DescribeSpotPriceHistory`, `Linux/UNIX`, read again after
   30 minutes), on demand at the on-demand rate of its type. `--spend-rates` (also
   `FLEET_SPEND_RATES`) sets on-demand rates, `<instance type>=<USD per hour>` comma
   separated, over the built-in us-east-1 list prices of `g4dn.metal` (7.824), `g4dn.xlarge`
   (0.526), `g5g.metal` (2.744), `g5g.xlarge` (0.42), `m8gd.metal-24xl` (5.53536, pages mode's
-  host) and `c8gd.metal-24xl` (4.70304). The meter errs high where it cannot
+  host) and `c8gd.metal-24xl` (4.70304), and with a `--starts-template` those of
+  `c9gd.metal-48xl` (10.2528) and `c8gd.metal-48xl` (9.40608). The meter errs high where it cannot
   know: a spot instance without a spot price is charged its on-demand rate, an instance
   type without a rate the highest rate known, and a region it cannot list keeps its last
   listed instances; each marks the `spend` component degraded (`degraded`).
-- A host group (`--host-template`, `--renders-template`) launches only instance types the
+- A host group (`--host-template`, `--renders-template`, `--starts-template`) launches only instance types the
   table above prices (built in and `--spend-rates`, with or without `--daily-spend-usd`). When
   a template's validated default starts a type without a rate, the group sends no
-  `CreateFleet` and marks its component (`scale`, `scale-renders`) degraded with the template,
+  `CreateFleet` and marks its component (`scale`, `scale-renders`, `scale-starts`) degraded with the template,
   the type, and how to give it a rate. An instance of such a type that is already running is
   still metered, at the highest rate known. EC2 tiles (`--ec2 aws`) launch from their
   templates by `RunInstances` without reading the template's type, and are not checked.
@@ -1098,6 +1102,18 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   `EC2 refused a renders host launch`. The host is no GPU host: it has no slot, takes no part
   in a wake's record (`fleet.power.hosts`) or the hosts the fcvm side waits for, and its agent
   passes the check below as an instance of this group, with a hello that fits it.
+- `--starts-template` and `--starts-subnet` (also `FLEET_STARTS_TEMPLATES` and
+  `FLEET_STARTS_SUBNETS`, the same form, one region) are the Starts host's. Without them
+  nothing of this paragraph applies. With them the coordinator runs one more host group, over
+  the demand for that host instead of the power state: one host from the first visible, joined
+  viewer whose `visibility` says `starts` until 120 s after the last one, and none while the
+  fleet sleeps, whoever watches. The demand is in the stored state, and a restarted
+  coordinator starts the 120 s again, so a deploy keeps a host in use. It launches on spot
+  only: a refusal is asked again after 60 s, and the GPU hosts serve the mode meanwhile. A
+  host whose agent has not said hello 300 s after it runs is terminated, as a GPU host is. Its
+  instances are tagged `Purpose=fcvm-fleet-starts`, a failed call or a quota refusal marks
+  `scale-starts` degraded and logs `EC2 refused a Starts host launch`, and it takes no part in
+  a wake's record or the hosts the fcvm side waits for ("Starts mode").
 - `--admin-listen` serves the operator's endpoint, `POST /quarantine/release` with
   `{"host": "<host>", "sbdf": "0000:05:00.0"}`, which returns a quarantined GPU to
   rotation. It has no authentication, so the coordinator refuses to start when the address
@@ -2046,10 +2062,11 @@ coordinator's is adopted, so the next relaunch goes past it. The coordinator ser
 admits only the agents' service token there. With `--agent-access-aud`, the coordinator also
 verifies that token itself (`Cf-Access-Jwt-Assertion`: the team's RS256 signature, issuer,
 one of those audiences, expiry, and a service token rather than a person) and answers `403`
-without it. With host templates (`--host-template` or `--renders-template`), the host a dialed
+without it. With host templates (`--host-template`, `--renders-template` or `--starts-template`), the host a dialed
 agent's hello names must be one of this fleet's hosts: an EC2 instance, pending or running,
 tagged `Fleet=<--fleet-name>` and `Purpose=fcvm-fleet-host` in a host region or
-`Purpose=fcvm-fleet-renders` in the renders region, and the connection
+`Purpose=fcvm-fleet-renders` in the renders region or `Purpose=fcvm-fleet-starts` in the
+Starts region, and the connection
 must come from that instance: its public IPv4 address, one of its IPv6 addresses, or an
 address in one of its delegated IPv6 prefixes (the source is `CF-Connecting-IP` with
 `--trust-cf-connecting-ip`, which a coordinator behind Cloudflare needs for this, else the
@@ -2059,7 +2076,8 @@ or a listing that fails, closes the connection before the hello is applied, and 
 dials again. So does a hello that does not fit the class of the instance: an agent on a
 `fcvm-fleet-renders` instance must carry `renders` and no GPU, phone, Windows sandbox,
 Minecraft server or potato player, and an agent on a `fcvm-fleet-host` instance must not carry
-`renders`. Neither may say `starts_only`. The refusal names the instance's class and what the hello said. Without host
+`renders`. An agent on a `fcvm-fleet-starts` instance must say `starts_only` and offer none of
+those, and no other instance's agent may say it. The refusal names the instance's class and what the hello said. Without host
 templates nothing is checked and the hello alone says what a host runs. Both refusals are
 logged at warn with `marker=fleet-agent-refused`. Agents started with `--agent-cmd` are not
 checked.

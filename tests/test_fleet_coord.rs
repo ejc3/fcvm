@@ -1020,6 +1020,45 @@ async fn a_page_hidden_before_it_verifies_joins_hidden() {
     v.until(|s| s["viewers"]["active"] == 1).await;
 }
 
+/// A page that shows Starts mode reaches the state as such, whether it said so before its check
+/// passed or after, and while it is unverified it asks for nothing.
+#[tokio::test]
+async fn a_starts_page_asks_for_its_host_once_it_is_verified() {
+    let shows = json!({"type": "visibility", "visible": true, "starts": true});
+    let verify = json!({"type": "verify", "token": "good"});
+    for messages in [[&shows, &verify], [&verify, &shows]] {
+        let (store, mut stored) = tokio::sync::mpsc::unbounded_channel::<store::StoreCmd>();
+        let c = coordinator_with(Opts {
+            verifier: turnstile_fake(),
+            site_key: Some("site-key-for-tests".into()),
+            store: Some(store),
+            ..Opts::default()
+        })
+        .await;
+        let mut v = Viewer::connect(&c.url).await;
+        for m in messages {
+            v.send(m.clone()).await;
+        }
+        let wanted = async {
+            loop {
+                let cmd = stored.recv().await.expect("the coordinator runs");
+                if let Some(ack) = cmd.ack {
+                    let _ = ack.send(true);
+                }
+                let Some(bytes) = cmd.bytes else { continue };
+                let fleet = serde_json::from_slice::<Value>(&bytes).unwrap()["fleet"].take();
+                if fleet["starts_demand"]["wanted"] == true {
+                    return fleet;
+                }
+            }
+        };
+        let fleet = tokio::time::timeout(Duration::from_secs(120), wanted)
+            .await
+            .unwrap_or_else(|_| panic!("no Starts host is wanted after {messages:?}"));
+        assert_eq!(fleet["viewers"].as_object().unwrap().len(), 1, "{fleet}");
+    }
+}
+
 /// An unverified connection is no arrival: it does not wake a sleeping fleet, and its Wake
 /// button is refused until it verifies. Verifying is its arrival, and the fleet wakes.
 #[tokio::test]
@@ -4206,6 +4245,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
         ec2_layout,
         broadcast_layout: tokio::sync::watch::channel(None).0,
         power: tokio::sync::watch::channel(String::new()).0,
+        starts_power: tokio::sync::watch::channel(String::new()).0,
         draining: Default::default(),
         hellos: Default::default(),
         scene: tokio::sync::watch::channel(None).0,
@@ -8242,7 +8282,12 @@ async fn the_spend_meter_lists_the_renders_host_with_the_rest() {
         .collect();
     assert_eq!(
         purposes,
-        ["fcvm-fleet-host", "fcvm-fleet-tile", "fcvm-fleet-renders"]
+        [
+            "fcvm-fleet-host",
+            "fcvm-fleet-tile",
+            "fcvm-fleet-renders",
+            "fcvm-fleet-starts"
+        ]
     );
 }
 
