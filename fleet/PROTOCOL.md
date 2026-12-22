@@ -2790,13 +2790,14 @@ the old one's VM and bridge have exited, waiting as long as the steps of a teard
 together (both podman commands, the client, the VM's grace and the SIGKILLs). Every fcvm and
 podman child is armed with `PR_SET_PDEATHSIG`.
 
-With `--aggregate-port` the agent runs `fcvm fleet aggregate --listen <publish ip>:<port>`
-as a child (it dies with the agent, and is restarted with backoff if it exits), posts it
-the layout (`region`, every placed slot's rect and renderer URL, the scene's epoch) after
-every assignment or scene change, and reports it once it answers:
+With `--aggregate-port` the agent runs `fcvm fleet aggregate --listen 127.0.0.1:<port>`
+(the publish address instead when that is a loopback one, a local run) as a child (it dies
+with the agent, and is restarted with backoff if it exits), posts it the layout (`region`,
+every placed slot's rect and renderer URL, the scene's epoch) after every assignment or scene
+change, and reports it once it answers. The `frame_url` is for readers on the host:
 
 ```json
-{"type": "aggregate", "frame_url": "ws://<frame host>:<port>/frames"}
+{"type": "aggregate", "frame_url": "ws://127.0.0.1:<port>/frames"}
 ```
 
 `--aggregate-tls-port <port>` (with `--tls-secret`) also serves the stream to browsers with
@@ -2806,9 +2807,7 @@ never gives it to a VM), which the agent puts on the host's default IPv6 interfa
 (`ip -6 addr replace <addr>/128 dev <iface> nodad`) before it starts. The message then
 carries what the coordinator names (`agg-<host>-<token>`, see `--dns-subzone`):
 `ipv6` (port 443), and with `--public-ipv4-from-imds` the host's `ipv4` and `v4_port` 443, the
-IPv4 front's, which routes `agg-<host>-<token>-v4` to the aggregator's TLS port. The
-aggregator's `--listen` stays on `<publish ip>:<aggregate port>`, which the host's security
-group does not admit.
+IPv4 front's, which routes `agg-<host>-<token>-v4` to the aggregator's TLS port.
 
 ## Lambda tile
 
@@ -3083,9 +3082,8 @@ processes; the host needs the `ffmpeg` CLI with libx264.
 - `POST /layout`: `{"epoch_unix_ms","image_aspect","region":{x,y,w,h},
   "tiles":[{"id","rect","url"}],"generation","from_frame"}` (`generation` and `from_frame`
   default to 0: the layout generation of the tiles' rects and its frame; the agent sends
-  its placed slots' newest, the coordinator the EC2 side's); `GET /layout` returns it.
-  The listener also serves viewers, so a `POST /layout` needs
-  `Authorization: Bearer <token>` when the aggregator was started with
+  its placed slots' newest, the coordinator the EC2 side's). Nothing returns the layout. A
+  `POST /layout` needs `Authorization: Bearer <token>` when the aggregator was started with
   `FCVM_FLEET_AGGREGATE_TOKEN` in its environment (the agent and the coordinator make one
   for the aggregator they run), and otherwise comes only from this host (a loopback
   address); anything else is refused with 403.
@@ -3095,8 +3093,8 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   clock minus the slot's scene time), and per tile whether it is streaming.
 - `--tls-listen <addr:port>` (repeatable, with `--tls-file <path>`) also serves `GET
   /frames` and `GET /healthz` with TLS on that address, for browsers on an https page.
-  `/layout` and `/stats` are served on `--listen` only, which the agent and the
-  coordinator keep on an address of their own. `--tls-file` is the file the agent writes
+  `/layout` and `/stats` are served on `--listen` only, which must be a loopback address (any
+  other is refused at start). `--tls-file` is the file the agent writes
   for its renderers (`tls.json`, `{"cert", "key"}`, PEM; see the agent's `--tls-secret`):
   it is read again every 2 s and a new version is used for the connections that follow;
   a version that does not load is logged and the previous one kept.

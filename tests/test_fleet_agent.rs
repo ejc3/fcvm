@@ -1017,22 +1017,34 @@ async fn a_spot_notice_is_reported_as_draining() {
     c.close().await;
 }
 
-/// With an aggregator port the agent runs `fcvm fleet aggregate` for its band, reports its
-/// frame URL, and gives it the layout: the assigned region and every placed slot's renderer.
-/// Serving browsers, the aggregator listens with TLS on its IPv4 port (with the renderers'
-/// certificate file) and the agent reports the host's public IPv4 address with that port.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_agent_runs_and_feeds_its_aggregator() {
+/// An agent with an aggregator (`argv`) that was given a scene, two slots of which one is placed,
+/// and the region, and has reported the aggregator serving.
+struct Aggregating {
+    f: Fake,
+    publish_ip: std::net::Ipv4Addr,
+    port: u16,
+    tls_port: u16,
+    cert: String,
+    region: Rect,
+    to_agent: mpsc::UnboundedSender<CoordMsg>,
+    /// Held so that the agent can go on reporting.
+    _from_agent: LineReader<ReadHalf<DuplexStream>>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    _tls_dir: tempfile::TempDir,
+    _held: Vec<Box<dyn std::any::Any>>,
+}
+
+async fn aggregating(argv: Vec<String>) -> Aggregating {
     // The aggregator binds its two ports itself, on the publish address. That address is
     // this process's own, so the renderers move to it too, on ports bound by number.
-    let (_held_renderers, first) = test_ports::reserved_ports_in_a_row(2);
+    let (held_renderers, first) = test_ports::reserved_ports_in_a_row(2);
     let publish_ip = *first.ip();
     let renderers = (0..2)
         .map(|i| std::net::TcpListener::bind((publish_ip, first.port() + i)).unwrap())
         .collect();
     let f = fake_with(2, &[], Some((first.port(), renderers)));
-    let (_held_port, listen) = test_ports::reserved_port();
-    let (_held_tls_port, tls_listen) = test_ports::reserved_port();
+    let (held_port, listen) = test_ports::reserved_port();
+    let (held_tls_port, tls_listen) = test_ports::reserved_port();
     let (port, tls_port) = (listen.port(), tls_listen.port());
     let tls_dir = tempfile::tempdir().unwrap();
     let ck = rcgen::generate_simple_self_signed(vec!["agg.fleet.test".to_string()]).unwrap();
@@ -1066,13 +1078,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         starts: None,
         aggregate: Some(AggregateCfg {
             port,
-            argv: vec![
-                env!("CARGO_BIN_EXE_fcvm").to_string(),
-                "fleet".into(),
-                "aggregate".into(),
-                "--codec".into(),
-                "raw".into(),
-            ],
+            argv,
             public: Some(AggregatePublic {
                 tls_file: tls_dir.path().join("tls.json"),
                 v4_port: tls_port,
@@ -1147,7 +1153,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
             v4_port,
         } = m
         {
-            assert_eq!(frame_url, format!("ws://gpu-host.example:{port}/frames"));
+            assert_eq!(frame_url, format!("ws://{publish_ip}:{port}/frames"));
             assert_eq!(
                 (ipv6, ipv4.as_deref(), v4_port),
                 (None, Some("192.0.2.7"), Some(tls_port))
@@ -1155,10 +1161,44 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
             break;
         }
     }
+    Aggregating {
+        f,
+        publish_ip,
+        port,
+        tls_port,
+        cert: ck.cert.pem(),
+        region,
+        to_agent,
+        _from_agent: from_agent,
+        task,
+        _tls_dir: tls_dir,
+        _held: vec![
+            Box::new(held_renderers),
+            Box::new(held_port),
+            Box::new(held_tls_port),
+        ],
+    }
+}
+
+/// With an aggregator port the agent runs `fcvm fleet aggregate` for its band and reports its
+/// frame URL. Serving browsers, the aggregator listens with TLS on its IPv4 port (with the
+/// renderers' certificate file) and the agent reports the host's public IPv4 address with that
+/// port. It ends with its agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_runs_its_aggregator() {
+    let argv = ["fleet", "aggregate", "--codec", "raw"];
+    let a = aggregating(
+        std::iter::once(env!("CARGO_BIN_EXE_fcvm"))
+            .chain(argv)
+            .map(String::from)
+            .collect(),
+    )
+    .await;
+    let (publish_ip, port, tls_port) = (a.publish_ip, a.port, a.tls_port);
     // Browsers: TLS on the IPv4 port, the stream and the health check only.
     let https = fcvm::tls_provider::client_builder()
         .use_rustls_tls()
-        .tls_certs_only([reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap()])
+        .tls_certs_only([reqwest::Certificate::from_pem(a.cert.as_bytes()).unwrap()])
         .resolve(
             "agg.fleet.test",
             std::net::SocketAddr::from((publish_ip, tls_port)),
@@ -1178,15 +1218,80 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404, "the layout is not served to browsers");
-    let layout_url = format!("http://{publish_ip}:{port}/layout");
+    let health = format!("http://{publish_ip}:{port}/healthz");
+    assert!(fcvm::tls_provider::get(&health).await.is_ok());
+    // Closing the agent stops the aggregator.
+    let task = a.task;
+    drop(a.to_agent);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fcvm::tls_provider::get(&health).await.is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the aggregator outlived its agent"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The agent gives its aggregator the layout, the assigned region and every placed slot's
+/// renderer, with the token it started it with, and each new one. The aggregator here is a
+/// stand-in that keeps the last layout posted to it (the real one returns none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_feeds_its_aggregator() {
+    let dir = tempfile::tempdir().unwrap();
+    let (posted, alive) = (dir.path().join("layout.json"), dir.path().join("alive"));
+    nix::unistd::mkfifo(&alive, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    // The stand-in ends when this is closed, by the test or by the kernel when the test dies: a
+    // `python3` that is a launcher leaves its interpreter out of the agent's reach.
+    let _alive = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&alive)
+        .unwrap();
+    let script = dir.path().join("aggregator.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import http.server, os, sys, threading
+alive = os.open({alive:?}, os.O_RDONLY)
+threading.Thread(target=lambda: (os.read(alive, 1), os._exit(0)), daemon=True).start()
+host, port = sys.argv[sys.argv.index("--listen") + 1].rsplit(":", 1)
+expected = "Bearer " + os.environ["FCVM_FLEET_AGGREGATE_TOKEN"]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        ok = self.path == "/layout" and self.headers.get("Authorization") == expected
+        if ok:
+            with open({posted:?} + ".new", "wb") as f: f.write(body)
+            os.rename({posted:?} + ".new", {posted:?})
+        self.send_response(200 if ok else 403); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#
+        ),
+    )
+    .unwrap();
+    let a = aggregating(vec![
+        "python3".into(),
+        script.to_string_lossy().into_owned(),
+    ])
+    .await;
+    let (f, publish_ip, region, to_agent) = (&a.f, a.publish_ip, a.region, &a.to_agent);
+    let last = || -> serde_json::Value {
+        std::fs::read(&posted)
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap_or_default()
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     let layout = loop {
-        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let l = last();
         if !l.is_null() {
             break l;
         }
@@ -1235,12 +1340,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let l = last();
         if l["region"] == serde_json::to_value(wider).unwrap() {
             break;
         }
@@ -1250,21 +1350,12 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Closing the agent stops the aggregator.
-    drop(to_agent);
-    tokio::time::timeout(Duration::from_secs(30), task)
+    drop(a.to_agent);
+    tokio::time::timeout(Duration::from_secs(30), a.task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fcvm::tls_provider::get(&layout_url).await.is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "the aggregator outlived its agent"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 fn standby_slot(generation: u64, standby: bool, rect: Option<Rect>) -> CoordMsg {

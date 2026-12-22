@@ -799,11 +799,11 @@ impl Actor {
                 let d = &f.director;
                 // Only regions of the image: a host without one (its GPUs all on standby)
                 // and the EC2 side with no tile never send a frame, and the capture waits
-                // for every source. A host aggregator is read at its published name when
-                // it has one (IPv4 first): the URL its agent reported can be an address
-                // only that host reaches. A region with no aggregator (a fleet that streams
-                // direct runs none) is read from its placed tiles, at their published IPv6
-                // names first, as the broadcast reads them; a lent tile is left black.
+                // for every source. A host aggregator is read at its published name (IPv4
+                // first), or with no published names (a local run) at the URL its agent
+                // reported, which only that host reaches. A region with no aggregator to read
+                // is read from its placed tiles, at their published IPv6 names first, as the
+                // broadcast reads them; a lent tile is left black.
                 let tile = |s: &fleet_core::state::Slot| {
                     let rect = s.rect?;
                     if s.claim.is_some() {
@@ -815,7 +815,7 @@ impl Actor {
                 let mut sources: Vec<String> = Vec::new();
                 for h in f.hosts.values().filter(|h| h.region.is_some()) {
                     let (v6, v4) = fleet_core::view::host_aggregate_urls(&self.state, h);
-                    match v4.or(v6).or_else(|| h.aggregate_url.clone()) {
+                    match v4.or(v6) {
                         Some(u) => sources.push(u),
                         None => sources.extend(
                             f.slots

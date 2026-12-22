@@ -1,8 +1,7 @@
 //! Running an aggregator as a child process: the agent runs one for its host's band, the
 //! coordinator one for the EC2 half. The child dies with its parent (PR_SET_PDEATHSIG); if
-//! it exits it is restarted after 1 s, doubling to 30 s, and given the layout again. Its
-//! listener also serves viewers, so it accepts layouts only with a token this process makes
-//! and hands it through the environment.
+//! it exits it is restarted after 1 s, doubling to 30 s, and given the layout again. It
+//! accepts layouts only with a token this process makes and hands it through the environment.
 
 use super::Layout;
 use std::process::Stdio;
