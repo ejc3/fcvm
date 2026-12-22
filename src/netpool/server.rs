@@ -928,6 +928,27 @@ async fn stop(pool: &Pool, tasks: Vec<tokio::task::JoinHandle<()>>, budget: Dura
     pool.counters.borrow_mut().destroys += destroyed as u64;
 }
 
+/// Where a pool logs that it waits for another's lock, apart from its other lines.
+const WAIT_TARGET: &str = "fcvm::netpool::wait";
+
+/// The log filter of a pool whose output goes into its parent's log: why it waits or exits, and
+/// no line per slot, which on a host where builds fail is one a second for each.
+pub const SUPERVISED_LOG: &str = "error,fcvm::netpool::wait=warn";
+
+/// Why a pool that was refused its lock with `errno` ends, or `None` when it waits: only another
+/// pool's lock is worth waiting for.
+fn lock_refusal(path: &Path, errno: nix::errno::Errno, wait: bool) -> Option<anyhow::Error> {
+    if errno != nix::errno::Errno::EWOULDBLOCK {
+        return Some(anyhow::anyhow!("locking {}: {errno}", path.display()));
+    }
+    (!wait).then(|| {
+        anyhow::anyhow!(
+            "another pool serves this data directory for this user ({}: {errno})",
+            path.display()
+        )
+    })
+}
+
 /// Take the lock a pool holds for its life. When another pool holds it, fail, or with `wait`
 /// block until that pool has exited; no signal handler is installed yet, so SIGTERM ends a pool
 /// that waits.
@@ -943,13 +964,10 @@ fn take_lock(path: &Path, wait: bool) -> Result<nix::fcntl::Flock<std::fs::File>
         Ok(lock) => return Ok(lock),
         Err(held) => held,
     };
-    if !wait || errno != nix::errno::Errno::EWOULDBLOCK {
-        anyhow::bail!(
-            "another pool serves this data directory for this user ({}: {errno})",
-            path.display()
-        );
+    if let Some(refusal) = lock_refusal(path, errno, wait) {
+        return Err(refusal);
     }
-    info!(lock = %path.display(), "waiting for the pool that serves this data directory to stop");
+    warn!(target: WAIT_TARGET, lock = %path.display(), "waiting for the pool that serves this data directory to stop");
     Flock::lock(file, FlockArg::LockExclusive)
         .map_err(|(_, errno)| anyhow::anyhow!("locking {}: {errno}", path.display()))
 }
@@ -1065,6 +1083,24 @@ mod tests {
             deepest_socket(Path::new("/p"), 10),
             Path::new("/p/slots/9/pasta.ctl")
         );
+    }
+
+    #[test]
+    fn a_lock_error_is_not_taken_for_another_pool() {
+        use nix::errno::Errno;
+        let refusal = |errno, wait| {
+            lock_refusal(Path::new("/p/pool.lock"), errno, wait).map(|e| e.to_string())
+        };
+        for wait in [false, true] {
+            assert_eq!(
+                refusal(Errno::ENOLCK, wait),
+                Some(format!("locking /p/pool.lock: {}", Errno::ENOLCK))
+            );
+        }
+        assert!(refusal(Errno::EWOULDBLOCK, false)
+            .unwrap()
+            .starts_with("another pool serves this data directory"));
+        assert_eq!(refusal(Errno::EWOULDBLOCK, true), None);
     }
 
     /// The check runs before the pool starts anything: before its lock, its socket and

@@ -1046,43 +1046,89 @@ async fn a_terminated_pool_with_lent_and_ready_namespaces_exits_cleanly() {
     let _ = std::fs::remove_dir_all(&pool.data_dir);
 }
 
+/// A second pool in a running one's data directory, started with `--wait`, and its log.
+struct WaitingPool {
+    child: tokio::process::Child,
+    log: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
+}
+
+impl WaitingPool {
+    /// Start it and wait until it says that it waits, under the log filter the Starts demo
+    /// gives its pools.
+    async fn behind(serving: &Pool) -> Self {
+        let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
+        command
+            .args(["netpool", "serve", "--slots", "1", "--wait"])
+            .env("FCVM_DATA_DIR", &serving.data_dir)
+            .env(
+                "RUST_LOG",
+                format!(
+                    "{},fcvm::netpool::server=info",
+                    fcvm::netpool::server::SUPERVISED_LOG
+                ),
+            )
+            .stderr(Stdio::piped());
+        common::set_test_pdeathsig(&mut command);
+        let mut child = command.spawn().expect("starting the second pool");
+        let log = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut pool = Self { child, log };
+        pool.logged("waiting for the pool that serves this data directory")
+            .await;
+        pool
+    }
+
+    async fn logged(&mut self, what: &str) {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(60), self.log.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("the second pool never logged {what:?}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("the second pool exited before it logged {what:?}"));
+            eprintln!("second pool: {line}");
+            if line.contains(what) {
+                return;
+            }
+        }
+    }
+}
+
 /// A pool started with `--wait` while another still holds the data directory's lock (a demo
 /// restarted while its previous pool drains) serves once that one has stopped, instead of
 /// exiting.
 #[tokio::test(flavor = "current_thread")]
 async fn a_waiting_pool_serves_once_the_previous_one_has_stopped() {
     let mut previous = Pool::start(1).await;
-    let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
-    command
-        .args(["netpool", "serve", "--slots", "1", "--wait"])
-        .env("FCVM_DATA_DIR", &previous.data_dir)
-        .env("RUST_LOG", "fcvm=info")
-        .stderr(Stdio::piped());
-    common::set_test_pdeathsig(&mut command);
-    let mut next = command.spawn().expect("starting the second pool");
-    let mut log = tokio::io::BufReader::new(next.stderr.take().unwrap()).lines();
-    let mut logged = async |what: &str| loop {
-        let line = tokio::time::timeout(Duration::from_secs(120), log.next_line())
-            .await
-            .unwrap_or_else(|_| panic!("the second pool never logged {what:?}"))
-            .unwrap()
-            .unwrap_or_else(|| panic!("the second pool exited before it logged {what:?}"));
-        eprintln!("second pool: {line}");
-        if line.contains(what) {
-            break;
-        }
-    };
-    logged("waiting for the pool that serves this data directory").await;
+    let mut next = WaitingPool::behind(&previous).await;
 
     // SAFETY: kill takes no pointers; the pid is this test's own child.
     unsafe { libc::kill(previous.pid as i32, libc::SIGTERM) };
     let status = previous.child.wait().await.unwrap();
     assert!(status.success(), "the first pool ended with {status}");
-    logged("namespace pool starting").await;
+    next.logged("namespace pool starting").await;
 
-    previous.pid = next.id().unwrap();
-    previous.child = next;
+    previous.pid = next.child.id().unwrap();
+    previous.child = next.child;
     previous.stop().await;
+}
+
+/// SIGTERM, which a demo that dies sends its pools, ends a pool that is blocked on the lock, and
+/// the pool that holds it serves on.
+#[tokio::test(flavor = "current_thread")]
+async fn a_waiting_pool_ends_on_sigterm_and_the_serving_one_does_not() {
+    use std::os::unix::process::ExitStatusExt;
+    let serving = Pool::start(1).await;
+    let mut waiting = WaitingPool::behind(&serving).await;
+
+    // SAFETY: kill takes no pointers; the pid is this test's own child.
+    unsafe { libc::kill(waiting.child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(60), waiting.child.wait())
+        .await
+        .expect("the waiting pool did not end on SIGTERM")
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+
+    assert_eq!(serving.stats().await.ready, 1);
+    serving.stop().await;
 }
 
 // ---------------------------------------------------------------------------------------

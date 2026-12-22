@@ -2764,32 +2764,35 @@ fn base_boot_args(own: Option<String>) -> String {
 /// Start `fcvm netpool serve --slots <slots> --wait` in `store`. Nothing waits for it: until it
 /// has slots, the store's clones build their own namespaces. It waits itself for a pool that
 /// still holds the store's lock, which the pool of a demo restarted a moment ago does while it
-/// drains. It is killed when the returned child is dropped, and with SIGTERM if this process
-/// dies.
+/// drains, and says so in this process's log (`SUPERVISED_LOG`). It is killed when the returned
+/// child is dropped, and with SIGTERM if this process dies.
 fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child> {
     let mut cmd = Command::new(fcvm_bin);
     cmd.args(["netpool", "serve", "--slots", &slots.to_string(), "--wait"])
         .env("FCVM_DATA_DIR", store)
+        .env("RUST_LOG", crate::netpool::server::SUPERVISED_LOG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
     arm_pdeathsig(&mut cmd, libc::SIGTERM);
     cmd.spawn().context("spawn fcvm netpool serve")
 }
 
-/// Start a namespace pool of `slots` in each of the demo's stores, Remember's included, and
-/// watch them (`watch_store_pools`).
+/// Start a namespace pool of `slots` in each of the demo's stores, and one for the `admitted`
+/// VMs of Remember's when that is a store of its own, and watch them (`watch_store_pools`).
 fn start_store_pools(
     fcvm_bin: &Path,
     stores: &[(PathBuf, Arc<Semaphore>)],
-    remember_store: &Path,
+    (remember_store, admitted): (&Path, usize),
     slots: usize,
 ) -> tokio::task::JoinSet<()> {
     let mut pools = Vec::new();
     let mut seen = HashSet::new();
-    let store_dirs = stores.iter().map(|(store_dir, _)| store_dir.as_path());
-    for store_dir in store_dirs.chain([remember_store]) {
+    let store_dirs = stores.iter().map(|(dir, _)| (dir.as_path(), slots));
+    // As many again as it admits, for the pool's own resets.
+    let remember = (remember_store, slots.min(2 * admitted));
+    for (store_dir, slots) in store_dirs.chain([remember]) {
         // By the directory, not its name: Remember's store is absolute where the same one in
         // `--stores` can be relative.
         let dir = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
@@ -3121,7 +3124,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
     // PR_SET_PDEATHSIG does if this process dies.
     let _pools = if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
-        start_store_pools(&fcvm_bin, &stores, &remember_store, args.netpool_slots)
+        let remember = (remember_store.as_path(), remember_sem.available_permits());
+        start_store_pools(&fcvm_bin, &stores, remember, args.netpool_slots)
     } else {
         tokio::task::JoinSet::new()
     };
@@ -3444,7 +3448,7 @@ mod tests {
     }
 
     /// A fake `fcvm` that runs as a pool until it is killed, and the lines its processes write
-    /// as they start: `<arguments>|<FCVM_DATA_DIR>`.
+    /// as they start (`pool_line`).
     fn fake_pool_fcvm(
         dir: &Path,
     ) -> (
@@ -3461,11 +3465,22 @@ mod tests {
         let fake = fake_fcvm(
             dir,
             &format!(
-                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR\" > '{}'\nexec sleep 600\n",
+                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(readlink /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
                 started.display()
             ),
         );
         (fake, BufReader::new(lines).lines())
+    }
+
+    /// What a pool of `slots` in `store` writes: its arguments, its data directory, its log
+    /// filter, and its standard error, which is this process's.
+    fn pool_line(slots: usize, store: &Path) -> String {
+        format!(
+            "netpool serve --slots {slots} --wait|{}|{}|{}",
+            store.display(),
+            crate::netpool::server::SUPERVISED_LOG,
+            std::fs::read_link("/proc/self/fd/2").unwrap().display()
+        )
     }
 
     async fn next_line(
@@ -3489,10 +3504,7 @@ mod tests {
         // Taken before the pool is handed over: it names this process whatever becomes of it.
         let pool = crate::utils::ChildPidfd::for_child(&child).expect("a pidfd of the pool");
         let pools = watch_store_pools(vec![(store.clone(), child)]);
-        assert_eq!(
-            next_line(&mut started).await,
-            format!("netpool serve --slots 80 --wait|{}", store.display())
-        );
+        assert_eq!(next_line(&mut started).await, pool_line(80, &store));
 
         // The demo returning drops the set, and the pool goes with it.
         assert!(!pool.has_exited(), "the pool exited on its own");
@@ -3513,19 +3525,16 @@ mod tests {
         let stores = [(store.clone(), Arc::new(Semaphore::new(1)))];
         let (fake, mut started) = fake_pool_fcvm(dir.path());
 
-        let pools = start_store_pools(&fake, &stores, &remember, 80);
+        let pools = start_store_pools(&fake, &stores, (&remember, 12), 80);
         assert_eq!(pools.len(), 2, "one pool per store");
         let mut served = [next_line(&mut started).await, next_line(&mut started).await];
         served.sort();
-        assert_eq!(
-            served,
-            [&remember, &store]
-                .map(|dir| format!("netpool serve --slots 80 --wait|{}", dir.display()))
-        );
+        // Remember's is sized by what it admits, not by the other stores' slots.
+        assert_eq!(served, [pool_line(24, &remember), pool_line(80, &store)]);
 
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&store, &alias).unwrap();
-        assert_eq!(start_store_pools(&fake, &stores, &alias, 80).len(), 1);
+        assert_eq!(start_store_pools(&fake, &stores, (&alias, 12), 80).len(), 1);
     }
 
     /// `--max-inflight-per-store` has no upper bound, and a semaphore does: neither a store's

@@ -294,8 +294,9 @@ pub struct FleetStartsDemoArgs {
     #[arg(long, default_value_t = 128)]
     pub max_inflight_per_store: usize,
 
-    /// Run a namespace pool (`fcvm netpool serve --slots N`) in each store, `--remember-store`
-    /// included, so a start takes a recycled namespace instead of building one. 0 runs none.
+    /// Run a namespace pool (`fcvm netpool serve --slots N`) in each store, so a start takes a
+    /// recycled namespace instead of building one. A `--remember-store` of its own gets one of
+    /// at most twice the VMs Remember admits. 0 runs none.
     #[arg(long, default_value_t = 0)]
     pub netpool_slots: usize,
 
