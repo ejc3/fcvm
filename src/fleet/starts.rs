@@ -2761,12 +2761,14 @@ fn base_boot_args(own: Option<String>) -> String {
         .join(" ")
 }
 
-/// Start `fcvm netpool serve --slots <slots>` in `store`. Nothing waits for it: until it has
-/// slots, the store's clones build their own namespaces. It is killed when the returned child
-/// is dropped, and with SIGTERM if this process dies.
+/// Start `fcvm netpool serve --slots <slots> --wait` in `store`. Nothing waits for it: until it
+/// has slots, the store's clones build their own namespaces. It waits itself for a pool that
+/// still holds the store's lock, which the pool of a demo restarted a moment ago does while it
+/// drains. It is killed when the returned child is dropped, and with SIGTERM if this process
+/// dies.
 fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child> {
     let mut cmd = Command::new(fcvm_bin);
-    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+    cmd.args(["netpool", "serve", "--slots", &slots.to_string(), "--wait"])
         .env("FCVM_DATA_DIR", store)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2774,6 +2776,34 @@ fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child
         .kill_on_drop(true);
     arm_pdeathsig(&mut cmd, libc::SIGTERM);
     cmd.spawn().context("spawn fcvm netpool serve")
+}
+
+/// Start a namespace pool of `slots` in each of the demo's stores, Remember's included, and
+/// watch them (`watch_store_pools`).
+fn start_store_pools(
+    fcvm_bin: &Path,
+    stores: &[(PathBuf, Arc<Semaphore>)],
+    remember_store: &Path,
+    slots: usize,
+) -> tokio::task::JoinSet<()> {
+    let mut pools = Vec::new();
+    let mut seen = HashSet::new();
+    let store_dirs = stores.iter().map(|(store_dir, _)| store_dir.as_path());
+    for store_dir in store_dirs.chain([remember_store]) {
+        // By the directory, not its name: Remember's store is absolute where the same one in
+        // `--stores` can be relative.
+        let dir = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+        if !seen.insert(dir) {
+            continue;
+        }
+        match spawn_store_pool(fcvm_bin, store_dir, slots) {
+            Ok(child) => pools.push((store_dir.to_path_buf(), child)),
+            Err(e) => {
+                warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
+            }
+        }
+    }
+    watch_store_pools(pools)
 }
 
 /// Keep each store's pool until it exits, and say so when one does: that store's clones then
@@ -3090,22 +3120,11 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 
     // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
     // PR_SET_PDEATHSIG does if this process dies.
-    let mut pools = Vec::new();
-    if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
-        let mut seen = HashSet::new();
-        for (store_dir, _) in &stores {
-            if !seen.insert(store_dir.clone()) {
-                continue;
-            }
-            match spawn_store_pool(&fcvm_bin, store_dir, args.netpool_slots) {
-                Ok(child) => pools.push((store_dir.clone(), child)),
-                Err(e) => {
-                    warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
-                }
-            }
-        }
-    }
-    let _pools = watch_store_pools(pools);
+    let _pools = if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
+        start_store_pools(&fcvm_bin, &stores, &remember_store, args.netpool_slots)
+    } else {
+        tokio::task::JoinSet::new()
+    };
 
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
@@ -3472,7 +3491,7 @@ mod tests {
         let pools = watch_store_pools(vec![(store.clone(), child)]);
         assert_eq!(
             next_line(&mut started).await,
-            format!("netpool serve --slots 80|{}", store.display())
+            format!("netpool serve --slots 80 --wait|{}", store.display())
         );
 
         // The demo returning drops the set, and the pool goes with it.
@@ -3481,6 +3500,32 @@ mod tests {
         tokio::time::timeout(HANG_GUARD, pool.exited())
             .await
             .expect("the pool outlived its watcher set");
+    }
+
+    /// Remember's clones take pooled namespaces too, when their store is one of its own; a store
+    /// known by two names gets one pool, since a second would only wait for its lock.
+    #[tokio::test]
+    async fn a_separate_remember_store_gets_a_pool_and_a_shared_one_no_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let [store, remember] = ["store-0", "remember"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&remember).unwrap();
+        let stores = [(store.clone(), Arc::new(Semaphore::new(1)))];
+        let (fake, mut started) = fake_pool_fcvm(dir.path());
+
+        let pools = start_store_pools(&fake, &stores, &remember, 80);
+        assert_eq!(pools.len(), 2, "one pool per store");
+        let mut served = [next_line(&mut started).await, next_line(&mut started).await];
+        served.sort();
+        assert_eq!(
+            served,
+            [&remember, &store]
+                .map(|dir| format!("netpool serve --slots 80 --wait|{}", dir.display()))
+        );
+
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        assert_eq!(start_store_pools(&fake, &stores, &alias, 80).len(), 1);
     }
 
     /// `--max-inflight-per-store` has no upper bound, and a semaphore does: neither a store's
