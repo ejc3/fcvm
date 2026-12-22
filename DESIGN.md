@@ -3162,7 +3162,7 @@ debug!(config = ?config, "loaded configuration");
 export RUST_LOG=fcvm=debug
 
 # Run with debug logs
-RUST_LOG=trace fcvm run nginx:latest
+RUST_LOG=trace fcvm podman run --name trace nginx:latest
 
 # Firecracker's own level for the per-VM firecracker.log: Error, Warning, Info (default) or Debug.
 # Debug adds one line per vsock packet, which is gigabytes an hour under FUSE-over-vsock volumes.

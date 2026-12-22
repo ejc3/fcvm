@@ -138,6 +138,151 @@ fn readme_only_names_targets_that_exist() {
     );
 }
 
+/// The text of a document with its code spans ending in a backtick, so a command
+/// quoted in prose ends where its span does. HTML tags are removed and the
+/// entities a command line can hold are decoded.
+fn document_text(path: &Path) -> String {
+    let doc = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    if path.extension().is_none_or(|extension| extension != "html") {
+        return doc;
+    }
+    let marked = doc.replace("</code>", "`").replace("<br>", "\n");
+    let mut text = String::new();
+    let mut rest = marked.as_str();
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        rest = &rest[open..];
+        // A tag starts with a letter, `/` or `!` and closes with `>`. Anything
+        // else is a literal `<`.
+        let is_tag = rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!".contains(c));
+        match rest.find('>') {
+            Some(close) if is_tag => rest = &rest[close + 1..],
+            _ => {
+                text.push('<');
+                rest = &rest[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// `text` up to the first `)` it did not open, which closes the prose around a
+/// command: "(`fcvm snapshot serve`)" or the same inside a page's JSON data.
+fn until_unopened_parenthesis(text: &str) -> &str {
+    let mut open = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => open += 1,
+            ')' if open == 0 => return &text[..at],
+            ')' => open -= 1,
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Every `fcvm <subcommand> ... --flag` in `text`, as (command, flag). A command
+/// ends at its line (a trailing `\` continues it), its code span, a comment, a
+/// pipe, a list operator or the `--` that hands the rest to the guest.
+fn documented_fcvm_flags(cli: &clap::Command, text: &str) -> Vec<(String, Option<String>)> {
+    let text = text.replace("\\\n", " ");
+    let mut found = Vec::new();
+    for line in text.lines() {
+        for (at, _) in line.match_indices("fcvm ") {
+            if line[..at].ends_with(|c: char| c.is_alphanumeric() || "-_".contains(c)) {
+                continue;
+            }
+            let command_line =
+                until_unopened_parenthesis(line[at + 5..].split('`').next().unwrap_or_default());
+            let mut command = cli;
+            let mut names = String::from("fcvm");
+            let mut tokens = command_line.split_whitespace().peekable();
+            while let Some(next) = tokens
+                .peek()
+                .and_then(|token| command.find_subcommand(token))
+            {
+                command = next;
+                names = format!("{names} {}", next.get_name());
+                tokens.next();
+            }
+            if names == "fcvm" {
+                continue;
+            }
+            found.push((names.clone(), None));
+            for token in tokens {
+                if ["--", "|", "||", "&&", ";", "#", "&"].contains(&token) {
+                    break;
+                }
+                let token = token.trim_start_matches('[');
+                let Some(long) = token.strip_prefix("--") else {
+                    continue;
+                };
+                let long: String = long
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                let known = command.get_arguments().any(|arg| {
+                    arg.get_long_and_visible_aliases()
+                        .is_some_and(|names| names.contains(&long.as_str()))
+                });
+                if !known {
+                    found.push((names.clone(), Some(format!("--{long}"))));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn documents_under(dir: &Path, into: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            documents_under(&path, into);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "html" || extension == "md")
+        {
+            into.push(path);
+        }
+    }
+}
+
+/// The disk-only clone page opened with `fcvm snapshot run --tag base ...
+/// --hugepages --memory 8192 --cpu 4`, none of which `snapshot run` takes.
+#[test]
+fn documented_fcvm_commands_only_pass_flags_that_exist() {
+    let mut cli = <fcvm::cli::Cli as clap::CommandFactory>::command();
+    cli.build();
+    let mut documents = vec![repo_root().join("README.md"), repo_root().join("DESIGN.md")];
+    documents_under(&repo_root().join("docs"), &mut documents);
+
+    let mut unknown = Vec::new();
+    let mut html_commands = 0;
+    for path in &documents {
+        for (command, flag) in documented_fcvm_flags(&cli, &document_text(path)) {
+            match flag {
+                Some(flag) => unknown.push(format!("{}: {command} {flag}", path.display())),
+                None if path.extension().is_some_and(|e| e == "html") => html_commands += 1,
+                None => {}
+            }
+        }
+    }
+    assert!(
+        html_commands > 0,
+        "the scan found no `fcvm` command in any HTML page, so it is not reading them"
+    );
+    assert!(
+        unknown.is_empty(),
+        "documented fcvm commands pass flags the command line does not take:\n{}",
+        unknown.join("\n")
+    );
+}
+
 /// Collect targets from backticked `make <target>` spans only, so prose such as
 /// "make sure" is not read as a target.
 fn backticked_make_targets(doc: &str) -> BTreeSet<String> {
