@@ -128,6 +128,22 @@ pub enum Event {
         at: u64,
         hosts: Option<Vec<String>>,
     },
+    /// EC2 launched the host `id` (`Fleet::host_launches`); `class` is its `Purpose` tag.
+    HostLaunched {
+        at: u64,
+        id: String,
+        class: String,
+        region: String,
+        on_demand: bool,
+        zone: Option<String>,
+    },
+    /// No host of `class` (its `Purpose` tag) is left in `region`, which no host group of the
+    /// coordinator launches in any more (`Fleet::host_regions`).
+    HostsRetired {
+        at: u64,
+        class: String,
+        region: String,
+    },
     /// A launch's or an aggregator's DNS names were minted; the coordinator's subzone
     /// answers them from the state this event is applied to.
     Published {
@@ -166,6 +182,8 @@ impl Event {
             | Event::Burn { at, .. }
             | Event::BudgetDrill { at, .. }
             | Event::HostsExpected { at, .. }
+            | Event::HostLaunched { at, .. }
+            | Event::HostsRetired { at, .. }
             | Event::Published { at, .. } => *at,
         }
     }

@@ -749,6 +749,21 @@ async fn acquire_store_permit_until(
     }
 }
 
+/// Admission slots of one store: `--max-inflight-per-store`, within what a semaphore can hold.
+fn store_slots(asked: usize) -> usize {
+    asked.clamp(1, Semaphore::MAX_PERMITS)
+}
+
+/// Slots of the reaping pool: as many as the stores' admission slots together, within what a
+/// semaphore can hold.
+fn reaping_slots(stores: &[(PathBuf, Arc<Semaphore>)]) -> usize {
+    stores
+        .iter()
+        .map(|(_, sem)| sem.available_permits())
+        .fold(0, usize::saturating_add)
+        .min(Semaphore::MAX_PERMITS)
+}
+
 /// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
 /// pool for its teardown instead: a slow reap then holds no admission, and the VMs alive at once
 /// stay within the admission slots plus the reaping slots. The reaping slot is taken first, so a
@@ -2754,19 +2769,52 @@ fn base_boot_args(own: Option<String>) -> String {
         .join(" ")
 }
 
-/// Start `fcvm netpool serve --slots <slots>` in `store`. Nothing waits for it: until it has
-/// slots, the store's clones build their own namespaces. It is killed when the returned child
-/// is dropped, and with SIGTERM if this process dies.
+/// Start `fcvm netpool serve --slots <slots> --wait` in `store`. Nothing waits for it: until it
+/// has slots, the store's clones build their own namespaces. It waits itself for a pool that
+/// still holds the store's lock, which the pool of a demo restarted a moment ago does while it
+/// drains, and says so in this process's log (`SUPERVISED_LOG`). It is killed when the returned
+/// child is dropped, and with SIGTERM if this process dies.
 fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child> {
     let mut cmd = Command::new(fcvm_bin);
-    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+    cmd.args(["netpool", "serve", "--slots", &slots.to_string(), "--wait"])
         .env("FCVM_DATA_DIR", store)
+        .env("RUST_LOG", crate::netpool::server::SUPERVISED_LOG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
     arm_pdeathsig(&mut cmd, libc::SIGTERM);
     cmd.spawn().context("spawn fcvm netpool serve")
+}
+
+/// Start a namespace pool of `slots` in each of the demo's stores, and one for the `admitted`
+/// VMs of Remember's when that is a store of its own, and watch them (`watch_store_pools`).
+fn start_store_pools(
+    fcvm_bin: &Path,
+    stores: &[(PathBuf, Arc<Semaphore>)],
+    (remember_store, admitted): (&Path, usize),
+    slots: usize,
+) -> tokio::task::JoinSet<()> {
+    let mut pools = Vec::new();
+    let mut seen = HashSet::new();
+    let store_dirs = stores.iter().map(|(dir, _)| (dir.as_path(), slots));
+    // As many again as it admits, for the pool's own resets.
+    let remember = (remember_store, slots.min(2 * admitted));
+    for (store_dir, slots) in store_dirs.chain([remember]) {
+        // By the directory, not its name: Remember's store is absolute where the same one in
+        // `--stores` can be relative.
+        let dir = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+        if !seen.insert(dir) {
+            continue;
+        }
+        match spawn_store_pool(fcvm_bin, store_dir, slots) {
+            Ok(child) => pools.push((store_dir.to_path_buf(), child)),
+            Err(e) => {
+                warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
+            }
+        }
+    }
+    watch_store_pools(pools)
 }
 
 /// Keep each store's pool until it exits, and say so when one does: that store's clones then
@@ -2782,10 +2830,37 @@ fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
     set
 }
 
+/// Fail unless `store_dir`'s snapshot `tag` was made with the network mode and memory size this
+/// demo's base VM has: a bridged clone takes no pooled namespace, and one of too little memory
+/// has no write set (`BASE_MEMORY_MIB`). The snapshot is refused and not remade, because another
+/// demo may be cloning from it.
+async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
+    let made = crate::storage::SnapshotManager::new(store_dir.join("snapshots"))
+        .load_snapshot(tag)
+        .await
+        .with_context(|| format!("reading the base snapshot in {}", store_dir.display()))?
+        .metadata;
+    let network = crate::firecracker::FcNetworkMode::Rootless;
+    if made.network_mode != network || made.memory_mib != BASE_MEMORY_MIB {
+        let name = |mode| format!("{mode:?}").to_lowercase();
+        bail!(
+            "snapshot {tag} in {store} was made with {} networking and {} MiB, and this demo needs \
+             {} and {BASE_MEMORY_MIB} MiB: name another tag with --snapshot, or once nothing \
+             clones from this one, delete it with `FCVM_DATA_DIR={store} fcvm snapshots delete {tag}`",
+            name(made.network_mode),
+            made.memory_mib,
+            name(network),
+            store = store_dir.display(),
+        );
+    }
+    Ok(())
+}
+
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
 /// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
 /// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
-/// `<store_dir>/snapshots/<tag>/config.json` is already present.
+/// `<store_dir>/snapshots/<tag>/config.json` is already present, and refuses one made with
+/// another network mode or memory size (`check_base_snapshot`).
 async fn ensure_base_snapshot(
     fcvm_bin: &Path,
     store_dir: &Path,
@@ -2796,6 +2871,7 @@ async fn ensure_base_snapshot(
 ) -> Result<()> {
     let manifest = store_dir.join("snapshots").join(tag).join("config.json");
     if manifest.is_file() {
+        check_base_snapshot(store_dir, tag).await?;
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
@@ -2972,7 +3048,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .map(|p| {
             (
                 p,
-                Arc::new(Semaphore::new(args.max_inflight_per_store.max(1))),
+                Arc::new(Semaphore::new(store_slots(args.max_inflight_per_store))),
             )
         })
         .collect();
@@ -3054,22 +3130,12 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 
     // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
     // PR_SET_PDEATHSIG does if this process dies.
-    let mut pools = Vec::new();
-    if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
-        let mut seen = HashSet::new();
-        for (store_dir, _) in &stores {
-            if !seen.insert(store_dir.clone()) {
-                continue;
-            }
-            match spawn_store_pool(&fcvm_bin, store_dir, args.netpool_slots) {
-                Ok(child) => pools.push((store_dir.clone(), child)),
-                Err(e) => {
-                    warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
-                }
-            }
-        }
-    }
-    let _pools = watch_store_pools(pools);
+    let _pools = if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
+        let remember = (remember_store.as_path(), remember_sem.available_permits());
+        start_store_pools(&fcvm_bin, &stores, remember, args.netpool_slots)
+    } else {
+        tokio::task::JoinSet::new()
+    };
 
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
@@ -3079,9 +3145,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         run_id,
         snapshot,
         clone_cgroups: clone_cgroups(),
-        reaping: Arc::new(Semaphore::new(
-            stores.iter().map(|(_, sem)| sem.available_permits()).sum(),
-        )),
+        reaping: Arc::new(Semaphore::new(reaping_slots(&stores))),
         stores,
         remember_store,
         remember_sem,
@@ -3144,6 +3208,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     fn test_cfg(
         dir: &Path,
@@ -3376,50 +3441,184 @@ mod tests {
         );
     }
 
+    /// The most a test waits for an event before it says which one never came: under the 120 s
+    /// nextest gives a test.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// Write `script` as an executable `fcvm` in `dir`.
+    fn fake_fcvm(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("fake-fcvm.sh");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    /// A fake `fcvm` that runs as a pool until it is killed, and the lines its processes write
+    /// as they start (`pool_line`).
+    fn fake_pool_fcvm(
+        dir: &Path,
+    ) -> (
+        PathBuf,
+        tokio::io::Lines<BufReader<tokio::net::unix::pipe::Receiver>>,
+    ) {
+        let started = dir.join("started");
+        nix::unistd::mkfifo(&started, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Open for writing too, so there is no end of file between two writers.
+        let lines = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_receiver(&started)
+            .unwrap();
+        let fake = fake_fcvm(
+            dir,
+            &format!(
+                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(readlink /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
+                started.display()
+            ),
+        );
+        (fake, BufReader::new(lines).lines())
+    }
+
+    /// What a pool of `slots` in `store` writes: its arguments, its data directory, its log
+    /// filter, and its standard error, which is this process's.
+    fn pool_line(slots: usize, store: &Path) -> String {
+        format!(
+            "netpool serve --slots {slots} --wait|{}|{}|{}",
+            store.display(),
+            crate::netpool::server::SUPERVISED_LOG,
+            std::fs::read_link("/proc/self/fd/2").unwrap().display()
+        )
+    }
+
+    async fn next_line(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::pipe::Receiver>>,
+    ) -> String {
+        tokio::time::timeout(HANG_GUARD, lines.next_line())
+            .await
+            .expect("no pool started")
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_store_pool_runs_in_its_store_and_dies_with_the_demo() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store-0");
         std::fs::create_dir_all(&store).unwrap();
-        let record = dir.path().join("serve-args.txt");
-        let fake = dir.path().join("fake-fcvm.sh");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/usr/bin/env bash\nprintf '%s|%s' \"$*\" \"$FCVM_DATA_DIR\" > \"{r}.tmp\" && mv \"{r}.tmp\" \"{r}\"\nexec sleep 600\n",
-                r = record.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (fake, mut started) = fake_pool_fcvm(dir.path());
 
         let child = spawn_store_pool(&fake, &store, 80).unwrap();
-        let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+        // Taken before the pool is handed over: it names this process whatever becomes of it.
+        let pool = crate::utils::ChildPidfd::for_child(&child).expect("a pidfd of the pool");
         let pools = watch_store_pools(vec![(store.clone(), child)]);
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !record.exists() {
-            assert!(Instant::now() < deadline, "the pool never started");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            std::fs::read_to_string(&record).unwrap(),
-            format!("netpool serve --slots 80|{}", store.display())
-        );
+        assert_eq!(next_line(&mut started).await, pool_line(80, &store));
 
-        // The demo returning drops the set, and the pool goes with it: SIGKILL at once, so 30 s
-        // is only a guard, well inside the fake pool's own 600 s.
+        // The demo returning drops the set, and the pool goes with it.
+        assert!(!pool.has_exited(), "the pool exited on its own");
         drop(pools);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while nix::sys::signal::kill(pid, None).is_ok()
-            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|stat| stat.split(' ').nth(2) == Some("Z"))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the pool outlived its watcher set"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(HANG_GUARD, pool.exited())
+            .await
+            .expect("the pool outlived its watcher set");
+    }
+
+    /// Remember's clones take pooled namespaces too, when their store is one of its own; a store
+    /// known by two names gets one pool, since a second would only wait for its lock.
+    #[tokio::test]
+    async fn a_separate_remember_store_gets_a_pool_and_a_shared_one_no_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let [store, remember] = ["store-0", "remember"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&remember).unwrap();
+        let stores = [(store.clone(), Arc::new(Semaphore::new(1)))];
+        let (fake, mut started) = fake_pool_fcvm(dir.path());
+
+        let pools = start_store_pools(&fake, &stores, (&remember, 12), 80);
+        assert_eq!(pools.len(), 2, "one pool per store");
+        let mut served = [next_line(&mut started).await, next_line(&mut started).await];
+        served.sort();
+        // Remember's is sized by what it admits, not by the other stores' slots.
+        assert_eq!(served, [pool_line(24, &remember), pool_line(80, &store)]);
+
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        assert_eq!(start_store_pools(&fake, &stores, (&alias, 12), 80).len(), 1);
+    }
+
+    /// `--max-inflight-per-store` has no upper bound, and a semaphore does: neither a store's
+    /// slots nor their sum may pass it.
+    #[test]
+    fn admission_and_reaping_slots_stay_within_a_semaphore() {
+        assert_eq!(store_slots(0), 1);
+        assert_eq!(store_slots(32), 32);
+        let stores = |asked| {
+            [(); 9].map(|()| (PathBuf::new(), Arc::new(Semaphore::new(store_slots(asked)))))
+        };
+        assert_eq!(reaping_slots(&stores(32)), 9 * 32);
+        // Nine of these pass usize::MAX together.
+        let most = Semaphore::new(reaping_slots(&stores(usize::MAX)));
+        assert_eq!(most.available_permits(), Semaphore::MAX_PERMITS);
+    }
+
+    /// A `starts-base` snapshot made another way is refused, and left as it is: another demo may
+    /// be cloning from it.
+    #[tokio::test]
+    async fn a_base_snapshot_of_another_network_or_memory_size_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("snapshots/starts-base");
+        std::fs::create_dir_all(&made).unwrap();
+        // It runs nothing: a reuse needs no fcvm, and a refusal must not remake the snapshot.
+        let reuse = |network: &'static str, memory_mib: u32| {
+            let config = serde_json::json!({
+                "name": "starts-base",
+                "vm_id": "x",
+                "generation_id": "5d2cb020-b470-498d-a252-f6b6ca75b712",
+                "network_boundary_version": crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "memory_path": "/m",
+                "vmstate_path": "/v",
+                "disk_path": "/d",
+                "created_at": "2024-01-15T10:30:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "localhost/fcvm-starts:test",
+                    "vcpu": 1,
+                    "memory_mib": memory_mib,
+                    "network_mode": network,
+                    "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+                }
+            })
+            .to_string();
+            let manifest = made.join("config.json");
+            std::fs::write(&manifest, &config).unwrap();
+            let store = dir.path();
+            async move {
+                let reused = ensure_base_snapshot(
+                    Path::new("/nonexistent/fcvm"),
+                    store,
+                    "localhost/fcvm-starts:test",
+                    "starts-base",
+                    "testrun1",
+                    &DEFAULT_GUEST_KEY,
+                )
+                .await;
+                assert_eq!(std::fs::read_to_string(&manifest).unwrap(), config);
+                reused.map_err(|e| format!("{e:#}"))
+            }
+        };
+        reuse("rootless", BASE_MEMORY_MIB).await.unwrap();
+        for (network, memory_mib) in [("bridged", BASE_MEMORY_MIB), ("rootless", 128)] {
+            let refused = reuse(network, memory_mib)
+                .await
+                .expect_err("a snapshot made another way was reused");
+            for said in [
+                network,
+                &memory_mib.to_string(),
+                "snapshots delete starts-base",
+            ] {
+                assert!(refused.contains(said), "{said:?} is not in: {refused}");
+            }
         }
     }
 
@@ -3452,18 +3651,18 @@ mod tests {
         assert_eq!(reaping.available_permits(), 0);
 
         let second = admission.clone().try_acquire_owned().unwrap();
-        let handoff = tokio::spawn({
-            let reaping = Arc::clone(&reaping);
-            async move { hand_to_reaping(second, &reaping).await }
-        });
-        tokio::task::yield_now().await;
+        let mut handoff = std::pin::pin!(hand_to_reaping(second, &reaping));
+        assert!(
+            handoff.as_mut().now_or_never().is_none(),
+            "the handoff waits for a reaping slot"
+        );
         assert_eq!(
             admission.available_permits(),
             0,
             "a full reaping pool keeps the admission slot"
         );
         drop(reap);
-        let _second_reap = handoff.await.unwrap();
+        let _second_reap = handoff.await;
         assert_eq!(admission.available_permits(), 1);
     }
 
@@ -3515,37 +3714,108 @@ mod tests {
         assert!(body.contains("cfg.clone_cgroup(vm_seq),"));
     }
 
-    #[test]
-    fn the_real_start_hands_off_its_slot_before_it_reaps() {
-        let src = include_str!("starts.rs");
-        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let handoff = body
-            .find("hand_to_reaping(")
-            .expect("the real start hands its slot to the reaping pool");
-        let reap = body.find("terminate_and_reap(&mut child").unwrap();
-        assert!(
-            handoff < reap,
-            "the admission slot must be given back before the VM is reaped"
+    /// Answer as a guest signing with `key` behind Firecracker's host vsock socket.
+    async fn serve_vsock_guest(listener: UnixListener, key: [u8; 32]) {
+        let state = Arc::new(Mutex::new(GuestState::new(key, 4242)));
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let mut connect = String::new();
+                if read.read_line(&mut connect).await.is_err() || !connect.starts_with("CONNECT ") {
+                    return;
+                }
+                if write.write_all(b"OK 5000\n").await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                if read.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = GuestReq::decode(&buf) {
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    let _ = write.write_all(&reply.encode()).await;
+                }
+            });
+        }
+    }
+
+    /// One real start, holding its store's only admission slot, of a fake clone whose guest signs
+    /// with `guest_key`. The clone ignores SIGTERM, so its teardown lasts until the SIGKILL.
+    fn start_of_a_clone_that_ignores_sigterm(
+        dir: &Path,
+        guest_key: [u8; 32],
+    ) -> (Arc<WorkerConfig>, tokio::task::JoinHandle<CompletedVm>) {
+        let guest = dir.join("guest.sock");
+        tokio::spawn(serve_vsock_guest(
+            UnixListener::bind(&guest).unwrap(),
+            guest_key,
+        ));
+        let fake = fake_fcvm(
+            dir,
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\nwhile [ \"$1\" != --vsock-dir ]; do shift; done\n\
+                 ln -s '{}' \"$2/vsock.sock\"\nexec sleep 600\n",
+                guest.display()
+            ),
         );
+        let mut cfg = test_cfg(dir, None, 1, HANG_GUARD.as_millis() as u64);
+        {
+            let cfg = Arc::get_mut(&mut cfg).unwrap();
+            cfg.fcvm_bin = fake;
+            cfg.snapshot = Some("starts-base".into());
+        }
+        let permit = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
+        let start = tokio::spawn({
+            let cfg = Arc::clone(&cfg);
+            async move {
+                let engine = SharedEngine::new(1);
+                let target = TileTarget {
+                    tile: 0,
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    glyph: b'0',
+                };
+                execute_real_vm_cycle(&engine, &cfg, 0, permit, 0, target, 1, 7, false).await
+            }
+        });
+        (cfg, start)
+    }
+
+    #[tokio::test]
+    async fn a_verified_start_frees_its_admission_slot_while_its_vm_is_torn_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, start) = start_of_a_clone_that_ignores_sigterm(dir.path(), DEFAULT_GUEST_KEY);
+        let _slot = tokio::time::timeout(HANG_GUARD, cfg.stores[0].1.acquire())
+            .await
+            .expect("the start never gave its admission slot back");
         assert!(
-            !body.contains("_permit: OwnedSemaphorePermit"),
-            "the admission permit is named and released"
+            !start.is_finished(),
+            "the admission slot came back only after the VM was gone"
         );
-        // Only a verified start waits for a reaping slot: a failed or expired one is torn down
-        // at once on its admission slot, so a full reaping pool cannot delay its SIGTERM.
-        let verified = body[..handoff]
-            .rfind("if verified_rec_and_guard.is_some()")
-            .expect("the handoff is for verified starts only");
+        assert_eq!(cfg.reaping.available_permits(), 0, "a reaping slot is held");
+        let done = start.await.unwrap();
+        assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_eq!(cfg.reaping.available_permits(), 1);
+    }
+
+    /// Only a verified start waits for a reaping slot: a failed one is torn down at once on its
+    /// admission slot, so a full reaping pool cannot delay it.
+    #[tokio::test]
+    async fn a_failed_start_is_torn_down_on_its_admission_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, start) = start_of_a_clone_that_ignores_sigterm(dir.path(), [0; 32]);
+        let _full = cfg.reaping.clone().try_acquire_owned().unwrap();
+        let _slot = tokio::time::timeout(HANG_GUARD, cfg.stores[0].1.acquire())
+            .await
+            .expect("the failed start waited for a reaping slot");
         assert!(
-            !body[verified..handoff].contains(';'),
-            "the handoff is that branch's body"
+            start.is_finished(),
+            "the admission slot came back before the VM was gone"
         );
-        let failed = &body[handoff..reap];
-        assert!(
-            failed.contains("} else {\n        permit\n    };"),
-            "a failed or expired start keeps its admission slot: {failed}"
-        );
+        assert_ne!(start.await.unwrap().rec.flags & REC_FLAG_FAILED, 0);
     }
 
     /// The real start spawns its clone with no `pre_exec` hook, so std uses `posix_spawn`
@@ -3593,25 +3863,20 @@ mod tests {
             .push((dir.path().to_path_buf(), Arc::new(Semaphore::new(1))));
         let held0 = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
         let _held1 = cfg.stores[1].1.clone().try_acquire_owned().unwrap();
-        let waiter = {
-            let cfg = Arc::clone(&cfg);
-            tokio::spawn(async move {
-                let mut rr = 1;
-                acquire_store_permit_until(
-                    &cfg,
-                    &mut rr,
-                    tokio::time::Instant::now() + Duration::from_secs(120),
-                )
-                .await
-            })
-        };
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "no store has a free slot yet");
+        let mut rr = 1;
+        let mut waiter = std::pin::pin!(acquire_store_permit_until(
+            &cfg,
+            &mut rr,
+            tokio::time::Instant::now() + HANG_GUARD,
+        ));
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "no store has a free slot yet"
+        );
         drop(held0);
         let (slot, _taken) = waiter
             .await
-            .unwrap()
-            .expect("the slot store 0 gave back (hang guard: the 120 s deadline returns None)");
+            .expect("the slot store 0 gave back (hang guard: the deadline returns None)");
         assert_eq!(slot, 0);
         let mut rr = 0;
         assert!(
@@ -4983,35 +5248,7 @@ exit 1
             }
             let sock = vdir.join("vsock.sock");
             let listener = UnixListener::bind(&sock).unwrap();
-            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 4242)));
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_err() {
-                        return;
-                    }
-                    if !line.starts_with("CONNECT ") {
-                        return;
-                    }
-                    let stream = reader.into_inner();
-                    if stream.write_all(b"OK 5000\n").await.is_err() {
-                        return;
-                    }
-                    let mut buf = [0u8; GUEST_FRAME_LEN];
-                    if stream.read_exact(&mut buf).await.is_err() {
-                        return;
-                    }
-                    if let Ok(req) = GuestReq::decode(&buf) {
-                        let reply = st.lock().unwrap().handle(req, 100, None);
-                        let _ = stream.write_all(&reply.encode()).await;
-                    }
-                });
-            }
+            serve_vsock_guest(listener, DEFAULT_GUEST_KEY).await;
         });
 
         let res = tokio::time::timeout(

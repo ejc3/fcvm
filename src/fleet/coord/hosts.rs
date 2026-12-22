@@ -102,6 +102,7 @@ use async_trait::async_trait;
 use fleet_core::event::ScaleInstance;
 use fleet_core::Event;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -155,6 +156,9 @@ pub enum HostClass {
 }
 
 impl HostClass {
+    /// Every class.
+    pub const ALL: [HostClass; 3] = [HostClass::Gpu, HostClass::Renders, HostClass::Starts];
+
     /// The `Purpose` tag of the class's instances.
     pub fn purpose(self) -> &'static str {
         match self {
@@ -304,6 +308,59 @@ pub struct HostConfig {
     pub console_probe: Option<Duration>,
     /// The listing failures of the agent hello checks of this group's hosts.
     pub hello_failures: HelloListingFailures,
+}
+
+/// A region a host class has no template in any more, which may still run hosts an earlier
+/// start of the coordinator launched there: no [`run`] lists it, so [`retire`] does.
+pub struct RetiredHosts {
+    pub class: HostClass,
+    pub region: String,
+    pub driver: Arc<dyn HostDriver>,
+    /// Set by [`retire`] when it is done with the region, which the spend meter then drops.
+    pub emptied: Arc<AtomicBool>,
+}
+
+/// What the coordinator does about its hosts: the groups it launches, and the regions it only
+/// empties.
+#[derive(Default)]
+pub struct HostGroups {
+    pub launched: Vec<HostConfig>,
+    pub retired: Vec<RetiredHosts>,
+}
+
+impl From<Vec<HostConfig>> for HostGroups {
+    fn from(launched: Vec<HostConfig>) -> Self {
+        HostGroups {
+            launched,
+            retired: Vec::new(),
+        }
+    }
+}
+
+impl HostGroups {
+    /// `launched`, and every region of `known` (`Fleet::host_regions`) that no group of it
+    /// covers, each with the driver `driver` makes for its class.
+    pub fn with_retired(
+        launched: Vec<HostConfig>,
+        known: &BTreeMap<String, BTreeSet<String>>,
+        driver: impl Fn(HostClass) -> Result<Arc<dyn HostDriver>>,
+    ) -> Result<Self> {
+        let mut retired = Vec::new();
+        for class in HostClass::ALL {
+            for region in known.get(class.purpose()).into_iter().flatten() {
+                let covered = |g: &HostConfig| g.class == class && g.regions.contains(region);
+                if !launched.iter().any(covered) {
+                    retired.push(RetiredHosts {
+                        class,
+                        region: region.clone(),
+                        driver: driver(class)?,
+                        emptied: Default::default(),
+                    });
+                }
+            }
+        }
+        Ok(HostGroups { launched, retired })
+    }
 }
 
 /// The failed listings of a group's regions in its agents' hello checks
@@ -478,14 +535,14 @@ fn late_agents(
 }
 
 /// How long an instance a launch named counts as pending while no list names it.
-const LIST_GRACE: Duration = Duration::from_secs(60);
+const LIST_GRACE: Duration = Duration::from_millis(fleet_core::state::HOST_LAUNCH_KEEP_MS);
 
 /// How often an asleep fleet with no host left is listed (a host launched by a coordinator
 /// that died mid-launch is found and terminated within this).
 const ASLEEP_CHECK: Duration = Duration::from_secs(300);
 
 /// An instance a launch named, retained through the launch visibility grace even after it runs.
-struct Recent {
+pub struct Recent {
     region: String,
     market: Market,
     /// Its availability zone, when the launch's answer placed it.
@@ -494,6 +551,8 @@ struct Recent {
     asked: Instant,
     /// The first running observation has already been logged.
     running_reported: bool,
+    /// The state was told of it (`Event::HostLaunched`).
+    told: bool,
 }
 
 /// The group's progress through a wake, in all its regions together.
@@ -684,10 +743,60 @@ fn unix_ms() -> u64 {
 /// `owned` whether this coordinator owns the state object (the agent deadline runs only then).
 pub async fn run(
     cfg: HostConfig,
+    power: watch::Receiver<String>,
+    draining: tokio::sync::mpsc::UnboundedReceiver<String>,
+    hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
+    owned: watch::Receiver<bool>,
+    handle: Handle,
+) {
+    run_from(cfg, power, draining, hellos, owned, HashMap::new(), handle).await
+}
+
+/// The hosts of `class` in `regions` that `launches` (`Fleet::host_launches`) holds at
+/// `now_ms`, for [`run_from`]. Only the lists of its region drop a launch, so one in a region
+/// the group does not list is [`retire`]'s alone.
+pub fn launched_before(
+    launches: &BTreeMap<String, fleet_core::state::HostLaunch>,
+    class: HostClass,
+    regions: &[String],
+    now_ms: u64,
+) -> HashMap<String, Recent> {
+    let now = Instant::now();
+    let of_group = launches
+        .iter()
+        .filter(|(_, l)| l.class == class.purpose() && regions.contains(&l.region));
+    of_group
+        .filter_map(|(id, l)| {
+            let age = Duration::from_millis(now_ms.saturating_sub(l.at));
+            let recent = Recent {
+                region: l.region.clone(),
+                market: if l.on_demand {
+                    Market::OnDemand
+                } else {
+                    Market::Spot
+                },
+                zone: l.zone.clone(),
+                // `None` only on a machine up for less than the age: its launch is dropped,
+                // as one past the grace is.
+                asked: now.checked_sub(age)?,
+                running_reported: false,
+                told: true,
+            };
+            Some((id.clone(), recent))
+        })
+        .collect()
+}
+
+/// [`run`], with the hosts a coordinator before this one launched (`recent`,
+/// [`launched_before`]): each counts as this process's own launches do until
+/// [`LIST_GRACE`] after it, so a list that does not name it yet launches nothing twice.
+pub async fn run_from(
+    cfg: HostConfig,
     mut power: watch::Receiver<String>,
     mut draining: tokio::sync::mpsc::UnboundedReceiver<String>,
     mut hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
     owned: watch::Receiver<bool>,
+    mut recent: HashMap<String, Recent>,
     handle: Handle,
 ) {
     let mut watch = Watch::default();
@@ -697,7 +806,6 @@ pub async fn run(
     // elsewhere, and a host known gone does not hold a launch back.
     let mut last_serving: Vec<BTreeSet<String>> =
         cfg.regions.iter().map(|_| BTreeSet::new()).collect();
-    let mut recent: HashMap<String, Recent> = HashMap::new();
     // Per region and market, a launch whose outcome is unknown: its token and count.
     let mut tokens: Tokens = HashMap::new();
     let mut last_want: Option<u32> = None;
@@ -1156,6 +1264,20 @@ pub async fn run(
                 busy = true;
             }
         }
+        // Stored, so a coordinator that takes over before a list names them counts them.
+        for (id, r) in recent.iter_mut().filter(|(_, r)| !r.told) {
+            r.told = true;
+            handle
+                .send(Event::HostLaunched {
+                    at: 0,
+                    id: id.clone(),
+                    class: cfg.class.purpose().into(),
+                    region: r.region.clone(),
+                    on_demand: r.market == Market::OnDemand,
+                    zone: r.zone.clone(),
+                })
+                .await;
+        }
         if let Some(deadline) = cfg.agent_deadline {
             watch.no_nic_replaced += terminate_late(
                 &cfg,
@@ -1281,6 +1403,87 @@ pub async fn run(
                 _ = tokio::time::sleep_until(until) => break,
             }
         }
+    }
+}
+
+/// How often [`retire`] lists a region that shows no host, or cannot be listed.
+const RETIRE_CHECK: Duration = Duration::from_secs(15);
+
+/// How long the coordinator a deploy replaces may still run, and launch, beside this one. ECS
+/// takes it from its load balancer first (`deregistration_delay`, 10 s for the coordinators'
+/// target groups in ejc3/aws), then stops it, and kills it at the task's `stopTimeout`: unset
+/// there, so 30 s, and counted here at the 120 s that Fargate allows at most.
+const PREDECESSOR_DRAIN: Duration = Duration::from_secs(10 + 120);
+
+/// How long a retired region's lists must show no host before it is done with: the last launch
+/// of the coordinator before this one, and [`LIST_GRACE`] for the lists to name it.
+const RETIRE_QUIET: Duration =
+    Duration::from_secs(PREDECESSOR_DRAIN.as_secs() + LIST_GRACE.as_secs());
+
+/// Terminate every host of `r`'s class left in its region, then report the region empty
+/// (`Event::HostsRetired`) once its lists have shown none for [`RETIRE_QUIET`]. Starts once
+/// this coordinator owns the state object: before that another coordinator, which may still
+/// have the class's templates, may be running these hosts.
+pub async fn retire(r: RetiredHosts, mut owned: watch::Receiver<bool>, handle: Handle) {
+    if owned.wait_for(|o| *o).await.is_err() {
+        return;
+    }
+    let (class, region) = (r.class, r.region.as_str());
+    let component = format!("{}-retired-{region}", class.component());
+    tracing::info!(%region, class = class.noun(),
+        "no template of this class names the region any more; terminating the hosts left there");
+    let mut empty_since: Option<Instant> = None;
+    let mut reported = false;
+    while !handle.cmds.is_closed() {
+        let ids = r.driver.hosts(region).await.map(|hosts| {
+            let present = hosts.into_iter().filter(Host::present);
+            present.map(|h| h.id).collect::<Vec<_>>()
+        });
+        let mut wait = RETIRE_CHECK;
+        let failed = match ids {
+            Ok(ids) if ids.is_empty() => {
+                let since = *empty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= RETIRE_QUIET {
+                    if reported {
+                        healthy(&handle, &component).await;
+                    }
+                    tracing::info!(%region, class = class.noun(), "no host left in the region");
+                    r.emptied.store(true, Ordering::Relaxed);
+                    handle
+                        .send(Event::HostsRetired {
+                            at: 0,
+                            class: class.purpose().into(),
+                            region: region.into(),
+                        })
+                        .await;
+                    return;
+                }
+                None
+            }
+            Ok(ids) => {
+                empty_since = None;
+                match r.driver.terminate(region, &ids).await {
+                    Ok(()) => {
+                        tracing::info!(%region, instances = ?ids, "terminating {}s of a class with no template here", class.noun());
+                        wait = Duration::from_secs(2);
+                        None
+                    }
+                    Err(e) => Some(format!("{region}: terminating {}: {e:#}", ids.join(", "))),
+                }
+            }
+            Err(e) => {
+                empty_since = None;
+                Some(format!("{region}: {e:#}"))
+            }
+        };
+        if let Some(why) = &failed {
+            tracing::warn!(%region, error = %why, "emptying a region of its {}s failed", class.noun());
+            degraded(&handle, &component, why).await;
+        } else if reported {
+            healthy(&handle, &component).await;
+        }
+        reported = failed.is_some();
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -1662,6 +1865,7 @@ async fn reconcile(
                             zone: got.zones.get(id).cloned(),
                             asked,
                             running_reported: false,
+                            told: false,
                         }
                     });
                 }
@@ -1969,6 +2173,7 @@ async fn launch_tier(
                         zone,
                         asked: at,
                         running_reported: false,
+                        told: false,
                     },
                 );
             }
@@ -2211,6 +2416,12 @@ impl AwsHosts {
     /// The GPU hosts' driver.
     pub fn new(templates: &[Regional], subnets: &[Regional], fleet: String) -> Result<Self> {
         AwsHosts::for_class(templates, subnets, fleet, HostClass::Gpu)
+    }
+
+    /// A driver that lists and terminates `class`'s hosts and launches none: it has no
+    /// template in any region.
+    pub fn without_templates(fleet: String, class: HostClass) -> Result<Self> {
+        AwsHosts::for_class(&[], &[], fleet, class)
     }
 
     /// The driver of `class`'s hosts, launching only types the built-in rates price
@@ -3819,6 +4030,7 @@ mod tests {
                 zone: None,
                 asked: now,
                 running_reported: false,
+                told: false,
             },
         );
         let got = with_recent("us-east-1", vec![], &mut recent, now);
@@ -3846,6 +4058,7 @@ mod tests {
                 zone: None,
                 asked: now,
                 running_reported: false,
+                told: false,
             },
         );
         assert!(with_recent("us-east-1", vec![], &mut stale, now + LIST_GRACE).is_empty());

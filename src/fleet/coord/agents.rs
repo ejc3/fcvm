@@ -148,8 +148,13 @@ pub struct FleetGroup {
 /// region whose listing fails is passed over and reported to its group's launcher; a host
 /// found nowhere is refused once every listing has answered, naming the failed listings, and
 /// dials again. So a listing failure refuses only hosts that may be in that region.
+///
+/// A name in `fixed` is a host the coordinator does not launch (`--fixed-host`): it is no
+/// instance, so no listing is asked and only its name is checked, and its hello must fit a GPU
+/// host's.
 pub struct FleetHosts {
     pub groups: Vec<FleetGroup>,
+    pub fixed: Vec<String>,
     /// For the refusal's text.
     pub fleet: String,
 }
@@ -161,6 +166,9 @@ impl AgentIdentity for FleetHosts {
         host: &str,
         source: Option<IpAddr>,
     ) -> std::result::Result<HostClass, String> {
+        if self.fixed.iter().any(|f| f == host) {
+            return Ok(HostClass::Gpu);
+        }
         let source = source.ok_or("the connection's source address is unknown")?;
         use futures_util::StreamExt;
         // (pair index, why) of each failed listing, put in the pairs' order for the refusal.
@@ -215,7 +223,7 @@ impl AgentIdentity for FleetHosts {
             .map(|g| format!("Purpose={} in {}", g.class.purpose(), g.regions.join(", ")))
             .collect();
         Err(format!(
-            "{host} is not an instance tagged Fleet={} and {}",
+            "{host} is not an instance tagged Fleet={} and {}, nor a --fixed-host",
             self.fleet,
             tags.join(" or ")
         ))
@@ -609,6 +617,7 @@ mod tests {
                     failures: None,
                 },
             ],
+            fixed: Vec::new(),
             fleet: "test".into(),
         };
         let found = fleet.check("i-b", Some(ip("203.0.113.7"))).await;
@@ -618,6 +627,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(nowhere.contains("listing this fleet's"), "{nowhere}");
+    }
+
+    /// A fixed host dials a coordinator that also launches hosts of any class: its name, given
+    /// as `--fixed-host`, admits it with no listing, as a host of the wall and nothing else,
+    /// and any other name that is no instance stays refused.
+    #[tokio::test]
+    async fn a_named_fixed_host_is_admitted_beside_any_host_group() {
+        use crate::fleet::coord::hosts::FakeHosts;
+        for class in HostClass::ALL {
+            let driver = Arc::new(FakeHosts::default());
+            let fleet = FleetHosts {
+                groups: vec![FleetGroup {
+                    class,
+                    driver: driver.clone(),
+                    regions: vec!["a".into()],
+                    failures: None,
+                }],
+                fixed: vec!["lab-box".into()],
+                fleet: "test".into(),
+            };
+            let from = Some(ip("203.0.113.7"));
+            let admitted = fleet.check("lab-box", from).await.unwrap();
+            assert!(driver.calls().is_empty(), "{class:?}: {:?}", driver.calls());
+            let t4 = serde_json::json!([{"sbdf": "0000:01:00.0", "name": "Tesla T4"}]);
+            assert!(hello_fits(admitted, &hello(serde_json::json!({"gpus": t4}))).is_ok());
+            let pages = serde_json::json!({"renders": {"cpus": 40, "pages": []}});
+            for other in [pages, serde_json::json!({"starts_only": true})] {
+                assert!(hello_fits(admitted, &hello(other)).is_err(), "{class:?}");
+            }
+            let why = fleet.check("other-box", from).await.unwrap_err();
+            assert!(why.contains("nor a --fixed-host"), "{class:?}: {why}");
+        }
     }
 
     /// Two GPU regions, `a` and `c`, whose listings take a 20 s request timeout and fail
@@ -658,6 +699,7 @@ mod tests {
                     failures: None,
                 },
             ],
+            fixed: Vec::new(),
             fleet: "test".into(),
         }
     }
