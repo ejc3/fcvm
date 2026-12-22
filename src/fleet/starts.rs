@@ -3137,6 +3137,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     fn test_cfg(
         dir: &Path,
@@ -3369,51 +3370,76 @@ mod tests {
         );
     }
 
+    /// The most a test waits for an event before it says which one never came: under the 120 s
+    /// nextest gives a test.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// Write `script` as an executable `fcvm` in `dir`.
+    fn fake_fcvm(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("fake-fcvm.sh");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    /// A fake `fcvm` that runs as a pool until it is killed, and the lines its processes write
+    /// as they start: `<arguments>|<FCVM_DATA_DIR>`.
+    fn fake_pool_fcvm(
+        dir: &Path,
+    ) -> (
+        PathBuf,
+        tokio::io::Lines<BufReader<tokio::net::unix::pipe::Receiver>>,
+    ) {
+        let started = dir.join("started");
+        nix::unistd::mkfifo(&started, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Open for writing too, so there is no end of file between two writers.
+        let lines = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_receiver(&started)
+            .unwrap();
+        let fake = fake_fcvm(
+            dir,
+            &format!(
+                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR\" > '{}'\nexec sleep 600\n",
+                started.display()
+            ),
+        );
+        (fake, BufReader::new(lines).lines())
+    }
+
+    async fn next_line(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::pipe::Receiver>>,
+    ) -> String {
+        tokio::time::timeout(HANG_GUARD, lines.next_line())
+            .await
+            .expect("no pool started")
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_store_pool_runs_in_its_store_and_dies_with_the_demo() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store-0");
         std::fs::create_dir_all(&store).unwrap();
-        let record = dir.path().join("serve-args.txt");
-        let fake = dir.path().join("fake-fcvm.sh");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/usr/bin/env bash\nprintf '%s|%s' \"$*\" \"$FCVM_DATA_DIR\" > \"{r}.tmp\" && mv \"{r}.tmp\" \"{r}\"\nexec sleep 600\n",
-                r = record.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (fake, mut started) = fake_pool_fcvm(dir.path());
 
         let child = spawn_store_pool(&fake, &store, 80).unwrap();
-        let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+        // Taken before the pool is handed over: it names this process whatever becomes of it.
+        let pool = crate::utils::ChildPidfd::for_child(&child).expect("a pidfd of the pool");
         let pools = watch_store_pools(vec![(store.clone(), child)]);
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !record.exists() {
-            assert!(Instant::now() < deadline, "the pool never started");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         assert_eq!(
-            std::fs::read_to_string(&record).unwrap(),
+            next_line(&mut started).await,
             format!("netpool serve --slots 80|{}", store.display())
         );
 
-        // The demo returning drops the set, and the pool goes with it: SIGKILL at once, so 30 s
-        // is only a guard, well inside the fake pool's own 600 s.
+        // The demo returning drops the set, and the pool goes with it.
+        assert!(!pool.has_exited(), "the pool exited on its own");
         drop(pools);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while nix::sys::signal::kill(pid, None).is_ok()
-            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|stat| stat.split(' ').nth(2) == Some("Z"))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the pool outlived its watcher set"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(HANG_GUARD, pool.exited())
+            .await
+            .expect("the pool outlived its watcher set");
     }
 
     #[test]
@@ -3445,18 +3471,18 @@ mod tests {
         assert_eq!(reaping.available_permits(), 0);
 
         let second = admission.clone().try_acquire_owned().unwrap();
-        let handoff = tokio::spawn({
-            let reaping = Arc::clone(&reaping);
-            async move { hand_to_reaping(second, &reaping).await }
-        });
-        tokio::task::yield_now().await;
+        let mut handoff = std::pin::pin!(hand_to_reaping(second, &reaping));
+        assert!(
+            handoff.as_mut().now_or_never().is_none(),
+            "the handoff waits for a reaping slot"
+        );
         assert_eq!(
             admission.available_permits(),
             0,
             "a full reaping pool keeps the admission slot"
         );
         drop(reap);
-        let _second_reap = handoff.await.unwrap();
+        let _second_reap = handoff.await;
         assert_eq!(admission.available_permits(), 1);
     }
 
@@ -3508,37 +3534,108 @@ mod tests {
         assert!(body.contains("cfg.clone_cgroup(vm_seq),"));
     }
 
-    #[test]
-    fn the_real_start_hands_off_its_slot_before_it_reaps() {
-        let src = include_str!("starts.rs");
-        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let handoff = body
-            .find("hand_to_reaping(")
-            .expect("the real start hands its slot to the reaping pool");
-        let reap = body.find("terminate_and_reap(&mut child").unwrap();
-        assert!(
-            handoff < reap,
-            "the admission slot must be given back before the VM is reaped"
+    /// Answer as a guest signing with `key` behind Firecracker's host vsock socket.
+    async fn serve_vsock_guest(listener: UnixListener, key: [u8; 32]) {
+        let state = Arc::new(Mutex::new(GuestState::new(key, 4242)));
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let mut connect = String::new();
+                if read.read_line(&mut connect).await.is_err() || !connect.starts_with("CONNECT ") {
+                    return;
+                }
+                if write.write_all(b"OK 5000\n").await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                if read.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = GuestReq::decode(&buf) {
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    let _ = write.write_all(&reply.encode()).await;
+                }
+            });
+        }
+    }
+
+    /// One real start, holding its store's only admission slot, of a fake clone whose guest signs
+    /// with `guest_key`. The clone ignores SIGTERM, so its teardown lasts until the SIGKILL.
+    fn start_of_a_clone_that_ignores_sigterm(
+        dir: &Path,
+        guest_key: [u8; 32],
+    ) -> (Arc<WorkerConfig>, tokio::task::JoinHandle<CompletedVm>) {
+        let guest = dir.join("guest.sock");
+        tokio::spawn(serve_vsock_guest(
+            UnixListener::bind(&guest).unwrap(),
+            guest_key,
+        ));
+        let fake = fake_fcvm(
+            dir,
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\nwhile [ \"$1\" != --vsock-dir ]; do shift; done\n\
+                 ln -s '{}' \"$2/vsock.sock\"\nexec sleep 600\n",
+                guest.display()
+            ),
         );
+        let mut cfg = test_cfg(dir, None, 1, HANG_GUARD.as_millis() as u64);
+        {
+            let cfg = Arc::get_mut(&mut cfg).unwrap();
+            cfg.fcvm_bin = fake;
+            cfg.snapshot = Some("starts-base".into());
+        }
+        let permit = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
+        let start = tokio::spawn({
+            let cfg = Arc::clone(&cfg);
+            async move {
+                let engine = SharedEngine::new(1);
+                let target = TileTarget {
+                    tile: 0,
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    glyph: b'0',
+                };
+                execute_real_vm_cycle(&engine, &cfg, 0, permit, 0, target, 1, 7, false).await
+            }
+        });
+        (cfg, start)
+    }
+
+    #[tokio::test]
+    async fn a_verified_start_frees_its_admission_slot_while_its_vm_is_torn_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, start) = start_of_a_clone_that_ignores_sigterm(dir.path(), DEFAULT_GUEST_KEY);
+        let _slot = tokio::time::timeout(HANG_GUARD, cfg.stores[0].1.acquire())
+            .await
+            .expect("the start never gave its admission slot back");
         assert!(
-            !body.contains("_permit: OwnedSemaphorePermit"),
-            "the admission permit is named and released"
+            !start.is_finished(),
+            "the admission slot came back only after the VM was gone"
         );
-        // Only a verified start waits for a reaping slot: a failed or expired one is torn down
-        // at once on its admission slot, so a full reaping pool cannot delay its SIGTERM.
-        let verified = body[..handoff]
-            .rfind("if verified_rec_and_guard.is_some()")
-            .expect("the handoff is for verified starts only");
+        assert_eq!(cfg.reaping.available_permits(), 0, "a reaping slot is held");
+        let done = start.await.unwrap();
+        assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_eq!(cfg.reaping.available_permits(), 1);
+    }
+
+    /// Only a verified start waits for a reaping slot: a failed one is torn down at once on its
+    /// admission slot, so a full reaping pool cannot delay it.
+    #[tokio::test]
+    async fn a_failed_start_is_torn_down_on_its_admission_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, start) = start_of_a_clone_that_ignores_sigterm(dir.path(), [0; 32]);
+        let _full = cfg.reaping.clone().try_acquire_owned().unwrap();
+        let _slot = tokio::time::timeout(HANG_GUARD, cfg.stores[0].1.acquire())
+            .await
+            .expect("the failed start waited for a reaping slot");
         assert!(
-            !body[verified..handoff].contains(';'),
-            "the handoff is that branch's body"
+            start.is_finished(),
+            "the admission slot came back before the VM was gone"
         );
-        let failed = &body[handoff..reap];
-        assert!(
-            failed.contains("} else {\n        permit\n    };"),
-            "a failed or expired start keeps its admission slot: {failed}"
-        );
+        assert_ne!(start.await.unwrap().rec.flags & REC_FLAG_FAILED, 0);
     }
 
     /// The real start spawns its clone with no `pre_exec` hook, so std uses `posix_spawn`
@@ -3586,25 +3683,20 @@ mod tests {
             .push((dir.path().to_path_buf(), Arc::new(Semaphore::new(1))));
         let held0 = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
         let _held1 = cfg.stores[1].1.clone().try_acquire_owned().unwrap();
-        let waiter = {
-            let cfg = Arc::clone(&cfg);
-            tokio::spawn(async move {
-                let mut rr = 1;
-                acquire_store_permit_until(
-                    &cfg,
-                    &mut rr,
-                    tokio::time::Instant::now() + Duration::from_secs(120),
-                )
-                .await
-            })
-        };
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "no store has a free slot yet");
+        let mut rr = 1;
+        let mut waiter = std::pin::pin!(acquire_store_permit_until(
+            &cfg,
+            &mut rr,
+            tokio::time::Instant::now() + HANG_GUARD,
+        ));
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "no store has a free slot yet"
+        );
         drop(held0);
         let (slot, _taken) = waiter
             .await
-            .unwrap()
-            .expect("the slot store 0 gave back (hang guard: the 120 s deadline returns None)");
+            .expect("the slot store 0 gave back (hang guard: the deadline returns None)");
         assert_eq!(slot, 0);
         let mut rr = 0;
         assert!(
@@ -4964,35 +5056,7 @@ exit 1
             }
             let sock = vdir.join("vsock.sock");
             let listener = UnixListener::bind(&sock).unwrap();
-            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 4242)));
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_err() {
-                        return;
-                    }
-                    if !line.starts_with("CONNECT ") {
-                        return;
-                    }
-                    let stream = reader.into_inner();
-                    if stream.write_all(b"OK 5000\n").await.is_err() {
-                        return;
-                    }
-                    let mut buf = [0u8; GUEST_FRAME_LEN];
-                    if stream.read_exact(&mut buf).await.is_err() {
-                        return;
-                    }
-                    if let Ok(req) = GuestReq::decode(&buf) {
-                        let reply = st.lock().unwrap().handle(req, 100, None);
-                        let _ = stream.write_all(&reply.encode()).await;
-                    }
-                });
-            }
+            serve_vsock_guest(listener, DEFAULT_GUEST_KEY).await;
         });
 
         let res = tokio::time::timeout(
