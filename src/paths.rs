@@ -311,6 +311,26 @@ pub(crate) fn make_dir_holding(
     child_mode: u32,
     mode: u32,
 ) -> std::io::Result<()> {
+    make_holding(dir, child, child_mode, mode, false)
+}
+
+/// [`ensure_data_dir`], with a data directory this call makes being a btrfs subvolume, so
+/// its files are in a tree of their own: clones reflink their disks and unlink them in it,
+/// and on one tree those queue on its root lock with every other VM's disk work (#2913).
+/// Where no subvolume can be made (not btrfs) it is an ordinary directory, and one that is
+/// already there is left as it is. A subvolume's mode is `0o777` less the umask, as a
+/// mkdir's is.
+pub fn ensure_data_subvolume(data_dir: &Path) -> std::io::Result<()> {
+    make_holding(data_dir, crate::reclaim::AREA, 0o1777, 0o777, true)
+}
+
+fn make_holding(
+    dir: &Path,
+    child: &str,
+    child_mode: u32,
+    mode: u32,
+    subvolume: bool,
+) -> std::io::Result<()> {
     let context = |error: std::io::Error, what: String| {
         std::io::Error::new(error.kind(), format!("{what}: {error}"))
     };
@@ -351,8 +371,14 @@ pub(crate) fn make_dir_holding(
     // Everything below the parent is made and changed through descriptors, never by path,
     // so a directory another user swaps in for `staged` or `child` is never followed.
     // The outer directory keeps the umask's bits, as a mkdir does; only `child` is exact.
-    let staged_fd = mkdir_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
-        .map_err(|error| context(error, format!("creating {}", staged.display())))?;
+    let made_subvolume =
+        subvolume && crate::storage::disk::create_subvolume_blocking(&staged).is_ok();
+    let staged_fd = if made_subvolume {
+        open_dir_at(&parent_fd, std::ffi::OsStr::new(&staged_name))
+    } else {
+        mkdir_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
+    }
+    .map_err(|error| context(error, format!("creating {}", staged.display())))?;
     let renamed = std::cell::Cell::new(false);
     let made = (|| -> std::io::Result<()> {
         let inner_fd = mkdir_exact_at(&staged_fd, std::ffi::OsStr::new(child), child_mode, || {
@@ -437,15 +463,23 @@ fn mkdir_at(
     mode: u32,
     between: impl FnOnce(),
 ) -> std::io::Result<std::os::fd::OwnedFd> {
-    use nix::fcntl::{openat, OFlag};
     use nix::sys::stat::{mkdirat, Mode};
     mkdirat(dirfd, name, Mode::from_bits_truncate(mode))?;
     between();
+    open_dir_at(dirfd, name)
+}
+
+/// The directory `name` in the directory `dirfd`, opened without following a symlink.
+fn open_dir_at(
+    dirfd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use nix::fcntl::{openat, OFlag};
     Ok(openat(
         dirfd,
         name,
         OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
+        nix::sys::stat::Mode::empty(),
     )?)
 }
 

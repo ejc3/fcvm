@@ -2716,6 +2716,14 @@ fn public_router(engine: Arc<SharedEngine>) -> Router {
         .with_state(engine)
 }
 
+/// Make the store `store_dir` when it is missing, as a subvolume of its own: with the stores
+/// on the data directory's tree, a `snapshot create` beside 750 starts a second spent 343 to 453 ms
+/// at the median in its disk step, against 29 to 32 ms with them apart (#2913).
+fn ensure_store(store_dir: &Path) -> Result<()> {
+    crate::paths::ensure_data_subvolume(store_dir)
+        .with_context(|| format!("create store {}", store_dir.display()))
+}
+
 /// The base VM's memory, and so every clone's. With the units below masked, a 128 MiB guest held
 /// 40 MiB of page cache with 1 MiB free; a clone reread its files after restore and wrote 50 MiB
 /// of guest memory in its first 2 s, over the write set's bound (`storage::write_set`), so no
@@ -2970,8 +2978,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .collect();
 
     for (store_dir, _) in &stores {
-        crate::paths::ensure_data_dir(store_dir)
-            .with_context(|| format!("create store {}", store_dir.display()))?;
+        ensure_store(store_dir)?;
     }
     if let Some(mem_dir) = &args.remember_memory_dir {
         crate::paths::ensure_dir(mem_dir)
@@ -3633,9 +3640,21 @@ mod tests {
         let src = include_str!("starts.rs");
         let body = &src[src.find("pub async fn run(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains("crate::paths::ensure_data_dir(store_dir)"));
+        assert!(body.contains("ensure_store(store_dir)?"));
         assert!(!body.contains("crate::paths::ensure_dir(store_dir)"));
     }
+    #[test]
+    fn a_store_is_a_subvolume_of_its_own() {
+        // Every clone reflinks its disk and unlinks it again in its store. On the data
+        // directory's own tree those queue on one root lock with every other VM's disk work.
+        let dir = crate::storage::disk::btrfs_tempdir();
+        let store = dir.path().join("starts/store-0");
+        ensure_store(&store).unwrap();
+        assert!(crate::storage::disk::is_btrfs_subvolume(&store));
+        assert!(store.join(crate::reclaim::AREA).is_dir());
+        ensure_store(&store).unwrap();
+    }
+
     #[tokio::test]
     async fn try_acquire_store_permit_skips_when_all_stores_saturated() {
         let dir = tempfile::tempdir().unwrap();
