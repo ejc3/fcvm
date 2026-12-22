@@ -2576,8 +2576,7 @@ async fn the_poster_sends_its_token_as_the_first_message() {
         fcvm_tiles: 1,
         ..Config::default()
     };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
-    handle.set_admit_keys(vec![key.hex()]).await;
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key.hex());
     let mut agent = FakeAgent::connect(&handle, "gpu-a", 1);
     agent.assign().await;
     agent
@@ -4258,7 +4257,8 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
     };
     let (cmds, cmds_rx) = tokio::sync::mpsc::channel(64);
     let actor = tokio::spawn(
-        fcvm::fleet::coord::Actor::new(state, outputs, Box::new(|| 2_000)).run(cmds_rx),
+        fcvm::fleet::coord::Actor::new(state, Default::default(), outputs, Box::new(|| 2_000))
+            .run(cmds_rx),
     );
     let handle = Handle {
         cmds,
@@ -4799,7 +4799,16 @@ fn start_two_groups(
     gpu: fcvm::fleet::coord::hosts::HostConfig,
     renders: fcvm::fleet::coord::hosts::HostConfig,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
-    fcvm::fleet::coord::start_with_groups(state, store, None, None, None, vec![gpu, renders], None)
+    fcvm::fleet::coord::start_with_groups(
+        state,
+        store,
+        None,
+        None,
+        None,
+        vec![gpu, renders],
+        None,
+        Default::default(),
+    )
 }
 
 /// Serves the page for `handle` and connects one viewer to it.
@@ -10769,6 +10778,15 @@ async fn the_broadcast_never_streams_a_borrowed_tile() {
     }
 }
 
+/// A coordinator whose direct tokens are made with `key` (hex).
+fn start_with_keys(state: State, key: &str) -> (Handle, tokio::task::JoinHandle<()>) {
+    let keys = fcvm::fleet::coord::Keys {
+        admit: vec![key.to_string()],
+        mirror: vec![key.to_string()],
+    };
+    fcvm::fleet::coord::start_with_groups(state, None, None, None, None, vec![], None, keys)
+}
+
 /// The GPU mirror's key and the direct-stream key are handed out with or without a
 /// broadcast, and reach the agents' scenes (which give the mirror's to phones only) but no
 /// browser.
@@ -10779,13 +10797,15 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
     let mut gate = admission::Gate::open();
     gate.key = admission::AdmitKey::from_hex(&key).unwrap();
     assert_eq!(gate.seats.capacity(), None, "no broadcast");
+    let given = admission_keys(&gate);
     assert_eq!(
-        admission_keys(&gate),
+        (given.admit, given.mirror),
         (vec![key.clone()], vec![key.clone()])
     );
     gate.seats = admission::Seats::new(Some(500));
+    let given = admission_keys(&gate);
     assert_eq!(
-        admission_keys(&gate),
+        (given.admit, given.mirror),
         (vec![key.clone()], vec![key.clone()])
     );
     let config = Config {
@@ -10793,13 +10813,7 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
         fcvm_tiles: 1,
         ..Config::default()
     };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
-    let (admit, mirror) = admission_keys(&admission::Gate {
-        seats: admission::Seats::new(None),
-        ..gate
-    });
-    handle.set_admit_keys(admit).await;
-    handle.set_mirror_keys(mirror).await;
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key);
     let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
     let scene = loop {
         if let CoordMsg::Scene(s) = a.next().await {
@@ -10828,6 +10842,29 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
     assert!(!text.contains(&key), "a snapshot carries the mirror's key");
 }
 
+/// An agent that connects as the coordinator starts is sent no scene without the keys: a tile
+/// that held one would drop it until the next scene.
+#[tokio::test]
+async fn no_scene_goes_out_without_the_admission_keys() {
+    let config = Config {
+        max_tiles: 1,
+        fcvm_tiles: 1,
+        ..Config::default()
+    };
+    let key = "ab".repeat(32);
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key);
+    let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
+    let scene = loop {
+        if let CoordMsg::Scene(s) = a.next().await {
+            break s;
+        }
+    };
+    assert_eq!(
+        (scene.admit_keys, scene.mirror_keys),
+        (vec![key.clone()], vec![key])
+    );
+}
+
 /// The coordinator's admission keys reach every renderer through the scene the agents post,
 /// and the broadcast aggregator through its layout, and never appear in a snapshot.
 #[tokio::test]
@@ -10837,9 +10874,8 @@ async fn admission_keys_reach_renderers_and_layouts_but_no_browser() {
         fcvm_tiles: 1,
         ..Config::default()
     };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
     let key = "ab".repeat(32);
-    handle.set_admit_keys(vec![key.clone()]).await;
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key);
     let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
     let scene = loop {
         if let CoordMsg::Scene(s) = a.next().await {

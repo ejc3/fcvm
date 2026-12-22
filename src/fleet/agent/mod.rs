@@ -3,6 +3,7 @@
 
 pub mod addr;
 pub mod dial;
+pub mod guest_reach;
 pub mod inventory;
 pub mod joinguard;
 pub mod minecraft;
@@ -250,6 +251,19 @@ async fn post_admit_keys(
     Err(format!("{status}: {}", r.text().await.unwrap_or_default()))
 }
 
+/// The keys to give the demo for a scene's `keys`: a list with no usable one gives way to the last
+/// that had one (`held`), so a demo started again admits the viewers the one before it did.
+fn demo_keys(held: &mut Vec<String>, keys: Vec<String>) -> Vec<String> {
+    if crate::fleet::coord::admission::AdmitKey::any_in(&keys) {
+        held.clone_from(&keys);
+    }
+    if held.is_empty() {
+        keys
+    } else {
+        held.clone()
+    }
+}
+
 /// The first wait before admission keys the demo did not take are posted again; it doubles up to
 /// [`KEYS_RETRY_MOST`] until it takes them or a scene brings others.
 const KEYS_RETRY: Duration = Duration::from_millis(250);
@@ -275,6 +289,7 @@ async fn supervise_starts(
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut backoff = Duration::from_secs(1);
     let mut reported_ready = false;
+    let mut held = Vec::new();
     loop {
         let started = std::time::Instant::now();
         let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -321,7 +336,7 @@ async fn supervise_starts(
             let mut pending_keys = scene_rx
                 .borrow_and_update()
                 .as_ref()
-                .map(|s| s.admit_keys.clone());
+                .map(|s| demo_keys(&mut held, s.admit_keys.clone()));
             let mut initial_keys_delivered = false;
             let mut retry_after: Option<tokio::time::Instant> = None;
             let mut wait = KEYS_RETRY;
@@ -371,7 +386,7 @@ async fn supervise_starts(
                         if let Some(keys) = scene_rx
                             .borrow_and_update()
                             .as_ref()
-                            .map(|s| s.admit_keys.clone())
+                            .map(|s| demo_keys(&mut held, s.admit_keys.clone()))
                         {
                             // A scene comes for other reasons too: the same keys wait their turn.
                             if pending_keys.as_ref() != Some(&keys) {
@@ -1020,12 +1035,38 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     {
         addr::add_host_address(a).await?;
     }
-    let Some(url) = args.dial else {
+    // Before the first VM. A host whose modes are all rootless has no VM the rules are for.
+    let routed_vms = !agent.gpus.is_empty()
+        || !agent.phones.is_empty()
+        || agent.minecraft.is_some()
+        || agent.potato.is_some();
+    let reach = match &agent.cfg.ipv6_prefix {
+        Some(prefix) if routed_vms => {
+            Some(guest_reach::GuestReach::load(prefix, agent.potato.is_some()).await?)
+        }
+        _ => None,
+    };
+    let served = connect(agent, args.dial, &args.access_secret, &args.secret_region).await;
+    if let Some(reach) = reach {
+        reach.remove().await;
+    }
+    served
+}
+
+/// Serve the coordinator until its connection ends: the one at `dial`, reached with the
+/// credentials in `access_secret`, or the one on this process's standard input and output.
+async fn connect(
+    agent: Agent,
+    dial: Option<String>,
+    access_secret: &Option<String>,
+    secret_region: &Option<String>,
+) -> Result<()> {
+    let Some(url) = dial else {
         return serve(agent, tokio::io::stdin(), tokio::io::stdout()).await;
     };
     let mut headers = Vec::new();
-    if let Some(secret) = &args.access_secret {
-        let region = match &args.secret_region {
+    if let Some(secret) = access_secret {
+        let region = match secret_region {
             Some(r) => r.clone(),
             None => crate::fleet::coord::aws::imds("placement/region")
                 .await
@@ -1894,6 +1935,82 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
             "expected admit_keys posted, got {posted:?}"
         );
         assert_no_server_is_left(listen_addr).await;
+    }
+
+    /// A demo started again is given the last usable keys, not a later list with none.
+    #[tokio::test]
+    async fn a_starts_demo_started_again_gets_the_last_usable_keys() {
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+        let dir = tempfile::tempdir().unwrap();
+        let posts = dir.path().join("posts");
+        let (command, alive) = python_stand_in(
+            dir.path(),
+            &format!(
+                r#"import http.server, os, sys
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/exit": os._exit(0)
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        with open({posts:?}, "a") as f: f.write(str(os.getpid()) + " " + body + "\n")
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                posts = posts.to_string_lossy()
+            ),
+        );
+        let mut scene =
+            fleet_core::protocol::SharedScene::new(&fleet_core::scene::Scene::new(0), 16.0 / 9.0);
+        let usable = "5a".repeat(32);
+        scene.admit_keys = vec![usable.clone()];
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene.clone()));
+        let sup = tokio::spawn(super::supervise_starts(
+            command,
+            listen_addr.to_string(),
+            scene_rx,
+            || {},
+            || {},
+        ));
+        // The first list each demo was posted, by its process id.
+        let firsts = || -> Vec<(String, String)> {
+            let mut seen: Vec<(String, String)> = Vec::new();
+            for l in std::fs::read_to_string(&posts).unwrap_or_default().lines() {
+                let (pid, body) = l.split_once(' ').unwrap();
+                if seen.iter().all(|(p, _)| p != pid) {
+                    seen.push((pid.into(), body.into()));
+                }
+            }
+            seen
+        };
+        let demos = |n: usize| {
+            let firsts = &firsts;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                    while firsts().len() < n {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("a demo that was given keys");
+            }
+        };
+        demos(1).await;
+        scene.admit_keys = vec!["zz".into()];
+        scene_tx.send_replace(Some(scene));
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let _ = http.get(format!("http://{listen_addr}/exit")).send().await;
+        demos(2).await;
+        sup.abort();
+        drop((scene_tx, alive));
+        assert_no_server_is_left(listen_addr).await;
+        assert!(firsts()[1].1.contains(&usable), "{:?}", firsts());
     }
 
     /// Keys the demo refuses are posted again after waits that double, not four times a second.

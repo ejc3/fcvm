@@ -478,6 +478,10 @@ async fn describe_address_holder(holder: Option<LeaseHolder>) -> String {
     }
 }
 
+/// How the name of the host's end of every routed VM's link starts, and of nothing else's: bridged
+/// networking's are `veth0-` and `veth1-`. The fleet's agent knows its VMs' traffic by it.
+pub const HOST_LINK_PREFIX: &str = "veth-";
+
 /// Routed networking using veth + IPv6 routing
 ///
 /// Unlike pasta mode (which proxies all outbound traffic through userspace L4),
@@ -1063,7 +1067,7 @@ impl NetworkManager for RoutedNetwork {
         //    check-then-create this replaced could hand one name to two VMs,
         //    and bumped the suffix by appending and truncating, which rendered
         //    two attempts as one name for an id ending in digits (#888).
-        let vm_names = names::reserve(&self.vm_id, &["veth-", "vns-"])
+        let vm_names = names::reserve(&self.vm_id, &[HOST_LINK_PREFIX, "vns-"])
             .await
             .context("reserving per-VM network names")?;
         let ns_name = vm_names.namespace.clone();
@@ -1076,7 +1080,7 @@ impl NetworkManager for RoutedNetwork {
                 name: ns_name.clone(),
             },
         )?;
-        let host_veth = vm_names.link("veth-");
+        let host_veth = vm_names.link(HOST_LINK_PREFIX);
         let guest_veth = vm_names.link("vns-");
         // The TAP is created inside the reserved namespace, so its name is
         // settled by the reservation, not by the caller's derivation.

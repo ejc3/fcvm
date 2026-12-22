@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use super::wire::{self, Admission, Peer, Places, Reads};
 use crate::cli::FleetRendersFramesArgs;
 use crate::fleet::aggregate::{ADMIT_WAIT, REPLACED_CLOSE_WAIT};
-use crate::fleet::socket_content::{preflight, Gate, Grants, Session};
+use crate::fleet::socket_content::{preflight, Admitted, Gate, Grants, Session};
 use crate::network::source_limit::{Counts, Held, Source};
 
 /// The protocol's version, in the hello.
@@ -74,8 +74,9 @@ pub const WS_MAX_WRITE_BUFFER: usize = 256 * 1024;
 pub const IMAGE_CHUNK: usize = 16 * 1024;
 /// Where every image is fetched, as the hello names it: the grant says which.
 pub const SHOT_PATH: &str = "/shot";
-/// The unused image grants a socket holds for each tile: 8 s of renders at the page's rate (one
-/// every 500 ms a tile), the page's own deadline for a fetch.
+/// A socket keeps this many unused image grants times its tiles, in one queue whose oldest goes
+/// first: 8 s of renders at the page's rate (one every 500 ms a tile), the page's own deadline for
+/// a fetch.
 pub const GRANTS_PER_TILE: usize = 16;
 /// Descriptors the process needs beyond one a connection (the feed, the listeners, the store's
 /// files while they are read).
@@ -166,12 +167,12 @@ struct Shot {
 }
 
 /// The viewers with a socket open, each with its socket's number and how to end it.
-type Viewers = Mutex<HashMap<String, (u64, CancellationToken)>>;
+type Viewers = Mutex<HashMap<Admitted, (u64, CancellationToken)>>;
 
 /// A viewer's one socket, until it is dropped.
 struct ViewerPlace<'a> {
     viewers: &'a Viewers,
-    viewer: String,
+    viewer: Admitted,
     socket: u64,
     /// Cancelled when a newer socket of the viewer takes its place.
     replaced: CancellationToken,
@@ -320,7 +321,7 @@ impl Frames {
     }
 
     /// The viewer's place for its socket: an older one of the same viewer is told to end.
-    fn place(&self, viewer: String) -> ViewerPlace<'_> {
+    fn place(&self, viewer: Admitted) -> ViewerPlace<'_> {
         let socket = self
             .sockets
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1872,6 +1873,23 @@ pub(crate) mod tests {
         p.render(2, b"another image").await;
         for ws in [&mut new, &mut other] {
             let grant = grant_of(ws, 2).await;
+            assert_eq!(p.shot(Some(&grant)).await.0, 200);
+        }
+    }
+
+    /// A coordinator that starts again counts its viewers from the first: its `v-1` is not the
+    /// one a coordinator before it admitted, whose socket stays.
+    #[tokio::test]
+    async fn the_same_name_under_another_key_is_another_viewer() {
+        let mut p = Process::start().await;
+        let (old, new) = (AdmitKey([1; 32]), AdmitKey([2; 32]));
+        p.keys(&[&old]).await;
+        let mut before = p.admitted(&old, "v-1").await;
+        p.keys(&[&new]).await;
+        let mut after = p.admitted(&new, "v-1").await;
+        p.render(1, b"an image").await;
+        for ws in [&mut before, &mut after] {
+            let grant = grant_of(ws, 1).await;
             assert_eq!(p.shot(Some(&grant)).await.0, 200);
         }
     }

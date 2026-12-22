@@ -26,6 +26,8 @@
 .pg-what-is { max-width: 80ch; margin: 0 0 14px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; font-size: 15px; }
 .pages-landing { max-width: 110ch; font-size: 15px; color: var(--muted); margin-bottom: 12px; }
 .pages-landing .narrow { display: none; }
+/* In the page, where the sleep card goes: this page scrolls, and the card over it would hide the controls. */
+.pages-no-video .no-video { position: static; transform: none; margin: 0 auto 16px; }
 .pages-sleep { margin-bottom: 12px; }
 .pages-empty { margin: 16px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); max-width: 72ch; }
 

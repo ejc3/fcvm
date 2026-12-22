@@ -12,6 +12,8 @@
 // The host's kernel command line carries kvm-arm.mode=nested numa=off arm64.nv2, as
 // `make install-host-kernel` writes it.
 
+import { NO_VIDEO_TILE } from "./novideo.ts";
+
 export const TITLE = "One VM per page";
 export const SWITCH = "Pages";
 
@@ -210,6 +212,7 @@ const LITERALS: string[] = [
   KEY_KITESURF,
   WAITING,
   UNREACHABLE,
+  NO_VIDEO_TILE,
   SOONER_ON,
   IN_FLIGHT,
   ADDING,

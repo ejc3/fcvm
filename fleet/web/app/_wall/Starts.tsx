@@ -10,6 +10,7 @@ import {
   BOARD_ROWS,
   BOARD_TILES,
   FLAP_PALETTE,
+  fmtVmDuration,
   REMEMBER_COLS,
   REMEMBER_COUNT,
   REMEMBER_ROWS,
@@ -235,6 +236,7 @@ export function Starts({
   const [auditState, setAuditState] = useState<"idle" | "busy" | "failed" | "empty">("idle");
   // Set at once: a second click can come before the button is drawn disabled.
   const auditBusyRef = useRef(false);
+  const auditResetRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<SplitFlapBoardRenderer | null>(null);
@@ -531,12 +533,13 @@ export function Starts({
   const onAudit = async () => {
     if (auditSec === null || auditBusyRef.current) return;
     auditBusyRef.current = true;
+    clearTimeout(auditResetRef.current);
     setAuditState("busy");
     const receipts = await client.fetchAudit(auditOrigin, auditSec);
     auditBusyRef.current = false;
     if (!receipts) {
       setAuditState(receipts === null ? "failed" : "empty");
-      setTimeout(() => setAuditState((s) => (s === "busy" ? s : "idle")), 1800);
+      auditResetRef.current = setTimeout(() => setAuditState("idle"), 1800);
       return;
     }
     setAuditState("idle");
@@ -1075,7 +1078,7 @@ export function Starts({
                             <span className="starts-wf-pong" style={{ width: `${Math.max(1.5, (r.pongRttUs / waterfallMaxUs) * 100)}%` }} />
                             <span className="starts-wf-gone" style={{ width: `${(r.teardownUs / waterfallMaxUs) * 100}%` }} />
                           </span>
-                          <span className="starts-wf-ms">{(r.startToPongUs / 1000).toFixed(1)} ms</span>
+                          <span className="starts-wf-ms">{fmtVmDuration(r.startToPongUs)}</span>
                         </button>
                       ))
                     )}

@@ -22,6 +22,8 @@ use std::time::Duration;
 /// The TLS file's pair and token, as last loaded.
 #[derive(Default)]
 pub struct Tls {
+    /// The file itself, in a fleet run.
+    pub file: Option<PathBuf>,
     pub config: RwLock<Option<Arc<rustls::ServerConfig>>>,
     pub scene_token: RwLock<Option<String>>,
     pub loads: std::sync::atomic::AtomicU64,
@@ -47,7 +49,8 @@ pub fn router(app: App) -> Router {
 /// (`fcvm snapshot run --on-restore 'mctile restored'`, before the clone takes connections).
 /// A restored tile holds the scene of the VM it was copied from, a fork's source borrower
 /// included; this drops it, so nobody drives and, in a fleet run, no view opens until the
-/// agent gives the tile its own scene. It only takes access away, and is never on TLS.
+/// agent gives the tile its own scene. It takes the scene token, as `POST /scene` does, and is
+/// never on TLS.
 pub fn local_router(app: App) -> Router {
     router(app.clone()).merge(
         Router::new()
@@ -56,9 +59,49 @@ pub fn local_router(app: App) -> Router {
     )
 }
 
-async fn restored(State(app): State<App>) -> Json<serde_json::Value> {
+async fn restored(State(app): State<App>, headers: HeaderMap) -> Response {
+    if authorized(&app, &headers).is_err() {
+        // The token held is the snapshot's, which the file's may have replaced since.
+        if let Some(token) = app.tls.file.as_ref().and_then(|f| scene_token_in(f)) {
+            *app.tls.scene_token.write() = Some(token);
+        }
+        if let Err(r) = authorized(&app, &headers) {
+            return *r;
+        }
+    }
     forget_scene(&app.tile);
-    Json(serde_json::json!({"ok": true}))
+    Json(serde_json::json!({"ok": true})).into_response()
+}
+
+/// The restore hook's request to the tile on `port`, with the scene token of the TLS file in a
+/// fleet run. Plain HTTP/1.1 over loopback; no client library for one request.
+pub async fn tell_restored(port: u16, tls_file: Option<&std::path::Path>) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let auth = match tls_file {
+        Some(f) => {
+            let token = scene_token_in(f)
+                .ok_or_else(|| anyhow::anyhow!("{} holds no scene token", f.display()))?;
+            format!("authorization: Bearer {token}\r\n")
+        }
+        None => String::new(),
+    };
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    s.write_all(format!("POST /restored HTTP/1.1\r\nhost: localhost\r\n{auth}content-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).await?;
+    anyhow::ensure!(
+        out.starts_with("HTTP/1.1 200"),
+        "the tile refused: {}",
+        out.lines().next().unwrap_or("")
+    );
+    Ok(())
+}
+
+/// The TLS file's scene token now.
+pub fn scene_token_in(path: &std::path::Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let token = v.get("scene_token")?.as_str()?;
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 pub fn forget_scene(tile: &Tile) {
@@ -372,13 +415,20 @@ mod tests {
     const KEY: [u8; 32] = [9u8; 32];
 
     async fn serve(fleet: bool) -> (std::net::SocketAddr, Arc<Tile>) {
+        serve_with(fleet, None).await
+    }
+
+    async fn serve_with(fleet: bool, file: Option<PathBuf>) -> (std::net::SocketAddr, Arc<Tile>) {
         let tile = Tile::new(crate::tile::Cfg {
             bots: 0,
             server: "127.0.0.1:1".into(),
             region_side: 16,
             bot_prefix: "b".into(),
         });
-        let tls = Arc::new(Tls::default());
+        let tls = Arc::new(Tls {
+            file,
+            ..Default::default()
+        });
         if fleet {
             *tls.scene_token.write() = Some("tok".into());
         }
@@ -451,6 +501,24 @@ mod tests {
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["viewer"], "v-1");
         assert_eq!(hello["tile"], "mc-1");
+    }
+
+    /// Anyone may read `/health`: it names no viewer.
+    #[tokio::test]
+    async fn health_names_no_viewer() {
+        let (addr, tile) = serve(true).await;
+        let named = scene(Some("viewer-42"));
+        assert_eq!(post_scene(addr, Some("tok"), named).await, 200);
+        assert_eq!(tile.scene.read().driver.as_deref(), Some("viewer-42"));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("\"tile\":\"mc-1\""), "{out}");
+        assert!(!out.contains("viewer-42"), "{out}");
     }
 
     /// A fleet tile whose scene carries no keys admits nobody, whatever viewer a socket names.
@@ -532,19 +600,25 @@ mod tests {
     /// it): nobody drives, and no view opens until the agent posts the tile's own scene.
     #[tokio::test]
     async fn the_restore_hook_drops_the_copied_driver_and_closes_the_view() {
-        let (addr, tile) = serve(true).await;
+        // The file's token is newer than the one the tile holds: the tile was restored from a
+        // snapshot made before a rotation.
+        let file = std::env::temp_dir().join(format!("mctile-tls-{}.json", std::process::id()));
+        std::fs::write(&file, r#"{"scene_token": "tok-2"}"#).unwrap();
+        let (addr, tile) = serve_with(true, Some(file.clone())).await;
         assert_eq!(post_scene(addr, Some("tok"), scene(Some("v-1"))).await, 200);
         assert_eq!(tile.drive.lock().driver.as_deref(), Some("v-1"));
-        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        s.write_all(
-            b"POST /restored HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
-        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        // Without the token, or with another, nothing changes.
+        let e = tell_restored(addr.port(), None).await.unwrap_err();
+        assert!(e.to_string().contains("401"), "{e}");
+        let other = file.with_extension("other");
+        std::fs::write(&other, r#"{"scene_token": "nope"}"#).unwrap();
+        let e = tell_restored(addr.port(), Some(&other)).await.unwrap_err();
+        assert!(e.to_string().contains("401"), "{e}");
+        assert_eq!(tile.drive.lock().driver.as_deref(), Some("v-1"));
+        tell_restored(addr.port(), Some(&file)).await.unwrap();
+        for f in [&file, &other] {
+            std::fs::remove_file(f).unwrap();
+        }
         assert_eq!(tile.drive.lock().driver, None);
         assert!(
             tokio_tungstenite::connect_async(format!("ws://{addr}/view"))
@@ -552,7 +626,7 @@ mod tests {
                 .is_err(),
             "a view before the new scene"
         );
-        assert_eq!(post_scene(addr, Some("tok"), scene(None)).await, 200);
+        assert_eq!(post_scene(addr, Some("tok-2"), scene(None)).await, 200);
         assert!(
             tokio_tungstenite::connect_async(format!("ws://{addr}/view"))
                 .await
