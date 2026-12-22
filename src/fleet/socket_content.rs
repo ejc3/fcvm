@@ -17,12 +17,22 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use sha2::{Digest, Sha256};
 
 use super::coord::admission::{direct_token_valid, direct_token_viewer, AdmitKey};
 use super::now_ms;
 
 /// How long a grant lasts unused.
 pub const GRANT_SECS: u64 = 60;
+
+/// A viewer the coordinator admitted: the name in its token and a digest of the key that made it. A
+/// coordinator that starts again has a new key and names its viewers from the first again, so
+/// neither alone says who it is.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Admitted {
+    key: [u8; 32],
+    pub viewer: String,
+}
 
 /// A public listener's admission keys.
 #[derive(Default)]
@@ -47,12 +57,17 @@ impl Gate {
     }
 
     /// The viewer a socket's first message (`{"admit": "<direct token>"}`) admits, if it does.
-    pub fn admit(&self, first: &str) -> Option<String> {
+    pub fn admit(&self, first: &str) -> Option<Admitted> {
         let token = super::aggregate::admit_message(first)?;
         let keys = self.0.read().unwrap();
-        direct_token_valid(&keys, &token, now_ms() / 1000)
-            .then(|| direct_token_viewer(&token).map(str::to_string))
-            .flatten()
+        let now = now_ms() / 1000;
+        let key = keys
+            .iter()
+            .find(|k| direct_token_valid(std::slice::from_ref(k), &token, now))?;
+        Some(Admitted {
+            key: Sha256::digest(key.0).into(),
+            viewer: direct_token_viewer(&token)?.to_string(),
+        })
     }
 }
 
@@ -236,7 +251,7 @@ mod tests {
         let gate = Gate::default();
         gate.set(&[key.hex()]);
         let first = |t: &str| super::super::aggregate::admit_first_message(t);
-        assert_eq!(gate.admit(&first(&image)), None);
+        assert!(gate.admit(&first(&image)).is_none());
         assert_eq!(images.take(&bearer(&image)), Some(1), "still unused");
     }
 
@@ -248,25 +263,25 @@ mod tests {
         let by = |k: &AdmitKey, exp| {
             super::super::aggregate::admit_first_message(&k.direct_token("v-1", exp))
         };
-        assert!(!gate.ready() && gate.admit(&by(&old, soon)).is_none());
+        let admit = |first: &str| gate.admit(first).map(|a| a.viewer);
+        assert!(!gate.ready() && admit(&by(&old, soon)).is_none());
         let unusable = [vec![], vec!["zz".to_string()]];
         for none in &unusable {
             gate.set(none);
-            assert!(!gate.ready() && gate.admit(&by(&old, soon)).is_none());
+            assert!(!gate.ready() && admit(&by(&old, soon)).is_none());
         }
         gate.set(&[old.hex()]);
         for none in &unusable {
             gate.set(none);
-            assert!(
-                gate.admit(&by(&old, soon)).is_some(),
-                "held through {none:?}"
-            );
+            assert!(admit(&by(&old, soon)).is_some(), "held through {none:?}");
         }
-        assert_eq!(gate.admit(&by(&old, soon)).as_deref(), Some("v-1"));
-        assert_eq!(gate.admit(&by(&old, now_ms() / 1000 - 1)), None, "expired");
-        assert_eq!(gate.admit("{}"), None);
+        assert_eq!(admit(&by(&old, soon)).as_deref(), Some("v-1"));
+        assert_eq!(admit(&by(&old, now_ms() / 1000 - 1)), None, "expired");
+        assert_eq!(admit("{}"), None);
+        let held = gate.admit(&by(&old, soon)).unwrap();
+        assert_ne!(held.key, old.0, "what a socket is known by holds no key");
         gate.set(&[new.hex()]);
-        assert_eq!(gate.admit(&by(&old, soon)), None, "rotated out");
-        assert_eq!(gate.admit(&by(&new, soon)).as_deref(), Some("v-1"));
+        assert_eq!(admit(&by(&old, soon)), None, "rotated out");
+        assert_eq!(admit(&by(&new, soon)).as_deref(), Some("v-1"));
     }
 }

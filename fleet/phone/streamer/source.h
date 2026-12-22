@@ -48,7 +48,6 @@ class PhoneSource : public FrameSource {
   std::string health_json() override;
   bool admits(const std::string& token) override;
   bool requires_admit() override;
-  bool has_scene() override;
   // The app link (a thread of its own): passes the scene and the host's clock to the app.
   void app_link();
   // GET /mirror: the GPU mirror for the viewer holding the phone (mirror.h).

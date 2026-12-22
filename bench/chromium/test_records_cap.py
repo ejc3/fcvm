@@ -190,6 +190,34 @@ class RecordsCap(unittest.TestCase):
         with mock.patch.object(records, "committed_files", side_effect=lambda pre: [pre + "samples.jsonl"]):
             self.assertEqual(records.run_raw_files(other), [])
 
+    def test_a_start_rate_campaign_moves_every_file(self):
+        """bench/start-rate keeps nothing of a campaign but its manifest: the report, the scripts that recompute it
+        and the cells all go to the records repository. RED BEFORE THE CHANGE: records.py had no
+        START_RATE_RESULTS, and a start-rate run's files matched the chromium patterns."""
+        run = os.path.join(records.START_RATE_RESULTS, "start-rate-test")
+        prefix = os.path.relpath(run, records.REPO) + "/"
+        names = ["REPORT.md", "recompute.py", "cb/results-mladder/M-c1/ol-r500-l1/s0/samples.jsonl"]
+        with mock.patch.object(records, "committed_files", side_effect=lambda pre: [pre + n for n in names]):
+            raw = records.run_raw_files(run)
+        self.assertEqual(sorted(raw), sorted(prefix + n for n in names))
+        self.assertEqual(records.results_dir([run]), records.START_RATE_RESULTS)
+        with self.assertRaises(SystemExit):
+            records.results_dir([run, os.path.join(records.BOOT_RACE_RESULTS, "x")])
+
+    def test_the_start_rate_campaign_is_listed(self):
+        """The index of the campaign behind the start-rate numbers in CLAUDE.md, kernel/README.md and REPORT.md:
+        its report, the script that recomputes them and each reported cell's samples. RED BEFORE THE CHANGE:
+        MANIFEST_DIRS did not name bench/start-rate/results, so none of them was listed."""
+        campaign = "bench/start-rate/results/start-rate-20261214/"
+        listed = set(records.listed(campaign))
+        for name in ("REPORT.md", "README.md", "recompute.py", "redact.py", "numbers.md", "identities.txt"):
+            self.assertIn(campaign + name, listed)
+        for cell in ("cb/results-mladder/M-c1", "cb/results-mladder/X2-p2", "cb/results-mladder/X3-775",
+                     "xkey/cb/results-mladder/X0-key", "prof775/cb/results-mladder/X3-700p",
+                     "prof1000c/cb/results-mladder/X3-850p", "prof1000d/cb/results-mladder/X3-1000p"):
+            self.assertTrue(any(p.startswith(f"{campaign}{cell}/") and p.endswith("/samples.jsonl") for p in listed),
+                            f"no samples of {cell} are listed")
+
     def test_manifest_removes_staged_raw_files_that_were_never_committed(self):
         """A boot-race run's raw files are staged, never committed, then moved. RED BEFORE THE FIX (local codex
         review of the boot-race PR): manifest wrote the manifest and then failed in `git rm`, which refuses a file

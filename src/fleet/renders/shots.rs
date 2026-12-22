@@ -1,4 +1,4 @@
-//! The tiles' latest screenshots, by content, for the frame socket's `GET /shot/...`
+//! The tiles' latest screenshots, by content, for the frame socket's `GET /shot`
 //! (fleet/PROTOCOL.md, "The frame socket").
 //!
 //! A worker writes a render's image to a staging file of its own (one per worker, written
