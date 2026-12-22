@@ -104,6 +104,17 @@ root_has_room() {
   df -h /
   return 1
 }
+# next_kernel_has MODULE: stop unless the kernel GRUB boots next is fcvm's and has MODULE, loadable
+# or built in.
+next_kernel_has() {
+  local release
+  release=$(sed -n 's/^GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux \(.*\)"$/\1/p' /etc/default/grub)
+  case "$release" in *-fcvm-*) ;; *) echo "GRUB's default is not fcvm's host kernel: '$release'"; return 1 ;; esac
+  modinfo -k "$release" "$1" > /dev/null 2>&1 && return 0
+  grep -q "/$1\.ko" "/lib/modules/$release/modules.builtin" && return 0
+  echo "the kernel $release, which this image boots, has no $1 module"
+  return 1
+}
 # Rootless podman needs the user's systemd instance and runtime directory (lingering, set in prep).
 as_user() {
   local uid; uid=$(id -u "$U")
@@ -240,6 +251,9 @@ X
   as_user "cd $SRC && make build"
   step host-kernel
   as_user "cd $SRC && make install-host-kernel"
+  # The agent runs no VM without its nftables rules (src/fleet/agent/guest_reach.rs), which need
+  # this module. The validator loads the rules themselves (pipeline_guest.py guest_rules_proof).
+  next_kernel_has nft_fib_inet
   step carry
   # The reboot formats the store and the cargo target on it: the compile above goes to the root
   # volume, for the build phase's compile of the same commit (common/cargo-carry.sh).

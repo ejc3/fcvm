@@ -484,6 +484,29 @@ fn a_fleet_vm_reaches_what_its_mode_needs() -> Result<()> {
     second.end()?;
     anyhow::ensure!(net.table().is_err(), "an agent's end left its table");
 
+    // What `fcvm fleet guest-rules` prints, which the host image's checks load, is what an agent
+    // with a ring loads.
+    let printed = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        printed.path(),
+        run(&[
+            env!("CARGO_BIN_EXE_fcvm"),
+            "fleet",
+            "guest-rules",
+            "--ipv6-prefix",
+            PREFIX,
+        ])?,
+    )?;
+    net.nft(&format!("-f {}", printed.path().display()))?;
+    let rules = "-s list table inet fcvm_fleet_guests";
+    let checked = net.nft(rules)?;
+    let agent = net.agent(true)?;
+    anyhow::ensure!(
+        net.nft(rules)? == checked,
+        "not the agent's rules: {checked}"
+    );
+    drop(agent);
+
     // A host with no ring opens the ball port to nobody.
     let agent = net.agent(false)?;
     check(RING, false, "no ring")?;

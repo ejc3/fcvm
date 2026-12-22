@@ -82,6 +82,8 @@ Production images and warm caches that may contain production TLS material are n
 CI build inputs. A pair publishes only after real GPU frames, a restored phone, every mode's
 tiles answering a viewer over IPv4 and IPv6 (`fleet/tools/viewer-acceptance.sh`, on the host's
 cold boot),
+the running kernel and `nft` taking the agent's own rules for its VMs (`fcvm fleet guest-rules`,
+`guest_rules_proof`; prep has already checked that the next kernel has their module),
 certificate rotation, the exact firewall/boot-unit proofs, and cold boot, reboot and
 stop/start checks. Both images must use the same renderer. Working artifacts are
 private and temporary; the publisher copies the version-pinned validated store into

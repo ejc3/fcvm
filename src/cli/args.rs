@@ -240,8 +240,18 @@ pub enum FleetCommand {
     /// Serve a pages-mode module's renders and screenshots to viewers, fed on standard input
     #[command(hide = true)]
     RendersFrames(FleetRendersFramesArgs),
+    /// Print the nftables rules an agent with a potato ring loads, for the image's checks to load
+    #[command(hide = true)]
+    GuestRules(FleetGuestRulesArgs),
     /// Run the `?mode=starts` Solari split-flap demo server (serves /starts/v1 and /starts/audit)
     StartsDemo(Box<FleetStartsDemoArgs>),
+}
+
+#[derive(Args, Debug)]
+pub struct FleetGuestRulesArgs {
+    /// The prefix the agent would give its VMs addresses of
+    #[arg(long)]
+    pub ipv6_prefix: String,
 }
 
 #[derive(Args, Debug)]

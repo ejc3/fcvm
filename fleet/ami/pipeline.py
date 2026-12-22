@@ -1002,6 +1002,7 @@ class Pipeline:
                         "candidate failed the launch-path proof (NIC before cloud-init, EC2 datasource, user data ran)")
                 require(all(result.get(key) == value for key, value in self.tls.items()),
                         "the validation TLS identity changed during this build")
+                require(kind != "host" or result.get("guest_rules") is True, "candidate refused the fleet guests' rules")
                 require(kind != "host" or result.get("phone_clone") is True, "candidate phone clone failed")
                 require(kind != "host" or result.get("windows_sandbox") is True, "candidate Windows sandbox failed")
                 require(not viewer or result.get("viewer_path") is True,

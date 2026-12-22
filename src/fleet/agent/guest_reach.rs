@@ -9,6 +9,9 @@
 //! the same host. They do not cover rootless VMs, whose traffic leaves through a process of the
 //! host, or VMs on another host, which are part of the internet here.
 //!
+//! An agent that cannot load the table at its start runs no VM. One that cannot load it again
+//! while it runs logs that and keeps its VMs, as the join limits' keeper does (`joinguard`).
+//!
 //! The table is the fleet's, not routed networking's: `fcvm podman run --network routed` loads
 //! none. On a host where an agent has loaded it, it holds for every routed VM, also one run by
 //! hand, until it is removed or the host reboots.
@@ -16,12 +19,13 @@
 use super::addr::Prefix;
 use crate::network::routed::HOST_LINK_PREFIX;
 use anyhow::{bail, Context, Result};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
-/// The agent's table. A host runs one agent; if there are two, the last to start has its table in
-/// place, and a table with the same rules serves both.
+/// The agent's table. A host runs one agent. If there are two, a table with the same rules serves
+/// both; with different rules (one has a ring) each replaces the other's at its next check, and
+/// both say so every [`SAY_EVERY`].
 const TABLE: &str = "inet fcvm_fleet_guests";
 
 /// The table's rules. `players`: the potato players' addresses, when the host runs a ring.
@@ -67,15 +71,24 @@ fn table(players: Option<&str>) -> String {
 
 /// The commands that put the table in place whatever was there: one transaction, so an agent
 /// that starts after one that was killed replaces its table and leaves no moment without one.
-pub fn load_script(players: Option<&str>) -> String {
+fn load_script(players: Option<&str>) -> String {
     format!(
         "add table {TABLE}\ndelete table {TABLE}\n{}",
         table(players)
     )
 }
 
+/// What an agent loads for the VMs of `prefix`, `ring` when potato players are among them. `fcvm
+/// fleet guest-rules` prints it for the host image's checks (fleet/ami/pipeline_guest.py).
+pub fn rules_for(prefix: &Prefix, ring: bool) -> Result<String> {
+    let players = ring.then(|| prefix.players()).transpose()?;
+    Ok(load_script(players.as_deref()))
+}
+
 /// How often the agent checks that its rules are in place, as `joinguard::KEEP_EVERY`.
 const KEEP_EVERY: Duration = Duration::from_secs(2);
+/// How often the log says that they were not, while it goes on.
+const SAY_EVERY: Duration = Duration::from_secs(60);
 /// How long one `nft` may take before it counts as failed.
 const NFT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -92,14 +105,21 @@ impl Loaded {
         let handle = table_handle(&nft(&["-a", "-e"], script).await?)?;
         Ok(Loaded {
             handle,
-            rules: rules_now().await?,
+            rules: rules_now()
+                .await?
+                .context("the table just loaded is gone")?,
         })
     }
 }
 
-/// The table's rules as they are now, without counters.
-async fn rules_now() -> Result<String> {
-    nft(&["-s"], &format!("list table {TABLE}\n")).await
+/// The table's rules as they are now, without counters; none when there is no table.
+async fn rules_now() -> Result<Option<String>> {
+    match nft(&["-s"], &format!("list table {TABLE}\n")).await {
+        Ok(rules) => Ok(Some(rules)),
+        // nft's own words. An nft that is not there is another error, whose first line says so.
+        Err(e) if e.to_string().contains("No such file or directory") => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The handle of the table a load made, from what `nft -a -e` echoes: the script adds the table
@@ -122,8 +142,7 @@ pub struct GuestReach {
 impl GuestReach {
     /// Load the table for the VMs of `prefix`, `ring` when potato players are among them.
     pub async fn load(prefix: &Prefix, ring: bool) -> Result<GuestReach> {
-        let players = ring.then(|| prefix.players()).transpose()?;
-        let script = load_script(players.as_deref());
+        let script = rules_for(prefix, ring)?;
         let loaded = match Loaded::new(&script).await {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -153,39 +172,56 @@ impl GuestReach {
     }
 }
 
+/// The times the rules were not in place that the log has not said yet.
+#[derive(Default)]
+struct Losses {
+    count: u32,
+    said: Option<Instant>,
+}
+
+impl Losses {
+    /// How many to say at `now`: the first at once, those after it together once [`SAY_EVERY`]
+    /// has passed since the last line.
+    fn due(&mut self, now: Instant) -> Option<u32> {
+        if self.count == 0 || self.said.is_some_and(|said| now - said < SAY_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.count))
+    }
+}
+
 /// Keep the rules of `loaded` in place until `stopped`, one `nft` at a time.
 async fn keep(mut loaded: Loaded, script: String, mut stopped: oneshot::Receiver<()>) -> Loaded {
     let mut tick = tokio::time::interval(KEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // What the log last said since the rules were last found in place, so it says each once.
-    let mut said = None;
+    let mut losses = Losses::default();
+    let mut last = String::new();
     loop {
         tokio::select! {
             biased;
             _ = &mut stopped => return loaded,
             _ = tick.tick() => {}
         }
-        if rules_now().await.is_ok_and(|now| now == loaded.rules) {
-            said = None;
-            continue;
-        }
-        let back = match Loaded::new(&script).await {
-            Ok(again) => {
-                loaded = again;
-                Ok(())
-            }
-            Err(e) => Err(e),
+        let found = match rules_now().await {
+            Ok(Some(now)) if now == loaded.rules => None,
+            Ok(Some(_)) => Some("were changed".to_string()),
+            Ok(None) => Some("were gone".to_string()),
+            Err(e) => Some(format!("could not be read ({e:#})")),
         };
-        if said.replace(back.is_ok()) == Some(back.is_ok()) {
-            continue;
+        if let Some(found) = found {
+            let then = match Loaded::new(&script).await {
+                Ok(again) => {
+                    loaded = again;
+                    "loaded them again".to_string()
+                }
+                Err(e) => format!("could not load them again, and the VMs keep running ({e:#})"),
+            };
+            losses.count += 1;
+            last = format!("the rules for what the host's VMs reach {found}; {then}");
         }
-        match back {
-            Ok(()) => tracing::error!(
-                "the rules for what the host's VMs reach were gone or changed; loaded them again"
-            ),
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), every = ?KEEP_EVERY, "the rules for what the host's VMs reach are gone or changed and could not be loaded; trying again")
-            }
+        if let Some(times) = losses.due(Instant::now()) {
+            tracing::error!(times, "{last}");
         }
     }
 }
@@ -250,6 +286,28 @@ add chain inet fcvm_fleet_guests to_host { type filter hook input priority filte
 ";
         assert_eq!(table_handle(echo).unwrap(), 4);
         assert!(table_handle("").is_err());
+    }
+
+    /// Two agents with different rules replace each other's table at every check: the log says the
+    /// first loss at once and the rest once a minute, with their number, for as long as it goes on.
+    #[test]
+    fn losses_that_go_on_are_said_every_minute_with_their_number() {
+        let start = Instant::now();
+        let mut losses = Losses::default();
+        assert_eq!(losses.due(start), None);
+        let said: Vec<(u64, u32)> = (0..=120)
+            .step_by(2)
+            .filter_map(|s| {
+                losses.count += 1;
+                Some((s, losses.due(start + Duration::from_secs(s))?))
+            })
+            .collect();
+        assert_eq!(said, [(0, 1), (60, 30), (120, 30)]);
+        // One more, and then none: it is said when its minute comes.
+        losses.count += 1;
+        assert_eq!(losses.due(start + Duration::from_secs(130)), None);
+        assert_eq!(losses.due(start + Duration::from_secs(180)), Some(1));
+        assert_eq!(losses.due(start + Duration::from_secs(240)), None);
     }
 
     /// Nothing a launch runs touches the table: it is loaded once, before the first VM, and
