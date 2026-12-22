@@ -213,6 +213,45 @@ async fn hosts_of_a_class_or_region_with_no_template_left_are_terminated() {
     }
 }
 
+/// A coordinator gone right after EC2 launched a host, before a list named it: the next one
+/// counts the host from the stored state and launches no second one, and the host stays once
+/// the lists name it. A host that no list ever names is counted for a minute, not for ever.
+#[tokio::test(start_paused = true)]
+async fn a_host_launched_just_before_a_restart_is_not_launched_again() {
+    for class in HostClass::ALL {
+        for appears in [true, false] {
+            let case = format!("{class:?}, the lists name it: {appears}");
+            let w = World::new(class);
+            // The wake or, for the Starts host, its demand is on, whoever watches.
+            let wanted = |s: &mut State| s.fleet.starts_demand.wanted = true;
+            // The lists leave a new host out this many times, then name it.
+            *w.ec2.hide_new.lock().unwrap() = Some((0, if appears { 6 } else { u32::MAX }));
+            *w.ec2.launch_state.lock().unwrap() = Some("running".into());
+            let launches = || {
+                let calls = w.ec2.calls();
+                calls.iter().filter(|c| c.starts_with("launch ")).count()
+            };
+            let c = w.coordinator(&["us-east-1"], wanted);
+            until(&format!("{case}: the launch stored"), || {
+                w.state().is_some_and(|s| !s.fleet.host_launches.is_empty())
+            })
+            .await;
+            assert_eq!(launches(), 1, "{case}");
+            c.crash().await;
+            let c = w.coordinator(&["us-east-1"], wanted);
+            sleep(Duration::from_secs(50)).await;
+            assert_eq!(launches(), 1, "{case}: {:?}", w.ec2.calls());
+            sleep(Duration::from_secs(60)).await;
+            assert_eq!(launches(), if appears { 1 } else { 2 }, "{case}");
+            assert_eq!(
+                w.state().unwrap().fleet.host_launches.len(),
+                usize::from(!appears)
+            );
+            c.crash().await;
+        }
+    }
+}
+
 /// EC2's prices and instances for the meter: one on-demand host in us-east-1, and `blind`
 /// regions that cannot be listed.
 struct Meter {

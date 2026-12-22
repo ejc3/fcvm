@@ -531,14 +531,14 @@ fn late_agents(
 }
 
 /// How long an instance a launch named counts as pending while no list names it.
-const LIST_GRACE: Duration = Duration::from_secs(60);
+const LIST_GRACE: Duration = Duration::from_millis(fleet_core::state::HOST_LAUNCH_KEEP_MS);
 
 /// How often an asleep fleet with no host left is listed (a host launched by a coordinator
 /// that died mid-launch is found and terminated within this).
 const ASLEEP_CHECK: Duration = Duration::from_secs(300);
 
 /// An instance a launch named, retained through the launch visibility grace even after it runs.
-struct Recent {
+pub struct Recent {
     region: String,
     market: Market,
     /// Its availability zone, when the launch's answer placed it.
@@ -547,6 +547,8 @@ struct Recent {
     asked: Instant,
     /// The first running observation has already been logged.
     running_reported: bool,
+    /// The state was told of it (`Event::HostLaunched`).
+    told: bool,
 }
 
 /// The group's progress through a wake, in all its regions together.
@@ -737,10 +739,56 @@ fn unix_ms() -> u64 {
 /// `owned` whether this coordinator owns the state object (the agent deadline runs only then).
 pub async fn run(
     cfg: HostConfig,
+    power: watch::Receiver<String>,
+    draining: tokio::sync::mpsc::UnboundedReceiver<String>,
+    hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
+    owned: watch::Receiver<bool>,
+    handle: Handle,
+) {
+    run_from(cfg, power, draining, hellos, owned, HashMap::new(), handle).await
+}
+
+/// The hosts of `class` that `launches` (`Fleet::host_launches`) holds at `now_ms`, for
+/// [`run_from`].
+pub fn launched_before(
+    launches: &BTreeMap<String, fleet_core::state::HostLaunch>,
+    class: HostClass,
+    now_ms: u64,
+) -> HashMap<String, Recent> {
+    let now = Instant::now();
+    let of_class = launches.iter().filter(|(_, l)| l.class == class.purpose());
+    of_class
+        .filter_map(|(id, l)| {
+            let age = Duration::from_millis(now_ms.saturating_sub(l.at));
+            let recent = Recent {
+                region: l.region.clone(),
+                market: if l.on_demand {
+                    Market::OnDemand
+                } else {
+                    Market::Spot
+                },
+                zone: l.zone.clone(),
+                // `None` only on a machine up for less than the age: its launch is dropped,
+                // as one past the grace is.
+                asked: now.checked_sub(age)?,
+                running_reported: false,
+                told: true,
+            };
+            Some((id.clone(), recent))
+        })
+        .collect()
+}
+
+/// [`run`], with the hosts a coordinator before this one launched (`recent`,
+/// [`launched_before`]): each counts as this process's own launches do until
+/// [`LIST_GRACE`] after it, so a list that does not name it yet launches nothing twice.
+pub async fn run_from(
+    cfg: HostConfig,
     mut power: watch::Receiver<String>,
     mut draining: tokio::sync::mpsc::UnboundedReceiver<String>,
     mut hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
     owned: watch::Receiver<bool>,
+    mut recent: HashMap<String, Recent>,
     handle: Handle,
 ) {
     let mut watch = Watch::default();
@@ -750,7 +798,6 @@ pub async fn run(
     // elsewhere, and a host known gone does not hold a launch back.
     let mut last_serving: Vec<BTreeSet<String>> =
         cfg.regions.iter().map(|_| BTreeSet::new()).collect();
-    let mut recent: HashMap<String, Recent> = HashMap::new();
     // Per region and market, a launch whose outcome is unknown: its token and count.
     let mut tokens: Tokens = HashMap::new();
     let mut last_want: Option<u32> = None;
@@ -1208,6 +1255,20 @@ pub async fn run(
             } else {
                 busy = true;
             }
+        }
+        // Stored, so a coordinator that takes over before a list names them counts them.
+        for (id, r) in recent.iter_mut().filter(|(_, r)| !r.told) {
+            r.told = true;
+            handle
+                .send(Event::HostLaunched {
+                    at: 0,
+                    id: id.clone(),
+                    class: cfg.class.purpose().into(),
+                    region: r.region.clone(),
+                    on_demand: r.market == Market::OnDemand,
+                    zone: r.zone.clone(),
+                })
+                .await;
         }
         if let Some(deadline) = cfg.agent_deadline {
             watch.no_nic_replaced += terminate_late(
@@ -1788,6 +1849,7 @@ async fn reconcile(
                             zone: got.zones.get(id).cloned(),
                             asked,
                             running_reported: false,
+                            told: false,
                         }
                     });
                 }
@@ -2095,6 +2157,7 @@ async fn launch_tier(
                         zone,
                         asked: at,
                         running_reported: false,
+                        told: false,
                     },
                 );
             }
@@ -3951,6 +4014,7 @@ mod tests {
                 zone: None,
                 asked: now,
                 running_reported: false,
+                told: false,
             },
         );
         let got = with_recent("us-east-1", vec![], &mut recent, now);
@@ -3978,6 +4042,7 @@ mod tests {
                 zone: None,
                 asked: now,
                 running_reported: false,
+                told: false,
             },
         );
         assert!(with_recent("us-east-1", vec![], &mut stale, now + LIST_GRACE).is_empty());

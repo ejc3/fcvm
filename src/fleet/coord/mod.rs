@@ -1117,6 +1117,7 @@ fn set_at(event: &mut Event, t: u64) {
         | Event::Burn { at, .. }
         | Event::BudgetDrill { at, .. }
         | Event::HostsExpected { at, .. }
+        | Event::HostLaunched { at, .. }
         | Event::HostsRetired { at, .. }
         | Event::Ec2Health { at, .. }
         | Event::LambdaHealth { at, .. }
@@ -1400,6 +1401,12 @@ pub fn start_with_clock(
     let (budget_tx, budget_rx) = watch::channel(state.fleet.budget.body());
     let (owned_tx, owned_rx) = watch::channel(store.is_none());
     let mut state = state;
+    // Hosts launched just before this start, which EC2's lists may not name yet.
+    let now = clock();
+    let launched: Vec<_> = groups
+        .iter()
+        .map(|g| hosts::launched_before(&state.fleet.host_launches, g.class, now))
+        .collect();
     // Kept in the state, so a later start without a group's templates still finds its hosts.
     for g in &groups {
         let known = &mut state.fleet.host_regions;
@@ -1486,18 +1493,20 @@ pub fn start_with_clock(
             }
         });
     }
-    for ((cfg, draining), hellos) in groups.into_iter().zip(draining_rx).zip(hellos_rx) {
+    let channels = draining_rx.into_iter().zip(hellos_rx).zip(launched);
+    for (cfg, ((draining, hellos), recent)) in groups.into_iter().zip(channels) {
         // The Starts host runs while it is watched, the other classes while the fleet is awake.
         let power = match cfg.class {
             hosts::HostClass::Starts => starts_power_rx.clone(),
             hosts::HostClass::Gpu | hosts::HostClass::Renders => power_rx.clone(),
         };
-        tokio::spawn(hosts::run(
+        tokio::spawn(hosts::run_from(
             cfg,
             power,
             draining,
             hellos,
             hosts_owned.clone(),
+            recent,
             handle.clone(),
         ));
     }

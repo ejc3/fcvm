@@ -1119,6 +1119,12 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   instances are tagged `Purpose=fcvm-fleet-starts`, a failed call or a quota refusal marks
   `scale-starts` degraded and logs `EC2 refused a Starts host launch`, and it takes no part in
   a wake's record or the hosts the fcvm side waits for ("Starts mode").
+- Each host a group launches is recorded in the stored state for 60 s, with its class, region,
+  market and zone. EC2's lists may not name a new instance for some seconds, and a coordinator
+  that starts meanwhile counts the recorded host toward its group instead of launching another.
+  The record is written after EC2 answers, at the next store write (within a second or so): a
+  coordinator killed before that leaves the next one to launch a second host, and to terminate
+  the excess once the lists name both.
 - The regions each host group launches in are part of the stored state. A coordinator started
   without a group's templates, or without one region of them, lists that region for the
   class's instances every 15 s once it owns the state object, terminates every one it finds,

@@ -481,6 +481,24 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             state.fleet.expected_hosts = hosts.as_ref().map(|h| h.iter().cloned().collect());
             None
         }
+        Event::HostLaunched {
+            id,
+            class,
+            region,
+            on_demand,
+            zone,
+            ..
+        } => {
+            let launch = crate::state::HostLaunch {
+                class: class.clone(),
+                region: region.clone(),
+                on_demand: *on_demand,
+                zone: zone.clone(),
+                at,
+            };
+            state.fleet.host_launches.insert(id.clone(), launch);
+            None
+        }
         Event::HostsRetired { class, region, .. } => {
             let of = &mut state.fleet.host_regions;
             if let Some(regions) = of.get_mut(class) {
@@ -553,6 +571,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             None
         }
         Event::Tick { .. } => {
+            let launches = &mut state.fleet.host_launches;
+            launches.retain(|_, l| at.saturating_sub(l.at) < crate::state::HOST_LAUNCH_KEEP_MS);
             tick(state, at);
             budget_round(&mut state.fleet, at);
             let awake = state.fleet.power.state != "asleep";
