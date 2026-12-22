@@ -12,6 +12,7 @@ function minimalView(overrides: Partial<PagesView["centre"]>): PagesView {
     switchLabel: "Pages",
     online: true,
     empty: null,
+    noVideo: null,
     halves: [
       { side: "fcvm", name: "fcvm", header: null, notApplied: null, setupLabel: "Setup", setup: [], key: "", tiles: [] },
       { side: "kitesurf", name: "Kitesurf", header: null, notApplied: null, setupLabel: "Setup", setup: [], key: "", tiles: [] },

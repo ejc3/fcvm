@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
 import { pagesText, pagesView, type CurveSideView, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
+import { NoVideoCard } from "./NoVideoCard.tsx";
 import { PagesClient } from "./pages-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
@@ -505,6 +506,11 @@ export function Pages({ coordUrl, directUrl, showStarts = true }: { coordUrl: st
       {view.sleep ? (
         <div className="pages-sleep" data-shared="">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
+        </div>
+      ) : null}
+      {view.noVideo ? (
+        <div className="pages-no-video" data-shared="">
+          <NoVideoCard noVideo={view.noVideo} onTake={() => client.takeSeat()} />
         </div>
       ) : null}
       {view.controls ? <Controls v={view} client={client} /> : null}

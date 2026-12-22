@@ -245,7 +245,7 @@ while IFS= read -r f; do
   # build inputs in these files. The bench job's last step (scripts/ci-trigger-paths.py
   # check) fails when a tracked file its tests opened is not sent to it.
   case "$f" in
-    src/uffd/*|src/state/manager.rs|src/commands/common.rs|src/commands/snapshot.rs|src/setup/kernel.rs|src/setup/libseccomp.rs|src/fleet/agent/renders.rs|src/fleet/agent/sni.rs|src/fleet/renders/wire.rs|fleet/published-ports.json|rootfs-config.toml|Containerfile.chromium-bench|Containerfile.webkit-bench|.github/workflows/pages.yml|docs/index.html|docs/boot-race.html|fleet/web/app/boot-race/summary.json|.gitignore|fleet/web/core/renders-reference.gen.ts|scripts/check-host-kernel-build.sh|scripts/test-packaging.sh)
+    src/uffd/*|src/state/manager.rs|src/commands/common.rs|src/commands/snapshot.rs|src/setup/kernel.rs|src/setup/libseccomp.rs|src/fleet/agent/renders.rs|src/fleet/agent/sni.rs|src/fleet/renders/frames.rs|src/fleet/renders/wire.rs|fleet/published-ports.json|rootfs-config.toml|Containerfile.chromium-bench|Containerfile.webkit-bench|.github/workflows/pages.yml|docs/index.html|docs/boot-race.html|fleet/web/app/boot-race/summary.json|.gitignore|fleet/web/core/renders-reference.gen.ts|scripts/check-host-kernel-build.sh|scripts/test-packaging.sh)
       bench=true; echo "the bench harness's tests read it: $f" ;;
   esac
   # A fifth: whether fleet web's tests read it outside the paths the arms above send to it.

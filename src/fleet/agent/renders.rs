@@ -237,7 +237,7 @@ impl RendersCfg {
     /// Take a scene's admission keys. A module that runs is given them at once. A list with no
     /// usable key changes nothing, so a frame process started again has the keys the last had.
     pub fn admit_keys(&self, keys: &[String]) {
-        if !keys.iter().any(|k| AdmitKey::from_hex(k).is_some()) {
+        if !AdmitKey::any_in(keys) {
             return;
         }
         self.keys.send_if_modified(|held| {
