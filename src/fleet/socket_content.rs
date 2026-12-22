@@ -1,8 +1,8 @@
 //! Admission to a public listener's sockets, and the HTTP content that belongs to an admitted
 //! socket (fleet/PROTOCOL.md, "Content of an admitted socket").
 //!
-//! - [`Gate`]: the coordinator's admission keys as one listener holds them. With none, or an
-//!   empty list, it admits nobody.
+//! - [`Gate`]: the coordinator's admission keys as one listener holds them. Before it has one it
+//!   admits nobody.
 //! - [`Grants`]: what the sockets it admitted may fetch over HTTP. A socket opens a [`Session`],
 //!   which gives grants over the socket; each opens one thing, once, until it expires or the
 //!   socket ends. A grant is a direct token (`coord::admission`) made with a key of this
@@ -30,9 +30,15 @@ pub struct Gate(RwLock<Vec<AdmitKey>>);
 
 impl Gate {
     /// Take the coordinator's keys (hex), which replace those before. One that is not a key is
-    /// left out.
-    pub fn set(&self, keys: &[String]) {
-        *self.0.write().unwrap() = keys.iter().filter_map(|k| AdmitKey::from_hex(k)).collect();
+    /// left out, and a list of none (`false`) changes nothing: the viewers of the keys held
+    /// have good tokens, and nobody is given more of them.
+    pub fn set(&self, keys: &[String]) -> bool {
+        let keys: Vec<AdmitKey> = keys.iter().filter_map(|k| AdmitKey::from_hex(k)).collect();
+        let usable = !keys.is_empty();
+        if usable {
+            *self.0.write().unwrap() = keys;
+        }
+        usable
     }
 
     /// Whether there is a key to admit anyone with.
@@ -243,11 +249,19 @@ mod tests {
             super::super::aggregate::admit_first_message(&k.direct_token("v-1", exp))
         };
         assert!(!gate.ready() && gate.admit(&by(&old, soon)).is_none());
-        for none in [vec![], vec!["zz".to_string()]] {
-            gate.set(&none);
+        let unusable = [vec![], vec!["zz".to_string()]];
+        for none in &unusable {
+            gate.set(none);
             assert!(!gate.ready() && gate.admit(&by(&old, soon)).is_none());
         }
         gate.set(&[old.hex()]);
+        for none in &unusable {
+            gate.set(none);
+            assert!(
+                gate.admit(&by(&old, soon)).is_some(),
+                "held through {none:?}"
+            );
+        }
         assert_eq!(gate.admit(&by(&old, soon)).as_deref(), Some("v-1"));
         assert_eq!(gate.admit(&by(&old, now_ms() / 1000 - 1)), None, "expired");
         assert_eq!(gate.admit("{}"), None);

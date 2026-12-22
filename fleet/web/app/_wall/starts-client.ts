@@ -192,22 +192,38 @@ export class StartsClient {
     return this.auditHosts.has(origin) && (this.serving?.entry.coordUrl === origin || this.order.some((e) => e.coordUrl === origin));
   }
 
+  /** The fetches of receipts that run now, by host and second: asked for twice, one is one fetch. */
+  private audits = new Map<string, Promise<string | null>>();
+
   /**
-   * The receipts of one second from the host at `origin`, as NDJSON; null when it gave none in
-   * time. The host gives a grant over a socket it admitted, for one fetch while that socket is
+   * The receipts of one second from the host at `origin`, as NDJSON: empty when the host keeps
+   * none of that second, null when it could not be fetched. The host gives a grant over a socket it admitted, for one fetch while that socket is
    * open (fleet/PROTOCOL.md, "Content of an admitted socket"): the serving socket when it is that
    * host's, else one opened for this.
    */
-  async fetchAudit(origin: string, sec: number): Promise<string | null> {
+  fetchAudit(origin: string, sec: number): Promise<string | null> {
+    const key = `${sec} ${origin}`;
+    let running = this.audits.get(key);
+    if (running === undefined) {
+      running = this.getAudit(origin, sec).finally(() => this.audits.delete(key));
+      this.audits.set(key, running);
+    }
+    return running;
+  }
+
+  private async getAudit(origin: string, sec: number): Promise<string | null> {
     const until = AbortSignal.timeout(STARTS_AUDIT_DEADLINE_MS);
     const serving = this.serving;
     const own = serving !== null && serving.opened && serving.entry.coordUrl === origin ? null : this.newConn({ host: "", coordUrl: origin }, false, () => {});
     const conn = own ?? serving!;
+    // Takes this fetch's listeners off the socket, which may be the serving one.
+    const done = new AbortController();
+    const { signal } = done;
     try {
       const grant = await new Promise<string | null>((resolve) => {
         const ask = () => this.sendOn(conn, { type: "audit", sec });
-        until.addEventListener("abort", () => resolve(null));
-        conn.ws.addEventListener("close", () => resolve(null));
+        until.addEventListener("abort", () => resolve(null), { signal });
+        conn.ws.addEventListener("close", () => resolve(null), { signal });
         conn.auditAsked.set(sec, resolve);
         if (own === null) {
           ask();
@@ -216,19 +232,20 @@ export class StartsClient {
         own.ws.addEventListener("message", (ev) => {
           if (typeof ev.data === "string") this.onText(own, ev.data);
         });
-        own.ws.addEventListener("error", () => resolve(null));
+        own.ws.addEventListener("error", () => resolve(null), { signal });
         own.ws.addEventListener("open", () => {
           if (this.admitToken !== null) this.sendOn(own, { admit: this.admitToken });
           ask();
         });
       });
-      conn.auditAsked.delete(sec);
       if (grant === null) return null;
       const r = await fetch(startsAuditUrl(origin), { headers: { authorization: `Bearer ${grant}` }, cache: "no-store", signal: until });
       return r.ok ? await r.text() : null;
     } catch {
       return null;
     } finally {
+      done.abort();
+      conn.auditAsked.delete(sec);
       if (own !== null) this.close(own);
     }
   }

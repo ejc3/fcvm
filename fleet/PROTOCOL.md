@@ -2051,7 +2051,9 @@ decide.
 
 `/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
 first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
-host has no admission key, an empty list of them included. The demo's plain listener, on
+host has no admission key. A later list with no usable key (`POST /admit-keys`: `422`) changes
+nothing: the demo keeps the keys it has, the host goes on reporting it, and its agent posts the
+list again after waits that double from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
 
 #### Content of an admitted socket
@@ -2061,8 +2063,8 @@ What a page fetches over HTTP from a host it streams from belongs to its socket
 `Authorization: Bearer <grant>`, never in the URL, which logs and caches keep. A grant opens one
 thing, once, within 60 s, while the socket it was given over is open. It is made and checked as a
 direct token, with a key the process makes for that path alone, so it opens nothing on another
-path, host or socket, and an admission is no grant. Any other request is answered `401` with no
-body, whatever is wrong with it. The path is constant and the grant names the thing, so a browser
+path, host or socket, and an admission is no grant. A `GET` without such a grant is answered `401` with no
+body, whatever is wrong with it, and another method `405`. The path is constant and the grant names the thing, so a browser
 asks its CORS preflight once (`OPTIONS`: `204`, `Access-Control-Allow-Headers: authorization`,
 `Access-Control-Max-Age: 86400`). Every answer is `Cache-Control: no-store`.
 

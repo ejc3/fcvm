@@ -1,5 +1,6 @@
 // A second's receipts, as the page gets them (app/_wall/starts-client.ts `fetchAudit`), against a
 // mock host: a grant asked for over an open socket, presented in a header, once.
+import { getEventListeners } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import { MockStartsHost } from "../../mock/starts-host.ts";
 import { StartsClient } from "../_wall/starts-client.ts";
@@ -61,6 +62,22 @@ it("a receipt of a host that is not serving is asked for over a socket opened fo
   await vi.waitFor(() => expect(a.host.open).toBe(0), 30_000);
   expect(b.host.open).toBe(1);
 }, 90_000);
+
+it("one second asked for twice at once is one fetch, and leaves no listener on the serving socket", async () => {
+  const { host, url } = await newHost();
+  const c = await serving([url]);
+  const sec = c.state.lastSummary!.secUnix;
+  const ws = (c as unknown as { serving: { ws: WebSocket } }).serving.ws;
+  const before = getEventListeners(ws, "close").length;
+  host.received.length = 0;
+  const [one, two] = await Promise.all([c.fetchAudit(url, sec), c.fetchAudit(url, sec)]);
+  expect(one).toMatch(/\S/);
+  expect(two).toBe(one);
+  expect(host.received.filter((m) => (m as { type?: string }).type === "audit")).toEqual([{ type: "audit", sec }]);
+  // A second the host does not keep is an empty answer, not a failure.
+  expect(await c.fetchAudit(url, 1)).toBe("");
+  expect(getEventListeners(ws, "close").length).toBe(before);
+}, 60_000);
 
 it("a refused fetch and a host that is gone give nothing", async () => {
   const { host, url } = await newHost();

@@ -232,7 +232,9 @@ export function Starts({
   const [btOffsetMs, setBtOffsetMs] = useState(0);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [queuedFeedback, setQueuedFeedback] = useState<string | null>(null);
-  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditState, setAuditState] = useState<"idle" | "busy" | "failed" | "empty">("idle");
+  // Set at once: a second click can come before the button is drawn disabled.
+  const auditBusyRef = useRef(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<SplitFlapBoardRenderer | null>(null);
@@ -527,11 +529,17 @@ export function Starts({
   const auditOrigin = hud.selectedReceipt ? hud.selectedReceipt.auditOrigin : hud.lastSummaryOrigin;
   const auditLinkable = auditSec !== null && client.hasAuditOrigin(auditOrigin);
   const onAudit = async () => {
-    if (auditSec === null || auditBusy) return;
-    setAuditBusy(true);
+    if (auditSec === null || auditBusyRef.current) return;
+    auditBusyRef.current = true;
+    setAuditState("busy");
     const receipts = await client.fetchAudit(auditOrigin, auditSec);
-    setAuditBusy(false);
-    if (receipts === null) return;
+    auditBusyRef.current = false;
+    if (!receipts) {
+      setAuditState(receipts === null ? "failed" : "empty");
+      setTimeout(() => setAuditState((s) => (s === "busy" ? s : "idle")), 1800);
+      return;
+    }
+    setAuditState("idle");
     // A file, as a browser takes a link to NDJSON: no window to be blocked, and none left blank.
     const url = URL.createObjectURL(new Blob([receipts], { type: "application/x-ndjson" }));
     const a = document.createElement("a");
@@ -540,6 +548,8 @@ export function Starts({
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
+
+  const auditText = auditState === "failed" ? "Audit failed" : auditState === "empty" ? "No receipts" : "Audit NDJSON";
 
   // Unified waterfall scale across visible rows so bar widths compare honestly.
   const waterfallRows = hud.waterfall.slice(-10).reverse();
@@ -1029,8 +1039,8 @@ export function Starts({
                     {copyState === "copied" ? "Copied JSON" : copyState === "failed" ? "Copy failed" : "Copy JSON"}
                   </button>
                   {auditLinkable ? (
-                    <button type="button" className="starts-btn" disabled={auditBusy} onClick={() => void onAudit()}>
-                      Audit NDJSON
+                    <button type="button" className="starts-btn" data-testid="starts-audit" disabled={auditState === "busy"} onClick={() => void onAudit()}>
+                      {auditText}
                     </button>
                   ) : null}
                 </div>
@@ -1081,8 +1091,8 @@ export function Starts({
                         : "Awaiting 1 Hz audit digest"}
                   </span>
                   {auditLinkable ? (
-                    <button type="button" className="starts-link" disabled={auditBusy} onClick={() => void onAudit()}>
-                      Audit NDJSON
+                    <button type="button" className="starts-link" data-testid="starts-audit" disabled={auditState === "busy"} onClick={() => void onAudit()}>
+                      {auditText}
                     </button>
                   ) : null}
                 </div>

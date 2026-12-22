@@ -220,7 +220,8 @@ backend is `fcvm fleet starts-demo` (`src/fleet/starts.rs`): a 20 Hz binary stre
 given over the stream's socket (fleet/PROTOCOL.md, "Content of an admitted socket"); the page checks each
 second's digest against the records it received. On a deployed fleet the view reads the
 backend's address from the coordinator's state (`starts.url`, `starts.v4_url`);
-`FLEET_STARTS_URL` names one instead, and the link is hidden when there is neither a
+`FLEET_STARTS_URL` names one instead: the page sends no admission there, so it must be the
+demo's own listener on loopback, or a proxy to it, and not a fleet host's name. The link is hidden when there is neither a
 coordinator nor that variable (`app/page.tsx`). The mock always runs a simulated feed, at
 `FLEET_MOCK_STARTS_RATE` starts a second (1000, `mock/coordinator.ts`).
 
