@@ -175,49 +175,77 @@ test("Zoom out moves the phones apart into bezels, each labelled with its restor
   await expect(page.getByTestId("phones-zoom")).toHaveText("Zoom out");
 });
 
-test("at phone width, two phones side by side, the label under each shows its whole restore time and keeps its size", async ({ browser }) => {
+/**
+ * The zoomed-out page with two phones (this suite's mock runs four: the page is sent the first
+ * two). `bare`: phone 2 has no restore to report, so its line is its name alone.
+ */
+async function twoPhones(browser: Browser, width: number, height: number, bare = false): Promise<Page> {
   await admin("/mock/phones", { zoomed_out: true });
-  for (const width of [390, 360]) {
-    // This suite's mock runs four phones: the page under test is sent the first two.
-    const page = await (await browser.newContext({ viewport: { width, height: 780 } })).newPage();
-    await page.routeWebSocket(/\/live$/, (ws) => {
-      ws.connectToServer().onMessage((m) => {
-        const msg = typeof m === "string" ? (JSON.parse(m) as { state?: { phones?: { tiles: unknown[] } } }) : null;
-        if (msg?.state?.phones) msg.state.phones.tiles = msg.state.phones.tiles.slice(0, 2);
-        ws.send(msg === null ? m : JSON.stringify(msg));
-      });
+  const page = await (await browser.newContext({ viewport: { width, height } })).newPage();
+  await page.routeWebSocket(/\/live$/, (ws) => {
+    ws.connectToServer().onMessage((m) => {
+      const msg = typeof m === "string" ? (JSON.parse(m) as { state?: { phones?: { tiles: { last_relaunch: unknown }[] } } }) : null;
+      const phones = msg?.state?.phones;
+      if (phones) phones.tiles = phones.tiles.slice(0, 2).map((t, i) => (bare && i === 1 ? { ...t, last_relaunch: null } : t));
+      ws.send(msg === null ? m : JSON.stringify(msg));
     });
-    await openPhones(page, 2);
-    await expect(page.getByTestId("phones")).toHaveAttribute("data-progress", "1.000");
-    for (let i = 1; i <= 2; i++) await expect(page.getByTestId(`phone-label-phone:${i}`)).toContainText(/restored in \d+\.\d s$/);
+  });
+  await openPhones(page, 2);
+  await expect(page.getByTestId("phones")).toHaveAttribute("data-progress", "1.000");
+  await expect(page.getByTestId("phone-label-phone:1")).toContainText(/restored in \d+\.\d s$/);
+  return page;
+}
+
+/**
+ * The line under each phone, after rewriting `from` to `to` in its text. `clipped` counts the
+ * boxes that cut their text with nothing to show it (no ellipsis); `cut`, those that cut it at all.
+ */
+const labelLines = (page: Page, from: RegExp = /$^/, to = "") =>
+  page.evaluate(
+    ([source, to]) =>
+      [...document.querySelectorAll('[data-testid^="phone-label-"] > span:not(.tap-note)')].map((line) => {
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) walker.currentNode.nodeValue = walker.currentNode.nodeValue!.replace(new RegExp(source!), to!);
+        const over = [line, ...line.querySelectorAll("*")].filter((e) => getComputedStyle(e).display !== "inline" && e.scrollWidth > e.clientWidth);
+        const r = line.getBoundingClientRect();
+        return {
+          text: line.textContent,
+          cut: over.length,
+          clipped: over.filter((e) => getComputedStyle(e).textOverflow !== "ellipsis").length,
+          height: r.height,
+          inside: r.left >= 0 && r.right <= window.innerWidth,
+        };
+      }),
+    [from.source, to] as const,
+  );
+
+// Portrait phones, a phone on its side, and a short wide window.
+for (const [width, height] of [[390, 780], [360, 780], [667, 375], [1024, 400]] as const) {
+  test(`at ${width}x${height} the line under each of two phones shows its whole restore time and keeps its size`, async ({ browser }) => {
+    const page = await twoPhones(browser, width, height);
     const bodies = (await view(page)).layout!.phones.map((p) => p.bezel!);
     expect(bodies.map((b) => b.y)).toEqual([bodies[0]!.y, bodies[0]!.y]);
-    // Rewrites each label's time (or its whole status) in place, then measures the line under each phone.
-    const measure = (from: RegExp, to: string) =>
-      page.evaluate(
-        ([source, to]) =>
-          [...document.querySelectorAll('[data-testid^="phone-label-"] > span:not(.tap-note)')].map((line) => {
-            const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
-            while (walker.nextNode()) walker.currentNode.nodeValue = walker.currentNode.nodeValue!.replace(new RegExp(source!), to!);
-            const cut = [line, ...line.querySelectorAll("*")].filter((e) => e.scrollWidth > e.clientWidth && getComputedStyle(e).display !== "inline").length;
-            const r = line.getBoundingClientRect();
-            return { text: line.textContent, cut, height: r.height, inside: r.left >= 0 && r.right <= window.innerWidth };
-          }),
-        [from.source, to],
-      );
-    const restored = await measure(/\d+\.\d s/, "12.4 s");
+    const restored = await labelLines(page, /\d+\.\d s/, "12.4 s");
     expect(restored.map((l) => l.text)).toEqual([1, 2].map((i) => `Phone ${i} · restored in 12.4 s`));
-    expect(restored.map(({ cut, inside }) => ({ cut, inside })), `at ${width} px`).toEqual(Array(2).fill({ cut: 0, inside: true }));
-    const restoring = await measure(/restored in 12\.4 s/, "Restoring");
-    expect(restoring.map((l) => l.height), `at ${width} px`).toEqual(restored.map((l) => l.height));
-    // Opened, the phone's label and the note under it end above the bottom sheet.
-    await page.getByTestId("phone-hit-phone:2").click();
-    const note = (await page.getByTestId("phone-tap-note").boundingBox())!;
-    const sheet = (await page.getByTestId("phone-panel").boundingBox())!;
-    expect(note.y + note.height, `at ${width} px`).toBeLessThanOrEqual(sheet.y);
+    expect(restored.map(({ cut, clipped, inside }) => ({ cut, clipped, inside }))).toEqual(Array(2).fill({ cut: 0, clipped: 0, inside: true }));
+    const restoring = await labelLines(page, /restored in 12\.4 s/, "Restoring");
+    expect(restoring.map((l) => l.height)).toEqual(restored.map((l) => l.height));
+    if (width < 400) {
+      // Opened, the phone's label and the note under it end above the bottom sheet.
+      await page.getByTestId("phone-hit-phone:2").click();
+      const note = (await page.getByTestId("phone-tap-note").boundingBox())!;
+      const sheet = (await page.getByTestId("phone-panel").boundingBox())!;
+      expect(note.y + note.height).toBeLessThanOrEqual(sheet.y);
+    }
     await page.context().close();
-  }
-});
+    // A name alone takes the same room as a name with its restore.
+    const named = await twoPhones(browser, width, height, true);
+    const lines = await labelLines(named);
+    expect(lines[1]!.text).toBe("Phone 2");
+    expect(lines[1]!.height).toBe(lines[0]!.height);
+    await named.context().close();
+  });
+}
 
 test("the zoom is every viewer's: a second page sees the bezels when the first zooms out, and the first sees them go", async ({ page, browser }) => {
   await openPhones(page);

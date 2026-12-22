@@ -31,6 +31,7 @@
 /* Not the focus ring (wall.css, :focus-visible): dashed, further out, and in place of it on this button, so there is never a second ring. */
 .phone-sheet .btn[data-asked="true"] { outline: 2px dashed var(--text); outline-offset: 4px; }
 .phone-line i, .phone-line em { font-style: normal; }
+.phone-line b { font-weight: inherit; }
 .phone-label span { padding: 2px 9px; border-radius: 6px; background: var(--plate); font: 500 14px var(--mono); color: var(--text); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
 .phones-banner, .phones-empty, .phones-notice { position: fixed; z-index: 4; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(560px, 92vw); padding: 10px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font-size: 15px; }
@@ -73,15 +74,19 @@
   .phones-stage { margin: 0 8px 8px; }
   .phone-label span { font-size: 12px; padding: 1px 4px; }
 }
-/* Two phones side by side on a narrow screen: "Phone 2 · restored in 12.4 s" (28 characters of 12px mono) does not fit
-   under one, so the name and the status get a line each. Both lines are reserved, so the plate keeps its size as the
-   text changes. */
-@media (max-width: 700px) {
-  @container (max-width: 209px) {
-    .phone-label > .phone-line { box-sizing: border-box; min-height: 32px; line-height: 15px; text-align: center; }
-    .phone-line i { display: none; }
-    .phone-line em { display: block; }
-  }
+/* By the label box's own width, on any screen. "Phone 2 · restored in 12.4 s" is 28 characters of mono: under 254 px it
+   does not fit at 14px; under 210 px not at 12px either, so the name and the status get a line each, both reserved so the
+   plate keeps its size as the text changes; under 140 px "restored in 12.4 s" does not fit its line, so the time stands alone. */
+@container (max-width: 253px) {
+  .phone-label > .phone-line { font-size: 12px; padding: 1px 4px; }
+}
+@container (max-width: 209px) {
+  .phone-label > .phone-line { box-sizing: border-box; min-height: 32px; line-height: 15px; align-content: center; text-align: center; }
+  .phone-line i { display: none; }
+  .phone-line em { display: block; overflow: hidden; text-overflow: ellipsis; }
+}
+@container (max-width: 139px) {
+  .phone-line b { display: none; }
 }
 /* Live readings share the card's rows grid; digits are padded to a fixed width so values do not shift. */
 .phone-sheet dd .stat { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; white-space: pre; }

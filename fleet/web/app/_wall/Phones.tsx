@@ -54,16 +54,26 @@ declare global {
 
 const at = (b: Box): CSSProperties => ({ left: b.x, top: b.y, width: b.w, height: b.h });
 
-/** The line under a phone. The text after the name is an element of its own, so a narrow screen can give it a second line (phones.css). */
+/** The line under a phone. Its parts are elements of their own, so a narrow label box can lay them out again (phones.css). */
 function PhoneLine({ label }: { label: string }) {
   const [name, status] = label.split(" · ");
+  const verb = "restored in ";
   return (
     <span className="phone-line">
       {name}
       {status === undefined ? null : (
         <>
           <i> · </i>
-          <em>{status}</em>
+          <em>
+            {status.startsWith(verb) ? (
+              <>
+                <b>{verb}</b>
+                {status.slice(verb.length)}
+              </>
+            ) : (
+              status
+            )}
+          </em>
         </>
       )}
     </span>
