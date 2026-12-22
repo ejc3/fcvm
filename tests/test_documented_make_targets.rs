@@ -481,9 +481,14 @@ fn after_fcvm(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether an HTML page has `fcvm <subcommand>` in a `code` or `pre` element.
+/// Whether an HTML page has `fcvm <word>` in a `code` or `pre` element, with a word
+/// shaped like a subcommand. It need not be one: the scan skips a name the command
+/// line does not have, and the page that uses it is what this is for.
 fn code_names_fcvm(page: &str) -> bool {
-    let cli = <fcvm::cli::Cli as clap::CommandFactory>::command();
+    let subcommand_shaped = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_lowercase())
+            && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+    };
     [("<pre", "</pre>"), ("<code", "</code>")]
         .iter()
         .any(|(open, close)| {
@@ -493,7 +498,7 @@ fn code_names_fcvm(page: &str) -> bool {
                     .lines()
                     .flat_map(after_fcvm)
                     .filter_map(|after| after.split_whitespace().next())
-                    .any(|word| cli.find_subcommand(word.trim_end_matches('`')).is_some())
+                    .any(|word| subcommand_shaped(word.trim_end_matches('`')))
             })
         })
 }
@@ -569,6 +574,8 @@ fn a_flag_inside_parentheses_or_quotes_is_checked() {
 fn a_page_with_fcvm_in_a_code_element_is_recognised() {
     assert!(code_names_fcvm("<pre><code># x\nfcvm ls</code></pre>"));
     assert!(code_names_fcvm("<p><code>fcvm&nbsp;ls</code></p>"));
+    // Not a subcommand, so the scan reads nothing from it and the page is reported.
+    assert!(code_names_fcvm("<pre>fcvm clone --tag base</pre>"));
     assert!(!code_names_fcvm(
         "<p>fcvm restores <code>memory.bin</code> of ejc3/fcvm</p>"
     ));
