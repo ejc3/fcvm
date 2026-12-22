@@ -1,0 +1,7 @@
+kernel: 7.3.8-fcvm-43c13c1cb444
+cmdline: kvm-arm.mode=nested numa=off arm64.nv2
+source: 104a569ca3756cb1011ec45651cb98d9ed861283
+kitesurf: f964846eb3cf3437abe93a64cd858c0f71938200
+host: m8gd.metal-24xl  boot: e0e66279ef783cb3
+arguments: MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180
+ended: 2026-12-22T02:16:32Z
