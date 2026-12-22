@@ -248,3 +248,28 @@ fn a_fleet_asleep_for_the_budget_stays_asleep_under_any_page() {
     assert_eq!(s.fleet.power.state, "asleep");
     assert_eq!(s.fleet.power.reason.as_deref(), Some("budget"));
 }
+
+/// A coordinator with nothing that renders the wall (pages mode's or the Starts host alone) is
+/// awake as soon as it wakes, records no wake of tiles and schedules no race. One with a wall
+/// waits for its tiles as before.
+#[test]
+fn a_fleet_with_no_wall_does_not_wait_for_an_image() {
+    for no_wall in [true, false] {
+        let config = Config {
+            no_wall,
+            race_interval_secs: Some(60),
+            ..config()
+        };
+        let s = asleep_under_a_hidden_page(config);
+        let at = SAT + 70_000;
+        let s = run(s, &[visible(at, "v1", true), tick(at + 1000)]);
+        let state = if no_wall { "awake" } else { "waking" };
+        assert_eq!(s.fleet.power.state, state);
+        assert_eq!(s.fleet.power.woke_at, Some(at));
+        assert!(s.fleet.power.wakes.is_empty());
+        assert_eq!(s.fleet.next_race_at, None);
+        // It sleeps again by the same rules.
+        let s = run(s, &[visible(at + 2000, "v1", false), tick(at + 63_000)]);
+        assert_eq!(s.fleet.power.state, "asleep");
+    }
+}

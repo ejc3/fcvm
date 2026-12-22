@@ -481,6 +481,34 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             state.fleet.expected_hosts = hosts.as_ref().map(|h| h.iter().cloned().collect());
             None
         }
+        Event::HostLaunched {
+            id,
+            class,
+            region,
+            on_demand,
+            zone,
+            ..
+        } => {
+            let launch = crate::state::HostLaunch {
+                class: class.clone(),
+                region: region.clone(),
+                on_demand: *on_demand,
+                zone: zone.clone(),
+                at,
+            };
+            state.fleet.host_launches.insert(id.clone(), launch);
+            None
+        }
+        Event::HostsRetired { class, region, .. } => {
+            let of = &mut state.fleet.host_regions;
+            if let Some(regions) = of.get_mut(class) {
+                regions.remove(region);
+                if regions.is_empty() {
+                    of.remove(class);
+                }
+            }
+            None
+        }
         Event::ScaleInstances { instances, .. } => {
             let p = &mut state.fleet.power;
             if wake_open(p) {
@@ -543,6 +571,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             None
         }
         Event::Tick { .. } => {
+            let launches = &mut state.fleet.host_launches;
+            launches.retain(|_, l| at.saturating_sub(l.at) < crate::state::HOST_LAUNCH_KEEP_MS);
             tick(state, at);
             budget_round(&mut state.fleet, at);
             let awake = state.fleet.power.state != "asleep";
@@ -857,15 +887,19 @@ pub fn image_settled(f: &Fleet) -> bool {
             .any(starting)
 }
 
-/// Every placed fcvm tile runs its current generation, and every EC2 and Lambda tile does
-/// too or is waiting for capacity (a wait its side shows on its own).
-fn image_complete(f: &Fleet) -> bool {
-    let running = |s: &Slot| s.observed.phase == "running" && s.observed.generation >= s.generation;
+/// Every slot and tile of the wall's three halves.
+fn wall_tiles(f: &Fleet) -> impl Iterator<Item = &Slot> {
     f.slots
         .values()
         .chain(f.ec2.values())
         .chain(f.lambda.values())
-        .any(renders_on_wall)
+}
+
+/// Every placed fcvm tile runs its current generation, and every EC2 and Lambda tile does
+/// too or is waiting for capacity (a wait its side shows on its own).
+fn image_complete(f: &Fleet) -> bool {
+    let running = |s: &Slot| s.observed.phase == "running" && s.observed.generation >= s.generation;
+    wall_tiles(f).any(renders_on_wall)
         && f.slots.values().all(|s| s.position.is_none() || running(s))
         && f.ec2
             .values()
@@ -894,7 +928,7 @@ fn starts_step(f: &mut Fleet, at: u64) {
 /// for `sleep_without_new_viewer_secs` (never during a claim, a race or a warm window); wake
 /// on an active viewer while at least `min_wake_remaining_secs` of that limit remain
 /// (`crate::view::page_wakes`), and at once inside a warm window (`crate::warm`); be awake
-/// once the image is complete.
+/// once the image is complete, at once with no wall to render (`Config::no_wall`).
 fn power_step(state: &mut State, at: u64) {
     // Read from the clock and the configured windows, and false while the day's budget is
     // spent, so the warm rule stands down for the budget.
@@ -911,6 +945,7 @@ fn power_step(state: &mut State, at: u64) {
     }
     let idle_ms = state.config.idle_scale_down_secs * 1000;
     let interval = state.config.race_interval_secs;
+    let no_wall = state.config.no_wall;
     let no_arrival = crate::view::no_arrival_deadline(&state.fleet.power, &state.config)
         .is_some_and(|t| at >= t);
     let page_wakes = crate::view::page_wakes(&state.fleet.power, &state.config, at);
@@ -970,13 +1005,7 @@ fn power_step(state: &mut State, at: u64) {
     }
     if f.power.state == "waking" && image_complete(f) {
         let started = f.power.woke_at.unwrap_or(at);
-        let gpus = f
-            .slots
-            .values()
-            .chain(f.ec2.values())
-            .chain(f.lambda.values())
-            .filter(|s| renders_on_wall(s))
-            .count();
+        let gpus = wall_tiles(f).filter(|s| renders_on_wall(s)).count();
         f.power.wakes.push_back(Wake {
             started_at: started,
             awake_at: at,
@@ -988,6 +1017,9 @@ fn power_step(state: &mut State, at: u64) {
         }
         f.power.state = "awake".into();
         f.next_race_at = interval.map(|s| at + s * 1000);
+    } else if f.power.state == "waking" && no_wall && !wall_tiles(f).any(renders_on_wall) {
+        // No image to wait for, to record as a wake's or to race.
+        f.power.state = "awake".into();
     }
 }
 
