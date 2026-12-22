@@ -11,6 +11,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import textwrap
 import time
 import io
 import unittest
@@ -1038,6 +1039,38 @@ class GateTests(unittest.TestCase):
                     self.assertIn("no pinned ffmpeg" if arch == "riscv64" else "does not have sha256", result.stderr)
                     self.assertFalse((out / "ffmpeg").exists())
                     self.assertEqual(result.stdout, "")
+
+    @staticmethod
+    def script(body, name):
+        """The shell of a job's step."""
+        step = body.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+        return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+    def test_a_viewer_that_failed_before_its_probes_is_not_reported_as_a_failing_tile(self):
+        # Run 50508982648 (#2606): the IPv6 viewer's setup failed, the issue said "IPv6 viewer:
+        # failure" and named the job summary for the tiles, and the step that writes it died in jq.
+        viewer = OneTurnTests.jobs("fleet-viewer-smoke.yml")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            gh = tmp / "gh"
+            gh.write_text('#!/bin/sh\nif [ "$2" = list ]; then echo 7; elif [ "$2" = comment ]; then printf %s "$5" > "$BODY"; fi\n')
+            gh.chmod(0o755)
+            for summary, said in (("", True), ('{"family":"v6"}', False)):
+                env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", BODY=str(tmp / "body"), RUN_URL="u", SHA="s", EVENT="push",
+                           WORKFLOW="w", IPV4="success", IPV6="failure", IPV4_SUMMARY="{}", IPV6_SUMMARY=summary)
+                subprocess.run(["bash", "-c", self.script(viewer["report"], "Open or update the fleet-viewer-smoke issue")],
+                               env=env, check=True, capture_output=True)
+                lines = (tmp / "body").read_text().splitlines()
+                self.assertIn("- IPv4-only viewer: success", lines)
+                line = next(l for l in lines if l.startswith("- IPv6 viewer: failure"))
+                self.assertEqual("it failed before its probes were done" in line, said, line)
+            for job in ("ipv4", "ipv6"):
+                out = tmp / f"{job}.md"
+                env = dict(os.environ, RUNNER_TEMP=str(tmp), GITHUB_STEP_SUMMARY=str(out))
+                result = subprocess.run(["bash", "-e", "-c", self.script(viewer[job], "Failing tiles to the job summary")],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("no tile was checked", out.read_text())
 
     def test_a_dispatched_run_hands_its_first_sighting_only_to_the_same_generation(self):
         # Codex on #1949: a run dispatched for generation N that finds N+1 live must not give N+1

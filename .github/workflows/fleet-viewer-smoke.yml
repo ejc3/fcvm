@@ -135,6 +135,7 @@ jobs:
       - name: Failing tiles to the job summary
         if: ${{ failure() }}
         run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || { echo "### v4 viewer: it failed before the smoke started, no tile was checked" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           { echo "### v4 viewer: failing checks"; echo; echo '| mode | tile | step | error | fleet cause |'; echo '|---|---|---|---|---|'
             jq -r 'select(.ok == false or .status == "failed") | "| \(.mode // "-") | \(.tile // "-") | \(.step) | \(.error // .errorType) | \(.cause // "-") |"' "$RUNNER_TEMP/smoke.jsonl"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -184,6 +185,7 @@ jobs:
       - name: Failing tiles to the job summary
         if: ${{ failure() }}
         run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || { echo "### v6 viewer: it failed before the smoke started, no tile was checked" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           { echo "### v6 viewer: failing checks"; echo; echo '| mode | tile | step | error | fleet cause |'; echo '|---|---|---|---|---|'
             jq -r 'select(.ok == false or .status == "failed") | "| \(.mode // "-") | \(.tile // "-") | \(.step) | \(.error // .errorType) | \(.cause // "-") |"' "$RUNNER_TEMP/smoke.jsonl"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -208,8 +210,15 @@ jobs:
           WORKFLOW: ${{ github.workflow }}
           IPV4: ${{ needs.ipv4.result }}
           IPV6: ${{ needs.ipv6.result }}
+          IPV4_SUMMARY: ${{ needs.ipv4.outputs.summary }}
+          IPV6_SUMMARY: ${{ needs.ipv6.outputs.summary }}
         run: |
           set -euo pipefail
+          # A viewer that failed without its summary line did not finish its probes: its setup, the
+          # runner, Access or the coordinator failed, and it says nothing against a tile (#2606).
+          unchecked=" (no probe summary: it failed before its probes were done, see the job's failed step)"
+          [ "$IPV4" != failure ] || [ -n "$IPV4_SUMMARY" ] || IPV4="$IPV4$unchecked"
+          [ "$IPV6" != failure ] || [ -n "$IPV6_SUMMARY" ] || IPV6="$IPV6$unchecked"
           body=$(printf 'The viewer-path smoke failed on %s (%s, workflow "%s").\n\n- IPv4-only viewer: %s\n- IPv6 viewer: %s\n\nRun: %s\n\nEach failing tile is in the job summary: its mode, id, family, step and fixed error text. A mode counts as working only when both viewers pass (docs/fleet/ARCHITECTURE.md).\n' \
             "$SHA" "$EVENT" "$WORKFLOW" "$IPV4" "$IPV6" "$RUN_URL")
           gh label create fleet-viewer-smoke --force --color B60205 --description "The fleet viewer-path smoke is failing"
