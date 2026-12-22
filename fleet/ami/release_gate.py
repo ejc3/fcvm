@@ -15,7 +15,7 @@ replaces them by digests (attribution_digest), the form the smoke records them i
     release_gate.py status --spaced              (not ready while QUIET_SECONDS holds a check back)
     release_gate.py status --settle-seconds N --wake NUMBER --for-generation N
                                                (in the check: whether it may wake a sleeping fleet)
-    release_gate.py keep-awake                 (in the check: until its IPv6 viewer has a runner)
+    release_gate.py keep-awake                 (in the check: until its IPv6 viewer's smoke starts)
     release_gate.py summary SMOKE.jsonl        (in each smoke family's job)
     release_gate.py decide --before STATUS --v4 SUMMARY --v6 SUMMARY
     release_gate.py again --generation N --since UNIX_TIME [--asleep true]
@@ -97,13 +97,18 @@ QUIET_SECONDS = 20 * 60
 # A verdict is bound to the placement read before the probes, and the IPv6 viewer probes only once
 # a self-hosted runner has started for it: 10.9 to 18.2 minutes when none is idle
 # (fleet-viewer-smoke.yml). The fleet sleeps 10 minutes after its last viewer, so it fell asleep in
-# between and the smoke woke other machines (run 50589140656, #2827). Until that viewer's job
-# runs, keep-awake joins staging as a viewer every KEEP_AWAKE_JOIN seconds, for
-# KEEP_AWAKE_SECONDS at most: a runner that never starts must not keep staging up.
+# between and the smoke woke other machines (run 50589140656, #2827). Until that viewer's smoke step
+# starts (its checkout and ffmpeg come after the runner), keep-awake joins staging as a viewer every
+# KEEP_AWAKE_JOIN seconds, for KEEP_AWAKE_SECONDS at most: a runner that never starts must not keep
+# staging up. A look reads the run's jobs from GitHub, out of the job token's hourly requests.
 KEEP_AWAKE_JOIN = 240
-KEEP_AWAKE_LOOK = 20
+KEEP_AWAKE_LOOK = 60
 KEEP_AWAKE_SECONDS = 30 * 60
+# The coordinator's --idle-scale-down default: a fleet without a viewer for this long may sleep, and
+# a join would wake it outside may_wake's bounds.
+FLEET_IDLE = 600
 IPV6_VIEWER = "/ IPv6 viewer"
+IPV6_SMOKE_STEP = "Every mode over IPv6, take-over"
 SMOKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../coord/stage-smoke.py")
 
 # Longer than the gate function's own 900 s timeout, so the CLI waits for a long rollback
@@ -501,33 +506,49 @@ def again(generation, since, run=subprocess.run, asleep=False):
 
 
 def ipv6_viewer_started(run):
-    """Whether this run's IPv6 viewer has its runner. A look that fails has not seen it start."""
+    """Whether this run's IPv6 viewer has started its smoke, or ended without one. A look that fails
+    has not seen it start."""
     try:
         jobs = gh_json(run, "view", os.environ["GITHUB_RUN_ID"], "--json", "jobs")["jobs"]
     except HistoryUnread:
         return False
-    return any(job["name"].endswith(IPV6_VIEWER) and job["status"] in ("in_progress", "completed") for job in jobs)
+    return any(job["name"].endswith(IPV6_VIEWER)
+               and (job["status"] == "completed"
+                    or any(step["name"] == IPV6_SMOKE_STEP and step["status"] in ("in_progress", "completed")
+                           for step in job.get("steps") or []))
+               for job in jobs)
 
 
 def keep_awake(run=subprocess.run):
     """Keep the fleet from falling asleep between the placement read and the IPv6 viewer. It fails
     nothing: a fleet that slept all the same costs the check its verdict (decide)."""
     begun = time.time()
-    join_at, joins = begun, 0
+    # The fleet was up at the placement read; `seen` is when it last surely had a viewer after that.
+    join_at, seen, joins = begun, begun, 0
     while time.time() - begun < KEEP_AWAKE_SECONDS:
         if ipv6_viewer_started(run):
             print(f"release_gate: the IPv6 viewer runs; joined staging {joins} times while it waited")
             return 0
-        if time.time() >= join_at:
+        now = time.time()
+        left = seen + FLEET_IDLE - now
+        if left <= 0:
+            print(f"::warning::release_gate: no join of staging succeeded for {FLEET_IDLE // 60} minutes; it may be "
+                  "asleep, and this job does not wake it")
+            return 0
+        if now >= join_at:
             # The reader of the registered agents joins as a viewer, which restarts the fleet's idle time.
-            result = run([sys.executable, "-B", SMOKE, "--agents"], capture_output=True, text=True)
-            if result.returncode == 0:
-                join_at, joins = time.time() + KEEP_AWAKE_JOIN, joins + 1
+            try:
+                joined = run([sys.executable, "-B", SMOKE, "--agents"], capture_output=True, text=True,
+                             timeout=left).returncode == 0
+            except subprocess.TimeoutExpired:
+                joined = False
+            if joined:
+                join_at, seen, joins = time.time() + KEEP_AWAKE_JOIN, now, joins + 1
             else:
                 print("release_gate: joining staging failed; trying again", flush=True)
         time.sleep(KEEP_AWAKE_LOOK)
-    print(f"::warning::release_gate: the IPv6 viewer had no runner after {KEEP_AWAKE_SECONDS // 60} minutes; "
-          "staging is no longer kept awake for it")
+    print(f"::warning::release_gate: the IPv6 viewer had not started its smoke after {KEEP_AWAKE_SECONDS // 60} "
+          "minutes; staging is no longer kept awake for it")
     return 0
 
 

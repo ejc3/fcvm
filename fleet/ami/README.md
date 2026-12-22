@@ -112,8 +112,9 @@ the staging viewer smoke on IPv4 and IPv6 for the wall, phones, windows, minecra
 modes (`MODES`, `release_gate.py`). The check (`fleet-release-check.yml`) is one turn in the
 queue every staging deploy and smoke waits in (the concurrency group `fleet-viewer-smoke`): the
 placement, both viewers and the decision run with no deploy and no other smoke between them. While
-the IPv6 viewer waits for its self-hosted runner, the check joins staging as a viewer every 4
-minutes, for 30 minutes at most, so the fleet does not fall asleep under the placement it read. A
+the IPv6 viewer waits for its self-hosted runner and sets up, the check joins staging as a viewer
+every 4 minutes, for 30 minutes at most, so the fleet does not fall asleep under the placement it
+read. It stops once no join succeeded for 10 minutes, since it must not wake a sleeping fleet. A
 placement that changes all the same decides nothing. Both families passing verifies the
 release; a probe that a changed image answered with invalid application data, with no
 inconclusive probe in either family, rolls it back to the previous release. Transport,

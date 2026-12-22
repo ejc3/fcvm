@@ -5,6 +5,7 @@ take, which are seconds apart. Callers use it only for actions that are safe to 
 are public, so a failure names the exit status and AWS's error code and nothing else: the CLI's
 message, and the command itself, can name resources.
 """
+import itertools
 import json
 import os
 import re
@@ -13,20 +14,24 @@ import sys
 import tempfile
 import time
 
-# Seconds between attempts: five attempts, 110 s of waiting.
+# Seconds between attempts: five attempts, 110 s of waiting. A caller with several calls to make can
+# pass one list of its own to all of them, which each wait shortens.
 WAITS = (5, 15, 30, 60)
-ERROR_CODE = re.compile(r"An error occurred \(([A-Za-z]+)\)")
+ERROR_CODE = re.compile(r"An error occurred \(([A-Za-z0-9]+)\)")
+# The gate's largest answer, a status that names 64 instances (ejc3/aws publish.py fleet_placement
+# refuses more), is under 2 KB; a rollback answers with counts.
 RESPONSE_LIMIT = 65536
 
 
-def lambda_call(who, name, function, payload, options=(), run=subprocess.run, **kwargs):
+def lambda_call(who, name, function, payload, options=(), run=subprocess.run, waits=None, **kwargs):
     """The function's answer. `who` and `name` are what a failure prints for the caller and the
     function; a caller whose function name is not public passes a description."""
+    waits = list(WAITS) if waits is None else waits
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "response.json")
         command = ["aws", "lambda", "invoke", "--function-name", function, "--cli-binary-format", "raw-in-base64-out",
                    *options, "--payload", json.dumps(payload, separators=(",", ":")), out]
-        for attempt, wait in enumerate((*WAITS, None), 1):
+        for attempt in itertools.count(1):
             try:
                 result = run(command, capture_output=True, text=True, **kwargs)
             except subprocess.TimeoutExpired as error:
@@ -36,8 +41,9 @@ def lambda_call(who, name, function, payload, options=(), run=subprocess.run, **
                 break
             code = ERROR_CODE.search(result.stderr or "")
             why = f"invoking {name} failed (exit {result.returncode}, {code.group(1) if code else 'no error code'})"
-            if wait is None:
-                raise SystemExit(f"{who}: {why} after {attempt} attempts")
+            if not waits:
+                raise SystemExit(f"{who}: {why}; attempt {attempt}, no retries left")
+            wait = waits.pop(0)
             print(f"{who}: {why}; attempt {attempt}, trying again in {wait} s", file=sys.stderr, flush=True)
             time.sleep(wait)
         meta = json.loads(result.stdout or "{}")

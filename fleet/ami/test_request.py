@@ -163,10 +163,22 @@ class RequestTests(unittest.TestCase):
     def test_a_call_that_keeps_failing_stops_and_names_only_the_error_code(self):
         answer, printed, waits, calls = self.failing(99, "AccessDeniedException")
         self.assertEqual(answer, "image request: invoking the image factory failed "
-                                 "(exit 254, AccessDeniedException) after 5 attempts")
+                                 "(exit 254, AccessDeniedException); attempt 5, no retries left")
         self.assertEqual((waits, calls), ([5, 15, 30, 60], 5))
         self.assertNotIn("arn:", printed + answer)
         self.assertNotIn("denied for", printed + answer)
+
+    def test_an_error_code_with_digits_is_named(self):
+        self.assertIn("(exit 254, EC2ThrottledException)", self.failing(1, "EC2ThrottledException")[1])
+
+    def test_the_state_has_one_retry_budget_for_all_its_calls(self):
+        # Fifteen calls that each waited 110 s would pass the job's 10 minutes, and a cancelled job
+        # does not say why.
+        superseded = [(letter, 1, {"status": "superseded"}) for letter in "abcdef"]
+        with mock.patch("time.sleep") as sleep, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "TooManyRequestsException.*no retries left"):
+                self.state(superseded, throttle_each=1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 15, 30, 60])
 
     def test_a_call_without_an_answer_does_not_print_its_command(self):
         def aws(arguments, **kwargs):
@@ -293,9 +305,10 @@ class RequestTests(unittest.TestCase):
                "trail": ["make starts-image (line 742): exit 2", "phase build failed: exit 2 at line 331"],
                "diagnostic_codes": ["disk_full"], "unavailable": []}
 
-    def state(self, requests, issues=()):
-        """`requests`: newest first, (commit letter, hours ago, status answer) or None for a run that skipped."""
-        runs, logs, answers, calls = [], {}, {}, []
+    def state(self, requests, issues=(), throttle_each=0):
+        """`requests`: newest first, (commit letter, hours ago, status answer) or None for a run that skipped.
+        `throttle_each`: how many times each request's status call is throttled before its answer."""
+        runs, logs, answers, calls, asks = [], {}, {}, [], {}
         for number, item in enumerate(requests, 100):
             hours = item[1] if item else 1
             runs.append({"id": number, "created_at": (self.NOW - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")})
@@ -313,6 +326,9 @@ class RequestTests(unittest.TestCase):
                 asked = json.loads(arguments[arguments.index("--payload") + 1])
                 self.assertEqual(set(asked), {"action", "request_id"})
                 self.assertEqual(asked["action"], "status")
+                asks[asked["request_id"]] = asks.get(asked["request_id"], 0) + 1
+                if asks[asked["request_id"]] <= throttle_each:
+                    return SimpleNamespace(returncode=254, stdout="", stderr="An error occurred (TooManyRequestsException) when")
                 Path(arguments[-1]).write_text(json.dumps(answers[asked["request_id"]]))
                 return SimpleNamespace(returncode=0, stdout=json.dumps({"StatusCode": 200}))
             self.assertEqual(arguments[0], "gh")

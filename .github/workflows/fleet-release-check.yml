@@ -4,8 +4,8 @@ name: Fleet image release check
 # smoke over IPv6 and then IPv4, and the decision (fleet/ami/release_gate.py). Only the release
 # gate (fleet-release-gate.yml) calls it, and its calling job holds the concurrency group
 # fleet-viewer-smoke for the whole call: no coordinator deploy and no other smoke runs until the
-# decision is made. The fleet is kept awake while the IPv6 runner starts. A placement that changes all
-# the same (a Spot interruption) still decides nothing.
+# decision is made. The fleet is kept awake until the IPv6 viewer has its runner and its setup is
+# done. A placement that changes all the same (a Spot interruption) still decides nothing.
 
 on:
   workflow_call:
@@ -68,11 +68,11 @@ jobs:
           GENERATION: ${{ inputs.generation }}
         run: python3 -B fleet/ami/release_gate.py status --settle-seconds 360 --wake "$WAKE" --for-generation "$GENERATION"
 
-  # The placement is read before the IPv6 viewer has a runner, which can take longer to start than
+  # The placement is read before the IPv6 viewer has a runner and its ffmpeg, which can take longer than
   # the fleet stays up without a viewer (release_gate.py KEEP_AWAKE_JOIN). Only on a placement a
   # verdict can be bound to: it wakes no fleet that was asleep then.
   awake:
-    name: Keep staging awake until the IPv6 viewer runs
+    name: Keep staging awake until the IPv6 viewer's smoke starts
     needs: placement
     if: needs.placement.outputs.ready == 'true'
     runs-on: ubuntu-24.04

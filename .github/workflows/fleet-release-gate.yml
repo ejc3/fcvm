@@ -191,7 +191,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The environment whose role may ask the factory (fleet-ami-pipeline.yml requests with it).
     environment: fleet-ami-publish
-    # over the 110 s one call may wait to be made again (fleet/ami/lambda_call.py), several calls a run
+    # over the 110 s all its calls together may wait to be made again (fleet/ami/request.py state)
     timeout-minutes: 10
     permissions:
       contents: read

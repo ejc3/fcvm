@@ -14,7 +14,7 @@ import re
 import subprocess
 import urllib.request
 
-from lambda_call import lambda_call
+from lambda_call import WAITS, lambda_call
 
 CRITICAL_LABELS = {"critical", "security:critical", "priority:critical", "priority:p0", "p0"}
 STATUSES = {"queued", "building", "preempting", "awaiting-publish", "promoted",
@@ -135,7 +135,7 @@ def request_digest(content, priority, run_id, now):
     return hashlib.sha256(("fcvm-fleet-ami-request-v1\0" + content + "\0" + refresh).encode()).hexdigest()
 
 
-def call(function, payload, run=subprocess.run):
+def call(function, payload, run=subprocess.run, waits=None):
     need(re.fullmatch(r"arn:aws:lambda:us-west-1:[0-9]{12}:function:[A-Za-z0-9_-]+:request", function),
          "Expected the fixed request alias")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("AWS_ENDPOINT_URL")}
@@ -143,7 +143,7 @@ def call(function, payload, run=subprocess.run):
     # replay an EC2 launch. lambda_call.py's waits outlast the CLI's own three attempts.
     environment.update(AWS_RETRY_MODE="standard", AWS_MAX_ATTEMPTS="3", AWS_PAGER="")
     return lambda_call("image request", "the image factory", function, payload,
-                       ("--region", "us-west-1", "--output", "json", "--no-cli-pager"), run, timeout=120, env=environment)
+                       ("--region", "us-west-1", "--output", "json", "--no-cli-pager"), run, waits, timeout=120, env=environment)
 
 
 def invoke(function, payload, run=subprocess.run):
@@ -284,8 +284,10 @@ def state(function, token, now, fetch=github_json, run=subprocess.run):
         return run(["gh", "run", "view", str(run_id), "--log"], check=True, capture_output=True, text=True, timeout=120).stdout
 
     lines = []
+    # One retry budget for every call: the job has 10 minutes, and one that is cancelled gives no reason.
+    waits = list(WAITS)
     for entry in requests(runs, log):
-        answer = call(function, {"action": "status", "request_id": entry["request_id"]}, run)
+        answer = call(function, {"action": "status", "request_id": entry["request_id"]}, run, waits)
         need(isinstance(answer, dict), "Invalid image request status")
         status = answer.get("status")
         if lines and status == "superseded":
