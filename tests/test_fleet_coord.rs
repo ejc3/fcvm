@@ -6644,6 +6644,52 @@ async fn a_poster_plan_names_only_placed_aggregators() {
     );
 }
 
+/// With published names, a host's aggregator is no poster source until its name is there: the
+/// URL its agent reports is on that host's loopback.
+#[tokio::test]
+async fn a_poster_plan_names_no_agents_own_url_once_names_are_published() {
+    let config = Config {
+        names_published: true,
+        ..Config::default()
+    };
+    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
+    let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
+    a.assign().await;
+    a.report("slot-1", "running", 1);
+    a.to_coord
+        .send(AgentMsg::Aggregate {
+            frame_url: "ws://127.0.0.1:20200/frames".into(),
+            ipv6: None,
+            ipv4: None,
+            v4_port: None,
+        })
+        .unwrap();
+    // Applied once a scrub sent after it on the same connection is counted.
+    a.to_coord
+        .send(AgentMsg::Scrub {
+            slot: "slot-1".into(),
+            sbdf: "0000:01:00.0".into(),
+            ok: true,
+            error: None,
+        })
+        .unwrap();
+    let mut snaps = handle.snapshot.clone();
+    let plan = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let v: Value = serde_json::from_str(&snaps.borrow_and_update().text).unwrap();
+            if v["state"]["counters"]["scrubs"] == 1 {
+                if let Some(plan) = handle.poster_plan().await {
+                    return plan;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), snaps.changed()).await;
+        }
+    })
+    .await
+    .expect("a plan with gpu-a's messages applied");
+    assert_eq!(plan.sources, Vec::<String>::new());
+}
+
 /// An agent that dials in over `/agent` speaks the same messages, one per text frame: its
 /// hello brings the scene and the assignment, and closing the socket takes the host out.
 #[tokio::test]
