@@ -80,7 +80,7 @@ int scene_access(bool fleet, const std::string& token, const std::string& author
   return constant_time_equal(authorization.substr(scheme.size()), token) ? 0 : 401;
 }
 
-int frames_access(bool fleet, bool has_scene) { return fleet && !has_scene ? 503 : 0; }
+int frames_access(bool fleet, bool has_keys) { return fleet && !has_keys ? 503 : 0; }
 
 bool admit_message(const std::string& text, std::string* token) {
   try {
@@ -93,8 +93,7 @@ bool admit_message(const std::string& text, std::string* token) {
   }
 }
 
-int fleet_max_quality(bool admission, const std::string& viewer) {
-  if (!admission) return 2;
+int fleet_max_quality(const std::string& viewer) {
   static const std::string kAggregator = "aggregator-";
   return viewer.size() > kAggregator.size() && viewer.compare(0, kAggregator.size(), kAggregator) == 0 ? 2 : 1;
 }

@@ -2834,7 +2834,7 @@ stops nothing, and podman does not pass SIGKILL on to the container, so before i
 agent removes every container labelled `fcvm.fleet.windows-bridge=1` (`podman ps -a -q --filter
 label=...`, then `podman rm -f`). The agent gives each bridge the shared scene's clock and
 admission keys (`POST /scene` with `epoch_unix_ms` and `admit_keys`, the scene token) and each
-new one as it comes; a bridge with a certificate serves no frames without a scene. A sandbox
+new one as it comes; a bridge with a certificate serves no frames without a key. A sandbox
 reports `running` only once its bridge holds the current scene, or, without `--tls-dir`, when
 the agent has no scene yet; a bridge that reached the desktop but never took the scene fails
 its launch saying so. The removal of labelled containers assumes one agent per host, which
@@ -3119,9 +3119,9 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   fleet renderer streams a tile at most 1080 tall ("Stream limits"): a tile taller than
   that at `--image-height` is refused.
 - `admit_keys` in a layout (the coordinator's admission keys, hex): the public
-  listener's `/frames` then needs a first message `{"admit": "<direct token>"}` made with
-  one of them within 5 s (the socket is closed with 1008 otherwise; before its first layout
-  it answers `503`; it takes no message over 4 KiB), and the aggregator's own tile
+  listener's `/frames` needs a first message `{"admit": "<direct token>"}` made with
+  one of them within 5 s (the socket is closed with 1008 otherwise; before a layout with a
+  key it answers `503`; it takes no message over 4 KiB), and the aggregator's own tile
   subscriptions send a token it makes with the first. The coordinator's poster sends one
   the same way. The agent passes its scene's keys; the coordinator its own. Each tile
   reader names a viewer of its own, `aggregator-<id>`, in every token it makes (a renderer
@@ -3131,8 +3131,7 @@ processes; the host needs the `ffmpeg` CLI with libx264.
   the older one with 1008 and takes its place once it has ended, so the count never passes
   the cap. The close waits at most 0.5 s (`REPLACED_CLOSE_WAIT`) to be sent; an older stream
   whose client stopped reading is dropped without it. A new viewer past 512 is closed with
-  1013. Without
-  `admit_keys` streams are counted, never replaced.
+  1013.
 - `POST /layout`: `{"epoch_unix_ms","image_aspect","region":{x,y,w,h},
   "tiles":[{"id","rect","url"}],"generation","from_frame"}` (`generation` and `from_frame`
   default to 0: the layout generation of the tiles' rects and its frame; the agent sends
@@ -3199,8 +3198,8 @@ certificate JSON, whose `scene_token` field is the token: a VM on a host agent) 
 - `POST /scene` and `POST /budget` need `Authorization: Bearer <scene token>`: `401`
   without it, `503` while no token can be read. The file is read again whenever it changes
   (a new inode, size or modification time), and a removed file authorizes nothing.
-- `GET /frames` is `503` until the first scene: that scene says whether streams need a
-  direct token (`admit_keys`), and a stream opened before it would keep its frames after.
+- `GET /frames` needs a direct token, and is `503` while no scene has brought a key to check
+  one with (`admit_keys`).
   What a stream may ask for, and how many streams run at once, is under "Stream limits".
 - `GET /still` and `GET /raw` need the scene token as `POST /scene` does (`401` without it,
   `503` while none can be read): no viewer uses them, and each makes the renderer draw or
@@ -3224,12 +3223,11 @@ them (`fleet/renderer/src/access.h`):
 - `h` is at most 1080 (`FLEET_MAX_STREAM_H`), the largest height the page asks for
   (`STREAM_HEIGHTS` in `fleet/web/core/layout.ts`, already scaled by the device pixel ratio);
   `400` above it, before the upgrade. A height message above it is ignored.
-- `q=hi` is for an aggregator: once a scene brought `admit_keys`, a stream asking for it
+- `q=hi` is for an aggregator: a stream asking for it
   must be admitted with a token naming a viewer `aggregator-<id>` (the aggregator's own
   tokens, `subscriber_name` in `src/fleet/aggregate/mod.rs`), and is closed with 1008 ("q=hi
   is for aggregators") otherwise; a `{"q": "hi"}` message from such a stream is ignored. The
-  page asks for `std` and `lo` only. Without `admit_keys` no token names anyone and any
-  quality is served.
+  page asks for `std` and `lo` only.
 - One stream per viewer: a stream admitted with a token naming a viewer that already
   streams from this renderer ends the older stream (its connection is shut down), so a
   reloaded page streams at once and one token, or the page's refreshed token for the same
@@ -3238,11 +3236,10 @@ them (`fleet/renderer/src/access.h`):
   (try again later), except one that replaces its viewer's own. 512 is the coordinator's
   most seats (`MAX_SEATS`, 500, the default `--direct-capacity`) and 12 for the aggregators
   that read a tile (`STREAM_RESERVE`, `src/fleet/coord/admission.rs`); a coordinator with a
-  broadcast does not start with `--direct-capacity` above 500. Without `admit_keys` streams
-  are counted, never replaced.
+  broadcast does not start with `--direct-capacity` above 500.
 
 A renderer outside the fleet keeps the earlier limits: `h` up to 2160, any `q`, any number
-of streams. The phone streamer and the Windows bridge serve frames with the renderer's code,
+of streams, and no token while no scene has brought `admit_keys`. The phone streamer and the Windows bridge serve frames with the renderer's code,
 under the same limits.
 
 ### Connection limits
@@ -3483,13 +3480,12 @@ the field. A change of the weather a hold draws starts a new hold.
 
 `h` is 16 to 2160 (16 to 1080 on a fleet renderer). `q` is optional: `hi`, `std` (the
 default) or `lo`; see "Stream quality" and, on a fleet renderer, "Stream limits". A fleet
-renderer answers `503` before its first scene ("Access").
-Once a scene has brought `admit_keys`, the client's first message must be
+renderer answers `503` while no scene has brought `admit_keys` ("Access"). With them the client's first message must be
 `{"admit": "<direct token>"}` (the coordinator's `admission` message), made with one of
 them and not expired, within 5 s; anything else closes the socket with 1008 before a
 frame is sent. The URL never carries the token, so no proxy or access log holds one. The
 renderer keeps the newest keys and the ones before them (at most 4), so a token made just
-before a new key still opens a stream; a scene without `admit_keys` turns the check off.
+before a new key still opens a stream; a scene without `admit_keys` takes them all away.
 The token is checked when the stream opens, not while it runs. The tile's size follows from `h` and the rect; see
 "Tile geometry". The first message is text:
 
@@ -4165,8 +4161,7 @@ the clone's GPU.
 
 - `GET /frames?h=&q=` (WebSocket): the renderer's protocol. `h` is accepted and changes
   nothing: a phone sends its screen at the screen's size, and the header says it. `admit`
-  is checked as the renderer checks it: once a scene brought `admit_keys`, a stream needs a
-  token one of them made.
+  is checked as the renderer checks it.
 - `POST /scene`: the renderer's checks for `epoch_unix_ms` (required), `rect`,
   `image_aspect`, `layout_generation`, `rect_from_frame`, `previous_rect`, `admit_keys` and
   `mirror_viewer` (at most 128 characters) and `mirror_keys` (as `admit_keys`, but for the

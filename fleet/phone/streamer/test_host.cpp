@@ -208,16 +208,16 @@ int main() {
     CHECK(j.at("type").str == "clock" && j.at("unix_ms").num == 1761100012345.0, "%s", app_clock_line(1761100012345.0).c_str());
   }
   {  // direct-stream admission, as the renderer: the coordinator's test vector (key 07 x 32,
-     // viewer v-3, expiry 1000), and every client while no scene brought keys
+     // viewer v-3, expiry 1000), and nobody while no scene brought keys
     const std::string tok = "v1.1000.v-3.77RQqtaEAwJ9OBEoNeX1QubmZTlMfZcYJtIdWkCSW7Q";
     AdmitKeys a;
-    CHECK(a.admits("", 999), "no keys: every client");
+    CHECK(!a.admits("", 999) && !a.admits(tok, 999), "no keys: nobody");
     PhoneScene sc = parsed("{\"epoch_unix_ms\":1000,\"admit_keys\":[\"0707070707070707070707070707070707070707070707070707070707070707\"]}");
     a.on_scene(sc);
     CHECK(a.admits(tok, 999), "the coordinator's token opens a phone stream");
     CHECK(!a.admits("", 999) && !a.admits(tok, 1001), "no token, or an expired one, opens none");
     a.on_scene(parsed("{\"epoch_unix_ms\":1000}"));
-    CHECK(a.admits("", 999), "a scene without keys opens every stream again");
+    CHECK(!a.admits("", 999) && !a.admits(tok, 999), "a scene without keys admits nobody");
     std::string err;
     PhoneScene bad;
     CHECK(!phone_scene_parse("{\"epoch_unix_ms\":1,\"admit_keys\":[\"xx\"]}", &bad, &err), "a key that is not 64 hex digits");
@@ -265,16 +265,15 @@ int main() {
     CHECK(mirror_admits(a.keys, held.mirror_viewer, tok, 999), "the holder's token opens the mirror");
     CHECK(!mirror_admits(a.keys, "v-4", tok, 999), "another viewer's token does not");
     CHECK(!mirror_admits(a.keys, "", tok, 999), "nobody holds the phone: no mirror");
-    CHECK(!mirror_admits({}, "v-3", tok, 999), "no keys: no mirror, unlike /frames");
-    // A fleet with no broadcast sends no admit_keys (every /frames stream is open) but still
-    // sends the mirror its own keys.
-    PhoneScene open_fleet = parsed("{\"epoch_unix_ms\":1000,\"mirror_keys\":[\"" + key + "\"],\"mirror_viewer\":\"v-3\"}");
+    CHECK(!mirror_admits({}, "v-3", tok, 999), "no keys: no mirror");
+    // The mirror's own keys are not the stream's.
+    PhoneScene mirror_only = parsed("{\"epoch_unix_ms\":1000,\"mirror_keys\":[\"" + key + "\"],\"mirror_viewer\":\"v-3\"}");
     AdmitKeys frames, mk;
-    frames.on_scene(open_fleet);
-    mk.on_mirror_keys(open_fleet);
-    CHECK(frames.keys.empty() && frames.admits("", 999), "mirror_keys leave /frames open");
-    CHECK(mirror_admits(mk.keys, open_fleet.mirror_viewer, tok, 999), "and admit the holder to the mirror");
-    CHECK(!Json::parse(app_scene_line(open_fleet)).has("mirror_keys"), "the app is not sent them");
+    frames.on_scene(mirror_only);
+    mk.on_mirror_keys(mirror_only);
+    CHECK(frames.keys.empty() && !frames.admits(tok, 999), "mirror_keys open no /frames");
+    CHECK(mirror_admits(mk.keys, mirror_only.mirror_viewer, tok, 999), "and admit the holder to the mirror");
+    CHECK(!Json::parse(app_scene_line(mirror_only)).has("mirror_keys"), "the app is not sent them");
     CHECK(!mirror_admits(a.keys, "v-3", tok, 1001), "an expired token");
     std::string forged = tok;
     forged[forged.size() - 2] = forged[forged.size() - 2] == 'A' ? 'B' : 'A';
@@ -359,7 +358,7 @@ int main() {
     std::string src = source_text("source.cpp");
     size_t body = src.find("void PhoneSource::mirror(");
     CHECK(body != std::string::npos, "source.cpp has PhoneSource::mirror");
-    std::string m = src.substr(body, src.find("\nbool PhoneSource::has_scene()", body) - body);
+    std::string m = src.substr(body, src.find("\nbool PhoneSource::post_budget(", body) - body);
     // the close frame is the writer's last message, and a writer still blocked after a bounded
     // wait is freed by shutting the socket, all before the writer is joined
     size_t queued = m.find("close_msg = close_frame(code, reason);");

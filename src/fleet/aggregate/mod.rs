@@ -27,7 +27,7 @@ mod tile;
 pub mod tls;
 
 use crate::cli::{FleetAggregateArgs, FleetAggregateCodec};
-use crate::fleet::coord::admission::direct_token_viewer;
+use crate::fleet::coord::admission::{direct_token_valid, direct_token_viewer, AdmitKey};
 use crate::fleet::now_ms;
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket};
@@ -179,7 +179,7 @@ struct Streams {
 struct StreamPlace {
     app: Arc<Shared>,
     id: u64,
-    viewer: Option<String>,
+    viewer: String,
     stop: CancellationToken,
     gone: CancellationToken,
 }
@@ -188,10 +188,8 @@ impl Drop for StreamPlace {
     fn drop(&mut self) {
         let mut s = self.app.streams.lock().unwrap();
         s.open.remove(&self.id);
-        if let Some(v) = &self.viewer {
-            if s.by_viewer.get(v) == Some(&self.id) {
-                s.by_viewer.remove(v);
-            }
+        if s.by_viewer.get(&self.viewer) == Some(&self.id) {
+            s.by_viewer.remove(&self.viewer);
         }
         self.gone.cancel();
     }
@@ -234,15 +232,12 @@ impl Shared {
         self.streams.lock().unwrap().open.len()
     }
 
-    /// A place for a stream of `viewer` (`None`: admission is off and no token names one). A
-    /// stream already open for the same viewer is told to stop, and the new one waits for its
-    /// place (`Replacing`), so the count never passes `cap`; otherwise `Full` at `cap`.
-    fn open_stream(self: &Arc<Self>, viewer: Option<&str>) -> Opened {
+    /// A place for a stream of `viewer`. A stream already open for the same viewer is told to
+    /// stop, and the new one waits for its place (`Replacing`), so the count never passes `cap`;
+    /// otherwise `Full` at `cap`.
+    fn open_stream(self: &Arc<Self>, viewer: &str) -> Opened {
         let mut s = self.streams.lock().unwrap();
-        if let Some((stop, gone)) = viewer
-            .and_then(|v| s.by_viewer.get(v))
-            .and_then(|old| s.open.get(old))
-        {
+        if let Some((stop, gone)) = s.by_viewer.get(viewer).and_then(|old| s.open.get(old)) {
             stop.cancel();
             return Opened::Replacing(gone.clone());
         }
@@ -253,13 +248,11 @@ impl Shared {
         let id = s.next;
         let (stop, gone) = (CancellationToken::new(), CancellationToken::new());
         s.open.insert(id, (stop.clone(), gone.clone()));
-        if let Some(v) = viewer {
-            s.by_viewer.insert(v.to_string(), id);
-        }
+        s.by_viewer.insert(viewer.to_string(), id);
         Opened::Place(StreamPlace {
             app: self.clone(),
             id,
-            viewer: viewer.map(str::to_string),
+            viewer: viewer.to_string(),
             stop,
             gone,
         })
@@ -952,43 +945,50 @@ async fn frames_route(ws: WebSocketUpgrade, State(app): State<Arc<Shared>>) -> i
     ws.on_upgrade(move |socket| viewer(socket, app, CancellationToken::new()))
 }
 
-/// The public listener's `/frames`: with admission keys in the layout, only a client whose
-/// first message carries a direct token made with one of them (`{"admit": "<token>"}`, within
-/// [`ADMIT_WAIT`]) gets the stream; anything else is closed with 1008. A token in the URL
+/// The public listener's `/frames`: only a client whose first message carries a direct token
+/// made with one of the layout's admission keys (`{"admit": "<token>"}`, within [`ADMIT_WAIT`])
+/// gets the stream; anything else is closed with 1008. A token in the URL
 /// would land in proxy and access logs, so the URL carries none.
 async fn admitted_frames_route(
     ws: WebSocketUpgrade,
     State(app): State<Arc<Shared>>,
 ) -> axum::response::Response {
-    // Before its first layout it cannot tell whether streams need a token: it serves none
-    // (a socket opened now would keep its frames after a layout with keys arrives).
-    let Some(keys) = app.layout.borrow().as_ref().map(|l| l.admit_keys.clone()) else {
-        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "no layout yet").into_response();
-    };
+    // Without a layout, or a key in it, there is nobody it can admit.
+    let keys: Vec<AdmitKey> = app
+        .layout
+        .borrow()
+        .iter()
+        .flat_map(|l| &l.admit_keys)
+        .filter_map(|h| AdmitKey::from_hex(h))
+        .collect();
+    if keys.is_empty() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "no admission keys yet",
+        )
+            .into_response();
+    }
     // Nothing a viewer sends is larger than a height request, so an unadmitted client cannot
     // make it buffer more than this.
     ws.max_message_size(MAX_VIEWER_MESSAGE)
         .on_upgrade(move |mut socket| async move {
-            let mut named = None;
-            if !keys.is_empty() {
-                let first = tokio::time::timeout(ADMIT_WAIT, socket.recv()).await;
-                let token = match first {
-                    Ok(Some(Ok(Message::Text(t)))) => admit_message(&t),
-                    _ => None,
-                };
-                if !admitted(&keys, token.as_deref()) {
-                    let _ = socket.send(close(1008, "a direct token is required")).await;
-                    return;
-                }
-                named = token
-                    .as_deref()
-                    .and_then(direct_token_viewer)
-                    .map(str::to_string);
-            }
+            let first = tokio::time::timeout(ADMIT_WAIT, socket.recv()).await;
+            let token = match first {
+                Ok(Some(Ok(Message::Text(t)))) => admit_message(&t),
+                _ => None,
+            };
+            let named = token
+                .as_deref()
+                .filter(|t| direct_token_valid(&keys, t, now_ms() / 1000))
+                .and_then(direct_token_viewer);
+            let Some(named) = named else {
+                let _ = socket.send(close(1008, "a direct token is required")).await;
+                return;
+            };
             // One stream per viewer, STREAMS_PER_TILE in all (fleet/PROTOCOL.md, "Stream limits").
             // A replaced stream ends within REPLACED_CLOSE_WAIT; past twice that, give up.
             let place = loop {
-                match app.open_stream(named.as_deref()) {
+                match app.open_stream(named) {
                     Opened::Place(p) => break p,
                     Opened::Replacing(gone) => {
                         if tokio::time::timeout(2 * REPLACED_CLOSE_WAIT, gone.cancelled())
@@ -1047,25 +1047,12 @@ pub fn admit_message(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether a client with `token` may stream, under the layout's admission keys (hex).
-pub fn admitted(keys_hex: &[String], token: Option<&str>) -> bool {
-    use crate::fleet::coord::admission::{direct_token_valid, AdmitKey};
-    if keys_hex.is_empty() {
-        return true;
-    }
-    let keys: Vec<AdmitKey> = keys_hex
-        .iter()
-        .filter_map(|h| AdmitKey::from_hex(h))
-        .collect();
-    token.is_some_and(|t| direct_token_valid(&keys, t, now_ms() / 1000))
-}
-
 /// A direct token for one of this aggregator's tile subscriptions, made with the newest key.
 /// `viewer` is the subscription's own (`aggregator-<id>`, [`subscriber_name`]): a renderer serves
 /// one stream per viewer, and q=hi only to a viewer named so (fleet/PROTOCOL.md, "Stream
 /// limits").
 pub(crate) fn own_token(keys_hex: &[String], viewer: &str) -> Option<String> {
-    use crate::fleet::coord::admission::{AdmitKey, DIRECT_TOKEN_SECS};
+    use crate::fleet::coord::admission::DIRECT_TOKEN_SECS;
     let key = AdmitKey::from_hex(keys_hex.first()?)?;
     Some(key.direct_token(viewer, now_ms() / 1000 + DIRECT_TOKEN_SECS))
 }

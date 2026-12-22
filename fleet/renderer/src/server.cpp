@@ -355,10 +355,10 @@ void Server::handle(Conn& c, PendingPlace* pending, int request_ms) {
   if (path == "/frames" && method == "GET") {
     if (lower(hdr["upgrade"]) != "websocket" || hdr["sec-websocket-key"].empty())
       return respond(c, 426, "Upgrade Required", "{\"error\":\"WebSocket upgrade required\"}");
-    // A fleet renderer streams nothing before its first scene says whether streams need a
-    // direct token: a stream opened before would keep its frames after keys arrive.
-    if (frames_access(fleet(), p_.has_scene()))
-      return respond(c, 503, "Service Unavailable", "{\"error\":\"no scene yet\"}");
+    // A fleet renderer streams to nobody before a scene brings admission keys, and to nobody
+    // after one that brings none.
+    if (frames_access(fleet(), p_.requires_admit()))
+      return respond(c, 503, "Service Unavailable", "{\"error\":\"no admission keys yet\"}");
     int h = query_int(query, "h", 0);
     // A fleet server streams no taller than the page asks (FLEET_MAX_STREAM_H).
     if (h < 16 || h > (fleet() ? FLEET_MAX_STREAM_H : 2160))
@@ -379,9 +379,9 @@ void Server::websocket(Conn& c, int h, int q, const std::string& key, PendingPla
     std::string close = ws_frame(8, reason, n);
     c.write_all(close.data(), close.size());
   };
-  // With the coordinator's admission keys, only a client whose first message carries a seated
+  // On a fleet server, and with admission keys anywhere, only a client whose first message carries a seated
   // viewer's direct token gets the stream (the URL carries none, so no log holds one).
-  const bool admission = p_.requires_admit();
+  const bool admission = fleet() || p_.requires_admit();
   std::string viewer;
   if (admission) {
     c.set_read_deadline_ms(admit_wait_ms_);
@@ -396,7 +396,7 @@ void Server::websocket(Conn& c, int h, int q, const std::string& key, PendingPla
   // A fleet server's limits (fleet/PROTOCOL.md, "Stream limits"): q=hi for an aggregator only,
   // one stream per viewer (a newer one replaces it), MAX_FLEET_STREAMS in all.
   const int max_h = fleet() ? FLEET_MAX_STREAM_H : 2160;
-  const int max_q = fleet() ? fleet_max_quality(admission, viewer) : 2;
+  const int max_q = fleet() ? fleet_max_quality(viewer) : 2;
   if (q > max_q) {
     static const char kReason[] = "\x03\xf0" "q=hi is for aggregators";  // 1008
     return refuse(kReason, sizeof kReason - 1);
