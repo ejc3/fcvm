@@ -214,7 +214,8 @@ export function layoutPhones(inp: PhoneLayoutInput): PhoneLayout {
       phones: tiles.map((t) => {
         if (t.id !== inp.open) return place(t.id, null, null, null);
         const fit = fitBody(t.id, cell);
-        const label: Box = { x: fit.bezel.x, y: fit.bezel.y + fit.bezel.h + 6, w: fit.bezel.w, h: labelH - 6 };
+        // alone on the stage, its label has the stage's width, centred under the body as before
+        const label: Box = { x: cell.x, y: fit.bezel.y + fit.bezel.h + 6, w: cell.w, h: labelH - 6 };
         return place(t.id, fit.box, null, label);
       }),
     };

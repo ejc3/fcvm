@@ -1751,20 +1751,47 @@ mod store_owner_tests {
     /// root as the first in a store that another user owns, leaves only directories the
     /// owner can write: the owner's, or shared by every user as /tmp is (mode 1777). RED
     /// BEFORE THE FIX: `snapshots/`, the asset stores and `pmem/` were root's 0755.
+    ///
+    /// The makers run in a child, this test again: the paths they use are the process's, and
+    /// its environment is set there and not in this process.
     #[test]
     fn root_first_in_an_owners_store_leaves_every_shared_directory_the_owners() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o755)).unwrap();
-        let (data, assets) = (root.path().join("data"), root.path().join("assets"));
+        const CHILD: &str = "FCVM_TEST_STORE_OWNER_ROOT";
+        const RAN: &str = "every maker ran";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "paths::store_owner_tests::root_first_in_an_owners_store_leaves_every_shared_directory_the_owners",
+                    "--nocapture",
+                ])
+                .env(CHILD, root.path())
+                // Under sudo the pmem store is the invoker's, which is another rule than this.
+                .env_remove("SUDO_USER")
+                // Not /run/fcvm-<OWNER>, which would outlive the test.
+                .env("FCVM_RUNTIME_DIR", root.path().join("runtime"))
+                .output()
+                .unwrap();
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            // A name that matches no test exits 0 with nothing run.
+            assert!(
+                out.status.success() && stdout.contains(RAN),
+                "{}:\n{stdout}\n{stderr}",
+                out.status
+            );
+            return;
+        };
+        std::fs::set_permissions(&root, PermissionsExt::from_mode(0o755)).unwrap();
+        let (data, assets) = (root.join("data"), root.join("assets"));
         let owned = [&data, &assets];
         for dir in owned {
             std::fs::create_dir(dir).unwrap();
             chown(dir, Some(OWNER), Some(OWNER)).unwrap();
         }
-        // Under sudo the pmem store is the invoker's, which is another rule than this one.
-        std::env::remove_var("SUDO_USER");
-        // Not /run/fcvm-<OWNER>, which would outlive the test.
-        std::env::set_var("FCVM_RUNTIME_DIR", root.path().join("runtime"));
         init_with_paths(&data, &assets);
         assert_eq!(data_dir(), data, "this test needs a process of its own");
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1864,7 +1891,7 @@ mod store_owner_tests {
                 if !owners && (entry == *made || meta.mode() & 0o7777 != 0o1777) {
                     unusable.push(format!(
                         "{what}: {} is {}'s, mode {:o}",
-                        entry.strip_prefix(root.path()).unwrap().display(),
+                        entry.strip_prefix(&root).unwrap().display(),
                         meta.uid(),
                         meta.mode() & 0o7777
                     ));
@@ -1876,6 +1903,7 @@ mod store_owner_tests {
             "the owner cannot write in:\n{}",
             unusable.join("\n")
         );
+        println!("{RAN}");
     }
 
     /// The owner of a store can own a directory above it too, and put a link to a directory of

@@ -928,27 +928,64 @@ async fn stop(pool: &Pool, tasks: Vec<tokio::task::JoinHandle<()>>, budget: Dura
     pool.counters.borrow_mut().destroys += destroyed as u64;
 }
 
-/// Run a pool of `slots` namespaces for this user and data directory until SIGTERM or
-/// SIGINT, then destroy them within `stop_budget` ([`drain`]). A second signal ends the
-/// process at once, and the kernel then kills every holder and pasta with it.
-pub async fn serve(slots: usize, stack: RootlessStack, stop_budget: Duration) -> Result<()> {
-    anyhow::ensure!(slots > 0, "a pool needs at least one namespace");
-    let dir = proto::dir()?;
-    check_socket_budget(&dir, slots)?;
-    let lock_path = proto::lock_path(&dir);
-    let lock_file = std::fs::OpenOptions::new()
+/// Where a pool logs that it waits for another's lock, apart from its other lines.
+const WAIT_TARGET: &str = "fcvm::netpool::wait";
+
+/// The log filter of a pool whose output goes into its parent's log: why it waits or exits, and
+/// no line per slot, which on a host where builds fail is one a second for each.
+pub const SUPERVISED_LOG: &str = "error,fcvm::netpool::wait=warn";
+
+/// Why a pool that was refused its lock with `errno` ends, or `None` when it waits: only another
+/// pool's lock is worth waiting for.
+fn lock_refusal(path: &Path, errno: nix::errno::Errno, wait: bool) -> Option<anyhow::Error> {
+    if errno != nix::errno::Errno::EWOULDBLOCK {
+        return Some(anyhow::anyhow!("locking {}: {errno}", path.display()));
+    }
+    (!wait).then(|| {
+        anyhow::anyhow!(
+            "another pool serves this data directory for this user ({}: {errno})",
+            path.display()
+        )
+    })
+}
+
+/// Take the lock a pool holds for its life. When another pool holds it, fail, or with `wait`
+/// block until that pool has exited; no signal handler is installed yet, so SIGTERM ends a pool
+/// that waits.
+fn take_lock(path: &Path, wait: bool) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("opening {}", lock_path.display()))?;
-    let _lock = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
-        .map_err(|(_, errno)| {
-            anyhow::anyhow!(
-                "another pool serves this data directory for this user ({}: {errno})",
-                lock_path.display()
-            )
-        })?;
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let (file, errno) = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => return Ok(lock),
+        Err(held) => held,
+    };
+    if let Some(refusal) = lock_refusal(path, errno, wait) {
+        return Err(refusal);
+    }
+    warn!(target: WAIT_TARGET, lock = %path.display(), "waiting for the pool that serves this data directory to stop");
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, errno)| anyhow::anyhow!("locking {}: {errno}", path.display()))
+}
+
+/// Run a pool of `slots` namespaces for this user and data directory until SIGTERM or
+/// SIGINT, then destroy them within `stop_budget` ([`drain`]). A second signal ends the
+/// process at once, and the kernel then kills every holder and pasta with it. With `wait` it
+/// first waits for a pool that already serves them to stop.
+pub async fn serve(
+    slots: usize,
+    stack: RootlessStack,
+    stop_budget: Duration,
+    wait: bool,
+) -> Result<()> {
+    anyhow::ensure!(slots > 0, "a pool needs at least one namespace");
+    let dir = proto::dir()?;
+    check_socket_budget(&dir, slots)?;
+    let _lock = take_lock(&proto::lock_path(&dir), wait)?;
     // What a killed pool left: its PID files. The lock says no other pool uses them.
     match std::fs::remove_dir_all(dir.join("slots")) {
         Ok(()) => {}
@@ -1048,17 +1085,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_lock_error_is_not_taken_for_another_pool() {
+        use nix::errno::Errno;
+        let refusal = |errno, wait| {
+            lock_refusal(Path::new("/p/pool.lock"), errno, wait).map(|e| e.to_string())
+        };
+        for wait in [false, true] {
+            assert_eq!(
+                refusal(Errno::ENOLCK, wait),
+                Some(format!("locking /p/pool.lock: {}", Errno::ENOLCK))
+            );
+        }
+        assert!(refusal(Errno::EWOULDBLOCK, false)
+            .unwrap()
+            .starts_with("another pool serves this data directory"));
+        assert_eq!(refusal(Errno::EWOULDBLOCK, true), None);
+    }
+
     /// The check runs before the pool starts anything: before its lock, its socket and
     /// its slots, so a too-deep directory ends `serve` instead of a pool nobody can reach.
     #[test]
     fn serve_checks_the_socket_budget_before_it_starts() {
         let source = include_str!("server.rs");
-        let serve = source
-            .split_once(
-                "pub async fn serve(slots: usize, stack: RootlessStack, stop_budget: Duration) -> Result<()> {",
-            )
-            .expect("serve")
-            .1;
+        let serve = source.split_once("pub async fn serve(").expect("serve").1;
         let check = serve
             .find("check_socket_budget(&dir, slots)?")
             .expect("serve checks the budget");
@@ -1478,9 +1528,7 @@ mod tests {
     #[test]
     fn the_pool_probes_the_host_before_it_makes_its_key() {
         let source = include_str!("server.rs");
-        let start = source
-            .find("pub async fn serve(slots: usize, stack: RootlessStack")
-            .unwrap();
+        let start = source.find("pub async fn serve(").unwrap();
         let body = &source[start..];
         // The key is made from a probe of the host that answered, and the pool's first
         // host is the probe's answer, retried; none is made from what a failed probe said.

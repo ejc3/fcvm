@@ -366,19 +366,58 @@ cleanup() {{
     exit 0
 }}
 trap cleanup TERM INT
-mkdir -p {quoted_data} {quoted_runtime} "$(dirname {quoted_state})"
+{state_fixture.SH_PUBLISH_STATE}mkdir -p {quoted_data} {quoted_runtime} "$(dirname {quoted_state})"
 read -r proc_stat < /proc/$$/stat
 proc_stat=${{proc_stat##*) }}
 read -ra proc_fields <<< "$proc_stat"
 start=${{proc_fields[19]}}
-printf '%s%s,"pid_start_time":%s%s\n' {head} "$$" "$start" {tail} > {quoted_state}.tmp
-mv {quoted_state}.tmp {quoted_state}
-: > {quoted_state}.lock
+printf '%s%s,"pid_start_time":%s%s\n' {head} "$$" "$start" {tail} | fixture_publish_state {quoted_state}
 wait "$child"
 """
     with open(path, "w") as output:
         output.write(script)
     os.chmod(path, 0o755)
+
+
+class StubStatePublication(unittest.TestCase):
+    """A stub's state must not be readable before the stub's state lock exists.
+
+    RED BEFORE THE FIX: the stubs wrote the state and then made the lock. A harness
+    that reads the state may SIGKILL the stub at once, and reap_disk refuses to
+    remove anything without the lock (#2895).
+    """
+
+    def test_the_lock_exists_when_the_state_appears(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "vm.json")
+            seen = os.path.join(d, "seen")
+            # The rename is what makes the state readable: look at that instant.
+            script = state_fixture.SH_PUBLISH_STATE + (
+                'mv() { [ -e "$2.lock" ] && [ ! -e "$2" ] && : > "$SEEN"; command mv "$@"; }\n'
+                "printf '%s\\n' '{\"pid\": 1}' | fixture_publish_state \"$STATE\"\n"
+            )
+            subprocess.run(
+                ["bash", "-c", script], check=True,
+                env=dict(os.environ, STATE=state, SEEN=seen),
+            )
+            self.assertTrue(os.path.exists(seen), "the state appeared before its lock")
+            with open(state) as f:
+                self.assertEqual(json.load(f), {"pid": 1})
+
+    def test_no_test_file_makes_a_state_lock_by_hand(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        # A shell line that makes a lock by hand. A snapshot generation lock is
+        # not a state lock.
+        own_lock = re.compile(":" + r" >\s*\S*\.lock")
+        found = []
+        for entry in sorted(os.listdir(here)):
+            if entry.startswith("test_") and entry.endswith(".py"):
+                with open(os.path.join(here, entry)) as f:
+                    found += [
+                        f"{entry}:{number}" for number, line in enumerate(f, 1)
+                        if own_lock.search(line) and "/snapshots/" not in line
+                    ]
+        self.assertEqual(found, [], "use state_fixture.SH_PUBLISH_STATE")
 
 
 class CloneSpawnSignalMask(unittest.TestCase):
@@ -1651,12 +1690,11 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                     f"while [ ! -e {child_ready} ]; do sleep 0.01; done\n"
                     "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
                     "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
-                    f"cat > {fast_state} <<EOF\n"
+                    f"{state_fixture.SH_PUBLISH_STATE}fixture_publish_state {fast_state} <<EOF\n"
                     '{"vm_id": "vm-22222222222222222222222222222222", "name": "rb-test-run-0-fast", "pid": $$, '
                     '"pid_start_time": $start, "lifecycle_ready": true, "config": {"vm_runtime_dir": "'
                     + fast_runtime + '", "network": {"loopback_ip": "127.0.0.1"}}}\n'
                     "EOF\n"
-                    f": > {fast_state}.lock\n"
                     "wait\n"
                 )
             os.chmod(stub, 0o755)
@@ -1740,8 +1778,8 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                     f"while [ ! -e {child_ready} ]; do sleep 0.01; done\n"
                     "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
                     "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
-                    f"printf '%s\\n' '{initial}' | sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" > {state_path}\n"
-                    f": > {state_path}.lock\n"
+                    f"{state_fixture.SH_PUBLISH_STATE}"
+                    f"printf '%s\\n' '{initial}' | sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" | fixture_publish_state {state_path}\n"
                     f"( while [ ! -e {owner_wait_entered} ] && [ ! -e {owner_wait_release} ]; do sleep 0.01; done; "
                     f"if [ -e {owner_wait_entered} ]; then sleep 0.25; "
                     f"printf '%s\\n' '{ready}' | sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" > {state_path}.tmp; "
@@ -1863,8 +1901,8 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                     f"while [ ! -e {child_ready} ]; do sleep 0.01; done\n"
                     "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
                     "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
-                    f"printf '%s\\n' '{ready}' | sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" > {state_path}\n"
-                    f": > {state_path}.lock\n"
+                    f"{state_fixture.SH_PUBLISH_STATE}"
+                    f"printf '%s\\n' '{ready}' | sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" | fixture_publish_state {state_path}\n"
                     "wait\n"
                 )
             os.chmod(stub, 0o755)
@@ -2001,13 +2039,13 @@ class ExecArmTimeoutDoesNotReapALiveClone(unittest.TestCase):
                 f.write(
                     "#!/bin/bash\n"
                     "sleep 300 &\n"     # UNARMED child: survives parent SIGKILL
+                    f"{state_fixture.SH_PUBLISH_STATE}"
                     "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
                     "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
                     "printf '{\"vm_id\": \"vm-22222222222222222222222222222222\", "
                     "\"name\": \"rb-test-run-0-exec\", \"pid\": %s, "
                     "\"pid_start_time\": %s, \"lifecycle_ready\": true}\\n' "
-                    f'"$$" "$start" > {exec_state}\n'
-                    f": > {exec_state}.lock\n"
+                    f'"$$" "$start" | fixture_publish_state {exec_state}\n'
                     "wait\n"
                 )
             os.chmod(stub, 0o755)
@@ -3014,10 +3052,9 @@ class ExecArmTimeout(unittest.TestCase):
                     f"while [ ! -e {child_ready} ]; do sleep 0.01; done\n"
                     "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
                     "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
-                    f"cat > {state} <<EOF\n"
+                    f"{state_fixture.SH_PUBLISH_STATE}fixture_publish_state {state} <<EOF\n"
                     '{"vm_id": "vm-33333333333333333333333333333333", "name": "rb-test-run-0-exec", "pid": $$, "pid_start_time": $start, "lifecycle_ready": true}\n'
                     "EOF\n"
-                    f": > {state}.lock\n"
                     "wait\n"
                 )
             os.chmod(stub, 0o755)
@@ -3081,10 +3118,9 @@ class ExecArmTimeout(unittest.TestCase):
                 f"trap '{trap_body.format(fifo=fifo)}' CONT\n"
                 "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
                 "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
-                f"cat > {state} <<EOF\n"
+                f"{state_fixture.SH_PUBLISH_STATE}fixture_publish_state {state} <<EOF\n"
                 '{"vm_id": "vm-44444444444444444444444444444444", "name": "rb-test-run-0-exec", "pid": $$, "pid_start_time": $start, "lifecycle_ready": true}\n'
                 "EOF\n"
-                f": > {state}.lock\n"
                 "while kill -0 $main_child 2>/dev/null; do wait $main_child; done\n"
             )
         os.chmod(stub, 0o755)
@@ -9979,12 +10015,11 @@ class FailureProbeCapture(unittest.TestCase):
             "lifecycle_ready": True,
             "config": {"network": {"loopback_ip": "127.0.0.1"}},
         })
-        body += (
+        body += state_fixture.SH_PUBLISH_STATE + (
             "read -r proc_stat < /proc/$$/stat; proc_stat=${proc_stat##*) }; "
             "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
             f"printf '%s\\n' {shlex.quote(state)} "
-            f"| sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" > {state_path}\n"
-            f": > {state_path}.lock\n"
+            f"| sed -e \"s/\\\"PID\\\"/$$/\" -e \"s/\\\"START\\\"/$start/\" | fixture_publish_state {state_path}\n"
             "wait\n"
         )
         with open(stub, "w") as f:

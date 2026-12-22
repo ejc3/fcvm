@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 
 test("starts mode renders 1,000/s verified split-flap stream across Ping, Remember, and Show", async ({ page }) => {
   const errors: string[] = [];
@@ -63,13 +63,31 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
 
   if (shots) await page.screenshot({ path: `${shots}/starts-inspector.png` });
 
-  // Verify the /starts/audit NDJSON link returns real verified records.
-  const auditHref = await page.locator('a:has-text("Audit NDJSON")').first().getAttribute("href");
-  expect(auditHref).toBeTruthy();
-  const auditRes = await page.request.get(auditHref!);
-  expect(auditRes.status()).toBe(200);
-  const auditLines = (await auditRes.text()).trim().split("\n").filter(Boolean);
+  // One click on the audit gives the second's verified records, as a file.
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Audit NDJSON" }).first().click()]);
+  expect(download.suggestedFilename()).toMatch(/^starts-audit-\d+\.ndjson$/);
+  const auditLines = readFileSync((await download.path())!, "utf8").trim().split("\n").filter(Boolean);
   expect(auditLines.length).toBeGreaterThan(10);
+  expect(JSON.parse(auditLines[0]!)).toHaveProperty("tile");
+
+  // Two clicks before the page draws again are one file; a second with no receipts, and one that
+  // cannot be fetched, save none and say so.
+  const files: string[] = [];
+  page.on("download", (d) => files.push(d.suggestedFilename()));
+  const audit = page.getByTestId("starts-inspector").getByTestId("starts-audit");
+  await Promise.all([page.waitForEvent("download"), audit.evaluate((b) => { (b as HTMLButtonElement).click(); (b as HTMLButtonElement).click(); })]);
+  await expect(audit).toHaveText("Audit NDJSON");
+  await expect(audit).toBeEnabled();
+  for (const [status, said] of [[200, "No receipts"], [401, "Audit failed"]] as const) {
+    await page.route("**/starts/audit", (r) => r.fulfill({ status, body: "", headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization" } }));
+    await audit.click();
+    await expect(audit).toHaveText(said);
+    await page.unroute("**/starts/audit");
+    await expect(audit).toHaveText("Audit NDJSON");
+  }
+  expect(files.length).toBe(1);
+  // The browser's own line for the 401 above, and no other.
+  expect(errors.splice(0)).toEqual(["console.error: Failed to load resource: the server responded with a status of 401 (Unauthorized)"]);
 
   await page.getByTestId("starts-inspector-close").click();
   await expect(page.getByTestId("starts-inspector")).toHaveCount(0);
