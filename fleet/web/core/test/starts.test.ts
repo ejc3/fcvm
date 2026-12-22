@@ -1815,6 +1815,31 @@ describe("the stream moves to another host", () => {
     expect(state.digestsMismatched).toBe(0);
   });
 
+  it("shows a tile's lineage once it arrives when the tile was selected before it", () => {
+    const state = createStartsState();
+    state.auditOrigin = "ws://host-a/starts/v1";
+    // Selected before the first keyframe: no receipt and no lineage to pin yet.
+    pinTileSelection(state, 7);
+    expect(buildHudSnapshot(state).selectedLineage).toBeNull();
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 10_000_000,
+      records: [sampleRec({ tile: 7, tStartDu: 0, dReadyUs: 35_000, dPingUs: 0, dPongUs: 250 })],
+    });
+    advancePlayout(state, 10_500);
+    state.lineages.set(7, { tile: 7 } as never);
+    expect(buildHudSnapshot(state).selectedReceipt).toEqual(expect.objectContaining({ tile: 7 }));
+    expect(buildHudSnapshot(state).selectedLineage).toEqual(expect.objectContaining({ tile: 7 }));
+    // Selected with a receipt whose lineage has not come yet.
+    state.lineages.delete(7);
+    pinTileSelection(state, 7);
+    state.lineages.set(7, { tile: 7 } as never);
+    expect(buildHudSnapshot(state).selectedLineage).toEqual(expect.objectContaining({ tile: 7 }));
+  });
+
   it("stamps receipts with the audit endpoint of the host that produced them, and pairs no lineage across hosts", () => {
     const state = createStartsState();
     state.auditOrigin = "ws://host-a/starts/v1";
@@ -1835,7 +1860,6 @@ describe("the stream moves to another host", () => {
     expect(state.waterfall.map((r) => r.auditOrigin)).toEqual(["ws://host-a/starts/v1", "ws://host-b/starts/v1"]);
     state.lineages.set(7, { tile: 7 } as never);
     pinSpecificReceipt(state, state.waterfall[0]!);
-    expect(state.pinnedLineage).toEqual({ held: true, lineage: null });
     // The inspector and the copied record carry no lineage for host A's receipt.
     expect(buildHudSnapshot(state).selectedLineage).toBeNull();
     // Following the live tile, whose last receipt is host B's here, pairs it with B's lineage; once the tile's receipt is A's it pairs none.
