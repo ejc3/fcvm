@@ -5248,6 +5248,36 @@ class StartsHostTests(unittest.TestCase):
         self.assertEqual(failed, 1)
         self.assertEqual(lines[0]["seen"], {"meanPerS": 900})
 
+    def test_a_coordinator_with_no_starts_class_skips_and_says_so(self):
+        failed, lines, probes = self.path({"fleet": {"starts_class": False}, "starts": {"hosts": [self.gpu()]}})
+        self.assertEqual((failed, probes), (0, []))
+        self.assertEqual([l for l in lines if l.get("skipped")],
+                         [{"family": "v4", "skipped": True,
+                           "reason": "the coordinator has no Starts host class (fleet.starts_class is false)"}])
+        self.assertNotIn("failed", lines[-1])
+
+    def test_only_a_definite_false_skips(self):
+        # Missing, null, any other value, a state with no readable fleet part: all fail as no host.
+        for fleet in ({}, {"starts_class": None}, {"starts_class": 0}, {"starts_class": "false"},
+                      {"starts_class": []}, {"starts_class": {}}, {"starts_class": True}):
+            with self.subTest(fleet=fleet):
+                failed, lines, probes = self.path({"fleet": fleet, "starts": {"hosts": [self.gpu()]}})
+                self.assertEqual(failed, 1)
+                self.assertFalse([l for l in lines if l.get("skipped")])
+        for state in ({}, {"fleet": None}, {"fleet": "x"}, {"fleet": []}):
+            with self.subTest(state=state):
+                # Unreadable: the run fails, by the failed probe or by the exception run() prints.
+                try:
+                    failed, lines, probes = self.path(state)
+                except (AttributeError, TypeError):
+                    continue
+                self.assertEqual(failed, 1)
+                self.assertFalse([l for l in lines if l.get("skipped")])
+
+    def test_a_starts_class_that_is_true_probes_the_host(self):
+        failed, lines, probes = self.path({"fleet": {"starts_class": True}, "starts": {"hosts": [self.entry()]}}, self.passing())
+        self.assertEqual((failed, len(probes)), (0, 1))
+
     def test_the_arguments_take_the_starts_host_alone_on_staging(self):
         args = smoke.arguments(["--family", "v6", "--starts-host"])
         self.assertTrue(args["starts_host"])

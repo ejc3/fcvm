@@ -2576,6 +2576,10 @@ def starts_host_entry(state):
     return None
 
 
+# How long the first snapshot, with the fleet's part, is waited for.
+STARTS_CLASS_SECONDS = 30
+
+
 # How long /live is read between looks at a running probe, so the viewer's connection is served.
 STARTS_KEEP_SECONDS = 5
 
@@ -2584,6 +2588,15 @@ def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECOND
     """The Starts host as a viewer that shows Starts mode gets it: wait up to `settle_seconds` for a
     host of its own that publishes both names, then prove its stream and rate over `family` while
     /live is still read. Prints the probe and a summary line; returns how many failed (0 or 1)."""
+    step("/live: the coordinator's Starts class")
+    # Staging may have no Starts class yet (fleet.starts_class, from --starts-template). Only a
+    # definite false skips: a missing, null or other value, or an unreadable state, goes on to fail.
+    state = until(lambda s: isinstance(s, dict) and s.get("fleet") is not None, by=time.monotonic() + STARTS_CLASS_SECONDS)
+    fleet = state.get("fleet") if isinstance(state, dict) else None
+    if isinstance(fleet, dict) and fleet.get("starts_class") is False:
+        print(json.dumps({"family": family, "skipped": True,
+                          "reason": "the coordinator has no Starts host class (fleet.starts_class is false)"}), flush=True)
+        return 0
     step("/live: wait for the Starts host to publish both names")
     until(lambda s: starts_host_entry(s) is not None, by=time.monotonic() + settle_seconds)
     state, admission, viewer = now()

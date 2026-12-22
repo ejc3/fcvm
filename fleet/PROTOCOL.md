@@ -597,6 +597,11 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   registrations it had not stored. The image release gate reads it (`fleet/ami/release_gate.py`,
   through `fleet/coord/stage-smoke.py --agents`): a release host absent from it never
   registered since `since`.
+- `fleet.starts_class` is always present: `true` when this coordinator was started with a Starts host
+  class (`--starts-template`), `false` when it was not and no Starts host can launch. It is the running
+  flags' answer, never the stored state's: a restart with other flags reports the new ones. The Starts
+  host smoke (`fleet/coord/stage-smoke.py --starts-host`) skips, saying so, only on `false`; a missing,
+  null or other value, or an unreadable state, fails it.
 - `fleet.power` is whether the GPU capacity is up, when the coordinator launches the GPU
   hosts (`--host-template`), pages mode's host (`--renders-template`) or the Starts host
   (`--starts-template`), or with

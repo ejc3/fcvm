@@ -492,6 +492,7 @@
         "slot-2"
       ],
       "standby_ready": 0,
+      "starts_class": false,
       "warming": []
     },
     "image_aspect": 1.7777777777777777,
