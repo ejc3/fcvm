@@ -132,7 +132,7 @@ jobs:
       # a change to each of them runs this job. strace comes first, untraced.
       - name: Install strace
         shell: bash
-        run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
+        run: command -v strace > /dev/null || { ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q --no-install-recommends strace; }
       - name: Restore the patched strace
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -308,7 +308,7 @@ jobs:
           version: 12.15.0
       - name: Install strace and ffmpeg
         shell: bash
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace ffmpeg
+        run: ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q --no-install-recommends strace ffmpeg
       - name: Restore the patched strace
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -373,7 +373,7 @@ jobs:
       # scripts/test-ci-stack-scope.py runs the real strace and kills it while the command
       # runs; the test fails when strace is missing.
       - name: Install strace
-        run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
+        run: command -v strace > /dev/null || { ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q --no-install-recommends strace; }
       - name: Restore the patched strace
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -430,7 +430,7 @@ jobs:
       # a change to each of them runs this job. strace comes first, untraced.
       - name: Install strace
         shell: bash
-        run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
+        run: command -v strace > /dev/null || { ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q --no-install-recommends strace; }
       - name: Restore the patched strace
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -464,7 +464,7 @@ jobs:
       # files it opens; the last step checks that a change to each of them runs this job.
       - name: Install ffmpeg, nginx and strace
         shell: bash
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg nginx strace
+        run: ./scripts/ci-apt-get.sh update -q && ./scripts/ci-apt-get.sh install -y -q --no-install-recommends ffmpeg nginx strace
       - name: Restore the patched strace
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -577,8 +577,8 @@ jobs:
       - name: Windows bridge host tests (fleet/windows/bridge)
         run: |
           set -euo pipefail
-          sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+          ./scripts/ci-apt-get.sh update -q
+          sudo DEBIAN_FRONTEND=noninteractive RUNNER_TEMP="$RUNNER_TEMP" SUDO= ./scripts/ci-apt-get.sh install -y -q --no-install-recommends \
             libx264-dev libpng-dev libssl-dev
           make -C fleet/windows/bridge test-host
       - name: Phone container script tests (phone.sh serve, the GPU hook)
@@ -671,7 +671,7 @@ jobs:
           workspaces: fcvm -> target
           shared-key: deps-${{ steps.deps.outputs.fuser }}-${{ steps.deps.outputs.fuse-backend-rs }}
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev libclang-dev clang
+        run: ./fcvm/scripts/ci-apt-get.sh update && ./fcvm/scripts/ci-apt-get.sh install -y libfuse3-dev libclang-dev clang
       - name: Cache cargo tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -720,7 +720,7 @@ jobs:
           workspaces: fcvm -> target
           shared-key: deps-${{ steps.deps.outputs.fuser }}-${{ steps.deps.outputs.fuse-backend-rs }}
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev libclang-dev clang
+        run: ./fcvm/scripts/ci-apt-get.sh update && ./fcvm/scripts/ci-apt-get.sh install -y libfuse3-dev libclang-dev clang
       - name: Build release
         working-directory: fcvm
         run: cargo build --release -p fcvm
@@ -760,7 +760,7 @@ jobs:
           workspaces: fcvm -> target
           shared-key: deps-${{ steps.deps.outputs.fuser }}-${{ steps.deps.outputs.fuse-backend-rs }}
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev libclang-dev clang podman
+        run: ./fcvm/scripts/ci-apt-get.sh update && ./fcvm/scripts/ci-apt-get.sh install -y libfuse3-dev libclang-dev clang podman
       - name: Setup podman
         run: |
           # Disable AppArmor restriction on unprivileged user namespaces
@@ -912,7 +912,7 @@ jobs:
         id: apt-prep
         run: |
           # The package list lives here only; later steps read it from the environment.
-          APT_PACKAGES="fuse3 libfuse3-dev libclang-dev clang musl-tools iproute2 iptables passt dnsmasq qemu-utils e2fsprogs parted patch podman skopeo busybox-static cpio zstd autoconf automake libtool cmake libseccomp-dev nfs-kernel-server flex bison bc libelf-dev libssl-dev strace"
+          APT_PACKAGES="fuse3 libfuse3-dev libclang-dev clang musl-tools iproute2 iptables nftables passt dnsmasq qemu-utils e2fsprogs parted patch podman skopeo busybox-static cpio zstd autoconf automake libtool cmake libseccomp-dev nfs-kernel-server flex bison bc libelf-dev libssl-dev strace"
           {
             echo "APT_PACKAGES=$APT_PACKAGES"
             echo "APT_DIR=${{ runner.temp }}/apt-archives"
@@ -1306,7 +1306,7 @@ jobs:
         id: apt-prep
         run: |
           # The package list lives here only; later steps read it from the environment.
-          APT_PACKAGES="fuse3 libfuse3-dev libclang-dev clang musl-tools iproute2 iptables passt dnsmasq qemu-utils e2fsprogs parted patch podman skopeo busybox-static cpio zstd autoconf automake libtool cmake libseccomp-dev nfs-kernel-server flex bison bc libelf-dev libssl-dev strace"
+          APT_PACKAGES="fuse3 libfuse3-dev libclang-dev clang musl-tools iproute2 iptables nftables passt dnsmasq qemu-utils e2fsprogs parted patch podman skopeo busybox-static cpio zstd autoconf automake libtool cmake libseccomp-dev nfs-kernel-server flex bison bc libelf-dev libssl-dev strace"
           {
             echo "APT_PACKAGES=$APT_PACKAGES"
             echo "APT_DIR=${{ runner.temp }}/apt-archives"

@@ -4744,7 +4744,12 @@ class ProdLaneWorkflowTests(unittest.TestCase):
                 Path(bin_, "skopeo").write_text("#!/bin/sh\n")
                 os.chmod(Path(bin_, "skopeo"), 0o755)
             stub = 'python3() { echo "python3 $*"; }\nsudo() { echo "sudo $*"; }\n'
+            # The job's checkout is at fcvm/, where the install goes through the apt script.
+            Path(bin_, "work/fcvm/scripts").mkdir(parents=True)
+            Path(bin_, "work/fcvm/scripts/ci-apt-get.sh").write_text('#!/bin/sh\necho "ci-apt-get $*"\n')
+            os.chmod(Path(bin_, "work/fcvm/scripts/ci-apt-get.sh"), 0o755)
             return subprocess.run(["/bin/bash", "-c", stub + script], capture_output=True, text=True,
+                                  cwd=Path(bin_, "work"),
                                   env={"PATH": bin_, "TARGET": json.dumps(target)})
         with_lane = {"coordinator": {"commit": "a" * 40, "digest": "sha256:" + "a" * 64}, "lambda_digest": lane}
         out = run(with_lane)
@@ -4753,7 +4758,7 @@ class ProdLaneWorkflowTests(unittest.TestCase):
         self.assertEqual((out.returncode, out.stdout), (0, ""))
         # Without skopeo on the runner it is installed, and a runner that still lacks it fails before the copy.
         out = run(with_lane, skopeo=False)
-        self.assertIn("sudo apt-get install -y skopeo", out.stdout)
+        self.assertIn("ci-apt-get install -y skopeo", out.stdout)
         self.assertNotIn("release.py copy", out.stdout)
         self.assertNotEqual(out.returncode, 0)
         coordinator, _ = self.step(release, "Coordinator")

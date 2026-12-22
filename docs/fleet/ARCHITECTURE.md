@@ -1915,8 +1915,9 @@ A ring of N players, each a small CPU-only fcvm VM (`fleet/potato`: an alpine im
 one static program, 256 MiB, one vCPU, no GPU) at its own address,
 `<host prefix>::<0x1000 + player>` in fcvm's routed mode. An agent with no IPv6 prefix, such
 as one in a container without root, runs them rootless: each player's ball port is published
-at a port of the host's loopback, and the ball goes from one VM to the next through it. The
-player program keeps three
+at a port of the host's loopback, and the ball goes from one VM to the next through it. On a
+host with a prefix, the agent's nftables table (`src/fleet/agent/guest_reach.rs`) lets players
+reach each other's ball port. The player program keeps three
 things in guest RAM and nowhere else: its colour (an index into a ring of 12), a catch counter
 and a hash chain over every ball it caught. Every player of a host is a clone of one snapshot
 of an unassigned player; the agent gives a new clone its number over its ball port, and the

@@ -3429,6 +3429,8 @@ esac
             .arg("update")
             .env("APT_GET", &fake)
             .env("SUDO", "")
+            .env("APT_UPDATE_LIMIT_S", "0")
+            .env("APT_DOWNLOAD_LIMIT_S", "0")
             .env("RUNNER_TEMP", &dir)
             .env("APT_LOCK_RETRY_S", "0")
             .env("APT_LOCK_WAIT", wait_s)
@@ -3570,6 +3572,8 @@ esac
             .env("APT_GET", &fake)
             .env("SUDO", "")
             .env("APT_ETC", etc)
+            .env("APT_UPDATE_LIMIT_S", "0")
+            .env("APT_DOWNLOAD_LIMIT_S", "0")
             .env("RUNNER_TEMP", &job)
             .env("APT_LOCK_RETRY_S", "0")
             .env("APT_FETCH_RETRY_S", "0")
@@ -3731,6 +3735,421 @@ esac
     assert!(!fallback.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lock wait is 600 s by default and 120 s on a GitHub-hosted runner, where no boot-time apt
+/// holds a lock and a try stopped before any fetch is stuck, not waiting. The fake apt-get
+/// prints the lock timeout it was given, which the script sets to the time left of the wait.
+#[test]
+fn ci_apt_get_waits_less_for_a_lock_on_a_hosted_runner() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-get-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        "#!/bin/bash\necho \"$*\" > \"$(dirname \"$0\")/args\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let timeout_given = |env: Option<&str>, wait: Option<&str>| -> u64 {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&script)
+            .arg("update")
+            .env("APT_GET", &fake)
+            .env("SUDO", "")
+            .env("RUNNER_TEMP", &dir)
+            .env_remove("APT_LOCK_WAIT")
+            .env_remove("RUNNER_ENVIRONMENT");
+        if let Some(e) = env {
+            cmd.env("RUNNER_ENVIRONMENT", e);
+        }
+        if let Some(w) = wait {
+            cmd.env("APT_LOCK_WAIT", w);
+        }
+        assert!(cmd.status().unwrap().success());
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        args.split("DPkg::Lock::Timeout=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no lock timeout in {args:?}"))
+    };
+    // The first call gets the whole wait, less the seconds the script itself has used.
+    assert!((599..=600).contains(&timeout_given(None, None)));
+    assert!((599..=600).contains(&timeout_given(Some("self-hosted"), None)));
+    assert!((119..=120).contains(&timeout_given(Some("github-hosted"), None)));
+    assert!((299..=300).contains(&timeout_given(Some("github-hosted"), Some("300"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `scripts/ci-apt-get.sh` moves the job to the primary Ubuntu archive when a fetch is too slow,
+/// not only when it is refused, and never kills an install after its unpack began.
+///
+/// On 2026-12-22 two hosted jobs spent their 20 minutes in the downloads of an `apt-get install`
+/// from azure.archive.ubuntu.com at about 50 kB/s. The fake apt-get plays one outcome per call:
+/// `slow` prints a `Get:` line and then never ends (the script's limit, a fraction of a second
+/// here, ends it), `hang` does the same without a `Get:` line, anything else exits 0. No test
+/// reads the clock: a call that is not killed fails the test because the fake would sleep for
+/// a minute, and the limits are the script's own inputs.
+#[test]
+fn ci_apt_get_moves_to_the_primary_archive_when_a_fetch_is_too_slow() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-get-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/bash
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  slow)
+    echo 'Get:9 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libcodec2-1.2 amd64 1.2.0-2build1 [8998 kB]'
+    exec sleep 60 ;;
+  hang) exec sleep 60 ;;
+  stop) exit 137 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A GitHub-hosted Ubuntu 24.04 image names its mirrors in a list file.
+    let hosted = "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\n\
+                  Suites: noble noble-updates noble-backports\nComponents: main universe\n";
+    let etc = dir.join("etc-apt");
+    std::fs::create_dir_all(etc.join("sources.list.d")).unwrap();
+    std::fs::write(etc.join("sources.list.d/ubuntu.sources"), hosted).unwrap();
+    let azure_etc = dir.join("etc-apt-azure");
+    std::fs::create_dir_all(azure_etc.join("sources.list.d")).unwrap();
+    std::fs::write(
+        azure_etc.join("sources.list.d/ubuntu.sources"),
+        "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n",
+    )
+    .unwrap();
+    let primary_etc = dir.join("etc-apt-primary");
+    std::fs::create_dir_all(primary_etc.join("sources.list.d")).unwrap();
+    std::fs::write(
+        primary_etc.join("sources.list.d/ubuntu.sources"),
+        "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\n",
+    )
+    .unwrap();
+
+    let job = dir.join("runner-temp");
+    let fallback = job.join("ci-apt-get-primary-archive");
+    let run_with = |plan: &[&str],
+                    etc: &std::path::Path,
+                    args: &[&str],
+                    lock_wait: &str|
+     -> (i32, Vec<String>, String) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .args(args)
+            .env("APT_GET", &fake)
+            .env("SUDO", "")
+            .env("APT_ETC", etc)
+            .env("APT_LOCK_WAIT", lock_wait)
+            .env("APT_ARCH", "amd64")
+            .env("APT_UPDATE_LIMIT_S", "0.3")
+            .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+            .env("RUNNER_TEMP", &job)
+            .env("APT_LOCK_RETRY_S", "0")
+            .env("APT_FETCH_RETRY_S", "0")
+            .output()
+            .expect("bash must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (
+            out.status.code().unwrap_or(-1),
+            calls,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let run =
+        |plan: &[&str], etc: &std::path::Path, args: &[&str]| run_with(plan, etc, args, "600");
+    let fresh_job = || {
+        let _ = std::fs::remove_dir_all(&job);
+        std::fs::create_dir_all(&job).unwrap();
+    };
+    let on_primary = |c: &String| c.contains("Dir::Etc::sourcelist=");
+    let download_only = |c: &String| c.contains("--download-only");
+    let install = ["install", "-y", "ffmpeg"];
+
+    // A healthy install is two calls: the download under a limit, then the install itself,
+    // which finds every archive and has no limit to be killed by.
+    fresh_job();
+    let (code, calls, err) = run(&["ok", "ok"], &etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        download_only(&calls[0]) && calls[0].ends_with("--download-only install -y ffmpeg"),
+        "{calls:?}"
+    );
+    assert!(
+        !download_only(&calls[1]) && calls[1].ends_with(" install -y ffmpeg"),
+        "{calls:?}"
+    );
+    assert!(!fallback.exists());
+
+    // A command that only prints or simulates is not split.
+    fresh_job();
+    let (code, calls, err) = run(&["ok"], &etc, &["install", "--print-uris", "-y", "ffmpeg"]);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+
+    // A download that is too slow on the mirror moves the job to the primary archive after one
+    // try: update against it, the download, then the install, and the install call is the only
+    // one that unpacks.
+    fresh_job();
+    let (code, calls, err) = run(&["slow", "ok", "ok", "ok"], &etc, &install);
+    assert_eq!(
+        code, 0,
+        "the primary archive must take over: {calls:?} {err}"
+    );
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(
+        download_only(&calls[0]) && !on_primary(&calls[0]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[1].ends_with(" update") && on_primary(&calls[1]),
+        "{calls:?}"
+    );
+    assert!(
+        download_only(&calls[2]) && on_primary(&calls[2]),
+        "{calls:?}"
+    );
+    assert!(
+        !download_only(&calls[3])
+            && on_primary(&calls[3])
+            && calls[3].ends_with(" install -y ffmpeg"),
+        "{calls:?}"
+    );
+    assert!(
+        err.contains("azure.archive.ubuntu.com")
+            && err.contains("did not finish within the time limit")
+            && err.contains("using the primary Ubuntu archive"),
+        "the message must name the host and the move: {err}"
+    );
+    let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
+    assert!(
+        copied.contains("URIs: http://archive.ubuntu.com/ubuntu/")
+            && !copied.contains("mirror+file"),
+        "the copy must name the primary archive: {copied}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(etc.join("sources.list.d/ubuntu.sources")).unwrap(),
+        hosted,
+        "the runner's own sources must not change"
+    );
+
+    // A host named in the sources, as azure.archive.ubuntu.com is, moves the same way.
+    fresh_job();
+    let (code, calls, err) = run(&["slow", "ok", "ok", "ok"], &azure_etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert!(calls.iter().skip(1).all(on_primary), "{calls:?}");
+    assert!(
+        !std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources"))
+            .unwrap()
+            .contains("azure"),
+        "the copy must not name the slow host"
+    );
+
+    // Too slow on the primary archive as well: its own bounded tries, then exit 124 and no
+    // unpack. A call that unpacks is one without --download-only that is not an update.
+    fresh_job();
+    let (code, calls, err) = run(&["slow", "ok", "slow", "slow"], &etc, &install);
+    assert_eq!(code, 124, "{calls:?} {err}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|c| download_only(c) || c.ends_with(" update")),
+        "nothing may be unpacked after a killed download: {calls:?}"
+    );
+    assert!(err.contains("giving up"), "{err}");
+
+    // `apt-get update` is limited as a whole and moves the same way.
+    fresh_job();
+    let (code, calls, err) = run(&["slow", "ok"], &etc, &["update"]);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!on_primary(&calls[0]) && on_primary(&calls[1]), "{calls:?}");
+
+    // Sources with no regional mirror have nothing to move to: the tries are the primary
+    // archive's own, and the exit status is 124.
+    fresh_job();
+    let (code, calls, err) = run(&["slow", "slow"], &primary_etc, &install);
+    assert_eq!(code, 124, "{calls:?} {err}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!fallback.exists());
+
+    // A limit that passes before any fetch began is a wait for a lock, not a slow mirror: the
+    // try is repeated, with no move to the primary archive, until the lock deadline passes
+    // (the same wait a held lock gets). timeout's SIGKILL status (137) counts as its 124.
+    fresh_job();
+    let (code, calls, err) = run(&["hang", "hang", "ok", "ok"], &etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(!fallback.exists(), "no move to the primary archive");
+    assert!(err.contains("most likely waiting for an apt lock"), "{err}");
+    fresh_job();
+    let (code, calls, err) = run_with(&["hang", "stop", "ok", "ok"], &etc, &install, "5");
+    assert_eq!(code, 0, "137 is retried like 124: {calls:?} {err}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(!fallback.exists());
+    // A lock that outlasts the deadline ends the job with 124, and still blames no mirror.
+    fresh_job();
+    let (code, calls, err) = run_with(&["hang"; 50], &etc, &install, "1");
+    assert_eq!(code, 124, "{calls:?} {err}");
+    assert!(!fallback.exists(), "no move to the primary archive");
+    assert!(err.contains("the mirror is not blamed"), "{err}");
+
+    // The primary archive for a GitHub-hosted arm64 image is ports.ubuntu.com.
+    fresh_job();
+    let _ = std::fs::remove_file(dir.join("calls"));
+    std::fs::write(dir.join("plan"), "slow\nok\nok\nok\n").unwrap();
+    let arm = std::process::Command::new("bash")
+        .arg(&script)
+        .args(install)
+        .env("APT_GET", &fake)
+        .env("SUDO", "")
+        .env("APT_ETC", &etc)
+        .env("APT_ARCH", "arm64")
+        .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+        .env("RUNNER_TEMP", &job)
+        .env("APT_LOCK_RETRY_S", "0")
+        .output()
+        .unwrap();
+    assert_eq!(arm.status.code(), Some(0));
+    let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
+    assert!(
+        copied.contains("URIs: http://ports.ubuntu.com/ubuntu-ports/"),
+        "arm64 must move to ports.ubuntu.com: {copied}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// No job in any workflow calls apt-get itself. Every call goes through
+/// `scripts/ci-apt-get.sh`, which moves a job to the primary archive when the mirror refuses or
+/// is too slow, from the path where the job checked the repository out, and a step that runs it
+/// under sudo passes RUNNER_TEMP on, so it shares the job's fallback.
+#[test]
+fn workflow_jobs_reach_apt_only_through_the_script() {
+    // (workflow, job, why the job keeps raw apt-get)
+    const EXCEPTIONS: &[(&str, &str, &str)] = &[
+        // Gated on `eligible`, a small install, left as it is. The classifier job's checkout
+        // is not one of these.
+        ("claude.yml", "review", "gated on eligible, small install"),
+        (
+            "claude.yml",
+            "manual-review",
+            "gated on eligible, small install",
+        ),
+        ("claude.yml", "respond", "gated on eligible, small install"),
+        ("claude.yml", "ci-fix", "gated on eligible, small install"),
+    ];
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut checked = 0usize;
+    let mut used_exceptions = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let wf: Value = serde_norway::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|e| panic!("{file} is not valid YAML: {e}"));
+        let Some(jobs) = wf.get("jobs").and_then(Value::as_mapping) else {
+            continue;
+        };
+        for (job_name, job) in jobs {
+            let job_label = job_name.as_str().unwrap_or("<job>");
+            let Some(steps) = job.get("steps").and_then(Value::as_sequence) else {
+                continue;
+            };
+            let excused = EXCEPTIONS
+                .iter()
+                .find(|(f, j, _)| *f == file && *j == job_label);
+            // Where the job's own checkout put the repository, relative to the workspace.
+            let checkout = steps
+                .iter()
+                .find(|s| {
+                    s.get("uses")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.starts_with("actions/checkout@"))
+                })
+                .and_then(|s| s.get("with")?.get("path")?.as_str().map(str::to_string));
+            let helper = match checkout {
+                Some(dir) => format!("./{dir}/scripts/ci-apt-get.sh"),
+                None => "./scripts/ci-apt-get.sh".to_string(),
+            };
+            for step in steps {
+                let Some(run) = step.get("run").and_then(Value::as_str) else {
+                    continue;
+                };
+                for line in run.lines().map(|l| l.split('#').next().unwrap_or("")) {
+                    if !line.contains("apt-get") {
+                        continue;
+                    }
+                    if excused.is_some() {
+                        used_exceptions.insert((file.clone(), job_label.to_string()));
+                        continue;
+                    }
+                    checked += 1;
+                    assert!(
+                        line.contains(&helper) && !line.replace(&helper, "").contains("apt-get"),
+                        "{file}: job `{job_label}` calls apt-get directly or by a path that is \
+                         not `{helper}`: `{}`. A mirror that refuses or crawls (2026-12-22: two \
+                         hosted jobs spent their 20 minutes in one install) must move the job \
+                         to the primary archive, and only the script does that.",
+                        line.trim()
+                    );
+                    assert!(
+                        step.get("working-directory").is_none(),
+                        "{file}: job `{job_label}` calls {helper} from a step with a \
+                         working-directory, where that path does not resolve"
+                    );
+                    // sudo resets the environment: without RUNNER_TEMP the call does not see
+                    // the fallback the job's other calls moved to.
+                    if line.contains("sudo ") {
+                        assert!(
+                            line.contains("RUNNER_TEMP="),
+                            "{file}: job `{job_label}` runs the script under sudo without \
+                             passing RUNNER_TEMP: `{}`",
+                            line.trim()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (f, j, why) in EXCEPTIONS {
+        assert!(
+            used_exceptions.contains(&(f.to_string(), j.to_string())),
+            "the exception for {f} job {j} ({why}) no longer matches a raw apt-get call: \
+             remove it"
+        );
+    }
+    assert!(
+        checked > 0,
+        "found no apt-get calls in workflow jobs to inspect. The walk is broken, and a check \
+         that inspects nothing must not report success"
+    );
 }
 
 /// The Containerfiles a test builds: the string literals in `tests/` that name one.

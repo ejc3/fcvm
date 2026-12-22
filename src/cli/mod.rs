@@ -16,6 +16,10 @@ pub fn default_log_filter(cmd: &Commands) -> &'static str {
         Commands::Fleet(FleetArgs {
             cmd: FleetCommand::Agent(_),
         }) => "warn,fcvm::fleet=info",
+        // The agent starts the demo with no RUST_LOG: its stores' line is the one info line.
+        Commands::Fleet(FleetArgs {
+            cmd: FleetCommand::StartsDemo(_),
+        }) => "warn,fcvm::fleet::starts::store=info",
         _ => "warn",
     }
 }
@@ -319,6 +323,37 @@ mod log_filter_tests {
         assert!(
             other.is_empty(),
             "filter {filter:?} raised another module: {other:?}"
+        );
+    }
+
+    /// The store line of starts-demo reaches a fleet host's journal with no RUST_LOG set (the
+    /// agent starts the demo without one), and the demo's other info lines stay out.
+    #[test]
+    fn starts_demo_logs_what_kind_of_store_it_has_with_no_rust_log() {
+        let cli =
+            Cli::try_parse_from(["fcvm", "fleet", "starts-demo"]).expect("starts-demo parses");
+        let filter = default_log_filter(&cli.cmd);
+        let store = std::path::Path::new("/stores/store-0");
+        let out = emitted(filter, || {
+            crate::fleet::starts::report_store(
+                store,
+                &crate::paths::DataDirKind::NewDirectory {
+                    fallback: Some(std::io::Error::from_raw_os_error(libc::ENOTTY)),
+                },
+            );
+        });
+        assert!(
+            out.contains("/stores/store-0") && out.contains("new directory"),
+            "filter {filter:?} dropped it: {out:?}"
+        );
+        assert_eq!(out.lines().count(), 1, "one line per store: {out:?}");
+        let other = emitted(
+            filter,
+            || tracing::info!(target: "fcvm::fleet::starts", "another info line"),
+        );
+        assert!(
+            other.is_empty(),
+            "filter {filter:?} raised the module: {other:?}"
         );
     }
 

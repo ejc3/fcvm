@@ -278,7 +278,7 @@ class Worker:
                     value = {"image_id": "sha256:" + "5" * 64 if self.bad_renderer else IMAGE}
                 elif action == "verify":
                     value = {"boot_id": identity, "guard": True, "frames": True, "launch_path": True, "tls_rotation": True,
-                        "sanitized": True, "phone_clone": slot.startswith("host-"),
+                        "sanitized": True, "phone_clone": slot.startswith("host-"), "guest_rules": slot.startswith("host-"),
                         "windows_sandbox": slot.startswith("host-"), "viewer_path": "viewer-path" in args[3:]}
                     self.viewer_asks.append((slot, "viewer-path" in args[3:]))
                     value.update(self.tls)
@@ -656,6 +656,40 @@ class PipelineTests(unittest.TestCase):
         guard = build.split("\n")[1:6]
         self.assertTrue(any('case "$(uname -r)" in' in line for line in guard), guard)
         self.assertIn("*-fcvm-*)", build.split("make build")[0])
+
+    def test_host_prep_stops_when_the_next_kernel_lacks_the_guest_rules_module(self):
+        # The agent's rules look a player's address up in the routes (nft_fib_inet), and an agent
+        # that cannot load its rules runs no VM.
+        source = (HERE / "host/build.sh").read_text()
+        prep = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["prep"]
+        self.assertIn("\n  next_kernel_has nft_fib_inet\n", prep)
+        self.assertLess(prep.index("make install-host-kernel"), prep.index("next_kernel_has nft_fib_inet"))
+        function = re.search(r"^next_kernel_has\(\) \{\n.*?\n\}\n", source, re.S | re.M).group(0)
+        default = 'GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux 7.3.6-fcvm-aaaaaaaaaaaa"\n'
+        for name, grub, module, builtin, passes in (
+                ("a module", default, True, "", True),
+                ("built in", default, False, "kernel/net/netfilter/nft_fib_inet.ko\n", True),
+                ("missing", default, False, "kernel/net/netfilter/nft_fib_inet_other.ko\n", False),
+                ("another kernel is next", "GRUB_DEFAULT=0\n", True, "", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                modules = root / "lib/modules/7.3.6-fcvm-aaaaaaaaaaaa"
+                modules.mkdir(parents=True)
+                (modules / "modules.builtin").write_text(builtin)
+                (root / "etc/default").mkdir(parents=True)
+                (root / "etc/default/grub").write_text(grub)
+                # modinfo answers for the kernel it is asked about, not the running one.
+                (root / "modinfo").write_text(
+                    '#!/bin/bash\n[ "$*" = "-k 7.3.6-fcvm-aaaaaaaaaaaa nft_fib_inet" ] && ' + str(module).lower() + "\n")
+                (root / "modinfo").chmod(0o755)
+                body = function.replace("/etc/default/grub", str(root / "etc/default/grub")).replace("/lib/modules", str(root / "lib/modules"))
+                result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + body + "next_kernel_has nft_fib_inet\necho went on"],
+                                        env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual("went on" in result.stdout, passes, result.stdout + result.stderr)
+                self.assertEqual(result.returncode == 0, passes)
+                if not passes:
+                    self.assertRegex(result.stdout, "nft_fib_inet|not fcvm's host kernel")
 
     def test_the_windows_image_builds_beside_the_rest_of_the_host_build(self):
         # fe5ccbfc's host build took 1 h 45 min, the Windows install 1066 s of it after the
@@ -2061,7 +2095,7 @@ print("warm-log-permissions-pass")
                 self.assertEqual(self.driver.deadline, 9100)
 
     def test_every_security_or_runtime_failure_prevents_pair_publication(self):
-        for proof in ("guard", "frames", "launch_path", "tls_rotation", "sanitized", "phone_clone", "windows_sandbox", "viewer_path"):
+        for proof in ("guard", "frames", "launch_path", "tls_rotation", "sanitized", "phone_clone", "guest_rules", "windows_sandbox", "viewer_path"):
             with self.subTest(proof=proof):
                 self.setUp()
                 self.worker.bad_proof = proof
@@ -2678,11 +2712,42 @@ else:
     def test_rotated_tls_identity_is_mandatory_before_any_video_proof(self):
         document = {"cert": "same", "key": "private", "scene_token": "same-token"}
         with patch.multiple(guest, sanitized=lambda: True, guard=lambda: True,
-            ordering=lambda kind: None, launch_path_proof=lambda: True, renderer=lambda: {"image_id": IMAGE},
-            secret=lambda arn, region: document, cert_hash=lambda cert: cert,
+            ordering=lambda kind: None, launch_path_proof=lambda: True, guest_rules_proof=lambda: True,
+            renderer=lambda: {"image_id": IMAGE}, secret=lambda arn, region: document, cert_hash=lambda cert: cert,
             host_proof=lambda *args: self.fail("unsafe identity reached the GPU proof")):
             with self.assertRaisesRegex(RuntimeError, "not distinct"):
                 guest.verify("host", IMAGE, "a", "b", "region")
+
+    def test_a_host_loads_the_agents_own_rules_before_any_gpu_proof_and_removes_them(self):
+        script = "add table inet fcvm_fleet_guests\ndelete table inet fcvm_fleet_guests\ntable inet fcvm_fleet_guests {\n}"
+        def proof(printed=script, refused=None):
+            ran = []
+            def run(argv, **kwargs):
+                ran.append((argv, kwargs.get("input")))
+                return subprocess.CompletedProcess(argv, 1 if refused in argv else 0)
+            with patch.object(guest, "command", return_value=printed) as command, patch.object(guest.subprocess, "run", side_effect=run):
+                self.assertIs(guest.guest_rules_proof(), True)
+            # The text is the installed binary's, so it is the text its agent loads.
+            self.assertEqual(command.call_args.args[0][:3], ["fcvm", "fleet", "guest-rules"])
+            return ran
+        self.assertEqual(proof(), [(["nft", "-f", "-"], script + "\n"),
+                                   (["nft", "delete", "table", "inet", "fcvm_fleet_guests"], None)])
+        for arguments, message in (({"refused": "-f"}, "nft_fib_inet"), ({"refused": "delete"}, "not removed"),
+                                   ({"printed": "usage: fcvm"}, "prints no rules")):
+            with self.subTest(arguments), self.assertRaisesRegex(RuntimeError, message):
+                proof(**arguments)
+
+        # Only a host runs routed VMs under an agent, and it is asked before the GPU proofs.
+        for kind, asked in (("host", True), ("tile", False)):
+            order = []
+            def fail(*_):
+                order.append("renderer")
+                raise RuntimeError("stop here")
+            with self.subTest(kind=kind), patch.multiple(guest, sanitized=lambda: True, guard=lambda: True,
+                    ordering=lambda kind: None, launch_path_proof=lambda: True, renderer=fail,
+                    guest_rules_proof=lambda: order.append("rules")), self.assertRaisesRegex(RuntimeError, "stop here"):
+                guest.verify(kind, IMAGE, "a", "b", "region")
+            self.assertEqual(order, ["rules", "renderer"] if asked else ["renderer"])
 
     def test_the_viewer_path_is_a_host_proof_and_reports_its_failing_checks(self):
         for proofs in (("viewer-path",), ("frames",)):

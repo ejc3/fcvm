@@ -816,22 +816,8 @@ const BTRFS_IOC_SUBVOL_CREATE_V2: libc::c_ulong = ioc_write(
 /// `BTRFS_IOC_SUBVOL_CREATE_V2` on its parent directory, in this process. A parent that is
 /// not on btrfs answers ENOTTY, an existing `path` EEXIST.
 pub fn create_subvolume_blocking(path: &Path) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
-    let invalid = |why: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} {why}", path.display()),
-        )
-    };
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("has no file name"))?
-        .as_bytes();
-    if name.len() > BTRFS_SUBVOL_NAME_MAX || name.contains(&0) {
-        return Err(invalid("is not a name a subvolume can have"));
-    }
+    let name = subvolume_name(path)?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -840,6 +826,52 @@ pub fn create_subvolume_blocking(path: &Path) -> std::io::Result<()> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(parent)?;
+    subvolume_create_ioctl(&parent, name)
+}
+
+/// [`create_subvolume_blocking`] for the name `name` in the directory `parent` is a descriptor
+/// of, which may be an `O_PATH` one: the directory is reopened through `/proc/self/fd`, which
+/// names the inode the descriptor holds, so nothing looks the parent's path up again.
+pub fn create_subvolume_at(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = name.as_bytes();
+    check_subvolume_name(name, "the name")?;
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(format!("/proc/self/fd/{}", parent.as_raw_fd()))?;
+    subvolume_create_ioctl(&parent, name)
+}
+
+fn check_subvolume_name(name: &[u8], what: &str) -> std::io::Result<()> {
+    if name.is_empty() || name.len() > BTRFS_SUBVOL_NAME_MAX || name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} is not a name a subvolume can have"),
+        ));
+    }
+    Ok(())
+}
+
+fn subvolume_name(path: &Path) -> std::io::Result<&[u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
+    })?;
+    check_subvolume_name(name.as_bytes(), &path.display().to_string())?;
+    Ok(name.as_bytes())
+}
+
+fn subvolume_create_ioctl(parent: &std::fs::File, name: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
     let mut args = BtrfsIoctlVolArgsV2 {
         fd: 0,
         transid: 0,

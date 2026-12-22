@@ -2478,6 +2478,36 @@ mod power_tests {
         assert_eq!(super::fixed_hosts(&args.fixed_hosts), ["lab-box", "lab-2"]);
     }
 
+    /// An empty `FLEET_FIXED_HOSTS` names no host. A child reads it, this test again, so that
+    /// this process's environment is not written.
+    #[test]
+    fn an_empty_fixed_host_variable_names_no_host() {
+        const CHILD: &str = "FCVM_TEST_FIXED_HOSTS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let names = super::fixed_hosts(&coord(&[]).fixed_hosts);
+            println!("fixed hosts: {names:?}");
+            return;
+        }
+        for (value, names) in [("", "[]"), ("lab-box", "[\"lab-box\"]")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fleet::coord::power_tests::an_empty_fixed_host_variable_names_no_host",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("FLEET_FIXED_HOSTS", value)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(&format!("fixed hosts: {names}")),
+                "{value:?}: {}: {stdout}",
+                out.status
+            );
+        }
+    }
+
     #[test]
     fn the_fleet_sleeps_with_host_templates_or_when_told_to() {
         assert!(!super::power_managed(&coord(&[])));

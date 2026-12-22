@@ -30,6 +30,16 @@ WORKFLOW = (WORKFLOWS / "fleet-release-gate.yml").read_text()
 CHECK = (WORKFLOWS / "fleet-release-check.yml").read_text()
 
 
+def setUpModule():
+    """The CI runner's own GITHUB_* variables stay out: release_gate.py reads GITHUB_RUN_ATTEMPT and
+    GITHUB_RUN_ID, so a rerun of the job (attempt 2) decided differently in tests that set neither."""
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in [n for n in os.environ if n.startswith("GITHUB_")]:
+        del os.environ[name]
+
+
 class Lambda:
     """`aws lambda invoke` that records each payload and answers from a list."""
 

@@ -192,6 +192,11 @@ function emptyTile(): TileFlapState {
   };
 }
 
+/** A recent VM's duration, as its row in the rail says it: in seconds once ms would pass five digits. */
+export function fmtVmDuration(us: number): string {
+  return us < 99_999_950 ? `${(us / 1000).toFixed(1)} ms` : `${(us / 1_000_000).toFixed(1)} s`;
+}
+
 export function createStartsState(): StartsEngineState {
   const tiles: TileFlapState[] = new Array(BOARD_TILES);
   for (let i = 0; i < BOARD_TILES; i++) {
