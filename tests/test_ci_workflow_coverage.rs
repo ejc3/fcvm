@@ -4142,13 +4142,16 @@ fn workflow_jobs_reach_apt_only_through_the_script() {
                     );
                     // sudo resets the environment: without RUNNER_TEMP the call does not see
                     // the fallback the job's other calls moved to.
+                    // RUNNER_ENVIRONMENT picks the lock wait (120 s hosted, 600 s otherwise).
                     if line.contains("sudo ") {
-                        assert!(
-                            line.contains("RUNNER_TEMP="),
-                            "{file}: job `{job_label}` runs the script under sudo without \
-                             passing RUNNER_TEMP: `{}`",
-                            line.trim()
-                        );
+                        for var in ["RUNNER_TEMP=", "RUNNER_ENVIRONMENT="] {
+                            assert!(
+                                line.contains(var),
+                                "{file}: job `{job_label}` runs the script under sudo without \
+                                 passing {var}: `{}`",
+                                line.trim()
+                            );
+                        }
                     }
                 }
             }
@@ -5430,6 +5433,15 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
             check < installs,
             "{job}: the hash check must run before the install"
         );
+        // A move to the primary archive can change the plan, and apt takes a file in the
+        // directory on size alone, so files the plan does not name go before the install.
+        let prune = run
+            .find("apt-wanted.txt\" || sudo rm -f")
+            .unwrap_or_else(|| panic!("{job}: no removal of files the plan does not name"));
+        assert!(
+            prune < installs,
+            "{job}: files the plan does not name must be removed before the install"
+        );
         let restore = step("Restore apt archives");
         assert!(
             restore
@@ -5545,6 +5557,139 @@ fn ci_apt_verify_archives_fails_when_a_mismatched_file_cannot_be_removed() {
         !out.status.success(),
         "a failed removal must fail the script: {out:?}"
     );
+}
+
+/// A fake apt-get that records its calls and follows a plan, shared by the two tests below.
+fn fake_apt_for_follow_up(dir: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/bash
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  slow)
+    echo 'Get:9 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libcodec2-1.2 amd64 1.2.0-2build1 [8998 kB]'
+    exec sleep 5 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let etc = dir.join("etc-apt");
+    std::fs::create_dir_all(etc.join("sources.list.d")).unwrap();
+    std::fs::write(
+        etc.join("sources.list.d/ubuntu.sources"),
+        "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble\n",
+    )
+    .unwrap();
+    fake
+}
+
+fn run_follow_up(dir: &std::path::Path, plan: &[&str], args: &[&str]) -> Vec<String> {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let _ = std::fs::remove_file(dir.join("calls"));
+    let job = dir.join("runner-temp");
+    let _ = std::fs::remove_dir_all(&job);
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .args(args)
+        .env("APT_GET", dir.join("apt-get"))
+        .env("SUDO", "")
+        .env("APT_ETC", dir.join("etc-apt"))
+        .env("APT_LOCK_WAIT", "600")
+        .env("APT_ARCH", "amd64")
+        .env("APT_UPDATE_LIMIT_S", "0.3")
+        .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+        .env("RUNNER_TEMP", &job)
+        .env("APT_LOCK_RETRY_S", "0")
+        .env("APT_FETCH_RETRY_S", "0")
+        .output()
+        .expect("bash must be runnable");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    std::fs::read_to_string(dir.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `install --download-only` and `-d` ran with no limit, so a slow mirror never moved them.
+#[test]
+fn ci_apt_get_limits_a_download_only_install_and_runs_it_once() {
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-dl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    fake_apt_for_follow_up(&dir);
+    for flag in ["--download-only", "-d"] {
+        // A slow fetch, then the update on the primary archive, then the download again.
+        let calls = run_follow_up(
+            &dir,
+            &["slow", "ok", "ok"],
+            &["install", flag, "-y", "ffmpeg"],
+        );
+        assert_eq!(calls.len(), 3, "{flag}: {calls:?}");
+        assert!(
+            !calls[0].contains("Dir::Etc::sourcelist="),
+            "{flag}: {calls:?}"
+        );
+        assert!(calls[1].contains("Dir::Etc::sourcelist=") && calls[1].contains("update"));
+        assert!(calls[2].contains("Dir::Etc::sourcelist=") && calls[2].contains(flag));
+    }
+    // A healthy one is one call, not a download followed by a second pass.
+    let calls = run_follow_up(
+        &dir,
+        &["ok"],
+        &["install", "--download-only", "-y", "ffmpeg"],
+    );
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    // Printing and simulating stay as they are: no limit, no split.
+    let calls = run_follow_up(&dir, &["ok"], &["install", "--print-uris", "-y", "ffmpeg"]);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+}
+
+/// apt takes a file already in its archives directory on size alone. The caller verified the
+/// restored files against the plan of the archive the install then left, so a move to the
+/// primary archive empties the directory: a file of the same name and size but another hash
+/// could otherwise be installed unchecked. Without a move the files stay.
+#[test]
+fn ci_apt_get_empties_the_archives_directory_when_it_moves_to_the_primary_archive() {
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-arch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    fake_apt_for_follow_up(&dir);
+    let archives = dir.join("archives");
+    let reset = || {
+        let _ = std::fs::remove_dir_all(&archives);
+        std::fs::create_dir_all(archives.join("partial")).unwrap();
+        std::fs::write(archives.join("a_1_all.deb"), "a").unwrap();
+    };
+    let opt = format!("Dir::Cache::archives={}", archives.display());
+    let args = ["install", "-y", "-o", opt.as_str(), "ffmpeg"];
+
+    reset();
+    run_follow_up(&dir, &["ok", "ok"], &args);
+    assert!(
+        archives.join("a_1_all.deb").exists(),
+        "no move: the file stays"
+    );
+
+    reset();
+    let calls = run_follow_up(&dir, &["slow", "ok", "ok", "ok"], &args);
+    assert!(
+        calls.iter().any(|c| c.contains("Dir::Etc::sourcelist=")),
+        "{calls:?}"
+    );
+    assert!(
+        !archives.join("a_1_all.deb").exists(),
+        "a move must empty the directory"
+    );
+    assert!(archives.join("partial").is_dir(), "only *.deb files go");
 }
 
 /// The Lean model of the vCPU wake-up path (`verify/`) is checked by a workflow of its own,

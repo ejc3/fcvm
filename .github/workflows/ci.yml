@@ -580,7 +580,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/ci-apt-get.sh update -q
-          sudo DEBIAN_FRONTEND=noninteractive RUNNER_TEMP="$RUNNER_TEMP" SUDO= ./scripts/ci-apt-get.sh install -y -q --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" SUDO= ./scripts/ci-apt-get.sh install -y -q --no-install-recommends \
             libx264-dev libpng-dev libssl-dev
           make -C fleet/windows/bridge test-host
       - name: Phone container script tests (phone.sh serve, the GPU hook)
@@ -944,6 +944,13 @@ jobs:
           # restored file is checked here against the hash in the fresh package lists, and one
           # that does not match is removed and downloaded again.
           cached=$(./fcvm/scripts/ci-apt-verify-archives.sh "$APT_DIR" "$uris")
+          # A file the plan does not name is removed now, not after the install: if the install
+          # moves to the primary archive its plan can differ, and apt would take such a file on
+          # its size alone. ci-apt-get.sh also empties the directory at that move.
+          for f in "$APT_DIR"/*.deb; do
+            [ -e "$f" ] || continue
+            grep -qxF "$(basename "$f")" "${{ runner.temp }}/apt-wanted.txt" || sudo rm -f "$f"
+          done
           ls "$APT_DIR" > "${{ runner.temp }}/apt-before.txt"
           ./fcvm/scripts/ci-apt-get.sh install -y -o Dir::Cache::archives="$APT_DIR" $APT_PACKAGES
           # Keep only the files this package set needs, then hand the directory back for the cache save.
@@ -1338,6 +1345,13 @@ jobs:
           # restored file is checked here against the hash in the fresh package lists, and one
           # that does not match is removed and downloaded again.
           cached=$(./fcvm/scripts/ci-apt-verify-archives.sh "$APT_DIR" "$uris")
+          # A file the plan does not name is removed now, not after the install: if the install
+          # moves to the primary archive its plan can differ, and apt would take such a file on
+          # its size alone. ci-apt-get.sh also empties the directory at that move.
+          for f in "$APT_DIR"/*.deb; do
+            [ -e "$f" ] || continue
+            grep -qxF "$(basename "$f")" "${{ runner.temp }}/apt-wanted.txt" || sudo rm -f "$f"
+          done
           ls "$APT_DIR" > "${{ runner.temp }}/apt-before.txt"
           ./fcvm/scripts/ci-apt-get.sh install -y -o Dir::Cache::archives="$APT_DIR" $APT_PACKAGES
           # Keep only the files this package set needs, then hand the directory back for the cache save.
