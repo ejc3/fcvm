@@ -1830,7 +1830,7 @@ admission, within 5 s:
 Anything else, a token that has expired and one made with a key the coordinator no longer sends
 among them, closes the socket with 1008 before anything is sent. The token is checked when the
 socket opens, not while it runs: new keys leave the sockets that are open. One socket a viewer: a
-newer one closes the older with 1008. The keys come with the coordinator's scene; the agent gives
+newer one of the same name under the same key closes the older with 1008. The keys come with the coordinator's scene; the agent gives
 them to the module, and the module to the frame process on its standard input, at its start and at
 every change, never in an argument, the environment or a log. Without a key the socket answers
 `503` (`{"error":"no admission keys yet"}`), no image is given, and the process does not say it
@@ -1888,8 +1888,8 @@ Viewer to host:
 socket" under "Starts mode") answers `200`, `Content-Type: image/jpeg`, `Cache-Control: no-store`:
 the screenshot as the renderer returned it (1280x720, JPEG quality 80; 17 to 160 KB a page in the
 recorded campaign). The grant opens that image once, within 60 s, while the socket it came over is
-open; a socket keeps at most 16 unused ones a tile, the newest. Any other request for `/shot` is
-`401` with no body. Each tile keeps its four most recent distinct images: an image the tile no
+open; a socket keeps its newest unused ones, 16 times the number of tiles. A `GET` without such a
+grant is `401` with no body, and another method `405`. Each tile keeps its four most recent distinct images: an image the tile no
 longer shows is there until the tile has moved on four images further (four other images have been
 its latest since), and answers `404` after that. The same image again is not a further one. Any
 other path answers `404`. There is no thumbnail in version
@@ -2073,8 +2073,9 @@ decide.
 `/starts/v1` takes `{"admit": "<direct token>"}` (the coordinator's `admission` message) as its
 first message within 5 s and closes with 1008 without a valid one. It answers `503` while the
 host has no admission key. A later list with no usable key (`POST /admit-keys`: `422`) changes
-nothing: the demo keeps the keys it has, the host goes on reporting it, and its agent posts the
-list again after waits that double from 250 ms to 30 s. The demo's plain listener, on
+nothing: the demo keeps the keys it has and the host goes on reporting it. The agent gives a demo
+the last list that had a usable key, and posts one the demo refuses again after waits that double
+from 250 ms to 30 s. The demo's plain listener, on
 loopback, asks for no admission.
 
 #### Content of an admitted socket

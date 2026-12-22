@@ -23,7 +23,7 @@ to --out; the exit status is 1 when any fails.
   frames           with --frames ADDR:PORT (the module's plain frame socket listener,
                    `--renders-arg=--frames-listen=...`): a WebSocket there gets the hello with
                    the module's pages, then a `render` with `ok` for every tile of each side;
-                   each tile's image (`GET /shot/...`) is a JPEG of --viewport; a larger `want`
+                   each tile's image (`GET /shot` with the render's grant) is a JPEG of --viewport; a larger `want`
                    lowers the rate of `render` messages; and one connection more than the
                    per-source limit is refused with 503 and its JSON reason
   frames-bound     with --frames and the frames case's listener: past every cap of the frame
@@ -497,7 +497,7 @@ def admission_problems(addr, admission, shot, wait=10.0):
     def opened(ws):
         """A grant of `ws`'s that opened its image (a 404 is one whose tile moved on)."""
         for _ in range(8):
-            grant = next_grant(ws)
+            grant = next_grant(ws, wait)
             if grant is None or image(grant) == 200:
                 return grant
         return None
@@ -505,16 +505,18 @@ def admission_problems(addr, admission, shot, wait=10.0):
     first, other = Ws(addr, admission.first("same")), Ws(addr, admission.first())
     try:
         used = opened(first)
-        theirs = next_grant(other)
-        if used is None or theirs is None:
-            return problems + ["no grant opened an image: the refusals cannot be checked"]
-        mixed = next_grant(first).rsplit(".", 1)[0] + "." + theirs.rsplit(".", 1)[1]
+        theirs, mine = next_grant(other, wait), next_grant(first, wait)
+        if None in (used, theirs, mine):
+            return problems + ["no grant arrived, or none opened an image: the refusals cannot be checked"]
+        mixed = mine.rsplit(".", 1)[0] + "." + theirs.rsplit(".", 1)[1]
         for what, grant in (("no grant", None), ("an admission", good), ("a used grant", used),
                             ("a forged grant", used.rsplit(".", 1)[0] + "." + "A" * 43),
                             ("one socket's grant with another's mac", mixed)):
             if (status := image(grant)) != 401:
                 problems.append(f"an image with {what} answered {status}, not 401")
-        left = next_grant(first)
+        left = next_grant(first, wait)
+        if left is None:
+            problems.append("no grant arrived to hold past its socket's end: that refusal cannot be checked")
         newer = Ws(addr, admission.first("same"))
         try:
             until = time.monotonic() + wait
@@ -526,7 +528,7 @@ def admission_problems(addr, admission, shot, wait=10.0):
                 problems.append(f"a viewer's older socket was closed with {closed.code}, not 1008")
         finally:
             newer.close()
-        if (status := image(left)) != 401:
+        if left is not None and (status := image(left)) != 401:
             problems.append(f"an image with a closed socket's grant answered {status}, not 401")
     finally:
         first.close()

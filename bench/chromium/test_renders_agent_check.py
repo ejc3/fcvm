@@ -110,9 +110,11 @@ class StandInFrames:
     being loopback for all of them). `holes` names the checks it does not make."""
 
     def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=(), wrong_hash=False, hold_s=None,
-                 no_images=False, fail_with=None, render_s=0.0, holes=()):
+                 no_images=False, fail_with=None, render_s=0.0, holes=(), renders=None):
         import socketserver
         self.admission, self.holes = check.Admission(), holes
+        # with renders, a socket is sent that many and no more
+        self.renders = renders
         # of each grant unused, its socket and image; of each viewer, its socket
         self.grants, self.viewers = {}, {}
         self.pages = pages
@@ -297,7 +299,7 @@ class StandInFrames:
         self.send(sock, {"type": "hello", "v": 1, "pages": self.pages, "sides": ["fcvm", "kitesurf"],
                          "shot": "/shot"})
         per_tile = 0.5
-        last = {}
+        last, sent = {}, 0
         sock.settimeout(0.01)
         tiles = [(s, p["id"]) for s in ("fcvm", "kitesurf") for p in self.pages]
         if self.render_s:
@@ -322,7 +324,10 @@ class StandInFrames:
                 return  # a frame this small server does not take: the flood's oversized one
             now = time.monotonic()
             for side, page in tiles:
+                if self.renders is not None and sent >= self.renders:
+                    break
                 if now - last.get((side, page), 0) >= max(per_tile, self.render_s):
+                    sent += 1
                     last[(side, page)] = now
                     with self.lock:
                         self.seq += 1
@@ -403,6 +408,16 @@ class FramesCase(unittest.TestCase):
                 found = " ".join(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0))
                 self.assertIn(words, found)
         frames = self.stand_in()
+        self.assertEqual(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0), [])
+
+    def test_a_check_that_was_given_no_grant_to_check_with_fails(self):
+        # the first socket needs three: the used one, the mixed one and the one it holds as it closes
+        for renders in (0, 1, 2):
+            with self.subTest(renders=renders):
+                frames = self.stand_in(renders=renders)
+                found = " ".join(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0))
+                self.assertIn("no grant", found)
+        frames = self.stand_in(renders=3)
         self.assertEqual(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0), [])
 
     def test_an_admission_is_signed_as_the_coordinator_signs_it(self):
