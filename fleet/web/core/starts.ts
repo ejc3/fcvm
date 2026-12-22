@@ -150,6 +150,16 @@ export interface StartsEngineState {
   followSelectedTile: boolean;
   /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
   flipsInLastStep: number;
+  /**
+   * Set when the stream moves to another host: the next hydrating keyframe in Ping mode leaves a
+   * tile the host has not drawn yet showing its last face instead of clearing it.
+   */
+  keepFacesOnHydrate: boolean;
+  /**
+   * The mode and scene the page asked a new host for. Until a keyframe in them arrives the
+   * host's other frames do not change the board or the mode the page shows.
+   */
+  holdIdentity: { mode: StartsSubMode; sceneId: number } | null;
 }
 
 function emptyTile(): TileFlapState {
@@ -211,6 +221,8 @@ export function createStartsState(): StartsEngineState {
     pinnedLineage: null,
     followSelectedTile: false,
     flipsInLastStep: 0,
+    keepFacesOnHydrate: false,
+    holdIdentity: null,
   };
 }
 
@@ -260,6 +272,41 @@ export function markStartsReconnect(state: StartsEngineState): void {
   state.needsHydration = true;
   state.expectRebaseSeq = true;
   state.connectedCoordSec = null;
+  state.keepFacesOnHydrate = true;
+}
+
+/**
+ * The stream now comes from another host, whose clock and sequence numbers are its own. Settle
+ * what is queued (each receipt is already counted at its reveal, so nothing is lost), then forget
+ * the old host's time: playout reference, per-tile reveal watermarks, flip and teardown stamps,
+ * the open FNV-64 seconds and the sequence number. The board keeps every face it shows.
+ */
+export function rebaseStartsClock(state: StartsEngineState): void {
+  const queued = state.pending.splice(0);
+  if (queued.length > 1) {
+    queued.sort((a, b) => a.revealAtMs - b.revealAtMs || a.receipt.vmSeq - b.receipt.vmSeq);
+  }
+  for (let i = 0; i < queued.length; i++) {
+    applyPendingEvent(state, queued[i]!, false);
+  }
+  state.latestCoordMs = 0;
+  state.lastSeq = 0;
+  state.accumBySec.clear();
+  for (let i = 0; i < state.tiles.length; i++) {
+    const tile = state.tiles[i]!;
+    tile.watermarkMs = -1e9;
+    tile.watermarkSeq = 0;
+    tile.flipAtMs = -1e9;
+    tile.goneAtMs = -1e9;
+    tile.prevR = tile.r;
+    tile.prevG = tile.g;
+    tile.prevB = tile.b;
+    tile.prevGlyph = tile.glyph;
+  }
+}
+
+function isBlankFace(board: Uint8Array, o: number): boolean {
+  return board[o] === 22 && board[o + 1] === 24 && board[o + 2] === 28 && board[o + 3] === 32;
 }
 
 /** Ingest one decoded binary stream frame into `state` (mutates in place for zero-GC 60 fps). */
@@ -268,10 +315,19 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   if (frameCoordMs > state.latestCoordMs) {
     state.latestCoordMs = frameCoordMs;
   }
-  state.mode = frame.mode;
-  state.audioSyncActive = (frame.flags & STREAM_FLAG_AUDIO_SYNC) !== 0;
-  state.ramDiskMode = (frame.flags & STREAM_FLAG_RAM_DISK) !== 0;
-  state.simulated = (frame.flags & STREAM_FLAG_SIMULATED) !== 0;
+  const held = state.holdIdentity;
+  if (held !== null && frame.kind === "keyframe" && frame.mode === held.mode && frame.sceneId === held.sceneId) {
+    state.holdIdentity = null;
+  }
+  // A new host has been asked for the mode and scene the page shows: until it answers with a
+  // keyframe in them, its frames in another mode do not move the page's mode or its board.
+  const holding = state.holdIdentity !== null && frame.mode !== state.holdIdentity.mode;
+  if (!holding) {
+    state.mode = frame.mode;
+    state.audioSyncActive = (frame.flags & STREAM_FLAG_AUDIO_SYNC) !== 0;
+    state.ramDiskMode = (frame.flags & STREAM_FLAG_RAM_DISK) !== 0;
+    state.simulated = (frame.flags & STREAM_FLAG_SIMULATED) !== 0;
+  }
 
   if (frame.kind === "gap") {
     state.gapCount += 1;
@@ -298,6 +354,9 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   }
 
   if (frame.kind === "keyframe") {
+    if (state.holdIdentity !== null && (frame.mode !== state.holdIdentity.mode || frame.sceneId !== state.holdIdentity.sceneId)) {
+      return;
+    }
     if (state.connectedCoordSec === null && frame.baseUs > 0) {
       state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
     }
@@ -315,9 +374,12 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         state.pending[i]!.rawFlags |= REC_FLAG_STALE_BOARD;
       }
       const n = Math.min(BOARD_TILES, frame.cols * frame.rows);
+      const keepFaces = state.keepFacesOnHydrate && frame.mode === "ping";
+      state.keepFacesOnHydrate = false;
       for (let i = 0; i < n; i++) {
         const o = i * 4;
         const tile = state.tiles[i]!;
+        if (keepFaces && isBlankFace(frame.board, o)) continue;
         tile.r = frame.board[o]!;
         tile.g = frame.board[o + 1]!;
         tile.b = frame.board[o + 2]!;
@@ -374,7 +436,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     const isConnectPartial =
       isFirstPartialSec || (state.connectedCoordSec !== null && s.secUnix <= state.connectedCoordSec);
     state.lastSummary = s;
-    state.sceneId = s.sceneId;
+    if (!holding) state.sceneId = s.sceneId;
     state.rateHistory.push(s.verifiedCount);
     if (state.rateHistory.length > 60) {
       state.rateHistory.shift();

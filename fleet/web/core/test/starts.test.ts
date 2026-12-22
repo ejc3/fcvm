@@ -35,6 +35,7 @@ import {
   pickContrastInk,
   pinSpecificReceipt,
   pinTileSelection,
+  rebaseStartsClock,
   setFollowSelectedTile,
   tileToVisualCell,
   visualCellToTile,
@@ -1637,5 +1638,108 @@ describe("starts binary protocol", () => {
     expect(src).toContain("seat_free");
     expect(src).toContain("starts-seat-reload");
     expect(src).toContain("window.location.reload()");
+  });
+});
+
+describe("the stream moves to another host", () => {
+  const blankBoard = () => {
+    const b = new Uint8Array(BOARD_TILES * 4);
+    for (let i = 0; i < BOARD_TILES; i++) b.set([22, 24, 28, 32], i * 4);
+    return b;
+  };
+  const keyframe = (over: Partial<Extract<StreamFrame, { kind: "keyframe" }>>): StreamFrame => ({
+    kind: "keyframe",
+    mode: "ping",
+    flags: 0,
+    seq: 1,
+    baseUs: 5_000_000,
+    cols: BOARD_COLS,
+    rows: BOARD_ROWS,
+    sceneId: 0,
+    board: blankBoard(),
+    lineages: [],
+    ...over,
+  });
+  const paintedState = () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, keyframe({}));
+    ingestStreamFrame(state, { kind: "tick", mode: "ping", flags: 0, seq: 2, baseUs: 5_000_000, records: [sampleRec({ tile: 20, r: 235, g: 75, b: 65, tStartDu: -36_210 })] });
+    advancePlayout(state, 6_000);
+    return state;
+  };
+
+  it("leaves a tile its face when the new host's first Ping keyframe has not drawn it yet", () => {
+    const state = paintedState();
+    expect(state.totalVerified).toBe(1);
+    markStartsReconnect(state);
+    rebaseStartsClock(state);
+    ingestStreamFrame(state, keyframe({ seq: 40, baseUs: 90_000_000 }));
+    expect([state.tiles[20]!.r, state.tiles[20]!.g, state.tiles[20]!.b]).toEqual([235, 75, 65]);
+    expect(state.tiles[21]!.r).toBe(22);
+    // Only that one keyframe: a later one is the host's board again.
+    const lit = keyframe({ seq: 41, baseUs: 91_000_000 });
+    ingestStreamFrame(state, lit);
+    expect(state.totalVerified).toBe(1);
+  });
+
+  it("takes the new host's faces where it has drawn them, and every face in Show", () => {
+    const state = paintedState();
+    markStartsReconnect(state);
+    rebaseStartsClock(state);
+    const board = blankBoard();
+    board.set([10, 20, 30, 65], 20 * 4);
+    ingestStreamFrame(state, keyframe({ seq: 40, baseUs: 90_000_000, board }));
+    expect([state.tiles[20]!.r, state.tiles[20]!.glyph]).toEqual([10, 65]);
+
+    const show = paintedState();
+    markStartsReconnect(show);
+    rebaseStartsClock(show);
+    ingestStreamFrame(show, keyframe({ mode: "show", sceneId: 1, seq: 40, baseUs: 90_000_000 }));
+    expect(show.tiles[20]!.r).toBe(22);
+  });
+
+  it("settles queued receipts and forgets the old host's clock, sequence and open seconds", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, keyframe({ seq: 100 }));
+    ingestStreamFrame(state, { kind: "tick", mode: "ping", flags: 0, seq: 101, baseUs: 5_000_000, records: [sampleRec({ tile: 20, tStartDu: -36_210 })] });
+    expect(state.pending.length).toBe(1);
+    expect(state.accumBySec.size).toBe(1);
+    markStartsReconnect(state);
+    rebaseStartsClock(state);
+    // The queued receipt is counted and drawn, not dropped.
+    expect(state.pending.length).toBe(0);
+    expect(state.totalVerified).toBe(1);
+    expect(state.tiles[20]!.hasReceipt).toBe(true);
+    expect(state.accumBySec.size).toBe(0);
+    expect(state.latestCoordMs).toBe(0);
+    // A host whose sequence starts elsewhere is no gap, and its earlier clock reveals on its tile.
+    ingestStreamFrame(state, keyframe({ seq: 7, baseUs: 1_000_000 }));
+    ingestStreamFrame(state, { kind: "tick", mode: "ping", flags: 0, seq: 8, baseUs: 1_000_000, records: [sampleRec({ tile: 20, r: 1, g: 2, b: 3, vmSeq: 1, tStartDu: -36_210 })] });
+    advancePlayout(state, 1_600);
+    expect(state.gapCount).toBe(0);
+    expect(state.totalVerified).toBe(2);
+    expect([state.tiles[20]!.r, state.tiles[20]!.g, state.tiles[20]!.b]).toEqual([1, 2, 3]);
+  });
+
+  it("keeps the mode the page asked a new host for until it answers in it", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, keyframe({ mode: "show", sceneId: 1, flags: 0 }));
+    expect(state.mode).toBe("show");
+    markStartsReconnect(state);
+    rebaseStartsClock(state);
+    state.holdIdentity = { mode: "show", sceneId: 1 };
+    // The new host's board is Ping, scene 0: neither the mode nor the board changes.
+    ingestStreamFrame(state, keyframe({ seq: 9, baseUs: 9_000_000 }));
+    expect(state.mode).toBe("show");
+    expect(state.sceneId).toBe(1);
+    expect(state.appliedBoardMode).toBe("show");
+    expect(state.needsHydration).toBe(true);
+    // Its keyframe in Show, scene 1 ends the hold and hydrates.
+    const board = blankBoard();
+    board.set([1, 2, 3, 66], 5 * 4);
+    ingestStreamFrame(state, keyframe({ mode: "show", sceneId: 1, seq: 10, baseUs: 9_100_000, board }));
+    expect(state.holdIdentity).toBeNull();
+    expect(state.needsHydration).toBe(false);
+    expect(state.tiles[5]!.glyph).toBe(66);
   });
 });
