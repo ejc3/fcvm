@@ -1680,7 +1680,10 @@ class FleetCauseTests(unittest.TestCase):
     def test_the_scaling_components_are_the_coordinators(self):
         source = (Path(smoke.__file__).resolve().parent.parent.parent / "src/fleet/coord/hosts.rs").read_text()
         arms = dict(re.findall(r'HostClass::(\w+) => "(scale[a-z-]*)"', source))
-        self.assertEqual(arms, {"Gpu": smoke.GPU_SCALING[0], "Renders": smoke.scaling("pages")[0]})
+        self.assertEqual(arms, {"Gpu": smoke.GPU_SCALING[0], "Renders": smoke.scaling("pages")[0],
+                                "Starts": "scale-starts"})
+        # The smoke probes Starts on a GPU host, so its cause is the GPU hosts' scaling.
+        self.assertEqual(smoke.scaling("starts"), smoke.GPU_SCALING)
 
     def test_the_job_summaries_show_the_cause(self):
         root = Path(smoke.__file__).resolve().parent.parent.parent
