@@ -5,8 +5,8 @@
 //! A dialed agent names its host in its hello, and the coordinator checks that name
 //! ([`AgentIdentity`]): with host templates configured, it must be an EC2 instance of this
 //! fleet's hosts (`Purpose=fcvm-fleet-host`, `Purpose=fcvm-fleet-renders` for pages mode's
-//! host or `Purpose=fcvm-fleet-starts` for the Starts host, and `Fleet=<--fleet-name>`, pending or running), and
-//! the connection must come from that instance (its public IPv4 address, or one of its IPv6
+//! host or `Purpose=fcvm-fleet-starts` for the Starts host, and `Fleet=<--fleet-name>`,
+//! pending or running), and the connection must come from that instance (its public IPv4 address, or one of its IPv6
 //! addresses or delegated prefixes, as `CF-Connecting-IP` names it). A host of another fleet
 //! cannot join, and a machine holding a stolen agent token cannot pass for a host by naming
 //! its instance id, which snapshots show. A refusal is logged at warn with
@@ -142,7 +142,8 @@ pub struct FleetGroup {
 /// An agent's host must be one of this fleet's hosts: an EC2 instance, pending or running,
 /// that a group's driver lists in one of the group's regions (`Purpose=fcvm-fleet-host` for
 /// the GPU hosts, `Purpose=fcvm-fleet-renders` for pages mode's host,
-/// `Purpose=fcvm-fleet-starts` for the Starts host, and `Fleet=<fleet>`). Every group's regions are listed at once, and the first listing that
+/// `Purpose=fcvm-fleet-starts` for the Starts host, and `Fleet=<fleet>`). Every group's
+/// regions are listed at once, and the first listing that
 /// names the host decides, so a hello waits for its own region's listing, not the slowest. A
 /// region whose listing fails is passed over and reported to its group's launcher; a host
 /// found nowhere is refused once every listing has answered, naming the failed listings, and
