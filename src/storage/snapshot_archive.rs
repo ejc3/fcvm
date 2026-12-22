@@ -1689,6 +1689,33 @@ struct Positioned<R> {
     at: u64,
 }
 
+/// Where the data of an archive's image disk starts, once a reader has read the disk's map.
+#[derive(Clone, Copy)]
+struct ImageDiskData {
+    at: u64,
+    len: u64,
+}
+
+impl ImageDiskData {
+    /// `error`, with what to do about an archive that `snapshot export --without-image-disk`
+    /// wrote. Without the disk's data such a stream goes wrong somewhere behind the disk's map,
+    /// and it cannot say itself that the data was left out: it is the whole archive once the
+    /// data is back. An error of the input itself, and another reader's, say enough.
+    fn explain(self, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<StoppedByAnother>() || error.chain().any(|cause| cause.is::<std::io::Error>())
+        {
+            return error;
+        }
+        let Self { at, len } = self;
+        error.context(format!(
+            "the archive cannot be read past the map of its image disk. If `fcvm snapshot \
+             export --without-image-disk` wrote it, the disk's data is missing: put those \
+             {len} bytes in at byte {at} of the archive, or export the snapshot again without \
+             that option. If not, the archive is incomplete or damaged"
+        ))
+    }
+}
+
 impl<R: Read> Read for Positioned<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let count = self.inner.read(buf)?;
@@ -1741,6 +1768,8 @@ pub struct ArchiveReader<R: Read> {
     names: HashSet<String>,
     current: Option<OpenEntry>,
     externals_seen: usize,
+    /// Set from the image disk's map on.
+    image_disk: Option<ImageDiskData>,
     verified: bool,
     failed: bool,
     buffers: Buffers,
@@ -1786,6 +1815,7 @@ impl<R: Read> ArchiveReader<R> {
             names: HashSet::from([MANIFEST_NAME.to_string()]),
             current: None,
             externals_seen: 0,
+            image_disk: None,
             verified: false,
             failed: false,
             piece: None,
@@ -1812,6 +1842,15 @@ impl<R: Read> ArchiveReader<R> {
         let result = self.advance();
         self.note(&result);
         result
+    }
+
+    /// `result` of reading the archive's structure, whose error also names what is missing when
+    /// the archive has no data for its image disk.
+    fn explained<T>(&self, result: Result<T>) -> Result<T> {
+        match self.image_disk {
+            Some(disk) => result.map_err(|error| disk.explain(error)),
+            None => result,
+        }
     }
 
     /// Remember a failure, and have the other readers of this archive stop.
@@ -1872,6 +1911,7 @@ impl<R: Read> ArchiveReader<R> {
                 names: HashSet::new(),
                 current: Some(entry),
                 externals_seen: 0,
+                image_disk: self.image_disk,
                 verified: false,
                 failed: false,
                 piece: None,
@@ -2018,12 +2058,13 @@ impl<R: Read> ArchiveReader<R> {
         }
         self.read_past()?;
 
-        let Some(entry) = read_entry_headers(&mut self.input)? else {
-            bail!(
+        let headers = read_entry_headers(&mut self.input).and_then(|entry| {
+            entry.context(
                 "the archive ends without trailer.json: the export did not finish, so \
-                 nothing in it can be trusted"
-            );
-        };
+                 nothing in it can be trusted",
+            )
+        });
+        let entry = self.explained(headers)?;
         ensure!(
             self.names.insert(entry.name.clone()),
             "the archive has two entries named {:?}",
@@ -2065,6 +2106,14 @@ impl<R: Read> ArchiveReader<R> {
         }
         let runs = read_sparse_map(&mut self.input, &entry.name, len, entry.stored)?;
         let data_len = runs.iter().map(|run| run.len).sum();
+        if let EntryName::External(index) = &name {
+            if self.manifest.externals[*index].role == ExternalRole::ImageDisk && data_len > 0 {
+                self.image_disk = Some(ImageDiskData {
+                    at: self.input.at,
+                    len: data_len,
+                });
+            }
+        }
         self.current = Some(OpenEntry {
             len,
             stored: entry.stored,
@@ -2095,11 +2144,12 @@ impl<R: Read> ArchiveReader<R> {
         }
         entry.read_from = true;
         let Some(len) = entry.lengths.next() else {
-            read_padding(
+            let padded = read_padding(
                 &mut self.input,
                 padding(entry.stored),
                 &format!("the padding after {}", entry.name),
-            )?;
+            );
+            self.explained(padded)?;
             let entry = self.current.take().expect("checked above");
             self.read.push(ReadEntry::Here {
                 name: entry.name,
@@ -2111,11 +2161,13 @@ impl<R: Read> ArchiveReader<R> {
             return Ok(None);
         };
         let mut buffer = self.buffers.take();
-        read_full(
+        let filled = read_full(
             &mut self.input,
             &mut buffer.bytes[..len],
             &format!("the data of {}", entry.name),
-        )?;
+        );
+        self.explained(filled)?;
+        let entry = self.current.as_mut().expect("checked above");
         let loaded = Arc::new(Loaded {
             buffer,
             len,

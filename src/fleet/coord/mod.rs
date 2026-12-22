@@ -1117,6 +1117,8 @@ fn set_at(event: &mut Event, t: u64) {
         | Event::Burn { at, .. }
         | Event::BudgetDrill { at, .. }
         | Event::HostsExpected { at, .. }
+        | Event::HostLaunched { at, .. }
+        | Event::HostsRetired { at, .. }
         | Event::Ec2Health { at, .. }
         | Event::LambdaHealth { at, .. }
         | Event::Published { at, .. } => *at = t,
@@ -1334,21 +1336,22 @@ pub fn start_with_lambda(
         ec2,
         lambda,
         ec2_aggregate_local,
-        power.into_iter().collect(),
+        power.into_iter().collect::<Vec<_>>(),
         names,
     )
 }
 
 /// [`start_with_lambda`] with any number of host groups (`groups`): the GPU hosts, pages
 /// mode's host and the Starts host, each launched and terminated by its own [`hosts::run`],
-/// the first two over the fleet's power state and the last over the demand for it.
+/// the first two over the fleet's power state and the last over the demand for it. Regions
+/// that only hold hosts of an earlier start are emptied ([`hosts::retire`]).
 pub fn start_with_groups(
     state: State,
     store: Option<store::StoreTx>,
     ec2: Option<Arc<dyn ec2::Ec2Driver>>,
     lambda: Option<Arc<dyn ec2::Ec2Driver>>,
     ec2_aggregate_local: Option<String>,
-    groups: Vec<hosts::HostConfig>,
+    groups: impl Into<hosts::HostGroups>,
     names: Option<Names>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
     start_with_clock(
@@ -1371,7 +1374,7 @@ pub fn start_with_clock(
     ec2: Option<Arc<dyn ec2::Ec2Driver>>,
     lambda: Option<Arc<dyn ec2::Ec2Driver>>,
     ec2_aggregate_local: Option<String>,
-    groups: Vec<hosts::HostConfig>,
+    groups: impl Into<hosts::HostGroups>,
     names: Option<Names>,
     clock: Box<dyn Fn() -> u64 + Send>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
@@ -1386,6 +1389,10 @@ pub fn start_with_clock(
     let (broadcast_layout_tx, broadcast_layout_rx) = watch::channel(None);
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let (starts_power_tx, starts_power_rx) = watch::channel(starts_power(&state).to_string());
+    let hosts::HostGroups {
+        launched: groups,
+        retired,
+    } = groups.into();
     let mut draining_tx = DrainNotices::default();
     let draining_rx: Vec<_> = groups.iter().map(|_| draining_tx.subscribe()).collect();
     let mut hellos_tx = AgentHellos::default();
@@ -1394,6 +1401,20 @@ pub fn start_with_clock(
     let (budget_tx, budget_rx) = watch::channel(state.fleet.budget.body());
     let (owned_tx, owned_rx) = watch::channel(store.is_none());
     let mut state = state;
+    // Hosts launched just before this start, which EC2's lists may not name yet.
+    let now = clock();
+    let launched: Vec<_> = groups
+        .iter()
+        .map(|g| hosts::launched_before(&state.fleet.host_launches, g.class, &g.regions, now))
+        .collect();
+    // Kept in the state, so a later start without a group's templates still finds its hosts.
+    for g in &groups {
+        let known = &mut state.fleet.host_regions;
+        known
+            .entry(g.class.purpose().into())
+            .or_default()
+            .extend(g.regions.iter().cloned());
+    }
     // With named launches, tiles' frame URLs are the launches' published names.
     state.config.names_published = names.is_some();
     let actor = Actor::new(
@@ -1472,20 +1493,25 @@ pub fn start_with_clock(
             }
         });
     }
-    for ((cfg, draining), hellos) in groups.into_iter().zip(draining_rx).zip(hellos_rx) {
+    let channels = draining_rx.into_iter().zip(hellos_rx).zip(launched);
+    for (cfg, ((draining, hellos), recent)) in groups.into_iter().zip(channels) {
         // The Starts host runs while it is watched, the other classes while the fleet is awake.
         let power = match cfg.class {
             hosts::HostClass::Starts => starts_power_rx.clone(),
             hosts::HostClass::Gpu | hosts::HostClass::Renders => power_rx.clone(),
         };
-        tokio::spawn(hosts::run(
+        tokio::spawn(hosts::run_from(
             cfg,
             power,
             draining,
             hellos,
             hosts_owned.clone(),
+            recent,
             handle.clone(),
         ));
+    }
+    for r in retired {
+        tokio::spawn(hosts::retire(r, hosts_owned.clone(), handle.clone()));
     }
     (handle, task)
 }
@@ -1552,6 +1578,25 @@ pub fn power_managed(args: &FleetCoordArgs) -> bool {
         || !args.renders_templates.is_empty()
         || !args.starts_templates.is_empty()
         || args.sleep_when_idle
+}
+
+/// Whether nothing can render the wall: the only hosts it launches are pages mode's and the
+/// Starts host, it has no EC2 or Lambda tile and starts no agent, and no fixed host may dial
+/// it (with a host group every other name is refused).
+pub fn no_wall(args: &FleetCoordArgs) -> bool {
+    !(args.renders_templates.is_empty() && args.starts_templates.is_empty())
+        && args.host_templates.is_empty()
+        && args.ec2 == crate::cli::FleetEc2::None
+        && args.lambda == crate::cli::FleetLambda::None
+        && args.agent_cmds.is_empty()
+        && fixed_hosts(&args.fixed_hosts).is_empty()
+}
+
+/// The names `--fixed-host` gives. An empty one, which an empty `FLEET_FIXED_HOSTS` parses to,
+/// names no host.
+pub fn fixed_hosts(names: &[String]) -> Vec<String> {
+    let names = names.iter().map(|h| h.trim());
+    names.filter(|h| !h.is_empty()).map(String::from).collect()
 }
 
 /// Whether this coordinator has a Starts host class: it was given a `--starts-template`.
@@ -1738,6 +1783,12 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     };
     // The host groups, checked before anything starts.
     let groups = host_groups(&args)?;
+    if let Some(id) = fixed_hosts(&args.fixed_hosts)
+        .iter()
+        .find(|h| h.starts_with("i-"))
+    {
+        bail!("--fixed-host {id} names an instance id, whose agent is checked by its tags and address; a fixed host is one the coordinator does not launch");
+    }
     if args.ec2_aggregate_listen.is_some()
         && args.ec2_aggregate_url.is_none()
         && !args.ec2_aggregate_tls
@@ -1788,6 +1839,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         camera_seed: args.camera_seed,
         max_borrowed: args.max_borrowed,
         power_managed: power_managed(&args),
+        no_wall: no_wall(&args),
         starts_class: starts_class(&args),
         idle_scale_down_secs: args.idle_scale_down,
         sleep_without_new_viewer_secs: args.sleep_without_new_viewer,
@@ -1805,7 +1857,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     }
     // What the certificate covers, where its DNS-01 records go, and the tiles' health zone.
     let tls = cert::plan(&args)?;
-    let meter = spend::meter(&args)?;
+    let mut meter = spend::meter(&args)?;
     let checker: Arc<dyn text_check::TextChecker> = match args.text_check {
         FleetTextCheck::None => Arc::new(text_check::NoCheck),
         FleetTextCheck::Bedrock => {
@@ -1860,6 +1912,14 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             None => (State::new(config, now_ms()), None),
         },
     };
+    // Regions an earlier start launched hosts in and no template names now.
+    let groups = hosts::HostGroups::with_retired(groups, &state.fleet.host_regions, |class| {
+        let driver = hosts::AwsHosts::without_templates(args.fleet_name.clone(), class)?;
+        Ok(Arc::new(driver))
+    })?;
+    if let Some(m) = &mut meter {
+        m.retire(&groups.retired);
+    }
     // The renderers' scene token, from the certificate secret (fleet/PROTOCOL.md, "Access").
     let scene_token = match &args.tls_secret {
         Some(secret) => {
@@ -1956,22 +2016,25 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         .ec2_aggregate_listen
         .as_ref()
         .map(|l| format!("ws://{l}/frames"));
-    // With host templates the coordinator launches its GPU hosts, so a dialed agent must be on
-    // one of them.
-    let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.is_empty()).then(|| {
-        Arc::new(agents::FleetHosts {
-            groups: groups
-                .iter()
-                .map(|p| agents::FleetGroup {
-                    class: p.class,
-                    driver: p.driver.clone(),
-                    regions: p.regions.clone(),
-                    failures: Some(p.hello_failures.reporter()),
-                })
-                .collect(),
-            fleet: args.fleet_name.clone(),
-        }) as Arc<dyn agents::AgentIdentity>
-    });
+    // With host templates the coordinator launches its hosts, so a dialed agent must be on one
+    // of them or on a fixed host named to it.
+    let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.launched.is_empty())
+        .then(|| {
+            Arc::new(agents::FleetHosts {
+                groups: groups
+                    .launched
+                    .iter()
+                    .map(|p| agents::FleetGroup {
+                        class: p.class,
+                        driver: p.driver.clone(),
+                        regions: p.regions.clone(),
+                        failures: Some(p.hello_failures.reporter()),
+                    })
+                    .collect(),
+                fixed: fixed_hosts(&args.fixed_hosts),
+                fleet: args.fleet_name.clone(),
+            }) as Arc<dyn agents::AgentIdentity>
+        });
     let access = match &args.access_team_domain {
         Some(team) => {
             anyhow::ensure!(
@@ -2369,6 +2432,58 @@ mod power_tests {
             },
             _ => panic!("fleet"),
         }
+    }
+
+    /// Pages mode's or the Starts host alone leaves no wall to wait for; anything that can
+    /// render one, launched, started or admitted, does not.
+    #[test]
+    fn a_coordinator_with_only_pages_or_starts_hosts_has_no_wall() {
+        for class in ["renders", "starts"] {
+            let (template, subnet) = (format!("--{class}-template"), format!("--{class}-subnet"));
+            let group = [template.as_str(), "us-east-1:t", &subnet, "us-east-1:s"];
+            assert!(super::no_wall(&coord(&group)), "{class}");
+            for wall in [
+                vec![
+                    "--host-template",
+                    "us-east-1:t",
+                    "--host-subnet",
+                    "us-east-1:s",
+                ],
+                vec!["--ec2", "fake"],
+                vec!["--agent-cmd", "fcvm fleet agent --stdio"],
+                vec!["--fixed-host", "lab-box"],
+            ] {
+                let args = [&group[..], &wall].concat();
+                assert!(!super::no_wall(&coord(&args)), "{class} {wall:?}");
+            }
+        }
+        assert!(!super::no_wall(&coord(&[])));
+        assert!(!super::no_wall(&coord(&["--sleep-when-idle"])));
+    }
+
+    /// An empty `--fixed-host`, which is what an empty `FLEET_FIXED_HOSTS` parses to, or an
+    /// empty name in it, admits no host and is no wall.
+    #[test]
+    fn an_empty_fixed_host_names_no_host() {
+        let starts = [
+            "--starts-template",
+            "us-east-1:t",
+            "--starts-subnet",
+            "us-east-1:s",
+            "--fixed-host",
+            "",
+        ];
+        let args = coord(&starts);
+        assert_eq!(args.fixed_hosts, [""]);
+        assert_eq!(
+            super::fixed_hosts(&args.fixed_hosts),
+            Vec::<String>::new(),
+            "{:?}",
+            args.fixed_hosts
+        );
+        assert!(super::no_wall(&args));
+        let args = coord(&["--fixed-host", "lab-box, ,lab-2"]);
+        assert_eq!(super::fixed_hosts(&args.fixed_hosts), ["lab-box", "lab-2"]);
     }
 
     #[test]

@@ -99,6 +99,11 @@ pub struct NetpoolServeArgs {
         value_parser = clap::value_parser!(u64).range(..=crate::netpool::server::MAX_STOP_BUDGET_SECS)
     )]
     pub stop_budget_secs: u64,
+
+    /// Wait for a pool that already serves this data directory to stop, then serve. Without
+    /// it a second pool exits with an error.
+    #[arg(long)]
+    pub wait: bool,
 }
 
 // ============================================================================
@@ -290,7 +295,8 @@ pub struct FleetStartsDemoArgs {
     pub max_inflight_per_store: usize,
 
     /// Run a namespace pool (`fcvm netpool serve --slots N`) in each store, so a start takes a
-    /// recycled namespace instead of building one. 0 runs none.
+    /// recycled namespace instead of building one. A `--remember-store` of its own gets one of
+    /// at most twice the VMs Remember admits. 0 runs none.
     #[arg(long, default_value_t = 0)]
     pub netpool_slots: usize,
 
@@ -659,6 +665,13 @@ pub struct FleetCoordArgs {
         value_delimiter = ','
     )]
     pub starts_subnets: Vec<crate::fleet::coord::hosts::Regional>,
+
+    /// A host the coordinator does not launch whose agent dials it (the agent's --host name,
+    /// repeatable). Needed beside any --host-template, --renders-template or --starts-template,
+    /// with which every other dialing host must be an instance the coordinator launched. The
+    /// name is all that is checked, so protect /agent with --agent-access-aud
+    #[arg(long = "fixed-host", env = "FLEET_FIXED_HOSTS", value_delimiter = ',')]
+    pub fixed_hosts: Vec<String>,
 
     /// Sleep with no active viewer (no tiles, every VM stopped) and wake for the next one,
     /// on hosts the coordinator does not launch (a fixed host, a test box). Implied by any
@@ -2227,7 +2240,8 @@ pub struct SnapshotExportArgs {
     pub output: Option<std::path::PathBuf>,
 
     /// Leave the data of the image disk out of the stream, for a reader that has it from an
-    /// earlier export and puts it back in its place. DIGEST is the disk's `sha256` in the trailer
+    /// earlier export and puts it back in its place. `fcvm snapshot import` refuses the archive
+    /// until that is done. DIGEST is the disk's `sha256` in the trailer
     /// of that archive. Fails before the first byte of the stream unless this host has exported
     /// the disk whole since it started, with that digest, and the disk is unchanged since.
     #[arg(long, value_name = "DIGEST", conflicts_with = "output")]

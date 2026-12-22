@@ -947,6 +947,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 - A clone with `--publish`, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before.
 - `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
 - Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
+- A second pool in a data directory exits with an error. With `--wait` it waits for the first to stop and then serves, so a service that is restarted while its previous pool still drains gets a pool.
 - A clone's state records its namespace as `netpool: {slot, generation}`; a generation of 2 or more is a recycled namespace.
 
 #### Recycled namespaces (`src/netpool/`)
@@ -2210,7 +2211,11 @@ temporaries are left out.
   (`src/storage/sent_disk.rs`) under the file's inode, change time, modification time, length,
   the places of its data, a sample of its bytes and the boot of the host. The export fails before
   its first byte if nothing is kept under these, or if DIGEST or the snapshot's recorded identity
-  differs from what is kept. The caller then takes a whole export.
+  differs from what is kept. The caller then takes a whole export. `fcvm snapshot import` refuses
+  the archive until the data is back, and its error gives the length of the data and the byte of
+  the archive where it goes. The archive cannot say that the data was left out, because it is the
+  whole archive once the data is back, so an archive cut short in or after the disk's data gets
+  the same error.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
   change refuses every archive that lists an external file, by its own check or, for an
