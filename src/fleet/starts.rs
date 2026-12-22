@@ -749,6 +749,21 @@ async fn acquire_store_permit_until(
     }
 }
 
+/// Admission slots of one store: `--max-inflight-per-store`, within what a semaphore can hold.
+fn store_slots(asked: usize) -> usize {
+    asked.clamp(1, Semaphore::MAX_PERMITS)
+}
+
+/// Slots of the reaping pool: as many as the stores' admission slots together, within what a
+/// semaphore can hold.
+fn reaping_slots(stores: &[(PathBuf, Arc<Semaphore>)]) -> usize {
+    stores
+        .iter()
+        .map(|(_, sem)| sem.available_permits())
+        .fold(0, usize::saturating_add)
+        .min(Semaphore::MAX_PERMITS)
+}
+
 /// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
 /// pool for its teardown instead: a slow reap then holds no admission, and the VMs alive at once
 /// stay within the admission slots plus the reaping slots. The reaping slot is taken first, so a
@@ -2992,7 +3007,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .map(|p| {
             (
                 p,
-                Arc::new(Semaphore::new(args.max_inflight_per_store.max(1))),
+                Arc::new(Semaphore::new(store_slots(args.max_inflight_per_store))),
             )
         })
         .collect();
@@ -3100,9 +3115,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         run_id,
         snapshot,
         clone_cgroups: clone_cgroups(),
-        reaping: Arc::new(Semaphore::new(
-            stores.iter().map(|(_, sem)| sem.available_permits()).sum(),
-        )),
+        reaping: Arc::new(Semaphore::new(reaping_slots(&stores))),
         stores,
         remember_store,
         remember_sem,
@@ -3468,6 +3481,21 @@ mod tests {
         tokio::time::timeout(HANG_GUARD, pool.exited())
             .await
             .expect("the pool outlived its watcher set");
+    }
+
+    /// `--max-inflight-per-store` has no upper bound, and a semaphore does: neither a store's
+    /// slots nor their sum may pass it.
+    #[test]
+    fn admission_and_reaping_slots_stay_within_a_semaphore() {
+        assert_eq!(store_slots(0), 1);
+        assert_eq!(store_slots(32), 32);
+        let stores = |asked| {
+            [(); 9].map(|()| (PathBuf::new(), Arc::new(Semaphore::new(store_slots(asked)))))
+        };
+        assert_eq!(reaping_slots(&stores(32)), 9 * 32);
+        // Nine of these pass usize::MAX together.
+        let most = Semaphore::new(reaping_slots(&stores(usize::MAX)));
+        assert_eq!(most.available_permits(), Semaphore::MAX_PERMITS);
     }
 
     /// A `starts-base` snapshot made another way is refused, and left as it is: another demo may
