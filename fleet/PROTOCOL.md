@@ -4471,7 +4471,7 @@ rules (`SCENE_TOKEN_FILE` is not used; `TLS_CERT_FILE` and its `scene_token`, re
 - `GET /health`: `ready` (the server listens, every bot spawned, every column known), `tile`,
   `generation`, `scene`, `tps`, `bots` (`wanted`, `online`), `players`, `sessions` (how many
   times the first bot joined; a restore keeps the bots connected, so it does not change), `chunks` (in the current session),
-  `map` (`known`, `cells`), `viewers`, `driver`, `times_unix_ms` (`start`,
+  `map` (`known`, `cells`), `viewers`, `times_unix_ms` (`start`,
   `server_listening`, `first_chunk` of the current session, `bots_spawned`, `map_ready`),
   `top_blocks` (the commonest top blocks of the map), `tls` (`loaded`, `loads`), `tps_age_ms`
   (how long ago the last game time behind `tps` arrived; a rate that old says nothing about

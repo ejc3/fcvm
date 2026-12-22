@@ -4,8 +4,8 @@
 // certificate does: as `scene_token` in the JSON file TLS_CERT_FILE names (a VM on a host
 // agent), or as the whole of the file SCENE_TOKEN_FILE names (a tile instance, whose nginx
 // holds the certificate). Either variable makes this a fleet renderer: POST /scene and
-// /budget need `Authorization: Bearer <token>`, and GET /frames is refused until the first
-// scene has said whether streams need a direct token.
+// /budget need `Authorization: Bearer <token>`, and GET /frames needs a direct token made with a
+// key a scene brought, and is refused while none has.
 #pragma once
 #include <stdint.h>
 #include <sys/socket.h>
@@ -79,7 +79,7 @@ int fleet_max_quality(const std::string& viewer);
 class StreamTable {
  public:
   explicit StreamTable(size_t cap) : cap_(cap) {}
-  // Takes a place for a stream of `viewer` (empty: admission is off and no viewer is named).
+  // Takes a place for a stream of `viewer`.
   // A stream already open for the same viewer is stopped: its `stop` is called once, under the
   // table's lock, so it runs while that stream's connection is still open (its close() waits for
   // the lock). The new stream takes the place whatever the count. Otherwise returns false when

@@ -180,7 +180,7 @@ bool Bridge::post_scene(const std::string& body, std::string* err) {
   if (!bridge_scene_parse(body, &s, err)) return false;
   std::lock_guard<std::mutex> l(mu_);
   scene_ = s;
-  // as the phone streamer (AdmitKeys::on_scene): a scene without keys turns the check off
+  // as the phone streamer (AdmitKeys::on_scene): a scene without keys takes them all away
   admit_keys_ = s.admit_keys.empty() ? std::vector<std::string>{} : admit_keys_after(admit_keys_, s.admit_keys);
   cv_.notify_all();
   return true;
