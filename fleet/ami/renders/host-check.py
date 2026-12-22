@@ -429,9 +429,18 @@ def check_host(conf):
     seal = run(["runuser", "-u", user, "--", "python3", src + "/bench/chromium/kitesurf_seal.py", "verify",
                 "--src", kitesurf + "/src", "--seal", kitesurf + "/RUNTIME.json", "--rev", pinned,
                 "--node-bin", node], timeout=1800) if node and pinned else None
-    if seal is None or seal.returncode != 0:
-        problems.append("the Kitesurf tree is not the one sealed after its build")
-    return problems
+    problem = seal_problem(seal)
+    return problems + ([problem] if problem else [])
+
+
+def seal_problem(seal):
+    """What kitesurf_seal.py verify refused, or None: its last line, cut to the characters and
+    length the validator's record keeps (pipeline_guest.py RENDERS_TEXT)."""
+    if seal is not None and seal.returncode == 0:
+        return None
+    said = (seal.stderr.strip().splitlines() or ["no reason given"])[-1] if seal is not None else "no node or no pin"
+    said = re.sub(r"/{2,}", "/", re.sub(r"[^A-Za-z0-9 :./,()'_+=-]", " ", said.removeprefix("BLOCKED: ")))
+    return ("the Kitesurf tree is not the one sealed after its build: " + said)[:160].rstrip()
 
 
 def main(argv):
