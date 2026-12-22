@@ -322,16 +322,8 @@ fn make_store_dir(root: &Path, dir: &Path) -> bool {
     let Some(name) = dir.file_name() else {
         return false;
     };
-    let made = crate::storage::handover::heir_of_entries_in(root).map(|heir| {
-        let parent = nix::fcntl::open(
-            root,
-            nix::fcntl::OFlag::O_PATH
-                | nix::fcntl::OFlag::O_DIRECTORY
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )?;
-        crate::storage::handover::make_dir_for(&parent, name, dir, heir)
-    });
+    let made = crate::storage::handover::OwnedDir::open(root)
+        .map(|owned| crate::storage::handover::make_dir_for(&owned.dir, name, dir, owned.heir));
     match made {
         None => false,
         Some(Ok(())) => dir.is_dir(),
@@ -1769,6 +1761,8 @@ mod store_owner_tests {
             std::fs::create_dir(dir).unwrap();
             chown(dir, Some(OWNER), Some(OWNER)).unwrap();
         }
+        // Under sudo the pmem store is the invoker's, which is another rule than this one.
+        std::env::remove_var("SUDO_USER");
         // Not /run/fcvm-<OWNER>, which would outlive the test.
         std::env::set_var("FCVM_RUNTIME_DIR", root.path().join("runtime"));
         init_with_paths(&data, &assets);
@@ -1884,9 +1878,80 @@ mod store_owner_tests {
         );
     }
 
+    /// The owner of a store can own a directory above it too, and put a link to a directory of
+    /// root's at the store's path right after root has read who owns the store. Nothing root
+    /// makes there is then given to them: a store directory, a snapshot's lock, a file beside
+    /// a generation, or a staged snapshot. RED BEFORE THE FIX: each was the owner's, in the
+    /// directory the link names.
+    #[test]
+    fn a_store_swapped_after_its_owner_was_read_gives_nothing_of_roots_away() {
+        use crate::storage::handover;
+        type Make = fn(&Path) -> anyhow::Result<()>;
+        let makers: [(&str, Make); 4] = [
+            ("a store directory", |store| {
+                let roots = StoreRoots {
+                    data: Some(store),
+                    assets: None,
+                };
+                Ok(ensure_dir_for(&store.join("snapshots"), roots, 0o777)?)
+            }),
+            ("a shared lock", |store| {
+                Ok(crate::utils::open_shared_lock_file(&store.join("tag.lock")).map(drop)?)
+            }),
+            ("a file beside a generation", |store| {
+                // Made through the link, which leads back to the store by the time it is handed.
+                let (aside, victim) = (
+                    store.with_extension("aside"),
+                    store.with_extension("victim"),
+                );
+                std::fs::rename(store, &aside)?;
+                symlink(&victim, store)?;
+                let file = std::fs::File::create_new(store.join("set.tmp"))?;
+                std::fs::remove_file(store)?;
+                std::fs::rename(&aside, store)?;
+                handover::hand_new_file(&file, &store.join("set.tmp"));
+                Ok(())
+            }),
+            ("a staged snapshot", |store| {
+                std::fs::create_dir(store.join("tag.creating"))?;
+                handover::hand_staged_dir(&store.join("tag.creating"), &store.join("tag"))
+            }),
+        ];
+        let mut given = Vec::new();
+        for (what, make) in makers {
+            let root = tempfile::tempdir().unwrap();
+            let store = root.path().join("store");
+            let victim = root.path().join("store.victim");
+            std::fs::create_dir(&store).unwrap();
+            chown(&store, Some(OWNER), Some(OWNER)).unwrap();
+            std::fs::create_dir(&victim).unwrap();
+            // What a staging directory of root's that the owner cannot reach would be.
+            std::fs::create_dir(victim.join("tag.creating")).unwrap();
+            let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+            if what != "a file beside a generation" {
+                let (store, victim, swapped) = (store.clone(), victim.clone(), swapped.clone());
+                handover::owner_read_hook::set(move || {
+                    std::fs::rename(&store, store.with_extension("aside")).unwrap();
+                    symlink(&victim, &store).unwrap();
+                    swapped.set(true);
+                });
+            } else {
+                swapped.set(true);
+            }
+            let _ = make(&store);
+            assert!(swapped.get(), "{what}: the store was not swapped");
+            for entry in entries(&victim) {
+                if uid(&entry) != 0 {
+                    given.push(format!("{what}: {:?}", entry.file_name().unwrap()));
+                }
+            }
+        }
+        assert!(given.is_empty(), "given away: {given:#?}");
+    }
+
     /// Root gives away only what it makes for everyone: a `--memory-dir` in the store, a
-    /// directory further down, the target of a link that was there and a store that is
-    /// root's keep their owner, and a dangling link is refused.
+    /// directory further down and a store that is root's stay root's, and a dangling link is
+    /// refused.
     #[test]
     fn root_keeps_its_private_directories_and_gives_away_nothing_it_did_not_make() {
         let root = tempfile::tempdir().unwrap();
@@ -1903,11 +1968,6 @@ mod store_owner_tests {
         assert_eq!(uid(&data.join("snapshots")), OWNER);
         assert_eq!(uid(&data.join("snapshots/deeper")), 0);
 
-        let victim = root.path().join("victim");
-        std::fs::create_dir(&victim).unwrap();
-        symlink(&victim, data.join("linked")).unwrap();
-        ensure_dir_for(&data.join("linked"), roots, 0o777).unwrap();
-        assert_eq!(uid(&victim), 0);
         symlink(root.path().join("nowhere"), data.join("dangling")).unwrap();
         ensure_dir_for(&data.join("dangling"), roots, 0o777).unwrap_err();
         assert!(!root.path().join("nowhere").exists());

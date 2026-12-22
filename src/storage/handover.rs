@@ -41,14 +41,76 @@ pub struct Heir {
     pub gid: u32,
 }
 
-/// Who gets what this process makes in `dir`: the directory's owner, when this process is
-/// root and the owner is not. None otherwise, and when `dir` cannot be read (what is made
-/// there then stays root's, as before).
-pub fn heir_of_entries_in(dir: &Path) -> Option<Heir> {
-    heir_in(&std::fs::metadata(dir).ok()?)
+/// A directory another user owns, held open by root, and that user: who gets what root makes
+/// in it.
+///
+/// Both come from one lookup of the path. The user can own a directory above it, and put a
+/// link to another directory at the path at any time, so an owner read by path says nothing
+/// about the directory the next use of the path reaches. What is given away is made, or
+/// found, relative to `dir`.
+pub struct OwnedDir {
+    pub dir: OwnedFd,
+    pub heir: Heir,
 }
 
-/// [`heir_of_entries_in`] for the directory whose metadata is `metadata`.
+impl OwnedDir {
+    /// None when this process is not root, when `dir` is root's, and when it cannot be opened
+    /// (what is made there then stays root's, as before).
+    pub fn open(dir: &Path) -> Option<Self> {
+        if !nix::unistd::geteuid().is_root() {
+            return None;
+        }
+        let fd = nix::fcntl::open(
+            dir,
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = nix::sys::stat::fstat(&fd).ok()?;
+        #[cfg(all(test, feature = "privileged-tests"))]
+        owner_read_hook::run();
+        (stat.st_uid != 0).then_some(Self {
+            dir: fd,
+            heir: Heir {
+                uid: stat.st_uid,
+                gid: stat.st_gid,
+            },
+        })
+    }
+
+    /// Whether the entry `name` of this directory is the open file `file`.
+    fn holds(&self, name: &OsStr, file: &impl AsFd) -> nix::Result<bool> {
+        let entry = nix::fcntl::openat(
+            &self.dir,
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        let (entry, file) = (nix::sys::stat::fstat(&entry)?, nix::sys::stat::fstat(file)?);
+        Ok((entry.st_dev, entry.st_ino) == (file.st_dev, file.st_ino))
+    }
+}
+
+/// Tests run a step right after root has read who owns a directory, where that user can put
+/// another directory at its path.
+#[cfg(all(test, feature = "privileged-tests"))]
+pub(crate) mod owner_read_hook {
+    use std::cell::RefCell;
+    type Step = Box<dyn FnOnce()>;
+    thread_local!(static STEP: RefCell<Option<Step>> = const { RefCell::new(None) });
+    /// Run `step` once, at this thread's next read.
+    pub(crate) fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|s| *s.borrow_mut() = Some(Box::new(step)));
+    }
+    pub(super) fn run() {
+        if let Some(step) = STEP.with(|s| s.borrow_mut().take()) {
+            step();
+        }
+    }
+}
+
+/// Who gets what this process makes in the open directory whose metadata is `metadata`: its
+/// owner, when this process is root and the owner is not.
 pub fn heir_in(metadata: &std::fs::Metadata) -> Option<Heir> {
     if !nix::unistd::geteuid().is_root() {
         return None;
@@ -84,12 +146,24 @@ impl Heir {
     }
 }
 
-/// Hand the open file `file`, just made under a private name in `dir`, to `dir`'s owner when
-/// this process is root and the owner is not ([`heir_of_entries_in`]), before the caller
-/// renames it into place.
-pub fn hand_new_file(file: &impl AsFd, dir: &Path, path: &Path) {
-    if let Some(heir) = heir_of_entries_in(dir) {
-        heir.hand_file_or_warn(file, path);
+/// Hand the open file `file`, just made at the private name `path`, to the owner of the
+/// directory it is in when this process is root and the owner is not ([`OwnedDir`]), before
+/// the caller renames it into place. A file that is not in the directory `path` leads to now
+/// stays root's: the path led somewhere else when it was made.
+pub fn hand_new_file(file: &impl AsFd, path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Some(owned) = OwnedDir::open(dir) else {
+        return;
+    };
+    match owned.holds(name, file) {
+        Ok(true) => owned.heir.hand_file_or_warn(file, path),
+        held => tracing::warn!(
+            path = %path.display(),
+            ?held,
+            "a file root made is not in the directory its path names now, so it stays root's"
+        ),
     }
 }
 
@@ -188,10 +262,20 @@ fn is_new_dir(dir: &OwnedFd, stat: &nix::sys::stat::FileStat) -> nix::Result<boo
 /// in, when this process is root and that owner is not. Called by every publisher of a
 /// snapshot directory right before its rename.
 pub fn hand_staged_dir(staging: &Path, final_dir: &Path) -> Result<()> {
-    let Some(heir) = final_dir.parent().and_then(heir_of_entries_in) else {
+    let Some(owned) = final_dir.parent().and_then(OwnedDir::open) else {
         return Ok(());
     };
-    let refused = hand_tree(staging, heir);
+    let heir = owned.heir;
+    anyhow::ensure!(
+        staging.parent() == final_dir.parent(),
+        "{} is not staged beside {}",
+        staging.display(),
+        final_dir.display()
+    );
+    let name = staging
+        .file_name()
+        .with_context(|| format!("{} has no name", staging.display()))?;
+    let refused = hand_tree(&owned.dir, name, staging, heir);
     if let Err(error) = &refused {
         // A refusal of chown itself (a fuse-pipe mapped store) leaves the snapshot root's,
         // as before; anything else fails the publication.
@@ -224,7 +308,7 @@ fn is_chown_refused(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Hand `dir` and what is in it to `heir`, at any depth.
+/// Hand the directory `name` of `parent`, at `dir`, and what is in it to `heir`, at any depth.
 ///
 /// Every entry is opened once, without following a link (`O_PATH | O_NOFOLLOW`), and its
 /// type, owner and link count are read from that descriptor, which is also what is handed
@@ -239,9 +323,10 @@ fn is_chown_refused(error: &anyhow::Error) -> bool {
 /// the snapshot directory's: a snapshot handed without its file would leave the file behind
 /// at every delete. The file is not handed either: the store's owner can write the store, so
 /// what the link names is not proof of which file this process made.
-pub fn hand_tree(dir: &Path, heir: Heir) -> Result<()> {
-    let fd = nix::fcntl::open(
-        dir,
+fn hand_tree(parent: &impl AsFd, name: &OsStr, dir: &Path, heir: Heir) -> Result<()> {
+    let fd = nix::fcntl::openat(
+        parent,
+        name,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
@@ -348,9 +433,7 @@ pub fn write_private(temporary: &Path, contents: &[u8]) -> std::io::Result<std::
         .write(true)
         .create_new(true)
         .open(temporary)?;
-    if let Some(dir) = temporary.parent() {
-        hand_new_file(&file, dir, temporary);
-    }
+    hand_new_file(&file, temporary);
     file.write_all(contents)?;
     Ok(file)
 }
