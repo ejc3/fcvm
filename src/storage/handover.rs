@@ -18,7 +18,13 @@
 //! working set's sidecar lock, the write set's claim), [`hand_staged_dir`] for a snapshot
 //! directory (a create, a disk-only create, an import, an overlay), and [`hand_new_file`]
 //! for a file written beside a published generation (the working set and the write set).
+//!
+//! The directories those entries are in are the owner's too, whoever makes them first
+//! (#2904): `paths::ensure_dir` makes a directory that sits directly in the data or the
+//! assets directory (`snapshots`, `vm-disks`, `image-cache`, `kernels` and the rest) with
+//! [`make_dir_for`], and so does the pmem store.
 
+use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -39,10 +45,14 @@ pub struct Heir {
 /// root and the owner is not. None otherwise, and when `dir` cannot be read (what is made
 /// there then stays root's, as before).
 pub fn heir_of_entries_in(dir: &Path) -> Option<Heir> {
+    heir_in(&std::fs::metadata(dir).ok()?)
+}
+
+/// [`heir_of_entries_in`] for the directory whose metadata is `metadata`.
+pub fn heir_in(metadata: &std::fs::Metadata) -> Option<Heir> {
     if !nix::unistd::geteuid().is_root() {
         return None;
     }
-    let metadata = std::fs::metadata(dir).ok()?;
     (metadata.uid() != 0).then_some(Heir {
         uid: metadata.uid(),
         gid: metadata.gid(),
@@ -81,6 +91,96 @@ pub fn hand_new_file(file: &impl AsFd, dir: &Path, path: &Path) {
     if let Some(heir) = heir_of_entries_in(dir) {
         heir.hand_file_or_warn(file, path);
     }
+}
+
+/// Make the directory `name`, at `path`, in the open directory `parent` for `heir`: with the
+/// permission bits a plain mkdir gives, and `heir`'s before it has its name.
+///
+/// It is made under a private name with no access for anyone else, checked through a
+/// descriptor to be the directory made ([`is_new_dir`]), given its bits and its owner through
+/// that descriptor, and renamed to `name` without replacing anything (RENAME_NOREPLACE). So
+/// another process finds nothing at `name`, or a directory `heir` can use; a root killed in
+/// between leaves an empty directory at a private name; and nothing that was at `name`
+/// already, or that `parent`'s owner put at the private name, is given away. When something
+/// is at `name` first it stands, whatever it is: the caller looks at what is there.
+///
+/// Any other failure is returned with nothing made at `name`.
+pub fn make_dir_for(parent: &impl AsFd, name: &OsStr, path: &Path, heir: Heir) -> Result<()> {
+    make_dir_for_with(parent, name, path, heir, |_| {}, || {})
+}
+
+/// [`make_dir_for`], calling `made` with the private name right after the mkdir and
+/// `publishing` right before the rename (for tests).
+fn make_dir_for_with(
+    parent: &impl AsFd,
+    name: &OsStr,
+    path: &Path,
+    heir: Heir,
+    made: impl FnOnce(&str),
+    publishing: impl FnOnce(),
+) -> Result<()> {
+    let staged = format!(".fcvm-staged.{}", uuid::Uuid::new_v4().simple());
+    let context = || format!("making {} for uid {}", path.display(), heir.uid);
+    let mode = 0o777 & !crate::utils::process_umask()?;
+    nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::S_IRWXU).with_context(context)?;
+    made(&staged);
+    let published = (|| -> Result<()> {
+        let dir = nix::fcntl::openat(
+            parent,
+            staged.as_str(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = nix::sys::stat::fstat(&dir)?;
+        anyhow::ensure!(
+            is_new_dir(&dir, &stat)?,
+            "the directory at its private name is not the one just made"
+        );
+        // A setgid parent passes the bit on, and a plain mkdir keeps it.
+        let bits = mode | (stat.st_mode & libc::S_ISGID);
+        nix::sys::stat::fchmod(&dir, Mode::from_bits_truncate(bits))?;
+        heir.hand_file(&dir)?;
+        publishing();
+        match nix::fcntl::renameat2(
+            parent,
+            staged.as_str(),
+            parent,
+            name,
+            nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+        ) {
+            Ok(()) | Err(nix::errno::Errno::EEXIST) => Ok(()),
+            Err(errno) => Err(errno.into()),
+        }
+    })();
+    // Gone after the rename. Only an empty directory can be removed.
+    let _ = nix::unistd::unlinkat(
+        parent,
+        staged.as_str(),
+        nix::unistd::UnlinkatFlags::RemoveDir,
+    );
+    published.with_context(context)
+}
+
+/// Whether the directory open at `dir`, whose `fstat` is `stat`, is as [`make_dir_for`]'s
+/// mkdir leaves it: this process's, closed to everyone else, and empty. Whoever owns the
+/// parent can put another directory at the private name before it is opened. One they do not
+/// own but can write, such as a shared sticky directory, has bits this refuses.
+fn is_new_dir(dir: &OwnedFd, stat: &nix::sys::stat::FileStat) -> nix::Result<bool> {
+    if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o1077 != 0 {
+        return Ok(false);
+    }
+    let mut entries = nix::dir::Dir::openat(
+        dir,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    for entry in entries.iter() {
+        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Hand the staged directory `staging`, which is about to be renamed to `final_dir`, and
@@ -194,7 +294,7 @@ fn hand_dir(dir: OwnedFd, path: &Path, heir: Heir, made_by: u32) -> Result<()> {
     }
     drop(entries);
     for name in names {
-        let at = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        let at = path.join(OsStr::from_bytes(name.to_bytes()));
         let entry = match nix::fcntl::openat(
             &dir,
             name.as_c_str(),
@@ -278,6 +378,96 @@ mod tests {
             .find("\n}\n")
             .map_or(source.len(), |e| start + e);
         &source[start..end]
+    }
+
+    /// A directory made for an owner has its name only once it is finished, and only the
+    /// directory just made is given away: a link, another user's shared directory or a
+    /// directory with something in it, put at the private name in between, is refused and
+    /// left as it was, and what is at the final name first stands. The heir is this user,
+    /// so the test needs no root.
+    #[test]
+    fn a_directory_made_for_an_owner_is_published_finished_and_nothing_planted_is_taken() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let parent = std::fs::File::open(&store).unwrap();
+        let own = parent.metadata().unwrap();
+        let heir = super::Heir {
+            uid: own.uid(),
+            gid: own.gid(),
+        };
+        let path = store.join("snapshots");
+        let make = |made: &dyn Fn(&str), publishing: &dyn Fn()| {
+            super::make_dir_for_with(&parent, "snapshots".as_ref(), &path, heir, made, publishing)
+        };
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&store)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let bits = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let shared = root.path().join("shared");
+        let full = root.path().join("full");
+        for (dir, mode) in [(&shared, 0o1777), (&full, 0o700)] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+        }
+        std::fs::write(full.join("file"), b"").unwrap();
+        std::fs::set_permissions(&victim, PermissionsExt::from_mode(0o700)).unwrap();
+        for plant in ["link", "shared", "full"] {
+            let swap = |staged: &str| {
+                let at = store.join(staged);
+                std::fs::remove_dir(&at).unwrap();
+                match plant {
+                    "link" => symlink(&victim, &at).unwrap(),
+                    "shared" => std::fs::rename(&shared, &at).unwrap(),
+                    _ => std::fs::rename(&full, &at).unwrap(),
+                }
+            };
+            make(&swap, &|| {}).expect_err(plant);
+            assert!(!path.exists(), "{plant} was published");
+            assert_eq!(
+                bits(&victim),
+                0o700,
+                "{plant}: the link's target was changed"
+            );
+            for name in names() {
+                let left = store.join(name);
+                if left.is_dir() && !left.is_symlink() {
+                    std::fs::remove_dir_all(&left).unwrap();
+                } else {
+                    std::fs::remove_file(&left).unwrap();
+                }
+            }
+        }
+
+        make(&|_| {}, &|| {
+            assert!(!path.exists(), "seen before it was finished");
+            let staged = store.join(&names()[0]);
+            assert_eq!(
+                bits(&staged),
+                0o777 & !crate::utils::process_umask().unwrap()
+            );
+        })
+        .unwrap();
+        assert_eq!(names(), ["snapshots"]);
+
+        // Another process's directory, there first, stands with what it holds.
+        std::fs::remove_dir(&path).unwrap();
+        make(&|_| {}, &|| {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("theirs"), b"").unwrap();
+        })
+        .unwrap();
+        assert!(path.join("theirs").exists());
+        assert_eq!(names(), ["snapshots"]);
     }
 
     /// Every maker of an entry under a snapshots directory goes through the hand-over (the

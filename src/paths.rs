@@ -241,19 +241,40 @@ pub fn cache_dir() -> PathBuf {
 /// The data directory, when it is `dir` or one of its missing parents, is made by
 /// [`ensure_data_dir`], so it is never seen empty. fcvm makes no directory any other way
 /// (`tests/test_data_dir_creation.rs`).
+///
+/// A directory that sits directly in the data directory or the assets directory is shared by
+/// every fcvm that uses the store, so root makes it for the store's owner
+/// ([`make_store_dir`]).
 pub fn ensure_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-    ensure_dir_for(dir.as_ref(), DATA_DIR.get().map(PathBuf::as_path), 0o777)
+    ensure_dir_for(dir.as_ref(), StoreRoots::configured(), 0o777)
 }
 
 /// [`ensure_dir`], making each missing directory with the permission bits `mode` (less the
 /// umask), as a `DirBuilder` with `recursive(true)` does.
 pub fn ensure_dir_mode(dir: impl AsRef<std::path::Path>, mode: u32) -> std::io::Result<()> {
-    ensure_dir_for(dir.as_ref(), DATA_DIR.get().map(PathBuf::as_path), mode)
+    ensure_dir_for(dir.as_ref(), StoreRoots::configured(), mode)
 }
 
-/// [`ensure_dir_mode`] with the data directory named: `data_dir` is made by
-/// [`ensure_data_dir`].
-fn ensure_dir_for(dir: &Path, data_dir: Option<&Path>, mode: u32) -> std::io::Result<()> {
+/// The two directories whose own entries every user of a store shares, as far as this
+/// process knows them.
+#[derive(Clone, Copy, Default)]
+struct StoreRoots<'a> {
+    data: Option<&'a Path>,
+    assets: Option<&'a Path>,
+}
+
+impl StoreRoots<'static> {
+    fn configured() -> Self {
+        Self {
+            data: DATA_DIR.get().map(PathBuf::as_path),
+            assets: ASSETS_DIR.get().map(PathBuf::as_path),
+        }
+    }
+}
+
+/// [`ensure_dir_mode`] with the store's directories named: `roots.data` is made by
+/// [`ensure_data_dir`], and what is directly in either by [`make_store_dir`].
+fn ensure_dir_for(dir: &Path, roots: StoreRoots<'_>, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     match std::fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
@@ -266,16 +287,63 @@ fn ensure_dir_for(dir: &Path, data_dir: Option<&Path>, mode: u32) -> std::io::Re
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if data_dir.is_some_and(|data_dir| names(dir, data_dir)) {
+    if roots.data.is_some_and(|data_dir| names(dir, data_dir)) {
         return make_dir_holding(dir, crate::reclaim::AREA, 0o1777, mode);
     }
     if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        ensure_dir_for(parent, data_dir, mode)?;
+        ensure_dir_for(parent, roots, mode)?;
+        // One asked for with a private mode (a `--memory-dir`) is its maker's alone.
+        let shared = mode & 0o077 != 0
+            && [roots.data, roots.assets]
+                .into_iter()
+                .flatten()
+                .any(|root| names(parent, root));
+        if shared && make_store_dir(parent, dir) {
+            return Ok(());
+        }
     }
     match std::fs::DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Make the missing directory `dir` of the data or assets directory `root` for `root`'s
+/// owner, when this process is root and the owner is not
+/// (`crate::storage::handover::make_dir_for`). Whether a directory is there now: root's
+/// first run in an owner's store left `snapshots/` root's, and the owner could neither
+/// snapshot nor prune (#2904).
+///
+/// False also when it could not be handed over (a fuse-pipe mapped store refuses chown, an
+/// NFS client RENAME_NOREPLACE), which is logged: the caller then makes a plain one, which
+/// stays root's.
+fn make_store_dir(root: &Path, dir: &Path) -> bool {
+    let Some(name) = dir.file_name() else {
+        return false;
+    };
+    let made = crate::storage::handover::heir_of_entries_in(root).map(|heir| {
+        let parent = nix::fcntl::open(
+            root,
+            nix::fcntl::OFlag::O_PATH
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        crate::storage::handover::make_dir_for(&parent, name, dir, heir)
+    });
+    match made {
+        None => false,
+        Some(Ok(())) => dir.is_dir(),
+        Some(Err(error)) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %format!("{error:#}"),
+                "cannot make a store directory for the store's owner, so it is root's and the \
+                 owner cannot write in it"
+            );
+            false
+        }
     }
 }
 
@@ -335,7 +403,7 @@ pub(crate) fn make_dir_holding(
     let Some(name) = dir.file_name() else {
         // A path ending in `..`: it names a directory that exists once the components
         // before the `..` do, and it is not made itself.
-        return ensure_dir_for(dir, None, mode);
+        return ensure_dir_for(dir, StoreRoots::default(), mode);
     };
     ensure_dir(parent)?;
     let parent_fd = nix::fcntl::open(
@@ -1331,6 +1399,13 @@ mod data_dir_creation_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn data_root(data: &Path) -> StoreRoots<'_> {
+        StoreRoots {
+            data: Some(data),
+            assets: None,
+        }
+    }
+
     /// The data directory keeps the umask's bits, as it did when made with a mkdir; only the
     /// shared directory inside it gets an exact mode. A chmod of the outer directory would
     /// make it 0777 under umask 0022.
@@ -1420,17 +1495,21 @@ mod data_dir_creation_tests {
         type Make = fn(&Path) -> anyhow::Result<()>;
         let callers: &[(&str, &str, Make)] = &[
             ("ensure_dir of the data directory", "reclaim", |data| {
-                Ok(ensure_dir_for(data, Some(data), 0o777)?)
+                Ok(ensure_dir_for(data, data_root(data), 0o777)?)
             }),
             ("ensure_dir of a vm-disks bucket", "reclaim", |data| {
                 Ok(ensure_dir_for(
                     &data.join("vm-disks").join("ab"),
-                    Some(data),
+                    data_root(data),
                     0o777,
                 )?)
             }),
             ("ensure_dir of the snapshots", "reclaim", |data| {
-                Ok(ensure_dir_for(&data.join("snapshots"), Some(data), 0o777)?)
+                Ok(ensure_dir_for(
+                    &data.join("snapshots"),
+                    data_root(data),
+                    0o777,
+                )?)
             }),
             (
                 "ensure_dir of a store runtime directory",
@@ -1438,7 +1517,7 @@ mod data_dir_creation_tests {
                 |data| {
                     Ok(ensure_dir_for(
                         &data.join("run").join("boot-0"),
-                        Some(data),
+                        data_root(data),
                         0o777,
                     )?)
                 },
@@ -1446,7 +1525,13 @@ mod data_dir_creation_tests {
             (
                 "ensure_dir_mode of a --memory-dir under it",
                 "reclaim",
-                |data| Ok(ensure_dir_for(&data.join("memory"), Some(data), 0o700)?),
+                |data| {
+                    Ok(ensure_dir_for(
+                        &data.join("memory"),
+                        data_root(data),
+                        0o700,
+                    )?)
+                },
             ),
             ("ensure_data_dir (runtime_dir::bind)", "reclaim", |data| {
                 Ok(ensure_data_dir(data)?)
@@ -1526,7 +1611,7 @@ mod data_dir_creation_tests {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let other = root.path().join("other").join("deeper");
-        ensure_dir_for(&other, Some(&data), 0o777).unwrap();
+        ensure_dir_for(&other, data_root(&data), 0o777).unwrap();
         assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
         assert_eq!(
             std::fs::read_dir(root.path().join("other"))
@@ -1588,7 +1673,7 @@ mod data_dir_creation_tests {
     fn a_data_directory_made_as_a_parent_takes_the_requested_mode() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
-        ensure_dir_for(&data.join("memory"), Some(&data), 0o700).unwrap();
+        ensure_dir_for(&data.join("memory"), data_root(&data), 0o700).unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&data) & 0o077, 0, "data is {:o}", mode(&data));
         assert_eq!(mode(&data.join("memory")) & 0o077, 0);
@@ -1622,7 +1707,7 @@ mod data_dir_creation_tests {
                 "{}: {error}",
                 data.display()
             );
-            let error = ensure_dir_for(data, Some(data), 0o777).expect_err("ensure_dir");
+            let error = ensure_dir_for(data, data_root(data), 0o777).expect_err("ensure_dir");
             assert!(error.to_string().contains("is not a directory"), "{error}");
         }
         assert_eq!(names_in(root.path()), ["dangling", "file"]);
@@ -1641,7 +1726,199 @@ mod data_dir_creation_tests {
             .unwrap()
             .join(&relative)
             .join("data");
-        ensure_dir_for(&relative.join("data").join("output"), Some(&data), 0o777).unwrap();
+        ensure_dir_for(
+            &relative.join("data").join("output"),
+            data_root(&data),
+            0o777,
+        )
+        .unwrap();
         assert_eq!(names_in(&data), ["output", "reclaim"]);
+    }
+}
+
+/// Root in a store that another user owns (#2904).
+#[cfg(all(test, feature = "privileged-tests"))]
+mod store_owner_tests {
+    use super::*;
+    use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
+
+    const OWNER: u32 = 54321;
+
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    fn uid(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().uid()
+    }
+
+    /// Every maker of a directory directly in the data or the assets directory, each run by
+    /// root as the first in a store that another user owns, leaves only directories the
+    /// owner can write: the owner's, or shared by every user as /tmp is (mode 1777). RED
+    /// BEFORE THE FIX: `snapshots/`, the asset stores and `pmem/` were root's 0755.
+    #[test]
+    fn root_first_in_an_owners_store_leaves_every_shared_directory_the_owners() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        let (data, assets) = (root.path().join("data"), root.path().join("assets"));
+        let owned = [&data, &assets];
+        for dir in owned {
+            std::fs::create_dir(dir).unwrap();
+            chown(dir, Some(OWNER), Some(OWNER)).unwrap();
+        }
+        // Not /run/fcvm-<OWNER>, which would outlive the test.
+        std::env::set_var("FCVM_RUNTIME_DIR", root.path().join("runtime"));
+        init_with_paths(&data, &assets);
+        assert_eq!(data_dir(), data, "this test needs a process of its own");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+
+        type Make<'a> = Box<dyn Fn() -> anyhow::Result<()> + 'a>;
+        let mut makers: Vec<(String, PathBuf, Make)> = Vec::new();
+        let mut maker = |what: &str, made: PathBuf, make: Make<'static>| {
+            makers.push((what.to_string(), made, make));
+        };
+        maker(
+            "a run's, a serve's, an import's snapshots directory",
+            snapshot_dir(),
+            Box::new(|| Ok(ensure_dir(snapshot_dir())?)),
+        );
+        let handle = runtime.handle().clone();
+        maker(
+            "a create's staging directory",
+            snapshot_dir(),
+            Box::new(move || {
+                handle.block_on(crate::storage::disk::create_dir_or_subvolume(
+                    &snapshot_dir().join("tag.creating"),
+                ))
+            }),
+        );
+        let handle = runtime.handle().clone();
+        maker(
+            "a VM's disk directory",
+            vm_disks_dir(),
+            Box::new(move || handle.block_on(create_vm_disk_dir("vm-1")).map(drop)),
+        );
+        maker(
+            "a held snapshot's ready disk",
+            vm_disks_dir(),
+            Box::new(|| {
+                let owners = crate::reclaim::owner_dir()?;
+                crate::storage::vm_disks::ReadyDisk::begin(
+                    &data_dir(),
+                    &owners,
+                    uuid::Uuid::new_v4(),
+                )
+                .map(drop)
+            }),
+        );
+        maker(
+            "the pmem store",
+            data.join("pmem"),
+            Box::new(|| crate::storage::pmem_store::PmemStore::open(&data_dir()).map(drop)),
+        );
+        maker(
+            "the runtime binding",
+            data.join("state"),
+            Box::new(|| bind_runtime_dir(crate::runtime_dir::Access::Write).map(drop)),
+        );
+        for store in [image_cache_dir(), cache_dir(), assets.join("version-cache")] {
+            let dir = store.clone();
+            maker(
+                "an asset store",
+                store,
+                Box::new(move || Ok(ensure_dir(&dir)?)),
+            );
+        }
+        for store in [
+            "kernels",
+            "rootfs",
+            "initrd",
+            "firecracker",
+            "cloud-hypervisor",
+        ] {
+            let (store, handle) = (assets.join(store), runtime.handle().clone());
+            let lock = store.join("x.lock");
+            maker(
+                "a locked asset store",
+                store,
+                Box::new(move || {
+                    handle
+                        .block_on(crate::setup::lock_store_dir(&lock, "test"))
+                        .map(drop)
+                }),
+            );
+        }
+
+        let mut unusable = Vec::new();
+        for (what, made, make) in &makers {
+            for entry in owned.into_iter().flat_map(|dir| entries(dir)) {
+                std::fs::remove_dir_all(entry).unwrap();
+            }
+            make().unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert!(made.is_dir(), "{what} made no {}", made.display());
+            let mut found: Vec<_> = owned.into_iter().flat_map(|dir| entries(dir)).collect();
+            if made.ends_with("pmem") {
+                found.push(made.join("tmp"));
+            }
+            for entry in found {
+                let meta = std::fs::symlink_metadata(&entry).unwrap();
+                let owners = (meta.uid(), meta.gid(), meta.mode() & 0o700) == (OWNER, OWNER, 0o700);
+                if !owners && (entry == *made || meta.mode() & 0o7777 != 0o1777) {
+                    unusable.push(format!(
+                        "{what}: {} is {}'s, mode {:o}",
+                        entry.strip_prefix(root.path()).unwrap().display(),
+                        meta.uid(),
+                        meta.mode() & 0o7777
+                    ));
+                }
+            }
+        }
+        assert!(
+            unusable.is_empty(),
+            "the owner cannot write in:\n{}",
+            unusable.join("\n")
+        );
+    }
+
+    /// Root gives away only what it makes for everyone: a `--memory-dir` in the store, a
+    /// directory further down, the target of a link that was there and a store that is
+    /// root's keep their owner, and a dangling link is refused.
+    #[test]
+    fn root_keeps_its_private_directories_and_gives_away_nothing_it_did_not_make() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        chown(&data, Some(OWNER), Some(OWNER)).unwrap();
+        let roots = StoreRoots {
+            data: Some(&data),
+            assets: None,
+        };
+        ensure_dir_for(&data.join("memory"), roots, 0o700).unwrap();
+        assert_eq!(uid(&data.join("memory")), 0);
+        ensure_dir_for(&data.join("snapshots/deeper"), roots, 0o777).unwrap();
+        assert_eq!(uid(&data.join("snapshots")), OWNER);
+        assert_eq!(uid(&data.join("snapshots/deeper")), 0);
+
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        symlink(&victim, data.join("linked")).unwrap();
+        ensure_dir_for(&data.join("linked"), roots, 0o777).unwrap();
+        assert_eq!(uid(&victim), 0);
+        symlink(root.path().join("nowhere"), data.join("dangling")).unwrap();
+        ensure_dir_for(&data.join("dangling"), roots, 0o777).unwrap_err();
+        assert!(!root.path().join("nowhere").exists());
+
+        let roots_own = root.path().join("roots");
+        std::fs::create_dir(&roots_own).unwrap();
+        let roots = StoreRoots {
+            data: Some(&roots_own),
+            assets: None,
+        };
+        ensure_dir_for(&roots_own.join("snapshots"), roots, 0o777).unwrap();
+        assert_eq!(uid(&roots_own.join("snapshots")), 0);
     }
 }

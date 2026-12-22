@@ -198,6 +198,18 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
     )))
 }
 
+/// The process's umask, from the `Umask:` line of /proc/self/status. umask(2) reads it only
+/// by replacing it, which would change the mode of files other threads create meanwhile.
+pub(crate) fn process_umask() -> anyhow::Result<u32> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("reading /proc/self/status")?;
+    let field = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .context("/proc/self/status has no Umask line")?;
+    u32::from_str_radix(field.trim(), 8).with_context(|| format!("parsing the umask {field:?}"))
+}
+
 /// Tests run a step between the opener's open and its check of what it opened, where another
 /// process's cleanup can remove or replace the entry: the lifecycle matrix in
 /// `lock_file_for_all_users_tests` puts each of those there on purpose.
