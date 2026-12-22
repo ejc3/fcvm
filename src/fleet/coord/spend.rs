@@ -105,6 +105,11 @@ pub trait MeterDriver: Send + Sync {
 pub struct MeterConfig {
     pub driver: Arc<dyn MeterDriver>,
     pub regions: Vec<String>,
+    /// Regions no template names any more that may still run hosts of an earlier start
+    /// (`hosts::RetiredHosts`): listed and charged as `regions` are. One that cannot be listed
+    /// is reported degraded and keeps its last charge, but does not put the fleet at its
+    /// launch cap: the permission to list it may have gone with its templates.
+    pub retired: Vec<String>,
     /// On-demand USD per hour by instance type.
     pub on_demand: BTreeMap<String, f64>,
     pub every: Duration,
@@ -119,6 +124,17 @@ pub struct MeterConfig {
     /// The meter then charges [`LAMBDA_INSTANCES_PER_TILE`] of them per tile assigned (or
     /// assigned within [`LAMBDA_DELETE_TAIL`]) and reports the rate split by backing.
     pub lambda_usd_per_instance_hour: Option<f64>,
+}
+
+impl MeterConfig {
+    /// Meters `regions` as [`MeterConfig::retired`], but for those already metered.
+    pub fn retire(&mut self, regions: impl Iterator<Item = String>) {
+        for r in regions {
+            if !self.regions.contains(&r) && !self.retired.contains(&r) {
+                self.retired.push(r);
+            }
+        }
+    }
 }
 
 /// What the meter charges the Lambda tiles: per tile assigned now or within the delete
@@ -421,6 +437,7 @@ pub fn meter(args: &crate::cli::FleetCoordArgs) -> Result<Option<MeterConfig>> {
     Ok(Some(MeterConfig {
         driver: Arc::new(AwsMeter::new(args.fleet_name.clone())?),
         regions,
+        retired: Vec::new(),
         cap_usd_per_hour: launch_cap_usd_per_hour(args, &on_demand),
         lambda_usd_per_instance_hour: (args.lambda == crate::cli::FleetLambda::Aws)
             .then(|| lambda_instance_rate(&on_demand)),
@@ -445,7 +462,7 @@ pub async fn run(cfg: MeterConfig, handle: Handle) {
     loop {
         every.tick().await;
         let mut problems: Vec<String> = Vec::new();
-        for region in &cfg.regions {
+        for region in cfg.regions.iter().chain(&cfg.retired) {
             match cfg.driver.instances(region).await {
                 Ok(list) => {
                     listed.insert(region.clone(), list);

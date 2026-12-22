@@ -937,6 +937,12 @@ pub struct Fleet {
     /// when it cannot say, or the coordinator launches none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hosts: Option<std::collections::BTreeSet<String>>,
+    /// The regions each host class may have instances in, by the class's `Purpose` tag: those
+    /// its launcher was started with, kept after the class's templates (or one region of
+    /// them) are taken away until a listing shows no host left there (`Event::HostsRetired`).
+    /// A coordinator started without them still lists, terminates and meters what runs there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_regions: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Every host whose agent registered, since this coordinator started or resumed.
     #[serde(default)]
     pub registrations: Registrations,
@@ -1075,6 +1081,7 @@ impl State {
                 potato: Default::default(),
                 renders: Default::default(),
                 expected_hosts: None,
+                host_regions: BTreeMap::new(),
                 registrations: Registrations {
                     since: now_ms,
                     hosts: BTreeMap::new(),

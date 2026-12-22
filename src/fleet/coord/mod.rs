@@ -1117,6 +1117,7 @@ fn set_at(event: &mut Event, t: u64) {
         | Event::Burn { at, .. }
         | Event::BudgetDrill { at, .. }
         | Event::HostsExpected { at, .. }
+        | Event::HostsRetired { at, .. }
         | Event::Ec2Health { at, .. }
         | Event::LambdaHealth { at, .. }
         | Event::Published { at, .. } => *at = t,
@@ -1334,21 +1335,22 @@ pub fn start_with_lambda(
         ec2,
         lambda,
         ec2_aggregate_local,
-        power.into_iter().collect(),
+        power.into_iter().collect::<Vec<_>>(),
         names,
     )
 }
 
 /// [`start_with_lambda`] with any number of host groups (`groups`): the GPU hosts, pages
 /// mode's host and the Starts host, each launched and terminated by its own [`hosts::run`],
-/// the first two over the fleet's power state and the last over the demand for it.
+/// the first two over the fleet's power state and the last over the demand for it. Regions
+/// that only hold hosts of an earlier start are emptied ([`hosts::retire`]).
 pub fn start_with_groups(
     state: State,
     store: Option<store::StoreTx>,
     ec2: Option<Arc<dyn ec2::Ec2Driver>>,
     lambda: Option<Arc<dyn ec2::Ec2Driver>>,
     ec2_aggregate_local: Option<String>,
-    groups: Vec<hosts::HostConfig>,
+    groups: impl Into<hosts::HostGroups>,
     names: Option<Names>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
     start_with_clock(
@@ -1371,7 +1373,7 @@ pub fn start_with_clock(
     ec2: Option<Arc<dyn ec2::Ec2Driver>>,
     lambda: Option<Arc<dyn ec2::Ec2Driver>>,
     ec2_aggregate_local: Option<String>,
-    groups: Vec<hosts::HostConfig>,
+    groups: impl Into<hosts::HostGroups>,
     names: Option<Names>,
     clock: Box<dyn Fn() -> u64 + Send>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
@@ -1386,6 +1388,10 @@ pub fn start_with_clock(
     let (broadcast_layout_tx, broadcast_layout_rx) = watch::channel(None);
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let (starts_power_tx, starts_power_rx) = watch::channel(starts_power(&state).to_string());
+    let hosts::HostGroups {
+        launched: groups,
+        retired,
+    } = groups.into();
     let mut draining_tx = DrainNotices::default();
     let draining_rx: Vec<_> = groups.iter().map(|_| draining_tx.subscribe()).collect();
     let mut hellos_tx = AgentHellos::default();
@@ -1394,6 +1400,14 @@ pub fn start_with_clock(
     let (budget_tx, budget_rx) = watch::channel(state.fleet.budget.body());
     let (owned_tx, owned_rx) = watch::channel(store.is_none());
     let mut state = state;
+    // Kept in the state, so a later start without a group's templates still finds its hosts.
+    for g in &groups {
+        let known = &mut state.fleet.host_regions;
+        known
+            .entry(g.class.purpose().into())
+            .or_default()
+            .extend(g.regions.iter().cloned());
+    }
     // With named launches, tiles' frame URLs are the launches' published names.
     state.config.names_published = names.is_some();
     let actor = Actor::new(
@@ -1486,6 +1500,9 @@ pub fn start_with_clock(
             hosts_owned.clone(),
             handle.clone(),
         ));
+    }
+    for r in retired {
+        tokio::spawn(hosts::retire(r, hosts_owned.clone(), handle.clone()));
     }
     (handle, task)
 }
@@ -1795,7 +1812,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     }
     // What the certificate covers, where its DNS-01 records go, and the tiles' health zone.
     let tls = cert::plan(&args)?;
-    let meter = spend::meter(&args)?;
+    let mut meter = spend::meter(&args)?;
     let checker: Arc<dyn text_check::TextChecker> = match args.text_check {
         FleetTextCheck::None => Arc::new(text_check::NoCheck),
         FleetTextCheck::Bedrock => {
@@ -1850,6 +1867,14 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             None => (State::new(config, now_ms()), None),
         },
     };
+    // Regions an earlier start launched hosts in and no template names now.
+    let groups = hosts::HostGroups::with_retired(groups, &state.fleet.host_regions, |class| {
+        let driver = hosts::AwsHosts::without_templates(args.fleet_name.clone(), class)?;
+        Ok(Arc::new(driver))
+    })?;
+    if let Some(m) = &mut meter {
+        m.retire(groups.retired.iter().map(|r| r.region.clone()));
+    }
     // The renderers' scene token, from the certificate secret (fleet/PROTOCOL.md, "Access").
     let scene_token = match &args.tls_secret {
         Some(secret) => {
@@ -1950,20 +1975,22 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     });
     // With host templates the coordinator launches its GPU hosts, so a dialed agent must be on
     // one of them.
-    let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.is_empty()).then(|| {
-        Arc::new(agents::FleetHosts {
-            groups: groups
-                .iter()
-                .map(|p| agents::FleetGroup {
-                    class: p.class,
-                    driver: p.driver.clone(),
-                    regions: p.regions.clone(),
-                    failures: Some(p.hello_failures.reporter()),
-                })
-                .collect(),
-            fleet: args.fleet_name.clone(),
-        }) as Arc<dyn agents::AgentIdentity>
-    });
+    let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.launched.is_empty())
+        .then(|| {
+            Arc::new(agents::FleetHosts {
+                groups: groups
+                    .launched
+                    .iter()
+                    .map(|p| agents::FleetGroup {
+                        class: p.class,
+                        driver: p.driver.clone(),
+                        regions: p.regions.clone(),
+                        failures: Some(p.hello_failures.reporter()),
+                    })
+                    .collect(),
+                fleet: args.fleet_name.clone(),
+            }) as Arc<dyn agents::AgentIdentity>
+        });
     let access = match &args.access_team_domain {
         Some(team) => {
             anyhow::ensure!(

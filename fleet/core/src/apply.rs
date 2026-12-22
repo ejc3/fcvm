@@ -481,6 +481,16 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             state.fleet.expected_hosts = hosts.as_ref().map(|h| h.iter().cloned().collect());
             None
         }
+        Event::HostsRetired { class, region, .. } => {
+            let of = &mut state.fleet.host_regions;
+            if let Some(regions) = of.get_mut(class) {
+                regions.remove(region);
+                if regions.is_empty() {
+                    of.remove(class);
+                }
+            }
+            None
+        }
         Event::ScaleInstances { instances, .. } => {
             let p = &mut state.fleet.power;
             if wake_open(p) {

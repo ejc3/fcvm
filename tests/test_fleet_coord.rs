@@ -6343,6 +6343,7 @@ async fn an_inventory_that_stays_unknown_is_charged_at_the_launch_cap_and_trips(
         MeterConfig {
             driver: Arc::new(Blind),
             regions: vec!["us-east-1".into()],
+            retired: Vec::new(),
             on_demand: spend::on_demand_rates(&[]).unwrap(),
             every: Duration::from_millis(50),
             spot_ttl: Duration::from_secs(60),
@@ -6398,6 +6399,7 @@ async fn an_unknown_inventory_with_lambda_tiles_is_charged_the_cap_once() {
         MeterConfig {
             driver: Arc::new(Blind),
             regions: vec!["us-east-1".into()],
+            retired: Vec::new(),
             on_demand: spend::on_demand_rates(&[]).unwrap(),
             every: Duration::from_millis(50),
             spot_ttl: Duration::from_secs(60),
@@ -6471,6 +6473,7 @@ async fn a_budget_trip_stops_every_awake_host_and_a_replacement() {
         MeterConfig {
             driver: Arc::new(Meter(fake.clone())),
             regions: vec!["us-east-1".into()],
+            retired: Vec::new(),
             on_demand: spend::on_demand_rates(&[]).unwrap(),
             every: Duration::from_millis(50),
             spot_ttl: Duration::from_secs(60),

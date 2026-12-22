@@ -1119,6 +1119,16 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   instances are tagged `Purpose=fcvm-fleet-starts`, a failed call or a quota refusal marks
   `scale-starts` degraded and logs `EC2 refused a Starts host launch`, and it takes no part in
   a wake's record or the hosts the fcvm side waits for ("Starts mode").
+- The regions each host group launches in are part of the stored state. A coordinator started
+  without a group's templates, or without one region of them, lists that region for the
+  class's instances every 15 s once it owns the state object, terminates every one it finds,
+  and forgets the region when its lists have shown none for 120 s. A list or terminate that
+  fails marks `scale-retired-<region>` (`scale-renders-retired-<region>`,
+  `scale-starts-retired-<region>`) degraded and is tried again, and until the region is
+  forgotten every start resumes the work. The spend meter prices those regions too; one it
+  cannot list marks `spend` degraded and keeps its last charge, but does not charge the launch
+  cap. A region is known only once a coordinator that stores regions has run with its
+  templates.
 - `--admin-listen` serves the operator's endpoint, `POST /quarantine/release` with
   `{"host": "<host>", "sbdf": "0000:05:00.0"}`, which returns a quarantined GPU to
   rotation. It has no authentication, so the coordinator refuses to start when the address

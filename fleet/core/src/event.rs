@@ -128,6 +128,13 @@ pub enum Event {
         at: u64,
         hosts: Option<Vec<String>>,
     },
+    /// No host of `class` (its `Purpose` tag) is left in `region`, which no host group of the
+    /// coordinator launches in any more (`Fleet::host_regions`).
+    HostsRetired {
+        at: u64,
+        class: String,
+        region: String,
+    },
     /// A launch's or an aggregator's DNS names were minted; the coordinator's subzone
     /// answers them from the state this event is applied to.
     Published {
@@ -166,6 +173,7 @@ impl Event {
             | Event::Burn { at, .. }
             | Event::BudgetDrill { at, .. }
             | Event::HostsExpected { at, .. }
+            | Event::HostsRetired { at, .. }
             | Event::Published { at, .. } => *at,
         }
     }

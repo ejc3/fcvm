@@ -155,6 +155,9 @@ pub enum HostClass {
 }
 
 impl HostClass {
+    /// Every class.
+    pub const ALL: [HostClass; 3] = [HostClass::Gpu, HostClass::Renders, HostClass::Starts];
+
     /// The `Purpose` tag of the class's instances.
     pub fn purpose(self) -> &'static str {
         match self {
@@ -304,6 +307,56 @@ pub struct HostConfig {
     pub console_probe: Option<Duration>,
     /// The listing failures of the agent hello checks of this group's hosts.
     pub hello_failures: HelloListingFailures,
+}
+
+/// A region a host class has no template in any more, which may still run hosts an earlier
+/// start of the coordinator launched there: no [`run`] lists it, so [`retire`] does.
+pub struct RetiredHosts {
+    pub class: HostClass,
+    pub region: String,
+    pub driver: Arc<dyn HostDriver>,
+}
+
+/// What the coordinator does about its hosts: the groups it launches, and the regions it only
+/// empties.
+#[derive(Default)]
+pub struct HostGroups {
+    pub launched: Vec<HostConfig>,
+    pub retired: Vec<RetiredHosts>,
+}
+
+impl From<Vec<HostConfig>> for HostGroups {
+    fn from(launched: Vec<HostConfig>) -> Self {
+        HostGroups {
+            launched,
+            retired: Vec::new(),
+        }
+    }
+}
+
+impl HostGroups {
+    /// `launched`, and every region of `known` (`Fleet::host_regions`) that no group of it
+    /// covers, each with the driver `driver` makes for its class.
+    pub fn with_retired(
+        launched: Vec<HostConfig>,
+        known: &BTreeMap<String, BTreeSet<String>>,
+        driver: impl Fn(HostClass) -> Result<Arc<dyn HostDriver>>,
+    ) -> Result<Self> {
+        let mut retired = Vec::new();
+        for class in HostClass::ALL {
+            for region in known.get(class.purpose()).into_iter().flatten() {
+                let covered = |g: &HostConfig| g.class == class && g.regions.contains(region);
+                if !launched.iter().any(covered) {
+                    retired.push(RetiredHosts {
+                        class,
+                        region: region.clone(),
+                        driver: driver(class)?,
+                    });
+                }
+            }
+        }
+        Ok(HostGroups { launched, retired })
+    }
 }
 
 /// The failed listings of a group's regions in its agents' hello checks
@@ -1284,6 +1337,79 @@ pub async fn run(
     }
 }
 
+/// How often [`retire`] lists a region that shows no host, or cannot be listed.
+const RETIRE_CHECK: Duration = Duration::from_secs(15);
+
+/// How long a retired region's lists must show no host before it is done with: longer than
+/// [`LIST_GRACE`], so a host launched just before this coordinator started is seen.
+const RETIRE_QUIET: Duration = Duration::from_secs(120);
+
+/// Terminate every host of `r`'s class left in its region, then report the region empty
+/// (`Event::HostsRetired`) once its lists have shown none for [`RETIRE_QUIET`]. Starts once
+/// this coordinator owns the state object: before that another coordinator, which may still
+/// have the class's templates, may be running these hosts.
+pub async fn retire(r: RetiredHosts, mut owned: watch::Receiver<bool>, handle: Handle) {
+    if owned.wait_for(|o| *o).await.is_err() {
+        return;
+    }
+    let (class, region) = (r.class, r.region.as_str());
+    let component = format!("{}-retired-{region}", class.component());
+    tracing::info!(%region, class = class.noun(),
+        "no template of this class names the region any more; terminating the hosts left there");
+    let mut empty_since: Option<Instant> = None;
+    let mut reported = false;
+    while !handle.cmds.is_closed() {
+        let ids = r.driver.hosts(region).await.map(|hosts| {
+            let present = hosts.into_iter().filter(Host::present);
+            present.map(|h| h.id).collect::<Vec<_>>()
+        });
+        let mut wait = RETIRE_CHECK;
+        let failed = match ids {
+            Ok(ids) if ids.is_empty() => {
+                let since = *empty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= RETIRE_QUIET {
+                    if reported {
+                        healthy(&handle, &component).await;
+                    }
+                    tracing::info!(%region, class = class.noun(), "no host left in the region");
+                    handle
+                        .send(Event::HostsRetired {
+                            at: 0,
+                            class: class.purpose().into(),
+                            region: region.into(),
+                        })
+                        .await;
+                    return;
+                }
+                None
+            }
+            Ok(ids) => {
+                empty_since = None;
+                match r.driver.terminate(region, &ids).await {
+                    Ok(()) => {
+                        tracing::info!(%region, instances = ?ids, "terminating {}s of a class with no template here", class.noun());
+                        wait = Duration::from_secs(2);
+                        None
+                    }
+                    Err(e) => Some(format!("{region}: terminating {}: {e:#}", ids.join(", "))),
+                }
+            }
+            Err(e) => {
+                empty_since = None;
+                Some(format!("{region}: {e:#}"))
+            }
+        };
+        if let Some(why) = &failed {
+            tracing::warn!(%region, error = %why, "emptying a region of its {}s failed", class.noun());
+            degraded(&handle, &component, why).await;
+        } else if reported {
+            healthy(&handle, &component).await;
+        }
+        reported = failed.is_some();
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Read the console of every host of `unheard` whose read before its deadline is due (one
 /// task each, bounded by [`REQUEST_TIMEOUT`], answering on `tx`), and set its next read
 /// `every` later: not terminated, not heard from, not draining, not already showing
@@ -2211,6 +2337,12 @@ impl AwsHosts {
     /// The GPU hosts' driver.
     pub fn new(templates: &[Regional], subnets: &[Regional], fleet: String) -> Result<Self> {
         AwsHosts::for_class(templates, subnets, fleet, HostClass::Gpu)
+    }
+
+    /// A driver that lists and terminates `class`'s hosts and launches none: it has no
+    /// template in any region.
+    pub fn without_templates(fleet: String, class: HostClass) -> Result<Self> {
+        AwsHosts::for_class(&[], &[], fleet, class)
     }
 
     /// The driver of `class`'s hosts, launching only types the built-in rates price
