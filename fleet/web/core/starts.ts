@@ -99,6 +99,9 @@ export interface PendingEvent {
   rawFlags: number;
 }
 
+/** What the inspector shows for a lineage: nothing pinned (follow the live one), or pinned, with the lineage that belongs to the pinned receipt (null when its host has none here). */
+export type PinnedLineage = { held: false } | { held: true; lineage: LineageSummary | null };
+
 export interface StartsEngineState {
   mode: StartsSubMode;
   sceneId: number;
@@ -151,7 +154,7 @@ export interface StartsEngineState {
   /** Immutable receipt snapshot pinned on inspection so live flips do not mutate under the reader. */
   pinnedReceipt: InspectedVmReceipt | null;
   /** Immutable lineage snapshot pinned alongside `pinnedReceipt`. */
-  pinnedLineage: LineageSummary | null;
+  pinnedLineage: PinnedLineage;
   /** When true, inspector tracks the latest receipt on `selectedTile` instead of staying pinned. */
   followSelectedTile: boolean;
   /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
@@ -226,7 +229,7 @@ export function createStartsState(): StartsEngineState {
     waterfall: [],
     selectedTile: null,
     pinnedReceipt: null,
-    pinnedLineage: null,
+    pinnedLineage: { held: false },
     followSelectedTile: false,
     flipsInLastStep: 0,
     keepFacesOnHydrate: false,
@@ -643,16 +646,27 @@ export function pinTileSelection(state: StartsEngineState, tile: number | null):
   if (tile === null || tile < 0 || tile >= BOARD_TILES) {
     state.selectedTile = null;
     state.pinnedReceipt = null;
-    state.pinnedLineage = null;
+    state.pinnedLineage = { held: false };
     state.followSelectedTile = false;
     return;
   }
   state.selectedTile = tile;
   state.followSelectedTile = false;
   const rec = state.tiles[tile]?.lastReceipt ?? null;
-  const lin = state.lineages.get(tile) ?? null;
   state.pinnedReceipt = rec ? { ...rec } : null;
-  state.pinnedLineage = lin ? { ...lin } : null;
+  state.pinnedLineage = pinLineageFor(state, tile, rec);
+}
+
+/** The serving host's lineage for `tile`, unless the receipt shown was produced by another host. */
+function liveLineageFor(state: StartsEngineState, tile: number, rec: InspectedVmReceipt | null): LineageSummary | null {
+  if (rec !== null && rec.auditOrigin !== state.auditOrigin) return null;
+  return state.lineages.get(tile) ?? null;
+}
+
+/** A receipt's lineage is the serving host's: a receipt another host produced has none. */
+function pinLineageFor(state: StartsEngineState, tile: number, rec: InspectedVmReceipt | null): PinnedLineage {
+  const lin = liveLineageFor(state, tile, rec);
+  return { held: true, lineage: lin ? { ...lin } : null };
 }
 
 /** Pin a specific historical receipt (e.g. from the rolling waterfall strip). */
@@ -660,9 +674,7 @@ export function pinSpecificReceipt(state: StartsEngineState, receipt: InspectedV
   state.selectedTile = receipt.tile;
   state.followSelectedTile = false;
   state.pinnedReceipt = { ...receipt };
-  // The lineages are the serving host's: a receipt another host produced has none here.
-  const lin = receipt.auditOrigin === state.auditOrigin ? (state.lineages.get(receipt.tile) ?? null) : null;
-  state.pinnedLineage = lin ? { ...lin } : null;
+  state.pinnedLineage = pinLineageFor(state, receipt.tile, receipt);
 }
 
 /** Toggle whether the inspector stays pinned to the clicked receipt or follows live updates on that tile. */
@@ -670,9 +682,8 @@ export function setFollowSelectedTile(state: StartsEngineState, follow: boolean)
   state.followSelectedTile = follow;
   if (!follow && state.selectedTile !== null) {
     const rec = state.tiles[state.selectedTile]?.lastReceipt ?? null;
-    const lin = state.lineages.get(state.selectedTile) ?? null;
     if (rec) state.pinnedReceipt = { ...rec };
-    state.pinnedLineage = lin ? { ...lin } : null;
+    state.pinnedLineage = pinLineageFor(state, state.selectedTile, state.pinnedReceipt);
   }
 }
 
@@ -715,9 +726,9 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const selectedLineage =
     tile === null
       ? null
-      : state.followSelectedTile || state.pinnedLineage === null
-        ? (state.lineages.get(tile) ?? null)
-        : state.pinnedLineage;
+      : state.followSelectedTile || !state.pinnedLineage.held
+        ? liveLineageFor(state, tile, selectedReceipt)
+        : state.pinnedLineage.lineage;
   return {
     mode: state.mode,
     sceneId: state.sceneId,

@@ -1835,9 +1835,18 @@ describe("the stream moves to another host", () => {
     expect(state.waterfall.map((r) => r.auditOrigin)).toEqual(["ws://host-a/starts/v1", "ws://host-b/starts/v1"]);
     state.lineages.set(7, { tile: 7 } as never);
     pinSpecificReceipt(state, state.waterfall[0]!);
-    expect(state.pinnedLineage).toBeNull();
+    expect(state.pinnedLineage).toEqual({ held: true, lineage: null });
+    // The inspector and the copied record carry no lineage for host A's receipt.
+    expect(buildHudSnapshot(state).selectedLineage).toBeNull();
+    // Following the live tile, whose last receipt is host B's here, pairs it with B's lineage; once the tile's receipt is A's it pairs none.
+    const tileRec = state.tiles[7]!.lastReceipt!;
+    state.tiles[7]!.lastReceipt = { ...tileRec, auditOrigin: "ws://host-a/starts/v1" };
+    state.followSelectedTile = true;
+    expect(buildHudSnapshot(state).selectedLineage).toBeNull();
+    state.tiles[7]!.lastReceipt = tileRec;
+    state.followSelectedTile = false;
     pinSpecificReceipt(state, state.waterfall[1]!);
-    expect(state.pinnedLineage).not.toBeNull();
+    expect(buildHudSnapshot(state).selectedLineage).toEqual(expect.objectContaining({ tile: 7 }));
   });
 });
 

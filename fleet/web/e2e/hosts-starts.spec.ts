@@ -353,6 +353,8 @@ test("a new host in another Show scene that has not answered paints nothing and 
   await setHosts([b.entry, a.entry]);
   await waitServing(page, b.entry.url!);
   await expect.poll(() => b.host.received.map((m) => m["type"])).toContain("scene");
+  // Host A's seconds are behind the page now: the matched count is read after the switch.
+  const matchedAtSwitch = await page.evaluate(() => window.__starts!.client.state.digestsMatched);
   // Its receipts are counted, and the board and the scene stay the page's own.
   const board = () =>
     page.evaluate(() => {
@@ -368,7 +370,7 @@ test("a new host in another Show scene that has not answered paints nothing and 
   expect(await page.evaluate(() => window.__starts!.client.state.lastSummary?.sceneId)).toBe(0);
   // The host was reached mid-second: its partial first second is not a digest mismatch, and the
   // seconds after it match.
-  await expect.poll(() => page.evaluate(() => window.__starts!.client.state.digestsMatched), { timeout: 30_000 }).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => window.__starts!.client.state.digestsMatched), { timeout: 30_000 }).toBeGreaterThan(matchedAtSwitch);
   expect(await page.evaluate(() => window.__starts!.client.state.digestsMismatched)).toBe(0);
 });
 
