@@ -87,7 +87,18 @@ async function framesDrawn(page: Page, n: number): Promise<void> {
 }
 
 async function watched(page: Page) {
-  return page.evaluate(() => (window as unknown as { __watch: { blank: number; fell: number; samples: number; best: number } }).__watch);
+  return page.evaluate(
+    () => (window as unknown as { __watch: { blank: number; fell: number; samples: number; best: number; hadFaces: boolean } }).__watch,
+  );
+}
+
+/** The board had faces, was drawn for a few more frames, and never went blank or lost count. */
+async function expectBoardKept(page: Page): Promise<void> {
+  await framesDrawn(page, 3);
+  const w = await watched(page);
+  expect(w.hadFaces).toBe(true);
+  expect(w.blank).toBe(0);
+  expect(w.fell).toBe(0);
 }
 
 async function waitForBoard(page: Page, atLeast = 300): Promise<void> {
@@ -205,9 +216,7 @@ test("a new host that cannot be reached leaves the old one serving, and the page
   await up.start("127.0.0.1", Number(new URL(url).port));
   await waitServing(page, entry.url!);
   await expect.poll(() => gpu.host.open).toBe(0);
-  const w = await watched(page);
-  expect(w.blank).toBe(0);
-  expect(w.fell).toBe(0);
+  await expectBoardKept(page);
 });
 
 test("a list that still puts the serving host first does not reconnect", async ({ page }) => {
@@ -291,9 +300,7 @@ test("a page that is shown no host's names keeps its board", async ({ page }) =>
   await expect.poll(async () => (await client(page)).changes, { timeout: 30_000 }).toBeGreaterThan(before);
   gpu.host.dropConnections();
   await expect.poll(async () => (await client(page)).connected).toBe(false);
-  const w = await watched(page);
-  expect(w.blank).toBe(0);
-  expect(w.fell).toBe(0);
+  await expectBoardKept(page);
 });
 
 test("a host change after the serving socket drops carries the viewer's choices to the new host", async ({ page }) => {
@@ -328,9 +335,7 @@ test("a host change after the serving socket drops carries the viewer's choices 
   expect(sent["scene"]).toMatchObject({ scene_id: 1 });
   expect(sent["audio_sync"]).toMatchObject({ enabled: true });
   await expect.poll(shown, { timeout: 30_000 }).toEqual(["show", 1, true, true]);
-  const w = await watched(page);
-  expect(w.blank).toBe(0);
-  expect(w.fell).toBe(0);
+  await expectBoardKept(page);
 });
 
 test("a new host in another Show scene that has not answered paints nothing and changes no scene", async ({ page }) => {
@@ -341,6 +346,7 @@ test("a new host in another Show scene that has not answered paints nothing and 
   await waitForBoard(page, 100);
   const scene = () => page.evaluate(() => window.__starts!.client.state.sceneId);
   await expect.poll(scene).toBe(1);
+  await watchBoard(page);
 
   // Show on scene 0, and deaf to the page's request for scene 1.
   const b = await newHost(1050, "starts-b", "starts", { mode: "show", sceneId: 0, ignoreChoices: true });
@@ -357,9 +363,13 @@ test("a new host in another Show scene that has not answered paints nothing and 
   await expect.poll(async () => (await board()).total, { timeout: 30_000 }).toBeGreaterThan(first.total + 1000);
   const later = await board();
   expect(later.scene).toBe(1);
-  await framesDrawn(page, 1).catch(() => {});
+  await framesDrawn(page, 3);
   expect((await board()).faces).toBe(later.faces);
   expect(await page.evaluate(() => window.__starts!.client.state.lastSummary?.sceneId)).toBe(0);
+  // The host was reached mid-second: its partial first second is not a digest mismatch, and the
+  // seconds after it match.
+  await expect.poll(() => page.evaluate(() => window.__starts!.client.state.digestsMatched), { timeout: 30_000 }).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.__starts!.client.state.digestsMismatched)).toBe(0);
 });
 
 test("a page that loses its seat stops streaming; a coordinator that lists no hosts does not stop it", async ({ page }) => {
@@ -381,7 +391,7 @@ test("a page that loses its seat stops streaming; a coordinator that lists no ho
   await expect.poll(() => a.host.open).toBe(0);
   const before = a.host.accepted;
   // The board stays drawn, and the page does not go back to the host while it has no seat.
-  expect((await watched(page)).blank).toBe(0);
+  await expectBoardKept(page);
   await lock(false);
   await expect.poll(async () => (await client(page)).connected, { timeout: 30_000 }).toBe(true);
   expect(a.host.accepted).toBe(before + 1);
@@ -428,9 +438,7 @@ test("a host reached through a dropped socket that sends no keyframe is given up
   await expect.poll(() => a.host.accepted, { timeout: 60_000 }).toBeGreaterThan(1);
   await waitServing(page, a.entry.url!);
   await expect.poll(async () => (await client(page)).connected, { timeout: 30_000 }).toBe(true);
-  const w = await watched(page);
-  expect(w.blank).toBe(0);
-  expect(w.fell).toBe(0);
+  await expectBoardKept(page);
 });
 
 test("a new host that opens and sends no keyframe is given up, and the old one keeps serving", async ({ page }) => {
@@ -445,4 +453,42 @@ test("a new host that opens and sends no keyframe is given up, and the old one k
   const held = await client(page);
   expect(held.url).toBe(a.entry.url);
   expect(held.connected).toBe(true);
+});
+
+test("a receipt kept across a host change links to the host that produced it, and to none once that host is gone", async ({ page }) => {
+  const a = await newHost(200, "starts-a", "starts");
+  await setHosts([a.entry]);
+  await openStarts(page);
+  await waitServing(page, a.entry.url!);
+  await waitForBoard(page, 100);
+  const audit = page.getByRole("link", { name: "Audit NDJSON" });
+  const pinFrom = (origin: string) =>
+    page.evaluate((o) => {
+      const c = window.__starts!.client;
+      const row = [...c.state.waterfall].reverse().find((r) => r.auditOrigin === o);
+      c.selectReceipt(row!);
+    }, origin);
+  const portOf = async () => new URL((await audit.first().getAttribute("href"))!).port;
+
+  // A receipt of the first host, pinned.
+  await expect.poll(() => page.evaluate((o) => window.__starts!.client.state.waterfall.some((r) => r.auditOrigin === o), a.entry.url)).toBe(true);
+  await pinFrom(a.entry.url!);
+  await expect(audit.first()).toBeVisible();
+  expect(await portOf()).toBe(String(a.host.port));
+
+  // The page moves to a second host that is listed ahead of the first: the pinned receipt's link stays on the first.
+  const b = await newHost(200, "starts-b", "starts");
+  await setHosts([b.entry, a.entry]);
+  await waitServing(page, b.entry.url!);
+  await expect.poll(() => page.evaluate(() => window.__starts!.client.state.auditOrigin)).toBe(b.entry.url);
+  expect(await portOf()).toBe(String(a.host.port));
+
+  // The first host leaves the list: the pinned receipt's record has no endpoint to link to, so it gets no link.
+  await setHosts([b.entry]);
+  await expect(audit).toHaveCount(0);
+
+  // A receipt of the second host links to the second.
+  await expect.poll(() => page.evaluate((o) => window.__starts!.client.state.waterfall.some((r) => r.auditOrigin === o), b.entry.url), { timeout: 30_000 }).toBe(true);
+  await pinFrom(b.entry.url!);
+  await expect.poll(portOf).toBe(String(b.host.port));
 });

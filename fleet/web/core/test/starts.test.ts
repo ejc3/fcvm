@@ -1792,4 +1792,74 @@ describe("the stream moves to another host", () => {
     client.stop();
     expect(client.state.holdIdentity).toBeNull();
   });
+
+  it("does not count a new host's partial first second as a mismatch while its first keyframe is held", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, keyframe({ mode: "show", sceneId: 1, flags: 0 }));
+    ingestStreamFrame(state, summaryOf(8, 0));
+    markStartsReconnect(state);
+    rebaseStartsClock(state);
+    state.holdIdentity = { mode: "show", sceneId: 1 };
+    // The new host's first keyframe lands mid-second 9 and may not paint.
+    ingestStreamFrame(state, keyframe({ mode: "show", sceneId: 0, seq: 9, baseUs: 9_500_000 }));
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 10,
+      baseUs: 9_500_000,
+      records: [sampleRec({ tile: 7, tStartDu: 0, dReadyUs: 35_000, dPingUs: 0, dPongUs: 250 })],
+    });
+    // Its summary for second 9 counts the whole second, of which the page saw one receipt.
+    ingestStreamFrame(state, summaryOf(9, 3));
+    expect(state.digestsMismatched).toBe(0);
+  });
+
+  it("stamps receipts with the audit endpoint of the host that produced them, and pairs no lineage across hosts", () => {
+    const state = createStartsState();
+    state.auditOrigin = "ws://host-a/starts/v1";
+    const tick = (seq: number, baseUs: number): StreamFrame => ({
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq,
+      baseUs,
+      records: [sampleRec({ tile: 7, tStartDu: 0, dReadyUs: 35_000, dPingUs: 0, dPongUs: 250 })],
+    });
+    ingestStreamFrame(state, tick(1, 10_000_000));
+    advancePlayout(state, 10_500);
+    state.auditOrigin = "ws://host-b/starts/v1";
+    rebaseStartsClock(state);
+    ingestStreamFrame(state, tick(2, 20_000_000));
+    advancePlayout(state, 20_500);
+    expect(state.waterfall.map((r) => r.auditOrigin)).toEqual(["ws://host-a/starts/v1", "ws://host-b/starts/v1"]);
+    state.lineages.set(7, { tile: 7 } as never);
+    pinSpecificReceipt(state, state.waterfall[0]!);
+    expect(state.pinnedLineage).toBeNull();
+    pinSpecificReceipt(state, state.waterfall[1]!);
+    expect(state.pinnedLineage).not.toBeNull();
+  });
 });
+
+function summaryOf(secUnix: number, verifiedCount: number): StreamFrame {
+  return {
+    kind: "summary",
+    mode: "show",
+    flags: 0,
+    seq: 0,
+    baseUs: (secUnix + 1) * 1_000_000,
+    summary: {
+      secUnix,
+      verifiedCount,
+      failedCount: 0,
+      p50StartToPongUs: 0,
+      p99StartToPongUs: 0,
+      p50PongRttUs: 0,
+      beatErrP50Us: 0,
+      beatErrP99Us: 0,
+      digestFnv64: 0n,
+      activeHosts: 1,
+      sceneId: 0,
+    },
+  };
+}

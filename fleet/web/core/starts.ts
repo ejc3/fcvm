@@ -89,6 +89,8 @@ export interface InspectedVmReceipt {
   startToPongUs: number;
   teardownUs: number;
   totalUs: number;
+  /** The audit endpoint of the host that produced this receipt; its NDJSON holds this receipt's record. */
+  auditOrigin: string;
 }
 
 export interface PendingEvent {
@@ -125,6 +127,10 @@ export interface StartsEngineState {
   accumBySec: Map<number, { digest: bigint; count: number }>;
   /** Coordinator unix second when the client first connected (pre-connect/connect seconds are partial). */
   connectedCoordSec: number | null;
+  /** The audit endpoint of the host serving the stream now: receipts and summaries are stamped with it. */
+  auditOrigin: string;
+  /** The audit endpoint of the host that sent `lastSummary`. */
+  lastSummaryOrigin: string;
   /** True until the current WebSocket connection hydrates from its first keyframe. */
   needsHydration: boolean;
   /** True right after reconnect until the first broadcast frame rebases sequence tracking if the coordinator restarted. */
@@ -208,6 +214,8 @@ export function createStartsState(): StartsEngineState {
     digestsMismatched: 0,
     accumBySec: new Map(),
     connectedCoordSec: null,
+    auditOrigin: "",
+    lastSummaryOrigin: "",
     needsHydration: true,
     expectRebaseSeq: false,
     appliedBoardMode: null,
@@ -229,7 +237,7 @@ export function createStartsState(): StartsEngineState {
 const SCRATCH_REC = new Uint8Array(VM_RECORD_LEN);
 const SCRATCH_VIEW = new DataView(SCRATCH_REC.buffer);
 
-function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
+function toReceipt(baseUs: number, rec: VmRecord, auditOrigin: string): InspectedVmReceipt {
   const t = recordTimingsUs(rec);
   const tStartUs = baseUs + rec.tStartDu;
   const tPongUs = tStartUs + t.startToPongUs;
@@ -264,6 +272,7 @@ function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
     startToPongUs: t.startToPongUs,
     teardownUs: t.teardownUs,
     totalUs: t.totalUs,
+    auditOrigin,
   };
 }
 
@@ -356,11 +365,13 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   }
 
   if (frame.kind === "keyframe") {
-    if (state.holdIdentity !== null && (frame.mode !== state.holdIdentity.mode || frame.sceneId !== state.holdIdentity.sceneId)) {
-      return;
-    }
+    // The connection's partial second starts at its first keyframe, whether or not that keyframe
+    // may paint: the ticks that follow count toward the digest from here.
     if (state.connectedCoordSec === null && frame.baseUs > 0) {
       state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
+    }
+    if (state.holdIdentity !== null && (frame.mode !== state.holdIdentity.mode || frame.sceneId !== state.holdIdentity.sceneId)) {
+      return;
     }
     const boardIdentityChanged =
       state.appliedBoardMode !== frame.mode || state.appliedBoardSceneId !== frame.sceneId;
@@ -438,6 +449,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     const isConnectPartial =
       isFirstPartialSec || (state.connectedCoordSec !== null && s.secUnix <= state.connectedCoordSec);
     state.lastSummary = s;
+    state.lastSummaryOrigin = state.auditOrigin;
     if (!holding) state.sceneId = s.sceneId;
     state.rateHistory.push(s.verifiedCount);
     if (state.rateHistory.length > 60) {
@@ -462,7 +474,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   for (let i = 0; i < frame.records.length; i++) {
     const rec = frame.records[i]!;
     if (rec.tile >= BOARD_TILES) continue;
-    const receipt = toReceipt(frame.baseUs, rec);
+    const receipt = toReceipt(frame.baseUs, rec, state.auditOrigin);
     const sec = Math.floor(receipt.tPongUs / 1_000_000);
     if (receipt.verifiedMac && !receipt.failed) {
       let acc = state.accumBySec.get(sec);
@@ -621,6 +633,7 @@ export interface StartsHudSnapshot {
   selectedLineage: LineageSummary | null;
   followSelectedTile: boolean;
   lastSummarySec: number | null;
+  lastSummaryOrigin: string;
   palette: typeof FLAP_PALETTE;
   scenes: typeof SHOW_SCENES;
 }
@@ -647,7 +660,8 @@ export function pinSpecificReceipt(state: StartsEngineState, receipt: InspectedV
   state.selectedTile = receipt.tile;
   state.followSelectedTile = false;
   state.pinnedReceipt = { ...receipt };
-  const lin = state.lineages.get(receipt.tile) ?? null;
+  // The lineages are the serving host's: a receipt another host produced has none here.
+  const lin = receipt.auditOrigin === state.auditOrigin ? (state.lineages.get(receipt.tile) ?? null) : null;
   state.pinnedLineage = lin ? { ...lin } : null;
 }
 
@@ -733,6 +747,7 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     selectedLineage,
     followSelectedTile: state.followSelectedTile,
     lastSummarySec: s ? s.secUnix : null,
+    lastSummaryOrigin: state.lastSummaryOrigin,
     palette: FLAP_PALETTE,
     scenes: SHOW_SCENES,
   };

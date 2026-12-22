@@ -192,6 +192,11 @@ export class StartsClient {
     this.hudCache = buildHudSnapshot(this.state);
   }
 
+  /** Whether a receipt's audit endpoint is one of the hosts the page still lists or serves from. */
+  hasAuditOrigin(origin: string): boolean {
+    return origin !== "" && (this.serving?.entry.coordUrl === origin || this.order.some((e) => e.coordUrl === origin));
+  }
+
   /** Update the direct admission token used on subsequent connections without closing the live socket. */
   setAdmitToken(token: string | null): void {
     this.admitToken = token;
@@ -227,6 +232,7 @@ export class StartsClient {
     this.hostListChanges += 1;
     this.switchRounds = 0;
     this.order = flatten(hosts);
+    this.emitHud();
     if (this.stopped || this.locked) return;
     if (this.serving !== null) {
       this.reconsider();
@@ -476,6 +482,7 @@ export class StartsClient {
         }, this.timings.keyframeDeadlineMs);
       } else {
         this.lastHost = entry.host;
+        this.state.auditOrigin = entry.coordUrl;
       }
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.clock = moved ? conn.clock : { offsetMs: this.clock.offsetMs, bestRttMs: Number.POSITIVE_INFINITY };
@@ -671,6 +678,7 @@ export class StartsClient {
     this.connecting = null;
     this.url = conn.url;
     this.auditBaseCoordUrl = conn.entry.coordUrl;
+    this.state.auditOrigin = conn.entry.coordUrl;
     this.lastHost = conn.entry.host;
     this.clock = conn.clock;
     this.connected = true;
