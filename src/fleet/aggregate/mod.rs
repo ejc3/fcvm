@@ -885,19 +885,16 @@ async fn pipeline(
 /// The environment variable a supervised aggregator reads its layout token from.
 pub const LAYOUT_TOKEN_ENV: &str = "FCVM_FLEET_AGGREGATE_TOKEN";
 
-/// Whether a `POST /layout` may change the layout. The listener also serves viewers, so
-/// with a token configured (a supervised aggregator: the agent's or the coordinator's
-/// child) the request must carry it as a bearer token; without one only a client on this
-/// host may post.
+/// Whether a `POST /layout` may change the layout. With a token configured (a supervised
+/// aggregator: the agent's or the coordinator's child) the request must carry it as a bearer
+/// token; without one only a client on this host may post.
 fn layout_allowed(
     token: Option<&str>,
     authorization: Option<&str>,
     peer: Option<std::net::SocketAddr>,
 ) -> bool {
     match token {
-        Some(t) => authorization
-            .and_then(|a| a.strip_prefix("Bearer "))
-            .is_some_and(|a| a.as_bytes() == t.as_bytes()),
+        Some(t) => crate::fleet::plain::bearer_is(authorization, t),
         None => peer.is_some_and(|p| p.ip().to_canonical().is_loopback()),
     }
 }
@@ -1159,13 +1156,11 @@ where
     }
 }
 
+/// What the plain listener (`--listen`, on loopback) serves. It takes a layout and returns
+/// none: a layout holds the coordinator's admission keys.
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
-        .route(
-            "/layout",
-            post(layout_route)
-                .get(|State(s): State<Arc<Shared>>| async move { Json(s.layout.borrow().clone()) }),
-        )
+        .route("/layout", post(layout_route))
         .route("/frames", get(frames_route))
         .route(
             "/stats",
@@ -1250,9 +1245,7 @@ pub async fn cmd(args: FleetAggregateArgs) -> Result<()> {
         ));
     }
     tokio::spawn(run(shared.clone(), codec, opts, cancel.clone()));
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("listening on {}", args.listen))?;
+    let listener = crate::fleet::plain::bind(&args.listen).await?;
     eprintln!("fleet aggregator listening on {}", listener.local_addr()?);
     let result = tokio::select! {
         r = axum::serve(
@@ -1569,8 +1562,7 @@ mod tests {
         }
     }
 
-    /// A supervised aggregator takes a layout only with its token: its listener also serves
-    /// viewers, who must not be able to change what it composes.
+    /// A supervised aggregator takes a layout only with its token.
     #[tokio::test]
     async fn a_layout_needs_the_aggregators_token() {
         let shared = Shared::new();
@@ -1606,6 +1598,27 @@ mod tests {
         );
         assert_eq!(post(Some("Bearer test-token")).await.unwrap().status(), 200);
         assert_eq!(*shared.layout.borrow(), Some(layout));
+    }
+
+    /// No route of either listener returns the layout's admission keys, whatever the method:
+    /// every path in the routers' source is asked, so a route added later is asked too.
+    #[tokio::test]
+    async fn no_route_returns_the_admission_keys() {
+        let key = "5a".repeat(32);
+        let shared = Shared::new();
+        shared.set_layout(Layout {
+            admit_keys: vec![key.clone()],
+            ..black(1, 1_000, 0)
+        });
+        shared.publish(Out::Header("a header".into()));
+        let source = include_str!("mod.rs");
+        for (name, app) in [
+            ("router", router(shared.clone())),
+            ("public_router", public_router(shared.clone())),
+        ] {
+            let asked = crate::fleet::plain::tests::ask_every_route(source, name, app, &key).await;
+            assert!(asked.contains(&"/frames".to_string()), "{name}: {asked:?}");
+        }
     }
 
     /// Without a token (an aggregator an operator runs by hand) only this host may post.

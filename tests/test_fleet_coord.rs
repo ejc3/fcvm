@@ -9374,6 +9374,33 @@ async fn a_host_aggregator_is_named_in_the_subzone_and_answers() {
     assert_eq!(ask_dns(server, &v4, 1, false).await, (3, true, vec![]));
 }
 
+/// With published names, a host's aggregator is no poster source until its name is there (the
+/// URL its agent reports is on that host's loopback): the poster reads the host's tile.
+#[tokio::test]
+async fn a_poster_plan_names_no_agents_own_url_once_names_are_published() {
+    let (handle, _server, _zone, agent) = subzone_fixture().await;
+    // The tile's report follows the aggregator's on one connection, so a plan that names a
+    // source was made with both applied.
+    report_aggregate(&agent, None, None);
+    report_slot(&agent, 1, Some("2001:db8::2"), Some("192.0.2.10"));
+    let plan = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match handle.poster_plan().await {
+                Some(plan) if !plan.sources.is_empty() => return plan,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("a plan with a source");
+    assert_eq!(plan.sources.len(), 1, "{:?}", plan.sources);
+    assert!(
+        plan.sources[0].contains(".tiles.fcvm.example"),
+        "{:?}",
+        plan.sources
+    );
+}
+
 /// The EC2 half's aggregator serving browsers with TLS is named `agg-ec2-<token>` in the
 /// subzone at the coordinator's own addresses, both on 443, and the server answers both.
 #[tokio::test]

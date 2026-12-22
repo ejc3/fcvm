@@ -99,6 +99,9 @@ INVOKE_WAITS = (5, 15, 30, 60)
 # Longer than the gate function's own 900 s timeout, so the CLI waits for a long rollback
 # instead of invoking the function again while it runs.
 READ_TIMEOUT = 905
+# A verdict is asked for again while Terraform or a publisher holds the lock it needs.
+BUSY_ATTEMPTS = 11
+BUSY_WAIT = 60
 # Only the error code of a failed call is printed: the CLI's message can name resources.
 ERROR_CODE = re.compile(r"An error occurred \(([A-Za-z]+)\)")
 
@@ -125,6 +128,21 @@ def invoke(payload, run=subprocess.run):
             raise SystemExit(f"release_gate: {FUNCTION} raised {meta['FunctionError']}")
         with open(out) as handle:
             return json.load(handle)
+
+
+def verdict_call(payload, run=subprocess.run):
+    """One verify or rollback, made again while the function answers busy (nothing ran). The function
+    checks the receipt and the placement again under its lock, so a verdict that waited is still
+    about the release that was smoked."""
+    for attempt in range(BUSY_ATTEMPTS):
+        answer = invoke(payload, run)
+        if answer.get("status") != "busy":
+            return answer
+        if attempt < BUSY_ATTEMPTS - 1:
+            print(f"release_gate: the publication lock is held; trying again in {BUSY_WAIT} s", flush=True)
+            time.sleep(BUSY_WAIT)
+    raise SystemExit(f"release_gate: the publication lock stayed held: no {payload['action']} of generation "
+                     f"{payload['receipt']['generation']}")
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -569,7 +587,7 @@ def main(argv=None, run=subprocess.run):
         print(f"release_gate: {why}; a later run smokes the release again")
         outputs({"verdict": "none"})
         return 0
-    answer = invoke(payload, run)
+    answer = verdict_call(payload, run)
     print(json.dumps(answer))
     if answer.get("status") in ("verified", "rolled_back"):
         outputs({"verdict": answer["status"]})

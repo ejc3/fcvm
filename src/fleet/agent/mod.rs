@@ -131,8 +131,8 @@ pub struct Agent {
 /// The host's aggregator.
 #[derive(Debug, Clone)]
 pub struct AggregateCfg {
-    /// Its private listener (`--listen <publish ip>:<port>`): the layout, the stats, and the
-    /// stream for host-local readers.
+    /// Its plain listener's port on loopback (`--listen`): the layout, the stats, and the
+    /// stream for readers on this host.
     pub port: u16,
     /// The command (`fcvm fleet aggregate ...`; `--listen` and the TLS arguments are added).
     pub argv: Vec<String>,
@@ -154,9 +154,10 @@ pub struct AggregatePublic {
 }
 
 impl AggregateCfg {
-    /// The aggregator's command with its listeners.
+    /// The aggregator's command with its listeners: the plain one on loopback, those that serve
+    /// browsers (TLS) on `publish_ip` and its own IPv6 address.
     pub fn command(&self, publish_ip: &str) -> (Vec<String>, String) {
-        let listen = format!("{}:{}", bracket(publish_ip), self.port);
+        let listen = crate::fleet::plain::listen_addr(publish_ip, self.port);
         let mut argv = self.argv.clone();
         if let Some(p) = &self.public {
             argv.push("--tls-file".into());
@@ -189,7 +190,7 @@ impl AggregateCfg {
 pub struct StartsCfg {
     /// The host runs nothing else (`--starts-only`), and its hello says so.
     pub only: bool,
-    /// Its private listener (`--listen <publish ip>:<port>`): `/healthz` and host-local readers.
+    /// Its plain listener's port on loopback (`--listen`): `/healthz` and readers on this host.
     pub port: u16,
     /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
     pub argv: Vec<String>,
@@ -198,9 +199,9 @@ pub struct StartsCfg {
 }
 
 impl StartsCfg {
-    /// The starts-demo command with its listeners.
+    /// The starts-demo command with its listeners, as [`AggregateCfg::command`]'s.
     pub fn command(&self, publish_ip: &str) -> (Vec<String>, String) {
-        let listen = format!("{}:{}", bracket(publish_ip), self.port);
+        let listen = crate::fleet::plain::listen_addr(publish_ip, self.port);
         let mut argv = self.argv.clone();
         if let Some(p) = &self.public {
             argv.push("--tls-file".into());
@@ -1273,7 +1274,7 @@ where
     let (layout_tx, layout_rx) = watch::channel::<Option<Layout>>(None);
     let aggregator = agent.aggregate.clone().map(|a| {
         let (argv, listen) = a.command(&cfg.publish_ip);
-        let report = a.report(slot::frame_url(&cfg.frame_host, a.port));
+        let report = a.report(format!("ws://{listen}/frames"));
         let out = out.clone();
         tokio::spawn(crate::fleet::aggregate::child::supervise(
             argv,
@@ -1286,8 +1287,7 @@ where
     });
     let starts_task = agent.starts.clone().map(|s| {
         let (argv, listen) = s.command(&cfg.publish_ip);
-        let stream_url = format!("ws://{}:{}/starts/v1", bracket(&cfg.frame_host), s.port);
-        let report = s.report(stream_url);
+        let report = s.report(format!("ws://{listen}/starts/v1"));
         let out_ready = out.clone();
         let out_stopped = out.clone();
         tokio::spawn(supervise_starts(
@@ -1683,6 +1683,50 @@ mod tests {
             .unwrap();
         let phones = source.find("let phones = gpus.split_off").unwrap();
         assert!(refuse < phones, "refused before the GPUs are split");
+    }
+
+    /// The aggregator's and starts-demo's plain listeners are on loopback whatever the host
+    /// publishes on, and their TLS ones on the publish address and their own IPv6 address.
+    #[test]
+    fn the_plain_listeners_are_on_loopback() {
+        let public = super::AggregatePublic {
+            tls_file: "/run/tls.json".into(),
+            v4_port: 20216,
+            ipv4: Some("192.0.2.7".into()),
+            ipv6: Some("2001:db8::1".parse().unwrap()),
+        };
+        for publish_ip in ["0.0.0.0", "192.0.2.7", "::"] {
+            let aggregate = super::AggregateCfg {
+                port: 20300,
+                argv: vec!["fcvm".into()],
+                public: Some(public.clone()),
+            }
+            .command(publish_ip);
+            let starts = super::StartsCfg {
+                only: false,
+                port: 20310,
+                argv: vec!["fcvm".into()],
+                public: Some(public.clone()),
+            }
+            .command(publish_ip);
+            for ((argv, listen), port) in [(aggregate, 20300), (starts, 20310)] {
+                assert_eq!(listen, format!("127.0.0.1:{port}"), "{publish_ip}");
+                assert!(!argv.contains(&"--listen".to_string()), "{argv:?}");
+                let tls: Vec<&String> = argv
+                    .iter()
+                    .zip(argv.iter().skip(1))
+                    .filter(|(a, _)| *a == "--tls-listen")
+                    .map(|(_, v)| v)
+                    .collect();
+                assert_eq!(
+                    tls,
+                    [
+                        &format!("{}:20216", super::bracket(publish_ip)),
+                        &"[2001:db8::1]:443".to_string()
+                    ]
+                );
+            }
+        }
     }
 
     /// A Python stand-in for starts-demo in `dir`: its command, and a file that keeps it alive.

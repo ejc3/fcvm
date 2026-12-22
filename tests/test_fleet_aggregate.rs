@@ -1108,7 +1108,17 @@ async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
             w: 1.0,
             h: 1.0,
         },
-        tiles: vec![],
+        // One black tile, which the stats name once the layout runs.
+        tiles: vec![TileSpec {
+            id: "posted".into(),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            url: None,
+        }],
         generation: 0,
         from_frame: 0,
         admit_keys: Vec::new(),
@@ -1116,22 +1126,23 @@ async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
     tx.send(Some(layout.clone())).unwrap();
     until(true).await;
     // The supervisor posts the layout once the child answers.
-    let mut posted: Option<Layout> = None;
+    let mut tile = serde_json::Value::Null;
     for _ in 0..100 {
-        posted = http
-            .get(format!("http://{listen}/layout"))
+        let stats: serde_json::Value = http
+            .get(format!("http://{listen}/stats"))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        if posted.is_some() {
+        tile = stats["tiles"][0]["id"].clone();
+        if !tile.is_null() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(posted, Some(layout.clone()));
+    assert_eq!(tile, "posted");
     tx.send(None).unwrap();
     until(false).await;
     tx.send(Some(layout)).unwrap();

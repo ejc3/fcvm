@@ -241,8 +241,9 @@ pub enum FleetCommand {
 
 #[derive(Args, Debug)]
 pub struct FleetStartsDemoArgs {
-    /// Address to serve `/starts/v1` (WebSocket), `/starts/audit` (NDJSON) and `/healthz` on
-    #[arg(long, default_value = "0.0.0.0:8090")]
+    /// Loopback address to serve `/starts/v1` (WebSocket), `/starts/audit` (NDJSON) and
+    /// `/healthz` on without TLS
+    #[arg(long, default_value = "127.0.0.1:8090")]
     pub listen: String,
 
     /// Target verified starts per second in Ping mode
@@ -315,7 +316,7 @@ pub enum FleetAggregateCodec {
 #[derive(Args, Debug)]
 #[command(args_override_self = true)]
 pub struct FleetAggregateArgs {
-    /// Address to serve /frames, /layout, /stats and /healthz on
+    /// Loopback address to serve /frames, /layout (POST), /stats and /healthz on without TLS
     #[arg(long)]
     pub listen: String,
 
@@ -982,7 +983,7 @@ pub struct FleetAgentArgs {
     #[arg(long, default_value_t = 300)]
     pub start_timeout_secs: u64,
 
-    /// Run this host's aggregator on this port (published on --publish-ip): it joins the
+    /// Run this host's aggregator, its plain listener on this port of loopback: it joins the
     /// host's tiles into one stream
     #[arg(long)]
     pub aggregate_port: Option<u16>,

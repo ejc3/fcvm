@@ -2613,7 +2613,7 @@ async fn post_admit_keys_handler(
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        if auth != Some(format!("Bearer {expected}").as_str()) {
+        if !crate::fleet::plain::bearer_is(auth, &expected) {
             return StatusCode::FORBIDDEN;
         }
     }
@@ -3081,9 +3081,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         rec_tx,
     ));
 
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("bind {}", args.listen))?;
+    let listener = crate::fleet::plain::bind(&args.listen).await?;
     let local = listener.local_addr()?;
     info!(%local, rate = args.rate, idle_pause = args.idle_pause, "starts-demo server listening");
     let result = tokio::select! {
@@ -4992,6 +4990,26 @@ exit 1
             .join("starts-base")
             .join("config.json")
             .is_file());
+    }
+
+    /// No route of either listener returns the admission keys, whatever the method: every path in
+    /// the routers' source is asked, so a route added later is asked too.
+    #[tokio::test]
+    async fn no_route_returns_the_admission_keys() {
+        let key = "5a".repeat(32);
+        let engine = SharedEngine::new_with_simulated(1, true);
+        engine.set_admit_keys(vec![key.clone()]);
+        let source = include_str!("starts.rs");
+        for (name, app) in [
+            ("build_router", build_router(Arc::clone(&engine))),
+            ("public_router", public_router(Arc::clone(&engine))),
+        ] {
+            let asked = crate::fleet::plain::tests::ask_every_route(source, name, app, &key).await;
+            assert!(
+                asked.contains(&"/starts/audit".to_string()),
+                "{name}: {asked:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -431,6 +431,42 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, reason):
                     self.decide(gate, v4=self.family("v4", failed=1))
 
+    def test_a_verdict_waits_for_a_held_lock(self):
+        # ejc3/aws#1450: the function answers busy while Terraform or a publisher holds the lock.
+        busy, done = {"status": "busy"}, {"status": "verified", "generation": 15}
+        gate = Lambda(self.status(), busy, busy, done)
+        with mock.patch.object(release_gate.time, "sleep") as sleep:
+            self.assertEqual(self.decide(gate), 0)
+        self.assertEqual(sleep.call_args_list, [mock.call(release_gate.BUSY_WAIT)] * 2)
+        # The same receipt and placement each time: the function checks both again under its lock.
+        self.assertEqual(len(gate.payloads), 4)
+        self.assertEqual(gate.payloads[1], gate.payloads[3])
+        self.assertEqual(gate.payloads[1]["action"], "verify")
+
+    def test_a_lock_held_throughout_gives_no_verdict_and_fails(self):
+        for families, action in (({}, "verify"), ({"v4": self.family("v4", failed=1)}, "rollback")):
+            with self.subTest(action=action), tempfile.NamedTemporaryFile("r") as out, \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out.name}), \
+                    mock.patch.object(release_gate.time, "sleep") as sleep:
+                gate = Lambda(self.status(), *[{"status": "busy"}] * release_gate.BUSY_ATTEMPTS)
+                with self.assertRaisesRegex(SystemExit, f"lock stayed held: no {action} of generation 15"):
+                    self.decide(gate, **families)
+                self.assertEqual(gate.answers, [])
+                self.assertEqual(sleep.call_count, release_gate.BUSY_ATTEMPTS - 1)
+                self.assertNotIn("verdict", out.read())
+
+    def test_the_decision_job_outlasts_every_step_at_its_slowest(self):
+        job = CHECK[CHECK.index("\n  decide:"):]
+        minutes = int(re.search(r"timeout-minutes: ([0-9]+)", job).group(1))
+        smoke = (ROOT / "fleet/coord/stage-smoke.py").read_text()
+        # `--agents` gives up at the smoke's base deadline: no mode and no hold is added to it.
+        agents = int(re.search(r"deadline = time\.monotonic\(\) \+ ([0-9]+) \+ \(path if modes else 0\)", smoke).group(1))
+        # The status and the last verdict call each at the CLI's limit; the calls before it answer
+        # busy at once. Five minutes for checkout and credentials.
+        needed = (agents + 2 * release_gate.READ_TIMEOUT
+                  + (release_gate.BUSY_ATTEMPTS - 1) * release_gate.BUSY_WAIT + 300)
+        self.assertGreaterEqual(minutes * 60, needed)
+
     def test_status_writes_whether_the_live_release_is_ready_to_smoke(self):
         for status, ready in ((self.status(), "true"), (self.status(verified=True), "false"),
                               (self.status(placement={"settled": False}), "false"),
