@@ -455,11 +455,17 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(sleep.call_count, release_gate.BUSY_ATTEMPTS - 1)
                 self.assertNotIn("verdict", out.read())
 
-    def test_the_decision_job_outlasts_the_waits_and_one_whole_gate_call(self):
+    def test_the_decision_job_outlasts_every_step_at_its_slowest(self):
         job = CHECK[CHECK.index("\n  decide:"):]
         minutes = int(re.search(r"timeout-minutes: ([0-9]+)", job).group(1))
-        needed = (release_gate.BUSY_ATTEMPTS - 1) * release_gate.BUSY_WAIT + release_gate.READ_TIMEOUT
-        self.assertGreater(minutes * 60, needed)
+        smoke = (ROOT / "fleet/coord/stage-smoke.py").read_text()
+        # `--agents` gives up at the smoke's base deadline: no mode and no hold is added to it.
+        agents = int(re.search(r"deadline = time\.monotonic\(\) \+ ([0-9]+) \+ \(path if modes else 0\)", smoke).group(1))
+        # The status and the last verdict call each at the CLI's limit; the calls before it answer
+        # busy at once. Five minutes for checkout and credentials.
+        needed = (agents + 2 * release_gate.READ_TIMEOUT
+                  + (release_gate.BUSY_ATTEMPTS - 1) * release_gate.BUSY_WAIT + 300)
+        self.assertGreaterEqual(minutes * 60, needed)
 
     def test_status_writes_whether_the_live_release_is_ready_to_smoke(self):
         for status, ready in ((self.status(), "true"), (self.status(verified=True), "false"),
