@@ -60,6 +60,20 @@ def vm_runtime_dir_of(state_path):
     return os.path.join(runtime, "vm", reqbench.bucket_of(vm_id), vm_id[3:15])
 
 
+# ``fixture_publish_state <state path>`` for a stub's script: publishes the one line
+# on stdin as that state the way fcvm does, lock first and the state whole. A harness
+# acts on a state as soon as it reads it, and may SIGKILL the stub right then, so
+# whatever the harness needs from the stub has to exist before the state does (#2895).
+SH_PUBLISH_STATE = r'''fixture_publish_state() {
+    local line
+    : > "$1.lock"
+    IFS= read -r line
+    printf '%s\n' "$line" > "$1.tmp"
+    mv "$1.tmp" "$1"
+}
+'''
+
+
 def make_store(state_dir, layout=True):
     """Create the state directory, with the layout marker fcvm writes first."""
     os.makedirs(state_dir, exist_ok=True)
