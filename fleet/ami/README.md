@@ -13,6 +13,7 @@ request.py          asks the factory for a build of a main commit (fleet-ami-pip
 pipeline.py         the factory's build of one track, run in AWS CodeBuild through the image broker
 pipeline_guest.py   the proofs run on the builders and validators
 release_gate.py     the release gate's client (fleet-release-gate.yml)
+lambda_call.py      the `aws lambda invoke` both make, tried again and logged by error code only
 build-ami.sh        the builder commands by hand (launch, push, env, start, wait, image, ...)
 measure-boot.sh     an image's boot, from the launch request, as the coordinator sees it
 check.sh            offline checks of the recipes
@@ -110,7 +111,10 @@ by the publisher's `fleet-release-promoted` dispatch and every 5 minutes as a fa
 the staging viewer smoke on IPv4 and IPv6 for the wall, phones, windows, minecraft and potato
 modes (`MODES`, `release_gate.py`). The check (`fleet-release-check.yml`) is one turn in the
 queue every staging deploy and smoke waits in (the concurrency group `fleet-viewer-smoke`): the
-placement, both viewers and the decision run with no deploy and no other smoke between them. A
+placement, both viewers and the decision run with no deploy and no other smoke between them. While
+the IPv6 viewer waits for its self-hosted runner and sets up, the check joins staging as a viewer
+every 4 minutes, for 30 minutes at most, so the fleet does not fall asleep under the placement it
+read. It stops once no join succeeded for 10 minutes, since it must not wake a sleeping fleet. A
 placement that changes all the same decides nothing. Both families passing verifies the
 release; a probe that a changed image answered with invalid application data, with no
 inconclusive probe in either family, rolls it back to the previous release. Transport,

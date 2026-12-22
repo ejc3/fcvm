@@ -1843,9 +1843,7 @@ fn write_set(path: &Path, set: &PageSet, key: &ImageKey, mem_len: u64) -> Result
     let encoded = set.encode(key, mem_len);
     let write = || -> Result<()> {
         let mut f = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        if let Some(dir) = tmp.parent() {
-            crate::storage::handover::hand_new_file(&f, dir, &tmp);
-        }
+        crate::storage::handover::hand_new_file(&f, &tmp);
         f.write_all(&encoded)
             .with_context(|| format!("writing {}", tmp.display()))?;
         f.sync_all()

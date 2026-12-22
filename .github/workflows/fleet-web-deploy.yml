@@ -14,6 +14,7 @@ on:
       - 'fleet/web/**'
       - '.github/workflows/fleet-web-deploy.yml'
       - '.github/workflows/fleet-viewer-smoke.yml'
+      - '.github/actions/smoke-ffmpeg/**'
   workflow_dispatch:
 
 permissions:
