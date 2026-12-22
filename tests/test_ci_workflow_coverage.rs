@@ -22,7 +22,7 @@ mod hang_guard;
 use serde_norway::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn workflow_path(name: &str) -> PathBuf {
@@ -1265,7 +1265,8 @@ fn a_self_hosted_job_without_the_runner_kernel_check_is_a_finding() {
 
 /// Actions a job on a runner of ours may use that upload no artifact. An action that is
 /// neither listed here nor `actions/upload-artifact` is a finding: the upload rules below
-/// read one action, and an upload through another would pass them unread.
+/// read one action, and an upload through another would pass them unread. An action of this
+/// repository is not listed: its own steps are read (`local_action_upload_finding`).
 const ACTIONS_THAT_UPLOAD_NOTHING: &[&str] = &[
     "actions/checkout",
     "actions/cache",
@@ -1273,8 +1274,55 @@ const ACTIONS_THAT_UPLOAD_NOTHING: &[&str] = &[
     "actions/cache/save",
     "actions/setup-node",
     "Swatinem/rust-cache",
-    "./fcvm/.github/actions/checkout-deps",
 ];
+
+/// How deep GitHub lets composite actions use one another.
+const COMPOSITE_DEPTH: usize = 10;
+
+/// What is wrong with the steps of an action of this repository, which a job uses as
+/// `./.github/actions/NAME`, or `./fcvm/.github/actions/NAME` when it checks out into `fcvm`.
+/// Such an action may upload nothing: the rules for an upload tie it to a step of the job.
+/// `depth` is how many actions led here.
+fn local_action_upload_finding(root: &Path, uses: &str, depth: usize) -> Option<String> {
+    if depth >= COMPOSITE_DEPTH {
+        return Some(format!(
+            "is more than {COMPOSITE_DEPTH} composite actions deep"
+        ));
+    }
+    let path = uses.strip_prefix("./").unwrap_or(uses);
+    let path = path.strip_prefix("fcvm/").unwrap_or(path);
+    let action = std::fs::read_to_string(root.join(path).join("action.yml"))
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_norway::from_str::<Value>(&text).map_err(|e| e.to_string()));
+    let action = match action {
+        Ok(action) => action,
+        Err(e) => return Some(format!("cannot be read: {e}")),
+    };
+    let runs = &action["runs"];
+    let steps = match (runs["using"].as_str(), runs["steps"].as_sequence()) {
+        (Some("composite"), Some(steps)) => steps,
+        _ => return Some("is not a composite action with steps this lint can read".into()),
+    };
+    steps
+        .iter()
+        .filter_map(|step| step.get("uses"))
+        .find_map(|uses| {
+            let Some(uses) = uses.as_str() else {
+                return Some("has a step whose `uses` is not a string".into());
+            };
+            let used = uses.split('@').next().unwrap_or(uses);
+            if ACTIONS_THAT_UPLOAD_NOTHING.contains(&used) {
+                None
+            } else if used.starts_with("./") {
+                local_action_upload_finding(root, used, depth + 1)
+                    .map(|found| format!("uses {used}, which {found}"))
+            } else {
+                Some(format!(
+                    "uses {used}, which is not one of ACTIONS_THAT_UPLOAD_NOTHING"
+                ))
+            }
+        })
+}
 
 /// The directories a job on a runner of ours may upload. Both are under `/tmp`, which our
 /// runners keep from job to job, so both come with the reset rules below.
@@ -1287,8 +1335,8 @@ const UPLOADED_DIRECTORIES: &[&str] = &["/tmp/fcvm-test-logs", "/tmp/fcvm-teardo
 /// `path` lines are each one of UPLOADED_DIRECTORIES (or an exclusion, `!...`), under an `if`
 /// that requires_success_of reads as requiring the reset step. Anything else (another
 /// action, a glob, an expression, a copy of the logs uploaded from elsewhere) is a finding
-/// until it is given a shape here. Not seen: what a composite action or a `run:` command
-/// uploads.
+/// until it is given a shape here. Not seen: what a `run:` command,
+/// the job's or a local action's, uploads itself or writes into UPLOADED_DIRECTORIES.
 fn test_log_upload_finding(job: &Value) -> Option<String> {
     let steps = job.get("steps").and_then(Value::as_sequence)?;
     fn run_of(step: &Value) -> &str {
@@ -1342,6 +1390,17 @@ fn test_log_upload_finding(job: &Value) -> Option<String> {
         let action = uses.split('@').next().unwrap_or(uses);
         if ACTIONS_THAT_UPLOAD_NOTHING.contains(&action) {
             continue;
+        }
+        if action.starts_with("./") {
+            match local_action_upload_finding(Path::new(env!("CARGO_MANIFEST_DIR")), action, 0) {
+                None => continue,
+                Some(found) => {
+                    return Some(format!(
+                        "the step `{}` uses {action}, which {found}",
+                        name_of(step)
+                    ))
+                }
+            }
         }
         if action != "actions/upload-artifact" {
             return Some(format!(
@@ -1682,6 +1741,87 @@ fn test_log_uploads_require_the_jobs_own_log_reset() {
             None,
             "{action}"
         );
+    }
+    // An action of this repository is judged by its own steps.
+    for action in [
+        "./fcvm/.github/actions/checkout-deps",
+        "./.github/actions/smoke-ffmpeg",
+    ] {
+        assert_eq!(
+            finding(&format!(
+                "{reset}  - uses: {action}\n{}",
+                upload(gated, logs)
+            )),
+            None,
+            "{action}"
+        );
+    }
+    wrong(
+        "  - name: gone\n    uses: ./.github/actions/example-missing\n".to_string(),
+        "the step `gone` uses ./.github/actions/example-missing, which cannot be read",
+    );
+    // The same reading, over actions in a directory of the test's own.
+    let root = tempfile::tempdir().unwrap();
+    let action = |name: &str, runs: &str| {
+        let dir = root.path().join(".github/actions").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("action.yml"),
+            format!("name: {name}\nruns:\n{runs}"),
+        )
+        .unwrap();
+    };
+    let read = |name: &str| {
+        local_action_upload_finding(root.path(), &format!("./.github/actions/{name}"), 0)
+    };
+    let sha = "0000000000000000000000000000000000000000";
+    let second_step = |uses: &str| {
+        format!(
+            "  using: composite\n  steps:\n    - run: make build\n      shell: bash\n    \
+             - uses: {uses}\n"
+        )
+    };
+    action("plain", &second_step(&format!("actions/checkout@{sha}")));
+    action("nested", &second_step("./fcvm/.github/actions/plain"));
+    assert_eq!(read("plain"), None);
+    assert_eq!(read("nested"), None);
+    for (name, runs, wanted) in [
+        (
+            "uploads",
+            second_step(&format!("actions/upload-artifact@{sha}")),
+            "uses actions/upload-artifact, which is not one of",
+        ),
+        (
+            "nested-uploads",
+            second_step("./.github/actions/uploads"),
+            "uses ./.github/actions/uploads, which uses actions/upload-artifact, which",
+        ),
+        (
+            "list",
+            second_step("[actions/upload-artifact]"),
+            "has a step whose `uses` is not a string",
+        ),
+        (
+            "node",
+            "  using: node24\n  main: index.js\n".to_string(),
+            "is not a composite action",
+        ),
+        // One that uses itself, straight or through another, ends at the depth.
+        (
+            "itself",
+            second_step("./.github/actions/itself"),
+            "is more than 10 composite actions deep",
+        ),
+        (
+            "through",
+            second_step("./.github/actions/through-back"),
+            "is more than 10 composite actions deep",
+        ),
+    ] {
+        action("through-back", &second_step("./.github/actions/through"));
+        action(name, &runs);
+        let found = read(name).unwrap_or_else(|| panic!("no finding: {name}"));
+        assert!(found.contains(wanted), "{found}");
     }
     // the reset step: directly after the kernel check, under the default shell, and nothing
     // before its removals

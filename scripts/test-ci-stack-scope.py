@@ -238,6 +238,15 @@ class PrScope(Harness):
         outputs, _, _ = self.scope(fixture)
         self.assertEqual({k: outputs[k] for k in ('code', 'bench', 'fleet')}, dict(code='true', bench='true', fleet='true'))
 
+    def test_the_smokes_ffmpeg_action_runs_the_jobs_whose_tests_read_it(self):
+        # fleet/ami/test_release_gate.py reads it in fleet-renderer, and test_ci_workflow_coverage.rs in the
+        # matrix. No fleet test reads checkout-deps.
+        for action, fleet in (('smoke-ffmpeg', 'true'), ('checkout-deps', 'false')):
+            fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                       f'repos/{REPO}/pulls/12/files': files(f'.github/actions/{action}/action.yml')}
+            outputs, _, _ = self.scope(fixture)
+            self.assertEqual(self.flags(outputs), dict(run='true', code='true', bench='false', fleet=fleet, web='false'), action)
+
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.
         for changed in ('fleet/core/tests/vectors/33_potato.json', 'fleet/core/src/potato.rs', 'fleet/PROTOCOL.md'):
