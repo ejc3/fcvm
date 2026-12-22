@@ -166,7 +166,9 @@ while IFS= read -r f; do
     # it also runs the matrix.
     scripts/ci-trigger-paths.py|scripts/strace/*) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
     # The strace those jobs trace with; tests/test_ci_workflow_coverage.rs also reads it.
-    scripts/ci-install-strace.sh) code=true; bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    # The apt wrapper those jobs install with; the traced Windows bridge step opens it, and the
+    # Rust workflow tests read it.
+    scripts/ci-install-strace.sh|scripts/ci-apt-get.sh) code=true; bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
     scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py) code=true; bench=true; fleet=true; web=true; echo "decides which jobs run: $f" ;;
     # Docs that TESTS READ are code, whatever their extension.
     # tests/test_documented_make_targets.rs reads README.md and

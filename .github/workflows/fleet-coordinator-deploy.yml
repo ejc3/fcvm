@@ -11,6 +11,8 @@ on:
       - 'fleet/published-ports.json'
       # The build job compiles and runs this test (make test-fleet-coordinator).
       - 'tests/test_fleet_coord.rs'
+      # The build job installs its packages through this script.
+      - 'scripts/ci-apt-get.sh'
       - '.github/workflows/fleet-viewer-smoke.yml'
       - '.github/actions/smoke-ffmpeg/**'
       - 'Cargo.toml'
@@ -66,7 +68,7 @@ jobs:
         with:
           shared-key: fleet-coordinator-arm64
       - name: Build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev libclang-dev clang ffmpeg
+        run: ./scripts/ci-apt-get.sh update && ./scripts/ci-apt-get.sh install -y libfuse3-dev libclang-dev clang ffmpeg
       - name: Release and staging probe tests
         run: python3 -B fleet/coord/test_release.py
       - name: Coordinator contract tests

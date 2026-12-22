@@ -3766,6 +3766,7 @@ case "$step" in
     echo 'Get:9 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libcodec2-1.2 amd64 1.2.0-2build1 [8998 kB]'
     exec sleep 60 ;;
   hang) exec sleep 60 ;;
+  stop) exit 137 ;;
   *) exit 0 ;;
 esac
 "#,
@@ -3796,7 +3797,11 @@ esac
 
     let job = dir.join("runner-temp");
     let fallback = job.join("ci-apt-get-primary-archive");
-    let run = |plan: &[&str], etc: &std::path::Path, args: &[&str]| -> (i32, Vec<String>, String) {
+    let run_with = |plan: &[&str],
+                    etc: &std::path::Path,
+                    args: &[&str],
+                    lock_wait: &str|
+     -> (i32, Vec<String>, String) {
         let _ = std::fs::remove_file(dir.join("calls"));
         std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
         let out = std::process::Command::new("bash")
@@ -3805,6 +3810,8 @@ esac
             .env("APT_GET", &fake)
             .env("SUDO", "")
             .env("APT_ETC", etc)
+            .env("APT_LOCK_WAIT", lock_wait)
+            .env("APT_ARCH", "amd64")
             .env("APT_UPDATE_LIMIT_S", "0.3")
             .env("APT_DOWNLOAD_LIMIT_S", "0.3")
             .env("RUNNER_TEMP", &job)
@@ -3823,6 +3830,8 @@ esac
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
+    let run =
+        |plan: &[&str], etc: &std::path::Path, args: &[&str]| run_with(plan, etc, args, "600");
     let fresh_job = || {
         let _ = std::fs::remove_dir_all(&job);
         std::fs::create_dir_all(&job).unwrap();
@@ -3940,74 +3949,183 @@ esac
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(!fallback.exists());
 
-    // A limit that passes before any fetch began is not a slow mirror (apt may be waiting
-    // on a lock): no move, and the status says it was stopped.
+    // A limit that passes before any fetch began is a wait for a lock, not a slow mirror: the
+    // try is repeated, with no move to the primary archive, until the lock deadline passes
+    // (the same wait a held lock gets). timeout's SIGKILL status (137) counts as its 124.
     fresh_job();
-    let (code, calls, err) = run(&["hang"], &etc, &install);
-    assert_eq!(code, 124, "{calls:?} {err}");
-    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (code, calls, err) = run(&["hang", "hang", "ok", "ok"], &etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert!(!fallback.exists(), "no move to the primary archive");
-    assert!(err.contains("before it began a fetch"), "{err}");
+    assert!(err.contains("most likely waiting for an apt lock"), "{err}");
+    fresh_job();
+    let (code, calls, err) = run_with(&["hang", "stop", "ok", "ok"], &etc, &install, "5");
+    assert_eq!(code, 0, "137 is retried like 124: {calls:?} {err}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(!fallback.exists());
+    // A lock that outlasts the deadline ends the job with 124, and still blames no mirror.
+    fresh_job();
+    let (code, calls, err) = run_with(&["hang"; 50], &etc, &install, "1");
+    assert_eq!(code, 124, "{calls:?} {err}");
+    assert!(!fallback.exists(), "no move to the primary archive");
+    assert!(err.contains("the mirror is not blamed"), "{err}");
+
+    // The primary archive for a GitHub-hosted arm64 image is ports.ubuntu.com.
+    fresh_job();
+    let _ = std::fs::remove_file(dir.join("calls"));
+    std::fs::write(dir.join("plan"), "slow\nok\nok\nok\n").unwrap();
+    let arm = std::process::Command::new("bash")
+        .arg(&script)
+        .args(install)
+        .env("APT_GET", &fake)
+        .env("SUDO", "")
+        .env("APT_ETC", &etc)
+        .env("APT_ARCH", "arm64")
+        .env("APT_DOWNLOAD_LIMIT_S", "0.3")
+        .env("RUNNER_TEMP", &job)
+        .env("APT_LOCK_RETRY_S", "0")
+        .output()
+        .unwrap();
+    assert_eq!(arm.status.code(), Some(0));
+    let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
+    assert!(
+        copied.contains("URIs: http://ports.ubuntu.com/ubuntu-ports/"),
+        "arm64 must move to ports.ubuntu.com: {copied}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// No job in `ci.yml` calls apt-get itself. Every call goes through `scripts/ci-apt-get.sh`,
-/// which moves a job to the primary archive when the mirror refuses or is too slow, from the
-/// path where the job checked the repository out.
+/// No job in any workflow calls apt-get itself. Every call goes through
+/// `scripts/ci-apt-get.sh`, which moves a job to the primary archive when the mirror refuses or
+/// is too slow, from the path where the job checked the repository out, and a step that runs it
+/// under sudo passes RUNNER_TEMP on, so it shares the job's fallback.
 #[test]
-fn ci_jobs_reach_apt_only_through_the_script() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/ci.yml");
-    let wf: Value = serde_norway::from_str(&std::fs::read_to_string(&path).unwrap())
-        .unwrap_or_else(|e| panic!("ci.yml is not valid YAML: {e}"));
-    let jobs = wf.get("jobs").and_then(Value::as_mapping).expect("jobs");
+fn workflow_jobs_reach_apt_only_through_the_script() {
+    // (workflow, job, why the job keeps raw apt-get)
+    const EXCEPTIONS: &[(&str, &str, &str)] = &[
+        // These four check out a pull request's or a failed run's head with the app token, so a
+        // script from that tree would run with sudo next to the token: the classifier checkout
+        // is the only trusted code there.
+        (
+            "claude.yml",
+            "review",
+            "its checkout is the pull request's head",
+        ),
+        (
+            "claude.yml",
+            "manual-review",
+            "its checkout is the pull request's head",
+        ),
+        (
+            "claude.yml",
+            "respond",
+            "its checkout is the pull request's head",
+        ),
+        (
+            "claude.yml",
+            "ci-fix",
+            "its checkout is the failed run's head",
+        ),
+        // Its checkouts are sparse (fleet/coord, fleet/lambda), with no scripts directory.
+        (
+            "fleet-prod-promote.yml",
+            "release",
+            "a sparse checkout with no scripts directory",
+        ),
+        // Its checkout is not sparse, but the lane image workflow's trigger paths are derived
+        // by fleet/lambda/test_release.py from what the lane reads, and the script is not one.
+        (
+            "fleet-lambda-image.yml",
+            "build",
+            "its trigger paths are derived from the lane's inputs",
+        ),
+    ];
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
     let mut checked = 0usize;
-    for (job_name, job) in jobs {
-        let job_label = job_name.as_str().unwrap_or("<job>");
-        let Some(steps) = job.get("steps").and_then(Value::as_sequence) else {
+    let mut used_exceptions = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let wf: Value = serde_norway::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|e| panic!("{file} is not valid YAML: {e}"));
+        let Some(jobs) = wf.get("jobs").and_then(Value::as_mapping) else {
             continue;
         };
-        // Where the job's own checkout put the repository, relative to the workspace.
-        let checkout = steps
-            .iter()
-            .find(|s| {
-                s.get("uses")
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| u.starts_with("actions/checkout@"))
-            })
-            .and_then(|s| s.get("with")?.get("path")?.as_str().map(str::to_string));
-        let helper = match checkout {
-            Some(dir) => format!("./{dir}/scripts/ci-apt-get.sh"),
-            None => "./scripts/ci-apt-get.sh".to_string(),
-        };
-        for step in steps {
-            let Some(run) = step.get("run").and_then(Value::as_str) else {
+        for (job_name, job) in jobs {
+            let job_label = job_name.as_str().unwrap_or("<job>");
+            let Some(steps) = job.get("steps").and_then(Value::as_sequence) else {
                 continue;
             };
-            for line in run.lines().map(|l| l.split('#').next().unwrap_or("")) {
-                if !line.contains("apt-get") {
+            let excused = EXCEPTIONS
+                .iter()
+                .find(|(f, j, _)| *f == file && *j == job_label);
+            // Where the job's own checkout put the repository, relative to the workspace.
+            let checkout = steps
+                .iter()
+                .find(|s| {
+                    s.get("uses")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.starts_with("actions/checkout@"))
+                })
+                .and_then(|s| s.get("with")?.get("path")?.as_str().map(str::to_string));
+            let helper = match checkout {
+                Some(dir) => format!("./{dir}/scripts/ci-apt-get.sh"),
+                None => "./scripts/ci-apt-get.sh".to_string(),
+            };
+            for step in steps {
+                let Some(run) = step.get("run").and_then(Value::as_str) else {
                     continue;
+                };
+                for line in run.lines().map(|l| l.split('#').next().unwrap_or("")) {
+                    if !line.contains("apt-get") {
+                        continue;
+                    }
+                    if excused.is_some() {
+                        used_exceptions.insert((file.clone(), job_label.to_string()));
+                        continue;
+                    }
+                    checked += 1;
+                    assert!(
+                        line.contains(&helper) && !line.replace(&helper, "").contains("apt-get"),
+                        "{file}: job `{job_label}` calls apt-get directly or by a path that is \
+                         not `{helper}`: `{}`. A mirror that refuses or crawls (2026-12-22: two \
+                         hosted jobs spent their 20 minutes in one install) must move the job \
+                         to the primary archive, and only the script does that.",
+                        line.trim()
+                    );
+                    assert!(
+                        step.get("working-directory").is_none(),
+                        "{file}: job `{job_label}` calls {helper} from a step with a \
+                         working-directory, where that path does not resolve"
+                    );
+                    // sudo resets the environment: without RUNNER_TEMP the call does not see
+                    // the fallback the job's other calls moved to.
+                    if line.contains("sudo ") {
+                        assert!(
+                            line.contains("RUNNER_TEMP="),
+                            "{file}: job `{job_label}` runs the script under sudo without \
+                             passing RUNNER_TEMP: `{}`",
+                            line.trim()
+                        );
+                    }
                 }
-                checked += 1;
-                assert!(
-                    line.contains(&helper) && !line.replace(&helper, "").contains("apt-get"),
-                    "job `{job_label}` calls apt-get directly or by a path that is not \
-                     `{helper}`: `{}`. A mirror that refuses or crawls (2026-12-22: two hosted \
-                     jobs spent their 20 minutes in one install) must move the job to the \
-                     primary archive, and only the script does that.",
-                    line.trim()
-                );
-                assert!(
-                    step.get("working-directory").is_none(),
-                    "job `{job_label}` calls {helper} from a step with a working-directory, \
-                     where that path does not resolve"
-                );
             }
         }
     }
+    for (f, j, why) in EXCEPTIONS {
+        assert!(
+            used_exceptions.contains(&(f.to_string(), j.to_string())),
+            "the exception for {f} job {j} ({why}) no longer matches a raw apt-get call: \
+             remove it"
+        );
+    }
     assert!(
         checked > 0,
-        "found no apt-get calls in ci.yml jobs to inspect. The walk is broken, and a check \
+        "found no apt-get calls in workflow jobs to inspect. The walk is broken, and a check \
          that inspects nothing must not report success"
     );
 }

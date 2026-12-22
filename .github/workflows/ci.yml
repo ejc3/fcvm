@@ -578,7 +578,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/ci-apt-get.sh update -q
-          sudo DEBIAN_FRONTEND=noninteractive SUDO= ./scripts/ci-apt-get.sh install -y -q --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive RUNNER_TEMP="$RUNNER_TEMP" SUDO= ./scripts/ci-apt-get.sh install -y -q --no-install-recommends \
             libx264-dev libpng-dev libssl-dev
           make -C fleet/windows/bridge test-host
       - name: Phone container script tests (phone.sh serve, the GPU hook)

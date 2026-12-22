@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# apt-get for self-hosted CI jobs: wait for another apt process to release its lock instead
+# apt-get for CI jobs, self-hosted and GitHub-hosted: wait for another apt process to release its lock instead
 # of failing on it, and fetch from the primary Ubuntu archive when the runner's regional EC2
 # mirror refuses requests.
 #
@@ -56,7 +56,9 @@
 # because the two incidents never recovered within 20 minutes: the job moves to the primary
 # archive the same way a 5xx does. The primary archive gets APT_SLOW_TRIES (2) tries, then the
 # script exits 124 with a message instead of waiting out the job. A limit that passes before
-# any fetch began is not a slow mirror (apt may be waiting on a lock): that is exit 124 too.
+# any fetch began is not a slow mirror: apt was most likely waiting for the dpkg lock, whose wait
+# counts against the limit, so that try is retried like a held lock, until APT_LOCK_WAIT.
+# timeout's SIGKILL after 15 s (status 137) is treated as its 124.
 # Acquire::http::Timeout and Acquire::https::Timeout are set to 30 s (default 120) so a stalled
 # connection ends a try sooner as well.
 #
@@ -116,12 +118,19 @@ run_apt() {
       -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "${mirror_opts[@]}" "$@" 2>&1 | tee "$out"
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] && return 0
-    if [ "$rc" -eq 124 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      rc=124
       if grep -q '^Get:' "$out"; then
         slow=1
-      else
-        echo "ci-apt-get: apt-get was stopped after ${limit}s before it began a fetch, so the mirror is not blamed (is another apt holding a lock?)" >&2
+        return "$rc"
       fi
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        echo "ci-apt-get: attempt $attempt was stopped after ${limit}s before it began a fetch, most likely waiting for an apt lock; retrying in ${retry_s}s ($((deadline - SECONDS))s left)" >&2
+        sleep "$retry_s"
+        [ "$SECONDS" -lt "$deadline" ] || return "$rc"
+        continue
+      fi
+      echo "ci-apt-get: apt-get was stopped after ${limit}s before it began a fetch, and the lock wait of ${wait_s}s is over; the mirror is not blamed" >&2
       return "$rc"
     fi
     if grep -qE '^E: Could not get lock ' "$out" && [ "$SECONDS" -lt "$deadline" ]; then
@@ -181,8 +190,13 @@ make_primary_archive_sources() {
     rm -rf "$tmp"
     return 1
   fi
+  # arm64 and the other non-x86 architectures are on ports.ubuntu.com, under /ubuntu-ports/.
+  case "${APT_ARCH:-$(dpkg --print-architecture 2>/dev/null)}" in
+    amd64 | i386 | '') list_mirror=http://archive.ubuntu.com/ubuntu/ ;;
+    *) list_mirror=http://ports.ubuntu.com/ubuntu-ports/ ;;
+  esac
   sed -i -E -e 's#://[a-z0-9-]+\.(ec2\.|azure\.)?(archive|ports)\.ubuntu\.com/#://\2.ubuntu.com/#g' \
-    -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt#http://archive.ubuntu.com/ubuntu/#g' \
+    -e "s#mirror\\+file:/etc/apt/apt-mirrors\\.txt#$list_mirror#g" \
     "$tmp/sources.list" "$tmp"/sources.list.d/*
   chmod 755 "$tmp"
   mv -T "$tmp" "$fallback"

@@ -217,7 +217,7 @@ class PrScope(Harness):
 
     def test_what_decides_or_checks_routing_runs_every_path_gated_job(self):
         for changed in ('scripts/ci-pr-scope.sh', 'scripts/test-ci-stack-scope.py',
-                        'scripts/ci-trigger-paths.py', 'scripts/ci-install-strace.sh',
+                        'scripts/ci-trigger-paths.py', 'scripts/ci-install-strace.sh', 'scripts/ci-apt-get.sh',
                         'scripts/strace/getsiginfo-esrch.patch', '.github/workflows/ci.yml'):
             fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
                        f'repos/{REPO}/pulls/12/files': files(changed)}
@@ -229,6 +229,15 @@ class PrScope(Harness):
         fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
                    f'repos/{REPO}/pulls/12/files': files('scripts/ci-install-strace.sh')}
         self.assertEqual(self.scope(fixture)[0]['code'], 'true')
+
+    def test_the_apt_wrapper_runs_every_job_that_installs_with_it(self):
+        # The traced Windows bridge step of fleet-renderer opens it, and the Rust workflow
+        # tests read it.
+        fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-apt-get.sh')}
+        outputs, _, _ = self.scope(fixture)
+        self.assertEqual({k: outputs[k] for k in ('code', 'bench', 'fleet', 'web')},
+                         dict(code='true', bench='true', fleet='true', web='true'))
 
     def test_the_trust_class_script_runs_the_jobs_that_run_make(self):
         # The Makefile runs scripts/ci-trust-class.sh on every make, and bench-tests and fleet-minecraft
