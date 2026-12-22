@@ -113,6 +113,11 @@ impl AdmitKey {
         Some(AdmitKey(b.try_into().ok()?))
     }
 
+    /// Whether a list of keys (hex) has one that can be used.
+    pub fn any_in(keys: &[String]) -> bool {
+        keys.iter().any(|k| AdmitKey::from_hex(k).is_some())
+    }
+
     fn mac(&self, signed: &str) -> String {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0);
         b64url(ring::hmac::sign(&key, signed.as_bytes()).as_ref())

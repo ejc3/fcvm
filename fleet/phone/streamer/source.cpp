@@ -358,11 +358,6 @@ void PhoneSource::mirror(Conn& c, const std::string& token) {
   mirror_open_ = false;
 }
 
-bool PhoneSource::has_scene() {
-  std::lock_guard<std::mutex> l(mu_);
-  return scene_version_ > 0;
-}
-
 bool PhoneSource::post_budget(const std::string& body, std::string* err) {
   // The wall's budget controller posts every tile; a phone draws at its display's rate
   // whatever the budget, so a well-formed budget is accepted and changes nothing.

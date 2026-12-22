@@ -1053,20 +1053,13 @@ struct WaitingPool {
 }
 
 impl WaitingPool {
-    /// Start it and wait until it says that it waits, under the log filter the Starts demo
-    /// gives its pools.
-    async fn behind(serving: &Pool) -> Self {
+    /// Start it with `log` as its log filter and wait until it says that it waits.
+    async fn behind(serving: &Pool, log: &str) -> Self {
         let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
         command
             .args(["netpool", "serve", "--slots", "1", "--wait"])
             .env("FCVM_DATA_DIR", &serving.data_dir)
-            .env(
-                "RUST_LOG",
-                format!(
-                    "{},fcvm::netpool::server=info",
-                    fcvm::netpool::server::SUPERVISED_LOG
-                ),
-            )
+            .env("RUST_LOG", log)
             .stderr(Stdio::piped());
         common::set_test_pdeathsig(&mut command);
         let mut child = command.spawn().expect("starting the second pool");
@@ -1098,7 +1091,7 @@ impl WaitingPool {
 #[tokio::test(flavor = "current_thread")]
 async fn a_waiting_pool_serves_once_the_previous_one_has_stopped() {
     let mut previous = Pool::start(1).await;
-    let mut next = WaitingPool::behind(&previous).await;
+    let mut next = WaitingPool::behind(&previous, "fcvm=info").await;
 
     // SAFETY: kill takes no pointers; the pid is this test's own child.
     unsafe { libc::kill(previous.pid as i32, libc::SIGTERM) };
@@ -1112,12 +1105,13 @@ async fn a_waiting_pool_serves_once_the_previous_one_has_stopped() {
 }
 
 /// SIGTERM, which a demo that dies sends its pools, ends a pool that is blocked on the lock, and
-/// the pool that holds it serves on.
+/// the pool that holds it serves on. The filter is the one the Starts demo gives its pools, alone,
+/// so this also holds the line that says a pool waits to a target that filter keeps.
 #[tokio::test(flavor = "current_thread")]
 async fn a_waiting_pool_ends_on_sigterm_and_the_serving_one_does_not() {
     use std::os::unix::process::ExitStatusExt;
     let serving = Pool::start(1).await;
-    let mut waiting = WaitingPool::behind(&serving).await;
+    let mut waiting = WaitingPool::behind(&serving, fcvm::netpool::server::SUPERVISED_LOG).await;
 
     // SAFETY: kill takes no pointers; the pid is this test's own child.
     unsafe { libc::kill(waiting.child.id().unwrap() as i32, libc::SIGTERM) };

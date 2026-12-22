@@ -80,7 +80,7 @@ int scene_access(bool fleet, const std::string& token, const std::string& author
   return constant_time_equal(authorization.substr(scheme.size()), token) ? 0 : 401;
 }
 
-int frames_access(bool fleet, bool has_scene) { return fleet && !has_scene ? 503 : 0; }
+int frames_access(bool fleet, bool has_keys) { return fleet && !has_keys ? 503 : 0; }
 
 bool admit_message(const std::string& text, std::string* token) {
   try {
@@ -93,15 +93,14 @@ bool admit_message(const std::string& text, std::string* token) {
   }
 }
 
-int fleet_max_quality(bool admission, const std::string& viewer) {
-  if (!admission) return 2;
+int fleet_max_quality(const std::string& viewer) {
   static const std::string kAggregator = "aggregator-";
   return viewer.size() > kAggregator.size() && viewer.compare(0, kAggregator.size(), kAggregator) == 0 ? 2 : 1;
 }
 
 bool StreamTable::open(const std::string& viewer, std::function<void()> stop, uint64_t* id) {
   std::lock_guard<std::mutex> l(mu_);
-  auto held = viewer.empty() ? by_viewer_.end() : by_viewer_.find(viewer);
+  auto held = by_viewer_.find(viewer);
   if (held != by_viewer_.end()) {
     auto old = open_.find(held->second);
     if (old != open_.end() && old->second.stop) {
@@ -113,7 +112,7 @@ bool StreamTable::open(const std::string& viewer, std::function<void()> stop, ui
   }
   *id = next_++;
   open_[*id] = Entry{viewer, std::move(stop)};
-  if (!viewer.empty()) by_viewer_[viewer] = *id;
+  by_viewer_[viewer] = *id;
   return true;
 }
 
@@ -121,10 +120,8 @@ void StreamTable::close(uint64_t id) {
   std::lock_guard<std::mutex> l(mu_);
   auto e = open_.find(id);
   if (e == open_.end()) return;
-  if (!e->second.viewer.empty()) {
-    auto v = by_viewer_.find(e->second.viewer);
-    if (v != by_viewer_.end() && v->second == id) by_viewer_.erase(v);
-  }
+  auto v = by_viewer_.find(e->second.viewer);
+  if (v != by_viewer_.end() && v->second == id) by_viewer_.erase(v);
   open_.erase(e);
 }
 

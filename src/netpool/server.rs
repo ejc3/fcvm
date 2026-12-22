@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The least time between two namespaces destroyed. The kernel destroys the namespaces that
 /// died since its cleanup worker last ran as one batch under `rtnl_mutex`; this keeps a
@@ -52,6 +52,10 @@ const VERIFY_BUDGET: Duration = Duration::from_secs(2);
 
 /// How long a failed build waits before the next attempt.
 const REBUILD_DELAY: Duration = Duration::from_secs(1);
+
+/// How often failing builds are reported: every slot of a pool that can build nothing fails once
+/// a [`REBUILD_DELAY`].
+const BUILD_FAILURE_REPORT: Duration = Duration::from_secs(60);
 /// The pause after a failed `accept`.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// How often, and how far apart, a pool that is starting asks again for the host's IPv6
@@ -115,6 +119,10 @@ struct Pool {
     destroying: tokio::sync::Mutex<()>,
     /// When a claim for another key was last reported.
     key_miss_reported: std::cell::Cell<Option<std::time::Instant>>,
+    /// When a failed build was last reported.
+    build_failure_reported: std::cell::Cell<Option<tokio::time::Instant>>,
+    /// The builds that have failed since.
+    build_failures: std::cell::Cell<u64>,
     stop: tokio::sync::watch::Sender<bool>,
     /// The namespaces of a stopping pool, handed over by their tasks to be destroyed in
     /// batches within the stop budget ([`drain`]).
@@ -167,6 +175,8 @@ impl Pool {
             resets: tokio::sync::Semaphore::new(RESET_CONCURRENCY),
             destroying: tokio::sync::Mutex::new(()),
             key_miss_reported: std::cell::Cell::new(None),
+            build_failure_reported: std::cell::Cell::new(None),
+            build_failures: std::cell::Cell::new(0),
             stop: tokio::sync::watch::channel(false).0,
             retired: RefCell::new(Vec::new()),
         }
@@ -490,6 +500,48 @@ impl Pool {
              rootless stack, resolver, MTU or user); it builds its own"
         );
     }
+
+    /// A slot's build failed. Say so the first time, and then at most once in
+    /// [`BUILD_FAILURE_REPORT`] with how many have failed since the last report.
+    fn build_failed(&self, slot: SlotId, error: &anyhow::Error) {
+        let error = format!("{error:#}");
+        debug!(slot, error, "building a pooled namespace failed");
+        let failures = self.build_failures.get() + 1;
+        self.build_failures.set(failures);
+        let now = tokio::time::Instant::now();
+        if self
+            .build_failure_reported
+            .get()
+            .is_some_and(|last| now.duration_since(last) < BUILD_FAILURE_REPORT)
+        {
+            return;
+        }
+        self.build_failure_reported.set(Some(now));
+        self.build_failures.set(0);
+        warn!(
+            target: NOTICE_TARGET,
+            dir = %self.dir.display(),
+            slot,
+            failures,
+            error,
+            "building pooled namespaces fails; clones build their own"
+        );
+    }
+
+    /// A slot's build succeeded. Report the failures no line has counted yet, so that they are
+    /// not added to those of a later time.
+    fn build_succeeded(&self, slot: SlotId) {
+        let failures = self.build_failures.replace(0);
+        if failures > 0 {
+            warn!(
+                target: NOTICE_TARGET,
+                dir = %self.dir.display(),
+                slot,
+                failures,
+                "a pooled namespace was built after failed builds"
+            );
+        }
+    }
 }
 
 /// Resolves at the lease's end: every process that held the connection has exited.
@@ -634,11 +686,12 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
         let mut namespace = match built {
             Ok(namespace) => namespace,
             Err(error) => {
-                warn!(slot, error = %format!("{error:#}"), "building a pooled namespace failed");
+                pool.build_failed(slot, &error);
                 tokio::time::sleep(REBUILD_DELAY).await;
                 continue;
             }
         };
+        pool.build_succeeded(slot);
         pool.counters.borrow_mut().builds += 1;
         if let Err(refused) = pool.table.borrow_mut().built(slot) {
             warn!(slot, %refused, "the slot table refused a built namespace");
@@ -928,12 +981,13 @@ async fn stop(pool: &Pool, tasks: Vec<tokio::task::JoinHandle<()>>, budget: Dura
     pool.counters.borrow_mut().destroys += destroyed as u64;
 }
 
-/// Where a pool logs that it waits for another's lock, apart from its other lines.
-const WAIT_TARGET: &str = "fcvm::netpool::wait";
+/// Where a pool logs why it serves nothing: it waits for another's lock, or its builds fail.
+/// Apart from its other lines, which can be one per slot.
+const NOTICE_TARGET: &str = "fcvm::netpool::notice";
 
-/// The log filter of a pool whose output goes into its parent's log: why it waits or exits, and
-/// no line per slot, which on a host where builds fail is one a second for each.
-pub const SUPERVISED_LOG: &str = "error,fcvm::netpool::wait=warn";
+/// The log filter of a pool whose output goes into its parent's log: why it serves nothing or
+/// exits ([`NOTICE_TARGET`] and errors), and no line per slot.
+pub const SUPERVISED_LOG: &str = "error,fcvm::netpool::notice=warn";
 
 /// Why a pool that was refused its lock with `errno` ends, or `None` when it waits: only another
 /// pool's lock is worth waiting for.
@@ -967,7 +1021,7 @@ fn take_lock(path: &Path, wait: bool) -> Result<nix::fcntl::Flock<std::fs::File>
     if let Some(refusal) = lock_refusal(path, errno, wait) {
         return Err(refusal);
     }
-    warn!(target: WAIT_TARGET, lock = %path.display(), "waiting for the pool that serves this data directory to stop");
+    warn!(target: NOTICE_TARGET, lock = %path.display(), "waiting for the pool that serves this data directory to stop");
     Flock::lock(file, FlockArg::LockExclusive)
         .map_err(|(_, errno)| anyhow::anyhow!("locking {}: {errno}", path.display()))
 }
@@ -1083,6 +1137,115 @@ mod tests {
             deepest_socket(Path::new("/p"), 10),
             Path::new("/p/slots/9/pasta.ctl")
         );
+    }
+
+    #[test]
+    fn a_supervised_pool_logs_its_notices_and_no_other_warning() {
+        use tracing::Level;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(SUPERVISED_LOG)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: NOTICE_TARGET, Level::WARN));
+            assert!(!tracing::enabled!(target: "fcvm::netpool::server", Level::WARN));
+            assert!(tracing::enabled!(target: "fcvm::netpool::server", Level::ERROR));
+        });
+    }
+
+    /// Collect what this thread logs under [`SUPERVISED_LOG`], a line at a time.
+    fn supervised_log() -> (
+        tracing::subscriber::DefaultGuard,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        #[derive(Clone)]
+        struct Lines(tokio::sync::mpsc::UnboundedSender<String>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.send(String::from_utf8_lossy(line).into_owned());
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (written, lines) = tokio::sync::mpsc::unbounded_channel();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(SUPERVISED_LOG)
+            .with_ansi(false)
+            .with_writer(move || Lines(written.clone()))
+            .finish();
+        (tracing::subscriber::set_default(subscriber), lines)
+    }
+
+    fn failures_in(line: &str) -> u64 {
+        let count = line.split("failures=").nth(1).expect("a count");
+        count.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    /// A pool none of whose builds succeeds says so in its parent's log, once at the first
+    /// failure and then once a minute with a count. The clock is paused, so the minute is the
+    /// slots' own retries going by.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failing_builds_are_reported_once_a_minute_with_a_count() {
+        let (_logging, mut lines) = supervised_log();
+        // Every build fails at its first step: the pool's directory is a file.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (pool, _host) = test_pool(file.path(), 3, fixed_host("key"));
+        let mut reported = Vec::new();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let slots = spawn_slots(&pool, 3);
+                while reported.len() < 3 {
+                    let line = tokio::time::timeout(10 * BUILD_FAILURE_REPORT, lines.recv())
+                        .await
+                        .expect("the failing builds were not reported")
+                        .unwrap();
+                    assert!(line.contains("building pooled namespaces fails"), "{line}");
+                    reported.push((tokio::time::Instant::now(), failures_in(&line)));
+                }
+                slots.iter().for_each(|slot| slot.abort());
+            })
+            .await;
+        assert_eq!(reported[0].1, 1, "the first failure is reported at once");
+        for pair in reported.windows(2) {
+            let apart = pair[1].0 - pair[0].0;
+            assert!(
+                apart >= BUILD_FAILURE_REPORT,
+                "reported again after {apart:?}"
+            );
+            // Three slots, each retrying a second after it failed.
+            let failures = pair[1].1;
+            assert!(
+                (170..=190).contains(&failures),
+                "{failures} failures in {apart:?}"
+            );
+        }
+    }
+
+    /// Failures that no line has counted are reported by the build that succeeds after them, and
+    /// are not left for the next failure's line.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_build_that_succeeds_reports_the_failures_before_it() {
+        let (_logging, mut lines) = supervised_log();
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(dir.path(), 1, fixed_host("key"));
+        for _ in 0..3 {
+            pool.build_failed(0, &anyhow::anyhow!("no namespace"));
+        }
+        assert_eq!(failures_in(&lines.try_recv().unwrap()), 1);
+        assert!(lines.try_recv().is_err(), "a second line within the minute");
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let slots = spawn_slots(&pool, 1);
+                wait_until(&pool, "a namespace", |stats| stats.builds == 1).await;
+                let line = lines.try_recv().expect("the failures were not reported");
+                assert!(line.contains("built after failed builds"), "{line}");
+                assert_eq!(failures_in(&line), 2);
+                assert_eq!(pool.build_failures.get(), 0);
+                stop(&pool, slots, Duration::ZERO).await;
+            })
+            .await;
     }
 
     #[test]
