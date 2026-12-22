@@ -732,9 +732,22 @@ export interface Potato {
   confined: boolean | null;
 }
 
-/** Dual-stack viewer endpoints for Starts mode (`/starts/v1`), when a host serves it. */
+/**
+ * Dual-stack viewer endpoints for Starts mode (`/starts/v1`), when a host serves it
+ * (fleet/core/src/view.rs, `StartsView`). `host`, `url` and `v4_url` name the first of `hosts`.
+ */
 export interface StartsEndpoint {
   host: string | null;
+  url: string | null;
+  v4_url: string | null;
+  /** Every host that serves the board, in the order the page tries them. */
+  hosts: StartsHost[];
+}
+
+/** One host that serves the Starts board: a host of its own (`starts`) or one of the wall's GPU hosts. */
+export interface StartsHost {
+  host: string;
+  kind: "starts" | "gpu";
   url: string | null;
   v4_url: string | null;
 }
@@ -1031,10 +1044,15 @@ export interface VerifyMsg {
   token: string;
 }
 
-/** Whether this tab is visible, sent on connect and on every change: hidden tabs do not count as viewers. */
+/**
+ * Whether this tab is visible, sent on connect and on every change: hidden tabs do not count as
+ * viewers. `minecraft` and `starts`: the page shows that mode; absent on every other page.
+ */
 export interface VisibilityMsg {
   type: "visibility";
   visible: boolean;
+  minecraft?: boolean;
+  starts?: boolean;
 }
 
 /**
@@ -1934,9 +1952,18 @@ function parseState(o: Obj): FleetState {
           host: strOrNull(o["starts"], "host", "starts"),
           url: strOrNull(o["starts"], "url", "starts"),
           v4_url: strOrNull(o["starts"], "v4_url", "starts"),
+          hosts: arr(o["starts"], "hosts", "starts").map(parseStartsHost),
         }
       : null,
   };
+}
+
+function parseStartsHost(v: unknown, i: number): StartsHost {
+  const where = `starts.hosts[${i}]`;
+  if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
+  const kind = str(v, "kind", where);
+  if (kind !== "starts" && kind !== "gpu") throw new ProtocolError(`${where}.kind is ${kind}`);
+  return { host: str(v, "host", where), kind, url: strOrNull(v, "url", where), v4_url: strOrNull(v, "v4_url", where) };
 }
 
 function parseClaim(v: Obj): Claim {

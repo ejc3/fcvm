@@ -30,11 +30,13 @@ pub enum ClientMsg {
     },
     /// Whether the page is visible; a hidden page is not an active viewer. `minecraft`: the
     /// page shows Minecraft mode and takes the servers' status rows (`minecraft_status`), which
-    /// no other page is sent.
+    /// no other page is sent. `starts`: the page shows Starts mode.
     Visibility {
         visible: bool,
         #[serde(default)]
         minecraft: bool,
+        #[serde(default)]
+        starts: bool,
     },
     /// The seat ticket a page kept from an earlier connection, as its first message (a URL
     /// would carry it into proxy and access logs). Later ones are ignored. `returning`: the

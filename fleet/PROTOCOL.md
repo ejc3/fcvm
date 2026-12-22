@@ -209,7 +209,9 @@ A message the coordinator could not read; nothing was applied.
 `visibility` says whether the page is visible. A connection counts as an active viewer
 until it reports `visible: false` (the page sends that when its tab is hidden) and again once it
 reports `true`. A hidden page also gives its seat back (see `admission`), and closes its streams
-after 45 s, before the seat can go to someone else.
+after 45 s, before the seat can go to someone else. A page that shows Minecraft mode or Starts
+mode says so in the same message (`"minecraft": true`, `"starts": true`; absent or false on every
+other page).
 
 **Turnstile.** With Turnstile configured (`hello.turnstile` is the site key), a connection
 is not a viewer until it has sent a token that Cloudflare's siteverify accepts (the answer is
@@ -1995,6 +1997,23 @@ What the page does with it:
     next turn under the cap. With no image yet, or after three fetches in a row have failed, the
     tile says `Cannot reach this tile. Trying again.` over what it has, and goes on trying at the
     cap; the text goes when a fetch succeeds.
+
+### Starts mode
+
+`?mode=starts`. The board's stream goes from the page straight to a host, on `/starts/v1`; the
+snapshot only names the hosts that serve it. `starts` is absent while none does.
+
+```json
+"starts": {"host": "<name>", "url": "wss://starts-<host>-<token>.<zone>/starts/v1",
+           "v4_url": "wss://starts-<host>-<token>-v4.<zone>/starts/v1",
+           "hosts": [{"host": "<name>", "kind": "starts", "url": "wss://...", "v4_url": "wss://..."},
+                     {"host": "<name>", "kind": "gpu", "url": "wss://...", "v4_url": "wss://..."}]}
+```
+
+`hosts` is in the order a page tries them, and `host`, `url` and `v4_url` name the first. `kind`
+is `starts` for a host that runs only this demo and `gpu` for one of the wall's. `url` is the
+IPv6 name and `v4_url` the IPv4 one; an entry has at least one of them. A host that drains or
+whose demo stopped is not listed.
 
 ## Agent
 

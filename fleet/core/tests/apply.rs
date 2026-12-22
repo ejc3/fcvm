@@ -2128,7 +2128,8 @@ fn the_status_message_and_the_pages_request_for_it_have_these_shapes() {
         old,
         ClientMsg::Visibility {
             visible: true,
-            minecraft: false
+            minecraft: false,
+            starts: false
         }
     ));
     let new: ClientMsg = serde_json::from_value(
@@ -2139,7 +2140,20 @@ fn the_status_message_and_the_pages_request_for_it_have_these_shapes() {
         new,
         ClientMsg::Visibility {
             visible: true,
-            minecraft: true
+            minecraft: true,
+            starts: false
+        }
+    ));
+    let starts: ClientMsg = serde_json::from_value(
+        serde_json::json!({"type": "visibility", "visible": true, "starts": true}),
+    )
+    .unwrap();
+    assert!(matches!(
+        starts,
+        ClientMsg::Visibility {
+            visible: true,
+            minecraft: false,
+            starts: true
         }
     ));
 }
