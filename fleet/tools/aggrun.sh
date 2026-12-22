@@ -23,7 +23,7 @@ if ! wait_listening 127.0.0.1 20000 120 $CP; then
   kill -TERM $CP; wait $CP
   exit 1
 fi
-python3 $SRC/fleet/tools/aggrun.py ws://127.0.0.1:20000/live $R/agg ${SECS:-30} > $R/aggrun.log 2>&1
+python3 $SRC/fleet/tools/aggrun.py ws://127.0.0.1:20000/live $R/agg ${SECS:-30} ${AGG_HEIGHT:-1080} > $R/aggrun.log 2>&1
 log "aggrun exit=$?"
 kill -TERM $CP; wait $CP
 log "RUN3_DONE"

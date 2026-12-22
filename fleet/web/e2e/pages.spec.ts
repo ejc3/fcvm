@@ -131,6 +131,16 @@ test("a draining host (state.renders.draining): every tile says so while its soc
   await admin("/mock/renders", { reset: true });
 });
 
+test("a host that refuses this viewer's admission reads as unreachable, and shows no picture", async ({ page }) => {
+  const r = (await mockRenders())!;
+  await admin("/mock/renders", { refuse_admission: true });
+  await openPages(page);
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(2 * r.pages.length, { timeout: 30_000 });
+  await expect(page.getByTestId("pg-img")).toHaveCount(0);
+  await admin("/mock/renders", { refuse_admission: false });
+  await expect(page.getByTestId("pg-img").first()).toBeVisible({ timeout: 30_000 });
+});
+
 test("with no IPv6 the IPv4 name is used", async ({ page }) => {
   await admin("/mock/renders", { ipv6_down: true });
   await openPages(page);

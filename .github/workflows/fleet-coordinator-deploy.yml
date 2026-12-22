@@ -12,6 +12,7 @@ on:
       # The build job compiles and runs this test (make test-fleet-coordinator).
       - 'tests/test_fleet_coord.rs'
       - '.github/workflows/fleet-viewer-smoke.yml'
+      - '.github/actions/smoke-ffmpeg/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -144,7 +145,7 @@ jobs:
       # image and invoke one image-only releaser; it cannot read state or call ECS.
       # The role ARN and the repository carry account ids, so they are secrets:
       # a step header prints vars.* values unmasked.
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-west-1

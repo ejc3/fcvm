@@ -10,7 +10,7 @@ import {
   imageDue,
   imageExpire,
   imageFetched,
-  imageReset,
+  imageUngranted,
   imageSettled,
   LINK_SILENT_MS,
   linkClosed,
@@ -39,7 +39,7 @@ import { MAX_CURVE_POINTS, MAX_PAGES, parseRenders, parseRendersReport } from ".
 
 const URLS: LinkUrls = { v6: "wss://h/frames", v4: "wss://h-v4/frames" };
 const ROSTER = new Set([tileKey("fcvm", "p"), tileKey("kitesurf", "p")]);
-const HELLO = { type: "hello", v: 1, pages: [{ id: "p", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot/{side}/{page}/{sha256}.jpg" };
+const HELLO = { type: "hello", v: 1, pages: [{ id: "p", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot" };
 const msg = (o: object) => parseFrameMsg(JSON.stringify(o))!;
 const stats = (at: number) => msg({ type: "stats", at, report: { at } });
 const render = (seq: number, at: number) => msg({ type: "render", side: "fcvm", page: "p", seq, at, ms: 100, ok: true, sha256: "a".repeat(64), bytes: 1, level: 1, skipped: 0 });
@@ -186,7 +186,7 @@ describe("a tile's image fetch, row by row (production constants)", () => {
   const A = "a".repeat(64);
   const B = "b".repeat(64);
   const CAP = 1000;
-  const fetchedA = (): TileImage => imageFetched({ ...NO_IMAGE, want: A }, A, 1, 0);
+  const fetchedA = (): TileImage => imageFetched({ ...NO_IMAGE, want: A, grant: "g1" }, A, 1, 0);
 
   it("settles in time: the image loads, the tile is free, no failure", () => {
     const img = imageSettled(fetchedA(), 1, "load", "https://h/a.jpg");
@@ -199,13 +199,13 @@ describe("a tile's image fetch, row by row (production constants)", () => {
     expect(imageExpire(img, IMAGE_FETCH_DEADLINE_MS - 1)).toBe(img);
     const expired = imageExpire(img, IMAGE_FETCH_DEADLINE_MS);
     expect(expired).toMatchObject({ pending: null, failures: 1, failed: A });
-    expect(imageDue(expired, IMAGE_FETCH_DEADLINE_MS, CAP)).toEqual({ sha: A, at: IMAGE_FETCH_DEADLINE_MS });
+    expect(imageDue({ ...expired, grant: "g2" }, IMAGE_FETCH_DEADLINE_MS, CAP)).toEqual({ sha: A, at: IMAGE_FETCH_DEADLINE_MS });
     // its late answer changes nothing
     expect(imageSettled(expired, 1, "load", "https://h/a.jpg")).toBe(expired);
   });
 
   it("settles after a newer hash arrived: the image it fetched is shown, then the newer one is fetched", () => {
-    const img = imageSettled({ ...fetchedA(), want: B }, 1, "load", "https://h/a.jpg");
+    const img = imageSettled({ ...fetchedA(), want: B, grant: "g2" }, 1, "load", "https://h/a.jpg");
     expect(img.loaded).toBe(A);
     expect(imageDue(img, CAP, CAP)).toEqual({ sha: B, at: CAP });
   });
@@ -216,19 +216,15 @@ describe("a tile's image fetch, row by row (production constants)", () => {
     expect(expired.failures).toBe(1);
   });
 
-  it("settles after stop(): ignored", () => {
-    const stopped = imageReset(fetchedA());
-    expect(imageSettled(stopped, 1, "load", "https://h/a.jpg")).toBe(stopped);
-  });
-
-  it("settles after stop() then start(), with a new fetch out: only the new fetch's answer counts", () => {
-    const restarted = imageFetched(imageReset(fetchedA()), A, 2, 5000);
-    expect(imageSettled(restarted, 1, "load", "https://h/old.jpg")).toBe(restarted);
-    expect(imageSettled(restarted, 2, "load", "https://h/a.jpg").loadedSrc).toBe("https://h/a.jpg");
+  it("a fetch uses its grant, and a socket that ends takes the ones not used", () => {
+    expect(fetchedA().grant).toBeNull();
+    const held = { ...fetchedA(), want: B, grant: "g2" };
+    expect(imageUngranted(held)).toEqual({ ...held, grant: null });
+    expect(imageUngranted(fetchedA()).pending).not.toBeNull();
   });
 
   it("one fetch a tile at a time: none is due while one is out", () => {
-    expect(imageDue({ ...fetchedA(), want: B }, 2 * CAP, CAP).sha).toBeNull();
+    expect(imageDue({ ...fetchedA(), want: B, grant: "g2" }, 2 * CAP, CAP).sha).toBeNull();
   });
 });
 
@@ -382,23 +378,20 @@ describe("closure repairs (F3, F4, F6)", () => {
     expect(fr.tiles[tileKey("fcvm", "p")]!.marks).toHaveLength(2);
   });
 
-  it("F4: stop then start mid-fetch: the same hash is fetched again at once", () => {
-    const img = imageReset(imageFetched({ ...NO_IMAGE, want: A, loaded: B, loadedSrc: "https://h/b.jpg" }, A, 1, 0));
-    expect(img).toMatchObject({ pending: null, shown: B });
-    expect(imageDue(img, 0, 1000).sha).toBe(A);
-  });
-
   it("F6: errors in time: one failure, the tile keeps what it shows, the same hash again at the cap", () => {
     const img = imageSettled(imageFetched({ ...NO_IMAGE, want: A, loaded: B, loadedSrc: "https://h/b.jpg" }, A, 1, 0), 1, "error", null);
     expect(img).toMatchObject({ failures: 1, failed: A, pending: null, loaded: B, loadedSrc: "https://h/b.jpg" });
-    expect(imageDue(img, 999, 1000)).toEqual({ sha: null, at: 1000 });
-    expect(imageDue(img, 1000, 1000).sha).toBe(A);
+    // with the grant of the tile's next render
+    expect(imageDue(img, 1000, 1000).sha).toBeNull();
+    const again = { ...img, grant: "g2" };
+    expect(imageDue(again, 999, 1000)).toEqual({ sha: null, at: 1000 });
+    expect(imageDue(again, 1000, 1000).sha).toBe(A);
   });
 
   it("F6: a fetch starts only over an open socket that has said hello", () => {
     const hello = framesReduce(framesInit(), msg(HELLO), 0, ROSTER);
     const open = linkOpened(linkStart(linkInit(), URLS, 0), 1);
-    expect(shotBase(hello, open)).toEqual({ base: URLS.v6, shot: HELLO.shot });
+    expect(shotBase(hello, open)).toBe(URLS.v6!.replace("wss:", "https:").replace(/\/frames.*$/, "/shot"));
     expect(shotBase(framesInit(), open)).toBeNull();
     expect(shotBase(hello, linkStart(linkInit(), URLS, 0))).toBeNull();
     expect(shotBase(hello, linkFailed(linkFailed(linkStart(linkInit(), URLS, 0), URLS, 1), URLS, 2))).toBeNull();
