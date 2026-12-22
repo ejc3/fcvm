@@ -460,13 +460,14 @@ pub struct FleetCoordArgs {
     #[arg(long = "allowed-origin")]
     pub allowed_origins: Vec<String>,
 
-    /// Run the EC2 half's aggregator on this address (its layout, stats and a stream for
-    /// the coordinator); browsers reach it at --ec2-aggregate-url, or with
-    /// --ec2-aggregate-tls at its published names
+    /// Run the EC2 half's aggregator, its plain listener (its layout, stats and a stream for
+    /// the coordinator) on this loopback address. Browsers reach it with --ec2-aggregate-tls at
+    /// its published names, or at --ec2-aggregate-url
     #[arg(long)]
     pub ec2_aggregate_listen: Option<String>,
 
-    /// The EC2 half's aggregator frame WebSocket as browsers reach it
+    /// The EC2 half's aggregator frame WebSocket as browsers reach it without published names:
+    /// its loopback address for one on this machine (a local run), or a proxy in front of it
     #[arg(long, requires = "ec2_aggregate_listen")]
     pub ec2_aggregate_url: Option<String>,
 
@@ -486,7 +487,7 @@ pub struct FleetCoordArgs {
     pub aggregate_args: Vec<String>,
 
     /// Run the broadcast (one composite of the whole wall pushed to a live ingest, Amazon
-    /// IVS): its aggregator's layout and stats listener. Needs --broadcast-secret or
+    /// IVS): its aggregator's layout and stats listener, a loopback address. Needs --broadcast-secret or
     /// --broadcast-file. The aggregator runs while the image has a tile.
     #[arg(long)]
     pub broadcast_listen: Option<String>,
@@ -1359,6 +1360,13 @@ pub struct FleetRendersBenchArgs {
     pub frames_front_token: Option<crate::fleet::renders::wire::FrontToken>,
     #[arg(long)]
     pub frames_tls_file: Option<std::path::PathBuf>,
+    /// The frame socket's admission keys for a module run on its own: a file with a JSON list of
+    /// 32-byte keys in hex. Under the agent the coordinator's keys are used, and this is refused
+    #[arg(long)]
+    pub frames_admit_file: Option<std::path::PathBuf>,
+    /// The coordinator's admission keys as they change: the agent's, never an option
+    #[arg(skip)]
+    pub frames_keys: Option<tokio::sync::watch::Receiver<crate::fleet::renders::frames::FrameKeys>>,
     /// Wait at this stage until the module is ended: the host checks' option
     /// (renders_teardown_check.py, renders_agent_check.py). Under the agent, an order to stop
     /// or the end of the connection ends a module held at a stage of its start (`cgroups` to

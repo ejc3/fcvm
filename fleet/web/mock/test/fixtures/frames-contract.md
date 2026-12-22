@@ -25,15 +25,15 @@ fields it does not know.
 Host to viewer:
 
 - `hello`, once, first: `{"type":"hello","v":1,"at":1795623530000,"pages":[{"id","url"}],"sides":["fcvm","kitesurf"],
-  "shot":"/shot/{side}/{page}/{sha256}.jpg"}`. `pages` is the roster in the wall's order, the same
-  as `state.renders.pages`. `shot` is the path template of an image. `at` (added for #2160) is
+  "shot":"/shot"}`. `pages` is the roster in the wall's order, the same
+  as `state.renders.pages`. `shot` is the path every image is fetched from. `at` (added for #2160) is
   when the hello was sent (Unix ms, the host's clock).
 - `render`, one per completed render that this connection is sent:
   `{"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,
-  "ok":true,"sha256":"75d7…","bytes":17377,"level":15,"skipped":0}`.
+  "ok":true,"sha256":"75d7…","grant":"v1.…","bytes":17377,"level":15,"skipped":0}`.
   `seq` counts the side's renders; `at` is when the answer arrived (Unix ms, the host's clock); `ms`
   is the render's time; `level` is the side's renders in flight then; `sha256` and `bytes` are the
-  screenshot's (absent when `ok` is false, which carries `"error"`, a short text, instead);
+  screenshot's, and `grant` what it is fetched with (all absent when `ok` is false, which carries `"error"`, a short text, instead);
   `skipped` is how many renders of this tile completed since the last one this connection was sent.
 - `stats`, about once a second: `{"type":"stats","at":…,"report":{…}}` where `report` has the shape
   of `state.renders.report` (sides, tiles, search state, `overlay_seq`).
@@ -46,12 +46,12 @@ Viewer to host:
 
 ## Images
 
-`GET /shot/<side>/<page>/<sha256>.jpg` answers `200`, `Content-Type: image/jpeg`,
-`Cache-Control: public, max-age=31536000, immutable`: the screenshot as the renderer returned it
-(1280x720, JPEG quality 80; 17 to 160 KB a page in the recorded campaign, about 1 MB for one of each
-page of a side). An image a tile no longer shows is kept until the tile has moved on four images
-further; after that the path answers `404`. Any other path answers `404`; a path with `..`, an
-empty part, or a `sha256` that is not 64 hex digits is `400`.
+`GET /shot` with `Authorization: Bearer <grant>` answers `200`, `Content-Type: image/jpeg`,
+`Cache-Control: no-store`, once, while the socket the grant came over is open: the screenshot as the
+renderer returned it (1280x720, JPEG quality 80; 17 to 160 KB a page in the recorded campaign, about
+1 MB for one of each page of a side). Any other request for it answers `401`. An image a tile no
+longer shows is kept until the tile has moved on four images further; after that its grant answers
+`404`. Any other path answers `404`.
 
 There is no thumbnail in version 1. Of the 14 pages, 9 (fcvm) and 10 (Kitesurf) returned one image
 for a whole five-minute run, and the busiest changed on nearly every render. The page fetches an

@@ -75,7 +75,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: fleet/ami/release_gate.py
+          sparse-checkout: |
+            fleet/ami/release_gate.py
+            fleet/ami/lambda_call.py
           sparse-checkout-cone-mode: false
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
@@ -156,7 +158,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: fleet/ami/release_gate.py
+          sparse-checkout: |
+            fleet/ami/release_gate.py
+            fleet/ami/lambda_call.py
           sparse-checkout-cone-mode: false
       - id: again
         env:
@@ -187,7 +191,8 @@ jobs:
     runs-on: ubuntu-24.04
     # The environment whose role may ask the factory (fleet-ami-pipeline.yml requests with it).
     environment: fleet-ami-publish
-    timeout-minutes: 5
+    # over the 110 s all its calls together may wait to be made again (fleet/ami/request.py state)
+    timeout-minutes: 10
     permissions:
       contents: read
       # the request workflow's runs and their logs, which name each request
@@ -198,7 +203,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: fleet/ami/request.py
+          sparse-checkout: |
+            fleet/ami/request.py
+            fleet/ami/lambda_call.py
           sparse-checkout-cone-mode: false
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
