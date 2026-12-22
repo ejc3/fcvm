@@ -19,7 +19,8 @@
 # retried until APT_LOCK_WAIT seconds have passed. Each attempt is one whole apt-get run, so
 # there is no window between checking a lock and taking it.
 #
-# The regional mirror (<region>.ec2.archive.ubuntu.com, or .ec2.ports. on arm64) answered
+# The regional mirror (<region>.ec2.archive.ubuntu.com, or .ec2.ports. on arm64, or
+# azure.archive.ubuntu.com, listed in /etc/apt/apt-mirrors.txt, on a GitHub-hosted runner) answered
 # 503 Service Unavailable for hours at a time: 23 failed x64 jobs from 2026-11-19 to
 # 2026-11-24 (#2184), in three windows of 1.5 to 7 hours. A failure whose output has an HTTP
 # 5xx status in apt's format ("503  Service Unavailable") is tried APT_FETCH_TRIES times in
@@ -35,13 +36,44 @@
 # copy's own directory (Dir::State::lists), so its update neither removes the regional
 # mirror's lists from /var/lib/apt/lists nor loses its own to a later system update.
 #
+# A fetch can also be too slow instead of refused. Twice on 2026-12-22 a GitHub-hosted job
+# spent its whole 20 minute limit in `apt-get install ... ffmpeg`: "Fleet Web reads" in run
+# 50983502983 attempt 1 and "Fleet Renderer" in run 51113405896 attempt 1. In both, `apt-get
+# update` was healthy (Fetched 14.8 MB in 2s), and then the install's downloads from
+# azure.archive.ubuntu.com ran at about 50 kB/s without ever stopping: 8998 kB in 3m 6s,
+# 13.6 MB in 4m 35s, 5851 kB in 2m, 72 of the 90 packages in 20 minutes. It was a slow
+# transfer, not a stall, so apt's own idle timeout never fired. apt's http method has no
+# minimum-speed option (Acquire::http::Dl-Limit only caps the speed), so each try is run
+# under timeout(1) instead. Healthy durations, from passing jobs on 2026-12-22:
+#   hosted `apt-get update`     14.8 to 14.9 MB in 1 to 2 s; the whole step 5 to 16 s
+#   self-hosted `update`        42.1 MB in 5 s
+#   hosted install downloads    29.5 MB in 1 s; 62.8 to 63.4 MB in 1 to 2 s, and once 10 s
+#                               (6.3 MB/s), the worst seen
+# APT_UPDATE_LIMIT_S (120) and APT_DOWNLOAD_LIMIT_S (180) are 12 to 18 times those worst
+# cases, and at the 50 kB/s above they let 6 to 9 MB through, so the throttled mirror trips
+# them and a healthy one does not. A try that hits the limit after it started fetching (apt
+# had printed a Get: line) is a slow mirror. One slow try is enough on the regional mirror,
+# because the two incidents never recovered within 20 minutes: the job moves to the primary
+# archive the same way a 5xx does. The primary archive gets APT_SLOW_TRIES (2) tries, then the
+# script exits 124 with a message instead of waiting out the job. A limit that passes before
+# any fetch began is not a slow mirror (apt may be waiting on a lock): that is exit 124 too.
+# Acquire::http::Timeout and Acquire::https::Timeout are set to 30 s (default 120) so a stalled
+# connection ends a try sooner as well.
+#
+# Killing apt must never leave dpkg half configured, so only the download is limited. An
+# `install` runs twice: `apt-get --download-only install ...` under the limit, which writes
+# archives and never runs dpkg (a kill leaves only partial files that the next run discards),
+# then the real install without a limit, which finds every archive in the cache. `update` is
+# limited as a whole: it only downloads lists into a partial directory. Commands that already
+# only print or simulate (--print-uris, --download-only, -s) are not split. 0 turns a limit off.
+#
 # Any other failure, a lock still held at the deadline, a refusal with no regional mirror to
 # replace, or a refusal from the primary archive after its tries returns apt-get's own exit
 # status (100 when the primary archive's update never succeeded and the command never ran; an
 # update of the caller's own that warned on every try keeps its 0, as before).
 #
 # Usage: scripts/ci-apt-get.sh <apt-get arguments>
-# APT_GET, SUDO, APT_ETC, APT_LOCK_RETRY_S and APT_FETCH_RETRY_S exist for
+# APT_GET, SUDO, APT_ETC, APT_LOCK_RETRY_S, APT_FETCH_RETRY_S and the limits exist for
 # tests/test_ci_workflow_coverage.rs.
 set -uo pipefail
 
@@ -49,6 +81,9 @@ wait_s=${APT_LOCK_WAIT:-600}
 retry_s=${APT_LOCK_RETRY_S:-5}
 fetch_tries=${APT_FETCH_TRIES:-3}
 fetch_retry_s=${APT_FETCH_RETRY_S:-20}
+update_limit=${APT_UPDATE_LIMIT_S:-120}
+download_limit=${APT_DOWNLOAD_LIMIT_S:-180}
+slow_max=${APT_SLOW_TRIES:-2}
 apt_etc=${APT_ETC:-/etc/apt}
 apt_get=${APT_GET:-apt-get}
 sudo_cmd=${SUDO-sudo}
@@ -65,6 +100,8 @@ fi
 trap 'rm -f "$out"; [ -z "$own_fallback" ] || rm -rf "$fallback"' EXIT
 deadline=$((SECONDS + wait_s))
 mirror_opts=()
+limit=0
+slow=
 
 # One apt-get command, retried while another process holds an apt lock. Its output is in $out.
 run_apt() {
@@ -73,9 +110,20 @@ run_apt() {
     attempt=$((attempt + 1))
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || left=1
-    $sudo_cmd "$apt_get" -o DPkg::Lock::Timeout="$left" "${mirror_opts[@]}" "$@" 2>&1 | tee "$out"
+    limited=()
+    [ "$limit" = 0 ] || limited=(timeout --kill-after=15 "$limit")
+    $sudo_cmd "${limited[@]}" "$apt_get" -o DPkg::Lock::Timeout="$left" \
+      -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "${mirror_opts[@]}" "$@" 2>&1 | tee "$out"
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] && return 0
+    if [ "$rc" -eq 124 ]; then
+      if grep -q '^Get:' "$out"; then
+        slow=1
+      else
+        echo "ci-apt-get: apt-get was stopped after ${limit}s before it began a fetch, so the mirror is not blamed (is another apt holding a lock?)" >&2
+      fi
+      return "$rc"
+    fi
     if grep -qE '^E: Could not get lock ' "$out" && [ "$SECONDS" -lt "$deadline" ]; then
       echo "ci-apt-get: attempt $attempt found an apt lock held by another process; retrying in ${retry_s}s ($((deadline - SECONDS))s left)" >&2
       sleep "$retry_s"
@@ -84,6 +132,26 @@ run_apt() {
     fi
     return "$rc"
   done
+}
+
+# Run the command with its time limits: `update` as a whole, `install` as a download-only
+# step under the limit and then the install itself without one.
+run_command() {
+  local has_install= splittable=1 a
+  for a in "$@"; do
+    case "$a" in
+      install) has_install=1 ;;
+      --print-uris | --download-only | -d | -s | --simulate | --just-print | --dry-run | --no-act) splittable= ;;
+    esac
+  done
+  if [ -n "$is_update" ]; then
+    limit=$update_limit run_apt "$@"
+  elif [ -n "$has_install" ] && [ -n "$splittable" ] && [ "$download_limit" != 0 ]; then
+    limit=$download_limit run_apt --download-only "$@" || return $?
+    limit=0 run_apt "$@"
+  else
+    limit=0 run_apt "$@"
+  fi
 }
 
 # apt prints an HTTP error as "<code>  <reason>", two spaces apart, in its Err: and
@@ -109,11 +177,12 @@ make_primary_archive_sources() {
   for f in "$apt_etc"/sources.list.d/*.list "$apt_etc"/sources.list.d/*.sources; do
     [ -f "$f" ] && cp "$f" "$tmp/sources.list.d/"
   done
-  if ! grep -rqE '://[a-z0-9-]+\.ec2\.(archive|ports)\.ubuntu\.com/' "$tmp"; then
+  if ! grep -rqE '://[a-z0-9-]+\.(ec2\.|azure\.)?(archive|ports)\.ubuntu\.com/|mirror\+file:/etc/apt/apt-mirrors\.txt' "$tmp"; then
     rm -rf "$tmp"
     return 1
   fi
-  sed -i -E 's#://[a-z0-9-]+\.ec2\.(archive|ports)\.ubuntu\.com/#://\1.ubuntu.com/#g' \
+  sed -i -E -e 's#://[a-z0-9-]+\.(ec2\.|azure\.)?(archive|ports)\.ubuntu\.com/#://\2.ubuntu.com/#g' \
+    -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt#http://archive.ubuntu.com/ubuntu/#g' \
     "$tmp/sources.list" "$tmp"/sources.list.d/*
   chmod 755 "$tmp"
   mv -T "$tmp" "$fallback"
@@ -136,10 +205,12 @@ updated_ok() {
 }
 
 tries=0
+slow_tries=0
 while :; do
   rc=0
+  slow=
   if [ -n "$need_update" ] && [ -z "$is_update" ]; then
-    run_apt update || rc=$?
+    limit=$update_limit run_apt update || rc=$?
     if updated_ok "$rc"; then
       touch "$fallback/updated"
       need_update=
@@ -148,12 +219,30 @@ while :; do
     fi
   fi
   if [ "$rc" -eq 0 ]; then
-    run_apt "$@" || rc=$?
+    run_command "$@" || rc=$?
     if [ -n "$is_update" ] && updated_ok "$rc"; then
       [ ${#mirror_opts[@]} -eq 0 ] || touch "$fallback/updated"
       exit 0
     fi
     [ -n "$is_update" ] || [ "$rc" -ne 0 ] || exit 0
+  fi
+  if [ -n "$slow" ]; then
+    host=$(sed -n 's#^Get:[0-9]* https\{0,1\}://\([^/ ]*\).*#\1#p' "$out" | tail -1)
+    slow_tries=$((slow_tries + 1))
+    if [ ${#mirror_opts[@]} -eq 0 ] && make_primary_archive_sources; then
+      echo "ci-apt-get: a fetch from ${host:-the mirror} did not finish within the time limit (apt-get was stopped, no package was unpacked); using the primary Ubuntu archive for the rest of this job ($fallback)" >&2
+      use_primary_archive
+      need_update=1
+      tries=0
+      slow_tries=0
+      continue
+    fi
+    if [ "$slow_tries" -lt "$slow_max" ]; then
+      echo "ci-apt-get: try $slow_tries of $slow_max from ${host:-the mirror} did not finish within the time limit; trying again" >&2
+      continue
+    fi
+    echo "ci-apt-get: $slow_tries tries from ${host:-the mirror} did not finish within the time limit, and there is no other archive to move to; giving up" >&2
+    exit "$rc"
   fi
   refused || exit "$rc"
   tries=$((tries + 1))
