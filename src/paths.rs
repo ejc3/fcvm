@@ -371,7 +371,31 @@ pub(crate) fn make_dir_holding(
     child_mode: u32,
     mode: u32,
 ) -> std::io::Result<()> {
-    make_holding(dir, child, child_mode, mode, false)
+    make_holding(dir, child, child_mode, mode, false).map(drop)
+}
+
+/// What [`ensure_data_subvolume`] made or found.
+#[derive(Debug)]
+pub enum DataDirKind {
+    /// Made, as a btrfs subvolume.
+    NewSubvolume,
+    /// Made, as a directory: `fallback` is why no subvolume could be made, or `None` when one
+    /// was not asked for.
+    NewDirectory { fallback: Option<std::io::Error> },
+    /// Already there, a subvolume; left as it is.
+    ExistingSubvolume,
+    /// Already there, a directory (or a symlink to one); left as it is.
+    ExistingDirectory,
+}
+
+impl DataDirKind {
+    fn existing(dir: &Path) -> Self {
+        if crate::storage::disk::is_btrfs_subvolume(dir) {
+            Self::ExistingSubvolume
+        } else {
+            Self::ExistingDirectory
+        }
+    }
 }
 
 /// [`ensure_data_dir`], with a data directory this call makes being a btrfs subvolume, so
@@ -380,7 +404,7 @@ pub(crate) fn make_dir_holding(
 /// Where no subvolume can be made (not btrfs) it is an ordinary directory, and one that is
 /// already there is left as it is. A subvolume's mode is `0o777` less the umask, as a
 /// mkdir's is.
-pub fn ensure_data_subvolume(data_dir: &Path) -> std::io::Result<()> {
+pub fn ensure_data_subvolume(data_dir: &Path) -> std::io::Result<DataDirKind> {
     make_holding(data_dir, crate::reclaim::AREA, 0o1777, 0o777, true)
 }
 
@@ -390,7 +414,7 @@ fn make_holding(
     child_mode: u32,
     mode: u32,
     subvolume: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<DataDirKind> {
     let context = |error: std::io::Error, what: String| {
         std::io::Error::new(error.kind(), format!("{what}: {error}"))
     };
@@ -401,7 +425,7 @@ fn make_holding(
         )
     };
     match std::fs::metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(metadata) if metadata.is_dir() => return Ok(DataDirKind::existing(dir)),
         Ok(_) => return Err(not_a_directory()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -410,14 +434,16 @@ fn make_holding(
         Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
         Some(parent) => parent,
         // `/`, which exists.
-        None => return Ok(()),
+        None => return Ok(DataDirKind::existing(dir)),
     };
     let Some(name) = dir.file_name() else {
         // A path ending in `..`: it names a directory that exists once the components
         // before the `..` do, and it is not made itself.
-        return ensure_dir_for(dir, StoreRoots::default(), mode);
+        ensure_dir_for(dir, StoreRoots::default(), mode)?;
+        return Ok(DataDirKind::existing(dir));
     };
     ensure_dir(parent)?;
+    use std::os::fd::AsFd;
     let parent_fd = nix::fcntl::open(
         parent,
         nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
@@ -429,18 +455,35 @@ fn make_holding(
     let staged = parent.join(&staged_name);
     let inner = staged.join(child);
     // Everything below the parent is made and changed through descriptors, never by path,
-    // so a directory another user swaps in for `staged` or `child` is never followed.
+    // so a directory another user swaps in for `staged` or `child` is never followed. The
+    // subvolume ioctl goes to `parent_fd` too (`create_subvolume_at`).
     // The outer directory keeps the umask's bits, as a mkdir does; only `child` is exact.
-    let made_subvolume =
-        subvolume && crate::storage::disk::create_subvolume_blocking(&staged).is_ok();
+    let staged_os = std::ffi::OsStr::new(&staged_name);
+    let mut fallback = None;
+    let made_subvolume = subvolume
+        && match crate::storage::disk::create_subvolume_at(parent_fd.as_fd(), staged_os) {
+            Ok(()) => true,
+            Err(error) => {
+                fallback = Some(error);
+                false
+            }
+        };
     let staged_fd = if made_subvolume {
-        open_dir_at(&parent_fd, std::ffi::OsStr::new(&staged_name))
+        open_dir_at(&parent_fd, staged_os)
     } else {
-        mkdir_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
-    }
-    .map_err(|error| context(error, format!("creating {}", staged.display())))?;
+        mkdir_at(&parent_fd, staged_os, mode, || {})
+    };
+    let staged_fd = match staged_fd {
+        Ok(fd) => fd,
+        Err(error) => {
+            // The name may have been made before the open failed.
+            let _ =
+                nix::unistd::unlinkat(&parent_fd, staged_os, nix::unistd::UnlinkatFlags::RemoveDir);
+            return Err(context(error, format!("creating {}", staged.display())));
+        }
+    };
     let renamed = std::cell::Cell::new(false);
-    let made = (|| -> std::io::Result<()> {
+    let made = (|| -> std::io::Result<DataDirKind> {
         let inner_fd = mkdir_exact_at(&staged_fd, std::ffi::OsStr::new(child), child_mode, || {
             between_mkdir_and_chmod(&staged, child)
         })
@@ -456,11 +499,17 @@ fn make_holding(
         ) {
             Ok(()) => {
                 renamed.set(true);
-                Ok(())
+                Ok(if made_subvolume {
+                    DataDirKind::NewSubvolume
+                } else {
+                    DataDirKind::NewDirectory {
+                        fallback: fallback.take(),
+                    }
+                })
             }
             // Another process made it first, or something that is not a directory (a
             // dangling symlink) is there.
-            Err(nix::errno::Errno::EEXIST) if dir.is_dir() => Ok(()),
+            Err(nix::errno::Errno::EEXIST) if dir.is_dir() => Ok(DataDirKind::existing(dir)),
             Err(nix::errno::Errno::EEXIST) => Err(not_a_directory()),
             Err(errno) => Err(context(
                 errno.into(),
@@ -1737,6 +1786,88 @@ mod data_dir_creation_tests {
             assert!(error.to_string().contains("is not a directory"), "{error}");
         }
         assert_eq!(names_in(root.path()), ["dangling", "file"]);
+    }
+
+    /// Where the filesystem has no subvolumes the store is a directory, and the call says why
+    /// (the ioctl's own error), so a host's kind of store can be told from its log.
+    #[test]
+    fn a_data_subvolume_where_there_are_none_is_a_directory_that_says_why() {
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        let store = root.path().join("store");
+        match ensure_data_subvolume(&store).unwrap() {
+            DataDirKind::NewDirectory {
+                fallback: Some(error),
+            } => assert_eq!(error.raw_os_error(), Some(libc::ENOTTY), "{error}"),
+            other => panic!("expected a new directory with its error, got {other:?}"),
+        }
+        assert!(store.join(crate::reclaim::AREA).is_dir());
+        assert_eq!(names_in(root.path()), ["store"]);
+        assert!(matches!(
+            ensure_data_subvolume(&store).unwrap(),
+            DataDirKind::ExistingDirectory
+        ));
+        // A data directory that asked for no subvolume has no fallback to explain.
+        let plain = root.path().join("plain");
+        assert!(matches!(
+            make_holding(&plain, crate::reclaim::AREA, 0o1777, 0o777, false).unwrap(),
+            DataDirKind::NewDirectory { fallback: None }
+        ));
+    }
+
+    /// On btrfs each of the answers is given: a new subvolume, the same one found again, and a
+    /// directory that was already there (left as it is).
+    #[test]
+    fn a_data_subvolume_says_what_it_made_or_found_on_btrfs() {
+        let dir = crate::storage::disk::btrfs_tempdir();
+        let store = dir.path().join("store");
+        assert!(matches!(
+            ensure_data_subvolume(&store).unwrap(),
+            DataDirKind::NewSubvolume
+        ));
+        assert!(crate::storage::disk::is_btrfs_subvolume(&store));
+        assert!(matches!(
+            ensure_data_subvolume(&store).unwrap(),
+            DataDirKind::ExistingSubvolume
+        ));
+        let old = dir.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        assert!(matches!(
+            ensure_data_subvolume(&old).unwrap(),
+            DataDirKind::ExistingDirectory
+        ));
+        assert!(!crate::storage::disk::is_btrfs_subvolume(&old));
+    }
+
+    /// A subvolume staged and then refused its rename is removed, and nothing is left beside
+    /// the data directory.
+    #[test]
+    fn a_staged_subvolume_is_removed_when_the_data_directory_is_refused() {
+        let dir = crate::storage::disk::btrfs_tempdir();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        let error = ensure_data_subvolume(&dangling).expect_err("a dangling symlink");
+        assert!(error.to_string().contains("is not a directory"), "{error}");
+        assert_eq!(names_in(dir.path()), ["dangling"]);
+    }
+
+    /// The subvolume is made through the descriptor of the parent that the rest works on, so a
+    /// parent path swapped for another directory after it was opened is not where it lands.
+    #[test]
+    fn the_subvolume_is_made_in_the_opened_parent_not_where_its_path_leads_now() {
+        use std::os::fd::AsFd;
+        let dir = crate::storage::disk::btrfs_tempdir();
+        let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+        std::fs::create_dir(&here).unwrap();
+        std::fs::create_dir(&there).unwrap();
+        let opened = std::fs::File::open(&here).unwrap();
+        std::fs::rename(&here, dir.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&there, &here).unwrap();
+        crate::storage::disk::create_subvolume_at(opened.as_fd(), std::ffi::OsStr::new("sub"))
+            .unwrap();
+        assert!(crate::storage::disk::is_btrfs_subvolume(
+            &dir.path().join("moved/sub")
+        ));
+        assert!(!there.join("sub").exists());
     }
 
     /// A relative path that names the data directory reaches the staged rename too. The

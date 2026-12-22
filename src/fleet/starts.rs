@@ -2734,9 +2734,49 @@ fn public_router(engine: Arc<SharedEngine>) -> Router {
 /// Make the store `store_dir` when it is missing, as a subvolume of its own: with the stores
 /// on the data directory's tree, a `snapshot create` beside 750 starts a second spent 343 to 453 ms
 /// at the median in its disk step, against 29 to 32 ms with them apart (#2913).
-fn ensure_store(store_dir: &Path) -> Result<()> {
+fn ensure_store(store_dir: &Path) -> Result<crate::paths::DataDirKind> {
     crate::paths::ensure_data_subvolume(store_dir)
         .with_context(|| format!("create store {}", store_dir.display()))
+}
+
+/// The log target of [`report_store`], which `fcvm fleet starts-demo`'s default log filter
+/// raises to info (`cli::default_log_filter`).
+pub const STORE_LOG_TARGET: &str = "fcvm::fleet::starts::store";
+
+/// Say once what kind of store `store` is, so a host's stores can be told apart from its log.
+/// A filesystem that has no subvolumes (the ioctl answers ENOTTY, EOPNOTSUPP or ENOSYS) is
+/// expected off btrfs and logs at info; any other refusal logs at warn with its text. Either
+/// way the store is the directory that was made.
+pub fn report_store(store: &Path, kind: &crate::paths::DataDirKind) {
+    use crate::paths::DataDirKind::*;
+    let store = store.display();
+    match kind {
+        NewSubvolume => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: new btrfs subvolume")
+        }
+        ExistingSubvolume => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: existing btrfs subvolume")
+        }
+        ExistingDirectory => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: existing directory, left as it is")
+        }
+        NewDirectory { fallback: None } => {
+            tracing::info!(target: STORE_LOG_TARGET, %store, "starts store: new directory")
+        }
+        NewDirectory {
+            fallback: Some(error),
+        } => {
+            let none = matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS)
+            );
+            if none {
+                tracing::info!(target: STORE_LOG_TARGET, %store, %error, "starts store: new directory, this filesystem has no subvolumes");
+            } else {
+                tracing::warn!(target: STORE_LOG_TARGET, %store, %error, "starts store: new directory, a subvolume could not be made");
+            }
+        }
+    }
 }
 
 /// The base VM's memory, and so every clone's. With the units below masked, a 128 MiB guest held
@@ -3054,7 +3094,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .collect();
 
     for (store_dir, _) in &stores {
-        ensure_store(store_dir)?;
+        let kind = ensure_store(store_dir)?;
+        report_store(store_dir, &kind);
     }
     if let Some(mem_dir) = &args.remember_memory_dir {
         crate::paths::ensure_dir(mem_dir)
@@ -3914,7 +3955,10 @@ mod tests {
         // directory's own tree those queue on one root lock with every other VM's disk work.
         let dir = crate::storage::disk::btrfs_tempdir();
         let store = dir.path().join("starts/store-0");
-        ensure_store(&store).unwrap();
+        assert!(matches!(
+            ensure_store(&store).unwrap(),
+            crate::paths::DataDirKind::NewSubvolume
+        ));
         assert!(crate::storage::disk::is_btrfs_subvolume(&store));
         assert!(store.join(crate::reclaim::AREA).is_dir());
         ensure_store(&store).unwrap();
