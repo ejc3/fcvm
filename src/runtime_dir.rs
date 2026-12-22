@@ -999,8 +999,8 @@ fn publish(path: &Path, content: &[u8]) -> Result<()> {
     let dir = path.parent().context("a marker has a directory")?;
     let temp = dir.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
     let written = (|| {
-        crate::storage::handover::write_new_file(&nix::fcntl::AT_FDCWD, &temp, content)?
-            .sync_all()?;
+        let file = crate::storage::handover::write_new_file(&nix::fcntl::AT_FDCWD, &temp, content)?;
+        file.sync_all()?;
         std::fs::rename(&temp, path)?;
         std::fs::File::open(dir)?.sync_all()
     })();

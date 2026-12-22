@@ -783,7 +783,8 @@ fn write_layout_marker(state_dir: &Path) -> std::io::Result<()> {
     ));
     let written = (|| {
         let marker = format!("{LAYOUT}\n");
-        write_new_file(&nix::fcntl::AT_FDCWD, &temp, marker.as_bytes())?.sync_all()?;
+        let file = write_new_file(&nix::fcntl::AT_FDCWD, &temp, marker.as_bytes())?;
+        file.sync_all()?;
         std::fs::rename(&temp, state_dir.join(LAYOUT_FILE))?;
         std::fs::File::open(state_dir)?.sync_all()
     })();
