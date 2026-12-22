@@ -76,7 +76,7 @@ export class MockStarts {
   private ramDiskMode = true;
   private audioSyncActive = false;
 
-  private seq = 1;
+  private seq: number;
   private vmSeq = 1;
   private sweepTile = 0;
   private sceneStep = 0;
@@ -100,10 +100,13 @@ export class MockStarts {
   private nextPid = 12000;
 
   private readonly startMono = performance.now();
-  private readonly epochBaseMs = Date.now();
+  private readonly epochBaseMs: number;
   private readonly targetRate: number;
 
-  constructor(targetRate = 1000) {
+  /** `clockSkewMs` and `firstSeq` give a host a clock and sequence numbers of its own, as two hosts have. */
+  constructor(targetRate = 1000, { clockSkewMs = 0, firstSeq = 1 }: { clockSkewMs?: number; firstSeq?: number } = {}) {
+    this.epochBaseMs = Date.now() + clockSkewMs;
+    this.seq = firstSeq;
     this.targetRate = Math.max(20, Math.min(2000, targetRate));
     // Initialize board to dark charcoal Solari background
     for (let i = 0; i < BOARD_TILES; i++) {

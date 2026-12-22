@@ -56,7 +56,7 @@ app/       Next.js (App Router). page.tsx picks the view; the views draw view mo
            _wall/Windows.tsx        Windows view
            _wall/Minecraft.tsx      Minecraft view; minecraft-stage.ts draws the 3D world
            _wall/Pages.tsx          pages view; pages-client.ts is its frame socket
-           _wall/Starts.tsx         Starts view; starts-client.ts is its stream, starts-gl.ts the board
+           _wall/Starts.tsx         Starts view; starts-client.ts is its stream (one state for the page's life, moving between the hosts the state lists), starts-gl.ts the board
            _wall/ModeSwitch.tsx     the top row's links to every view
            _wall/frames.worker.ts   frame sockets, WebCodecs decoders, one OffscreenCanvas
            _wall/wall-client.ts     the coordinator socket and the store
@@ -104,7 +104,7 @@ pnpm build && pnpm measure [16 50 100]       # decode and draw cost
 `pnpm test:e2e` runs three scripts, one per CI shard: `test:e2e:wall` (`playwright.config.ts`:
 the wall in Chromium, the `@engines` tests in WebKit, then the screenshots),
 `test:e2e:phones-windows` (phones, windows, windows8 and topbar) and
-`test:e2e:minecraft-potato-mirror` (minecraft, potato, mirror, starts and pages). Each config
+`test:e2e:minecraft-potato-mirror` (minecraft, potato, mirror, starts, the Starts page's moves between hosts, and pages). Each config
 starts its own mock with the view's knobs. `playwright.topbar.config.ts` checks every view's
 top row on phone and desktop widths; `playwright.mirror.config.ts` replays a phone's captured
 GLES stream on WebGL2 and needs no server.

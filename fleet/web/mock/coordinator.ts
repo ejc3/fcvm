@@ -164,6 +164,8 @@ interface Client {
   waits: boolean;
   /** Its visibility said `minecraft`: it is sent the servers' status rows. */
   minecraft?: boolean;
+  /** What its last visibility message said about Starts: absent, true or false. */
+  starts?: boolean;
 }
 
 interface Act {
@@ -299,6 +301,8 @@ export class MockCoordinator {
   private timers = new Set<NodeJS.Timeout>();
   private server: http.Server;
   private wss: WebSocketServer;
+  /** The hosts of the Starts board the state lists (`/mock/starts-hosts`); none: the state has no `starts`. */
+  private startsHosts: { host: string; kind: "starts" | "gpu"; url: string | null; v4_url: string | null }[] = [];
   private starts = new MockStarts(Number(process.env["FLEET_MOCK_STARTS_RATE"] ?? 1000) || 1000);
   private camera: CameraKey[] = [{ t: 0, x: 0, y: 0, zoom: 1 }];
   private timeOfDay = 0.42;
@@ -628,6 +632,7 @@ export class MockCoordinator {
       ...(this.windows ? { windows: this.windows.state() } : {}),
       ...(this.minecraft ? { minecraft: this.minecraft.state() } : {}),
       ...(this.renders?.state() !== undefined ? { renders: this.renders!.state() } : {}),
+      ...(this.startsHosts.length > 0 ? { starts: { host: this.startsHosts[0]!.host, url: this.startsHosts[0]!.url, v4_url: this.startsHosts[0]!.v4_url, hosts: this.startsHosts } } : {}),
     };
   }
 
@@ -676,6 +681,7 @@ export class MockCoordinator {
       } else if (m["type"] === "visibility") {
         client.visible = m["visible"] === true;
         client.minecraft = m["minecraft"] === true;
+        client.starts = typeof m["starts"] === "boolean" ? m["starts"] : undefined;
         this.markDirty();
         if (this.seats !== null) {
           // The mock gives a hidden page's seat back at once; the coordinator holds it for 60 s.
@@ -1810,6 +1816,11 @@ export class MockCoordinator {
       json(200, { id: url.searchParams.get("id"), count: this.appliedCount(url.searchParams.get("id") ?? "") });
       return;
     }
+    if (req.method === "GET" && url.pathname === "/mock/viewers") {
+      // What each connection's last visibility message said (`starts` absent: it never said).
+      json(200, { viewers: [...this.clients].map((c) => ({ viewer: c.viewer, visible: c.visible, ...(c.starts === undefined ? {} : { starts: c.starts }) })) });
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/mock/phone-actions") {
       json(200, { actions: this.phones?.actions ?? [] });
       return;
@@ -1960,6 +1971,20 @@ export class MockCoordinator {
         body((b) => {
           // For pages that connect from here on. Null: everyone is seated again.
           this.seats = typeof b["seats"] === "number" ? b["seats"] : null;
+          return { ok: true };
+        });
+        return;
+      case "/mock/starts-hosts":
+        body((b) => {
+          // The hosts that serve the Starts board, in the order a page tries them.
+          if (!Array.isArray(b["hosts"])) throw new Error("hosts must be a list");
+          this.startsHosts = (b["hosts"] as Record<string, unknown>[]).map((h) => ({
+            host: String(h["host"]),
+            kind: h["kind"] === "starts" ? ("starts" as const) : ("gpu" as const),
+            url: typeof h["url"] === "string" ? h["url"] : null,
+            v4_url: typeof h["v4_url"] === "string" ? h["v4_url"] : null,
+          }));
+          this.markDirty();
           return { ok: true };
         });
         return;
