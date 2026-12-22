@@ -277,6 +277,23 @@ refused before the hello is applied. The
 spend meter lists its instances with the rest and charges them under the same daily ceiling;
 m8gd.metal-24xl, its type, has a built-in on-demand rate (5.53536 USD/h).
 
+The Starts host is a third host group, one host with many cores that runs only the Starts demo
+(`FLEET_STARTS_TEMPLATES` and `FLEET_STARTS_SUBNETS`, one region; none without them). It costs
+more than a GPU host and only that mode's viewers use it, so its `hosts::run` follows a demand of
+its own (`StartsDemand` in the state, `starts_step` in `fleet/core/src/apply.rs`) instead of the
+power state: wanted while a visible, joined viewer's page shows Starts mode, and 120 s longer, so
+a reload or a locked phone does not cost a boot; not wanted while the fleet sleeps. The demand is
+stored, and a restarted coordinator gives the pages 120 s from its start to come back. The host
+is launched on spot only, and a refusal is asked again after a minute, because the GPU hosts run
+the same demo at their own rate: the page is sent to the Starts host once both its names are
+published, and back to a GPU host from the moment it drains, stops or is gone (`starts_view`).
+Like pages mode's host it is no host of the wall: the state keeps it apart
+(`fleet.starts_hosts`), and its agent's hello must say `starts_only` and offer nothing of the
+wall's. The spend meter charges it under the same daily ceiling. Its types have built-in
+on-demand rates only while the group is configured, because they are dearer than every other
+type: in the table they would raise what a fleet without the group is charged for an unlisted
+region or an unpriced type.
+
 ### EC2 tiles (the comparison)
 
 An EC2 tile is one spot instance with one GPU: g4dn.xlarge (x86, one T4) or g5g.xlarge
