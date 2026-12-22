@@ -1,13 +1,13 @@
 // A mock renders host for Pages mode (`?mode=pages`): two sides rendering the recorded campaign's
 // pages on timers, a scripted search for each side's limit, the frame socket of the contract
-// written for the frame server's PR (hello, render, stats; want), the `/shot/` images, the
+// written for the frame server's PR (hello, render, stats; want), the images at `/shot`, the
 // coordinator's part of the overlay (the three intents, their limits, the expiry) and faults on
 // demand. Nothing here is measured: render times are drawn round the recorded campaign's per-page
 // medians (fleet/web/core/renders-reference.gen.ts), and every image is drawn here and encoded by
 // ffmpeg, never fetched from a site.
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import { RENDERS_REFERENCE } from "../core/renders-reference.gen.ts";
@@ -61,6 +61,10 @@ const READ_STALL_MS = 20_000;
 /** Images kept per tile after it moved on. */
 const SHOTS_KEPT = 5;
 const WINDOW_MS = 30_000;
+/** Unused image grants a connection holds, for each tile. */
+const GRANTS_PER_TILE = 16;
+/** How long a socket has to send its admission. */
+const ADMIT_WAIT_MS = 5000;
 /** The drawn screenshot's size: 16:9, small so the mock stays light. */
 const W = 480;
 const H = 270;
@@ -153,11 +157,14 @@ interface SideState {
 interface Conn {
   ws: WebSocket;
   source: string;
+  viewer: string;
   /** Since when its send buffer has held bytes, or null while it reads. */
   stalledSince: number | null;
   perTileMs: number;
   pending: Map<string, RenderMsg>;
   sentAt: Map<string, number>;
+  /** The images it may fetch, by grant, each once. */
+  grants: Map<string, { side: Side; page: string; sha: string }>;
 }
 
 interface Overlay {
@@ -323,6 +330,8 @@ export class MockRenders {
   private shotsFail = new Set<string>();
   /** Tests: every handshake is held unanswered, as a host whose packets are dropped. */
   private hang = false;
+  /** Tests: every admission is refused, as with keys that have changed. */
+  private refuseAll = false;
   private held = new Set<import("node:stream").Duplex>();
   private shotsSlowMs = 0;
 
@@ -558,16 +567,51 @@ export class MockRenders {
         if (now - last < c.perTileMs) continue;
         c.pending.delete(key);
         c.sentAt.set(key, now);
-        if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
+        if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(this.granted(c, msg)));
       }
     }
   }
 
+  /** The render as this connection is sent it: with a grant of its image, if it has one. */
+  private granted(c: Conn, msg: RenderMsg): RenderMsg & { grant?: string } {
+    if (msg.sha256 === undefined) return msg;
+    const grant = `v1.${Math.floor(this.host.now() / 1000) + 60}.image.${randomUUID()}.mock`;
+    c.grants.set(grant, { side: msg.side, page: msg.page, sha: msg.sha256 });
+    while (c.grants.size > GRANTS_PER_TILE * 2 * MOCK_PAGES.length) c.grants.delete(c.grants.keys().next().value!);
+    return { ...msg, grant };
+  }
+
+  /** The viewer the mock coordinator's admission (`v1.<expiry s>.<viewer>.mock`) names, or null. */
+  private admits(data: unknown): string | null {
+    try {
+      const token = (JSON.parse(String(data)) as { admit?: unknown }).admit;
+      const m = typeof token === "string" ? /^v1\.(\d+)\.([A-Za-z0-9:_-]+)\.mock$/.exec(token) : null;
+      return m && Number(m[1]) * 1000 >= this.host.now() ? m[2]! : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A socket is served once its first message is an admission, and closed with 1008 otherwise. */
   private connect(ws: WebSocket, source: string): void {
-    const c: Conn = { ws, source, stalledSince: null, perTileMs: 500, pending: new Map(), sentAt: new Map() };
+    const refuse = () => ws.close(1008, "a direct token is required");
+    const late = setTimeout(refuse, ADMIT_WAIT_MS);
+    ws.on("close", () => clearTimeout(late));
+    ws.on("error", () => {});
+    ws.once("message", (data) => {
+      clearTimeout(late);
+      const viewer = this.refuseAll ? null : this.admits(data);
+      if (viewer === null) return refuse();
+      // One socket a viewer: a newer one closes the older.
+      for (const c of this.conns) if (c.viewer === viewer) c.ws.close(1008, "a newer stream holds this viewer's token");
+      this.serveViewer(ws, source, viewer);
+    });
+  }
+
+  private serveViewer(ws: WebSocket, source: string, viewer: string): void {
+    const c: Conn = { ws, source, viewer, stalledSince: null, perTileMs: 500, pending: new Map(), sentAt: new Map(), grants: new Map() };
     this.conns.add(c);
     ws.on("close", () => this.conns.delete(c));
-    ws.on("error", () => {});
     ws.on("message", (data) => {
       try {
         const m = JSON.parse(String(data)) as { type?: unknown; per_tile_ms?: unknown };
@@ -578,13 +622,13 @@ export class MockRenders {
     });
     // As the host does: hello, the report at once, then each tile's latest render with skipped 0.
     const now = this.host.now();
-    ws.send(JSON.stringify({ type: "hello", v: 1, pages: MOCK_PAGES, sides: [...SIDES], shot: "/shot/{side}/{page}/{sha256}.jpg", at: now }));
+    ws.send(JSON.stringify({ type: "hello", v: 1, pages: MOCK_PAGES, sides: [...SIDES], shot: "/shot", at: now }));
     this.lastReport ??= this.report(now);
     ws.send(JSON.stringify({ type: "stats", at: this.lastReport["at"], report: this.lastReport }));
     for (const side of SIDES) {
       for (const t of this.sides[side].tiles) {
         if (!t.latest) continue;
-        ws.send(JSON.stringify({ ...t.latest, skipped: 0 }));
+        ws.send(JSON.stringify(this.granted(c, { ...t.latest, skipped: 0 })));
         c.sentAt.set(`${side}/${t.latest.page}`, now);
       }
     }
@@ -763,6 +807,7 @@ export class MockRenders {
       this.shotsFail.clear();
       this.shotsSlowMs = 0;
       this.hang = false;
+      this.refuseAll = false;
       for (const h of this.held) h.destroy();
       this.held.clear();
       this.overlay = null;
@@ -785,6 +830,11 @@ export class MockRenders {
     if (typeof b["shots_fail"] === "string") this.shotsFail.add(b["shots_fail"]);
     if (typeof b["shots_ok"] === "string") this.shotsFail.delete(b["shots_ok"]);
     if (b["hang"] === true) this.hang = true;
+    // Every admission is refused from now on, and the sockets open now end.
+    if (typeof b["refuse_admission"] === "boolean") {
+      this.refuseAll = b["refuse_admission"];
+      if (this.refuseAll) for (const c of this.conns) c.ws.close();
+    }
     if (typeof b["shots_slow_ms"] === "number") this.shotsSlowMs = Math.max(0, b["shots_slow_ms"]);
     this.host.markDirty();
   }
@@ -798,32 +848,22 @@ export class MockRenders {
 
   private serve(req: http.IncomingMessage, res: http.ServerResponse): void {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    const path = (req.url ?? "/").split("?", 1)[0]!;
-    const parts = path.split("/").slice(1).map((p) => {
-      try {
-        return decodeURIComponent(p);
-      } catch {
-        return "";
-      }
-    });
-    if (req.method !== "GET" || parts[0] !== "shot") return void res.writeHead(404).end();
-    if (parts.length !== 4 || parts.some((p) => p === "" || p === ".." || p.includes("/"))) return void res.writeHead(400).end();
-    const [, side, page, file] = parts as [string, string, string, string];
-    const m = /^([0-9a-f]{64})\.jpg$/.exec(file);
-    if (!m) return void res.writeHead(400).end();
-    const s = (this.sides as Record<string, SideState | undefined>)[side];
-    const i = MOCK_PAGES.findIndex((p) => p.id === page);
-    const shot = s && i >= 0 ? s.tiles[i]!.shots.find((x) => x.sha === m[1]) : undefined;
-    if (!shot || this.shotsFail.has(`${side}/${page}`)) return void res.writeHead(404).end();
-    if (this.shotsSlowMs > 0) {
-      setTimeout(() => {
-        res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=31536000, immutable", "Content-Length": shot.jpeg.length });
-        res.end(shot.jpeg);
-      }, this.shotsSlowMs);
+    res.setHeader("Cache-Control", "no-store");
+    if ((req.url ?? "/").split("?", 1)[0] !== "/shot") return void res.writeHead(404).end();
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { "Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "authorization", "Access-Control-Max-Age": "86400" }).end();
       return;
     }
-    res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=31536000, immutable", "Content-Length": shot.jpeg.length });
-    res.end(shot.jpeg);
+    const grant = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
+    const conn = [...this.conns].find((c) => c.grants.has(grant));
+    if (conn === undefined) return void res.writeHead(401).end();
+    const { side, page, sha } = conn.grants.get(grant)!;
+    conn.grants.delete(grant);
+    const shot = this.sides[side].tiles[MOCK_PAGES.findIndex((p) => p.id === page)]!.shots.find((x) => x.sha === sha);
+    if (!shot || this.shotsFail.has(`${side}/${page}`)) return void res.writeHead(404).end();
+    setTimeout(() => {
+      res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": shot.jpeg.length }).end(shot.jpeg);
+    }, this.shotsSlowMs);
   }
 
   async close(): Promise<void> {

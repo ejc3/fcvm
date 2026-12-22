@@ -3,8 +3,9 @@
 //!
 //! It is a process of its own, as the aggregator is, so no parser of what viewers send runs in
 //! the agent. The module starts it in `renders-harness/frames` and feeds it on its standard
-//! input, one JSON line at a time ([`Feed`]): the roster first, then each tile's latest render
-//! with the number of renders the tile has completed, and the latest report. End of input (the
+//! input, one JSON line at a time ([`Feed`]): the roster first, then the coordinator's admission
+//! keys as they change, each tile's latest render with the number of renders the tile has
+//! completed, and the latest report. No error or log quotes a line, which may hold the keys. End of input (the
 //! module is gone, however it went) ends it, and the module's reaper kills its cgroup in any
 //! case. It reads the image store the module writes (`super::shots`) and writes nothing.
 //!
@@ -15,7 +16,11 @@
 //! in its own send; the board does not wait for it and holds nothing more for it, so what a
 //! connection costs is bounded by the roster. A send that does not finish in [`SEND_DEADLINE`]
 //! ends the connection. Connections are admitted and given deadlines by [`super::wire`].
+//!
+//! Every listener asks for the coordinator's admission as a socket's first message, and gives an
+//! image only for the grant its socket was sent with the render (`fleet::socket_content`).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,9 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
@@ -36,9 +41,12 @@ use serde_json::json;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::wire::{self, Admission, Peer, Places, Reads};
 use crate::cli::FleetRendersFramesArgs;
+use crate::fleet::aggregate::{ADMIT_WAIT, REPLACED_CLOSE_WAIT};
+use crate::fleet::socket_content::{preflight, Admitted, Gate, Grants, Session};
 use crate::network::source_limit::{Counts, Held, Source};
 
 /// The protocol's version, in the hello.
@@ -64,8 +72,12 @@ pub const WS_MAX_WRITE_BUFFER: usize = 256 * 1024;
 /// An image is read from the store and written in pieces of this size, so a viewer that does
 /// not read its response holds one piece, not the image.
 pub const IMAGE_CHUNK: usize = 16 * 1024;
-/// An image's path, as the hello names it.
-pub const SHOT_TEMPLATE: &str = "/shot/{side}/{page}/{sha256}.jpg";
+/// Where every image is fetched, as the hello names it: the grant says which.
+pub const SHOT_PATH: &str = "/shot";
+/// A socket keeps this many unused image grants times its tiles, in one queue whose oldest goes
+/// first: 8 s of renders at the page's rate (one every 500 ms a tile), the page's own deadline for
+/// a fetch.
+pub const GRANTS_PER_TILE: usize = 16;
 /// Descriptors the process needs beyond one a connection (the feed, the listeners, the store's
 /// files while they are read).
 pub const SPARE_DESCRIPTORS: u64 = 256;
@@ -73,6 +85,19 @@ pub const SPARE_DESCRIPTORS: u64 = 256;
 /// The refusals before the upgrade, in the `503` body's `error`.
 pub const FULL: &str = "the frame socket is full";
 pub const FULL_FROM_SOURCE: &str = "too many connections from this address";
+pub const NO_KEYS: &str = "no admission keys yet";
+
+/// The coordinator's admission keys (hex) on their way to the frame process. Its `Debug` says how
+/// many there are and nothing of them.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FrameKeys(pub Vec<String>);
+
+impl std::fmt::Debug for FrameKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} admission keys", self.0.len())
+    }
+}
 
 /// One completed render, as the module publishes it and a viewer gets it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +126,8 @@ pub struct Render {
 pub enum Feed {
     /// First, once: the pages in the wall's order.
     Roster { pages: Vec<RendersPage> },
+    /// The admission keys, which replace those before; a list with no usable one changes nothing.
+    Admit { keys: FrameKeys },
     /// The latest render of its tile; `n` counts the tile's completed renders.
     Render { n: u64, render: Render },
     /// The module's report (`state.renders.report`'s shape).
@@ -133,8 +160,43 @@ struct Board {
     stats: Option<(u64, Arc<str>)>,
 }
 
+/// An image a grant opens: the tile's (its place on the board), by its hash.
+struct Shot {
+    tile: usize,
+    sha256: String,
+}
+
+/// The viewers with a socket open, each with its socket's number and how to end it.
+type Viewers = Mutex<HashMap<Admitted, (u64, CancellationToken)>>;
+
+/// A viewer's one socket, until it is dropped.
+struct ViewerPlace<'a> {
+    viewers: &'a Viewers,
+    viewer: Admitted,
+    socket: u64,
+    /// Cancelled when a newer socket of the viewer takes its place.
+    replaced: CancellationToken,
+}
+
+impl Drop for ViewerPlace<'_> {
+    fn drop(&mut self) {
+        let mut viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+        if viewers
+            .get(&self.viewer)
+            .is_some_and(|(s, _)| *s == self.socket)
+        {
+            viewers.remove(&self.viewer);
+        }
+    }
+}
+
 pub struct Frames {
     pages: Vec<RendersPage>,
+    /// The coordinator's admission keys.
+    gate: Gate,
+    shots: Arc<Grants<Shot>>,
+    viewers: Viewers,
+    sockets: std::sync::atomic::AtomicU64,
     /// The hello without its `at`, which each connection's carries (when it was sent).
     hello: serde_json::Value,
     store: PathBuf,
@@ -191,11 +253,15 @@ async fn any_origin(mut r: Response) -> Response {
 impl Frames {
     pub fn new(pages: Vec<RendersPage>, store: PathBuf, limits: Limits) -> Arc<Frames> {
         let hello = json!({
-            "type": "hello", "v": VERSION, "pages": pages, "sides": SIDES, "shot": SHOT_TEMPLATE,
+            "type": "hello", "v": VERSION, "pages": pages, "sides": SIDES, "shot": SHOT_PATH,
         });
         let tiles = SIDES.len() * pages.len();
         Arc::new(Frames {
             pages,
+            gate: Gate::default(),
+            shots: Grants::new("image", GRANTS_PER_TILE * tiles),
+            viewers: Mutex::default(),
+            sockets: Default::default(),
             hello,
             store,
             limits,
@@ -230,6 +296,13 @@ impl Frames {
         let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
         match feed {
             Feed::Roster { .. } => return,
+            Feed::Admit { keys } => {
+                // Before the first scene the module has none to give.
+                if !self.gate.set(&keys.0) && !keys.0.is_empty() {
+                    tracing::warn!(target: "renders", "no usable key in {keys:?}; those held are unchanged");
+                }
+                return;
+            }
             Feed::Render { n, render } => {
                 let Some(tile) = self.tile(&render.side, &render.page) else {
                     tracing::warn!(target: "renders", side = %render.side, page = %render.page, "a render of no tile");
@@ -247,33 +320,46 @@ impl Frames {
         self.changed.send_modify(|v| *v += 1);
     }
 
-    /// The file `GET <path>` answers with: `400` for a path with `..` or an empty part or a
-    /// `sha256` that is not 64 hex digits, `404` for any other path that names no image of a
-    /// tile.
-    pub fn shot_file(&self, path: &str) -> Result<PathBuf, StatusCode> {
-        let rest = path.strip_prefix("/shot/").ok_or(StatusCode::NOT_FOUND)?;
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.iter().any(|p| p.is_empty() || *p == "..") {
-            return Err(StatusCode::BAD_REQUEST);
+    /// The viewer's place for its socket: an older one of the same viewer is told to end.
+    fn place(&self, viewer: Admitted) -> ViewerPlace<'_> {
+        let socket = self
+            .sockets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let replaced = CancellationToken::new();
+        let older = self
+            .viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(viewer.clone(), (socket, replaced.clone()));
+        if let Some((_, older)) = older {
+            older.cancel();
         }
-        let [side, page, file] = parts[..] else {
-            return Err(StatusCode::NOT_FOUND);
-        };
-        let sha = file.strip_suffix(".jpg").ok_or(StatusCode::NOT_FOUND)?;
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StatusCode::BAD_REQUEST);
+        ViewerPlace {
+            viewers: &self.viewers,
+            viewer,
+            socket,
+            replaced,
         }
-        self.tile(side, page).ok_or(StatusCode::NOT_FOUND)?;
-        Ok(super::shots::image_path(&self.store, side, page, sha))
     }
 
-    /// What every listener serves: `/frames` (the WebSocket) and `/shot/...`; anything else is
-    /// `404`. No `Origin` is refused, as at the fleet's other host sockets (the renderers and
-    /// the aggregator): the socket and the images are what every viewer of the wall gets.
+    /// The image's file in the store.
+    fn shot_file(&self, shot: &Shot) -> Option<PathBuf> {
+        let (side, page) = (shot.tile / self.pages.len(), shot.tile % self.pages.len());
+        Some(super::shots::image_path(
+            &self.store,
+            SIDES.get(side)?,
+            &self.pages.get(page)?.id,
+            &shot.sha256,
+        ))
+    }
+
+    /// What every listener serves: `/frames` (the WebSocket) and `/shot`; anything else is `404`.
+    /// No `Origin` is refused, as at the fleet's other host sockets (the renderers and the
+    /// aggregator): an admission is what opens them.
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/frames", get(frames_route))
-            .route("/shot/{*rest}", get(shot_route))
+            .route("/shot", get(shot_route).options(preflight))
             .fallback(|| async { status(StatusCode::NOT_FOUND) })
             .layer(axum::middleware::map_response(any_origin))
             .with_state(self.clone())
@@ -322,6 +408,9 @@ async fn frames_route(
     Extension(connection): Extension<Arc<Places>>,
     State(frames): State<Arc<Frames>>,
 ) -> Response {
+    if !frames.gate.ready() {
+        return refused(NO_KEYS);
+    }
     let places = match frames.admit(peer) {
         Ok(p) => p,
         Err(why) => {
@@ -338,18 +427,45 @@ async fn frames_route(
             // Held for the socket's life, the connection's places with them; an upgrade that
             // never happens drops them.
             let _held = (places, connection);
-            viewer(Axum(socket), frames, Some(reads)).await;
+            admitted(Axum(socket), &frames, reads).await;
         })
 }
 
-async fn shot_route(uri: Uri, State(frames): State<Arc<Frames>>) -> Response {
-    let path = match frames.shot_file(uri.path()) {
-        Ok(p) => p,
-        Err(code) => return status(code),
+/// Serve the socket whose first message carries a valid admission, until it ends or a newer one of
+/// the same viewer takes its place; close any other with 1008.
+async fn admitted(mut socket: Axum, frames: &Arc<Frames>, reads: Reads) {
+    let first = tokio::time::timeout(ADMIT_WAIT, socket.recv_text()).await;
+    let named = match first {
+        Ok(Some(Some(text))) => frames.gate.admit(&text),
+        _ => None,
+    };
+    let Some(named) = named else {
+        socket.close("a direct token is required").await;
+        return;
+    };
+    let place = frames.place(named);
+    let replaced = tokio::select! {
+        _ = viewer(&mut socket, frames.clone(), Some(reads)) => false,
+        _ = place.replaced.cancelled() => true,
+    };
+    if replaced {
+        socket
+            .close("a newer stream holds this viewer's token")
+            .await;
+    }
+}
+
+async fn shot_route(headers: HeaderMap, State(frames): State<Arc<Frames>>) -> Response {
+    let shot = match frames.shots.redeem(&headers) {
+        Ok(shot) => shot,
+        Err(refused) => return refused,
+    };
+    let Some(path) = frames.shot_file(&shot) else {
+        return status(StatusCode::NOT_FOUND);
     };
     let file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
-        // Never stored, or its tile has moved on four images since.
+        // Its tile has moved on four images since.
         Err(_) => return status(StatusCode::NOT_FOUND),
     };
     let length = file.metadata().await.map(|m| m.len()).ok();
@@ -372,7 +488,7 @@ async fn shot_route(uri: Uri, State(frames): State<Arc<Frames>>) -> Response {
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/jpeg"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         axum::body::Body::from_stream(chunks),
     )
@@ -396,6 +512,17 @@ pub trait ViewerSocket: Send {
 /// The socket axum upgraded.
 pub struct Axum(pub WebSocket);
 
+impl Axum {
+    /// Close it with 1008, or drop it unclosed when its viewer does not read.
+    async fn close(&mut self, reason: &'static str) {
+        let close = Message::Close(Some(CloseFrame {
+            code: 1008,
+            reason: reason.into(),
+        }));
+        let _ = tokio::time::timeout(REPLACED_CLOSE_WAIT, self.0.send(close)).await;
+    }
+}
+
 impl ViewerSocket for Axum {
     async fn send_text(&mut self, text: &str) -> bool {
         self.0.send(Message::Text(text.into())).await.is_ok()
@@ -410,12 +537,15 @@ impl ViewerSocket for Axum {
     }
 }
 
-/// A viewer's `render` message: the render, and how many of its tile's renders completed
-/// since the last one this connection was sent.
-pub fn render_message(render: &Render, skipped: u64) -> String {
+/// A viewer's `render` message: the render, how many of its tile's renders completed since the
+/// last one this connection was sent, and the grant of its image, if it has one.
+pub fn render_message(render: &Render, skipped: u64, grant: Option<String>) -> String {
     let mut v = serde_json::to_value(render).unwrap_or_default();
     v["type"] = json!("render");
     v["skipped"] = json!(skipped);
+    if let Some(grant) = grant {
+        v["grant"] = json!(grant);
+    }
     v.to_string()
 }
 
@@ -430,9 +560,11 @@ async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
 /// One connection: the hello, then each tile's latest render (the first with `skipped` 0) and
 /// the stats as they change. With the connection's `reads`, an inbound message that has begun
 /// and is not whole within [`wire::MESSAGE_DEADLINE`] ends it.
-pub async fn viewer<S: ViewerSocket>(mut socket: S, frames: Arc<Frames>, reads: Option<Reads>) {
+pub async fn viewer<S: ViewerSocket>(socket: &mut S, frames: Arc<Frames>, reads: Option<Reads>) {
+    // The images it is sent grants for are its own to fetch until it ends.
+    let shots: Session<Shot> = frames.shots.open();
     let mut changed = frames.changed.subscribe();
-    if !send(&mut socket, &frames.hello_now()).await {
+    if !send(socket, &frames.hello_now()).await {
         return;
     }
     // The tile's count of the last render sent; a tile's latest at connect is sent with
@@ -503,14 +635,19 @@ pub async fn viewer<S: ViewerSocket>(mut socket: S, frames: Arc<Frames>, reads: 
                 .cloned()
         };
         if let Some((version, text)) = stats {
-            if !send(&mut socket, &text).await {
+            if !send(socket, &text).await {
                 return;
             }
             stats_sent = version;
         }
         for (i, n, render) in due {
             let skipped = n - sent[i] - 1;
-            if !send(&mut socket, &render_message(&render, skipped)).await {
+            let grant = render
+                .sha256
+                .clone()
+                .filter(|_| render.ok)
+                .map(|sha256| shots.grant(Shot { tile: i, sha256 }));
+            if !send(socket, &render_message(&render, skipped, grant)).await {
                 return;
             }
             sent[i] = n;
@@ -592,8 +729,9 @@ pub async fn cmd(args: FleetRendersFramesArgs) -> Result<()> {
     .await
 }
 
-/// Read the roster from `input`, listen on `args`' addresses (`ready` is told where), then
-/// apply the feed until it ends (the module is gone: `Ok`) or a listener stops.
+/// Read the roster from `input`, listen on `args`' addresses, then apply the feed until it ends
+/// (the module is gone: `Ok`) or a listener stops. `ready` is told where it listens once there are
+/// admission keys: until then it serves nobody.
 pub async fn run<R: AsyncBufRead + Unpin>(
     args: &FleetRendersFramesArgs,
     input: R,
@@ -606,9 +744,9 @@ pub async fn run<R: AsyncBufRead + Unpin>(
         .await?
         .context("the feed ended before its roster")?;
     let Feed::Roster { pages } =
-        serde_json::from_str(&first).with_context(|| format!("the feed's first line {first:?}"))?
+        serde_json::from_str(&first).map_err(|e| unread("the feed's first line", &e))?
     else {
-        bail!("the feed's first line is not the roster: {first}");
+        bail!("the feed's first line is not the roster");
     };
     let frames = Frames::new(pages, args.store.clone(), LIMITS);
     let tls_listeners = !args.tls_listen.is_empty() || !args.proxied_listen.is_empty();
@@ -657,24 +795,46 @@ pub async fn run<R: AsyncBufRead + Unpin>(
         let frames = frames.clone();
         serving.spawn(async move { frames.serve(l, tls, proxied).await });
     }
-    ready(&addrs);
-    apply_feed(lines, &frames, &mut serving).await
+    let mut ready = Some(ready);
+    apply_feed(lines, &frames, &mut serving, || {
+        if let Some(ready) = ready.take() {
+            ready(&addrs);
+        }
+    })
+    .await
+}
+
+/// Why a line of the feed could not be read, and nothing of the line: serde's own words can quote
+/// it, and it may hold the admission keys.
+fn unread(what: &str, e: &serde_json::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what} does not parse ({:?} error at column {})",
+        e.classify(),
+        e.column()
+    )
 }
 
 /// Apply the feed's lines to `frames` until the feed ends (the module is gone: `Ok`) or one of
 /// `serving`'s listeners stops, by returning or by a panic (an error: the frame process then
-/// exits and the module starts it again).
+/// exits and the module starts it again). `ready` runs after each line while there are admission
+/// keys.
 async fn apply_feed<R: AsyncBufRead + Unpin>(
     mut lines: tokio::io::Lines<R>,
     frames: &Frames,
     serving: &mut tokio::task::JoinSet<()>,
+    mut ready: impl FnMut(),
 ) -> Result<()> {
     loop {
         tokio::select! {
             line = lines.next_line() => match line? {
                 Some(line) => match serde_json::from_str::<Feed>(&line) {
-                    Ok(feed) => frames.apply(feed),
-                    Err(e) => tracing::warn!(target: "renders", "a feed line that does not parse ({e}): {line:.200}"),
+                    Ok(feed) => {
+                        frames.apply(feed);
+                        if frames.gate.ready() {
+                            ready();
+                        }
+                    }
+                    Err(e) => tracing::warn!(target: "renders", "{}", unread("a feed line", &e)),
                 },
                 // The module is gone.
                 None => return Ok(()),
@@ -729,7 +889,9 @@ pub(crate) mod tests {
             None,
         )
         .await;
-        (tokio::spawn(viewer(Tung(ws), frames.clone(), None)), client)
+        let frames = frames.clone();
+        let task = tokio::spawn(async move { viewer(&mut Tung(ws), frames, None).await });
+        (task, client)
     }
 
     pub fn pages(n: usize) -> Vec<RendersPage> {
@@ -759,8 +921,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// The coordinator's key in these tests.
+    pub const KEY: AdmitKey = AdmitKey([7; 32]);
+
+    /// The first message of a viewer of its own.
+    pub fn admission() -> String {
+        static VIEWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = VIEWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::fleet::aggregate::admit_first_message(&token(&KEY, &format!("viewer-{n}"), 600))
+    }
+
     /// A frame socket on a plain listener on loopback.
     pub async fn serve(frames: &Arc<Frames>) -> SocketAddr {
+        frames.gate.set(&[KEY.hex()]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let frames = frames.clone();
@@ -770,6 +943,7 @@ pub(crate) mod tests {
 
     /// The same on a listener the IPv4 front relays to (no TLS, for the tests).
     pub async fn serve_proxied(frames: &Arc<Frames>) -> SocketAddr {
+        frames.gate.set(&[KEY.hex()]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let frames = frames.clone();
@@ -777,9 +951,22 @@ pub(crate) mod tests {
         addr
     }
 
+    /// An admitted viewer's WebSocket, as [`open`] connects it.
+    pub async fn connect(
+        addr: SocketAddr,
+        from: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<Ws, (u16, String)> {
+        let mut ws = open(addr, from, origin).await?;
+        ws.send(tungstenite::Message::Text(admission().into()))
+            .await
+            .unwrap();
+        Ok(ws)
+    }
+
     /// A WebSocket to `/frames` from `from` (127.0.0.1 if none), with an `Origin` when given;
     /// a refusal is its status and body.
-    pub async fn connect(
+    async fn open(
         addr: SocketAddr,
         from: Option<&str>,
         origin: Option<&str>,
@@ -816,12 +1003,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// One HTTP GET on a fresh connection, the path sent as it is: status, head and body.
-    pub async fn get(addr: SocketAddr, path: &str, origin: Option<&str>) -> (u16, String, Vec<u8>) {
+    /// An image in the store, and a grant of it that lasts as long as the first value is held.
+    pub fn granted(frames: &Frames, body: &[u8]) -> (impl Sized, String) {
+        let shot = Shot {
+            tile: 0,
+            sha256: "ab".repeat(32),
+        };
+        let path = frames.shot_file(&shot).unwrap();
+        crate::paths::ensure_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        let session = frames.shots.open();
+        let grant = session.grant(shot);
+        (session, grant)
+    }
+
+    /// One HTTP request on a fresh connection, the path sent as it is: status, head and body.
+    async fn request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+    ) -> (u16, String, Vec<u8>) {
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
         s.write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: x\r\n{origin}Connection: close\r\n\r\n")
+            format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{headers}Connection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await
@@ -858,7 +1063,7 @@ pub(crate) mod tests {
         let mut serving = tokio::task::JoinSet::new();
         serving.spawn(std::future::pending::<()>());
         let feed = format!("{line}\n");
-        apply_feed(feed.as_bytes().lines(), &frames, &mut serving)
+        apply_feed(feed.as_bytes().lines(), &frames, &mut serving, || {})
             .await
             .unwrap();
         let tile = frames.board.lock().unwrap().tiles[0].clone();
@@ -879,6 +1084,7 @@ pub(crate) mod tests {
                     tokio::io::BufReader::new(feed).lines(),
                     &frames,
                     &mut serving,
+                    || {},
                 ),
             )
             .await
@@ -918,7 +1124,7 @@ pub(crate) mod tests {
         assert!((before..=crate::fleet::now_ms()).contains(&at), "{at}");
         assert_eq!(hello["pages"], serde_json::to_value(&p).unwrap());
         assert_eq!(hello["sides"], json!(["fcvm", "kitesurf"]));
-        assert_eq!(hello["shot"], "/shot/{side}/{page}/{sha256}.jpg");
+        assert_eq!(hello["shot"], "/shot");
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..6 {
             let r = next(&mut ws).await;
@@ -1112,71 +1318,58 @@ pub(crate) mod tests {
         }
     }
 
-    /// A page on another origin is served, as at the fleet's other host sockets.
+    /// A page on another origin is served, as at the fleet's other host sockets: its preflight of
+    /// a fetch that carries a grant, and the fetch, whose answer nothing keeps.
     #[tokio::test]
     async fn any_origin_is_served() {
-        let (frames, store, p) = frames(1, LIMITS);
+        let (frames, _store, _) = frames(1, LIMITS);
         let addr = serve(&frames).await;
         let mut ws = connect(addr, None, Some("https://elsewhere.example.test"))
             .await
             .unwrap();
         assert_eq!(next(&mut ws).await["type"], "hello");
-        let sha = "ab".repeat(32);
-        let path = super::super::shots::image_path(store.path(), "fcvm", &p[0].id, &sha);
-        crate::paths::ensure_dir(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"\xff\xd8\xff jpeg").unwrap();
-        let (code, head, _) = get(
-            addr,
-            &format!("/shot/fcvm/{}/{sha}.jpg", p[0].id),
-            Some("https://elsewhere.example.test"),
-        )
-        .await;
-        assert_eq!(code, 200);
-        assert!(head.contains("access-control-allow-origin: *"), "{head}");
+        let origin = "Origin: https://elsewhere.example.test\r\n";
+        let (code, head, _) = request(addr, "OPTIONS", "/shot", origin).await;
+        assert_eq!(code, 204);
+        for want in [
+            "access-control-allow-origin: *",
+            "access-control-allow-headers: authorization",
+            "access-control-max-age: 86400",
+        ] {
+            assert!(head.contains(want), "{head}");
+        }
+        let (_session, grant) = granted(&frames, b"\xff\xd8\xff jpeg");
+        let headers = format!("{origin}Authorization: Bearer {grant}\r\n");
+        let (code, head, body) = request(addr, "GET", "/shot", &headers).await;
+        assert_eq!((code, &*body), (200, &b"\xff\xd8\xff jpeg"[..]));
+        for want in [
+            "access-control-allow-origin: *",
+            "content-type: image/jpeg",
+            "cache-control: no-store",
+        ] {
+            assert!(head.contains(want), "{head}");
+        }
     }
 
-    /// `/shot/<side>/<page>/<sha256>.jpg` is the image, immutable; a path with `..` or an empty
-    /// part, or a sha that is not 64 hex digits, is 400; any other path, and an image the
-    /// store does not hold, is 404.
+    /// Nothing but `/frames` and `/shot` is served, a grant or not: no path names an image.
     #[tokio::test]
-    async fn shot_paths_are_checked_before_the_store_is_read() {
-        let (frames, store, p) = frames(1, LIMITS);
+    async fn no_path_names_an_image() {
+        let (frames, _store, p) = frames(1, LIMITS);
         let addr = serve(&frames).await;
+        let (_session, grant) = granted(&frames, b"an image");
+        let headers = format!("Authorization: Bearer {grant}\r\n");
         let id = &p[0].id;
-        let sha = "0123456789abcdef".repeat(4);
-        let path = super::super::shots::image_path(store.path(), "kitesurf", id, &sha);
-        crate::paths::ensure_dir(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"\xff\xd8\xff jpeg").unwrap();
-        // a file beside the store that a traversal would reach
-        std::fs::write(store.path().join(format!("{sha}.jpg")), b"secret").unwrap();
-        let (code, head, body) = get(addr, &format!("/shot/kitesurf/{id}/{sha}.jpg"), None).await;
-        assert_eq!(code, 200);
-        assert!(head.contains("content-type: image/jpeg"), "{head}");
-        assert!(
-            head.contains("cache-control: public, max-age=31536000, immutable"),
-            "{head}"
-        );
-        assert_eq!(body, b"\xff\xd8\xff jpeg");
-        for (path, want) in [
-            (format!("/shot/kitesurf/../../{sha}.jpg"), 400),
-            (format!("/shot/kitesurf/{id}/../{sha}.jpg"), 400),
-            (format!("/shot/../{sha}.jpg"), 400),
-            (format!("/shot/kitesurf//{sha}.jpg"), 400),
-            (format!("/shot/kitesurf/{id}/{}.jpg", &sha[1..]), 400),
-            (format!("/shot/kitesurf/{id}/{}g.jpg", &sha[1..]), 400),
-            (format!("/shot/kitesurf/no.such.page/{sha}.jpg"), 404),
-            (format!("/shot/chrome/{id}/{sha}.jpg"), 404),
-            (format!("/shot/fcvm/{id}/{sha}.jpg"), 404),
-            (format!("/shot/kitesurf/{id}/{sha}.png"), 404),
-            (format!("/shot/kitesurf/{id}/x/{sha}.jpg"), 404),
-            ("/shot".to_string(), 404),
-            ("/".to_string(), 404),
-            ("/stats".to_string(), 404),
+        let sha = "ab".repeat(32);
+        for path in [
+            format!("/shot/fcvm/{id}/{sha}.jpg"),
+            format!("/shot/../fcvm/{id}/{sha}.jpg"),
+            "/shot/".to_string(),
+            "/".to_string(),
+            "/stats".to_string(),
         ] {
-            let (code, _, body) = get(addr, &path, None).await;
-            assert_eq!(code, want, "{path}");
-            assert_ne!(body, b"secret", "{path}");
+            assert_eq!(request(addr, "GET", &path, &headers).await.0, 404, "{path}");
         }
+        assert_eq!(request(addr, "GET", "/shot", &headers).await.0, 200);
     }
 
     /// A send that makes no progress ends the viewer's connection at the send deadline, and the
@@ -1227,9 +1420,10 @@ pub(crate) mod tests {
             .await
         });
         let feed = |f: Feed| format!("{}\n", serde_json::to_string(&f).unwrap());
-        to.write_all(feed(Feed::Roster { pages: p.clone() }).as_bytes())
-            .await
-            .unwrap();
+        let keys = FrameKeys(vec![KEY.hex()]);
+        for line in [Feed::Roster { pages: p.clone() }, Feed::Admit { keys }] {
+            to.write_all(feed(line).as_bytes()).await.unwrap();
+        }
         let addr = addrs.await.unwrap()[0];
         to.write_all(
             feed(Feed::Render {
@@ -1298,9 +1492,12 @@ pub(crate) mod tests {
             .await
         });
         let roster = Feed::Roster { pages: pages(1) };
-        to.write_all(format!("{}\n", serde_json::to_string(&roster).unwrap()).as_bytes())
-            .await
-            .unwrap();
+        let keys = FrameKeys(vec![KEY.hex()]);
+        for line in [roster, Feed::Admit { keys }] {
+            to.write_all(format!("{}\n", serde_json::to_string(&line).unwrap()).as_bytes())
+                .await
+                .unwrap();
+        }
         let addr = addrs.await.unwrap()[0];
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
@@ -1316,6 +1513,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async("wss://frames.example.test/frames", tls)
+            .await
+            .unwrap();
+        ws.send(tungstenite::Message::Text(admission().into()))
             .await
             .unwrap();
         let hello = loop {
@@ -1367,7 +1567,10 @@ pub(crate) mod tests {
             None,
         )
         .await;
-        let task = tokio::spawn(viewer(Tung(ws), frames.clone(), Some(reads.clone())));
+        let task = {
+            let (frames, reads) = (frames.clone(), reads.clone());
+            tokio::spawn(async move { viewer(&mut Tung(ws), frames, Some(reads)).await })
+        };
         let (mut rd, mut wr) = tokio::io::split(client);
         let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
         // the hello, then the first part of the want, read by the viewer
@@ -1391,5 +1594,333 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!task.is_finished(), "a whole message was judged incomplete");
         drop(wr);
+    }
+
+    /// The frame process's loop as the module runs it: lines on its input, a plain listener and
+    /// one behind the IPv4 front, on ports of its own.
+    struct Process {
+        to: tokio::io::DuplexStream,
+        addr: SocketAddr,
+        serving: tokio::sync::oneshot::Receiver<()>,
+        page: RendersPage,
+        store: tempfile::TempDir,
+        _held: Box<dyn std::any::Any + Send>,
+    }
+
+    impl Process {
+        async fn start() -> Process {
+            let store = tempfile::tempdir().unwrap();
+            let (held, addr) = crate::test_ports::reserved_port();
+            let args = FleetRendersFramesArgs {
+                store: store.path().to_path_buf(),
+                listen: vec![addr.to_string()],
+                tls_listen: vec![],
+                proxied_listen: vec![],
+                tls_file: None,
+            };
+            let (to, from) = tokio::io::duplex(1 << 16);
+            let (ready, serving) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                run(&args, tokio::io::BufReader::new(from), move |_| {
+                    let _ = ready.send(());
+                })
+                .await
+                .unwrap()
+            });
+            let page = pages(1).remove(0);
+            let mut p = Process {
+                to,
+                addr: addr.into(),
+                serving,
+                page,
+                store,
+                _held: Box::new(held),
+            };
+            let roster = json!({"type": "roster", "pages": [p.page]});
+            p.line(roster).await;
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while tokio::net::TcpStream::connect(p.addr).await.is_err() {
+                assert!(std::time::Instant::now() < until, "never listened");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            p
+        }
+
+        async fn line(&mut self, line: serde_json::Value) {
+            self.to
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        async fn keys(&mut self, keys: &[&AdmitKey]) {
+            let keys: Vec<String> = keys.iter().map(|k| k.hex()).collect();
+            self.line(json!({"type": "admit", "keys": keys})).await;
+        }
+
+        /// The tile's `n`th render, its image `body` in the store.
+        async fn render(&mut self, n: u64, body: &[u8]) {
+            let r = render(0, &self.page, n, true);
+            let path = super::super::shots::image_path(
+                self.store.path(),
+                "fcvm",
+                &self.page.id,
+                r.sha256.as_deref().unwrap(),
+            );
+            crate::paths::ensure_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            self.line(json!({"type": "render", "n": n, "render": r}))
+                .await;
+        }
+
+        /// A socket whose first message is `first`: it, or the status or close code of the
+        /// refusal. The hello is left to read.
+        async fn socket(&self, first: serde_json::Value) -> Result<Ws, u16> {
+            let mut ws = open(self.addr, None, None)
+                .await
+                .map_err(|(code, _)| code)?;
+            ws.send(tungstenite::Message::Text(first.to_string().into()))
+                .await
+                .unwrap();
+            Ok(ws)
+        }
+
+        async fn admitted(&self, key: &AdmitKey, viewer: &str) -> Ws {
+            let mut ws = self
+                .socket(json!({"admit": token(key, viewer, 600)}))
+                .await
+                .unwrap();
+            assert_eq!(next(&mut ws).await["type"], "hello");
+            ws
+        }
+
+        /// `GET /shot` with `bearer`: the status and the body.
+        async fn shot(&self, bearer: Option<&str>) -> (u16, Vec<u8>) {
+            let mut s = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+            let auth = bearer.map_or(String::new(), |b| format!("Authorization: Bearer {b}\r\n"));
+            s.write_all(
+                format!("GET /shot HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut bytes = Vec::new();
+            s.read_to_end(&mut bytes).await.unwrap();
+            let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&bytes[..split]).to_lowercase();
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            (head[9..12].parse().unwrap(), bytes[split + 4..].to_vec())
+        }
+    }
+
+    use crate::fleet::coord::admission::AdmitKey;
+
+    fn token(key: &AdmitKey, viewer: &str, secs: i64) -> String {
+        key.direct_token(viewer, (crate::fleet::now_ms() as i64 / 1000 + secs) as u64)
+    }
+
+    /// How the host closed the socket: the code, after no message at all.
+    async fn closed(ws: &mut Ws) -> u16 {
+        match tokio::time::timeout(Duration::from_secs(60), ws.next())
+            .await
+            .expect("the host closes it")
+        {
+            Some(Ok(tungstenite::Message::Close(Some(c)))) => c.code.into(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    /// The next render's message: its grant.
+    async fn grant_of(ws: &mut Ws, seq: u64) -> String {
+        loop {
+            let m = next(ws).await;
+            if m["type"] == "render" && m["seq"] == seq {
+                return m["grant"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("a render with no grant: {m}"))
+                    .to_string();
+            }
+        }
+    }
+
+    /// Before the coordinator's keys arrive, and with an empty list of them, neither path gives
+    /// anything and the process does not say it serves.
+    #[tokio::test]
+    async fn nothing_is_served_before_there_are_keys() {
+        let mut p = Process::start().await;
+        p.render(1, b"an image").await;
+        let key = AdmitKey([7; 32]);
+        let admit = json!({"admit": token(&key, "v-1", 600)});
+        for _ in 0..2 {
+            assert_eq!(p.socket(admit.clone()).await.err(), Some(503));
+            assert_eq!(p.shot(None).await, (401, vec![]));
+            assert!(p.serving.try_recv().is_err(), "said it serves");
+            p.keys(&[]).await;
+        }
+        p.keys(&[&key]).await;
+        (&mut p.serving).await.expect("it says it serves");
+        p.admitted(&key, "v-1").await;
+    }
+
+    /// A socket is served only once its first message carries an admission made with the
+    /// coordinator's key that has not expired: anything else is closed with 1008, nothing sent.
+    #[tokio::test]
+    async fn a_socket_without_a_valid_admission_is_sent_nothing() {
+        let mut p = Process::start().await;
+        let key = AdmitKey([7; 32]);
+        p.keys(&[&key]).await;
+        (&mut p.serving).await.unwrap();
+        p.render(1, b"an image").await;
+        let mut ws = p.admitted(&key, "v-1").await;
+        let grant = grant_of(&mut ws, 1).await;
+        for first in [
+            json!({"type": "want", "per_tile_ms": 500}),
+            json!({"admit": null}),
+            json!({"admit": token(&AdmitKey([8; 32]), "v-2", 600)}),
+            json!({"admit": token(&key, "v-2", -5)}),
+            json!({"admit": grant}),
+        ] {
+            let mut ws = p.socket(first.clone()).await.unwrap();
+            assert_eq!(closed(&mut ws).await, 1008, "{first}");
+        }
+        // One that says nothing is closed too, once its time is up.
+        let mut silent = open(p.addr, None, None).await.unwrap();
+        assert_eq!(closed(&mut silent).await, 1008);
+    }
+
+    /// An image is given once for the grant a render's message carries, while that socket is
+    /// open: nothing, an admission, a forged grant, a used one, and one of another or a closed
+    /// socket are refused alike.
+    #[tokio::test]
+    async fn an_image_needs_an_unused_grant_of_an_open_socket() {
+        let mut p = Process::start().await;
+        let key = AdmitKey([7; 32]);
+        p.keys(&[&key]).await;
+        let (mut a, mut b) = (p.admitted(&key, "v-1").await, p.admitted(&key, "v-2").await);
+        p.render(1, b"the first image").await;
+        let (of_a, of_b) = (grant_of(&mut a, 1).await, grant_of(&mut b, 1).await);
+        let spliced = format!(
+            "{}.{}",
+            of_a.rsplit_once('.').unwrap().0,
+            of_b.rsplit_once('.').unwrap().1
+        );
+        let refused = (401, vec![]);
+        for bearer in [
+            None,
+            Some(token(&key, "v-1", 600)),
+            Some(token(&AdmitKey([8; 32]), "image.1.1", 60)),
+            Some(spliced),
+        ] {
+            assert_eq!(p.shot(bearer.as_deref()).await, refused, "{bearer:?}");
+        }
+        assert_eq!(
+            p.shot(Some(&of_a)).await,
+            (200, b"the first image".to_vec())
+        );
+        assert_eq!(p.shot(Some(&of_a)).await, refused, "used");
+        // The unused one of a socket that ends goes with it.
+        b.close(None).await.unwrap();
+        while let Some(Ok(_)) = b.next().await {}
+        assert_eq!(p.shot(Some(&of_b)).await, refused, "its socket is closed");
+        // A grant whose image the store no longer holds.
+        p.render(2, b"the second image").await;
+        let gone = grant_of(&mut a, 2).await;
+        std::fs::remove_dir_all(p.store.path().join("fcvm")).unwrap();
+        assert_eq!(p.shot(Some(&gone)).await.0, 404);
+    }
+
+    /// New keys replace the old: a socket already open goes on, as at the fleet's other hosts,
+    /// and a new one needs a new key's admission.
+    #[tokio::test]
+    async fn a_new_key_leaves_open_sockets_and_refuses_the_old_keys_admissions() {
+        let mut p = Process::start().await;
+        let (old, new) = (AdmitKey([1; 32]), AdmitKey([2; 32]));
+        p.keys(&[&old]).await;
+        let mut ws = p.admitted(&old, "v-1").await;
+        p.keys(&[&new]).await;
+        p.render(1, b"an image").await;
+        let grant = grant_of(&mut ws, 1).await;
+        let mut late = p
+            .socket(json!({"admit": token(&old, "v-2", 600)}))
+            .await
+            .unwrap();
+        assert_eq!(closed(&mut late).await, 1008);
+        p.admitted(&new, "v-2").await;
+        assert_eq!(p.shot(Some(&grant)).await.0, 200);
+    }
+
+    /// One socket a viewer, as at the renderers: a newer one closes the older, whose grants end.
+    #[tokio::test]
+    async fn a_viewers_newer_socket_closes_the_older_one() {
+        let mut p = Process::start().await;
+        let key = AdmitKey([7; 32]);
+        p.keys(&[&key]).await;
+        p.render(1, b"an image").await;
+        let mut old = p.admitted(&key, "v-1").await;
+        let mut other = p.admitted(&key, "v-2").await;
+        let grant = grant_of(&mut old, 1).await;
+        let mut new = p.admitted(&key, "v-1").await;
+        let code = loop {
+            match old.next().await {
+                Some(Ok(tungstenite::Message::Close(c))) => break c.map(|c| u16::from(c.code)),
+                Some(Ok(_)) => {}
+                other => panic!("the older socket ended with no close: {other:?}"),
+            }
+        };
+        assert_eq!(code, Some(1008));
+        while let Some(Ok(_)) = old.next().await {}
+        assert_eq!(p.shot(Some(&grant)).await.0, 401);
+        p.render(2, b"another image").await;
+        for ws in [&mut new, &mut other] {
+            let grant = grant_of(ws, 2).await;
+            assert_eq!(p.shot(Some(&grant)).await.0, 200);
+        }
+    }
+
+    /// A coordinator that starts again counts its viewers from the first: its `v-1` is not the
+    /// one a coordinator before it admitted, whose socket stays.
+    #[tokio::test]
+    async fn the_same_name_under_another_key_is_another_viewer() {
+        let mut p = Process::start().await;
+        let (old, new) = (AdmitKey([1; 32]), AdmitKey([2; 32]));
+        p.keys(&[&old]).await;
+        let mut before = p.admitted(&old, "v-1").await;
+        p.keys(&[&new]).await;
+        let mut after = p.admitted(&new, "v-1").await;
+        p.render(1, b"an image").await;
+        for ws in [&mut before, &mut after] {
+            let grant = grant_of(ws, 1).await;
+            assert_eq!(p.shot(Some(&grant)).await.0, 200);
+        }
+    }
+
+    /// A line the process cannot read, or a first line that is not the roster, is never quoted:
+    /// it may hold the keys.
+    #[tokio::test]
+    async fn no_error_quotes_the_feed() {
+        let key = AdmitKey([0x5a; 32]).hex();
+        for line in [
+            json!({"type": "admit", "keys": [key]}).to_string(),
+            format!("{{\"type\":\"admit\",\"keys\":\"{key}\"}}"),
+            format!("{{\"type\":\"{key}\"}}"),
+        ] {
+            let args = FleetRendersFramesArgs {
+                store: "/nonexistent".into(),
+                listen: vec![],
+                tls_listen: vec![],
+                proxied_listen: vec![],
+                tls_file: None,
+            };
+            let input = std::io::Cursor::new(format!("{line}\n").into_bytes());
+            let e = run(&args, tokio::io::BufReader::new(input), |_| {})
+                .await
+                .unwrap_err();
+            assert!(!format!("{e:#} {e:?}").contains(&key), "{e:#}");
+        }
+        let source = include_str!("frames.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        for quoted in ["{line", "{first", "%line", "%first", "?line", "?first"] {
+            assert!(!code.contains(quoted), "{quoted}");
+        }
     }
 }

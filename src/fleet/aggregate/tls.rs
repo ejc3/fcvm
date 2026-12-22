@@ -7,8 +7,7 @@
 //! kept.
 //!
 //! A public listener serves only `/frames` and `/healthz` ([`super::public_router`]):
-//! `/layout` and `/stats` stay on `--listen`, which the agent and the coordinator keep on
-//! an address of their own.
+//! `/layout` and `/stats` stay on `--listen`, which is on loopback.
 
 use anyhow::{bail, Context, Result};
 use rustls::pki_types::pem::PemObject;

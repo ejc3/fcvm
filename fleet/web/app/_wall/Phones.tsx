@@ -54,6 +54,32 @@ declare global {
 
 const at = (b: Box): CSSProperties => ({ left: b.x, top: b.y, width: b.w, height: b.h });
 
+/** The line under a phone. Its parts are elements of their own, so a narrow label box can lay them out again (phones.css). */
+function PhoneLine({ label }: { label: string }) {
+  const [name, status] = label.split(" · ");
+  const verb = "restored in ";
+  return (
+    <span className="phone-line">
+      {name}
+      {status === undefined ? null : (
+        <>
+          <i> · </i>
+          <em>
+            {status.startsWith(verb) ? (
+              <>
+                <b>{verb}</b>
+                {status.slice(verb.length)}
+              </>
+            ) : (
+              status
+            )}
+          </em>
+        </>
+      )}
+    </span>
+  );
+}
+
 function Bezel({ card }: { card: PhoneCard }) {
   if (!card.bezel || card.bezelOpacity <= 0.001) return null;
   const p = card.pad;
@@ -650,7 +676,7 @@ export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
         {view.cards.map((c) =>
           c.labelBox && c.bezelOpacity > 0.001 ? (
             <div key={c.id} className="phone-label" style={{ ...at(c.labelBox), opacity: c.bezelOpacity }} data-testid={`phone-label-${c.id}`}>
-              <span>{c.label}</span>
+              <PhoneLine label={c.label} />
               {view.taps?.tileId === c.id && view.taps.note ? (
                 <span key={askedHere} className={`tap-note${askedHere > 0 ? " asked" : ""}`} data-testid="phone-tap-note">
                   {view.taps.note}

@@ -4,8 +4,8 @@
 // certificate does: as `scene_token` in the JSON file TLS_CERT_FILE names (a VM on a host
 // agent), or as the whole of the file SCENE_TOKEN_FILE names (a tile instance, whose nginx
 // holds the certificate). Either variable makes this a fleet renderer: POST /scene and
-// /budget need `Authorization: Bearer <token>`, and GET /frames is refused until the first
-// scene has said whether streams need a direct token.
+// /budget need `Authorization: Bearer <token>`, and GET /frames needs a direct token made with a
+// key a scene brought, and is refused while none has.
 #pragma once
 #include <stdint.h>
 #include <sys/socket.h>
@@ -49,8 +49,8 @@ bool constant_time_equal(const std::string& a, const std::string& b);
 // against, 401 when the Authorization header does not carry it. Not a fleet renderer: 0.
 int scene_access(bool fleet, const std::string& token, const std::string& authorization);
 
-// GET /frames: 0 to go ahead, 503 when a fleet renderer has had no scene yet.
-int frames_access(bool fleet, bool has_scene);
+// GET /frames: 0 to go ahead, 503 when a fleet renderer has no admission key from a scene.
+int frames_access(bool fleet, bool has_keys);
 
 // How long a stream that needs a direct token waits for the client's first message.
 constexpr int ADMIT_WAIT_MS = 5000;
@@ -70,8 +70,8 @@ constexpr size_t MAX_FLEET_STREAMS = 512;
 constexpr int FLEET_MAX_STREAM_H = 1080;
 // The quality a stream may ask for (quality_from_name: 0 lo, 1 std, 2 hi). The page asks std or
 // lo; q=hi (up to 8 times std's bit rate) is for an aggregator, whose own tokens name a viewer
-// `aggregator-<id>`. With admission off no token names anyone, and any quality is served.
-int fleet_max_quality(bool admission, const std::string& viewer);
+// `aggregator-<id>`.
+int fleet_max_quality(const std::string& viewer);
 
 // The frame streams open on one server. A stream admitted for a viewer (the one its direct
 // token names) replaces any stream already open for the same viewer, so a reloaded page gets its
@@ -79,7 +79,7 @@ int fleet_max_quality(bool admission, const std::string& viewer);
 class StreamTable {
  public:
   explicit StreamTable(size_t cap) : cap_(cap) {}
-  // Takes a place for a stream of `viewer` (empty: admission is off and no viewer is named).
+  // Takes a place for a stream of `viewer`.
   // A stream already open for the same viewer is stopped: its `stop` is called once, under the
   // table's lock, so it runs while that stream's connection is still open (its close() waits for
   // the lock). The new stream takes the place whatever the count. Otherwise returns false when

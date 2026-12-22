@@ -76,7 +76,6 @@ struct ServerTest {
     // Any token shaped like one is admitted: these tests are about what follows admission.
     bool admits(const std::string& token) override { return !admit_token_viewer(token).empty(); }
     bool requires_admit() override { return admission; }
-    bool has_scene() override { return true; }
   };
 
   // One request on a socket pair, the server's handler run to its end on this thread.
@@ -598,15 +597,22 @@ struct ServerTest {
     replaced->end();
     CHECK(within(2000, [&] { return fleet.streams_.size() == 0; }), "every ended stream gave back its place (%zu open)",
           fleet.streams_.size());
-    // Without admission no token names a viewer: streams are counted, never replaced.
-    FakeSource open_src(true, false);
-    Server open_fleet(open_src);
-    open_fleet.set_scene_token(&tf.token);
-    open_fleet.streams_.set_cap(2);
-    auto a = stream(open_fleet, "h=270", ""), b = stream(open_fleet, "h=270", "");
-    CHECK(within(2000, [&] { return open_src.subscribed() == 2; }) && !a->done->load() && !b->done->load(), "two anonymous streams");
-    auto c = stream(open_fleet, "h=270", "");
-    CHECK(closed_with(received(*c, 1000), 1013) && !a->done->load() && !b->done->load(), "a third is refused at the cap");
+  }
+
+  // A fleet server whose scenes brought no admission key streams to nobody, before the upgrade;
+  // a server outside the fleet (a local run) streams without one.
+  static void a_fleet_server_without_keys_streams_to_nobody() {
+    TokenFile tf;
+    FakeSource src(true, false);
+    Server fleet(src);
+    fleet.set_scene_token(&tf.token);
+    auto r = exchange(fleet, upgrade("h=270"));
+    CHECK(r.find("HTTP/1.1 503 ") == 0 && src.subscribed() == 0, "a fleet stream with no keys is refused: %.40s", r.c_str());
+    FakeSource local_source(true, false);
+    Server local(local_source);
+    auto open = stream(local, "h=270", "");
+    CHECK(within(2000, [&] { return local_source.subscribed() == 1; }), "outside the fleet a stream needs no key");
+    open->end();
   }
 };
 
@@ -743,7 +749,7 @@ int main() {
     CHECK(scene_access(true, "tok-1", "Bearer ") == 401, "an empty bearer");
     CHECK(scene_access(true, "tok-1", "Bearer tok-1") == 0, "the token");
     CHECK(frames_access(true, false) == 503 && frames_access(true, true) == 0 && frames_access(false, false) == 0,
-          "a fleet renderer streams nothing before its first scene");
+          "a fleet renderer streams nothing without an admission key");
     std::string tok;
     CHECK(admit_message("{\"admit\":\"v1.1.v-1.x\"}", &tok) && tok == "v1.1.v-1.x", "a first message's token");
     CHECK(!admit_message("{\"h\":540}", &tok) && !admit_message("not json", &tok) && !admit_message("{\"admit\":5}", &tok),
@@ -775,6 +781,7 @@ int main() {
   ServerTest::still_and_raw_need_the_scene_token_on_a_fleet_server();
   ServerTest::fleet_streams_ask_no_more_than_the_page();
   ServerTest::a_fleet_server_streams_once_per_viewer_and_up_to_its_cap();
+  ServerTest::a_fleet_server_without_keys_streams_to_nobody();
   ServerTest::a_replaced_stream_that_stopped_reading_ends_at_once();
   // --- connections that reach no stream (access.h): the source a connection counts under, the table
   {
@@ -831,10 +838,9 @@ int main() {
     CHECK(admit_token_viewer("v1.1000.v-3.77RQ") == "v-3" && admit_token_viewer("v1.1000.aggregator-ab.x") == "aggregator-ab" &&
               admit_token_viewer("v1.1000.x") == "" && admit_token_viewer("v2.1000.v-3.x") == "" && admit_token_viewer("") == "",
           "the viewer a token names");
-    CHECK(fleet_max_quality(true, "v-3") == 1 && fleet_max_quality(true, "aggregator") == 1 &&
-              fleet_max_quality(true, "aggregator-") == 1 && fleet_max_quality(true, "aggregator-1f") == 2 &&
-              fleet_max_quality(false, "") == 2,
-          "q=hi for an aggregator's token, or with admission off");
+    CHECK(fleet_max_quality("v-3") == 1 && fleet_max_quality("aggregator") == 1 && fleet_max_quality("aggregator-") == 1 &&
+              fleet_max_quality("aggregator-1f") == 2,
+          "q=hi for an aggregator's token");
     StreamTable t(2);
     int stopped_a = 0, stopped_b = 0;
     uint64_t a = 0, b = 0, c = 0, d = 0;
@@ -880,9 +886,9 @@ int main() {
     CHECK(scene >= 0 && access > scene && body > access && post > access,
           "POST /scene and /budget check the scene token before they read or apply a body (%ld %ld %ld %ld)", scene, access, body, post);
     long frames = find_from(0, "path == \"/frames\" && method == \"GET\"");
-    long gate = find_from(frames, "frames_access(fleet(), p_.has_scene())");
+    long gate = find_from(frames, "frames_access(fleet(), p_.requires_admit())");
     long upgrade = find_from(frames, "return websocket(");
-    CHECK(frames >= 0 && gate > frames && upgrade > gate, "/frames waits for the first scene before it upgrades (%ld %ld %ld)", frames,
+    CHECK(frames >= 0 && gate > frames && upgrade > gate, "/frames waits for a scene's keys before it upgrades (%ld %ld %ld)", frames,
           gate, upgrade);
     CHECK(find_from(0, "\"admit\"") < 0, "no direct token is read from the URL");
     long ws = find_from(0, "void Server::websocket(");

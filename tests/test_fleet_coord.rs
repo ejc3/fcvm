@@ -1499,6 +1499,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
                 failures: None,
             },
         ],
+        fixed: Vec::new(),
         fleet: "prod".into(),
     };
     let c = coordinator_with(Opts {
@@ -1651,6 +1652,7 @@ async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
                 regions: vec!["us-east-1".into()],
                 failures: None,
             }],
+            fixed: Vec::new(),
             fleet: "prod".into(),
         };
         let c = coordinator_with(Opts {
@@ -2574,8 +2576,7 @@ async fn the_poster_sends_its_token_as_the_first_message() {
         fcvm_tiles: 1,
         ..Config::default()
     };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
-    handle.set_admit_keys(vec![key.hex()]).await;
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key.hex());
     let mut agent = FakeAgent::connect(&handle, "gpu-a", 1);
     agent.assign().await;
     agent
@@ -4256,7 +4257,8 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
     };
     let (cmds, cmds_rx) = tokio::sync::mpsc::channel(64);
     let actor = tokio::spawn(
-        fcvm::fleet::coord::Actor::new(state, outputs, Box::new(|| 2_000)).run(cmds_rx),
+        fcvm::fleet::coord::Actor::new(state, Default::default(), outputs, Box::new(|| 2_000))
+            .run(cmds_rx),
     );
     let handle = Handle {
         cmds,
@@ -4797,7 +4799,16 @@ fn start_two_groups(
     gpu: fcvm::fleet::coord::hosts::HostConfig,
     renders: fcvm::fleet::coord::hosts::HostConfig,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
-    fcvm::fleet::coord::start_with_groups(state, store, None, None, None, vec![gpu, renders], None)
+    fcvm::fleet::coord::start_with_groups(
+        state,
+        store,
+        None,
+        None,
+        None,
+        vec![gpu, renders],
+        None,
+        Default::default(),
+    )
 }
 
 /// Serves the page for `handle` and connects one viewer to it.
@@ -6343,6 +6354,7 @@ async fn an_inventory_that_stays_unknown_is_charged_at_the_launch_cap_and_trips(
         MeterConfig {
             driver: Arc::new(Blind),
             regions: vec!["us-east-1".into()],
+            retired: Vec::new(),
             on_demand: spend::on_demand_rates(&[]).unwrap(),
             every: Duration::from_millis(50),
             spot_ttl: Duration::from_secs(60),
@@ -6398,6 +6410,7 @@ async fn an_unknown_inventory_with_lambda_tiles_is_charged_the_cap_once() {
         MeterConfig {
             driver: Arc::new(Blind),
             regions: vec!["us-east-1".into()],
+            retired: Vec::new(),
             on_demand: spend::on_demand_rates(&[]).unwrap(),
             every: Duration::from_millis(50),
             spot_ttl: Duration::from_secs(60),
@@ -6471,6 +6484,7 @@ async fn a_budget_trip_stops_every_awake_host_and_a_replacement() {
         MeterConfig {
             driver: Arc::new(Meter(fake.clone())),
             regions: vec!["us-east-1".into()],
+            retired: Vec::new(),
             on_demand: spend::on_demand_rates(&[]).unwrap(),
             every: Duration::from_millis(50),
             spot_ttl: Duration::from_secs(60),
@@ -9374,6 +9388,41 @@ async fn a_host_aggregator_is_named_in_the_subzone_and_answers() {
     assert_eq!(ask_dns(server, &v4, 1, false).await, (3, true, vec![]));
 }
 
+/// With published names, a host's aggregator is no poster source until its name is there (the
+/// URL its agent reports is on that host's loopback): the poster reads the host's tile.
+#[tokio::test]
+async fn a_poster_plan_names_no_agents_own_url_once_names_are_published() {
+    let (handle, _server, _zone, agent) = subzone_fixture().await;
+    // The tile's report follows the aggregator's on one connection, so a plan that names a
+    // source was made with both applied.
+    agent
+        .to_coord
+        .send(AgentMsg::Aggregate {
+            frame_url: "ws://127.0.0.1:20300/frames".into(),
+            ipv6: None,
+            ipv4: None,
+            v4_port: None,
+        })
+        .unwrap();
+    report_slot(&agent, 1, Some("2001:db8::2"), Some("192.0.2.10"));
+    let plan = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match handle.poster_plan().await {
+                Some(plan) if !plan.sources.is_empty() => return plan,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("a plan with a source");
+    assert_eq!(plan.sources.len(), 1, "{:?}", plan.sources);
+    assert!(
+        plan.sources[0].contains(".tiles.fcvm.example"),
+        "{:?}",
+        plan.sources
+    );
+}
+
 /// The EC2 half's aggregator serving browsers with TLS is named `agg-ec2-<token>` in the
 /// subzone at the coordinator's own addresses, both on 443, and the server answers both.
 #[tokio::test]
@@ -10729,6 +10778,15 @@ async fn the_broadcast_never_streams_a_borrowed_tile() {
     }
 }
 
+/// A coordinator whose direct tokens are made with `key` (hex).
+fn start_with_keys(state: State, key: &str) -> (Handle, tokio::task::JoinHandle<()>) {
+    let keys = fcvm::fleet::coord::Keys {
+        admit: vec![key.to_string()],
+        mirror: vec![key.to_string()],
+    };
+    fcvm::fleet::coord::start_with_groups(state, None, None, None, None, vec![], None, keys)
+}
+
 /// The GPU mirror's key and the direct-stream key are handed out with or without a
 /// broadcast, and reach the agents' scenes (which give the mirror's to phones only) but no
 /// browser.
@@ -10739,13 +10797,15 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
     let mut gate = admission::Gate::open();
     gate.key = admission::AdmitKey::from_hex(&key).unwrap();
     assert_eq!(gate.seats.capacity(), None, "no broadcast");
+    let given = admission_keys(&gate);
     assert_eq!(
-        admission_keys(&gate),
+        (given.admit, given.mirror),
         (vec![key.clone()], vec![key.clone()])
     );
     gate.seats = admission::Seats::new(Some(500));
+    let given = admission_keys(&gate);
     assert_eq!(
-        admission_keys(&gate),
+        (given.admit, given.mirror),
         (vec![key.clone()], vec![key.clone()])
     );
     let config = Config {
@@ -10753,13 +10813,7 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
         fcvm_tiles: 1,
         ..Config::default()
     };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
-    let (admit, mirror) = admission_keys(&admission::Gate {
-        seats: admission::Seats::new(None),
-        ..gate
-    });
-    handle.set_admit_keys(admit).await;
-    handle.set_mirror_keys(mirror).await;
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key);
     let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
     let scene = loop {
         if let CoordMsg::Scene(s) = a.next().await {
@@ -10788,6 +10842,29 @@ async fn mirror_keys_reach_phones_with_or_without_a_broadcast() {
     assert!(!text.contains(&key), "a snapshot carries the mirror's key");
 }
 
+/// An agent that connects as the coordinator starts is sent no scene without the keys: a tile
+/// that held one would drop it until the next scene.
+#[tokio::test]
+async fn no_scene_goes_out_without_the_admission_keys() {
+    let config = Config {
+        max_tiles: 1,
+        fcvm_tiles: 1,
+        ..Config::default()
+    };
+    let key = "ab".repeat(32);
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key);
+    let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
+    let scene = loop {
+        if let CoordMsg::Scene(s) = a.next().await {
+            break s;
+        }
+    };
+    assert_eq!(
+        (scene.admit_keys, scene.mirror_keys),
+        (vec![key.clone()], vec![key])
+    );
+}
+
 /// The coordinator's admission keys reach every renderer through the scene the agents post,
 /// and the broadcast aggregator through its layout, and never appear in a snapshot.
 #[tokio::test]
@@ -10797,9 +10874,8 @@ async fn admission_keys_reach_renderers_and_layouts_but_no_browser() {
         fcvm_tiles: 1,
         ..Config::default()
     };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
     let key = "ab".repeat(32);
-    handle.set_admit_keys(vec![key.clone()]).await;
+    let (handle, _actor) = start_with_keys(State::new(config, now_ms()), &key);
     let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
     let scene = loop {
         if let CoordMsg::Scene(s) = a.next().await {

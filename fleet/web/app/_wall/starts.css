@@ -549,6 +549,11 @@
 }
 
 .starts-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: inherit;
+  cursor: pointer;
   font-size: 13px;
   color: var(--fcvm, #7cc4ff);
   text-decoration: underline;

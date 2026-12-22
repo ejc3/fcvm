@@ -4,7 +4,8 @@
 //! - `GET /starts/v1` (WebSocket): 20 Hz `FSTR` v1 binary frames (`TICK`, `KEYFRAME`,
 //!   `SECOND_SUMMARY`, `GAP`) plus JSON viewer intents (`sync`, `mode`, `scene`, `ram_disk`,
 //!   `audio_sync`, `inject_color`).
-//! - `GET /starts/audit?sec=<unix_sec>`: raw verified VM receipts for that second as NDJSON.
+//! - `GET /starts/audit`: the raw verified VM receipts of one second as NDJSON, for a grant the
+//!   viewer's `/starts/v1` socket was given (`super::socket_content`).
 //! - `GET /healthz`: plain `"ok"`.
 //!
 //! Every verified start requires:
@@ -17,10 +18,11 @@
 //! 3. Worker tears down the VM (`SIGTERM`, escalating to `SIGKILL` after a separate reaping grace
 //!    period) and emits a verified `VmRecord` only when verification completed within `lease_ms`.
 
+use super::socket_content::{preflight, Gate, Grants};
 use crate::cli::FleetStartsDemoArgs;
 use anyhow::{bail, Context, Result};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -39,7 +41,6 @@ use fleet_starts::{
     GUEST_VSOCK_PORT, REPLY_FLAG_DISK_PERSISTED, REPLY_FLAG_DISK_VERIFIED, REPLY_PONG, REPLY_STATE,
 };
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -405,9 +406,11 @@ struct SharedEngine {
     simulated: bool,
     /// Optional bearer token protecting `POST /admit-keys` (set when supervised by the fleet agent).
     admit_token: Mutex<Option<String>>,
-    /// Coordinator direct-stream admission keys (hex). `None` before the supervising agent posts
-    /// its first scene, `Some(vec![])` when admission is disabled, or `Some(keys)` when enabled.
-    admit_keys: std::sync::RwLock<Option<Vec<String>>>,
+    /// The coordinator's admission keys, which the supervising agent posts: the public listener
+    /// admits nobody before.
+    gate: Gate,
+    /// What `/starts/audit` gives: a grant names its second.
+    audits: Arc<Grants<u64>>,
 }
 
 impl SharedEngine {
@@ -449,7 +452,8 @@ impl SharedEngine {
             active_hosts,
             simulated,
             admit_token: Mutex::new(None),
-            admit_keys: std::sync::RwLock::new(None),
+            gate: Gate::default(),
+            audits: Grants::new("starts-audit", AUDIT_BURST as usize),
         })
     }
 
@@ -457,8 +461,8 @@ impl SharedEngine {
         *self.admit_token.lock().unwrap() = Some(token);
     }
 
-    fn set_admit_keys(&self, keys: Vec<String>) {
-        *self.admit_keys.write().unwrap() = Some(keys);
+    fn set_admit_keys(&self, keys: Vec<String>) -> bool {
+        self.gate.set(&keys)
     }
 
     fn mark_keyframe_dirty(&self) {
@@ -743,6 +747,21 @@ async fn acquire_store_permit_until(
         }
         _ = tokio::time::sleep_until(deadline) => None,
     }
+}
+
+/// Admission slots of one store: `--max-inflight-per-store`, within what a semaphore can hold.
+fn store_slots(asked: usize) -> usize {
+    asked.clamp(1, Semaphore::MAX_PERMITS)
+}
+
+/// Slots of the reaping pool: as many as the stores' admission slots together, within what a
+/// semaphore can hold.
+fn reaping_slots(stores: &[(PathBuf, Arc<Semaphore>)]) -> usize {
+    stores
+        .iter()
+        .map(|(_, sem)| sem.available_permits())
+        .fold(0, usize::saturating_add)
+        .min(Semaphore::MAX_PERMITS)
 }
 
 /// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
@@ -2417,32 +2436,56 @@ async fn execute_remember_step(
     }
 }
 
-#[derive(Deserialize)]
-struct AuditQuery {
-    sec: Option<u64>,
+/// The audit grants one socket is given: at most this many at once, then one a second.
+const AUDIT_BURST: f64 = 3.0;
+
+/// One socket's allowance of audit grants.
+struct AuditAllowance {
+    left: f64,
+    at: tokio::time::Instant,
 }
 
-async fn audit_handler(
-    Query(q): Query<AuditQuery>,
-    State(engine): State<Arc<SharedEngine>>,
-) -> Response {
-    let body = {
-        let audit = engine.audit_by_sec.lock().unwrap();
-        let sec = q
-            .sec
-            .or_else(|| audit.keys().next_back().copied())
-            .unwrap_or(0);
-        let mut out = String::new();
-        if let Some(recs) = audit.get(&sec) {
-            for r in recs {
-                if let Ok(line) = serde_json::to_string(r) {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            }
+impl AuditAllowance {
+    fn new() -> Self {
+        AuditAllowance {
+            left: AUDIT_BURST,
+            at: tokio::time::Instant::now(),
         }
-        out
+    }
+
+    fn take(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.left = (self.left + now.duration_since(self.at).as_secs_f64()).min(AUDIT_BURST);
+        self.at = now;
+        let ok = self.left >= 1.0;
+        if ok {
+            self.left -= 1.0;
+        }
+        ok
+    }
+}
+
+/// The receipts of the second the request's grant names. They are copied under the lock the
+/// aggregator takes and written out after it.
+async fn audit_handler(headers: HeaderMap, State(engine): State<Arc<SharedEngine>>) -> Response {
+    let sec = match engine.audits.redeem(&headers) {
+        Ok(sec) => sec,
+        Err(refused) => return refused,
     };
+    let receipts = engine
+        .audit_by_sec
+        .lock()
+        .unwrap()
+        .get(&sec)
+        .cloned()
+        .unwrap_or_default();
+    let mut body = String::new();
+    for r in &receipts {
+        if let Ok(line) = serde_json::to_string(r) {
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
     (
         StatusCode::OK,
         [
@@ -2521,6 +2564,8 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
         }
     });
 
+    let audits = engine.audits.open();
+    let mut allowance = AuditAllowance::new();
     while let Some(Ok(msg)) = stream.next().await {
         let Message::Text(text) = msg else {
             continue;
@@ -2540,8 +2585,17 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                     "id": id,
                     "t_client_ms": t_client,
                     "t_coord_ms": unix_ms_now(),
+                    // This host answers `audit`.
+                    "audit": true,
                 });
                 let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
+            }
+            Some("audit") => {
+                if let Some(sec) = val.get("sec").and_then(|v| v.as_u64()) {
+                    let grant = allowance.take().then(|| audits.grant(sec));
+                    let reply = serde_json::json!({"type": "audit", "sec": sec, "grant": grant});
+                    let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
+                }
             }
             Some("mode") => {
                 if let Some(m) = val.get("mode").and_then(|v| v.as_str()) {
@@ -2607,18 +2661,25 @@ async fn post_admit_keys_handler(
     headers: HeaderMap,
     State(engine): State<Arc<SharedEngine>>,
     Json(keys): Json<Vec<String>>,
-) -> StatusCode {
+) -> Response {
     let required = engine.admit_token.lock().unwrap().clone();
     if let Some(expected) = required {
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        if auth != Some(format!("Bearer {expected}").as_str()) {
-            return StatusCode::FORBIDDEN;
+        if !crate::fleet::plain::bearer_is(auth, &expected) {
+            return StatusCode::FORBIDDEN.into_response();
         }
     }
-    engine.set_admit_keys(keys);
-    StatusCode::OK
+    if engine.set_admit_keys(keys) {
+        StatusCode::OK.into_response()
+    } else {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no usable key in the list; the keys held are unchanged",
+        )
+            .into_response()
+    }
 }
 
 /// Public TLS listener `/starts/v1`: enforces coordinator admission before subscribing to the
@@ -2628,33 +2689,25 @@ async fn admitted_ws_handler(
     ws: WebSocketUpgrade,
     State(engine): State<Arc<SharedEngine>>,
 ) -> Response {
-    let supervised = engine.admit_token.lock().unwrap().is_some();
-    let keys = engine.admit_keys.read().unwrap().clone();
-    let keys = match keys {
-        Some(k) => k,
-        None if supervised => {
-            return (StatusCode::SERVICE_UNAVAILABLE, "no admission keys yet").into_response();
-        }
-        None => Vec::new(),
-    };
+    if !engine.gate.ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no admission keys yet").into_response();
+    }
     ws.max_message_size(crate::fleet::aggregate::MAX_VIEWER_MESSAGE)
         .on_upgrade(move |mut socket| async move {
-            if !keys.is_empty() {
-                let first =
-                    tokio::time::timeout(crate::fleet::aggregate::ADMIT_WAIT, socket.recv()).await;
-                let token = match first {
-                    Ok(Some(Ok(Message::Text(t)))) => crate::fleet::aggregate::admit_message(&t),
-                    _ => None,
-                };
-                if !crate::fleet::aggregate::admitted(&keys, token.as_deref()) {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: 1008,
-                            reason: "a direct token is required".into(),
-                        })))
-                        .await;
-                    return;
-                }
+            let first =
+                tokio::time::timeout(crate::fleet::aggregate::ADMIT_WAIT, socket.recv()).await;
+            let viewer = match first {
+                Ok(Some(Ok(Message::Text(t)))) => engine.gate.admit(&t),
+                _ => None,
+            };
+            if viewer.is_none() {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 1008,
+                        reason: "a direct token is required".into(),
+                    })))
+                    .await;
+                return;
             }
             serve_ws(socket, engine).await;
         })
@@ -2664,7 +2717,7 @@ async fn admitted_ws_handler(
 fn build_router(engine: Arc<SharedEngine>) -> Router {
     Router::new()
         .route("/starts/v1", get(ws_handler))
-        .route("/starts/audit", get(audit_handler))
+        .route("/starts/audit", get(audit_handler).options(preflight))
         .route("/admit-keys", post(post_admit_keys_handler))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(engine)
@@ -2673,7 +2726,7 @@ fn build_router(engine: Arc<SharedEngine>) -> Router {
 fn public_router(engine: Arc<SharedEngine>) -> Router {
     Router::new()
         .route("/starts/v1", get(admitted_ws_handler))
-        .route("/starts/audit", get(audit_handler))
+        .route("/starts/audit", get(audit_handler).options(preflight))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(engine)
 }
@@ -2708,19 +2761,52 @@ fn base_boot_args(own: Option<String>) -> String {
         .join(" ")
 }
 
-/// Start `fcvm netpool serve --slots <slots>` in `store`. Nothing waits for it: until it has
-/// slots, the store's clones build their own namespaces. It is killed when the returned child
-/// is dropped, and with SIGTERM if this process dies.
+/// Start `fcvm netpool serve --slots <slots> --wait` in `store`. Nothing waits for it: until it
+/// has slots, the store's clones build their own namespaces. It waits itself for a pool that
+/// still holds the store's lock, which the pool of a demo restarted a moment ago does while it
+/// drains, and says so in this process's log (`SUPERVISED_LOG`). It is killed when the returned
+/// child is dropped, and with SIGTERM if this process dies.
 fn spawn_store_pool(fcvm_bin: &Path, store: &Path, slots: usize) -> Result<Child> {
     let mut cmd = Command::new(fcvm_bin);
-    cmd.args(["netpool", "serve", "--slots", &slots.to_string()])
+    cmd.args(["netpool", "serve", "--slots", &slots.to_string(), "--wait"])
         .env("FCVM_DATA_DIR", store)
+        .env("RUST_LOG", crate::netpool::server::SUPERVISED_LOG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
     arm_pdeathsig(&mut cmd, libc::SIGTERM);
     cmd.spawn().context("spawn fcvm netpool serve")
+}
+
+/// Start a namespace pool of `slots` in each of the demo's stores, and one for the `admitted`
+/// VMs of Remember's when that is a store of its own, and watch them (`watch_store_pools`).
+fn start_store_pools(
+    fcvm_bin: &Path,
+    stores: &[(PathBuf, Arc<Semaphore>)],
+    (remember_store, admitted): (&Path, usize),
+    slots: usize,
+) -> tokio::task::JoinSet<()> {
+    let mut pools = Vec::new();
+    let mut seen = HashSet::new();
+    let store_dirs = stores.iter().map(|(dir, _)| (dir.as_path(), slots));
+    // As many again as it admits, for the pool's own resets.
+    let remember = (remember_store, slots.min(2 * admitted));
+    for (store_dir, slots) in store_dirs.chain([remember]) {
+        // By the directory, not its name: Remember's store is absolute where the same one in
+        // `--stores` can be relative.
+        let dir = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+        if !seen.insert(dir) {
+            continue;
+        }
+        match spawn_store_pool(fcvm_bin, store_dir, slots) {
+            Ok(child) => pools.push((store_dir.to_path_buf(), child)),
+            Err(e) => {
+                warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
+            }
+        }
+    }
+    watch_store_pools(pools)
 }
 
 /// Keep each store's pool until it exits, and say so when one does: that store's clones then
@@ -2736,10 +2822,37 @@ fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
     set
 }
 
+/// Fail unless `store_dir`'s snapshot `tag` was made with the network mode and memory size this
+/// demo's base VM has: a bridged clone takes no pooled namespace, and one of too little memory
+/// has no write set (`BASE_MEMORY_MIB`). The snapshot is refused and not remade, because another
+/// demo may be cloning from it.
+async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
+    let made = crate::storage::SnapshotManager::new(store_dir.join("snapshots"))
+        .load_snapshot(tag)
+        .await
+        .with_context(|| format!("reading the base snapshot in {}", store_dir.display()))?
+        .metadata;
+    let network = crate::firecracker::FcNetworkMode::Rootless;
+    if made.network_mode != network || made.memory_mib != BASE_MEMORY_MIB {
+        let name = |mode| format!("{mode:?}").to_lowercase();
+        bail!(
+            "snapshot {tag} in {store} was made with {} networking and {} MiB, and this demo needs \
+             {} and {BASE_MEMORY_MIB} MiB: name another tag with --snapshot, or once nothing \
+             clones from this one, delete it with `FCVM_DATA_DIR={store} fcvm snapshots delete {tag}`",
+            name(made.network_mode),
+            made.memory_mib,
+            name(network),
+            store = store_dir.display(),
+        );
+    }
+    Ok(())
+}
+
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
 /// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
 /// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
-/// `<store_dir>/snapshots/<tag>/config.json` is already present.
+/// `<store_dir>/snapshots/<tag>/config.json` is already present, and refuses one made with
+/// another network mode or memory size (`check_base_snapshot`).
 async fn ensure_base_snapshot(
     fcvm_bin: &Path,
     store_dir: &Path,
@@ -2750,6 +2863,7 @@ async fn ensure_base_snapshot(
 ) -> Result<()> {
     let manifest = store_dir.join("snapshots").join(tag).join("config.json");
     if manifest.is_file() {
+        check_base_snapshot(store_dir, tag).await?;
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
@@ -2926,7 +3040,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         .map(|p| {
             (
                 p,
-                Arc::new(Semaphore::new(args.max_inflight_per_store.max(1))),
+                Arc::new(Semaphore::new(store_slots(args.max_inflight_per_store))),
             )
         })
         .collect();
@@ -3009,22 +3123,12 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 
     // One namespace pool per store, held until `run` returns: dropping `_pools` kills them, and
     // PR_SET_PDEATHSIG does if this process dies.
-    let mut pools = Vec::new();
-    if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
-        let mut seen = HashSet::new();
-        for (store_dir, _) in &stores {
-            if !seen.insert(store_dir.clone()) {
-                continue;
-            }
-            match spawn_store_pool(&fcvm_bin, store_dir, args.netpool_slots) {
-                Ok(child) => pools.push((store_dir.clone(), child)),
-                Err(e) => {
-                    warn!(store = %store_dir.display(), error = %e, "no namespace pool for this store")
-                }
-            }
-        }
-    }
-    let _pools = watch_store_pools(pools);
+    let _pools = if args.netpool_slots > 0 && args.sim_unix_sock.is_none() {
+        let remember = (remember_store.as_path(), remember_sem.available_permits());
+        start_store_pools(&fcvm_bin, &stores, remember, args.netpool_slots)
+    } else {
+        tokio::task::JoinSet::new()
+    };
 
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
@@ -3034,9 +3138,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         run_id,
         snapshot,
         clone_cgroups: clone_cgroups(),
-        reaping: Arc::new(Semaphore::new(
-            stores.iter().map(|(_, sem)| sem.available_permits()).sum(),
-        )),
+        reaping: Arc::new(Semaphore::new(reaping_slots(&stores))),
         stores,
         remember_store,
         remember_sem,
@@ -3081,9 +3183,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         rec_tx,
     ));
 
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("bind {}", args.listen))?;
+    let listener = crate::fleet::plain::bind(&args.listen).await?;
     let local = listener.local_addr()?;
     info!(%local, rate = args.rate, idle_pause = args.idle_pause, "starts-demo server listening");
     let result = tokio::select! {
@@ -3101,6 +3201,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     fn test_cfg(
         dir: &Path,
@@ -3333,50 +3434,184 @@ mod tests {
         );
     }
 
+    /// The most a test waits for an event before it says which one never came: under the 120 s
+    /// nextest gives a test.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// Write `script` as an executable `fcvm` in `dir`.
+    fn fake_fcvm(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("fake-fcvm.sh");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    /// A fake `fcvm` that runs as a pool until it is killed, and the lines its processes write
+    /// as they start (`pool_line`).
+    fn fake_pool_fcvm(
+        dir: &Path,
+    ) -> (
+        PathBuf,
+        tokio::io::Lines<BufReader<tokio::net::unix::pipe::Receiver>>,
+    ) {
+        let started = dir.join("started");
+        nix::unistd::mkfifo(&started, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Open for writing too, so there is no end of file between two writers.
+        let lines = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_receiver(&started)
+            .unwrap();
+        let fake = fake_fcvm(
+            dir,
+            &format!(
+                "#!/bin/sh\necho \"$*|$FCVM_DATA_DIR|$RUST_LOG|$(readlink /proc/$$/fd/2)\" > '{}'\nexec sleep 600\n",
+                started.display()
+            ),
+        );
+        (fake, BufReader::new(lines).lines())
+    }
+
+    /// What a pool of `slots` in `store` writes: its arguments, its data directory, its log
+    /// filter, and its standard error, which is this process's.
+    fn pool_line(slots: usize, store: &Path) -> String {
+        format!(
+            "netpool serve --slots {slots} --wait|{}|{}|{}",
+            store.display(),
+            crate::netpool::server::SUPERVISED_LOG,
+            std::fs::read_link("/proc/self/fd/2").unwrap().display()
+        )
+    }
+
+    async fn next_line(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::pipe::Receiver>>,
+    ) -> String {
+        tokio::time::timeout(HANG_GUARD, lines.next_line())
+            .await
+            .expect("no pool started")
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_store_pool_runs_in_its_store_and_dies_with_the_demo() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store-0");
         std::fs::create_dir_all(&store).unwrap();
-        let record = dir.path().join("serve-args.txt");
-        let fake = dir.path().join("fake-fcvm.sh");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/usr/bin/env bash\nprintf '%s|%s' \"$*\" \"$FCVM_DATA_DIR\" > \"{r}.tmp\" && mv \"{r}.tmp\" \"{r}\"\nexec sleep 600\n",
-                r = record.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (fake, mut started) = fake_pool_fcvm(dir.path());
 
         let child = spawn_store_pool(&fake, &store, 80).unwrap();
-        let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+        // Taken before the pool is handed over: it names this process whatever becomes of it.
+        let pool = crate::utils::ChildPidfd::for_child(&child).expect("a pidfd of the pool");
         let pools = watch_store_pools(vec![(store.clone(), child)]);
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !record.exists() {
-            assert!(Instant::now() < deadline, "the pool never started");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            std::fs::read_to_string(&record).unwrap(),
-            format!("netpool serve --slots 80|{}", store.display())
-        );
+        assert_eq!(next_line(&mut started).await, pool_line(80, &store));
 
-        // The demo returning drops the set, and the pool goes with it: SIGKILL at once, so 30 s
-        // is only a guard, well inside the fake pool's own 600 s.
+        // The demo returning drops the set, and the pool goes with it.
+        assert!(!pool.has_exited(), "the pool exited on its own");
         drop(pools);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while nix::sys::signal::kill(pid, None).is_ok()
-            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|stat| stat.split(' ').nth(2) == Some("Z"))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the pool outlived its watcher set"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(HANG_GUARD, pool.exited())
+            .await
+            .expect("the pool outlived its watcher set");
+    }
+
+    /// Remember's clones take pooled namespaces too, when their store is one of its own; a store
+    /// known by two names gets one pool, since a second would only wait for its lock.
+    #[tokio::test]
+    async fn a_separate_remember_store_gets_a_pool_and_a_shared_one_no_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let [store, remember] = ["store-0", "remember"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&remember).unwrap();
+        let stores = [(store.clone(), Arc::new(Semaphore::new(1)))];
+        let (fake, mut started) = fake_pool_fcvm(dir.path());
+
+        let pools = start_store_pools(&fake, &stores, (&remember, 12), 80);
+        assert_eq!(pools.len(), 2, "one pool per store");
+        let mut served = [next_line(&mut started).await, next_line(&mut started).await];
+        served.sort();
+        // Remember's is sized by what it admits, not by the other stores' slots.
+        assert_eq!(served, [pool_line(24, &remember), pool_line(80, &store)]);
+
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        assert_eq!(start_store_pools(&fake, &stores, (&alias, 12), 80).len(), 1);
+    }
+
+    /// `--max-inflight-per-store` has no upper bound, and a semaphore does: neither a store's
+    /// slots nor their sum may pass it.
+    #[test]
+    fn admission_and_reaping_slots_stay_within_a_semaphore() {
+        assert_eq!(store_slots(0), 1);
+        assert_eq!(store_slots(32), 32);
+        let stores = |asked| {
+            [(); 9].map(|()| (PathBuf::new(), Arc::new(Semaphore::new(store_slots(asked)))))
+        };
+        assert_eq!(reaping_slots(&stores(32)), 9 * 32);
+        // Nine of these pass usize::MAX together.
+        let most = Semaphore::new(reaping_slots(&stores(usize::MAX)));
+        assert_eq!(most.available_permits(), Semaphore::MAX_PERMITS);
+    }
+
+    /// A `starts-base` snapshot made another way is refused, and left as it is: another demo may
+    /// be cloning from it.
+    #[tokio::test]
+    async fn a_base_snapshot_of_another_network_or_memory_size_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("snapshots/starts-base");
+        std::fs::create_dir_all(&made).unwrap();
+        // It runs nothing: a reuse needs no fcvm, and a refusal must not remake the snapshot.
+        let reuse = |network: &'static str, memory_mib: u32| {
+            let config = serde_json::json!({
+                "name": "starts-base",
+                "vm_id": "x",
+                "generation_id": "5d2cb020-b470-498d-a252-f6b6ca75b712",
+                "network_boundary_version": crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "memory_path": "/m",
+                "vmstate_path": "/v",
+                "disk_path": "/d",
+                "created_at": "2024-01-15T10:30:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "localhost/fcvm-starts:test",
+                    "vcpu": 1,
+                    "memory_mib": memory_mib,
+                    "network_mode": network,
+                    "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+                }
+            })
+            .to_string();
+            let manifest = made.join("config.json");
+            std::fs::write(&manifest, &config).unwrap();
+            let store = dir.path();
+            async move {
+                let reused = ensure_base_snapshot(
+                    Path::new("/nonexistent/fcvm"),
+                    store,
+                    "localhost/fcvm-starts:test",
+                    "starts-base",
+                    "testrun1",
+                    &DEFAULT_GUEST_KEY,
+                )
+                .await;
+                assert_eq!(std::fs::read_to_string(&manifest).unwrap(), config);
+                reused.map_err(|e| format!("{e:#}"))
+            }
+        };
+        reuse("rootless", BASE_MEMORY_MIB).await.unwrap();
+        for (network, memory_mib) in [("bridged", BASE_MEMORY_MIB), ("rootless", 128)] {
+            let refused = reuse(network, memory_mib)
+                .await
+                .expect_err("a snapshot made another way was reused");
+            for said in [
+                network,
+                &memory_mib.to_string(),
+                "snapshots delete starts-base",
+            ] {
+                assert!(refused.contains(said), "{said:?} is not in: {refused}");
+            }
         }
     }
 
@@ -3409,18 +3644,18 @@ mod tests {
         assert_eq!(reaping.available_permits(), 0);
 
         let second = admission.clone().try_acquire_owned().unwrap();
-        let handoff = tokio::spawn({
-            let reaping = Arc::clone(&reaping);
-            async move { hand_to_reaping(second, &reaping).await }
-        });
-        tokio::task::yield_now().await;
+        let mut handoff = std::pin::pin!(hand_to_reaping(second, &reaping));
+        assert!(
+            handoff.as_mut().now_or_never().is_none(),
+            "the handoff waits for a reaping slot"
+        );
         assert_eq!(
             admission.available_permits(),
             0,
             "a full reaping pool keeps the admission slot"
         );
         drop(reap);
-        let _second_reap = handoff.await.unwrap();
+        let _second_reap = handoff.await;
         assert_eq!(admission.available_permits(), 1);
     }
 
@@ -3472,37 +3707,108 @@ mod tests {
         assert!(body.contains("cfg.clone_cgroup(vm_seq),"));
     }
 
-    #[test]
-    fn the_real_start_hands_off_its_slot_before_it_reaps() {
-        let src = include_str!("starts.rs");
-        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let handoff = body
-            .find("hand_to_reaping(")
-            .expect("the real start hands its slot to the reaping pool");
-        let reap = body.find("terminate_and_reap(&mut child").unwrap();
-        assert!(
-            handoff < reap,
-            "the admission slot must be given back before the VM is reaped"
+    /// Answer as a guest signing with `key` behind Firecracker's host vsock socket.
+    async fn serve_vsock_guest(listener: UnixListener, key: [u8; 32]) {
+        let state = Arc::new(Mutex::new(GuestState::new(key, 4242)));
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let mut connect = String::new();
+                if read.read_line(&mut connect).await.is_err() || !connect.starts_with("CONNECT ") {
+                    return;
+                }
+                if write.write_all(b"OK 5000\n").await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                if read.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = GuestReq::decode(&buf) {
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    let _ = write.write_all(&reply.encode()).await;
+                }
+            });
+        }
+    }
+
+    /// One real start, holding its store's only admission slot, of a fake clone whose guest signs
+    /// with `guest_key`. The clone ignores SIGTERM, so its teardown lasts until the SIGKILL.
+    fn start_of_a_clone_that_ignores_sigterm(
+        dir: &Path,
+        guest_key: [u8; 32],
+    ) -> (Arc<WorkerConfig>, tokio::task::JoinHandle<CompletedVm>) {
+        let guest = dir.join("guest.sock");
+        tokio::spawn(serve_vsock_guest(
+            UnixListener::bind(&guest).unwrap(),
+            guest_key,
+        ));
+        let fake = fake_fcvm(
+            dir,
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\nwhile [ \"$1\" != --vsock-dir ]; do shift; done\n\
+                 ln -s '{}' \"$2/vsock.sock\"\nexec sleep 600\n",
+                guest.display()
+            ),
         );
+        let mut cfg = test_cfg(dir, None, 1, HANG_GUARD.as_millis() as u64);
+        {
+            let cfg = Arc::get_mut(&mut cfg).unwrap();
+            cfg.fcvm_bin = fake;
+            cfg.snapshot = Some("starts-base".into());
+        }
+        let permit = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
+        let start = tokio::spawn({
+            let cfg = Arc::clone(&cfg);
+            async move {
+                let engine = SharedEngine::new(1);
+                let target = TileTarget {
+                    tile: 0,
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    glyph: b'0',
+                };
+                execute_real_vm_cycle(&engine, &cfg, 0, permit, 0, target, 1, 7, false).await
+            }
+        });
+        (cfg, start)
+    }
+
+    #[tokio::test]
+    async fn a_verified_start_frees_its_admission_slot_while_its_vm_is_torn_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, start) = start_of_a_clone_that_ignores_sigterm(dir.path(), DEFAULT_GUEST_KEY);
+        let _slot = tokio::time::timeout(HANG_GUARD, cfg.stores[0].1.acquire())
+            .await
+            .expect("the start never gave its admission slot back");
         assert!(
-            !body.contains("_permit: OwnedSemaphorePermit"),
-            "the admission permit is named and released"
+            !start.is_finished(),
+            "the admission slot came back only after the VM was gone"
         );
-        // Only a verified start waits for a reaping slot: a failed or expired one is torn down
-        // at once on its admission slot, so a full reaping pool cannot delay its SIGTERM.
-        let verified = body[..handoff]
-            .rfind("if verified_rec_and_guard.is_some()")
-            .expect("the handoff is for verified starts only");
+        assert_eq!(cfg.reaping.available_permits(), 0, "a reaping slot is held");
+        let done = start.await.unwrap();
+        assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_eq!(cfg.reaping.available_permits(), 1);
+    }
+
+    /// Only a verified start waits for a reaping slot: a failed one is torn down at once on its
+    /// admission slot, so a full reaping pool cannot delay it.
+    #[tokio::test]
+    async fn a_failed_start_is_torn_down_on_its_admission_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, start) = start_of_a_clone_that_ignores_sigterm(dir.path(), [0; 32]);
+        let _full = cfg.reaping.clone().try_acquire_owned().unwrap();
+        let _slot = tokio::time::timeout(HANG_GUARD, cfg.stores[0].1.acquire())
+            .await
+            .expect("the failed start waited for a reaping slot");
         assert!(
-            !body[verified..handoff].contains(';'),
-            "the handoff is that branch's body"
+            start.is_finished(),
+            "the admission slot came back before the VM was gone"
         );
-        let failed = &body[handoff..reap];
-        assert!(
-            failed.contains("} else {\n        permit\n    };"),
-            "a failed or expired start keeps its admission slot: {failed}"
-        );
+        assert_ne!(start.await.unwrap().rec.flags & REC_FLAG_FAILED, 0);
     }
 
     /// The real start spawns its clone with no `pre_exec` hook, so std uses `posix_spawn`
@@ -3550,25 +3856,20 @@ mod tests {
             .push((dir.path().to_path_buf(), Arc::new(Semaphore::new(1))));
         let held0 = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
         let _held1 = cfg.stores[1].1.clone().try_acquire_owned().unwrap();
-        let waiter = {
-            let cfg = Arc::clone(&cfg);
-            tokio::spawn(async move {
-                let mut rr = 1;
-                acquire_store_permit_until(
-                    &cfg,
-                    &mut rr,
-                    tokio::time::Instant::now() + Duration::from_secs(120),
-                )
-                .await
-            })
-        };
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "no store has a free slot yet");
+        let mut rr = 1;
+        let mut waiter = std::pin::pin!(acquire_store_permit_until(
+            &cfg,
+            &mut rr,
+            tokio::time::Instant::now() + HANG_GUARD,
+        ));
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "no store has a free slot yet"
+        );
         drop(held0);
         let (slot, _taken) = waiter
             .await
-            .unwrap()
-            .expect("the slot store 0 gave back (hang guard: the 120 s deadline returns None)");
+            .expect("the slot store 0 gave back (hang guard: the deadline returns None)");
         assert_eq!(slot, 0);
         let mut rr = 0;
         assert!(
@@ -4928,35 +5229,7 @@ exit 1
             }
             let sock = vdir.join("vsock.sock");
             let listener = UnixListener::bind(&sock).unwrap();
-            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 4242)));
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_err() {
-                        return;
-                    }
-                    if !line.starts_with("CONNECT ") {
-                        return;
-                    }
-                    let stream = reader.into_inner();
-                    if stream.write_all(b"OK 5000\n").await.is_err() {
-                        return;
-                    }
-                    let mut buf = [0u8; GUEST_FRAME_LEN];
-                    if stream.read_exact(&mut buf).await.is_err() {
-                        return;
-                    }
-                    if let Ok(req) = GuestReq::decode(&buf) {
-                        let reply = st.lock().unwrap().handle(req, 100, None);
-                        let _ = stream.write_all(&reply.encode()).await;
-                    }
-                });
-            }
+            serve_vsock_guest(listener, DEFAULT_GUEST_KEY).await;
         });
 
         let res = tokio::time::timeout(
@@ -4992,6 +5265,293 @@ exit 1
             .join("starts-base")
             .join("config.json")
             .is_file());
+    }
+
+    /// No route of either listener returns the admission keys, whatever the method: every path in
+    /// the routers' source is asked, so a route added later is asked too.
+    #[tokio::test]
+    async fn no_route_returns_the_admission_keys() {
+        let key = "5a".repeat(32);
+        let engine = SharedEngine::new_with_simulated(1, true);
+        engine.set_admit_keys(vec![key.clone()]);
+        let source = include_str!("starts.rs");
+        for (name, app) in [
+            ("build_router", build_router(Arc::clone(&engine))),
+            ("public_router", public_router(Arc::clone(&engine))),
+        ] {
+            let asked = crate::fleet::plain::tests::ask_every_route(source, name, app, &key).await;
+            assert!(
+                asked.contains(&"/starts/audit".to_string()),
+                "{name}: {asked:?}"
+            );
+        }
+    }
+
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    type ViewerWs = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// `app` served on loopback for the test's life.
+    async fn serve_router(app: Router) -> std::net::SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        addr
+    }
+
+    /// A viewer's socket admitted with `key`, its first keyframe read.
+    async fn admitted_viewer(
+        addr: std::net::SocketAddr,
+        key: &crate::fleet::coord::admission::AdmitKey,
+        viewer: &str,
+    ) -> ViewerWs {
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+        let token = key.direct_token(viewer, crate::fleet::now_ms() / 1000 + 600);
+        ws.send(WsMsg::Text(
+            crate::fleet::aggregate::admit_first_message(&token).into(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                WsMsg::Binary(_) => return ws,
+                WsMsg::Close(c) => panic!("not admitted: {c:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The next text of the type `wanted` over the socket.
+    async fn next_of(ws: &mut ViewerWs, wanted: &str) -> serde_json::Value {
+        loop {
+            if let WsMsg::Text(t) = ws.next().await.unwrap().unwrap() {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == wanted {
+                    return v;
+                }
+            }
+        }
+    }
+
+    /// The answer to `ask` over the socket: the first text of its type.
+    async fn answer(ws: &mut ViewerWs, ask: serde_json::Value) -> serde_json::Value {
+        ws.send(WsMsg::Text(ask.to_string().into())).await.unwrap();
+        let wanted = match ask["type"].as_str().unwrap() {
+            "sync" => "sync_reply",
+            other => other,
+        };
+        tokio::time::timeout(Duration::from_secs(60), next_of(ws, wanted))
+            .await
+            .expect("the host answers")
+    }
+
+    async fn grant_for(ws: &mut ViewerWs, sec: u64) -> String {
+        let a = answer(ws, serde_json::json!({"type": "audit", "sec": sec})).await;
+        assert_eq!(a["sec"], sec);
+        a["grant"].as_str().expect("a grant").to_string()
+    }
+
+    /// `GET /starts/audit<query>` with `bearer`: its status and body.
+    async fn audit(
+        addr: std::net::SocketAddr,
+        query: &str,
+        bearer: Option<&str>,
+    ) -> (StatusCode, String) {
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let mut r = http.get(format!("http://{addr}/starts/audit{query}"));
+        if let Some(b) = bearer {
+            r = r.bearer_auth(b);
+        }
+        let r = r.send().await.unwrap();
+        (r.status(), r.text().await.unwrap())
+    }
+
+    fn a_receipt(tile: u16) -> VmRecord {
+        VmRecord {
+            tile,
+            r: 1,
+            g: 2,
+            b: 3,
+            glyph: 48,
+            host_idx: 0,
+            flags: REC_FLAG_VERIFIED_MAC,
+            vm_seq: 9,
+            gen: 1,
+            t_start_du: 0,
+            d_ready_us: 1,
+            d_ping_us: 1,
+            d_pong_us: 1,
+            d_gone_us: 0,
+            mac_tag: 1,
+            nonce_lo: 1,
+        }
+    }
+
+    /// The receipts of a second are given once for each grant an open viewer's socket was given,
+    /// on either listener: nothing, an admission, a forged value, a used one, and one presented
+    /// for another socket are refused, and no answer says which.
+    #[tokio::test]
+    async fn the_audit_needs_a_grant_of_an_open_socket() {
+        use crate::fleet::coord::admission::AdmitKey;
+        let key = AdmitKey([7; 32]);
+        for router in [public_router, build_router] {
+            let engine = SharedEngine::new_with_simulated(1, true);
+            engine.require_admit_token("secret-agent-token".into());
+            engine
+                .audit_by_sec
+                .lock()
+                .unwrap()
+                .extend([(100, vec![a_receipt(5)]), (101, vec![a_receipt(6)])]);
+            let addr = serve_router(router(Arc::clone(&engine))).await;
+            let refused = StatusCode::UNAUTHORIZED;
+            assert_eq!(audit(addr, "?sec=100", None).await.0, refused, "no keys");
+            engine.set_admit_keys(vec![key.hex()]);
+            let mut a = admitted_viewer(addr, &key, "v-1").await;
+            let mut b = admitted_viewer(addr, &key, "v-2").await;
+            let admission = key.direct_token("v-1", crate::fleet::now_ms() / 1000 + 600);
+            let forged = AdmitKey([8; 32])
+                .direct_token("starts-audit.1.1", crate::fleet::now_ms() / 1000 + 60);
+            for given in [None, Some(""), Some(&*admission), Some(&*forged)] {
+                for query in ["", "?sec=100"] {
+                    let (status, body) = audit(addr, query, given).await;
+                    assert_eq!((status, &*body), (refused, ""), "{given:?} {query}");
+                }
+            }
+            let of_a = grant_for(&mut a, 100).await;
+            let of_b = grant_for(&mut b, 101).await;
+            // The signed part of one with the mac of the other: neither socket's.
+            let (signed, _) = of_a.rsplit_once('.').unwrap();
+            let (_, mac) = of_b.rsplit_once('.').unwrap();
+            let spliced = format!("{signed}.{mac}");
+            assert_eq!(audit(addr, "", Some(&spliced)).await.0, refused);
+            let (status, body) = audit(addr, "", Some(&of_a)).await;
+            assert_eq!(status, StatusCode::OK);
+            let lines: Vec<VmRecord> = body
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(lines, [a_receipt(5)], "the second the grant names");
+            assert_eq!(audit(addr, "", Some(&of_a)).await.0, refused, "used");
+            // What a second is fetched for is in the grant, not the URL.
+            let (status, body) = audit(addr, "?sec=100", Some(&of_b)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("\"tile\":6"), "{body}");
+            // An unused grant ends with its socket: the host closes a socket after dropping them.
+            let unused = grant_for(&mut a, 100).await;
+            a.close(None).await.unwrap();
+            while let Some(Ok(_)) = a.next().await {}
+            assert_eq!(audit(addr, "", Some(&unused)).await.0, refused, "closed");
+        }
+    }
+
+    /// Three at once, then one for each second that passes, and never more than three saved up.
+    #[tokio::test(start_paused = true)]
+    async fn an_audit_allowance_is_three_and_then_one_a_second() {
+        let mut a = AuditAllowance::new();
+        let mut taken = || (0..5).filter(|_| a.take()).count();
+        assert_eq!(taken(), 3);
+        for (wait_ms, more) in [(0, 0), (999, 0), (1, 1), (2_500, 2), (3_600_000, 3)] {
+            tokio::time::advance(Duration::from_millis(wait_ms)).await;
+            assert_eq!(taken(), more, "after {wait_ms} ms more");
+        }
+    }
+
+    /// The host keeps a socket to that allowance; over it the answer has no grant.
+    #[tokio::test]
+    async fn a_socket_is_given_a_bounded_number_of_audit_grants() {
+        use crate::fleet::coord::admission::AdmitKey;
+        let engine = SharedEngine::new_with_simulated(1, true);
+        engine.require_admit_token("secret-agent-token".into());
+        let key = AdmitKey([7; 32]);
+        engine.set_admit_keys(vec![key.hex()]);
+        let addr = serve_router(public_router(Arc::clone(&engine))).await;
+        let mut ws = admitted_viewer(addr, &key, "v-1").await;
+        let sync = answer(&mut ws, serde_json::json!({"type": "sync", "id": 1})).await;
+        assert_eq!(sync["audit"], true, "the host says it answers audit");
+        // The clock stands still but for what the test adds: nothing else here has a timer.
+        tokio::time::pause();
+        for given in [3, 1] {
+            let mut grants = 0;
+            for _ in 0..20 {
+                let ask = serde_json::json!({"type": "audit", "sec": 100});
+                ws.send(WsMsg::Text(ask.to_string().into())).await.unwrap();
+                let a = next_of(&mut ws, "audit").await;
+                grants += usize::from(a["grant"].is_string());
+            }
+            assert_eq!(grants, given);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// No keys, whether none came or an empty or unusable list did, admits nobody to the public
+    /// listener, with or without a supervising agent.
+    #[tokio::test]
+    async fn no_admission_keys_admits_nobody() {
+        for supervised in [true, false] {
+            for keys in [None, Some(vec![]), Some(vec!["not hex".to_string()])] {
+                let engine = SharedEngine::new_with_simulated(1, true);
+                if supervised {
+                    engine.require_admit_token("secret-agent-token".into());
+                }
+                if let Some(keys) = keys.clone() {
+                    engine.set_admit_keys(keys);
+                }
+                let addr = serve_router(public_router(Arc::clone(&engine))).await;
+                let e = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("opened: supervised {supervised}, keys {keys:?}"));
+                assert!(e.to_string().contains("503"), "{e}");
+            }
+        }
+    }
+
+    /// A posted list with no usable key is refused with 422 and changes nothing: a viewer with
+    /// a token of the key held is still admitted.
+    #[tokio::test]
+    async fn a_list_without_a_usable_key_leaves_the_keys_held() {
+        use crate::fleet::coord::admission::AdmitKey;
+        let engine = SharedEngine::new_with_simulated(1, true);
+        engine.require_admit_token("secret-agent-token".into());
+        let private = serve_router(build_router(Arc::clone(&engine))).await;
+        let public = serve_router(public_router(Arc::clone(&engine))).await;
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let post = |keys: Vec<String>| {
+            let r = http
+                .post(format!("http://{private}/admit-keys"))
+                .bearer_auth("secret-agent-token")
+                .json(&keys);
+            async move {
+                let r = r.send().await.unwrap();
+                (r.status().as_u16(), r.text().await.unwrap())
+            }
+        };
+        let key = AdmitKey([7; 32]);
+        assert_eq!(
+            post(vec!["zz".into()]).await.0,
+            422,
+            "none held, none given"
+        );
+        assert_eq!(post(vec![key.hex()]).await.0, 200);
+        for keys in [vec![], vec!["zz".to_string()]] {
+            let (status, said) = post(keys).await;
+            assert_eq!(status, 422);
+            assert!(
+                said.contains("no usable key") && !said.contains("zz"),
+                "{said}"
+            );
+            assert!(engine.gate.ready(), "the key held is gone");
+            admitted_viewer(public, &key, "v-1").await;
+        }
     }
 
     #[tokio::test]

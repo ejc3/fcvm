@@ -64,11 +64,6 @@ pub struct Snapshot {
 }
 
 pub enum Cmd {
-    /// The admission keys (hex, newest first) renderers and aggregators check direct
-    /// tokens with; empty turns the check off.
-    AdmitKeys(Vec<String>),
-    /// The keys phone streamers check GPU mirror tokens with (hex, newest first).
-    MirrorKeys(Vec<String>),
     /// Apply an event; its `at` is replaced with the actor's clock. Replies with the
     /// receipt for an intent: a committed one only once a stored state holds it (the reply
     /// is dropped if none ever does), a refused one at once.
@@ -199,10 +194,7 @@ pub struct Actor {
     state: State,
     /// The EC2 aggregator as the coordinator reaches it (it runs as our child).
     ec2_aggregate_local: Option<String>,
-    /// The admission keys every scene and layout carries (empty: no check).
-    admit_keys: Vec<String>,
-    /// The GPU mirror's keys, in every scene for the phones (see `SharedScene::mirror_keys`).
-    mirror_keys: Vec<String>,
+    keys: Keys,
     out: Outputs,
     agents: HashMap<u64, AgentConn>,
     last_at: u64,
@@ -220,14 +212,27 @@ pub struct Actor {
     clock: Box<dyn Fn() -> u64 + Send>,
 }
 
-/// The keys the coordinator hands out at start: the direct-stream keys and the GPU mirror's.
+/// What the coordinator's direct tokens are checked with (hex, newest first), given to the actor
+/// at its start so that nothing it publishes goes without. None in `admit` admits nobody.
+#[derive(Clone, Default)]
+pub struct Keys {
+    /// The admission keys, in every scene and layout.
+    pub admit: Vec<String>,
+    /// The GPU mirror's, in every scene for the phones (see `SharedScene::mirror_keys`).
+    pub mirror: Vec<String>,
+}
+
+/// The keys the coordinator hands out: the direct-stream keys and the GPU mirror's.
 /// Both always, with or without a broadcast: every viewer the coordinator admits gets a direct
 /// token, so a renderer, aggregator, phone or server that checks one turns away only a client
 /// that never came through `/live` (and its per-client limits). Without a broadcast every
 /// connection is seated, so checking costs no viewer its picture.
-pub fn admission_keys(gate: &admission::Gate) -> (Vec<String>, Vec<String>) {
+pub fn admission_keys(gate: &admission::Gate) -> Keys {
     let key = gate.key.hex();
-    (vec![key.clone()], vec![key])
+    Keys {
+        admit: vec![key.clone()],
+        mirror: vec![key],
+    }
 }
 
 /// The power state the Starts host's launcher follows.
@@ -251,11 +256,10 @@ pub fn snapshot_of(state: &State) -> Arc<Snapshot> {
 }
 
 impl Actor {
-    pub fn new(state: State, out: Outputs, clock: Box<dyn Fn() -> u64 + Send>) -> Self {
+    pub fn new(state: State, keys: Keys, out: Outputs, clock: Box<dyn Fn() -> u64 + Send>) -> Self {
         let mut actor = Actor {
             ec2_aggregate_local: None,
-            admit_keys: Vec::new(),
-            mirror_keys: Vec::new(),
+            keys,
             stored: state.version,
             durable: state.version,
             waiting: Vec::new(),
@@ -368,8 +372,8 @@ impl Actor {
         let assignments = host_assignments(&self.state);
         let regions = host_regions(&self.state);
         let mut scene = shared_scene(&self.state);
-        scene.admit_keys = self.admit_keys.clone();
-        scene.mirror_keys = self.mirror_keys.clone();
+        scene.admit_keys = self.keys.admit.clone();
+        scene.mirror_keys = self.keys.mirror.clone();
         self.out.scene.send_if_modified(|cur| {
             let changed = cur.as_ref() != Some(&scene);
             *cur = Some(scene.clone());
@@ -474,7 +478,7 @@ impl Actor {
                 .collect(),
             generation: f.layout.generation,
             from_frame: f.layout.from_frame,
-            admit_keys: self.admit_keys.clone(),
+            admit_keys: self.keys.admit.clone(),
         });
         self.out.ec2_layout.send_if_modified(|cur| {
             let changed = *cur != ec2_layout;
@@ -482,7 +486,7 @@ impl Actor {
             changed
         });
         let broadcast_layout = broadcast::layout(&self.state).map(|l| Layout {
-            admit_keys: self.admit_keys.clone(),
+            admit_keys: self.keys.admit.clone(),
             ..l
         });
         self.out.broadcast_layout.send_if_modified(|cur| {
@@ -781,14 +785,6 @@ impl Actor {
             Cmd::Sky { reply } => {
                 let _ = reply.send(fleet_core::apply::sky(&self.state));
             }
-            Cmd::AdmitKeys(keys) => {
-                self.admit_keys = keys;
-                self.dispatch_agents();
-            }
-            Cmd::MirrorKeys(keys) => {
-                self.mirror_keys = keys;
-                self.dispatch_agents();
-            }
             Cmd::PosterPlan { reply } => {
                 let f = &self.state.fleet;
                 // Starting tiles (a race, a first launch) are black until they run.
@@ -799,11 +795,11 @@ impl Actor {
                 let d = &f.director;
                 // Only regions of the image: a host without one (its GPUs all on standby)
                 // and the EC2 side with no tile never send a frame, and the capture waits
-                // for every source. A host aggregator is read at its published name when
-                // it has one (IPv4 first): the URL its agent reported can be an address
-                // only that host reaches. A region with no aggregator (a fleet that streams
-                // direct runs none) is read from its placed tiles, at their published IPv6
-                // names first, as the broadcast reads them; a lent tile is left black.
+                // for every source. A host aggregator is read at its published name (IPv4
+                // first), or with no published names (a local run) at the URL its agent
+                // reported, which only that host reaches. A region with no aggregator to read
+                // is read from its placed tiles, at their published IPv6 names first, as the
+                // broadcast reads them; a lent tile is left black.
                 let tile = |s: &fleet_core::state::Slot| {
                     let rect = s.rect?;
                     if s.claim.is_some() {
@@ -815,7 +811,7 @@ impl Actor {
                 let mut sources: Vec<String> = Vec::new();
                 for h in f.hosts.values().filter(|h| h.region.is_some()) {
                     let (v6, v4) = fleet_core::view::host_aggregate_urls(&self.state, h);
-                    match v4.or(v6).or_else(|| h.aggregate_url.clone()) {
+                    match v4.or(v6) {
                         Some(u) => sources.push(u),
                         None => sources.extend(
                             f.slots
@@ -841,7 +837,8 @@ impl Actor {
                 // admission keys, as a holder of a direct token, sent as each stream's
                 // first message.
                 let admit = self
-                    .admit_keys
+                    .keys
+                    .admit
                     .first()
                     .and_then(|h| admission::AdmitKey::from_hex(h))
                     .map(|key| {
@@ -1117,6 +1114,8 @@ fn set_at(event: &mut Event, t: u64) {
         | Event::Burn { at, .. }
         | Event::BudgetDrill { at, .. }
         | Event::HostsExpected { at, .. }
+        | Event::HostLaunched { at, .. }
+        | Event::HostsRetired { at, .. }
         | Event::Ec2Health { at, .. }
         | Event::LambdaHealth { at, .. }
         | Event::Published { at, .. } => *at = t,
@@ -1193,16 +1192,6 @@ impl Handle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
-    }
-
-    /// Have renderers and aggregators check direct tokens made with these keys.
-    pub async fn set_admit_keys(&self, keys: Vec<String>) {
-        let _ = self.cmds.send(Cmd::AdmitKeys(keys)).await;
-    }
-
-    /// Have phone streamers check GPU mirror tokens made with these keys.
-    pub async fn set_mirror_keys(&self, keys: Vec<String>) {
-        let _ = self.cmds.send(Cmd::MirrorKeys(keys)).await;
     }
 
     pub async fn poster_plan(&self) -> Option<poster::Plan> {
@@ -1305,7 +1294,7 @@ pub struct Names {
 }
 
 /// Start the actor, the tick timer and the EC2 driver; returns the handle the transports
-/// use and the actor task.
+/// use and the actor task. It has no keys, so it admits nobody to a stream ([`start_with_groups`]).
 pub fn start(
     state: State,
     store: Option<store::StoreTx>,
@@ -1334,22 +1323,27 @@ pub fn start_with_lambda(
         ec2,
         lambda,
         ec2_aggregate_local,
-        power.into_iter().collect(),
+        power.into_iter().collect::<Vec<_>>(),
         names,
+        Keys::default(),
     )
 }
 
 /// [`start_with_lambda`] with any number of host groups (`groups`): the GPU hosts, pages
 /// mode's host and the Starts host, each launched and terminated by its own [`hosts::run`],
-/// the first two over the fleet's power state and the last over the demand for it.
+/// the first two over the fleet's power state and the last over the demand for it; and the `keys`
+/// its scenes and layouts carry. Regions that only hold hosts of an earlier start are emptied
+/// ([`hosts::retire`]).
+#[allow(clippy::too_many_arguments)]
 pub fn start_with_groups(
     state: State,
     store: Option<store::StoreTx>,
     ec2: Option<Arc<dyn ec2::Ec2Driver>>,
     lambda: Option<Arc<dyn ec2::Ec2Driver>>,
     ec2_aggregate_local: Option<String>,
-    groups: Vec<hosts::HostConfig>,
+    groups: impl Into<hosts::HostGroups>,
     names: Option<Names>,
+    keys: Keys,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
     start_with_clock(
         state,
@@ -1359,6 +1353,7 @@ pub fn start_with_groups(
         ec2_aggregate_local,
         groups,
         names,
+        keys,
         Box::new(now_ms),
     )
 }
@@ -1371,8 +1366,9 @@ pub fn start_with_clock(
     ec2: Option<Arc<dyn ec2::Ec2Driver>>,
     lambda: Option<Arc<dyn ec2::Ec2Driver>>,
     ec2_aggregate_local: Option<String>,
-    groups: Vec<hosts::HostConfig>,
+    groups: impl Into<hosts::HostGroups>,
     names: Option<Names>,
+    keys: Keys,
     clock: Box<dyn Fn() -> u64 + Send>,
 ) -> (Handle, tokio::task::JoinHandle<()>) {
     let (cmds, rx) = mpsc::channel(4096);
@@ -1386,6 +1382,10 @@ pub fn start_with_clock(
     let (broadcast_layout_tx, broadcast_layout_rx) = watch::channel(None);
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let (starts_power_tx, starts_power_rx) = watch::channel(starts_power(&state).to_string());
+    let hosts::HostGroups {
+        launched: groups,
+        retired,
+    } = groups.into();
     let mut draining_tx = DrainNotices::default();
     let draining_rx: Vec<_> = groups.iter().map(|_| draining_tx.subscribe()).collect();
     let mut hellos_tx = AgentHellos::default();
@@ -1394,10 +1394,25 @@ pub fn start_with_clock(
     let (budget_tx, budget_rx) = watch::channel(state.fleet.budget.body());
     let (owned_tx, owned_rx) = watch::channel(store.is_none());
     let mut state = state;
+    // Hosts launched just before this start, which EC2's lists may not name yet.
+    let now = clock();
+    let launched: Vec<_> = groups
+        .iter()
+        .map(|g| hosts::launched_before(&state.fleet.host_launches, g.class, &g.regions, now))
+        .collect();
+    // Kept in the state, so a later start without a group's templates still finds its hosts.
+    for g in &groups {
+        let known = &mut state.fleet.host_regions;
+        known
+            .entry(g.class.purpose().into())
+            .or_default()
+            .extend(g.regions.iter().cloned());
+    }
     // With named launches, tiles' frame URLs are the launches' published names.
     state.config.names_published = names.is_some();
     let actor = Actor::new(
         state,
+        keys,
         Outputs {
             snapshot: snap_tx,
             ec2: ec2_tx,
@@ -1472,20 +1487,25 @@ pub fn start_with_clock(
             }
         });
     }
-    for ((cfg, draining), hellos) in groups.into_iter().zip(draining_rx).zip(hellos_rx) {
+    let channels = draining_rx.into_iter().zip(hellos_rx).zip(launched);
+    for (cfg, ((draining, hellos), recent)) in groups.into_iter().zip(channels) {
         // The Starts host runs while it is watched, the other classes while the fleet is awake.
         let power = match cfg.class {
             hosts::HostClass::Starts => starts_power_rx.clone(),
             hosts::HostClass::Gpu | hosts::HostClass::Renders => power_rx.clone(),
         };
-        tokio::spawn(hosts::run(
+        tokio::spawn(hosts::run_from(
             cfg,
             power,
             draining,
             hellos,
             hosts_owned.clone(),
+            recent,
             handle.clone(),
         ));
+    }
+    for r in retired {
+        tokio::spawn(hosts::retire(r, hosts_owned.clone(), handle.clone()));
     }
     (handle, task)
 }
@@ -1552,6 +1572,25 @@ pub fn power_managed(args: &FleetCoordArgs) -> bool {
         || !args.renders_templates.is_empty()
         || !args.starts_templates.is_empty()
         || args.sleep_when_idle
+}
+
+/// Whether nothing can render the wall: the only hosts it launches are pages mode's and the
+/// Starts host, it has no EC2 or Lambda tile and starts no agent, and no fixed host may dial
+/// it (with a host group every other name is refused).
+pub fn no_wall(args: &FleetCoordArgs) -> bool {
+    !(args.renders_templates.is_empty() && args.starts_templates.is_empty())
+        && args.host_templates.is_empty()
+        && args.ec2 == crate::cli::FleetEc2::None
+        && args.lambda == crate::cli::FleetLambda::None
+        && args.agent_cmds.is_empty()
+        && fixed_hosts(&args.fixed_hosts).is_empty()
+}
+
+/// The names `--fixed-host` gives. An empty one, which an empty `FLEET_FIXED_HOSTS` parses to,
+/// names no host.
+pub fn fixed_hosts(names: &[String]) -> Vec<String> {
+    let names = names.iter().map(|h| h.trim());
+    names.filter(|h| !h.is_empty()).map(String::from).collect()
 }
 
 /// Whether this coordinator has a Starts host class: it was given a `--starts-template`.
@@ -1738,11 +1777,27 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     };
     // The host groups, checked before anything starts.
     let groups = host_groups(&args)?;
+    if let Some(id) = fixed_hosts(&args.fixed_hosts)
+        .iter()
+        .find(|h| h.starts_with("i-"))
+    {
+        bail!("--fixed-host {id} names an instance id, whose agent is checked by its tags and address; a fixed host is one the coordinator does not launch");
+    }
     if args.ec2_aggregate_listen.is_some()
         && args.ec2_aggregate_url.is_none()
         && !args.ec2_aggregate_tls
     {
         bail!("--ec2-aggregate-listen needs --ec2-aggregate-url or --ec2-aggregate-tls (how browsers reach it)");
+    }
+    // The aggregators run beside the coordinator, which would refuse any other `--listen` at
+    // every start.
+    for (option, addr) in [
+        ("--ec2-aggregate-listen", &args.ec2_aggregate_listen),
+        ("--broadcast-listen", &args.broadcast_listen),
+    ] {
+        if let Some(addr) = addr {
+            crate::fleet::plain::addresses(option, addr).await?;
+        }
     }
     let secrets_region = || {
         args.secrets_region
@@ -1778,6 +1833,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         camera_seed: args.camera_seed,
         max_borrowed: args.max_borrowed,
         power_managed: power_managed(&args),
+        no_wall: no_wall(&args),
         starts_class: starts_class(&args),
         idle_scale_down_secs: args.idle_scale_down,
         sleep_without_new_viewer_secs: args.sleep_without_new_viewer,
@@ -1795,7 +1851,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
     }
     // What the certificate covers, where its DNS-01 records go, and the tiles' health zone.
     let tls = cert::plan(&args)?;
-    let meter = spend::meter(&args)?;
+    let mut meter = spend::meter(&args)?;
     let checker: Arc<dyn text_check::TextChecker> = match args.text_check {
         FleetTextCheck::None => Arc::new(text_check::NoCheck),
         FleetTextCheck::Bedrock => {
@@ -1850,6 +1906,14 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             None => (State::new(config, now_ms()), None),
         },
     };
+    // Regions an earlier start launched hosts in and no template names now.
+    let groups = hosts::HostGroups::with_retired(groups, &state.fleet.host_regions, |class| {
+        let driver = hosts::AwsHosts::without_templates(args.fleet_name.clone(), class)?;
+        Ok(Arc::new(driver))
+    })?;
+    if let Some(m) = &mut meter {
+        m.retire(&groups.retired);
+    }
     // The renderers' scene token, from the certificate secret (fleet/PROTOCOL.md, "Access").
     let scene_token = match &args.tls_secret {
         Some(secret) => {
@@ -1942,28 +2006,29 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             )))
         }
     };
-    let ec2_local = args.ec2_aggregate_listen.as_ref().map(|l| {
-        format!(
-            "ws://{}/frames",
-            crate::fleet::aggregate::child::connect_addr(l)
-        )
-    });
-    // With host templates the coordinator launches its GPU hosts, so a dialed agent must be on
-    // one of them.
-    let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.is_empty()).then(|| {
-        Arc::new(agents::FleetHosts {
-            groups: groups
-                .iter()
-                .map(|p| agents::FleetGroup {
-                    class: p.class,
-                    driver: p.driver.clone(),
-                    regions: p.regions.clone(),
-                    failures: Some(p.hello_failures.reporter()),
-                })
-                .collect(),
-            fleet: args.fleet_name.clone(),
-        }) as Arc<dyn agents::AgentIdentity>
-    });
+    let ec2_local = args
+        .ec2_aggregate_listen
+        .as_ref()
+        .map(|l| format!("ws://{l}/frames"));
+    // With host templates the coordinator launches its hosts, so a dialed agent must be on one
+    // of them or on a fixed host named to it.
+    let agent_identity: Option<Arc<dyn agents::AgentIdentity>> = (!groups.launched.is_empty())
+        .then(|| {
+            Arc::new(agents::FleetHosts {
+                groups: groups
+                    .launched
+                    .iter()
+                    .map(|p| agents::FleetGroup {
+                        class: p.class,
+                        driver: p.driver.clone(),
+                        regions: p.regions.clone(),
+                        failures: Some(p.hello_failures.reporter()),
+                    })
+                    .collect(),
+                fixed: fixed_hosts(&args.fixed_hosts),
+                fleet: args.fleet_name.clone(),
+            }) as Arc<dyn agents::AgentIdentity>
+        });
     let access = match &args.access_team_domain {
         Some(team) => {
             anyhow::ensure!(
@@ -2053,8 +2118,13 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         .into_iter()
         .chain(lambda.clone().map(|d| ("Lambda", d)))
         .collect();
+    // Direct streams are for viewers the coordinator admitted: renderers and aggregators check
+    // the direct token made with this key, with or without a broadcast. The GPU mirror is
+    // checked too: only a phone's holder receives it.
+    let mut gate = admission::Gate::open();
+    let keys = admission_keys(&gate);
     let (handle, _actor) =
-        start_with_groups(state, store_tx, ec2, lambda, ec2_local, groups, names);
+        start_with_groups(state, store_tx, ec2, lambda, ec2_local, groups, names, keys);
     if let Some(obj) = budget_drill {
         tokio::spawn(spend::watch_drill(obj, handle.clone()));
     }
@@ -2132,7 +2202,6 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
             || {},
         ));
     }
-    let mut gate = admission::Gate::open();
     let mut broadcast_probe: Option<Arc<dyn metrics::BroadcastSource>> = None;
     if let Some(listen) = &args.broadcast_listen {
         let json = match (&args.broadcast_secret, &args.broadcast_file) {
@@ -2260,12 +2329,6 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         decoder,
         encoder,
     ));
-    // Direct streams are for viewers the coordinator admitted: renderers and aggregators check
-    // the direct token made with this key, with or without a broadcast. The GPU mirror is
-    // checked too: only a phone's holder receives it.
-    let (admit, mirror) = admission_keys(&gate);
-    handle.set_admit_keys(admit).await;
-    handle.set_mirror_keys(mirror).await;
     let cfg = live::LiveConfig {
         checker,
         allowed_origins: args.allowed_origins,
@@ -2363,6 +2426,58 @@ mod power_tests {
         }
     }
 
+    /// Pages mode's or the Starts host alone leaves no wall to wait for; anything that can
+    /// render one, launched, started or admitted, does not.
+    #[test]
+    fn a_coordinator_with_only_pages_or_starts_hosts_has_no_wall() {
+        for class in ["renders", "starts"] {
+            let (template, subnet) = (format!("--{class}-template"), format!("--{class}-subnet"));
+            let group = [template.as_str(), "us-east-1:t", &subnet, "us-east-1:s"];
+            assert!(super::no_wall(&coord(&group)), "{class}");
+            for wall in [
+                vec![
+                    "--host-template",
+                    "us-east-1:t",
+                    "--host-subnet",
+                    "us-east-1:s",
+                ],
+                vec!["--ec2", "fake"],
+                vec!["--agent-cmd", "fcvm fleet agent --stdio"],
+                vec!["--fixed-host", "lab-box"],
+            ] {
+                let args = [&group[..], &wall].concat();
+                assert!(!super::no_wall(&coord(&args)), "{class} {wall:?}");
+            }
+        }
+        assert!(!super::no_wall(&coord(&[])));
+        assert!(!super::no_wall(&coord(&["--sleep-when-idle"])));
+    }
+
+    /// An empty `--fixed-host`, which is what an empty `FLEET_FIXED_HOSTS` parses to, or an
+    /// empty name in it, admits no host and is no wall.
+    #[test]
+    fn an_empty_fixed_host_names_no_host() {
+        let starts = [
+            "--starts-template",
+            "us-east-1:t",
+            "--starts-subnet",
+            "us-east-1:s",
+            "--fixed-host",
+            "",
+        ];
+        let args = coord(&starts);
+        assert_eq!(args.fixed_hosts, [""]);
+        assert_eq!(
+            super::fixed_hosts(&args.fixed_hosts),
+            Vec::<String>::new(),
+            "{:?}",
+            args.fixed_hosts
+        );
+        assert!(super::no_wall(&args));
+        let args = coord(&["--fixed-host", "lab-box, ,lab-2"]);
+        assert_eq!(super::fixed_hosts(&args.fixed_hosts), ["lab-box", "lab-2"]);
+    }
+
     #[test]
     fn the_fleet_sleeps_with_host_templates_or_when_told_to() {
         assert!(!super::power_managed(&coord(&[])));
@@ -2373,6 +2488,32 @@ mod power_tests {
             "--host-subnet",
             "us-east-1:subnet-0123456789abcdef0"
         ])));
+    }
+
+    /// The aggregators the coordinator runs beside itself listen on loopback: another address is
+    /// refused at its start, naming the option, not left to a child that exits at every start.
+    #[tokio::test]
+    async fn an_aggregator_listener_off_loopback_is_refused_at_the_start() {
+        for (option, with) in [
+            (
+                "--ec2-aggregate-listen",
+                ["--ec2-aggregate-url", "ws://192.0.2.7:1/frames"],
+            ),
+            ("--broadcast-listen", ["--broadcast-file", "/nonexistent"]),
+        ] {
+            for addr in ["0.0.0.0:20300", "[::]:20300", "192.0.2.7:20300"] {
+                let args = coord(&[option, addr, with[0], with[1]]);
+                let e = tokio::time::timeout(std::time::Duration::from_secs(60), super::run(args))
+                    .await
+                    .expect("the coordinator started with it")
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    e.starts_with(&format!("{option} {addr} is not a loopback address")),
+                    "{e}"
+                );
+            }
+        }
     }
 
     /// The two limits of the arrival rule come from their flags or from the environment (the
@@ -2723,7 +2864,7 @@ mod store_tests {
             max_tiles: 1,
             ..Config::default()
         };
-        let mut actor = Actor::new(State::new(cfg, 0), out, Box::new(|| 1_000));
+        let mut actor = Actor::new(State::new(cfg, 0), Keys::default(), out, Box::new(|| 1_000));
         let hello: Event = serde_json::from_value(serde_json::json!({"at": 0, "type": "agent",
             "host": "h1", "msg": {"type": "hello", "host": "h1", "arch": "x86_64",
             "capacity": 2, "gpus": [{"name": "Tesla T4", "sbdf": "0000:01:00.0"},
@@ -2791,7 +2932,12 @@ mod store_tests {
             names_published: true,
             ..Config::default()
         };
-        let mut actor = Actor::new(State::new(config, 0), out, Box::new(|| 1_000));
+        let mut actor = Actor::new(
+            State::new(config, 0),
+            Keys::default(),
+            out,
+            Box::new(|| 1_000),
+        );
         let host = "i-0123456789abcdef0";
         let agent = |msg: serde_json::Value| -> Event {
             serde_json::from_value(serde_json::json!({
@@ -2898,7 +3044,7 @@ mod store_tests {
             light_interval_ms: 0,
             ..Config::default()
         };
-        let mut actor = Actor::new(State::new(cfg, 0), out, Box::new(|| 1_000));
+        let mut actor = Actor::new(State::new(cfg, 0), Keys::default(), out, Box::new(|| 1_000));
         let light = |i: usize| Event::Intent {
             at: 0,
             viewer: "v-1".into(),
@@ -2990,12 +3136,35 @@ mod admission_key_tests {
     fn direct_streams_are_checked_with_or_without_a_broadcast() {
         let open = admission::Gate::open();
         assert_eq!(open.seats.capacity(), None, "no broadcast");
-        let (admit, mirror) = admission_keys(&open);
-        assert_eq!(admit, vec![open.key.hex()]);
-        assert_eq!(mirror, vec![open.key.hex()]);
+        let keys = admission_keys(&open);
+        assert_eq!(keys.admit, vec![open.key.hex()]);
+        assert_eq!(keys.mirror, vec![open.key.hex()]);
         let mut broadcast = admission::Gate::open();
         broadcast.seats = admission::Seats::new(Some(500));
-        assert_eq!(admission_keys(&broadcast).0, vec![broadcast.key.hex()]);
+        assert_eq!(admission_keys(&broadcast).admit, vec![broadcast.key.hex()]);
+    }
+
+    /// `run` starts the actor with the keys of the gate `/live` signs with. The actor's tick and
+    /// the EC2 driver dispatch from its start on, so keys that came later would miss the first
+    /// scenes. No runtime test reaches `run`.
+    #[test]
+    fn run_starts_the_actor_with_its_gates_keys() {
+        let src = include_str!("mod.rs");
+        let run = &src[src.find("\npub async fn run(").expect("run")..];
+        let run = &run[..run.find("\n}\n").expect("the end of run")];
+        let at = |what: &str| {
+            assert_eq!(run.matches(what).count(), 1, "{what}");
+            run.find(what).unwrap()
+        };
+        let gate = at("admission::Gate::open()");
+        let keys = at("let keys = admission_keys(&gate);");
+        let start = at("start_with_groups(");
+        assert!(gate < keys && keys < start, "the keys come first");
+        let call = &run[start..];
+        let args = &call[..call.find(';').unwrap()];
+        assert!(args.contains("keys"), "the actor gets them: {args}");
+        assert!(start < at("gate: Arc::new(gate)"), "the same gate serves");
+        assert!(!run.contains("gate.key ="), "its key is never replaced");
     }
 }
 
