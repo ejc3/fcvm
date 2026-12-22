@@ -25,7 +25,8 @@ async function serving(urls: string[], token: string | null = null): Promise<Sta
   client.setHosts(urls.map((url, i) => ({ host: `h${i}`, urls: [url] })));
   client.start();
   await vi.waitFor(() => expect(client!.hasAuditOrigin(urls[0]!)).toBe(true), 30_000);
-  await vi.waitFor(() => expect(client!.state.lastSummary).not.toBeNull(), 30_000);
+  // The host's first second can end with no record in it.
+  await vi.waitFor(() => expect(client!.state.lastSummary?.verifiedCount ?? 0).toBeGreaterThan(0), 30_000);
   return client;
 }
 
@@ -33,11 +34,11 @@ it("each fetch has a grant of its own, in a header and never in the URL", async 
   const { url } = await newHost();
   const c = await serving([url]);
   const asked = vi.spyOn(globalThis, "fetch");
-  const sec = c.state.lastSummary!.secUnix;
+  const { secUnix: sec, verifiedCount } = c.state.lastSummary!;
   const first = await c.fetchAudit(url, sec);
   const again = await c.fetchAudit(url, sec);
   expect(first).toBe(again);
-  expect(first!.trim().split("\n").length).toBeGreaterThan(10);
+  expect(first!.trim().split("\n").length).toBe(verifiedCount);
   const grants = asked.mock.calls.map(([to, init]) => {
     expect(String(to)).toBe(`${url.replace("ws:", "http:").replace("/starts/v1", "")}/starts/audit`);
     return (init!.headers as Record<string, string>)["authorization"];
