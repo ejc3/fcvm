@@ -93,34 +93,26 @@ const SWEEP_EVERY: std::time::Duration = crate::sweep::STATE.every;
 /// (`StateManager::index_dir`).
 const INDEX_STAGING_PREFIX: &str = ".index-staging.";
 
-/// Hand the directory `dir`, just made by root, to the owner of `state_dir`. Through a
-/// descriptor opened without following links, so a link planted at the path cannot have
-/// something else handed away. A refusal (a fuse-pipe mapped store refuses chown) is
-/// logged: the owner's next write then fails with a clear EACCES.
-fn hand_to_state_dir_owner(state_dir: &Path, dir: &Path) {
+/// Hand the directory `dir`, just made in the state directory or a bucket of it, to the owner
+/// of the directory it is in, when this process is root and the owner is not. That is the
+/// state directory's owner, whom every directory below it was handed to. The directory is
+/// opened without following a link and handed only if it is in the one that names the owner
+/// (`storage::handover::hand_new_file`), so a link planted on the way to it gives nothing
+/// away. A refusal (a fuse-pipe mapped store refuses chown) is logged: the owner's next write
+/// then fails with a clear EACCES.
+fn hand_index_dir(dir: &Path) {
     use nix::fcntl::OFlag;
-    use std::os::unix::fs::MetadataExt;
-    let handed = std::fs::metadata(state_dir)
-        .map_err(anyhow::Error::from)
-        .and_then(|owner| {
-            let fd = nix::fcntl::open(
-                dir,
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                nix::sys::stat::Mode::empty(),
-            )?;
-            nix::unistd::fchown(
-                &fd,
-                Some(nix::unistd::Uid::from_raw(owner.uid())),
-                Some(nix::unistd::Gid::from_raw(owner.gid())),
-            )?;
-            Ok(())
-        });
-    if let Err(error) = handed {
-        tracing::warn!(
+    match nix::fcntl::open(
+        dir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    ) {
+        Ok(fd) => crate::storage::handover::hand_new_file(&fd, dir),
+        Err(error) => tracing::warn!(
             dir = %dir.display(),
             %error,
             "cannot hand an index directory to the state directory's owner"
-        );
+        ),
     }
 }
 
@@ -1734,7 +1726,7 @@ impl StateManager {
         if nix::unistd::geteuid().is_root() {
             // The state directory's owner must be able to remove the token once this
             // process is gone, as root can remove the owner's.
-            hand_to_state_dir_owner(self.dir(), claim);
+            hand_index_dir(claim);
         }
         let token_path = claim.join(token.file_name());
         let content = serde_json::json!({
@@ -1946,7 +1938,7 @@ impl StateManager {
         make_dir_0755(&staging)
             .with_context(|| format!("making the directory {}", dir.display()))?;
         if nix::unistd::geteuid().is_root() {
-            hand_to_state_dir_owner(self.dir(), &staging);
+            hand_index_dir(&staging);
         }
         let published = rename_noreplace(&staging, &dir);
         // Gone after a rename; left when another process published the directory first.
@@ -5792,5 +5784,51 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+}
+
+/// Root in a state directory that another user owns.
+#[cfg(all(test, feature = "privileged-tests"))]
+mod planted_link_tests {
+    use super::*;
+    use std::os::unix::fs::{chown, symlink, MetadataExt};
+
+    /// The state directory's owner can put a link to a directory of root's where root is about
+    /// to make a bucket or a name claim. What root makes through it stays root's. RED BEFORE
+    /// THE FIX: both were given to the state directory's owner, where the link leads.
+    #[test]
+    fn a_link_in_the_state_directory_gives_nothing_of_roots_away() {
+        const OWNER: u32 = 54321;
+        let root = tempfile::tempdir().unwrap();
+        let (state, victim) = (root.path().join("state"), root.path().join("victim"));
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        chown(&state, Some(OWNER), Some(OWNER)).unwrap();
+        let manager = StateManager::new(state.clone());
+        let uid = |path: &Path| std::fs::symlink_metadata(path).unwrap().uid();
+        let token = NameToken {
+            pid: 1,
+            start: 1,
+            vm_id: "vm-1".to_string(),
+        };
+        let claim_in = |bucket: &Path| {
+            let (claim, slot) = (bucket.join(".claim.1.1.vm-1"), bucket.join("slot"));
+            manager
+                .rename_claim_onto_slot("name", &token, &claim, &slot, || {})
+                .unwrap();
+            uid(&slot)
+        };
+
+        // Control: what root makes in directories of the owner's is the owner's.
+        let names = manager.shared_dir(&state, NAMES_DIR).unwrap();
+        let bucket = manager.shared_dir(&names, "ab").unwrap();
+        assert_eq!((uid(&names), uid(&bucket)), (OWNER, OWNER));
+        assert_eq!(claim_in(&bucket), OWNER);
+
+        let link = state.join("link");
+        symlink(&victim, &link).unwrap();
+        manager.shared_dir(&link, "ab").unwrap();
+        let made = (uid(&victim.join("ab")), claim_in(&link));
+        assert_eq!(made, (0, 0), "uids of the bucket and of the claim");
     }
 }

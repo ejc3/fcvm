@@ -642,25 +642,6 @@ fn place_dir(runtime: &RuntimeDir) -> Result<&Path> {
     })
 }
 
-/// Give the directory `dir`, just made by root, to `owner`. Through a descriptor opened
-/// without following links, so a link planted at the path cannot have something else
-/// given away.
-fn hand_to(dir: &Path, owner: (u32, u32)) -> Result<()> {
-    use nix::fcntl::OFlag;
-    let fd = nix::fcntl::open(
-        dir,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )
-    .with_context(|| format!("opening {}", dir.display()))?;
-    nix::unistd::fchown(
-        &fd,
-        Some(nix::unistd::Uid::from_raw(owner.0)),
-        Some(nix::unistd::Gid::from_raw(owner.1)),
-    )
-    .with_context(|| format!("giving {} to uid {}", dir.display(), owner.0))
-}
-
 /// Make the directory `dir` with `mode` if it is missing, and when root makes it for
 /// another user's store, give it to that user. One that exists is used as it is.
 ///
@@ -698,53 +679,23 @@ fn make_owned_dir(dir: &Path, mode: u32, owner: (u32, u32)) -> Result<()> {
     let name = dir
         .file_name()
         .with_context(|| format!("{} has no name", dir.display()))?;
-    let staging = parent.join(format!(
-        ".{}.staging.{}",
-        name.to_string_lossy(),
-        uuid::Uuid::new_v4()
-    ));
-    let made = (|| -> Result<()> {
-        std::fs::DirBuilder::new()
-            .mode(mode)
-            .create(&staging)
-            .with_context(|| format!("making {}", staging.display()))?;
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("setting the mode of {}", staging.display()))?;
-        hand_to(&staging, owner)?;
-        #[cfg(test)]
-        give_away_hook::run(dir);
-        match rename_noreplace(&staging, dir) {
-            Ok(()) => Ok(()),
-            // Another command made it first.
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
-            Err(error) => Err(error)
-                .with_context(|| format!("renaming {} to {}", staging.display(), dir.display())),
-        }
-    })();
-    let _ = std::fs::remove_dir(&staging);
-    made
-}
-
-/// `rename(from, to)` that fails with EEXIST instead of replacing what is at `to`.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both are NUL-terminated paths that outlive the call.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    let heir = crate::storage::handover::Heir {
+        uid: owner.0,
+        gid: owner.1,
     };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    let parent = crate::storage::handover::open_to_make_for(parent, heir)?;
+    crate::storage::handover::make_dir_for_with(
+        &parent,
+        name,
+        dir,
+        heir,
+        Some(mode),
+        |_| {},
+        || {
+            #[cfg(test)]
+            give_away_hook::run(dir);
+        },
+    )
 }
 
 /// A test's look at the moment root has made a directory for its owner and given it away,
@@ -2581,5 +2532,60 @@ mod tests {
         // directory.
         remove_orphans(&fixture.on_store(&boot));
         assert!(fixture.data.exists() && fixture.store().exists());
+    }
+
+    /// Root makes a runtime directory for the store's owner, whom it read before. A link of
+    /// theirs above it that leads to a directory of root's gets them nothing there; one that
+    /// leads to a directory of their own is followed. RED BEFORE THE FIX: the directory was
+    /// made and given to them where the link leads.
+    #[cfg(feature = "privileged-tests")]
+    #[test]
+    fn a_link_of_the_owners_gets_no_directory_made_in_a_directory_of_roots() {
+        use std::os::unix::fs::{chown, symlink, MetadataExt};
+        const OWNER: u32 = 54321;
+        let root = tempfile::tempdir().unwrap();
+        let (theirs, victim) = (root.path().join("theirs"), root.path().join("victim"));
+        let target = theirs.join("target");
+        for dir in [&theirs, &victim, &target] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        chown(&theirs, Some(OWNER), Some(OWNER)).unwrap();
+        chown(&target, Some(OWNER), Some(OWNER)).unwrap();
+        let host = Host {
+            boot_id: "boot-1".to_string(),
+            euid: 0,
+        };
+        let make = |dir: &Path| make_dir(dir, 0o755, (OWNER, OWNER), &host);
+
+        symlink(&victim, theirs.join("run")).unwrap();
+        let refused = make(&theirs.join("run/boot-1"));
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "given away");
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("without symbolic links"), "{error}");
+
+        // The parent swapped once it is open: the directory is made in the one opened.
+        let (store, aside) = (theirs.join("store"), theirs.join("aside"));
+        std::fs::create_dir(&store).unwrap();
+        chown(&store, Some(OWNER), Some(OWNER)).unwrap();
+        let (from, to, link) = (store.clone(), aside.clone(), victim.clone());
+        crate::storage::handover::owner_read_hook::set(move || {
+            std::fs::rename(&from, &to).unwrap();
+            symlink(&link, &from).unwrap();
+        });
+        make(&store.join("run")).unwrap();
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "given away");
+        assert_eq!(std::fs::metadata(aside.join("run")).unwrap().uid(), OWNER);
+
+        // Controls: a link to a directory of their own, and a directory of root's by its path.
+        symlink(&target, theirs.join("own")).unwrap();
+        for dir in [theirs.join("own/boot-1"), victim.join("fcvm-54321")] {
+            make(&dir).unwrap();
+            let meta = std::fs::metadata(&dir).unwrap();
+            assert_eq!(
+                (meta.uid(), meta.mode() & 0o7777),
+                (OWNER, 0o755),
+                "{dir:?}"
+            );
+        }
     }
 }

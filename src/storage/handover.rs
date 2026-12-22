@@ -180,16 +180,41 @@ pub fn hand_new_file(file: &impl AsFd, path: &Path) {
 ///
 /// Any other failure is returned with nothing made at `name`.
 pub fn make_dir_for(parent: &impl AsFd, name: &OsStr, path: &Path, heir: Heir) -> Result<()> {
-    make_dir_for_with(parent, name, path, heir, |_| {}, || {})
+    make_dir_for_with(parent, name, path, heir, None, |_| {}, || {})
+}
+
+/// The directory `dir`, open, for root to make a directory in that it gives to `heir`, whose
+/// owner is known from elsewhere than `dir` (the owner of a store, for its runtime directory).
+///
+/// In a directory of `heir`'s own nothing is given away that is not theirs to have. Any other
+/// directory (`/run`, an operator's base) has to be reached without following a link: `heir`
+/// can put one in a directory above, and root would make them a directory wherever it leads.
+pub fn open_to_make_for(dir: &Path, heir: Heir) -> Result<OwnedFd> {
+    if let Some(owned) = OwnedDir::open(dir).filter(|owned| owned.heir.uid == heir.uid) {
+        return Ok(owned.dir);
+    }
+    let how = nix::fcntl::OpenHow::new()
+        .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS);
+    nix::fcntl::openat2(nix::fcntl::AT_FDCWD, dir, how).with_context(|| {
+        format!(
+            "opening {} to make a directory for uid {} in it: it is not theirs, so it must be \
+             named by a path without symbolic links",
+            dir.display(),
+            heir.uid
+        )
+    })
 }
 
 /// [`make_dir_for`], calling `made` with the private name right after the mkdir and
-/// `publishing` right before the rename (for tests).
-fn make_dir_for_with(
+/// `publishing` right before the rename (for tests). With `exactly` the directory has those
+/// permission bits, whatever the umask and the parent say.
+pub fn make_dir_for_with(
     parent: &impl AsFd,
     name: &OsStr,
     path: &Path,
     heir: Heir,
+    exactly: Option<u32>,
     made: impl FnOnce(&str),
     publishing: impl FnOnce(),
 ) -> Result<()> {
@@ -211,7 +236,7 @@ fn make_dir_for_with(
             "the directory at its private name is not the one just made"
         );
         // A setgid parent passes the bit on, and a plain mkdir keeps it.
-        let bits = mode | (stat.st_mode & libc::S_ISGID);
+        let bits = exactly.unwrap_or(mode | (stat.st_mode & libc::S_ISGID));
         nix::sys::stat::fchmod(&dir, Mode::from_bits_truncate(bits))?;
         heir.hand_file(&dir)?;
         publishing();
@@ -482,7 +507,15 @@ mod tests {
         };
         let path = store.join("snapshots");
         let make = |made: &dyn Fn(&str), publishing: &dyn Fn()| {
-            super::make_dir_for_with(&parent, "snapshots".as_ref(), &path, heir, made, publishing)
+            super::make_dir_for_with(
+                &parent,
+                "snapshots".as_ref(),
+                &path,
+                heir,
+                None,
+                made,
+                publishing,
+            )
         };
         let names = || {
             let mut names: Vec<_> = std::fs::read_dir(&store)
