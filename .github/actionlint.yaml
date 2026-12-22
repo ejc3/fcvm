@@ -8,6 +8,9 @@ paths:
   .github/workflows/fleet-pages-smoke.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/fleet-starts-smoke.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/fleet-coordinator-deploy.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'

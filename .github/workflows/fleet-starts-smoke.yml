@@ -1,0 +1,94 @@
+name: Fleet Starts smoke
+
+# Staging's own Starts host, as a viewer of Starts mode gets it: the viewer says it shows Starts
+# (`starts: true`), which makes the coordinator launch the host, then waits for a host of its own
+# with both names, proves its stream over IPv6 and over an IPv4-only network, and counts verified
+# starts from the tick records over a window (stage-smoke.py --starts-host). The viewer withdraws
+# at the end, so the host goes after its linger. It is its own workflow because the Starts host
+# sits outside the GPU image release's placement, as the Pages host does.
+# Staging only: prod runs no Starts host yet.
+
+on:
+  schedule:
+    - cron: '41 16 * * *'
+  workflow_dispatch:
+    inputs:
+      settle_seconds:
+        description: "How long each viewer waits for the Starts host to publish both names"
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+jobs:
+  ipv6:
+    name: IPv6 viewer
+    if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64]
+    environment: fleet-stage-deploy
+    timeout-minutes: 60
+    # The viewer smoke's group: its relaunches and take-overs must not race these probes.
+    concurrency:
+      group: fleet-viewer-smoke
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Fix workspace permissions (pre-checkout)
+        run: sudo chown -R $USER:$USER ${{ github.workspace }}/fcvm 2>/dev/null || true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: fcvm
+          persist-credentials: false
+      - name: Starts host over IPv6
+        env:
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SETTLE_SECONDS: ${{ inputs.settle_seconds || 600 }}
+        run: |
+          set -o pipefail
+          case "$SETTLE_SECONDS" in ''|*[!0-9]*) echo "settle_seconds must be a whole number" >&2; exit 2;; esac
+          python3 -B fcvm/fleet/coord/stage-smoke.py --family v6 --starts-host --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
+      - name: Failing checks to the job summary
+        if: ${{ failure() }}
+        run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || exit 0
+          { echo "### v6 viewer: failing Starts host checks"; echo; echo '| tile | step | error | cause |'; echo '|---|---|---|---|'
+            jq -r 'select(.ok == false or .status == "failed") | "| \(.tile // "-") | \(.step) | \(.error // .errorType) | \(.cause // "-") |"' "$RUNNER_TEMP/smoke.jsonl"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ipv4:
+    name: IPv4-only viewer
+    needs: ipv6
+    if: ${{ !cancelled() && github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: fleet-stage-deploy
+    timeout-minutes: 60
+    concurrency:
+      group: fleet-viewer-smoke
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Starts host over IPv4
+        env:
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SETTLE_SECONDS: ${{ inputs.settle_seconds || 600 }}
+        run: |
+          set -o pipefail
+          case "$SETTLE_SECONDS" in ''|*[!0-9]*) echo "settle_seconds must be a whole number" >&2; exit 2;; esac
+          python3 -B fleet/coord/stage-smoke.py --family v4 --single-family --starts-host --settle-seconds "$SETTLE_SECONDS" | tee "$RUNNER_TEMP/smoke.jsonl"
+      - name: Failing checks to the job summary
+        if: ${{ failure() }}
+        run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || exit 0
+          { echo "### v4 viewer: failing Starts host checks"; echo; echo '| tile | step | error | cause |'; echo '|---|---|---|---|'
+            jq -r 'select(.ok == false or .status == "failed") | "| \(.tile // "-") | \(.step) | \(.error // .errorType) | \(.cause // "-") |"' "$RUNNER_TEMP/smoke.jsonl"
+          } >> "$GITHUB_STEP_SUMMARY"

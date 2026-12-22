@@ -5028,5 +5028,325 @@ class NoBroadcastAnswerTest(unittest.TestCase):
         self.assertIn('elif message.get("type") == "error":\n                errors.append(message.get("reason"))', take)
 
 
+class StartsHostTests(unittest.TestCase):
+    """fleet-starts-smoke.yml: staging's own Starts host, seen as a viewer that says it shows Starts
+    mode (`starts: true`), over each family, with the rate the host exists for counted from the tick
+    records themselves."""
+
+    FIRST = 1_800_000_000
+    WARM, WINDOW = 3, 5
+
+    @staticmethod
+    def keyframe():
+        return b"FSTR" + bytes([1, 1, 0, 0]) + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 0) + bytes(40 * 25 * 4)
+
+    @staticmethod
+    def record(flags=1, ready_us=10_000):
+        # Started 100 ms before the frame, ready after ready_us, pinged and ponged 5 ms each.
+        return struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, flags, 1, 1, -100_000, ready_us, 5000, 5000, 0, 1, 1)
+
+    def tick(self, sec, records):
+        return b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, sec * 1_000_000 + 500_000, len(records)) + b"".join(records)
+
+    @staticmethod
+    def summary(sec, verified, failed=0):
+        return (b"FSTR" + bytes([1, 2, 0, 0]) + struct.pack("<QQ", 3, 0)
+                + struct.pack("<QIIIIIiiQHH", sec, verified, failed, 1, 1, 1, 0, 0, 0, 1, 0))
+
+    def stream(self, per_second, seconds=None, summaries=None, flags=None, ready=None):
+        """A keyframe, the sync reply, then `seconds` seconds of ticks each followed by its summary.
+        `summaries[i]` replaces the verified count of second i's summary; `flags[i]` the flags of its
+        first record; `ready[i]` the ready time of every record in second i."""
+        seconds = seconds if seconds is not None else self.WARM + self.WINDOW
+        out = [(2, self.keyframe()), (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 1}).encode())]
+        for i in range(seconds):
+            sec = self.FIRST + i
+            records = [self.record(ready_us=(ready or {}).get(i, 10_000)) for _ in range(per_second)]
+            if flags and i in flags:
+                records[0] = self.record(flags=flags[i])
+            out.append((2, self.tick(sec, records)))
+            counted = sum(1 for r in records if r[7] & 1 and not r[7] & 16)
+            out.append((2, self.summary(sec, (summaries or {}).get(i, counted))))
+        return out
+
+    def prove(self, frames, **kw):
+        class Conn:
+            def __init__(self):
+                self.frames, self.sent = list(frames), []
+            def send(self, message):
+                self.sent.append(message)
+            def message(self, deadline):
+                if not self.frames:
+                    raise TimeoutError()
+                return self.frames.pop(0)
+        probe = smoke.Probe("starts", "starts-host", "v4")
+        conn = Conn()
+        kw.setdefault("warm", self.WARM)
+        kw.setdefault("seconds", self.WINDOW)
+        try:
+            return smoke.prove_starts_rate(conn, time.monotonic() + 60, probe, **kw), probe, None
+        except Exception as error:
+            return None, probe, error
+
+    def test_a_stream_at_the_rate_passes_and_reports_what_it_counted(self):
+        detail, probe, error = self.prove(self.stream(1100))
+        self.assertIsNone(error)
+        self.assertEqual(detail["meanPerS"], 1100)
+        self.assertEqual(detail["lowestPerS"], 1100)
+        self.assertEqual(detail["secondsMeasured"], self.WINDOW)
+        self.assertEqual((detail["readyP50Ms"], detail["readyP90Ms"]), (10.0, 10.0))
+
+    def test_ready_times_come_from_the_window_only(self):
+        # A slow second in the warm-up does not show; two slow seconds of five in the window set p90.
+        detail, _, error = self.prove(self.stream(1100, ready={1: 90_000}))
+        self.assertIsNone(error)
+        self.assertEqual((detail["readyP50Ms"], detail["readyP90Ms"]), (10.0, 10.0))
+        detail, _, error = self.prove(self.stream(1100, ready={self.WARM: 40_000, self.WARM + 1: 40_000}))
+        self.assertIsNone(error)
+        self.assertEqual((detail["readyP50Ms"], detail["readyP90Ms"]), (10.0, 40.0))
+
+    def test_the_rate_is_counted_from_the_receipts_over_the_window_seconds(self):
+        # 1,000 in four window seconds and 1,500 in one: mean 1,100, lowest 1,000.
+        per = [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1500]
+        out = self.stream(1000)[:2]
+        for i, n in enumerate(per):
+            sec = self.FIRST + i
+            out.append((2, self.tick(sec, [self.record() for _ in range(n)])))
+            out.append((2, self.summary(sec, n)))
+        detail, _, error = self.prove(out)
+        self.assertIsNone(error)
+        self.assertEqual((detail["meanPerS"], detail["lowestPerS"]), (1100, 1000))
+
+    def test_900_a_second_fails_with_the_rate_in_the_output(self):
+        detail, probe, error = self.prove(self.stream(900))
+        self.assertIsInstance(error, AssertionError)
+        self.assertEqual(smoke.describe(error), "the starts host's verified receipts averaged under the required rate")
+        self.assertEqual((probe.seen["meanPerS"], probe.seen["lowestPerS"]), (900, 900))
+
+    def test_summaries_that_disagree_with_the_receipts_fail_even_at_the_rate(self):
+        # The server says 1,100 every second; second 5 carries 1,000 receipts: a rate the host
+        # claims and the stream does not hold.
+        detail, probe, error = self.prove(self.stream(1000, summaries={i: 1100 for i in range(self.WARM + self.WINDOW)}), least=900)
+        self.assertEqual(smoke.describe(error), "the starts stream's second summaries disagree with its receipts")
+
+    def test_one_unverified_start_in_the_window_fails(self):
+        for flags in (0, 1 | 16):
+            with self.subTest(flags=flags):
+                detail, probe, error = self.prove(self.stream(1100, flags={self.WARM + 1: flags}))
+                self.assertEqual(smoke.describe(error), "a start in the measured window was not verified")
+
+    def test_a_summary_that_reports_a_failure_fails(self):
+        frames = self.stream(1100)
+        frames[2 + 2 * (self.WARM + 2) + 1] = (2, self.summary(self.FIRST + self.WARM + 2, 1100, failed=1))
+        detail, probe, error = self.prove(frames)
+        self.assertEqual(smoke.describe(error), "a start in the measured window was not verified")
+
+    def test_an_unverified_start_in_the_warm_up_does_not_fail(self):
+        detail, probe, error = self.prove(self.stream(1100, flags={0: 0}, summaries={0: 1099}))
+        self.assertIsNone(error)
+
+    def test_a_skipped_second_in_the_window_fails(self):
+        frames = self.stream(1100, seconds=self.WARM + self.WINDOW + 1)
+        del frames[2 + 2 * (self.WARM + 1): 2 + 2 * (self.WARM + 2)]
+        detail, probe, error = self.prove(frames)
+        self.assertEqual(smoke.describe(error), "the starts stream skipped a second in the measured window")
+
+    def test_a_stream_that_ends_before_the_window_closes_fails(self):
+        detail, probe, error = self.prove(self.stream(1100, seconds=self.WARM + self.WINDOW - 1))
+        self.assertIsInstance(error, TimeoutError)
+        self.assertEqual(smoke.describe(error) or smoke.fixed(error)[1], "timed out")
+
+    def test_the_defaults_are_30_seconds_of_warm_up_30_of_window_and_1000_a_second(self):
+        import inspect
+        params = inspect.signature(smoke.prove_starts_rate).parameters
+        self.assertEqual((params["warm"].default, params["seconds"].default, params["least"].default), (30, 30, 1000))
+
+    # ---- finding the host, and what the viewer leaves behind ----
+
+    def entry(self, **kw):
+        base = {"kind": "starts", "host": "i-0example0starts0", "url": "wss://starts-h9-abcd9999.fcvm.dev/starts/v1",
+                "v4_url": "wss://starts-h9-abcd9999-v4.fcvm.dev/starts/v1"}
+        return {k: v for k, v in {**base, **kw}.items() if v is not None}
+
+    def gpu(self):
+        return {"kind": "gpu", "host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}
+
+    def test_the_host_needs_the_starts_kind_and_both_names(self):
+        for hosts, found in (([self.gpu()], False), ([self.entry(), self.gpu()], True), ([self.entry(v4_url=None), self.gpu()], False),
+                             ([self.entry(url=None), self.gpu()], False), ([self.entry(kind="gpu")], False)):
+            with self.subTest(hosts=hosts):
+                self.assertEqual(smoke.starts_host_entry({"starts": {"hosts": hosts}}) is not None, found)
+        self.assertIsNone(smoke.starts_host_entry({}))
+        self.assertIsNone(smoke.starts_host_entry({"starts": {"url": "wss://x", "v4_url": "wss://y"}}))
+
+    def path(self, state, probe=None, family="v4", settle=100):
+        clock, sent = [0.0], []
+        def until(predicate, by=None):
+            clock[0] += 10
+            if clock[0] > settle * 3:
+                raise TimeoutError("staging did not reach the required state")
+            if not predicate(state):
+                clock[0] = max(clock[0], by or 0)
+            return state
+        probes = []
+        def probe_tile(*args, **kw):
+            probes.append((args, kw))
+            return probe
+        out = io.StringIO()
+        with patch.object(smoke.time, "monotonic", lambda: clock[0]), patch.object(smoke, "probe_tile", probe_tile), \
+                contextlib.redirect_stdout(out):
+            failed = smoke.starts_host_path(family, [], until, lambda: (state, {"direct": {"value": "tok"}}, "v-1"), settle)
+        lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        return failed, lines, probes
+
+    def passing(self):
+        probe = smoke.Probe("starts", "starts-host", "v4")
+        probe.ok, probe.detail = True, {"meanPerS": 1100}
+        return probe
+
+    def test_a_host_with_both_names_is_probed_for_the_rate_over_the_family(self):
+        state = {"starts": {"hosts": [self.entry(), self.gpu()]}}
+        failed, lines, probes = self.path(state, self.passing(), family="v6")
+        self.assertEqual(failed, 0)
+        (args, kw), = probes
+        self.assertEqual((args[0], args[1]), ("starts", "fcvm"))
+        self.assertEqual(args[3], "v6")
+        self.assertTrue(kw["rate"])
+        self.assertEqual(args[2]["frame_url"], self.entry()["url"])
+        self.assertEqual(args[2]["frame_url_v4"], self.entry()["v4_url"])
+        self.assertEqual(lines[0]["meanPerS"], 1100)
+        self.assertEqual(lines[-1]["failed"], 0)
+
+    def test_a_missing_family_fails_and_probes_nothing(self):
+        for missing in ("v4_url", "url"):
+            with self.subTest(missing=missing):
+                failed, lines, probes = self.path({"starts": {"hosts": [self.entry(**{missing: None}), self.gpu()]}})
+                self.assertEqual(failed, 1)
+                self.assertEqual(probes, [])
+                self.assertEqual(lines[0]["error"], "the coordinator lists no Starts host with both names")
+
+    def test_no_starts_host_in_time_fails(self):
+        failed, lines, probes = self.path({"starts": {"hosts": [self.gpu()]}})
+        self.assertEqual((failed, probes), (1, []))
+        self.assertNotIn("cause", lines[0])
+
+    def test_a_degraded_starts_scaling_is_named_as_the_cause(self):
+        state = {"starts": {"hosts": [self.gpu()]},
+                 "failures": [{"kind": "coordinator_degraded", "component": "scale-starts", "reason": "x"}]}
+        failed, lines, _ = self.path(state)
+        self.assertEqual(failed, 1)
+        self.assertEqual(lines[0]["cause"], "the coordinator's Starts host scaling is degraded")
+        # The GPU hosts' own degradation is no cause here.
+        state["failures"][0]["component"] = "scale"
+        self.assertNotIn("cause", self.path(state)[1][0])
+
+    def test_a_failed_rate_check_fails_the_run(self):
+        probe = smoke.Probe("starts", "starts-host", "v4")
+        probe.step, probe.error, probe.seen = "starts rate", ("AssertionError", "x"), {"meanPerS": 900}
+        failed, lines, _ = self.path({"starts": {"hosts": [self.entry()]}}, probe)
+        self.assertEqual(failed, 1)
+        self.assertEqual(lines[0]["seen"], {"meanPerS": 900})
+
+    def test_the_arguments_take_the_starts_host_alone_on_staging(self):
+        args = smoke.arguments(["--family", "v6", "--starts-host"])
+        self.assertTrue(args["starts_host"])
+        self.assertEqual(args["modes"], ())
+        for argv in (["--starts-host", "--modes", "wall"], ["--starts-host", "--relaunch"], ["--starts-host", "--target", "prod"],
+                     ["--starts-host", "--hold-seconds", "60"], ["--starts-host", "--broadcast"], ["--starts-host", "--agents"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                smoke.arguments(argv)
+
+    def run_main(self, path):
+        sent, closed = [], []
+        class Live:
+            def __init__(self, *a, **k):
+                self.queue = [{"type": "hello", "viewer": "v-1"}, {"type": "admission", "capacity": 5},
+                              {"type": "snapshot", "state": {}}]
+            def send(self, m): sent.append(m)
+            def message(self, deadline):
+                if not self.queue:
+                    raise TimeoutError()
+                return 1, json.dumps(self.queue.pop(0)).encode()
+            def close(self): closed.append(True)
+        env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
+               "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
+        def get(url, headers=None):
+            return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
+                302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
+        error = None
+        with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
+                patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "starts_host_path", path), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                result = smoke.main(family="v4", starts_host=True, relaunch=False)
+            except Exception as e:
+                result, error = None, e
+        return result, error, sent, closed
+
+    def visibility(self, sent):
+        return [m for m in sent if m.get("type") == "visibility"]
+
+    def test_the_viewer_says_it_shows_starts_and_withdraws_when_the_run_ends(self):
+        result, error, sent, closed = self.run_main(lambda *a, **k: 0)
+        self.assertEqual((result, error), (0, None))
+        self.assertEqual(self.visibility(sent), [{"type": "visibility", "visible": True, "starts": True},
+                                                 {"type": "visibility", "visible": True, "starts": False}])
+        self.assertEqual(closed, [True])
+        self.assertEqual(sent[0]["type"], "seat")
+
+    def test_the_viewer_withdraws_when_the_run_fails_too(self):
+        def broken(*a, **k):
+            raise AssertionError("boom")
+        result, error, sent, closed = self.run_main(broken)
+        self.assertIsInstance(error, AssertionError)
+        self.assertEqual(self.visibility(sent)[-1], {"type": "visibility", "visible": True, "starts": False})
+        self.assertEqual(closed, [True])
+
+
+class StartsSmokeWorkflowTests(unittest.TestCase):
+    """.github/workflows/fleet-starts-smoke.yml runs the Starts host check over each family, in the
+    Pages smoke's group and environment, on staging only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = HERE.parent.parent
+        cls.text = (cls.root / ".github/workflows/fleet-starts-smoke.yml").read_text()
+        cls.pages = (cls.root / ".github/workflows/fleet-pages-smoke.yml").read_text()
+
+    def test_it_runs_daily_and_on_dispatch_and_is_called_by_nothing(self):
+        on = self.text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("schedule:", on)
+        self.assertIn("workflow_dispatch:", on)
+        self.assertNotIn("workflow_call", on)
+        for path in (self.root / ".github/workflows").glob("*.yml"):
+            if path.name != "fleet-starts-smoke.yml":
+                self.assertNotIn("fleet-starts-smoke.yml", path.read_text(), path.name)
+
+    def test_it_runs_the_ipv6_viewer_then_an_ipv4_only_runner(self):
+        self.assertIn("--family v6 --starts-host", self.text)
+        self.assertIn("--family v4 --single-family --starts-host", self.text)
+        jobs = self.text.split("\njobs:\n", 1)[1]
+        self.assertRegex(jobs, r"(?m)^  ipv4:\n(?:.*\n)*?    needs: ipv6$")
+        self.assertIn("runs-on: ubuntu-24.04", jobs.split("\n  ipv4:\n", 1)[1])
+
+    def test_it_shares_the_pages_smokes_group_and_environment_and_runs_on_main_only(self):
+        self.assertEqual(self.text.count("group: fleet-viewer-smoke"), 2)
+        self.assertEqual(self.text.count("environment: fleet-stage-deploy"), 2)
+        self.assertEqual(self.text.count("github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'"), 2)
+        for line in ("cancel-in-progress: false", "queue: max"):
+            self.assertEqual(self.text.count(line), self.pages.count(line), line)
+
+    def test_it_checks_staging_only_and_needs_no_ffmpeg(self):
+        self.assertNotIn("--target", self.text)
+        self.assertNotIn("PROD_", self.text)
+        self.assertNotIn("ffmpeg", self.text)
+        self.assertEqual(self.text.count("STAGING_API_URL: ${{ vars.STAGING_API_URL }}"), 2)
+
+    def test_actionlint_ignores_only_the_queue_key_for_it(self):
+        config = (self.root / ".github/actionlint.yaml").read_text()
+        self.assertRegex(config, r"\.github/workflows/fleet-starts-smoke\.yml:\n    ignore:\n      - 'unexpected key \"queue\" for \"concurrency\" section'")
+
+
 if __name__ == "__main__":
     unittest.main(buffer=True)
