@@ -1182,9 +1182,9 @@ describe("starts binary protocol", () => {
 
   it("derives Starts socket and audit URLs from pathname, ignoring query parameters", () => {
     expect(startsSocketUrl("wss://example.test/live?next=/starts/v1")).toBe("wss://example.test/starts/v1");
-    expect(startsAuditUrl("wss://example.test/live?next=/starts/v1", 42)).toBe("https://example.test/starts/audit?sec=42");
+    expect(startsAuditUrl("wss://example.test/live?next=/starts/v1")).toBe("https://example.test/starts/audit");
     expect(startsSocketUrl("wss://example.test/starts/v1?foo=bar")).toBe("wss://example.test/starts/v1");
-    expect(startsAuditUrl("wss://example.test/starts/v1?foo=bar", 42)).toBe("https://example.test/starts/audit?sec=42");
+    expect(startsAuditUrl("wss://example.test/starts/v1?foo=bar")).toBe("https://example.test/starts/audit");
   });
 
   it("rebases sequence tracking when a replacement coordinator restarts from seq 1", () => {
