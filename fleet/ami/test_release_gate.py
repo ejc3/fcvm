@@ -1184,7 +1184,7 @@ class OneTurnTests(unittest.TestCase):
         turn, statuses, summaries = None, {}, {}
         for path, holds in self.leaves("fleet-release-gate.yml"):
             job = path[-1]
-            if job in ("promote", "again", "image-request", "report"):
+            if job in ("promote", "again", "image-request", "report", "awake"):
                 continue
             holders = [owner for owner, group in holds if group == self.GROUP]
             self.assertLessEqual(len(holders), 1, f"{'/'.join(path)} waits for the group its own caller holds")
@@ -1252,7 +1252,8 @@ class SleepingStagingTests(unittest.TestCase):
     """The gate's runs over twelve hours against a staging fleet that is asleep at first: a
     scheduled run every 9 minutes and the runs the again job starts. Each job starts as the
     workflows' own `if` lines say, with their release_gate.py commands. A check is a viewer for 5
-    minutes: it wakes the fleet, which sleeps 10 minutes after it."""
+    minutes: it wakes the fleet, which sleeps 10 minutes after it. Its IPv6 viewer first waits for a
+    runner (`runner` seconds in play)."""
 
     START, SCHEDULE, SMOKE, IDLE = 1_800_000_000, 540, 300, 600
 
@@ -1282,16 +1283,17 @@ class SleepingStagingTests(unittest.TestCase):
         found = re.search(r"(?m)^        if: needs\.placement\.outputs\.(\w+) == '(\w+)'$", step)
         return needs["placement"][found.group(1)] == found.group(2) if found else True
 
-    def play(self, comes_up=True, decides=True, displaced=lambda n, inputs: False, visit=None, waits=(), hours=12):
+    def play(self, comes_up=True, decides=True, displaced=lambda n, inputs: False, visit=None, waits=(), hours=12, runner=0):
         """(minute verified or None, minutes of the wakes, (from, to) minutes each check kept the
         fleet up, minutes of the failed runs). `displaced`: whether a scheduled run takes the
         place of the nth run the gate starts. `visit`: the minute somebody opens staging, from which
-        on it comes up. `waits`: how many seconds each check waits for the staging queue. Wakes by
+        on it comes up. `waits`: how many seconds each check waits for the staging queue. `runner`:
+        how many seconds each check's IPv6 viewer waits for its self-hosted runner. Wakes by
         a run that was not started for one are in self.unbudgeted."""
         gate = GateTests()
         gate.setUp()
         self.addCleanup(gate.doCleanups)
-        clock, up_until, listed, queue = [0], [-1], [], []
+        clock, up_until, runner_at, listed, queue = [0], [-1], [0], [], []
         wakes, spans, failed, tick, started, waits = [], [], [], 0, 0, list(waits)
         self.unbudgeted = []
         stamp = lambda t: GateTests.Gh.stamp(self.START + t)
@@ -1306,7 +1308,15 @@ class SleepingStagingTests(unittest.TestCase):
                 rows = [r for r in rows if r["event"] == "workflow_dispatch" or "--event" not in argv]
                 return mock.Mock(returncode=0, stdout=json.dumps(rows[:int(argv[argv.index("--limit") + 1])]))
             if argv[:3] == ["gh", "run", "view"]:
-                return mock.Mock(returncode=0, stdout=json.dumps({"jobs": listed[int(argv[3])]["jobs"]}))
+                viewer = {"name": "Release check / Staging smoke / IPv6 viewer",
+                          "status": "in_progress" if clock[0] >= runner_at[0] else "queued"}
+                current = int(argv[3]) == len(listed) - 1
+                return mock.Mock(returncode=0, stdout=json.dumps({"jobs": [viewer] if current else listed[int(argv[3])]["jobs"]}))
+            if argv[-1] == "--agents":
+                if clock[0] >= up_until[0]:
+                    self.unbudgeted.append(clock[0] // 60)
+                up_until[0] = clock[0] + self.IDLE
+                return mock.Mock(returncode=0, stdout="", stderr="")
             assert argv[:3] == ["gh", "workflow", "run"], argv
             queue.append(self.Blank(a.split("=", 1) for a in argv if "=" in a))
             return mock.Mock(returncode=0, stdout="", stderr="")
@@ -1342,15 +1352,23 @@ class SleepingStagingTests(unittest.TestCase):
                     clock[0] += waits.pop(0) if waits else 0
                     given = self.command(CHECK, "status", WAKE=inputs["wake"], GENERATION=inputs["generation"])
                     placement = {"placement": self.Blank(gate.outputs_of(given, run))}
-                    begun, asleep = clock[0], clock[0] >= up_until[0]
+                    begun, bound = clock[0], placement["placement"]["ready"] == "true"
                     # The agent reader joins as a viewer too.
                     viewers = [self.starts(CHECK, "smoke", placement, inputs), self.reads_agents(placement)]
+                    if viewers[0]:
+                        runner_at[0] = clock[0] + runner
+                        if "\n  awake:\n" in CHECK and self.starts(CHECK, "awake", placement, inputs):
+                            with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": str(row["databaseId"])}):
+                                gate.outputs_of(self.command(CHECK, "keep-awake"), run)
+                        clock[0] = max(clock[0], runner_at[0])
+                    # A fleet the smoke has to wake serves it from other machines than the placement's.
+                    asleep = clock[0] >= up_until[0]
                     if any(viewers) and asleep:
                         wakes.append(clock[0] // 60)
                         if not (viewers[0] and inputs["wake"]):
                             self.unbudgeted.append(clock[0] // 60)
                     if viewers[0]:
-                        if decides and not asleep:
+                        if decides and bound and not asleep:
                             return clock[0] // 60, wakes, spans, failed
                         clock[0] += self.SMOKE
                         if comes_up:
@@ -1380,6 +1398,51 @@ class SleepingStagingTests(unittest.TestCase):
         self.assertIsNotNone(verified, "twelve hours without a check")
         self.assertLess(verified, 15)
         self.assertEqual((len(wakes), failed), (1, []))
+
+    def test_a_fleet_does_not_fall_asleep_while_the_ipv6_viewer_waits_for_its_runner(self):
+        # Run 50589140656 (#2827): the fleet slept between the placement read and the IPv6 viewer,
+        # whose smoke then woke other machines. A self-hosted runner took 10.9 to 18.2 minutes to
+        # start (fleet-viewer-smoke.yml), longer than the fleet stays up, so with no idle runner
+        # every check of a release ends that way.
+        verified, wakes, _, failed = self.play(runner=1092)
+        self.assertIsNotNone(verified, "twelve hours without a verdict")
+        self.assertEqual((self.unbudgeted, len(wakes), failed), ([], 1, []))
+
+    def test_a_runner_that_never_starts_does_not_keep_the_fleet_up(self):
+        joined, clock = [], [0]
+
+        def run(argv, **_):
+            if argv[:3] == ["gh", "run", "view"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"jobs": [{"name": "a / IPv6 viewer", "status": "queued"}]}))
+            joined.append(clock[0])
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(release_gate.time, "time", lambda: clock[0]), \
+                mock.patch.object(release_gate.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)), \
+                mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "1"}), redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(release_gate.main(["keep-awake"], run=run), 0)
+        self.assertEqual((joined[0], clock[0]), (0, release_gate.KEEP_AWAKE_SECONDS))
+        self.assertIn("::warning::", said.getvalue())
+        # Closer together than the 10 minutes, so the fleet has a viewer in each of them.
+        self.assertLess(max(b - a for a, b in zip(joined, joined[1:])), 600)
+
+    def test_a_join_or_a_look_that_fails_is_made_again(self):
+        answers, clock = [], [0]
+
+        def run(argv, **_):
+            answers.append(argv[-1] == "--agents")
+            if answers.count(True) == 0 or answers.count(True) == 1 and answers[-1]:
+                return mock.Mock(returncode=1, stdout="", stderr="example detail")
+            status = "in_progress" if answers.count(True) == 2 else "queued"
+            return mock.Mock(returncode=0, stderr="", stdout=json.dumps({"jobs": [{"name": "a / IPv6 viewer", "status": status}]}))
+
+        with mock.patch.object(release_gate.time, "time", lambda: clock[0]), \
+                mock.patch.object(release_gate.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)), \
+                mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "1"}), redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(release_gate.main(["keep-awake"], run=run), 0)
+        # look (fails), join (fails), look, join, look: started
+        self.assertEqual(answers, [False, True, False, True, False])
+        self.assertNotIn("example detail", said.getvalue())
 
     def test_a_fleet_that_does_not_come_up_is_woken_three_times_and_reported_once(self):
         verified, wakes, _, failed = self.play(comes_up=False)
