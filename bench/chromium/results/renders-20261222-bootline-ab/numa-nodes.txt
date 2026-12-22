@@ -1,0 +1,18 @@
+== stock image kernel, first thing on the box kernel 7.0.0-1018-aws
+params: 
+nodes: 1
+== stock image kernel, after numactl kernel 7.0.0-1018-aws
+params: 
+nodes: 1
+== cell a1 boot, kvm-arm.mode=nested numa=off arm64.nv2 kernel 7.3.8-fcvm-43c13c1cb444
+params: kvm-arm.mode=nested numa=off arm64.nv2 
+nodes: 1
+== cell b1 boot, kvm-arm.mode=nested arm64.nv2 kernel 7.3.8-fcvm-43c13c1cb444
+params: kvm-arm.mode=nested arm64.nv2 
+nodes: 1
+== cell a2 boot, kvm-arm.mode=nested numa=off arm64.nv2 kernel 7.3.8-fcvm-43c13c1cb444
+params: kvm-arm.mode=nested numa=off arm64.nv2 
+nodes: 1
+== cell b2 boot, kvm-arm.mode=nested arm64.nv2 kernel 7.3.8-fcvm-43c13c1cb444
+params: kvm-arm.mode=nested arm64.nv2 
+nodes: 1

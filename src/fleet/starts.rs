@@ -649,6 +649,8 @@ struct WorkerConfig {
     run_id: String,
     snapshot: Option<String>,
     stores: Vec<(PathBuf, Arc<Semaphore>)>,
+    /// The cgroups the clones are spread over (`clone_cgroups`); empty keeps them in this one.
+    clone_cgroups: Vec<PathBuf>,
     /// Slots for VMs being torn down after their answer was verified (`hand_to_reaping`), as
     /// many as the stores' admission slots together.
     reaping: Arc<Semaphore>,
@@ -666,6 +668,12 @@ struct WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// The cgroup start `vm_seq`'s clone joins: the groups in turn, or none when there are none.
+    fn clone_cgroup(&self, vm_seq: u32) -> Option<&Path> {
+        let turn = (vm_seq as usize).checked_rem(self.clone_cgroups.len())?;
+        Some(&self.clone_cgroups[turn])
+    }
+
     /// Record a run-owned Remember checkpoint BEFORE `fcvm snapshot create` makes it so a crash or
     /// SIGKILL leaves the checkpoint (and its linked `--remember-memory-dir` file) reclaimable.
     fn record_remember_checkpoint(&self, tag: &str) -> Result<PathBuf> {
@@ -713,6 +721,30 @@ fn try_acquire_store_permit(
     None
 }
 
+/// Wait for an admission permit of any store, until `deadline`: a free one at once (round robin),
+/// otherwise the first a store gives back. The Ping launcher waits here for the rest of its
+/// 50 ms tick instead of leaving a freed slot idle until the next tick: at 4 stores of 32 a slot
+/// was idle for 24 ms of its 106 ms cycle.
+async fn acquire_store_permit_until(
+    cfg: &WorkerConfig,
+    store_rr: &mut usize,
+    deadline: tokio::time::Instant,
+) -> Option<(usize, OwnedSemaphorePermit)> {
+    if let Some(got) = try_acquire_store_permit(cfg, store_rr) {
+        return Some(got);
+    }
+    let waits = cfg.stores.iter().enumerate().map(|(slot, (_, sem))| {
+        let sem = Arc::clone(sem);
+        Box::pin(async move { (slot, sem.acquire_owned().await) })
+    });
+    tokio::select! {
+        ((slot, permit), _, _) = futures_util::future::select_all(waits) => {
+            permit.ok().map(|p| (slot, p))
+        }
+        _ = tokio::time::sleep_until(deadline) => None,
+    }
+}
+
 /// Give a start's admission slot back once its answer is verified, holding a slot of the reaping
 /// pool for its teardown instead: a slow reap then holds no admission, and the VMs alive at once
 /// stay within the admission slots plus the reaping slots. The reaping slot is taken first, so a
@@ -740,6 +772,76 @@ fn record_pong_sec(t_start_us: u64, rec: &VmRecord) -> u64 {
 /// Launch one real clone VM via `fcvm snapshot run` (holding a pre-acquired store permit),
 /// connect to its vsock port 5000, send `PING(nonce)`, verify `PONG(HMAC)` within `lease_ms`,
 /// tear down, and return the measured `CompletedVm` (carrying its `TeardownGuard`).
+/// The `fcvm snapshot run` of one start.
+///
+/// It runs with `FCVM_CGROUP_PARENT=none`, so the clone makes and removes no scope of its own,
+/// and joins `cgroup`, one of the few lasting groups of `clone_cgroups`, when there is one.
+/// Every scope is a directory under one parent, and at 512 starts in flight on a 192-core host
+/// the mkdir and rmdir waits on that directory's lock (76 ms per start) and `cgroup_mutex`
+/// (12 ms) cut the demo from 450.6 to 340.2 verified starts/s. A clone lives about a quarter of
+/// a second. Its memory is counted in the group it joins, or without one in the demo's own
+/// cgroup (on a fleet host, the agent's delegated unit); none of them sets a memory limit.
+fn clone_command(
+    fcvm_bin: &Path,
+    snapshot: &str,
+    vm_name: &str,
+    vsock_dir: &Path,
+    store_dir: &Path,
+    cgroup: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(fcvm_bin);
+    cmd.args([
+        "snapshot",
+        "run",
+        "--snapshot",
+        snapshot,
+        "--name",
+        vm_name,
+        "--no-dirty-tracking",
+    ])
+    .arg("--vsock-dir")
+    .arg(vsock_dir)
+    .env("FCVM_DATA_DIR", store_dir)
+    .env(crate::cgroup::PARENT_ENV, "none")
+    .env(
+        crate::utils::EXIT_WITH_PARENT_ENV,
+        std::process::id().to_string(),
+    )
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    match cgroup {
+        Some(cgroup) => cmd.env(crate::cgroup::JOIN_ENV, cgroup),
+        None => cmd.env_remove(crate::cgroup::JOIN_ENV),
+    };
+    cmd
+}
+
+/// How many cgroups the clones are spread over.
+const CLONE_CGROUPS: usize = 16;
+
+/// Make the cgroups the clones are spread over, or none where this process may not (it is not
+/// root, or the memory controller is off), which leaves the clones in this process's cgroup.
+///
+/// A clone's restore copies its write set (1,522 runs of 5,595 pages for this guest) with one
+/// `madvise(MADV_POPULATE_WRITE)` a run, and each call ends by draining the CPU's batch of new
+/// pages onto the LRU of the memory cgroup, under that LRU's lock. With every clone in one cgroup
+/// that lock bounded the demo: 128 in flight on a 192-core host gave 842 verified starts a second
+/// in one cgroup and 1,203 in 16. 60 processes doing only that copy on a 96-core host managed 615
+/// a second in one cgroup, 2,241 in 4 and 3,697 in 12.
+fn clone_cgroups() -> Vec<PathBuf> {
+    let made = crate::cgroup::shared_groups(
+        &crate::cgroup::Hierarchy::system(),
+        "starts-clones",
+        CLONE_CGROUPS,
+    );
+    made.unwrap_or_else(|e| {
+        info!(reason = %format!("{e:#}"), "clones share this process's cgroup");
+        Vec::new()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_real_vm_cycle(
     engine: &Arc<SharedEngine>,
@@ -869,24 +971,14 @@ async fn execute_real_vm_cycle(
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-{vm_seq}");
 
-    let mut cmd = Command::new(&cfg.fcvm_bin);
-    cmd.args([
-        "snapshot",
-        "run",
-        "--snapshot",
+    let mut cmd = clone_command(
+        &cfg.fcvm_bin,
         snapshot,
-        "--name",
         &vm_name,
-        "--no-dirty-tracking",
-    ])
-    .arg("--vsock-dir")
-    .arg(vsock_tmp.path())
-    .env("FCVM_DATA_DIR", store_dir)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .kill_on_drop(true);
-    arm_pdeathsig(&mut cmd, libc::SIGTERM);
+        vsock_tmp.path(),
+        store_dir,
+        cfg.clone_cgroup(vm_seq),
+    );
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1403,6 +1495,9 @@ impl ShowSessionState {
     }
 }
 
+/// The launcher's pacing tick: each tick grants `rate / 20` starts.
+const LAUNCH_TICK: Duration = Duration::from_millis(50);
+
 /// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
 /// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
 /// `RESTORE -> GET -> SET -> SNAPSHOT --stop` lineages in Remember mode.
@@ -1414,7 +1509,7 @@ async fn run_launcher(
     tx: mpsc::Sender<CompletedVm>,
 ) {
     let rate = rate.max(1);
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut tick = tokio::time::interval(LAUNCH_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sweep_tile: u16 = 0;
     let mut store_rr: usize = 0;
@@ -1459,10 +1554,13 @@ async fn run_launcher(
 
         match mode {
             StartsMode::Ping => {
+                let tick_end = tokio::time::Instant::now() + LAUNCH_TICK;
                 for _ in 0..count {
                     // Acquire admission credit BEFORE spawning so overload drops opportunities
-                    // instead of building an unbounded queue of sleeping tasks.
-                    let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
+                    // instead of building an unbounded queue of sleeping tasks. A slot given back
+                    // before the tick ends is used at once.
+                    let Some((store_slot, permit)) =
+                        acquire_store_permit_until(&cfg, &mut store_rr, tick_end).await
                     else {
                         break;
                     };
@@ -2935,6 +3033,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         fcvm_bin,
         run_id,
         snapshot,
+        clone_cgroups: clone_cgroups(),
         reaping: Arc::new(Semaphore::new(
             stores.iter().map(|(_, sem)| sem.available_permits()).sum(),
         )),
@@ -3018,6 +3117,7 @@ mod tests {
             run_id,
             snapshot: None,
             stores: vec![(dir.to_path_buf(), Arc::new(Semaphore::new(max_inflight)))],
+            clone_cgroups: Vec::new(),
             reaping: Arc::new(Semaphore::new(max_inflight)),
             remember_store: dir.to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
@@ -3325,6 +3425,54 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_makes_no_cgroup_scope_of_its_own() {
+        let cmd = clone_command(
+            Path::new("/fcvm"),
+            "snap",
+            "starts-1",
+            Path::new("/vsock"),
+            Path::new("/store"),
+            Some(Path::new("fcvm.slice/starts-clones-3")),
+        );
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned())))
+            .collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::cgroup::PARENT_ENV)),
+            Some(&Some("none".into())),
+            "a clone makes no scope under one shared parent"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::cgroup::JOIN_ENV)),
+            Some(&Some("fcvm.slice/starts-clones-3".into())),
+            "it joins the lasting group it was given"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("FCVM_DATA_DIR")),
+            Some(&Some("/store".into()))
+        );
+    }
+
+    /// Consecutive starts go to different cgroups, so clones started in a row do not share a page
+    /// LRU and its lock; with no groups a clone stays in the demo's cgroup.
+    #[test]
+    fn the_real_start_spreads_its_clones_over_the_cgroups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(dir.path(), None, 1, 1_000);
+        assert_eq!(cfg.clone_cgroup(7), None);
+        Arc::get_mut(&mut cfg).unwrap().clone_cgroups = vec!["a".into(), "b".into()];
+        let given: Vec<_> = (0..3).map(|seq| cfg.clone_cgroup(seq).unwrap()).collect();
+        assert_eq!(given, ["a", "b", "a"].map(Path::new));
+
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("cfg.clone_cgroup(vm_seq),"));
+    }
+
+    #[test]
     fn the_real_start_hands_off_its_slot_before_it_reaps() {
         let src = include_str!("starts.rs");
         let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
@@ -3355,6 +3503,91 @@ mod tests {
             failed.contains("} else {\n        permit\n    };"),
             "a failed or expired start keeps its admission slot: {failed}"
         );
+    }
+
+    /// The real start spawns its clone with no `pre_exec` hook, so std uses `posix_spawn`
+    /// (vfork) instead of fork, and the clone arms its own parent-death signal from
+    /// `FCVM_EXIT_WITH_PARENT`.
+    #[test]
+    fn the_real_start_spawns_its_clone_without_a_fork() {
+        let src = include_str!("starts.rs");
+        let body = &src[src.find("async fn execute_real_vm_cycle(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let build = body.find("clone_command(").unwrap();
+        let spawn = body[build..].find("cmd.spawn()").expect("the start spawns") + build;
+        assert!(
+            !body[build..spawn].contains("pre_exec")
+                && !body[build..spawn].contains("arm_pdeathsig"),
+            "a pre_exec hook on the clone's command makes std fork: {}",
+            &body[build..spawn]
+        );
+        let cmd = clone_command(
+            Path::new("/fcvm"),
+            "snap",
+            "starts-1",
+            Path::new("/vsock"),
+            Path::new("/store"),
+            Some(Path::new("fcvm.slice/starts-clones-3")),
+        );
+        let envs: HashMap<_, _> = cmd.as_std().get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::utils::EXIT_WITH_PARENT_ENV)),
+            Some(&Some(
+                std::ffi::OsString::from(std::process::id().to_string()).as_os_str()
+            ))
+        );
+    }
+
+    /// A launcher out of admission slots takes the next one a store gives back, before its
+    /// tick ends, instead of waiting for the next tick.
+    #[tokio::test]
+    async fn the_launcher_takes_a_slot_as_soon_as_a_store_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(dir.path(), None, 1, 1_000);
+        Arc::get_mut(&mut cfg)
+            .unwrap()
+            .stores
+            .push((dir.path().to_path_buf(), Arc::new(Semaphore::new(1))));
+        let held0 = cfg.stores[0].1.clone().try_acquire_owned().unwrap();
+        let _held1 = cfg.stores[1].1.clone().try_acquire_owned().unwrap();
+        let waiter = {
+            let cfg = Arc::clone(&cfg);
+            tokio::spawn(async move {
+                let mut rr = 1;
+                acquire_store_permit_until(
+                    &cfg,
+                    &mut rr,
+                    tokio::time::Instant::now() + Duration::from_secs(120),
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "no store has a free slot yet");
+        drop(held0);
+        let (slot, _taken) = waiter
+            .await
+            .unwrap()
+            .expect("the slot store 0 gave back (hang guard: the 120 s deadline returns None)");
+        assert_eq!(slot, 0);
+        let mut rr = 0;
+        assert!(
+            acquire_store_permit_until(&cfg, &mut rr, tokio::time::Instant::now())
+                .await
+                .is_none()
+        );
+    }
+
+    /// The Ping launcher waits for a freed slot within its tick (`acquire_store_permit_until`)
+    /// instead of giving up the tick when every store is full.
+    #[test]
+    fn the_ping_launcher_waits_for_a_freed_slot_within_its_tick() {
+        let src = include_str!("starts.rs");
+        let launcher = &src[src.find("async fn run_launcher(").unwrap()..];
+        let ping = &launcher[launcher.find("StartsMode::Ping => {").unwrap()..];
+        let ping = &ping[..ping.find("StartsMode::Show =>").unwrap()];
+        assert!(ping.contains("acquire_store_permit_until(&cfg, &mut store_rr, tick_end).await"));
+        assert!(!ping.contains("try_acquire_store_permit("));
     }
 
     #[test]
@@ -4226,6 +4459,7 @@ mod tests {
             run_id: "testrun0".to_string(),
             snapshot: None,
             stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
+            clone_cgroups: Vec::new(),
             reaping: Arc::new(Semaphore::new(4)),
             remember_store: dir.path().to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),

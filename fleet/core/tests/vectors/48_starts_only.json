@@ -1,0 +1,1157 @@
+{
+  "config": {
+    "idle_scale_down_secs": 60,
+    "names_published": true,
+    "power_managed": true
+  },
+  "description": "A host that runs only the Starts demo: it is no host of the wall and not in the wake's record, the page is sent to it first once both its names are published, and to the GPU host again from the moment it drains.",
+  "events": [
+    {
+      "at": 1001000,
+      "type": "tick"
+    },
+    {
+      "at": 1070000,
+      "type": "tick"
+    },
+    {
+      "at": 1080000,
+      "client": "198.51.100.7",
+      "type": "viewer_joined",
+      "viewer": "v1"
+    },
+    {
+      "at": 1090000,
+      "host": "g1",
+      "msg": {
+        "arch": "x86_64",
+        "capacity": 1,
+        "gpus": [
+          {
+            "name": "T4",
+            "sbdf": "0000:00:1e.0"
+          }
+        ],
+        "host": "g1",
+        "type": "hello"
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1091000,
+      "host": "s1",
+      "msg": {
+        "arch": "aarch64",
+        "capacity": 0,
+        "gpus": [],
+        "host": "s1",
+        "starts_only": true,
+        "type": "hello"
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1092000,
+      "host": "g1",
+      "msg": {
+        "ipv4": "192.0.2.10",
+        "ipv6": "2001:db8:1::2000",
+        "stream_url": "ws://127.0.0.1:20310/starts/v1",
+        "type": "starts",
+        "v4_port": 443
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1092001,
+      "names": {
+        "frame_url": "wss://starts-g1-aaaa1111.tiles.example.test/starts/v1",
+        "frame_url_v4": "wss://starts-g1-aaaa1111-v4.tiles.example.test/starts/v1",
+        "generation": 0,
+        "ipv4": "192.0.2.10",
+        "ipv6": "2001:db8:1::2000",
+        "label": "starts-g1-aaaa1111",
+        "v4_port": 443
+      },
+      "slot": "starts-g1",
+      "type": "published"
+    },
+    {
+      "at": 1093000,
+      "host": "s1",
+      "msg": {
+        "ipv6": "2001:db8:2::2000",
+        "stream_url": "ws://127.0.0.1:20310/starts/v1",
+        "type": "starts"
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1093001,
+      "names": {
+        "frame_url": "wss://starts-s1-bbbb1111.tiles.example.test/starts/v1",
+        "generation": 0,
+        "ipv6": "2001:db8:2::2000",
+        "label": "starts-s1-bbbb1111"
+      },
+      "slot": "starts-s1",
+      "type": "published"
+    },
+    {
+      "at": 1094000,
+      "host": "s1",
+      "msg": {
+        "ipv4": "192.0.2.20",
+        "ipv6": "2001:db8:2::2000",
+        "stream_url": "ws://127.0.0.1:20310/starts/v1",
+        "type": "starts",
+        "v4_port": 443
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1094001,
+      "names": {
+        "frame_url": "wss://starts-s1-bbbb2222.tiles.example.test/starts/v1",
+        "frame_url_v4": "wss://starts-s1-bbbb2222-v4.tiles.example.test/starts/v1",
+        "generation": 0,
+        "ipv4": "192.0.2.20",
+        "ipv6": "2001:db8:2::2000",
+        "label": "starts-s1-bbbb2222",
+        "v4_port": 443
+      },
+      "slot": "starts-s1",
+      "type": "published"
+    },
+    {
+      "at": 1095000,
+      "host": "s1",
+      "msg": {
+        "reason": "spot",
+        "type": "draining"
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1096000,
+      "host": "s1",
+      "type": "agent_gone"
+    }
+  ],
+  "expect": [
+    {
+      "after": 2,
+      "checks": {
+        "/view/fleet/power/state": "waking"
+      },
+      "note": "a viewer wakes the fleet"
+    },
+    {
+      "after": 4,
+      "checks": {
+        "/view/fleet/hosts/0/name": "g1",
+        "/view/fleet/hosts/1": null,
+        "/view/fleet/power/hosts/0/host": "g1",
+        "/view/fleet/power/hosts/1": null,
+        "/view/starts": null
+      },
+      "note": "a host that runs only Starts is no host of the wall and not in the wake's record"
+    },
+    {
+      "after": 6,
+      "checks": {
+        "/view/starts/host": "g1",
+        "/view/starts/hosts/0/host": "g1",
+        "/view/starts/hosts/0/kind": "gpu",
+        "/view/starts/hosts/1": null
+      },
+      "note": "the GPU host's board"
+    },
+    {
+      "after": 8,
+      "checks": {
+        "/view/starts/host": "g1",
+        "/view/starts/hosts/0/kind": "gpu",
+        "/view/starts/hosts/1/host": "s1",
+        "/view/starts/hosts/1/kind": "starts",
+        "/view/starts/hosts/1/v4_url": null
+      },
+      "note": "a Starts host with one name goes after the GPU host"
+    },
+    {
+      "after": 9,
+      "checks": {
+        "/view/starts/host": "g1",
+        "/view/starts/hosts/0/host": "g1",
+        "/view/starts/hosts/0/kind": "gpu",
+        "/view/starts/hosts/1": null
+      },
+      "note": "new addresses have no names yet"
+    },
+    {
+      "after": 10,
+      "checks": {
+        "/view/starts/host": "s1",
+        "/view/starts/hosts/0/host": "s1",
+        "/view/starts/hosts/0/kind": "starts",
+        "/view/starts/hosts/1/host": "g1",
+        "/view/starts/hosts/1/kind": "gpu",
+        "/view/starts/hosts/2": null,
+        "/view/starts/url": "wss://starts-s1-bbbb2222.tiles.example.test/starts/v1",
+        "/view/starts/v4_url": "wss://starts-s1-bbbb2222-v4.tiles.example.test/starts/v1"
+      },
+      "note": "with both names the Starts host is first, and the top-level fields name it"
+    },
+    {
+      "after": 11,
+      "checks": {
+        "/view/fleet/hosts/0/draining": false,
+        "/view/fleet/hosts/0/name": "g1",
+        "/view/fleet/hosts/1": null,
+        "/view/fleet/power/hosts/0/host": "g1",
+        "/view/fleet/power/hosts/1": null,
+        "/view/starts/host": "g1",
+        "/view/starts/hosts/0/host": "g1",
+        "/view/starts/hosts/0/kind": "gpu",
+        "/view/starts/hosts/1": null
+      },
+      "note": "a draining Starts host is dropped at once, and is no reclaimed host of the wall"
+    },
+    {
+      "after": 12,
+      "checks": {
+        "/view/fleet/hosts/0/name": "g1",
+        "/view/fleet/hosts/1": null,
+        "/view/fleet/power/hosts/0/host": "g1",
+        "/view/fleet/power/hosts/1": null,
+        "/view/starts/host": "g1",
+        "/view/starts/hosts/0/host": "g1",
+        "/view/starts/hosts/0/kind": "gpu",
+        "/view/starts/hosts/1": null
+      },
+      "note": "nor does its end change the wall or the wake's record"
+    }
+  ],
+  "final_view": {
+    "actions": [],
+    "aggregates": [
+      {
+        "frame_url": null,
+        "frame_url_v4": null,
+        "half": "fcvm",
+        "host": "g1",
+        "id": "agg:g1",
+        "rect": {
+          "h": 1.0,
+          "w": 1.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        "tiles": [
+          "fcvm:1"
+        ]
+      }
+    ],
+    "borrow": {
+      "cap": 1,
+      "lent": 0,
+      "next_return_at": null
+    },
+    "budget": null,
+    "budget_from_t": null,
+    "claims": [],
+    "cooldown_until": null,
+    "counters": {
+      "restores": 0,
+      "restores_last_hour": 0,
+      "scrub_failures": 0,
+      "scrubs": 0
+    },
+    "failures": [],
+    "fleet": {
+      "agents": {
+        "hosts": [
+          {
+            "first_at": 1090000,
+            "last_at": 1090000,
+            "name": "g1"
+          },
+          {
+            "first_at": 1091000,
+            "last_at": 1091000,
+            "name": "s1"
+          }
+        ],
+        "since": 1000000
+      },
+      "ec2_instances": 0,
+      "ec2_n": 0,
+      "ec2_waiting": 0,
+      "fcvm_gpus": 1,
+      "gpus": 1,
+      "hosts": [
+        {
+          "arch": "x86_64",
+          "draining": false,
+          "gpus": [
+            {
+              "name": "T4",
+              "sbdf": "0000:00:1e.0"
+            }
+          ],
+          "name": "g1"
+        }
+      ],
+      "max_tiles": 100,
+      "n": 1,
+      "power": {
+        "asleep_since": null,
+        "hosts": [
+          {
+            "host": "g1",
+            "phases": [
+              {
+                "at": 1090000,
+                "phase": "agent_connected"
+              }
+            ]
+          }
+        ],
+        "idle_since": null,
+        "last_arrival_at": 1080000,
+        "last_wake": null,
+        "sleep_without_arrival_at": 4680000,
+        "state": "waking",
+        "wakes": [],
+        "woke_at": 1080000
+      },
+      "standby": [],
+      "standby_ready": 0,
+      "warming": []
+    },
+    "image_aspect": 1.7777777777777777,
+    "layout": {
+      "ec2": null,
+      "fcvm": {
+        "h": 1.0,
+        "w": 1.0,
+        "x": 0.0,
+        "y": 0.0
+      },
+      "from_frame": 2745,
+      "from_t": 91.5,
+      "generation": 1
+    },
+    "next_race_at": null,
+    "nudges": {
+      "arrive_next_at": 1095000,
+      "closes_at": 1103000,
+      "holding": "peak-close",
+      "holding_label": "Circling the peak",
+      "leading": "above-clouds",
+      "next": "ridgeline",
+      "next_hold_at": 1071000,
+      "next_label": "Along the ridgeline",
+      "opened_at": 1070000,
+      "targets": [
+        {
+          "arrive_at": 1117000,
+          "id": "above-clouds",
+          "label": "Above the cloud deck",
+          "votes": 0
+        },
+        {
+          "arrive_at": 1118000,
+          "id": "peak-seam",
+          "label": "The peak across the seam",
+          "votes": 0
+        },
+        {
+          "arrive_at": 1121000,
+          "id": "horizon",
+          "label": "High above: the curve of the horizon",
+          "votes": 0
+        }
+      ]
+    },
+    "races": [],
+    "relaunch_all": null,
+    "scene": {
+      "camera": [
+        {
+          "fov_deg": 56.0625,
+          "look": [
+            -60.797082,
+            2.518092,
+            -118.40086
+          ],
+          "pos": [
+            -65.242659,
+            3.328125,
+            -99.268816
+          ],
+          "t": 57.0
+        },
+        {
+          "fov_deg": 53.893555,
+          "look": [
+            -58.688704,
+            2.677338,
+            -117.369439
+          ],
+          "pos": [
+            -65.472783,
+            3.398486,
+            -102.561635
+          ],
+          "t": 58.0
+        },
+        {
+          "fov_deg": 51.960938,
+          "look": [
+            -57.17625,
+            2.797557,
+            -116.165962
+          ],
+          "pos": [
+            -65.319886,
+            3.452734,
+            -105.146875
+          ],
+          "t": 59.0
+        },
+        {
+          "fov_deg": 50.551758,
+          "look": [
+            -56.363585,
+            2.874714,
+            -115.206179
+          ],
+          "pos": [
+            -64.92142,
+            3.487646,
+            -106.740885
+          ],
+          "t": 60.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -64.455034,
+            3.5,
+            -107.031523
+          ],
+          "t": 61.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -64.010994,
+            3.5,
+            -106.571585
+          ],
+          "t": 62.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -63.541972,
+            3.5,
+            -106.137151
+          ],
+          "t": 63.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -63.04943,
+            3.5,
+            -105.729576
+          ],
+          "t": 64.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -62.534904,
+            3.5,
+            -105.350132
+          ],
+          "t": 65.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -62.0,
+            3.5,
+            -105.0
+          ],
+          "t": 66.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -61.446385,
+            3.5,
+            -104.680274
+          ],
+          "t": 67.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -60.875785,
+            3.5,
+            -104.391949
+          ],
+          "t": 68.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -60.289981,
+            3.5,
+            -104.135926
+          ],
+          "t": 69.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -59.690798,
+            3.5,
+            -103.913003
+          ],
+          "t": 70.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -59.080106,
+            3.5,
+            -103.723874
+          ],
+          "t": 71.0
+        },
+        {
+          "fov_deg": 50.0,
+          "look": [
+            -56.0,
+            2.9,
+            -114.75
+          ],
+          "pos": [
+            -58.464291,
+            3.5,
+            -103.551849
+          ],
+          "t": 72.0
+        },
+        {
+          "fov_deg": 50.27645,
+          "look": [
+            -55.253768,
+            2.786896,
+            -114.42348
+          ],
+          "pos": [
+            -57.712892,
+            3.387426,
+            -103.217922
+          ],
+          "t": 73.0
+        },
+        {
+          "fov_deg": 51.020551,
+          "look": [
+            -54.278041,
+            2.574684,
+            -113.798777
+          ],
+          "pos": [
+            -56.722238,
+            3.176744,
+            -102.571895
+          ],
+          "t": 74.0
+        },
+        {
+          "fov_deg": 52.112664,
+          "look": [
+            -53.117651,
+            2.389149,
+            -112.893518
+          ],
+          "pos": [
+            -55.537971,
+            2.993645,
+            -101.632757
+          ],
+          "t": 75.0
+        },
+        {
+          "fov_deg": 53.444127,
+          "look": [
+            -51.814508,
+            2.19014,
+            -111.727234
+          ],
+          "pos": [
+            -54.202767,
+            2.797889,
+            -100.421411
+          ],
+          "t": 76.0
+        },
+        {
+          "fov_deg": 54.917257,
+          "look": [
+            -50.407579,
+            1.982296,
+            -110.321359
+          ],
+          "pos": [
+            -52.75633,
+            2.594026,
+            -98.960676
+          ],
+          "t": 77.0
+        },
+        {
+          "fov_deg": 56.445346,
+          "look": [
+            -48.932866,
+            1.804551,
+            -108.699241
+          ],
+          "pos": [
+            -51.2354,
+            2.420899,
+            -97.275289
+          ],
+          "t": 78.0
+        },
+        {
+          "fov_deg": 57.952666,
+          "look": [
+            -47.42339,
+            1.664995,
+            -106.886143
+          ],
+          "pos": [
+            -49.673745,
+            2.286509,
+            -95.391898
+          ],
+          "t": 79.0
+        },
+        {
+          "fov_deg": 59.374466,
+          "look": [
+            -45.909176,
+            1.541334,
+            -104.909251
+          ],
+          "pos": [
+            -48.102168,
+            2.168471,
+            -93.33907
+          ],
+          "t": 80.0
+        },
+        {
+          "fov_deg": 60.656973,
+          "look": [
+            -44.417239,
+            1.446988,
+            -102.797675
+          ],
+          "pos": [
+            -46.548502,
+            2.080113,
+            -91.147286
+          ],
+          "t": 81.0
+        },
+        {
+          "fov_deg": 61.757391,
+          "look": [
+            -42.971576,
+            1.405435,
+            -100.582454
+          ],
+          "pos": [
+            -45.037611,
+            2.044821,
+            -88.848942
+          ],
+          "t": 82.0
+        },
+        {
+          "fov_deg": 62.643901,
+          "look": [
+            -41.59316,
+            1.36196,
+            -98.296561
+          ],
+          "pos": [
+            -43.591392,
+            2.007783,
+            -86.478351
+          ],
+          "t": 83.0
+        },
+        {
+          "fov_deg": 63.295664,
+          "look": [
+            -40.29993,
+            1.270523,
+            -95.974903
+          ],
+          "pos": [
+            -42.228775,
+            1.922863,
+            -84.071739
+          ],
+          "t": 84.0
+        },
+        {
+          "fov_deg": 63.702817,
+          "look": [
+            -39.106795,
+            1.201674,
+            -93.654328
+          ],
+          "pos": [
+            -40.965718,
+            1.860513,
+            -81.667249
+          ],
+          "t": 85.0
+        },
+        {
+          "fov_deg": 63.866474,
+          "look": [
+            -38.025631,
+            1.24232,
+            -91.373622
+          ],
+          "pos": [
+            -39.815215,
+            1.90754,
+            -79.30494
+          ],
+          "t": 86.0
+        },
+        {
+          "fov_deg": 63.798729,
+          "look": [
+            -37.065284,
+            1.337166,
+            -89.173512
+          ],
+          "pos": [
+            -38.787289,
+            2.008545,
+            -77.026785
+          ],
+          "t": 87.0
+        },
+        {
+          "fov_deg": 63.52265,
+          "look": [
+            -36.231575,
+            1.44489,
+            -87.096665
+          ],
+          "pos": [
+            -37.888996,
+            2.122104,
+            -74.876673
+          ],
+          "t": 88.0
+        },
+        {
+          "fov_deg": 63.072287,
+          "look": [
+            -35.52731,
+            1.697389,
+            -85.187687
+          ],
+          "pos": [
+            -37.124423,
+            2.380006,
+            -72.900409
+          ],
+          "t": 89.0
+        },
+        {
+          "fov_deg": 62.492665,
+          "look": [
+            -34.952288,
+            2.029224,
+            -83.493117
+          ],
+          "pos": [
+            -36.494689,
+            2.716708,
+            -71.145711
+          ],
+          "t": 90.0
+        },
+        {
+          "fov_deg": 61.839788,
+          "look": [
+            -34.50331,
+            2.206525,
+            -82.061426
+          ],
+          "pos": [
+            -35.997945,
+            2.898231,
+            -69.662216
+          ],
+          "t": 91.0
+        },
+        {
+          "fov_deg": 61.180635,
+          "look": [
+            -34.174202,
+            2.257628,
+            -80.943007
+          ],
+          "pos": [
+            -35.629374,
+            2.952804,
+            -68.501473
+          ],
+          "t": 92.0
+        },
+        {
+          "fov_deg": 60.593165,
+          "look": [
+            -33.955824,
+            2.279423,
+            -80.19017
+          ],
+          "pos": [
+            -35.38119,
+            2.977209,
+            -67.71695
+          ],
+          "t": 93.0
+        },
+        {
+          "fov_deg": 60.166316,
+          "look": [
+            -33.836092,
+            2.293805,
+            -79.85713
+          ],
+          "pos": [
+            -35.24264,
+            2.993234,
+            -67.364026
+          ],
+          "t": 94.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -80.0
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -67.5
+          ],
+          "t": 95.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -80.4
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -67.9
+          ],
+          "t": 96.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -80.8
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -68.3
+          ],
+          "t": 97.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -81.2
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -68.7
+          ],
+          "t": 98.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -81.6
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -69.1
+          ],
+          "t": 99.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -82.0
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -69.5
+          ],
+          "t": 100.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -82.4
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -69.9
+          ],
+          "t": 101.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -82.8
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -70.3
+          ],
+          "t": 102.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -83.2
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -70.7
+          ],
+          "t": 103.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -83.6
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -71.1
+          ],
+          "t": 104.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -84.0
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -71.5
+          ],
+          "t": 105.0
+        },
+        {
+          "fov_deg": 60.0,
+          "look": [
+            -33.8,
+            2.3,
+            -84.4
+          ],
+          "pos": [
+            -35.2,
+            3.0,
+            -71.9
+          ],
+          "t": 106.0
+        }
+      ],
+      "epoch_unix_ms": 1000000,
+      "lights": [],
+      "time_of_day": 0.755,
+      "weather": [
+        {
+          "cover": 0.6,
+          "rays": 1.0,
+          "snow_line_km": 0.7482,
+          "t": 71.0,
+          "towers": 0.0
+        },
+        {
+          "cover": 0.5,
+          "rays": 1.0,
+          "snow_line_km": 0.8072,
+          "t": 95.0,
+          "towers": 0.0
+        }
+      ],
+      "words": []
+    },
+    "scoreboard": {
+      "ec2": null,
+      "fcvm": null
+    },
+    "starts": {
+      "host": "g1",
+      "hosts": [
+        {
+          "host": "g1",
+          "kind": "gpu",
+          "url": "wss://starts-g1-aaaa1111.tiles.example.test/starts/v1",
+          "v4_url": "wss://starts-g1-aaaa1111-v4.tiles.example.test/starts/v1"
+        }
+      ],
+      "url": "wss://starts-g1-aaaa1111.tiles.example.test/starts/v1",
+      "v4_url": "wss://starts-g1-aaaa1111-v4.tiles.example.test/starts/v1"
+    },
+    "tiles": [
+      {
+        "borrowed": null,
+        "error": null,
+        "failure": null,
+        "fps": null,
+        "frame_url": null,
+        "frame_url_v4": null,
+        "generation": 1,
+        "gpu": {
+          "name": "T4",
+          "sbdf": "0000:00:1e.0"
+        },
+        "gpu_stats": null,
+        "half": "fcvm",
+        "host": "g1",
+        "id": "fcvm:1",
+        "last_relaunch": null,
+        "phase": "pending",
+        "place": null,
+        "previous_rect": null,
+        "rect": {
+          "h": 1.0,
+          "w": 1.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        "slot": "slot-1",
+        "vm": null
+      }
+    ],
+    "viewers": {
+      "active": 1,
+      "count": 1
+    }
+  },
+  "start_ms": 1000000
+}

@@ -362,6 +362,35 @@ pub struct Host {
     pub minecraft_server: Option<String>,
 }
 
+impl Host {
+    /// A host that has just said hello.
+    pub fn new(name: &str, arch: &str, gpus: Vec<Gpu>, capacity: usize, at: u64) -> Self {
+        Host {
+            name: name.to_string(),
+            arch: arch.to_string(),
+            gpus,
+            capacity,
+            draining: false,
+            joined_at: at,
+            region: None,
+            aggregate_url: None,
+            aggregate_ipv6: None,
+            aggregate_ipv4: None,
+            aggregate_v4_port: None,
+            aggregate_published: None,
+            starts_url: None,
+            starts_ipv6: None,
+            starts_ipv4: None,
+            starts_v4_port: None,
+            starts_published: None,
+            phone_actions: Vec::new(),
+            windows_actions: Vec::new(),
+            windows_image: None,
+            minecraft_server: None,
+        }
+    }
+}
+
 /// What an agent (or the EC2 driver) last said about one slot.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Observed {
@@ -726,10 +755,24 @@ pub fn gpu_key(host: &str, sbdf: &str) -> String {
     format!("{host}/{sbdf}")
 }
 
+/// Whether a host that runs only the Starts demo is wanted (`crate::apply`'s `starts_step`).
+/// The launcher of those hosts follows `wanted`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartsDemand {
+    pub wanted: bool,
+    /// Wanted with no visible viewer of the mode since then.
+    pub idle_since: Option<u64>,
+}
+
 /// The part of the state compared after each event to decide whether the version moves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fleet {
     pub hosts: BTreeMap<String, Host>,
+    /// The hosts that run only the Starts demo (`AgentMsg::Hello::starts_only`). They are no
+    /// hosts of the wall, so they are not in `hosts`, which the other modes, a wake's record
+    /// and the wall's counts read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub starts_hosts: BTreeMap<String, Host>,
     /// fcvm slots by number (`slot-<n>`).
     pub slots: BTreeMap<u32, Slot>,
     /// EC2 tiles by number (`ec2-<n>`).
@@ -800,6 +843,12 @@ pub struct Fleet {
     /// Viewers whose page reported it is hidden; they do not count as active.
     #[serde(default)]
     pub hidden: std::collections::BTreeSet<String>,
+    /// Viewers whose page shows Starts mode, hidden or not.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub starts_viewers: std::collections::BTreeSet<String>,
+    /// Whether the fleet should run a host for the Starts demo alone.
+    #[serde(default)]
+    pub starts_demand: StartsDemand,
     /// fcvm slots whose VM is starting before they join the wall.
     #[serde(default)]
     pub warming: std::collections::BTreeSet<u32>,
@@ -953,6 +1002,7 @@ impl State {
             version: 0,
             fleet: Fleet {
                 hosts: BTreeMap::new(),
+                starts_hosts: BTreeMap::new(),
                 slots: BTreeMap::new(),
                 ec2: BTreeMap::new(),
                 lambda: BTreeMap::new(),
@@ -984,6 +1034,8 @@ impl State {
                 quarantined: BTreeMap::new(),
                 released_reports: BTreeMap::new(),
                 hidden: Default::default(),
+                starts_viewers: Default::default(),
+                starts_demand: StartsDemand::default(),
                 warming: Default::default(),
                 power: Power {
                     last_arrival_at: Some(now_ms),
@@ -1087,6 +1139,7 @@ impl State {
         }
         f.held_claims = held;
         f.hosts.clear();
+        f.starts_hosts.clear();
         f.slots.clear();
         // Released: a borrowed phone. Its borrower is known only by its connection id (no
         // token), so no page that reconnects can show it was the borrower; the borrow ends
@@ -1108,6 +1161,12 @@ impl State {
         // Viewer ids restart with the process, so which were hidden means nothing now.
         f.viewers.clear();
         f.hidden.clear();
+        f.starts_viewers.clear();
+        // The pages that kept a Starts host are reconnecting: it has the whole linger again
+        // for them, or every deploy would terminate a host in use.
+        if f.starts_demand.wanted {
+            f.starts_demand.idle_since = Some(now_ms);
+        }
         f.degraded.clear();
         // The hour without a new viewer runs on across a restart: the pages that reconnect
         // to the new process are not arrivals.

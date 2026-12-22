@@ -1111,22 +1111,28 @@ mod tests {
 
     /// Held memory with pages 1 to 3 and 6 to 11 of data, each filled with its number plus 1.
     async fn held(dir: &Path) -> Held {
+        // The owner-record check refuses a group-writable directory, which a tempdir is under umask 002.
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let list = dir.join("image.runs");
         let data = runs(&[(1, 3), (6, 6)]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         std::fs::write(&list, list_of(LEN, &data)).unwrap();
         let from = dir.join("sender.sock");
         let sender = {
             let from = from.clone();
+            let stop = stop.clone();
             std::thread::spawn(move || {
+                // None once the test has given up on `hold`, so a refusal ends this thread too.
                 let connect = || loop {
                     match UnixStream::connect(&from) {
-                        Ok(stream) => return stream,
+                        Ok(stream) => return Some(stream),
+                        Err(_) if stop.load(std::sync::atomic::Ordering::Acquire) => return None,
                         Err(_) => std::thread::sleep(Duration::from_millis(1)),
                     }
                 };
-                let mut control = connect();
+                let Some(mut control) = connect() else { return };
                 control.write_all(b"C{\"hello\":1}\n").unwrap();
-                let mut stream = connect();
+                let Some(mut stream) = connect() else { return };
                 stream.write_all(b"D").unwrap();
                 for (at, len) in data {
                     let mut frame = 1u32.to_le_bytes().to_vec();
@@ -1145,8 +1151,14 @@ mod tests {
         };
         let runs = MemoryRuns::read(&list).unwrap();
         let file = hold(runs, OF, &from, dir, &CancellationToken::new()).await;
+        // A refusal leaves nothing to connect to: stop the sender and report the error at once.
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => panic!("hold refused the memory: {error:#}"),
+        };
         sender.join().unwrap();
-        file.unwrap().expect("the memory is held")
+        file.expect("the memory is held")
     }
 
     /// Memory of this process that maps `base` as a VMM does, registered as one registers it.

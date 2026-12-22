@@ -17,7 +17,7 @@
     "test:e2e": "pnpm test:e2e:wall && pnpm test:e2e:phones-windows && pnpm test:e2e:minecraft-potato-mirror",
     "test:e2e:wall": "playwright test",
     "test:e2e:phones-windows": "playwright test -c playwright.phones.config.ts && playwright test -c playwright.windows.config.ts && playwright test -c playwright.windows8.config.ts && playwright test -c playwright.topbar.config.ts && playwright test -c playwright.explainer.config.ts",
-    "test:e2e:minecraft-potato-mirror": "playwright test -c playwright.minecraft.config.ts && playwright test -c playwright.potato.config.ts && playwright test -c playwright.mirror.config.ts && playwright test -c playwright.starts.config.ts && playwright test -c playwright.pages.config.ts",
+    "test:e2e:minecraft-potato-mirror": "playwright test -c playwright.minecraft.config.ts && playwright test -c playwright.potato.config.ts && playwright test -c playwright.mirror.config.ts && playwright test -c playwright.starts.config.ts && playwright test -c playwright.hosts-starts.config.ts && playwright test -c playwright.pages.config.ts",
     "measure": "node scripts/measure.ts",
     "cf:build": "opennextjs-cloudflare build",
     "cf:deploy": "opennextjs-cloudflare deploy"

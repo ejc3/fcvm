@@ -31,9 +31,9 @@ SLOTS = ("host-build", "tile-build", "host-verify", "tile-verify")
 RENDERS_SLOTS = ("renders-build", "renders-verify")
 TRACKS = {"pair": SLOTS, "renders": RENDERS_SLOTS}
 # Proofs the renders validator runs on its cold boot only (pipeline_guest.py RENDERS_PROOFS): the
-# agent check with every case, and the agent unit's own words under its running case. The frame
-# server's viewer acceptance joins them here once it exists.
-RENDERS_COLD_PROOFS = ("renders-agent", "renders-unit")
+# agent check with every case, the agent unit's own words under its running case, and the Starts
+# role's unit's own words. The frame server's viewer acceptance joins them here once it exists.
+RENDERS_COLD_PROOFS = ("renders-agent", "renders-unit", "starts-unit")
 ROOT = Path(__file__).resolve().parents[2]
 REMOTE = "/opt/fcvm-image-source"
 GUEST = REMOTE + "/fleet/ami/pipeline_guest.py"
@@ -555,6 +555,11 @@ class Pipeline:
         # built, then boot the installed kernel before either image recipe runs. A renders
         # builder that already runs the kernel and line a reboot would boot does not reboot
         # (renders_boot): the upgrade is on the root volume the image is made from either way.
+        # The GPU host does not reboot here either: its prep builds nothing against the running
+        # kernel, and its own reboot after prep boots fcvm's host kernel on the upgraded root
+        # before the build phase, which builds the NVIDIA module and checks the kernel
+        # (host/build.sh). On a g4dn.metal this reboot was 15.6 min of the critical path
+        # (the image build of 45dfe573b).
         self.steps[slot] = "security-update"
         with self.timed(slot, "security-update"):
             self.upgrade(slot)
@@ -599,7 +604,7 @@ class Pipeline:
     def build_host(self, renderer_ready=None):
         slot = "host-build"
         self.launch(slot)
-        self.security_update(slot)
+        self.security_update(slot, reboot=False)
         self.phase(slot, "host", "prep")
         self.reboot(slot)
         self.phase(slot, "host", "build")
@@ -732,7 +737,7 @@ class Pipeline:
 
     def verify_renders(self, record):
         """Three boots of the candidate (cold, reboot, stop/start), each the flavor's own check on
-        the kernel its build installed; the agent check on the cold boot."""
+        the kernel its build installed; the agent check and both roles' units on the cold boot."""
         slot = "renders-verify"
         self.launch(slot)
         boots = []
@@ -751,7 +756,8 @@ class Pipeline:
                 # without its count is not a pass.
                 for key, label, what, asked in (("renders_host", "problem", "the renders host check", True),
                                                 ("renders_agent", "failure", "the agent check", cold),
-                                                ("renders_unit", "failure", "the agent unit's own words", cold)):
+                                                ("renders_unit", "failure", "the agent unit's own words", cold),
+                                                ("starts_unit", "failure", "the Starts unit's own words", cold)):
                     if not asked:
                         continue
                     count = result.get(key + "_" + label + "_count")
@@ -763,8 +769,8 @@ class Pipeline:
             boots.append(result["boot_id"])
         require(len(set(boots)) == 3, "cold boot, reboot and stop/start did not produce three boots")
         result["boot_ids"] = boots
-        # The record is the last boot's result; the agent check and the unit passed on the cold boot.
-        result["renders_agent"] = result["renders_unit"] = True
+        # The record is the last boot's result; the agent check and the units passed on the cold boot.
+        result["renders_agent"] = result["renders_unit"] = result["starts_unit"] = True
         del result["boot_id"]
         return result
 

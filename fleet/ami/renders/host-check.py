@@ -4,9 +4,11 @@
     host-check.py boot        the running kernel is the -fcvm kernel the build installed, and the
                               boot line is the reference's (RENDERS_BOOT_PARAMS)
     host-check.py host        boot, and the 2 MiB pool, /dev/kvm, the units, the agent's
-                              environment, the build record and the pieces the mode runs on
+                              environment, the build record and the pieces the mode runs on, and
+                              the Starts role's environment and image
     host-check.py record      write /etc/fcvm-fleet/renders-build.json (the build phase)
     host-check.py agent-env   print the agent's environment file (the build phase)
+    host-check.py starts-env  print the Starts role's (the build phase)
 
 `boot` and `host` print one JSON object, {"ok": ..., "problems": [...]}, and exit 1 when a
 problem is found. Each problem is one short sentence without a secret or an address, which the
@@ -25,11 +27,12 @@ CONF = Path("/etc/fcvm-fleet/renders.conf")
 RECORD = Path("/etc/fcvm-fleet/renders-build.json")
 KERNEL = Path("/etc/fcvm-fleet/renders-kernel")
 ENV = Path("/etc/fcvm-fleet/renders.env")
+STARTS_ENV = Path("/etc/fcvm-fleet/starts.env")
 POOL = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")
 SNAPSHOTS = Path("/mnt/fcvm-btrfs/snapshots")
 UNITS = ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service",
          "fcvm-fleet-renders-address.service", "fcvm-fleet-renders-nic.service",
-         "fcvm-fleet-renders-nic-check.timer")
+         "fcvm-fleet-renders-nic-check.timer", "fcvm-fleet-starts-agent.service")
 
 RECORD_FIELDS = ("fcvm_commit", "kitesurf_commit", "bundle_sha256", "kernel_release", "boot_params", "hugepages")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -174,16 +177,46 @@ def frame_args(conf):
 # connection (pipeline_guest.py's renders unit proof).
 USER_DATA_OPTIONS = ("--dial", "--access-secret", "--tls-secret", "--secret-region", "--spot-notice-url",
                      "--store-ready-file", "--stdio")
+# Each role's file from the user data, and who gives the rest.
+RENDERS_ROLE = ("agent.env", "renders.env, or fcvm-fleet-renders-address.service")
+STARTS_ROLE = ("starts-agent.env", "starts.env")
 
 
-def user_data_problems(words):
+def user_data_problems(words, role=RENDERS_ROLE):
     """What in the user data's FLEET_AGENT_ARGS (`words`) is not the user data's to give."""
     problems = []
     for word in words:
         if word.startswith("--") and word.split("=", 1)[0] not in USER_DATA_OPTIONS:
-            problems.append(f"{word.split('=', 1)[0]} in the user data's agent.env is the image's to give "
-                            "(renders.env, or fcvm-fleet-renders-address.service); the user data gives only "
+            problems.append(f"{word.split('=', 1)[0]} in the user data's {role[0]} is the image's to give "
+                            f"({role[1]}); the user data gives only "
                             + ", ".join(USER_DATA_OPTIONS[:-1]))
+    return problems
+
+
+def starts_env(conf):
+    """/etc/fcvm-fleet/starts.env, read by fcvm-fleet-starts-agent.service: only the Starts demo,
+    its image and rate, harmless values for the agent's required GPU-slot options (a host without
+    GPUs starts no slot), the host named by its instance id, and the addresses it serves on."""
+    if not re.fullmatch(r"[1-9][0-9]*", conf["STARTS_RATE"]):
+        raise ValueError("renders.conf's STARTS_RATE is not a number of starts a second")
+    if not re.fullmatch(r"[A-Za-z0-9._/:-]+", conf["STARTS_IMAGE"]):
+        raise ValueError("renders.conf's STARTS_IMAGE is not an image's name")
+    words = ["--starts-only", "--starts-image", conf["STARTS_IMAGE"], "--starts-rate", conf["STARTS_RATE"],
+             "--image", "unused", "--base-port", "1", "--host-from-imds", *conf["STARTS_NET_ARGS"].split()]
+    return ("# Written at build by fleet/ami/renders/build.sh (host-check.py starts-env) from renders.conf.\n"
+            "# The host's own arguments (the coordinator, the access token) are in starts-agent.env, which\n"
+            "# the instance's user data writes.\n"
+            'STARTS_AGENT_ARGS="' + " ".join(words) + '"\n')
+
+
+def starts_problems(conf, runner=None):
+    """What the Starts role lacks: the agent's environment, and the guest image in root's podman
+    store, which this check asks because it runs as root."""
+    problems = []
+    if not STARTS_ENV.is_file() or STARTS_ENV.read_text() != starts_env(conf):
+        problems.append("starts.env is not what renders.conf gives")
+    if (runner or run)(["podman", "image", "exists", conf["STARTS_IMAGE"]]).returncode != 0:
+        problems.append("root's podman store has no Starts image")
     return problems
 
 
@@ -378,6 +411,7 @@ def check_host(conf):
     for unit in UNITS:
         if run(["systemctl", "is-enabled", unit]).stdout.strip() != "enabled":
             problems.append(f"{unit} is not enabled")
+    problems += starts_problems(conf)
     problems += nic_problems(conf)
     if run(["systemctl", "is-active", "irqbalance.service"]).stdout.strip() == "active":
         problems.append("irqbalance is running and moves the NIC's interrupts off the harness's CPUs")
@@ -429,9 +463,18 @@ def check_host(conf):
     seal = run(["runuser", "-u", user, "--", "python3", src + "/bench/chromium/kitesurf_seal.py", "verify",
                 "--src", kitesurf + "/src", "--seal", kitesurf + "/RUNTIME.json", "--rev", pinned,
                 "--node-bin", node], timeout=1800) if node and pinned else None
-    if seal is None or seal.returncode != 0:
-        problems.append("the Kitesurf tree is not the one sealed after its build")
-    return problems
+    problem = seal_problem(seal)
+    return problems + ([problem] if problem else [])
+
+
+def seal_problem(seal):
+    """What kitesurf_seal.py verify refused, or None: its last line, cut to the characters and
+    length the validator's record keeps (pipeline_guest.py RENDERS_TEXT)."""
+    if seal is not None and seal.returncode == 0:
+        return None
+    said = (seal.stderr.strip().splitlines() or ["no reason given"])[-1] if seal is not None else "no node or no pin"
+    said = re.sub(r"/{2,}", "/", re.sub(r"[^A-Za-z0-9 :./,()'_+=-]", " ", said.removeprefix("BLOCKED: ")))
+    return ("the Kitesurf tree is not the one sealed after its build: " + said)[:160].rstrip()
 
 
 def main(argv):
@@ -453,11 +496,15 @@ def main(argv):
         record = json.loads(RECORD.read_text())
         sys.stdout.write(agent_env(conf, record, campaign_urls(Path(conf["RENDERS_SRC"], "bench/chromium/corpus_campaign.sh"))))
         return 0
-    if mode == "user-data":
+    if mode == "starts-env":
+        sys.stdout.write(starts_env(conf))
+        return 0
+    if mode in ("user-data", "starts-user-data"):
         # The agent unit's ExecStartPre, with the user data's FLEET_AGENT_ARGS as its arguments.
-        problems = user_data_problems(argv[2:])
+        name, role = ("renders", RENDERS_ROLE) if mode == "user-data" else ("starts", STARTS_ROLE)
+        problems = user_data_problems(argv[2:], role)
         for problem in problems:
-            print("renders agent: " + problem, file=sys.stderr)
+            print(name + " agent: " + problem, file=sys.stderr)
         return 1 if problems else 0
     if mode == "nic-pin":
         # fcvm-fleet-renders-nic.service, as root before the agent.
@@ -474,7 +521,8 @@ def main(argv):
             print("renders NIC: " + problem, file=sys.stderr)
         return 1 if failed else 0
     if mode not in ("boot", "host"):
-        raise SystemExit("usage: host-check.py boot|host|record|agent-env|user-data|nic-pin|nic-recheck")
+        raise SystemExit("usage: host-check.py boot|host|record|agent-env|starts-env|user-data|"
+                         "starts-user-data|nic-pin|nic-recheck")
     problems = check_boot(conf) if mode == "boot" else check_host(conf)
     for problem in problems:
         print("renders host check: " + problem, file=sys.stderr)

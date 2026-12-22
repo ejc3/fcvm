@@ -1680,7 +1680,10 @@ class FleetCauseTests(unittest.TestCase):
     def test_the_scaling_components_are_the_coordinators(self):
         source = (Path(smoke.__file__).resolve().parent.parent.parent / "src/fleet/coord/hosts.rs").read_text()
         arms = dict(re.findall(r'HostClass::(\w+) => "(scale[a-z-]*)"', source))
-        self.assertEqual(arms, {"Gpu": smoke.GPU_SCALING[0], "Renders": smoke.scaling("pages")[0]})
+        self.assertEqual(arms, {"Gpu": smoke.GPU_SCALING[0], "Renders": smoke.scaling("pages")[0],
+                                "Starts": "scale-starts"})
+        # The smoke probes Starts on a GPU host, so its cause is the GPU hosts' scaling.
+        self.assertEqual(smoke.scaling("starts"), smoke.GPU_SCALING)
 
     def test_the_job_summaries_show_the_cause(self):
         root = Path(smoke.__file__).resolve().parent.parent.parent
@@ -2313,6 +2316,20 @@ class AttributionTests(unittest.TestCase):
             jobs, failed = smoke.sweep_jobs(state, ("wall",), family, None, "v-1", [])
             self.assertTrue(any(j[0] == "starts" for j in jobs), (family, jobs))
             self.assertEqual([f.mode for f in failed], ["wall"])
+        # With a host of Starts' own listed first, the probe is still the GPU host's: only that
+        # host is part of the image release the smoke's attribution decides.
+        gpu = {"kind": "gpu", **state["starts"]}
+        own = {"kind": "starts", "host": "i-0example0starts0", "url": "wss://starts-h9-abcd9999.fcvm.dev/starts/v1",
+               "v4_url": "wss://starts-h9-abcd9999-v4.fcvm.dev/starts/v1"}
+        both = {"starts": {**{k: own[k] for k in ("host", "url", "v4_url")}, "hosts": [own, gpu]}}
+        for family in ("v6", "v4"):
+            jobs, failed = smoke.sweep_jobs(both, ("starts",), family, None, "v-1", [])
+            self.assertEqual([(j[0], smoke.tile_attribution(j[2])) for j in jobs],
+                             [("starts", (["i-0example0host00a"], []))])
+            self.assertEqual(failed, [])
+            self.assertEqual((jobs[0][2]["frame_url"], jobs[0][2]["frame_url_v4"]), (gpu["url"], gpu["v4_url"]))
+        # The Starts host alone is not the board the smoke checks.
+        self.assertIsNone(smoke.tiles_of({"starts": {**both["starts"], "hosts": [own]}}, "starts"))
         # Explicitly requesting starts when absent fails the sweep.
         jobs, failed = smoke.sweep_jobs({}, ("starts",), "v4", None, "v-1", [])
         self.assertEqual(jobs, [])

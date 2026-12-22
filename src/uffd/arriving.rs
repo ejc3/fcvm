@@ -1110,9 +1110,16 @@ mod tests {
         done: Arc<AtomicUsize>,
     }
 
+    /// Make `dir` a directory the owner-record check takes: under umask 002 a new one is
+    /// group-writable, which it refuses.
+    fn only_ours(dir: &Path) {
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
     impl Vm {
         fn start(limits: Limits) -> Self {
             let (base, memory, dir) = Self::memory(limits);
+            only_ours(dir.path());
             let from = dir.path().join("sender.sock");
             Self {
                 base,
@@ -1785,6 +1792,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, owners) = (dir.path().join("s"), dir.path().join("owners"));
         std::fs::create_dir(&owners).unwrap();
+        only_ours(&owners);
         for replaced in [false, true] {
             let mut killed = SenderSocket::listen(&path, &owners).unwrap();
             assert!(SenderSocket::listen(&path, &owners).is_err());

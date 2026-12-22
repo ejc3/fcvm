@@ -2426,21 +2426,21 @@ mod tests {
         use super::guest_proxies;
         use crate::firecracker::FcNetworkMode;
         let network = crate::network::NetworkConfig {
-            http_proxy: Some("http://172.30.0.1:41480/".to_string()),
-            https_proxy: Some("http://172.30.0.1:41481/".to_string()),
+            http_proxy: Some("http://172.30.0.1:31480/".to_string()),
+            https_proxy: Some("http://172.30.0.1:31481/".to_string()),
             ..Default::default()
         };
         let (http, https) = guest_proxies(&network, FcNetworkMode::Bridged, |_: &str| None);
-        assert_eq!(http.as_deref(), Some("http://172.30.0.1:41480/"));
-        assert_eq!(https.as_deref(), Some("http://172.30.0.1:41481/"));
+        assert_eq!(http.as_deref(), Some("http://172.30.0.1:31480/"));
+        assert_eq!(https.as_deref(), Some("http://172.30.0.1:31481/"));
         // A network that names one proxy gives it to both schemes (rootless, routed).
         let one = crate::network::NetworkConfig {
-            http_proxy: Some("http://172.30.0.1:41480/".to_string()),
+            http_proxy: Some("http://172.30.0.1:31480/".to_string()),
             ..Default::default()
         };
         let (http, https) = guest_proxies(&one, FcNetworkMode::Bridged, |_: &str| None);
         assert_eq!(http, https);
-        assert_eq!(http.as_deref(), Some("http://172.30.0.1:41480/"));
+        assert_eq!(http.as_deref(), Some("http://172.30.0.1:31480/"));
     }
 
     /// The driver image is the last drive: after two --disk drives, one --disk-dir and

@@ -1,0 +1,77 @@
+// One mock Starts host for the tests that move a page between hosts: a `/starts/v1` WebSocket
+// server of its own on a port the kernel picks, with the messages and connections it saw.
+
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocketServer, type WebSocket } from "ws";
+import { MockStarts } from "./starts.ts";
+
+export class MockStartsHost {
+  /** Every text message a page sent, in order, over every connection. */
+  readonly received: Record<string, unknown>[] = [];
+  /** Connections accepted so far, and how many are open now. */
+  accepted = 0;
+  open = 0;
+  private readonly sockets = new Set<WebSocket>();
+  private readonly engine: MockStarts;
+  private readonly server: Server;
+  private readonly wss = new WebSocketServer({ noServer: true });
+  port = 0;
+
+  /** With `silent` the host accepts connections and sends nothing, as one whose stream has not begun. */
+  constructor(rate: number, opts: NonNullable<ConstructorParameters<typeof MockStarts>[1]> & { silent?: boolean } = {}) {
+    this.engine = new MockStarts(rate, opts);
+    const silent = opts.silent === true;
+    this.server = createServer((_req, res) => res.writeHead(404).end());
+    this.server.on("upgrade", (req, socket, head) => {
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.accepted += 1;
+        this.open += 1;
+        this.sockets.add(ws);
+        ws.on("message", (raw, isBinary) => {
+          if (isBinary) return;
+          try {
+            this.received.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+          } catch {
+            // Not JSON: the engine ignores it too.
+          }
+        });
+        ws.on("close", () => {
+          this.open -= 1;
+          this.sockets.delete(ws);
+        });
+        if (!silent) this.engine.connect(ws);
+      });
+    });
+  }
+
+  /**
+   * Listen (on a port the kernel picks unless one is given) and start the engine; the stream URL.
+   * With `stream: false` the board stays blank and sends nothing until `beginStream`.
+   */
+  async start(host = "127.0.0.1", port = 0, { stream = true }: { stream?: boolean } = {}): Promise<string> {
+    await new Promise<void>((resolve) => this.server.listen(port, host, resolve));
+    this.port = (this.server.address() as AddressInfo).port;
+    if (stream) this.engine.start();
+    return this.url(host);
+  }
+
+  beginStream(): void {
+    this.engine.start();
+  }
+
+  url(host = "127.0.0.1"): string {
+    return `ws://${host}:${this.port}/starts/v1`;
+  }
+
+  /** Close every connection, as a draining host does; it still accepts new ones. */
+  dropConnections(): void {
+    for (const ws of this.sockets) ws.close();
+  }
+
+  async stop(): Promise<void> {
+    this.engine.stop();
+    for (const ws of this.sockets) ws.terminate();
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+}

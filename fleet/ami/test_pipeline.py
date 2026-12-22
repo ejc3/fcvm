@@ -51,7 +51,7 @@ guest = module("pipeline_guest")
 SOURCE = "1" * 40
 IMAGE = "sha256:" + "2" * 64
 RENDERS_RECORD = {"fcvm_commit": SOURCE, "kitesurf_commit": "9" * 40, "bundle_sha256": "a" * 64,
-    "kernel_release": "7.3.3-fcvm-0123456789ab", "boot_params": "kvm-arm.mode=nested numa=off arm64.nv2",
+    "kernel_release": "7.3.3-fcvm-0123456789ab", "boot_params": "kvm-arm.mode=nested arm64.nv2",
     "hugepages": 34000}
 CONFIG = {"build_id": "fleet-images:example", "source_commit": SOURCE, "capability": "c" * 64,
     "broker_arn": "arn:aws:lambda:us-west-1:111111111111:function:example:build",
@@ -289,11 +289,14 @@ class Worker:
                     self.renders_asks.append(tuple(args[3:]))
                     value = {"boot_id": identity, "guard": True, "sanitized": True, "launch_path": True,
                         "kernel_release": self.renders_kernel, "renders_host": True, "renders_host_problem_count": 0,
-                        "renders_agent": cold, "renders_unit": "renders-unit" in args[3:]}
+                        "renders_agent": cold, "renders_unit": "renders-unit" in args[3:],
+                        "starts_unit": "starts-unit" in args[3:]}
                     if cold:
                         value["renders_agent_failure_count"] = 0
                     if "renders-unit" in args[3:]:
                         value["renders_unit_failure_count"] = 0
+                    if "starts-unit" in args[3:]:
+                        value["starts_unit_failure_count"] = 0
                     if self.bad_proof in value:
                         value[self.bad_proof] = False
                         label = "problem" if self.bad_proof == "renders_host" else "failure"
@@ -403,8 +406,9 @@ class PipelineTests(unittest.TestCase):
         sealed = ["seal", "stop", "create-image"]
         self.assertEqual(by_slot, {
             pipeline.FACTORY: ["await-ready", "source", "tls", "cleanup", "manifest"],
-            "host-build": build + ["build", "archive", "export-renderer", "stage-renderer", "bake", "archive",
-                                   "export-store", "stage-store"] + sealed,
+            # The GPU host boots once before its build phase: the reboot after prep.
+            "host-build": ["launch", "install", "security-update", "prep", "archive", "reboot", "build", "archive",
+                           "export-renderer", "stage-renderer", "bake", "archive", "export-store", "stage-store"] + sealed,
             "tile-build": build + ["wait-renderer", "tile-tls", "image", "archive", "tile-ready", "renderer", "trace",
                                    "archive", "bake", "archive"] + sealed,
             "host-verify": ["launch", "install", "verify", "reboot", "verify", "stop-start", "verify"],
@@ -983,7 +987,8 @@ class PipelineTests(unittest.TestCase):
         # staging wake) instead of at the restore's end. The store wants the agent instead, and
         # each build re-enables it so a builder from a base image drops the old symlink.
         for family, unit, build in (("host", "host/fcvm-fleet-agent.service", "host/build.sh"),
-                                    ("renders", "renders/fcvm-fleet-renders-agent.service", "renders/build.sh")):
+                                    ("renders", "renders/fcvm-fleet-renders-agent.service", "renders/build.sh"),
+                                    ("starts", "renders/fcvm-fleet-starts-agent.service", "renders/build.sh")):
             with self.subTest(family=family):
                 text = (HERE / unit).read_text()
                 settings = [line.split("=", 1) for line in text.splitlines()
@@ -3049,13 +3054,15 @@ class RendersTrackTests(unittest.TestCase):
 
     def test_the_agent_check_and_the_units_own_words_run_on_the_cold_boot_only(self):
         result = self.run_driver()
-        self.assertEqual(self.worker.renders_asks, [("renders-agent", "renders-unit"), (), ()])
+        self.assertEqual(self.worker.renders_asks, [("renders-agent", "renders-unit", "starts-unit"), (), ()])
         self.assertTrue(result["images"]["renders"]["validation"]["renders_unit"])
+        self.assertTrue(result["images"]["renders"]["validation"]["starts_unit"])
 
     def test_a_pass_without_its_count_is_no_pass(self):
         # A verdict is the guest's raw one, with the number of failures behind it: a result that
         # says pass but carries no count (an older or damaged guest) does not publish.
-        for drop in ("renders_host_problem_count", "renders_agent_failure_count", "renders_unit_failure_count"):
+        for drop in ("renders_host_problem_count", "renders_agent_failure_count", "renders_unit_failure_count",
+                     "starts_unit_failure_count"):
             with self.subTest(drop=drop):
                 self.setUp()
                 self.worker.renders_drop = (drop,)
@@ -3066,7 +3073,7 @@ class RendersTrackTests(unittest.TestCase):
     def test_a_failed_renders_proof_publishes_nothing_and_says_why(self):
         for proof, words in (("guard", "security"), ("sanitized", "security"), ("launch_path", "launch-path"),
                              ("renders_host", "2 .*held:engines"), ("renders_agent", "2 .*kill:running"),
-                             ("renders_unit", "unit.*2 .*kill:running")):
+                             ("renders_unit", "unit.*2 .*kill:running"), ("starts_unit", "Starts unit.*2 .*kill:running")):
             with self.subTest(proof=proof):
                 self.setUp()
                 self.worker.bad_proof = proof
@@ -3428,15 +3435,51 @@ class RendersBootStateTests(unittest.TestCase):
         self.assertEqual(guest.GRUB_DEFAULT_FORM, "Advanced options for Ubuntu>Ubuntu, with Linux {R}")
 
 
+def host_record(path):
+    return dict(line.split(": ", 1) for line in Path(path).read_text().splitlines())
+
+
+BOOT_LINE_AB = HERE.parents[1] / "bench/chromium/results/renders-20261222-bootline-ab"
+
+
+def boot_line_problems(line, recorded, record, instance_type):
+    """Why the image may not boot `line` when the reference figures were measured on `recorded`.
+    One difference is allowed, numa=off left out, and only on the A/B in `record`: cells a* on the
+    recorded line and b* on the image's, each on the reference's type and each boot with one NUMA
+    node. Any other line means the campaign is measured again."""
+    if line == recorded:
+        return []
+    if line.split() != [word for word in recorded.split() if word != "numa=off"]:
+        return [f"{line!r} is not the recorded line {recorded!r}, nor that line without numa=off"]
+    problems = []
+    cells = {path.parent.name: host_record(path) for path in sorted(Path(record).glob("*/host-record.txt"))}
+    for arm, want in (("a", recorded), ("b", line)):
+        runs = {name: fields for name, fields in cells.items() if name.startswith(arm)}
+        if len({name.split("-")[0] for name in runs}) < 2:
+            problems.append(f"the A/B has fewer than two {arm} cells")
+        problems += [f"{name} ran {fields['cmdline']!r}" for name, fields in runs.items() if fields["cmdline"] != want]
+    problems += [f"{name} ran on {fields['host'].split()[0]}" for name, fields in cells.items()
+                 if fields["host"].split()[0] != instance_type]
+    nodes = Path(record, "numa-nodes.txt")
+    boots = re.findall(r"== cell (\w+) boot, (.*) kernel \S+\nparams: (.*?) *\nnodes: (\d+)\n",
+                       nodes.read_text() if nodes.is_file() else "")
+    if {cell for cell, *_ in boots} != {name.split("-")[0] for name in cells}:
+        problems.append("the record does not give every cell's NUMA nodes")
+    problems += [f"cell {cell} booted {params!r} with {count} NUMA nodes" for cell, _, params, count in boots
+                 if count != "1" or params != (recorded if cell.startswith("a") else line)]
+    return problems
+
+
 class RendersRecipeTests(unittest.TestCase):
     def test_the_boot_line_is_the_nested_arm64_profiles_and_the_references(self):
         import tomllib
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
         profile = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())["kernel_profiles"]["nested"]["arm64"]
-        # The recorded campaign's line, numa=off included, which the host kernel's own boot_args
-        # dropped: prep writes these to GRUB after make install-host-kernel, replacing those.
-        self.assertEqual(conf["RENDERS_BOOT_PARAMS"].split(), ["kvm-arm.mode=nested", "numa=off", "arm64.nv2"])
-        self.assertNotIn("numa=off", profile["host_kernel"]["boot_args"].split())
+        # The host kernel's own line, without numa=off: a Starts host has two NUMA nodes. What lets
+        # it differ from the recorded campaign's is boot_line_problems' A/B record. Prep writes it to
+        # GRUB after make install-host-kernel all the same, so renders.conf alone names it.
+        self.assertEqual(conf["RENDERS_BOOT_PARAMS"].split(), ["kvm-arm.mode=nested", "arm64.nv2"])
+        self.assertEqual(conf["RENDERS_BOOT_PARAMS"], profile["host_kernel"]["boot_args"])
         _, phases = renders_phases()
         prep = phases["prep"]
         write = prep.index('"$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg')
@@ -3566,20 +3609,53 @@ class RendersRecipeTests(unittest.TestCase):
                          (conf["RENDERS_MAX_FCVM"], conf["RENDERS_MAX_ENGINES"]))
         launch = re.search(r"\nRENDERS_TYPE=(\S+)\n", (HERE / "build-ami.sh").read_text()).group(1)
         self.assertEqual(launch, summary["instance_type"])
-        # every run's host record names the boot line the image boots with
+        # every run booted one line, and the image boots it, but for what the A/B record allows
         records = sorted((summaries[0].parent / summary["campaign"]).glob("*/host-record.txt"))
         self.assertTrue(records)
-        for record in records:
-            lines = dict(line.split(": ", 1) for line in record.read_text().splitlines())
-            with self.subTest(run=record.parent.name):
-                self.assertEqual(lines["cmdline"], conf["RENDERS_BOOT_PARAMS"])
-                self.assertEqual(lines["kitesurf"], conf["RENDERS_KITESURF_REV"])
+        runs = {record.parent.name: host_record(record) for record in records}
+        lines = {fields["cmdline"] for fields in runs.values()}
+        self.assertEqual(len(lines), 1, lines)
+        self.assertEqual(boot_line_problems(conf["RENDERS_BOOT_PARAMS"], lines.pop(), BOOT_LINE_AB, launch), [])
+        for run, fields in runs.items():
+            with self.subTest(run=run):
+                self.assertEqual(fields["kitesurf"], conf["RENDERS_KITESURF_REV"])
         # the host kernel's version; its hash is the patches' and config fragment's at the
         # commit the image builds
         import tomllib
         host_kernel = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())[
             "kernel_profiles"]["nested"]["arm64"]["host_kernel"]
         self.assertEqual(summary["kernel"].split("-fcvm-")[0], host_kernel["kernel_version"])
+
+    def test_only_numa_off_may_leave_the_recorded_boot_line_and_only_with_the_ab(self):
+        recorded, line, kind = "kvm-arm.mode=nested numa=off arm64.nv2", "kvm-arm.mode=nested arm64.nv2", "m8gd.metal-24xl"
+        self.assertEqual(boot_line_problems(recorded, recorded, "/nonexistent", kind), [])
+        self.assertEqual(boot_line_problems(line, recorded, BOOT_LINE_AB, kind), [])
+        for other in ("kvm-arm.mode=nested", "arm64.nv2 kvm-arm.mode=nested", line + " mitigations=off",
+                      "kvm-arm.mode=nested numa=on arm64.nv2", recorded + " quiet", "kvm-arm.mode=nvhe arm64.nv2", ""):
+            with self.subTest(line=other):
+                self.assertTrue(boot_line_problems(other, recorded, BOOT_LINE_AB, kind))
+        self.assertTrue(boot_line_problems(line, recorded, BOOT_LINE_AB, "c9gd.metal-48xl"))
+        def without(change):
+            with tempfile.TemporaryDirectory() as tmp:
+                copy_of = Path(tmp, "ab")
+                shutil.copytree(BOOT_LINE_AB, copy_of)
+                change(copy_of)
+                return boot_line_problems(line, recorded, copy_of, kind)
+        def edit(name, old, new):
+            def change(root):
+                text = Path(root, name).read_text()
+                self.assertIn(old, text)
+                Path(root, name).write_text(text.replace(old, new))
+            return change
+        self.assertEqual(without(lambda root: None), [])
+        for name, change in (("no record", shutil.rmtree), ("no node counts", lambda root: Path(root, "numa-nodes.txt").unlink()),
+                             ("two nodes", edit("numa-nodes.txt", "nodes: 1", "nodes: 2")),
+                             ("one b cell", lambda root: [shutil.rmtree(p) for p in root.glob("b2-*")]),
+                             ("b on the old line", edit("b1-held/host-record.txt", "nested arm64", "nested numa=off arm64")),
+                             ("a on the new line", edit("a2-held/host-record.txt", " numa=off", "")),
+                             ("another type", edit("b2-held/host-record.txt", "m8gd.metal-24xl", "m8gd.metal-48xl"))):
+            with self.subTest(record=name):
+                self.assertTrue(without(change))
 
     def test_the_build_writes_the_agents_environment_and_runs_the_agent_check(self):
         _, phases = renders_phases()
@@ -3620,6 +3696,39 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertLess(pack, bake.index('python3 "$HERE/host-check.py" host'))
         self.assertLess(bake.index('python3 "$HERE/host-check.py" host'), bake.index("\n  root_has_room"))
         self.assertIn('STORE_S3_PREFIX=%s', bake)
+
+    def test_the_packed_store_holds_every_file_of_kitesurfs_sealed_tree(self):
+        # The validator checks the restored tree against the seal the build wrote. An exclude's "*"
+        # crosses "/", so "./*.lock" dropped Kitesurf's five tracked lock files and every renders
+        # image from 2026-12-19 on failed that check.
+        spec = importlib.util.spec_from_file_location("store_pack", HERE / "host/store-pack.py")
+        packer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packer)
+        source = (HERE / "renders/build.sh").read_text().replace("\\\n", " ")
+        call = re.search(r'^  python3 "\$HERE/\S*store-pack\.py" .*$', source, re.M)[0]
+        excludes = [word.partition("=")[2] for word in shlex.split(call) if word.startswith("--exclude=")]
+        tree = {"./kitesurf/src/" + name for name in (
+            "Cargo.lock", "MODULE.bazel.lock", "scripts/lint/rust-check/Cargo.lock", "package.json",
+            "cache/x", "state/x", "renders/x", "node_modules/p/yarn.lock", "vm-disks/x")}
+        with tempfile.TemporaryDirectory() as root:
+            for name in tree | {"./kitesurf/cache/x"}:
+                path = Path(root, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x")
+            _, groups = packer.walk(root, excludes)
+        self.assertEqual({name for _, names in groups for name in names}, tree)
+
+    def test_a_refused_seal_says_why(self):
+        module, _ = pipeline.renders_conf(HERE.parents[1])
+        said = "BLOCKED: tracked files in /mnt/fcvm-btrfs/kitesurf/src differ from " + "f" * 40 + "\n"
+        problem = module.seal_problem(subprocess.CompletedProcess([], 1, "", said))
+        self.assertIn("tracked files in /mnt/fcvm-btrfs/kitesurf/src differ", problem)
+        # The record keeps it (pipeline_guest.plain): a problem with other text is dropped whole.
+        self.assertEqual(guest.plain([problem]), [problem])
+        odd = module.seal_problem(subprocess.CompletedProcess([], 1, "", "Traceback <x>\n" + "é//" * 200))
+        self.assertEqual(guest.plain([odd]), [odd])
+        self.assertIsNone(module.seal_problem(subprocess.CompletedProcess([], 0, "{}", "")))
+        self.assertIn("no node", module.seal_problem(None))
 
     def test_the_recipe_reuses_the_gpu_hosts_store_unit_and_scripts(self):
         _, phases = renders_phases()
@@ -3830,11 +3939,147 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertIn('usermod -aG kvm "$U"', phases["prep"])
 
 
+def conditions_hold(unit, present):
+    """Whether systemd would start `unit` where only the files in `present` exist."""
+    for value in unit.get("ConditionPathExists", []):
+        absent = value.startswith("!")
+        if (value.lstrip("!") in present) == absent:
+            return False
+    return True
+
+
+class StartsRoleTests(unittest.TestCase):
+    """The image's second role: a host that runs only the Starts demo, chosen by the environment
+    file its user data writes (fleet/ami/README.md, "The Starts role")."""
+
+    UNIT = RENDERS / "fcvm-fleet-starts-agent.service"
+    ROLE_UNITS = {"renders-agent": "fcvm-fleet-renders-agent.service", "renders-address": "fcvm-fleet-renders-address.service",
+                  "starts-agent": "fcvm-fleet-starts-agent.service"}
+
+    def setUp(self):
+        self.check = host_check()
+
+    def conf(self):
+        return self.check.read_conf((RENDERS / "renders.conf").read_text())
+
+    def test_the_users_data_file_chooses_one_roles_units(self):
+        units = {role: unit_settings(RENDERS / name) for role, name in self.ROLE_UNITS.items()}
+        image = {"/etc/fcvm-fleet/renders.conf", "/etc/fcvm-fleet/renders.env", "/etc/fcvm-fleet/starts.env"}
+        renders, starts = "/etc/fcvm-fleet/agent.env", "/etc/fcvm-fleet/starts-agent.env"
+        for files, want in ((set(), set()), ({renders}, {"renders-agent", "renders-address"}), ({starts}, {"starts-agent"}),
+                            ({renders, starts}, {"renders-agent", "renders-address"})):
+            with self.subTest(files=sorted(files)):
+                self.assertEqual({role for role, unit in units.items() if conditions_hold(unit, image | files)}, want)
+
+    def test_the_unit_runs_the_agent_as_root_with_the_clone_cgroups_unit(self):
+        unit = unit_settings(self.UNIT)
+        self.assertNotIn("User", unit)
+        for key, value in (("Delegate", "yes"), ("DelegateSubgroup", "agent"), ("LimitNOFILE", "1048576"),
+                           ("LimitMEMLOCK", "infinity"), ("TasksMax", "infinity"), ("Restart", "on-failure")):
+            with self.subTest(key=key):
+                self.assertEqual(unit[key], [value])
+        for key in ("Requires", "After"):
+            words = " ".join(unit[key]).split()
+            self.assertIn("cve-2026-98432-mitigation.service", words)
+            self.assertIn("fcvm-fleet-store.service", words)
+        self.assertEqual(unit["EnvironmentFile"], ["/etc/fcvm-fleet/starts-agent.env", "/etc/fcvm-fleet/starts.env"])
+        self.assertEqual(unit["ExecStart"], ["/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $STARTS_AGENT_ARGS"])
+        self.assertEqual(unit["ExecStartPre"],
+                         ["/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py starts-user-data $FLEET_AGENT_ARGS"])
+
+    def test_the_environment_is_the_roles_words_with_the_rate_in_one_place(self):
+        conf = self.conf()
+        self.assertEqual(conf["STARTS_RATE"], "1050")
+        text = self.check.starts_env(conf)
+        lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(len(lines), 1)
+        words = re.fullmatch(r'STARTS_AGENT_ARGS="([^"]+)"', lines[0]).group(1).split()
+        self.assertEqual(words, ["--starts-only", "--starts-image", "localhost/fcvm-starts:fleet", "--starts-rate", "1050",
+                                 "--image", "unused", "--base-port", "1", "--host-from-imds", "--publish-ip", "0.0.0.0",
+                                 "--tls-publish-base", "20200", "--public-ipv4-from-imds", "--ipv6-prefix-from-imds"])
+        self.assertIn("--starts-rate 900 ", self.check.starts_env({**conf, "STARTS_RATE": "900"}))
+        # one place: no other file of the recipe holds the number
+        for path in RENDERS.iterdir():
+            if path.is_file() and path.name != "renders.conf":
+                self.assertNotRegex(path.read_text(), r"\b1050\b", path.name)
+        for bad in ({"STARTS_RATE": "fast"}, {"STARTS_RATE": "0"}, {"STARTS_IMAGE": "a b"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.check.starts_env({**conf, **bad})
+
+    def test_no_option_is_in_both_the_images_words_and_the_user_datas(self):
+        words = self.check.starts_env(self.conf()).rsplit('STARTS_AGENT_ARGS="', 1)[1].split('"')[0].split()
+        ours = {word for word in words if word.startswith("--")}
+        self.assertEqual(ours & set(self.check.USER_DATA_OPTIONS), set())
+        shape = ["--dial", "wss://coord.example.test/agent", "--access-secret", "example/agent-token",
+                 "--tls-secret", "example/tls", "--secret-region", "example-region",
+                 "--spot-notice-url", "http://169.254.169.254", "--store-ready-file", "/var/lib/fcvm-fleet/store-ready"]
+        self.assertEqual(self.check.user_data_problems(shape, self.check.STARTS_ROLE), [])
+        problems = self.check.user_data_problems([*shape, "--starts-rate", "2000"], self.check.STARTS_ROLE)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("--starts-rate in the user data's starts-agent.env is the image's to give (starts.env)", problems[0])
+
+    def test_the_build_makes_the_image_in_roots_store_and_the_environment(self):
+        _, phases = renders_phases()
+        build, bake, prep = phases["build"], phases["bake"], phases["prep"]
+        step = build[build.index("  step starts-image\n"):build.index("  step kitesurf\n")]
+        self.assertIn('as_user "cd $SRC && make starts-image STARTS_IMAGE=$STARTS_IMAGE"', step)
+        self.assertIn('as_user "podman save --format oci-archive $STARTS_IMAGE -o /mnt/fcvm-btrfs/starts.oci.tar"', step)
+        self.assertIn("\n  podman load -q -i /mnt/fcvm-btrfs/starts.oci.tar\n", step)
+        self.assertIn("\n  rm -f /mnt/fcvm-btrfs/starts.oci.tar\n", step)
+        write = build.index('python3 "$HERE/host-check.py" starts-env > /etc/fcvm-fleet/starts.env')
+        self.assertLess(write, build.index('python3 "$HERE/host-check.py" host'))
+        self.assertLess(build.index('as_user "cd $SRC && make build"'), build.index("  step starts-image\n"))
+        for phase in (prep, bake):
+            self.assertIn('"$HERE/fcvm-fleet-starts-agent.service"', phase)
+        self.assertIn("[ -s /etc/fcvm-fleet/starts.env ] ||", bake)
+        self.assertIn("starts-image", guest.PHASE_STEPS[("renders", "build")])
+
+    def test_no_base_snapshot_is_baked(self):
+        # A host makes its own at boot: nothing checks that a snapshot restores on another CPU model.
+        _, phases = renders_phases()
+        self.assertIn("--exclude=./starts ", phases["bake"].replace("\\\n", " "))
+        self.assertNotIn("starts-demo", phases["build"])
+
+    def test_the_images_agent_is_part_of_the_guarded_set_and_no_enrollment_is_imaged(self):
+        self.assertEqual(guest.GUARDED_UNITS["fcvm-fleet-starts-agent.service"], "renders")
+        removed = []
+        with patch.object(guest.Path, "unlink", lambda path, missing_ok=False: removed.append(str(path))), \
+                patch.object(guest.Path, "exists", lambda path: False), patch.object(guest, "command", lambda *a, **k: ""):
+            guest.clean_identity()
+        self.assertIn("/etc/fcvm-fleet/starts-agent.env", removed)
+        with patch.object(guest.Path, "exists", lambda path: str(path) == "/etc/fcvm-fleet/starts-agent.env"), \
+                self.assertRaisesRegex(RuntimeError, "enrollment"):
+            guest.sanitized()
+
+    def test_an_image_without_the_starts_image_or_its_environment_fails_the_host_check(self):
+        conf = self.conf()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp, "starts.env")
+            asked = []
+            def podman(code):
+                return lambda args, **kwargs: asked.append(args) or SimpleNamespace(returncode=code, stdout="", stderr="")
+            def problems(code=0):
+                with patch.object(self.check, "STARTS_ENV", env):
+                    return self.check.starts_problems(conf, podman(code))
+            env.write_text(self.check.starts_env(conf))
+            self.assertEqual(problems(), [])
+            # root's store: this check runs as root, and asks podman with no user
+            self.assertEqual(asked, [["podman", "image", "exists", "localhost/fcvm-starts:fleet"]])
+            self.assertEqual(problems(1), ["root's podman store has no Starts image"])
+            env.write_text(self.check.starts_env({**conf, "STARTS_RATE": "300"}))
+            self.assertEqual(problems(), ["starts.env is not what renders.conf gives"])
+            env.unlink()
+            self.assertEqual(problems(), ["starts.env is not what renders.conf gives"])
+        self.assertIn("fcvm-fleet-starts-agent.service", self.check.UNITS)
+        body = (RENDERS / "host-check.py").read_text().split("def check_host(conf):", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("problems += starts_problems(conf)", body)
+
+
 class RendersHostCheckTests(unittest.TestCase):
-    PARAMS = "kvm-arm.mode=nested numa=off arm64.nv2"
+    PARAMS = "kvm-arm.mode=nested arm64.nv2"
     RELEASE = "7.3.3-fcvm-0123456789ab"
     LINE = "BOOT_IMAGE=/vmlinuz-7.3.3-fcvm-0123456789ab root=PARTUUID=00000000-01 ro console=tty1 console=ttyS0 " \
-           "nvme_core.io_timeout=4294967295 kvm-arm.mode=nested numa=off arm64.nv2"
+           "nvme_core.io_timeout=4294967295 kvm-arm.mode=nested arm64.nv2"
 
     BASE = "BOOT_IMAGE root ro console nvme_core.io_timeout panic"
 
@@ -3844,7 +4089,7 @@ class RendersHostCheckTests(unittest.TestCase):
     def test_the_reference_boot_line_passes(self):
         self.assertEqual(self.check.boot_problems(self.RELEASE, self.RELEASE, self.LINE, self.PARAMS, self.BASE), [])
 
-    def test_the_boot_line_holds_only_the_base_parameters_and_the_three(self):
+    def test_the_boot_line_holds_only_the_base_parameters_and_the_two(self):
         # an allowlist: anything outside the image's base parameters and RENDERS_BOOT_PARAMS fails,
         # named by its key alone (a value could be an id)
         for extra in ("kpti=0", "ssbd=force-off", "nospectre_v2", "idle=poll", "irqaffinity=0-3",
@@ -3879,8 +4124,7 @@ class RendersHostCheckTests(unittest.TestCase):
                                                              conf["RENDERS_BOOT_PARAMS"], conf["RENDERS_BOOT_BASE_KEYS"]))
 
     def test_a_boot_line_that_differs_from_the_reference_fails(self):
-        for line in (self.LINE.replace(" numa=off", ""), self.LINE.replace("numa=off", "numa=on"),
-                     self.LINE + " numa=on", self.LINE.replace(" arm64.nv2", ""),
+        for line in (self.LINE + " numa=off", self.LINE + " numa=on", self.LINE.replace(" arm64.nv2", ""),
                      self.LINE.replace("kvm-arm.mode=nested", "kvm-arm.mode=nvhe"),
                      self.LINE + " hugepages=34000", self.LINE + " mitigations=off",
                      self.LINE + " transparent_hugepage=never"):
@@ -4155,10 +4399,10 @@ class RendersVerdictTests(unittest.TestCase):
     """A verdict comes from the raw result (exit status, raw problems or failed cases), never
     from the text the record keeps; the record holds one entry for each raw one."""
 
-    PARAMS = "kvm-arm.mode=nested numa=off arm64.nv2"
+    PARAMS = "kvm-arm.mode=nested arm64.nv2"
     BASE = "BOOT_IMAGE root ro console nvme_core.io_timeout panic"
     RELEASE = "7.3.3-fcvm-0123456789ab"
-    LINE = "BOOT_IMAGE=/vmlinuz root=LABEL=x ro console=ttyS0 kvm-arm.mode=nested numa=off arm64.nv2"
+    LINE = "BOOT_IMAGE=/vmlinuz root=LABEL=x ro console=ttyS0 kvm-arm.mode=nested arm64.nv2"
 
     def host_check_output(self, line):
         problems = host_check().boot_problems(self.RELEASE, self.RELEASE, line, self.PARAMS, self.BASE)
@@ -4173,7 +4417,7 @@ class RendersVerdictTests(unittest.TestCase):
             return guest.verify_renders()
 
     def test_a_wrong_boot_line_fails_the_boot_and_the_record_counts_its_problems(self):
-        for line in (self.LINE.replace(" numa=off", ""), self.LINE + " mitigations=off"):
+        for line in (self.LINE + " numa=off", self.LINE + " mitigations=off"):
             with self.subTest(line=line[-30:]):
                 problems, done = self.host_check_output(line)
                 with patch.object(guest.subprocess, "run", return_value=done):
@@ -4421,16 +4665,162 @@ class RendersUnitProofTests(unittest.TestCase):
                 self.assertTrue(failures)
 
 
+class StartsUnitProofTests(unittest.TestCase):
+    """The cold boot starts the Starts unit's own words with --stdio and reads what they say: a
+    hello for a host that runs only the demo, a report that the board is served, and receipts."""
+
+    HELLO = {"type": "hello", "host": "s1", "arch": "aarch64", "gpus": [], "capacity": 0, "starts_only": True,
+             "boot": {"agent_started_at": 1}}
+    STARTS = {"type": "starts", "stream_url": "ws://0.0.0.0:20310/starts/v1"}
+
+    def test_the_command_is_the_units_own_words(self):
+        path = RENDERS / "fcvm-fleet-starts-agent.service"
+        argv = guest.unit_command(path.read_text(), "/tmp/validation.env", "fcvm-fleet-starts-unit-check",
+                                  guest.STARTS_AGENT_ENV)
+        props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
+        self.assertEqual([p for p in props if p.startswith("EnvironmentFile=")],
+                         ["EnvironmentFile=/tmp/validation.env", "EnvironmentFile=/etc/fcvm-fleet/starts.env"])
+        for prop in ("Delegate=yes", "DelegateSubgroup=agent", "LimitNOFILE=1048576", "LimitMEMLOCK=infinity"):
+            self.assertIn(prop, props)
+        self.assertFalse([p for p in props if p.startswith("User=")])
+        self.assertEqual(props[-1], "Restart=no")
+        self.assertEqual(argv[-5:], ["/usr/local/bin/fcvm", "fleet", "agent", "$FLEET_AGENT_ARGS", "$STARTS_AGENT_ARGS"])
+
+    def test_the_hello_is_a_starts_only_hosts(self):
+        self.assertEqual(guest.starts_hello_problems(self.HELLO), [])
+        for change in ({"type": "starts"}, {"starts_only": False}, {"starts_only": None}, {"gpus": [{"sbdf": "x"}]},
+                       {"capacity": 1}, {"phones": [{"sbdf": "x"}]}, {"windows": 1}, {"minecraft": 2},
+                       {"potato_players": 4}, {"renders": {"pages": []}}):
+            with self.subTest(change=change):
+                problems = guest.starts_hello_problems({**self.HELLO, **change})
+                self.assertTrue(problems)
+                self.assertEqual(guest.plain(problems), problems)
+
+    def talk(self, said, receipts=lambda url: []):
+        """starts_talk over an agent that says `said`; what the proof sent it."""
+        sent, lines = [], iter([*said, None])
+        failures = guest.starts_talk(lambda seconds: next(lines), sent.append, receipts)
+        self.assertEqual(guest.plain(failures), failures)
+        return failures, sent
+
+    def test_the_proof_needs_the_hello_the_report_and_receipts(self):
+        asked = []
+        failures, sent = self.talk([self.HELLO, self.STARTS], lambda url: asked.append(url) or [])
+        self.assertEqual((failures, asked), ([], ["ws://0.0.0.0:20310/starts/v1"]))
+        # the board is published once it holds admission keys, which come with the scene
+        self.assertEqual([m["type"] for m in sent], ["scene"])
+        self.assertTrue(sent[0]["admit_keys"])
+        for said, words in (([], "no hello"), ([{**self.HELLO, "starts_only": False}, self.STARTS], "only the Starts demo"),
+                            ([self.HELLO], "no report"), ([self.HELLO, {"type": "starts_stopped"}, self.STARTS], "stopped"),
+                            ([self.HELLO, {"type": "starts", "stream_url": 7}], "no address")):
+            with self.subTest(words=words):
+                failures, _ = self.talk(said)
+                self.assertEqual(len(failures), 1, failures)
+                self.assertIn(words, failures[0])
+        failures, _ = self.talk([self.HELLO, self.STARTS], lambda url: ["no receipts"])
+        self.assertEqual(failures, ["no receipts"])
+
+    def serve(self, frames):
+        """A plain WebSocket server on loopback that sends `frames` once it is asked to sync."""
+        import base64
+        listener = socket.create_server(("127.0.0.1", 0))
+        def run():
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as head:
+                key = ""
+                while (line := head.readline().strip()):
+                    if line.lower().startswith(b"sec-websocket-key:"):
+                        key = line.split(b":", 1)[1].strip().decode()
+                accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                              "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").encode())
+                for opcode, payload in frames:
+                    size = bytes([len(payload)]) if len(payload) < 126 else b"\x7e" + struct.pack(">H", len(payload))
+                    conn.sendall(bytes([0x80 | opcode]) + size + payload)
+                head.read()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(listener.close)
+        return "ws://0.0.0.0:%d/starts/v1" % listener.getsockname()[1]
+
+    def frames(self, flags, count):
+        keyframe = b"FSTR" + bytes([1, 1, 0, 0]) + struct.pack("<QQHHHH", 1, 1000, 4, 3, 0, 0) + bytes(4 * 3 * 4)
+        record = struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, flags, 1, 1, 0, 100, 50, 20, 10, 1, 1)
+        tick = b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, 2000, count) + record * count
+        sync = json.dumps({"type": "sync_reply", "id": 1}).encode()
+        return [(2, keyframe), (1, sync), (2, tick)]
+
+    def test_receipts_are_read_from_the_board_the_report_names(self):
+        enough = guest.STARTS_RECEIPTS
+        with patch.object(guest, "STARTS_BOARD_SECONDS", 2):
+            self.assertEqual(guest.starts_receipts(self.serve(self.frames(1, enough))), [])
+            for name, frames in (("failed starts", self.frames(1 | 16, enough)), ("unverified", self.frames(0, enough)),
+                                 ("too few", self.frames(1, enough - 1)), ("not the stream", [(2, b"nothing of the kind")])):
+                with self.subTest(name=name):
+                    failures = guest.starts_receipts(self.serve(frames))
+                    self.assertEqual(len(failures), 1)
+                    self.assertEqual(guest.plain(failures), failures)
+            self.assertTrue(guest.starts_receipts("ws://127.0.0.1:1/starts/v1"))
+
+    def proof(self, *, verify=0, talk=(), code=0, left=0, script="cat >/dev/null"):
+        """starts_unit_proof with `script` for the transient unit."""
+        ran = []
+        def run(argv, **kwargs):
+            ran.append(argv)
+            if argv[0] == "systemd-analyze":
+                return SimpleNamespace(returncode=verify, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        real = tempfile.TemporaryDirectory
+        with real() as directory, patch.object(guest, "STARTS_UNIT", RENDERS / "fcvm-fleet-starts-agent.service"), \
+                patch.object(guest.tempfile, "TemporaryDirectory", lambda dir=None: real(dir=directory)), \
+                patch.object(guest, "unit_command", lambda *a: ["bash", "-c", script + f"; exit {code}"]), \
+                patch.object(guest, "starts_talk", lambda *a: list(talk)), patch.object(guest, "STARTS_STOP_SECONDS", 2), \
+                patch.object(guest, "vms_running", lambda: left), \
+                patch.object(guest.subprocess, "run", side_effect=run):
+            return guest.starts_unit_proof(), ran
+
+    def test_the_proof_ends_the_unit_and_counts_what_it_left(self):
+        self.assertEqual(self.proof()[0], (True, []))
+        for case in ({"verify": 1}, {"talk": ["no hello"]}, {"code": 3}, {"left": 2}, {"script": "exec sleep 60"}):
+            with self.subTest(case=case):
+                (ok, failures), ran = self.proof(**case)
+                self.assertIs(ok, False)
+                self.assertEqual(len(failures), 1, failures)
+                self.assertEqual(guest.plain(failures), failures)
+        self.assertIn(["systemctl", "stop", guest.STARTS_UNIT_CHECK], ran)
+
+    def test_a_running_vm_is_counted_by_the_name_the_kernel_keeps(self):
+        # A clone's Firecracker is the store's firecracker-<profile>-<sha>.bin, whose name the
+        # kernel cuts to 15 characters: `pgrep -x firecracker` found none of 46 on a host.
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory, "firecracker-default-0123456789ab.bin")
+            shutil.copy(shutil.which("sleep"), binary)
+            before = guest.vms_running()
+            vm = subprocess.Popen([str(binary), "600"])
+            try:
+                self.assertEqual(guest.vms_running(), before + 1)
+                vm.kill()
+                # dead and not yet waited for: no VM
+                os.waitid(os.P_PID, vm.pid, os.WEXITED | os.WNOWAIT)
+                self.assertEqual(guest.vms_running(), before)
+            finally:
+                vm.kill()
+                vm.wait()
+
+
 class RendersGuestTests(unittest.TestCase):
     def test_renders_verification_runs_the_agent_check_only_when_asked(self):
         asked = []
         with patch.multiple(guest, sanitized=lambda: True, guard=lambda: True, ordering=lambda kind: asked.append(kind),
                             launch_path_proof=lambda: True, renders_host_proof=lambda: (True, []),
                             renders_agent_proof=lambda: asked.append("agent") or (True, []),
-                            renders_unit_proof=lambda: asked.append("unit") or (True, [])):
-            cold = guest.verify_renders("renders-agent", "renders-unit")
+                            renders_unit_proof=lambda: asked.append("unit") or (True, []),
+                            starts_unit_proof=lambda: asked.append("starts") or (True, [])):
+            cold = guest.verify_renders("renders-agent", "renders-unit", "starts-unit")
             warm = guest.verify_renders()
-        self.assertEqual(asked, ["renders", "agent", "unit", "renders"])
+        self.assertEqual(asked, ["renders", "agent", "unit", "starts", "renders"])
+        self.assertEqual(tuple(pipeline.RENDERS_COLD_PROOFS), guest.RENDERS_PROOFS)
+        self.assertEqual((cold["starts_unit"], cold["starts_unit_failure_count"], warm["starts_unit"]), (True, 0, False))
         for result in (cold, warm):
             self.assertTrue(result["guard"] and result["sanitized"] and result["launch_path"] and result["renders_host"])
             self.assertEqual(result["kernel_release"], os.uname().release)

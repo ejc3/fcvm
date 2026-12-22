@@ -873,6 +873,7 @@ def freeze_and_capture_children(pid: int) -> tuple[list[int], list[int | None]]:
     ownership of the eventual exit status with ``subprocess.Popen``.
     """
     stop_sent = False
+    succeeded = False
     captured_fds: list[int | None] = []
     try:
         os.kill(pid, signal.SIGSTOP)
@@ -893,13 +894,16 @@ def freeze_and_capture_children(pid: int) -> tuple[list[int], list[int | None]]:
         for child in kids:
             child_fd = pidfd_open(child)
             captured_fds.append(child_fd)
+        succeeded = True
         return kids, captured_fds
     except (ChildProcessError, OSError) as error:
         raise RuntimeError(f"cannot establish child attribution for fcvm {pid}: {error}")
     finally:
         # Successful callers deliberately receive a stopped parent and choose
         # TERM+CONT or KILL.  A failed capture must never strand the VM stopped.
-        if stop_sent and sys.exc_info()[0] is not None:
+        # Not sys.exc_info(): it is non-empty when the caller runs inside an
+        # except block, which would close the fds this call is returning.
+        if stop_sent and not succeeded:
             for fd in captured_fds:
                 if fd is not None:
                     os.close(fd)

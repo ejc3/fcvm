@@ -28,7 +28,7 @@ import { WakeCard } from "./Overlays.tsx";
 import { VerifyCard } from "./Turnstile.tsx";
 import { WallClient } from "./wall-client.ts";
 import { useMedia } from "./hooks.ts";
-import { startsAuditUrl, StartsClient } from "./starts-client.ts";
+import { startsAuditUrl, StartsClient, type StartsHostUrls } from "./starts-client.ts";
 import { SplitFlapBoardRenderer } from "./starts-gl.ts";
 import { StartsAudioEngine } from "./starts-audio.ts";
 import "./starts.css";
@@ -119,7 +119,7 @@ export function Starts({
   // coordinator's `/live` socket for Turnstile admission, fleet wake/sleep, and the host's
   // published dual-stack `/starts/v1` endpoints.
   const fleetClient = useMemo(
-    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl) : null),
+    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl, { starts: true }) : null),
     [startsUrl, coordUrl, directUrl],
   );
   const fleetState = useSyncExternalStore(
@@ -131,6 +131,7 @@ export function Starts({
 
   useEffect(() => {
     if (!fleetClient) return;
+    fleetClient.setStartsShown(true);
     fleetClient.start();
     const sendVis = () => fleetClient.setVisible(document.visibilityState === "visible");
     sendVis();
@@ -139,6 +140,7 @@ export function Starts({
     return () => {
       clearInterval(tick);
       document.removeEventListener("visibilitychange", sendVis);
+      fleetClient.setStartsShown(false);
       fleetClient.stop();
     };
   }, [fleetClient]);
@@ -152,24 +154,23 @@ export function Starts({
     fleetAdmission !== null &&
     (fleetAdmission.locked || (fleetAdmission.verify && directToken === null));
 
-  const { primaryStreamUrl, fallbackStreamUrl } = useMemo(() => {
+  // The hosts that serve the board, in the order to try them: each host's two families (the
+  // viewer's own first), then the next host. A coordinator that lists no hosts names one.
+  const startsHosts = useMemo((): StartsHostUrls[] => {
     if (startsUrl !== null) {
-      return {
-        primaryStreamUrl: startsDirectUrl ?? startsUrl,
-        fallbackStreamUrl: startsDirectUrl && startsDirectUrl !== startsUrl ? startsUrl : null,
-      };
+      const first = startsDirectUrl ?? startsUrl;
+      return [{ host: "", urls: startsDirectUrl && startsDirectUrl !== startsUrl ? [first, startsUrl] : [first] }];
     }
-    if (admissionBlocked || !fleetStarts) {
-      return { primaryStreamUrl: null, fallbackStreamUrl: null };
+    if (admissionBlocked || !fleetStarts) return [];
+    const listed = fleetStarts.hosts.length > 0 ? fleetStarts.hosts : [{ host: fleetStarts.host ?? "", url: fleetStarts.url, v4_url: fleetStarts.v4_url }];
+    const out: StartsHostUrls[] = [];
+    for (const h of listed) {
+      const urls = (fleetFamily === "v4" ? [h.v4_url, h.url] : [h.url, h.v4_url]).filter((u): u is string => u !== null && u !== "");
+      if (urls.length > 0) out.push({ host: h.host, urls });
     }
-    if (fleetFamily === "v4" && fleetStarts.v4_url) {
-      return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: fleetStarts.url };
-    }
-    if (fleetStarts.url) {
-      return { primaryStreamUrl: fleetStarts.url, fallbackStreamUrl: fleetStarts.v4_url };
-    }
-    return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
-  }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
+    return out;
+  }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts, fleetFamily]);
+  const primaryStreamUrl = startsHosts[0]?.urls[0] ?? null;
 
   const waitText = startsWaitText({
     connected: fleetState?.connection === "open",
@@ -186,16 +187,18 @@ export function Starts({
   const admitTokenRef = useRef<string | null>(effectiveAdmitToken);
   admitTokenRef.current = effectiveAdmitToken;
 
-  const client = useMemo(
-    () =>
-      new StartsClient(
-        fallbackStreamUrl ?? primaryStreamUrl,
-        primaryStreamUrl,
-        undefined,
-        admitTokenRef.current,
-      ),
-    [fallbackStreamUrl, primaryStreamUrl],
-  );
+  // One client for the page's life: it keeps the board and the session count when the list of
+  // hosts changes, and moves to the host the list puts first.
+  const client = useMemo(() => new StartsClient(null, null, undefined, admitTokenRef.current), []);
+
+  useEffect(() => {
+    // Losing the seat closes the sockets; a coordinator that names no hosts leaves them be.
+    client.setAdmitted(!admissionBlocked);
+  }, [client, admissionBlocked]);
+
+  useEffect(() => {
+    client.setHosts(startsHosts);
+  }, [client, startsHosts]);
 
   useEffect(() => {
     client.setAdmitToken(effectiveAdmitToken);
