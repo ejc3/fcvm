@@ -202,12 +202,14 @@ each stream's frame rate, frame delay, and frames dropped for a slow reader.
 A fleet renderer (`SCENE_TOKEN_FILE` or `TLS_CERT_FILE` set) limits these tools (PROTOCOL.md,
 "Access" and "Stream limits"): `POST /scene`, `POST /budget`, `GET /still` and `GET /raw` need
 `Authorization: Bearer <scene token>` (the tools send `SCENE_TOKEN` from their environment), a
-stream asks for at most `h=1080`, `q=hi` needs an aggregator's token once the scene brought
-`admit_keys`, and at most 512 streams run at once (`MAX_FLEET_STREAMS`, `src/access.h`). The EC2
-tile's nginx passes only `/frames`, `/health`, `/scene` and `/budget`
-(`fleet/ami/tile/nginx-renderer.conf`). A local renderer has none of these limits. Connections
-that have not reached a stream are bounded on every server, local or not ("Connections that
-reach no stream").
+stream asks for at most `h=1080`, `q=hi` needs an aggregator's token, and at most 512 streams
+run at once (`MAX_FLEET_STREAMS`, `src/access.h`). The EC2 tile's nginx passes only `/frames`,
+`/health`, `/scene` and `/budget` (`fleet/ami/tile/nginx-renderer.conf`). A fleet renderer
+streams to nobody without an admission key from a scene and a direct token made with it as the
+stream's first message. None of these tools sends one, `viewerload.cpp` included: point them
+at a renderer with no scene token. A local renderer has none of these limits. Connections that
+have not reached a stream are bounded on every server, local or not ("Connections that reach
+no stream").
 
 **Tests.** CI's `fleet-renderer` job (`.github/workflows/ci.yml`) runs
 `make -C fleet/renderer test-host`. `scripts/ci-pr-scope.sh` decides when: on a change under

@@ -256,8 +256,8 @@ bool Pipeline::post_scene(const std::string& body, std::string* err) {
       k_last = std::llround(last_t_ * opt_.fps);
     }
     std::lock_guard<std::mutex> l(mu_);
-    // A scene with keys turns the check on (keeping the keys before them for a token made
-    // just before a new one); a scene without turns it off.
+    // A scene's keys, and those before them for a token made just before a new one. A scene
+    // without any takes them all away.
     admit_keys_ = sc->admit_keys.empty() ? std::vector<std::string>{} : admit_keys_after(admit_keys_, sc->admit_keys);
     bool same_clock = scene_->epoch_unix_ms == sc->epoch_unix_ms;
     scene_ = sc;
@@ -287,17 +287,12 @@ bool Pipeline::admits(const std::string& token) {
     std::lock_guard<std::mutex> l(mu_);
     keys = admit_keys_;
   }
-  return keys.empty() || admit_token_valid(keys, token, (int64_t)time(nullptr));
+  return admit_token_valid(keys, token, (int64_t)time(nullptr));
 }
 
 bool Pipeline::requires_admit() {
   std::lock_guard<std::mutex> l(mu_);
   return !admit_keys_.empty();
-}
-
-bool Pipeline::has_scene() {
-  std::lock_guard<std::mutex> l(mu_);
-  return scene_version_ > 0;
 }
 
 bool Pipeline::post_budget(const std::string& body, std::string* err) {

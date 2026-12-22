@@ -162,8 +162,8 @@ impl Spec {
 /// kernel doubles what is set: 2 x 128 KiB to send, 2 x 16 KiB to receive, 288 KiB; pipelined
 /// requests wait there, hyper reads no further while it answers one). A WebSocket holds up to
 /// 260 KiB more for its message buffers. 2048 connections, 256 of them WebSockets, hold at most
-/// 2048 x 418 KiB + 256 x 260 KiB = 901 MiB, and their unused grants (16 for each of 28 tiles,
-/// under 0.5 KiB each) 56 MiB; with the process itself and the store's pages that it reads,
+/// 2048 x 418 KiB + 256 x 260 KiB = 901 MiB, and their unused grants (16 times 28 tiles, under
+/// 0.5 KiB each) 56 MiB; with the process itself and the store's pages that it reads,
 /// 1280 MiB. At the limit the kernel kills the process and the feed starts it
 /// again.
 pub const MEMORY_MAX: u64 = 1280 << 20;

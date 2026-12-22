@@ -37,7 +37,7 @@ struct PhoneScene {
 bool phone_scene_parse(const std::string& body, PhoneScene* out, std::string* err);
 
 // Direct-stream admission, as the renderer does it (Pipeline::admits): the keys the scenes
-// brought (admit_keys_after), and with none a stream for every client.
+// brought (admit_keys_after). With none it admits nobody.
 struct AdmitKeys {
   std::vector<std::string> keys;
   void on_scene(const PhoneScene& s);

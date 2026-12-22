@@ -30,6 +30,7 @@ import {
   contrastRatioRgb,
   createStartsState,
   DEFAULT_PLAYOUT_DELAY_MS,
+  fmtVmDuration,
   ingestStreamFrame,
   markStartsReconnect,
   pickContrastInk,
@@ -1896,3 +1897,13 @@ function summaryOf(secUnix: number, verifiedCount: number): StreamFrame {
     },
   };
 }
+
+describe("a recent VM's duration", () => {
+  it("is in ms to five digits before the point, then in seconds, so it never outgrows its column", () => {
+    expect(fmtVmDuration(35_000)).toBe("35.0 ms");
+    expect(fmtVmDuration(99_999_900)).toBe("99999.9 ms");
+    expect(fmtVmDuration(99_999_960)).toBe("100.0 s"); // would round to "100000.0 ms"
+    expect(fmtVmDuration(100_000_000)).toBe("100.0 s");
+    expect(fmtVmDuration(3_600_000_000)).toBe("3600.0 s");
+  });
+});
