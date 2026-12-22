@@ -125,7 +125,7 @@ pub struct Render {
 pub enum Feed {
     /// First, once: the pages in the wall's order.
     Roster { pages: Vec<RendersPage> },
-    /// The admission keys, which replace those before; none admits nobody.
+    /// The admission keys, which replace those before; a list with no usable one changes nothing.
     Admit { keys: FrameKeys },
     /// The latest render of its tile; `n` counts the tile's completed renders.
     Render { n: u64, render: Render },
@@ -296,7 +296,10 @@ impl Frames {
         match feed {
             Feed::Roster { .. } => return,
             Feed::Admit { keys } => {
-                self.gate.set(&keys.0);
+                // Before the first scene the module has none to give.
+                if !self.gate.set(&keys.0) && !keys.0.is_empty() {
+                    tracing::warn!(target: "renders", "no usable key in {keys:?}; those held are unchanged");
+                }
                 return;
             }
             Feed::Render { n, render } => {

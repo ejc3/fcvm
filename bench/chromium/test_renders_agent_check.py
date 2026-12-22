@@ -9,6 +9,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import os
@@ -799,6 +800,35 @@ class FailureDiagnostics(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(check.main([]), 1)
         self.assertIn("the module's last failed renders", err.getvalue())
+
+    def test_the_running_case_gives_every_frames_case_what_it_takes(self):
+        opts = check.parse(["--unit", "u", "--status", "s", "--teardown", "t", "--run-dir", "r", "--pages", "1",
+                            "--frames", "127.0.0.1:1", "--frames-bound", "--front", "127.0.0.1:2", "--front-place",
+                            "127.0.0.1:3", "--front-name", "n", "--front-ca", "ca", "--", "true"])
+        case, taken = check.Check(opts), {}
+        def stand_in(name):
+            real = getattr(check, name)
+            def called(*args, **kwargs):
+                taken[name] = inspect.signature(real).bind(*args, **kwargs).arguments
+                return {"ok": True}
+            return mock.patch.object(check, name, called)
+        names = ("frames_case", "frames_serving_case", "frames_bound_case", "frames_bound_front_case")
+        # the other cases fail: nothing answers
+        agent = mock.Mock(next=mock.Mock(side_effect=TimeoutError), quiet=mock.Mock(return_value=None))
+        with contextlib.ExitStack() as held, contextlib.redirect_stdout(io.StringIO()):
+            for name in names:
+                held.enter_context(stand_in(name))
+            held.enter_context(mock.patch.object(check.census_of, "census", return_value={}))
+            held.enter_context(mock.patch.object(check, "Front", lambda *a: a))
+            for name, value in (("start", (agent, {})), ("unit_cgroup", "/u"), ("swept", {}), ("left", {})):
+                held.enter_context(mock.patch.object(case, name, return_value=value))
+            held.enter_context(mock.patch.object(case, "stop_agent"))
+            rows = {r["case"]: r for r in case.running_cases()}
+        for row in ("frames", "frames-serving", "frames-bound", "frames-bound-front"):
+            self.assertTrue(rows[row]["ok"], rows[row])
+        for name in names:
+            if name != "frames_serving_case":
+                self.assertIs(taken[name]["admission"], case.admission)
 
     def test_the_frames_case_names_a_failed_renders_error(self):
         frames = StandInFrames(FramesCase.PAGES, fail_with="Boom: the page")

@@ -1537,12 +1537,13 @@ class Check:
                 if self.opts.frames_bound:
                     frames_cgroup = f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames"
                     rows.append(self.run_case("frames-bound", lambda: frames_bound_case(
-                        self.opts.frames, frames_cgroup, os.path.dirname(self.opts.teardown),
+                        self.opts.frames, self.admission, frames_cgroup, os.path.dirname(self.opts.teardown),
                         rate_ratio=self.opts.bound_rate_ratio)))
                     if self.opts.front:
                         front = Front(self.opts.front, self.opts.front_name, self.opts.front_ca)
                         rows.append(self.run_case("frames-bound-front", lambda: frames_bound_front_case(
-                            front, self.opts.front_place, frames_cgroup, os.path.dirname(self.opts.teardown),
+                            front, self.opts.front_place, self.admission, frames_cgroup,
+                            os.path.dirname(self.opts.teardown),
                             rate_ratio=self.opts.bound_rate_ratio)))
 
             def stop():

@@ -1832,9 +1832,9 @@ among them, closes the socket with 1008 before anything is sent. The token is ch
 socket opens, not while it runs: new keys leave the sockets that are open. One socket a viewer: a
 newer one closes the older with 1008. The keys come with the coordinator's scene; the agent gives
 them to the module, and the module to the frame process on its standard input, at its start and at
-every change, never in an argument, the environment or a log. Without a key, an empty list of them
-included, the socket answers `503` (`{"error":"no admission keys yet"}`), no image is given, and the
-process does not say it serves. Every listener asks for the admission, the plain one of the host
+every change, never in an argument, the environment or a log. Without a key the socket answers
+`503` (`{"error":"no admission keys yet"}`), no image is given, and the process does not say it
+serves. A later list with no usable key changes nothing. Every listener asks for the admission, the plain one of the host
 checks too. A module run without an agent reads its keys from `--frames-admit-file`, a JSON list.
 
 The coordinator carries no frames. Everything a viewer needs when it cannot reach the host (the
