@@ -925,7 +925,7 @@ where
 mod tests {
     use super::*;
     use crate::fleet::renders::frames::tests::{
-        connect, next, pages, render, serve, serve_proxied,
+        admission, connect, granted, masked_text, next, pages, render, serve, serve_proxied,
     };
     use crate::fleet::renders::frames::{Feed, Frames, Limits, LIMITS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1094,19 +1094,16 @@ mod tests {
             },
             ..LIMITS
         };
-        let (frames, store) = frames(limits);
-        let id = &pages(1)[0].id;
-        let sha = "ab".repeat(32);
-        let path = crate::fleet::renders::shots::image_path(store.path(), "fcvm", id, &sha);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, vec![0x5a; 32 << 20]).unwrap();
+        let (frames, _store) = frames(limits);
+        let (_session, grant) = granted(&frames, &vec![0x5a; 32 << 20]);
         let addr = serve(&frames).await;
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut c = socket.connect(addr).await.unwrap();
         c.write_all(
-            format!("GET /shot/fcvm/{id}/{sha}.jpg HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+            format!("GET /shot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\n\r\n")
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -1133,12 +1130,7 @@ mod tests {
             },
             ..LIMITS
         };
-        let (frames, store) = frames(limits);
-        let id = &pages(1)[0].id;
-        let sha = "cd".repeat(32);
-        let path = crate::fleet::renders::shots::image_path(store.path(), "fcvm", id, &sha);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, vec![0x5a; 32 << 20]).unwrap();
+        let (frames, _store) = frames(limits);
 
         let dir = tempfile::tempdir().unwrap();
         let ck = rcgen::generate_simple_self_signed(vec!["frames.example.test".into()]).unwrap();
@@ -1163,8 +1155,10 @@ mod tests {
                 .with_no_client_auth(),
         );
 
-        let request = format!("GET /shot/fcvm/{id}/{sha}.jpg HTTP/1.1\r\nHost: x\r\n\r\n");
         for use_tls in [false, true] {
+            let (_session, grant) = granted(&frames, &vec![0x5a; 32 << 20]);
+            let request =
+                format!("GET /shot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\n\r\n");
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let admission = Admission::new(limits.open, limits.open_per_source);
@@ -1245,7 +1239,7 @@ mod tests {
         }
     }
 
-    /// The WebSocket upgrade with a raw socket: the request, then the 101's head.
+    /// The WebSocket upgrade with a raw socket: the request, the 101's head, then the admission.
     async fn upgraded(addr: SocketAddr) -> TcpStream {
         let mut c = tcp_from(addr, "127.0.0.1").await;
         c.write_all(
@@ -1265,6 +1259,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&head)
         );
+        c.write_all(&masked_text(&admission())).await.unwrap();
         c
     }
 

@@ -2535,7 +2535,16 @@ the answer is in hand, before the line that answers.
 | a worker | its staging file (`<run dir>/shots-incoming/<side>-<index>.jpg`), written after each answer | the module's rename |
 | the module's loop | the image store (`<run dir>/shots/<side>/<page>/<sha256>.jpg`): it renames a staged image in on the line that answers, and removes a tile's images past its four most recent; and the feed cell (per tile the latest render and its count, and the latest report), which it writes without waiting | the reaper, with the run directory |
 | the frames task (`renders::feed::supervise`, spawned by `run`) | the frame process (`fcvm fleet renders-frames`, in `renders-harness/frames`), which it starts again after 1 s, doubling to 30 s, when it exits, and feeds from the cell on its standard input | `run` aborts and awaits it before the reaper is let go; the process is killed with its handle, reads end of input when the module is gone, and is in a cgroup the reaper kills |
-| the frame process | its listeners and one task per viewer: the latest render of each tile, the latest stats, and per viewer the count and time of the last render sent of each tile | end of input, or the reaper |
+| the frame process | its listeners and one task per viewer: the latest render of each tile, the latest stats, and per viewer the count and time of the last render sent of each tile and its unused image grants | end of input, or the reaper |
+
+Every listener admits a viewer only with the coordinator's direct token as the socket's first
+message, and gives an image only for the grant that socket was sent with its render
+(fleet/PROTOCOL.md, "Content of an admitted socket"). The admission keys come with the
+coordinator's scene: the agent gives them to the module over a channel, and the module writes them
+to the frame process's standard input after the roster and at every change. They are in no
+argument, environment or log. Until they arrive the process refuses every socket and is not
+reported as serving. A module run without the agent takes them from `--frames-admit-file`, and
+does not start its frame socket without that file.
 
 The module's loop never writes to a socket or a pipe, and a viewer that stops reading waits in its
 own send: the frame process holds one render per tile, not a queue, and counts what a viewer was
@@ -2654,7 +2663,8 @@ starts nothing of the mode.
   process, its port and the image store included); and with the frame socket on a plain loopback
   listener (`FRAMES`, default `127.0.0.1:28790`), the `frames` case: the hello, a `render` with
   `ok` for every tile, each tile's image a JPEG of the viewport, a larger `want` lowering the rate,
-  and a ninth connection from one source refused with 503. One line per
+  each refusal of admission (no admission, a forged or expired one, an image without its socket's
+unused grant), and a ninth connection from one source refused with 503. One line per
   case, all of them in `<OUT>.agent-check.json`; the exit status is 1 when any fails.
 - **Reports** go only after the connection's first `renders` order (the dialing agent keeps
   that rule per connection), about every 5 s: the module's own while its loop runs (every

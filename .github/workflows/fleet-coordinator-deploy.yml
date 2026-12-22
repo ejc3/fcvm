@@ -12,6 +12,7 @@ on:
       # The build job compiles and runs this test (make test-fleet-coordinator).
       - 'tests/test_fleet_coord.rs'
       - '.github/workflows/fleet-viewer-smoke.yml'
+      - '.github/actions/smoke-ffmpeg/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'

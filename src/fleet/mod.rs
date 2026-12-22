@@ -16,6 +16,7 @@ pub mod lambda_tile;
 pub mod lines;
 pub mod plain;
 pub mod renders;
+pub mod socket_content;
 pub mod starts;
 pub mod tunnel;
 

@@ -186,6 +186,13 @@ class RunScripts(unittest.TestCase):
         self.assertIn("exited", r.stderr)
         self.assertLess(time.time() - t0, 10)
 
+    def test_aggrun_reads_every_stream_at_the_aggregators_height(self):
+        def text(name):
+            with open(os.path.join(HERE, name)) as f:
+                return f.read()
+        self.assertNotRegex(text("aggrun.py"), r"Recorder\([^#\n]*1080|round\(1080")
+        self.assertEqual(text("aggrun.sh").count("${AGG_HEIGHT:-1080}"), 2)
+
     def test_the_run_scripts_wait_for_the_coordinator_instead_of_sleeping(self):
         for name in ("gpurun.sh", "aggrun.sh"):
             with open(os.path.join(HERE, name)) as f:
