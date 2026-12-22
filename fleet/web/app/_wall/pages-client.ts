@@ -4,13 +4,14 @@
 // those tables name, and hands the state out.
 
 import {
+  admitMessage,
   framesInit,
   frameOpenDeadlineMs,
   imageDue,
   imageExpire,
   imageFetched,
-  imageReset,
   imageSettled,
+  imageUngranted,
   linkClosed,
   linkFailed,
   linkInit,
@@ -23,7 +24,6 @@ import {
   parseFrameMsg,
   ProtocolError,
   shotBase,
-  shotUrl,
   tileKey,
   tileKeys,
   wantMessage,
@@ -36,11 +36,26 @@ import {
 
 const now = () => performance.timeOrigin + performance.now();
 
-/** A given-up image: its handlers off and its download cancelled. */
-function drop(im: HTMLImageElement): void {
-  im.onload = im.onerror = null;
-  im.src = "";
+/**
+ * An image, fetched with its grant and decoded off screen: an address of this page that draws it.
+ * The grant goes in a header, which an image element cannot send.
+ */
+async function loadShot(url: string, grant: string, signal: AbortSignal): Promise<string> {
+  const r = await fetch(url, { headers: { authorization: `Bearer ${grant}` }, cache: "no-store", credentials: "omit", signal });
+  if (!r.ok) throw new Error(`the image was answered ${r.status}`);
+  const src = URL.createObjectURL(await r.blob());
+  try {
+    const im = new Image();
+    im.src = src;
+    await im.decode();
+    signal.throwIfAborted();
+    return src;
+  } catch (e) {
+    URL.revokeObjectURL(src);
+    throw e;
+  }
 }
+
 /** Listeners hear of changes at most this often: renders arrive tens of times a second. */
 const NOTIFY_MS = 100;
 
@@ -60,9 +75,13 @@ export class PagesClient {
   private retry: ReturnType<typeof setTimeout> | null = null;
   private silence: ReturnType<typeof setTimeout> | null = null;
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Per tile: the timer for its next fetch or its fetch's deadline, and the image element out. */
+  /** The coordinator's admission, the first message of every socket; null while it gives none. */
+  private admission: string | null = null;
+  /** Per tile: the timer for its next fetch or its fetch's deadline, and how to cancel the fetch out. */
   private imageTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private loading = new Map<string, HTMLImageElement>();
+  private loading = new Map<string, AbortController>();
+  /** Per tile: the image it draws and the one before, which a page still drawing may show. */
+  private drawn = new Map<string, string[]>();
   private nextToken = 0;
   /** The coordinator's tiles: a render for anything else is dropped. */
   private roster: ReadonlySet<string> = new Set();
@@ -94,15 +113,19 @@ export class PagesClient {
     }, NOTIFY_MS);
   }
 
-  /** The coordinator's `state.renders` (null with no host, or with the fleet asleep). */
-  update(r: Renders | null): void {
+  /**
+   * The coordinator's `state.renders` (null with no host, or with the fleet asleep), and the
+   * admission it gives this page (null without a seat: no socket opens, and an open one ends).
+   */
+  update(r: Renders | null, admission: string | null): void {
     if (this.stopped) return;
+    this.admission = admission;
     if (r !== null && r !== this.state.lastRenders) {
       this.roster = new Set(tileKeys(r).map((t) => t.key));
       this.set({ lastRenders: r });
     }
     // The names the coordinator publishes for the host's socket (PROTOCOL.md, "Pages mode"), never the report's.
-    const urls: LinkUrls = r === null ? { v6: null, v4: null } : { v6: r.frame_url, v4: r.frame_url_v4 };
+    const urls: LinkUrls = r === null || admission === null ? { v6: null, v4: null } : { v6: r.frame_url, v4: r.frame_url_v4 };
     const same = urls.v6 === this.urls.v6 && urls.v4 === this.urls.v4;
     this.urls = urls;
     if (urls.v6 === null && urls.v4 === null) {
@@ -138,8 +161,8 @@ export class PagesClient {
   }
 
   /**
-   * Stop: the socket and every timer go, and every image out is dropped (its handlers off, its
-   * token no longer pending), so nothing begun before can act after, or after a start().
+   * Stop: the socket and every timer go, every fetch out is cancelled, and the images and their
+   * addresses are let go, so nothing begun before can act after, or after a start().
    */
   stop(): void {
     this.stopped = true;
@@ -148,11 +171,11 @@ export class PagesClient {
     this.notifyTimer = null;
     for (const t of this.imageTimers.values()) clearTimeout(t);
     this.imageTimers.clear();
-    for (const im of this.loading.values()) drop(im);
+    for (const out of this.loading.values()) out.abort();
     this.loading.clear();
-    const images: Record<string, TileImage> = {};
-    for (const [k, img] of Object.entries(this.state.images)) images[k] = imageReset(img);
-    this.state = { ...this.state, images };
+    for (const srcs of this.drawn.values()) srcs.forEach((src) => URL.revokeObjectURL(src));
+    this.drawn.clear();
+    this.state = { ...this.state, images: {} };
   }
 
   private close(): void {
@@ -164,6 +187,14 @@ export class PagesClient {
       ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
       ws.close();
     }
+    this.ungrant();
+  }
+
+  /** No socket is open: the grants held are worth nothing. */
+  private ungrant(): void {
+    const images: Record<string, TileImage> = {};
+    for (const [k, img] of Object.entries(this.state.images)) images[k] = imageUngranted(img);
+    this.state = { ...this.state, images };
   }
 
   // ---- the socket's attempts (the table in core/pages-frames.ts) -----------------------------
@@ -189,6 +220,7 @@ export class PagesClient {
       opened = true;
       if (this.deadline) clearTimeout(this.deadline);
       this.deadline = null;
+      if (this.admission !== null) ws.send(admitMessage(this.admission));
       ws.send(wantMessage(this.wantMs));
       this.set({ link: linkOpened(this.state.link, now()) }, true);
       this.watchSilence(ws);
@@ -208,7 +240,7 @@ export class PagesClient {
       this.set({ frames: step.frames, link: step.link });
       // news moves the silence close on
       if (step.link !== before) this.watchSilence(ws);
-      if (m.type === "render" && m.ok && m.sha256 !== null && this.roster.has(tileKey(m.side, m.page))) this.wantImage(tileKey(m.side, m.page), m.side, m.page, m.sha256);
+      if (m.type === "render" && m.ok && m.sha256 !== null && this.roster.has(tileKey(m.side, m.page))) this.wantImage(tileKey(m.side, m.page), m.sha256, m.grant);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -243,6 +275,7 @@ export class PagesClient {
   private closedOpen(): void {
     for (const t of [this.deadline, this.silence]) if (t) clearTimeout(t);
     this.deadline = this.silence = null;
+    this.ungrant();
     this.next(linkClosed(this.state.link, this.urls, now()));
   }
 
@@ -274,50 +307,54 @@ export class PagesClient {
     this.set({ images: { ...this.state.images, [key]: img } });
   }
 
-  private wantImage(key: string, side: string, page: string, sha: string): void {
-    this.setImage(key, { ...this.image(key), want: sha });
-    this.fetchDue(key, side, page);
+  private wantImage(key: string, sha: string, grant: string | null): void {
+    this.setImage(key, { ...this.image(key), want: sha, grant });
+    this.fetchDue(key);
   }
 
   /** Give up a fetch past its deadline, fetch what is due under the cap, else wake when something is. */
-  private fetchDue(key: string, side: string, page: string): void {
+  private fetchDue(key: string): void {
     const timer = this.imageTimers.get(key);
     if (timer) clearTimeout(timer);
     this.imageTimers.delete(key);
     const t = now();
     const expired = imageExpire(this.image(key), t);
     if (expired !== this.image(key)) {
-      const im = this.loading.get(key);
-      if (im) drop(im);
+      this.loading.get(key)?.abort();
       this.loading.delete(key);
       this.setImage(key, expired);
     }
     const due = imageDue(this.image(key), t, this.capMs);
     if (due.sha === null) {
-      if (due.at !== null) this.imageTimers.set(key, setTimeout(() => this.fetchDue(key, side, page), Math.max(0, due.at - t)));
+      if (due.at !== null) this.imageTimers.set(key, setTimeout(() => this.fetchDue(key), Math.max(0, due.at - t)));
       return;
     }
     // Only over an open socket that has said hello; otherwise nothing is out, and the tile's latest
     // render, which the host sends again on the next connection, starts it.
-    const where = shotBase(this.state.frames, this.state.link);
-    const url = where ? shotUrl(where.base, where.shot, side, page, due.sha) : null;
-    if (url === null) return;
+    const url = shotBase(this.state.frames, this.state.link);
+    const grant = this.image(key).grant;
+    if (url === null || grant === null) return;
     const token = ++this.nextToken;
     this.setImage(key, imageFetched(this.image(key), due.sha, token, t));
+    const out = new AbortController();
+    this.loading.set(key, out);
     // Loaded off screen, and drawn only once it has: the tile never shows an empty frame.
-    const im = new Image();
-    im.decoding = "async";
-    const settle = (result: "load" | "error") => {
-      im.onload = im.onerror = null;
-      if (this.loading.get(key) === im) this.loading.delete(key);
-      this.setImage(key, imageSettled(this.image(key), token, result, result === "load" ? url : null));
-      this.fetchDue(key, side, page);
+    const settle = (src: string | null) => {
+      if (this.loading.get(key) !== out) {
+        if (src !== null) URL.revokeObjectURL(src);
+        return;
+      }
+      this.loading.delete(key);
+      if (src !== null) {
+        const srcs = [...(this.drawn.get(key) ?? []), src];
+        for (const old of srcs.splice(0, srcs.length - 2)) URL.revokeObjectURL(old);
+        this.drawn.set(key, srcs);
+      }
+      this.setImage(key, imageSettled(this.image(key), token, src === null ? "error" : "load", src));
+      this.fetchDue(key);
     };
-    im.onload = () => settle("load");
-    im.onerror = () => settle("error");
-    this.loading.set(key, im);
-    im.src = url;
+    void loadShot(url, grant, out.signal).then(settle, () => settle(null));
     // wake at its deadline
-    this.imageTimers.set(key, setTimeout(() => this.fetchDue(key, side, page), Math.max(0, this.image(key).pending!.until - t)));
+    this.imageTimers.set(key, setTimeout(() => this.fetchDue(key), Math.max(0, this.image(key).pending!.until - t)));
   }
 }

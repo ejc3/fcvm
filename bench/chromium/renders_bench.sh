@@ -36,7 +36,10 @@
 #   AFTER_S, STAGE_TIMEOUT_S   the checks' seconds of rendering before a kill, and per stage
 #   HOLD_STAGES, CASES          agent-check: stages to stop at, and which cases to run
 #   FRAMES       where the module serves its frame socket without TLS. agent-check: default
-#                127.0.0.1:28790, empty for no frames case; run and start: none unless set
+#                127.0.0.1:28790, empty for no frames case; run and start: none unless set.
+#                The socket admits only viewers signed with its admission key: agent-check sends
+#                one in the scene, as the coordinator does; run and start make one for the run in
+#                $OUT.admit.json (0600), which `renders_agent_check.py viewer --admit-file` reads
 #   FRAMES_BOUND agent-check: 1 runs the frames-bound case too
 #   FRONT        agent-check, with FRAMES_BOUND=1: 1 puts the agent's IPv4 front in the path and
 #                runs frames-bound-front too. As on the renders image: the front on 443 of the
@@ -91,7 +94,13 @@ module_args() {
     module_opts
     [ -z "${LEVELS:-}" ] || printf '%s\0' --levels "$LEVELS"
     [ -z "${SECONDS_RUN:-}" ] || printf '%s\0' --seconds "$SECONDS_RUN"
-    [ -z "${FRAMES:-}" ] || printf '%s\0' --frames-listen "$FRAMES"
+    [ -z "${FRAMES:-}" ] || printf '%s\0' --frames-listen "$FRAMES" --frames-admit-file "$OUT.admit.json"
+}
+
+# A new admission key for the frame socket of a module run without a coordinator.
+admit_file() {
+    (umask 077; rm -f "$OUT.admit.json"
+     python3 -c 'import json, os; print(json.dumps([os.urandom(32).hex()]))' > "$OUT.admit.json")
 }
 
 # The front's ports (fleet/published-ports.json: gpu_host_ipv4's sni_port, and its base plus the
@@ -145,6 +154,7 @@ start_unit() {  # wait|no-block, then the module's further arguments
     local wait=(--wait)
     [ "$how" = wait ] || wait=()
     mkdir -p "$(dirname "$OUT")"
+    [ -z "${FRAMES:-}" ] || admit_file
     sudo systemd-run "${props[@]}" "${wait[@]}" "$FCVM" "${args[@]}" "$@"
 }
 

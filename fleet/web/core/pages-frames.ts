@@ -15,7 +15,7 @@ export interface HelloFrame {
   v: number;
   pages: RendersPage[];
   sides: string[];
-  /** The path template of an image: `/shot/{side}/{page}/{sha256}.jpg`. */
+  /** The path every image is fetched from: the grant a render carries says which. */
   shot: string;
   /** When the host sent it (Unix ms, the host's clock); null from a host that does not say. */
   at: number | null;
@@ -32,6 +32,8 @@ export interface RenderFrame {
   ms: number;
   ok: boolean;
   sha256: string | null;
+  /** What the image is fetched with, once, while this socket is open. */
+  grant: string | null;
   bytes: number | null;
   /** The side's renders in flight then. */
   level: number;
@@ -106,6 +108,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
       const bytes = v["bytes"];
       const skipped = v["skipped"];
       const error = v["error"];
+      const grant = v["grant"];
       return {
         type: "render",
         side: str(v, "side", w),
@@ -115,6 +118,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
         ms: num(v, "ms", w),
         ok,
         sha256: ok && typeof sha === "string" ? sha : null,
+        grant: ok && typeof grant === "string" && grant !== "" ? grant : null,
         bytes: typeof bytes === "number" && Number.isFinite(bytes) ? bytes : null,
         level: num(v, "level", w),
         // At most the marks a tile keeps: more would be dropped anyway, and a count is a loop.
@@ -135,14 +139,14 @@ export function wantMessage(perTileMs: number): string {
 }
 
 /**
- * An image's address: the socket's host and port over HTTPS (HTTP for a `ws:` socket), and the
- * hello's path template filled in. Null for a socket address that is not ws or wss.
+ * Where images are fetched from: the socket's host and port over HTTPS (HTTP for a `ws:` socket),
+ * and the hello's path. Null for a socket address that is not ws or wss. The grant goes in a
+ * header, never here: logs and caches keep addresses.
  */
-export function shotUrl(socketUrl: string, template: string, side: string, page: string, sha: string): string | null {
+export function shotUrl(socketUrl: string, path: string): string | null {
   const m = /^(wss?):\/\/([^/?#]+)/i.exec(socketUrl);
   if (!m) return null;
   const scheme = m[1]!.toLowerCase() === "wss" ? "https" : "http";
-  const path = template.replace("{side}", encodeURIComponent(side)).replace("{page}", encodeURIComponent(page)).replace("{sha256}", sha);
   return `${scheme}://${m[2]}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
@@ -284,20 +288,25 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
 // A tile's image fetch. One fetch a tile at a time, each with a token; an answer whose token is
 // not the tile's pending one is dropped.
 //
+// A fetch needs a grant, which each render that succeeded brings and one fetch uses. A tile keeps the
+// newest one; the grants of a socket end with it.
+//
 // | the fetch                                   | the tile                                                         |
 // |---------------------------------------------|------------------------------------------------------------------|
 // | settles in time (loads)                     | shows it; failures 0; free for the next hash under the cap       |
-// | settles in time (errors)                    | keeps what it shows; one failure; free, the hash again at the cap |
-// | given up (deadline or stop)                  | its handlers off and its download cancelled (src cleared)        |
-// | never settles                               | at IMAGE_FETCH_DEADLINE_MS: handlers dropped, one failure, free   |
+// | settles in time (errors, a refusal among them) | keeps what it shows; one failure; free, the hash again under the cap with the next render's grant |
+// | given up (deadline or stop)                  | its request cancelled                                             |
+// | never settles                               | at IMAGE_FETCH_DEADLINE_MS: cancelled, one failure, free           |
 // | settles after a newer hash arrived          | shows the one it fetched; the newer one is fetched under the cap  |
 // | settles or errors after its deadline        | nothing (its token is no longer pending)                          |
-// | settles after stop(), or stop() then start() | nothing (stop and start drop every pending token); its hash is due again at once |
-// | cannot start (no hello, or no open socket)  | nothing is out; the tile's latest render, sent again on the next connection, starts it |
+// | settles after stop()                         | nothing (stop drops every image and its address)                  |
+// | cannot start (no hello, no open socket, no grant) | nothing is out; the tile's latest render, sent again with a grant on the next connection, starts it |
 
 export interface TileImage {
   /** The image the tile should show: its last render that succeeded. */
   want: string | null;
+  /** The grant to fetch `want` with, until a fetch uses it or its socket ends. */
+  grant: string | null;
   /** The image the page last asked for, and when (local ms). */
   shown: string | null;
   fetchedAt: number | null;
@@ -312,7 +321,7 @@ export interface TileImage {
   pending: { sha: string; token: number; until: number } | null;
 }
 
-export const NO_IMAGE: TileImage = { want: null, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0, pending: null };
+export const NO_IMAGE: TileImage = { want: null, grant: null, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0, pending: null };
 
 /** Failed fetches in a row after which a tile that has an image says it cannot reach it. */
 export const IMAGE_FAILURES_SAID = 3;
@@ -332,13 +341,15 @@ export function imageDue(img: TileImage, now: number, capMs: number): { sha: str
   if (img.pending !== null) return { sha: null, at: img.pending.until };
   // nothing new, unless the last fetch of it failed: then it is tried again at its next turn
   if (img.want === null || (img.want === img.shown && img.failed !== img.want)) return { sha: null, at: null };
+  // nothing to fetch it with: the tile's next render brings a grant
+  if (img.grant === null) return { sha: null, at: null };
   if (img.fetchedAt === null || now - img.fetchedAt >= capMs) return { sha: img.want, at: now };
   return { sha: null, at: img.fetchedAt + capMs };
 }
 
 /** A fetch of `sha` goes out with `token`. */
 export function imageFetched(img: TileImage, sha: string, token: number, now: number): TileImage {
-  return { ...img, shown: sha, fetchedAt: now, pending: { sha, token, until: now + IMAGE_FETCH_DEADLINE_MS } };
+  return { ...img, grant: null, shown: sha, fetchedAt: now, pending: { sha, token, until: now + IMAGE_FETCH_DEADLINE_MS } };
 }
 
 /** A fetch's answer; dropped unless `token` is the pending one. */
@@ -356,10 +367,9 @@ export function imageExpire(img: TileImage, now: number): TileImage {
   return { ...img, failed: p.sha, failures: img.failures + 1, pending: null };
 }
 
-/** stop() and start(): every pending fetch's answer is dropped from then on. */
-export function imageReset(img: TileImage): TileImage {
-  // the hash it was fetching is not shown: it is due again, at once
-  return img.pending === null ? img : { ...img, pending: null, shown: img.loaded, fetchedAt: null };
+/** The socket ended: the grants it brought open nothing any more. */
+export function imageUngranted(img: TileImage): TileImage {
+  return img.grant === null ? img : { ...img, grant: null };
 }
 
 // ---- the socket ------------------------------------------------------------------------
@@ -380,6 +390,7 @@ export interface LinkUrls {
  * | the attempt                                                   | next                                             | round        | the page shows (linkReach)                     |
  * |---------------------------------------------------------------|--------------------------------------------------|--------------|------------------------------------------------|
  * | handshake fails (refused, closed with no response)            | the other name at once; after the last, the wait | kept, +1 after a wait | connecting in round 0, then unreachable |
+ * | opens, the host refuses its admission (1008, nothing sent)    | as a failure                                     | kept         | as a failure; never open                        |
  * | handshake not answered within frameOpenDeadlineMs(round)      | as a failure                                     | kept         | as a failure                                    |
  * | opens, closes before fresh messages spanned STABLE_OPEN_MS    | as a failure                                     | kept         | as a failure; open only after a fresh message   |
  * | opens, no fresh message for LINK_SILENT_MS (closed by us)     | as a failure                                     | kept         | as a failure; never open                        |
@@ -507,8 +518,8 @@ export function linkReach(s: LinkState): "none" | "connecting" | "open" | "unrea
   return "connecting";
 }
 
-/** Where a tile's image is fetched from: the open socket's name and the hello's template; none before both. */
-export function shotBase(frames: FramesState, link: LinkState): { base: string; shot: string } | null {
+/** Where a tile's image is fetched from: the open socket's name and the hello's path; none before both. */
+export function shotBase(frames: FramesState, link: LinkState): string | null {
   if (link.phase !== "open" || link.url === null || frames.hello === null) return null;
-  return { base: link.url, shot: frames.hello.shot };
+  return shotUrl(link.url, frames.hello.shot);
 }
