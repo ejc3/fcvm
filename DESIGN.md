@@ -2210,7 +2210,11 @@ temporaries are left out.
   (`src/storage/sent_disk.rs`) under the file's inode, change time, modification time, length,
   the places of its data, a sample of its bytes and the boot of the host. The export fails before
   its first byte if nothing is kept under these, or if DIGEST or the snapshot's recorded identity
-  differs from what is kept. The caller then takes a whole export.
+  differs from what is kept. The caller then takes a whole export. `fcvm snapshot import` refuses
+  the archive until the data is back, and its error gives the length of the data and the byte of
+  the archive where it goes. The archive cannot say that the data was left out, because it is the
+  whole archive once the data is back, so an archive cut short in or after the disk's data gets
+  the same error.
 - The archive version is still 1. The manifest's `externals` entries changed type (the
   role is one of two names, and the digest can be absent). An import built before this
   change refuses every archive that lists an external file, by its own check or, for an
