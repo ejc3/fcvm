@@ -1,0 +1,89 @@
+{
+ "campaign": "renders-20261222-bootline-ab",
+ "fcvm_commit": null,
+ "files": [
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a1-held/renders.jsonl",
+   "sha256": "4293d15045324f5165982747434f4bceb3f652a62ca748045ff87a9abb852905",
+   "size": 17898632
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a1-held/samples.jsonl",
+   "sha256": "d4e1348f2afeef97ab3fb2a05c128d59a468eab679b12e43073f798a59477b96",
+   "size": 259340
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a1-one-fcvm/renders.jsonl",
+   "sha256": "2f9e875e40c119454e47e6f52e8ea598a7a720da3ce22a3de14d0f350c5625f6",
+   "size": 382361
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a1-one-fcvm/samples.jsonl",
+   "sha256": "b8f24e61cb436d3271aaa4a590d6e74ebdcb2d2cd4f11dc706e0e52d08498b06",
+   "size": 120077
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a2-held/renders.jsonl",
+   "sha256": "dfca9d5b68a536a19e9996cc52c41967bcdc732146e1225db2df473e1780bc8d",
+   "size": 17911174
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a2-held/samples.jsonl",
+   "sha256": "3ceffbc9c176691c00e306b8f8c1311c494375fa96084710cba37dac54b4e0f8",
+   "size": 259403
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a2-one-fcvm/renders.jsonl",
+   "sha256": "b1acbb7d6632da89f84d1b0fd2437623b405d4f8f23c7c3acf39e2316ef95e92",
+   "size": 382417
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/a2-one-fcvm/samples.jsonl",
+   "sha256": "0e93b1c48301531ed1ce52d25cae3adbf40713260fc6a7f8b8fa70035c997dff",
+   "size": 120019
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b1-held/renders.jsonl",
+   "sha256": "67c9bd2260bd408297453fa5ccd1fed427c79b68d0443d8e539896caf7326730",
+   "size": 17815840
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b1-held/samples.jsonl",
+   "sha256": "5cf29f57f4d3b822dacd748d9e4f0cdea7255839d8e5637262ab427e4d13a988",
+   "size": 259077
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b1-one-fcvm/renders.jsonl",
+   "sha256": "f24f0c076c478c30846a0a5e55481cdca34a8e1c518c272fafe9fc651dcd2938",
+   "size": 383475
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b1-one-fcvm/samples.jsonl",
+   "sha256": "979ff9436aaf1c61a8b9a9979315698ca2636a8598f932ee86d3a9ee2b399c9f",
+   "size": 120110
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b2-held/renders.jsonl",
+   "sha256": "c2e5b00c2294d9ccf70f07b35d11e677e2e718bc0c5d3064c847f873e8c13fa0",
+   "size": 17905508
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b2-held/samples.jsonl",
+   "sha256": "1df41946b18895db60ed520bdde2187c8df378a98103fc6d4c1fc410aa1a6753",
+   "size": 259430
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b2-one-fcvm/renders.jsonl",
+   "sha256": "42155eb4d23fc791f7ccec1f266630fb2b273deead0fdfb27f9205a553920248",
+   "size": 382410
+  },
+  {
+   "path": "bench/chromium/results/renders-20261222-bootline-ab/b2-one-fcvm/samples.jsonl",
+   "sha256": "b863875863076b7a806f5fb13ac5a37414aebbd318e59f8bd46220bb91f4b1a6",
+   "size": 120219
+  }
+ ],
+ "records_commit": "db915a6c700d2b5ddb1e1c907b3a1501ba7db030",
+ "repository": "ejc3/fcvm-bench-records",
+ "schema": 1
+}
