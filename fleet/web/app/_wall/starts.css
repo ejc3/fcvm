@@ -270,6 +270,7 @@
   letter-spacing: 0.08em;
   color: var(--fcvm-soft, #cfe8ff);
   min-width: 0;
+  overflow-wrap: anywhere;
   /* Beside Pause on a phone the heading takes a second line rather than losing its end. */
   text-wrap: balance;
 }

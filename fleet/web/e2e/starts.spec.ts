@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import { mkdirSync, readFileSync } from "node:fs";
 
 test("starts mode renders 1,000/s verified split-flap stream across Ping, Remember, and Show", async ({ page }) => {
@@ -176,6 +176,21 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   expect(errors).toEqual([]);
 });
 
+const WHOLE = { cut: false, clear: true, inside: true };
+
+/** Whether the board's heading shows all its text, ends before Pause, and leaves Pause on screen. */
+const headingBesidePause = (title: Locator) =>
+  title.evaluate(async (t) => {
+    await document.fonts.ready; // the mono the heading is set in, not its stand-in
+    const title = t.getBoundingClientRect();
+    const pause = document.querySelector('[data-testid="starts-pause"]')!.getBoundingClientRect();
+    // The text's own box: an overflow under a pixel draws an ellipsis, and scrollWidth rounds it away.
+    const range = document.createRange();
+    range.selectNodeContents(t);
+    const text = range.getBoundingClientRect();
+    return { cut: text.right > title.right + 0.01 || text.bottom > title.bottom + 2, clear: title.right <= pause.left, inside: pause.right <= window.innerWidth };
+  });
+
 for (const width of [360, 390]) {
   test(`at ${width} px the board's heading is whole beside Pause in every mode`, async ({ browser }) => {
     // A touch screen: its Pause button is the large one a phone gets.
@@ -187,33 +202,39 @@ for (const width of [360, 390]) {
       await page.getByTestId(`starts-mode-${mode}`).click();
       const title = page.locator(".starts-bezel-title");
       await expect(title).toHaveText(heading);
-      const at = await title.evaluate(async (t) => {
-        await document.fonts.ready; // the mono the heading is set in, not its stand-in
-        const title = t.getBoundingClientRect();
-        const pause = document.querySelector('[data-testid="starts-pause"]')!.getBoundingClientRect();
-        // The text's own box: an overflow under a pixel draws an ellipsis, and scrollWidth rounds it away.
-        const range = document.createRange();
-        range.selectNodeContents(t);
-        const text = range.getBoundingClientRect();
-        return { cut: text.right > title.right + 0.01 || text.bottom > title.bottom + 2, clear: title.right <= pause.left, inside: pause.right <= window.innerWidth };
-      });
-      expect(at, mode).toEqual({ cut: false, clear: true, inside: true });
+      expect(await headingBesidePause(title), mode).toEqual(WHOLE);
     }
+    // Still in Show: every scene's label, the longest among them, then a label that is one long word.
+    for (const scene of await page.getByTestId("starts-scenes").getByRole("button").all()) {
+      await scene.click();
+      await expect(scene).toHaveAttribute("aria-pressed", "true");
+      const label = (await scene.textContent())!.trim().toUpperCase();
+      const title = page.locator(".starts-bezel-title");
+      await expect(title).toHaveText(`SHOW · ${label} · DELTA VM FLIPS`);
+      expect(await headingBesidePause(title), label).toEqual(WHOLE);
+    }
+    const long = page.locator(".starts-bezel-title");
+    await long.evaluate((t) => (t.textContent = `SHOW · ${"W".repeat(40)} · DELTA VM FLIPS`));
+    expect(await headingBesidePause(long), "one long word").toEqual(WHOLE);
     await context.close();
   });
 }
 
-for (const width of [1024, 1280, 1728]) {
-  test(`at ${width} px a recent VM's duration stays on one line, up to five digits before the point, and moves nothing`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 900 });
+for (const width of [390, 1024, 1280, 1728]) {
+  test(`at ${width} px a recent VM's duration stays on one line, up to five digits before the point, and moves nothing`, async ({ browser }) => {
+    const phone = width < 700;
+    const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: phone, isMobile: phone });
+    const page = await context.newPage();
     await page.goto("/?mode=starts&debug=1");
+    // The mode is the shared board's: ask for Ping, whatever an earlier test left up (Paint makes no receipts).
+    await page.getByTestId("starts-mode-ping").click();
     await expect(page.locator(".starts-wf-row")).toHaveCount(10, { timeout: 30_000 });
     // In one turn, so that no new receipt replaces a row between the values.
     const seen = await page.evaluate(() => {
       const row = document.querySelector<HTMLElement>(".starts-wf-row")!;
       const ms = row.querySelector<HTMLElement>(".starts-wf-ms")!;
       const track = row.querySelector<HTMLElement>(".starts-wf-track")!;
-      return ["35.0 ms", "999.9 ms", "2641.3 ms", "99999.9 ms"].map((value) => {
+      return ["35.0 ms", "999.9 ms", "2641.3 ms", "99999.9 ms", "100.0 s", "99999.9 s"].map((value) => {
         ms.textContent = value;
         const text = document.createRange();
         text.selectNodeContents(ms);
@@ -222,5 +243,6 @@ for (const width of [1024, 1280, 1728]) {
     });
     const first = seen[0]!;
     expect(seen).toEqual(seen.map(({ value }) => ({ value, lines: 1, cut: false, row: first.row, track: first.track })));
+    await context.close();
   });
 }
