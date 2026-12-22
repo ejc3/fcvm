@@ -175,3 +175,52 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
 
   expect(errors).toEqual([]);
 });
+
+for (const width of [360, 390]) {
+  test(`at ${width} px the board's heading is whole beside Pause in every mode`, async ({ browser }) => {
+    // A touch screen: its Pause button is the large one a phone gets.
+    const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true });
+    const page = await context.newPage();
+    await page.goto("/?mode=starts&debug=1");
+    await expect(page.getByTestId("starts-pause")).toBeVisible();
+    for (const [mode, heading] of [["ping", /1,000 CARDS$/], ["remember", /36 CHECKPOINTS$/], ["show", /DELTA VM FLIPS$/]] as const) {
+      await page.getByTestId(`starts-mode-${mode}`).click();
+      const title = page.locator(".starts-bezel-title");
+      await expect(title).toHaveText(heading);
+      const at = await title.evaluate(async (t) => {
+        await document.fonts.ready; // the mono the heading is set in, not its stand-in
+        const title = t.getBoundingClientRect();
+        const pause = document.querySelector('[data-testid="starts-pause"]')!.getBoundingClientRect();
+        // The text's own box: an overflow under a pixel draws an ellipsis, and scrollWidth rounds it away.
+        const range = document.createRange();
+        range.selectNodeContents(t);
+        const text = range.getBoundingClientRect();
+        return { cut: text.right > title.right + 0.01 || text.bottom > title.bottom + 2, clear: title.right <= pause.left, inside: pause.right <= window.innerWidth };
+      });
+      expect(at, mode).toEqual({ cut: false, clear: true, inside: true });
+    }
+    await context.close();
+  });
+}
+
+for (const width of [1024, 1280, 1728]) {
+  test(`at ${width} px a recent VM's duration stays on one line, up to five digits before the point, and moves nothing`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/?mode=starts&debug=1");
+    await expect(page.locator(".starts-wf-row")).toHaveCount(10, { timeout: 30_000 });
+    // In one turn, so that no new receipt replaces a row between the values.
+    const seen = await page.evaluate(() => {
+      const row = document.querySelector<HTMLElement>(".starts-wf-row")!;
+      const ms = row.querySelector<HTMLElement>(".starts-wf-ms")!;
+      const track = row.querySelector<HTMLElement>(".starts-wf-track")!;
+      return ["35.0 ms", "999.9 ms", "2641.3 ms", "99999.9 ms"].map((value) => {
+        ms.textContent = value;
+        const text = document.createRange();
+        text.selectNodeContents(ms);
+        return { value, lines: text.getClientRects().length, cut: ms.scrollWidth > ms.clientWidth, row: row.getBoundingClientRect().height, track: track.getBoundingClientRect().width };
+      });
+    });
+    const first = seen[0]!;
+    expect(seen).toEqual(seen.map(({ value }) => ({ value, lines: 1, cut: false, row: first.row, track: first.track })));
+  });
+}
