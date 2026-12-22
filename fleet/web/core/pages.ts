@@ -466,11 +466,12 @@ export function pagesView(inp: PagesInput): PagesView {
   // The renders host is no host of the wall's (PROTOCOL.md, "Pages mode"): its notice is in this section only.
   const draining = current?.draining === true;
   const asleep = st !== null && st.fleet.power.state !== "awake";
-  // No socket is tried without the coordinator's admission: a page it gave no place says that, and
-  // one that has not heard yet waits.
+  // No socket is tried without the coordinator's admission: a page it gave no place says that. One
+  // that has not heard yet waits, and so does one just seated, whose socket opens after it draws.
   const hosted = current !== null && !asleep;
   const unseated = hosted && s.admission?.locked === true;
-  const unheard = hosted && !unseated && reach === "none" && s.admission === null;
+  const named = current !== null && (current.frame_url !== null || current.frame_url_v4 !== null);
+  const waiting = hosted && !unseated && reach === "none" && (named || s.admission === null);
   // The words a tile and the centre use when the host's socket is not open.
   const cut = current === null || asleep || reach === "unreachable" || reach === "none" || (draining && reach !== "open");
   const sleep = st === null ? null : sleepView(st, srvNow, online, s.pending.some((p) => p.intent.name === "wake"));
@@ -499,7 +500,7 @@ export function pagesView(inp: PagesInput): PagesView {
     let tileClock: string | null = null;
     if (side === "kitesurf" && rt?.state === "unsupported" && rt.reason) status = T.unsupported(rt.reason);
     else if (unseated) status = NO_VIDEO_TILE;
-    else if (cut && !unheard) status = T.UNREACHABLE;
+    else if (cut && !waiting) status = T.UNREACHABLE;
     // a fetch that failed: said at once with no image yet, else after IMAGE_FAILURES_SAID in a row, over the image kept
     else if (img !== undefined && img.failures > 0 && (src === null || img.failures >= IMAGE_FAILURES_SAID)) status = T.UNREACHABLE;
     else if (rt?.state === "stopped") {
@@ -507,7 +508,7 @@ export function pagesView(inp: PagesInput): PagesView {
       status = T.stoppedFor(n0(since !== null && hostNow !== null ? Math.max(0, (hostNow - since) / 1000) : 0));
     } else if (src === null) {
       status = T.WAITING;
-      tileClock = unheard ? null : clock(inp.now - inp.link.since);
+      tileClock = waiting ? null : clock(inp.now - inp.link.since);
     }
     const done = rt?.done ?? 0;
     const count = side === "fcvm" ? T.vmCount(n0(done)) : T.renderCount(n0(done));
@@ -564,7 +565,7 @@ export function pagesView(inp: PagesInput): PagesView {
   const failedTotal = (x: RendersSide) => [n0(x.failed), n0(x.done + x.failed)] as const;
   const centre: CentreView = {
     live: r !== null && report !== null ? T.live(n0(r.cpus)) : null,
-    status: r === null ? null : unseated ? NO_VIDEO_TILE : unheard ? T.WAITING : cut ? T.UNREACHABLE : report === null ? T.WAITING : null,
+    status: r === null ? null : unseated ? NO_VIDEO_TILE : waiting ? T.WAITING : cut ? T.UNREACHABLE : report === null ? T.WAITING : null,
     // the figures are /live's copy whenever they are not the socket's: say how old
     age: reportAge !== null && report !== null ? ago(reportAge) : null,
     withheld: report?.withheld ? { text: report.withheld, data: true } : null,

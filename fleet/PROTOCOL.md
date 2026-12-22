@@ -1889,12 +1889,12 @@ socket" under "Starts mode") answers `200`, `Content-Type: image/jpeg`, `Cache-C
 the screenshot as the renderer returned it (1280x720, JPEG quality 80; 17 to 160 KB a page in the
 recorded campaign). The grant opens that image once, within 60 s, while the socket it came over is
 open; a socket keeps its newest unused ones, 16 times the number of tiles. A `GET` without such a
-grant is `401` with no body, and another method `405`. Each tile keeps its four most recent distinct images: an image the tile no
-longer shows is there until the tile has moved on four images further (four other images have been
-its latest since), and answers `404` after that. The same image again is not a further one. Any
-other path answers `404`. There is no thumbnail in version
-1: the page fetches an image only when a tile's `sha256` changes, and no more often than its own
-cap for the tile.
+grant is `401` with no body, `OPTIONS` is the browser's preflight, and another method is `405`. Each
+tile keeps its four most recent distinct images: an image the tile no longer shows is there until
+the tile has moved on four images further (four other images have been its latest since), and
+answers `404` after that. The same image again is not a further one. Any other path answers `404`.
+There is no thumbnail in version 1: the page fetches an image only when a tile's `sha256` changes,
+and no more often than its own cap for the tile.
 
 The host never waits on a viewer. The module publishes each completed render into a latest-value
 cell (per tile, the latest render and the count of the tile's renders) and a task of its own
@@ -2084,11 +2084,12 @@ What a page fetches over HTTP from a host it streams from belongs to its socket
 (`src/fleet/socket_content.rs`). The host gives a grant over the socket; the page presents it as
 `Authorization: Bearer <grant>`, never in the URL, which logs and caches keep. A grant opens one
 thing, once, within 60 s, while the socket it was given over is open. It is made and checked as a
-direct token, with a key the process makes for that path alone, so it opens nothing on another
-path, host or socket, and an admission is no grant. A `GET` without such a grant is answered `401` with no
-body, whatever is wrong with it, and another method `405`. The path is constant and the grant names the thing, so a browser
-asks its CORS preflight once (`OPTIONS`: `204`, `Access-Control-Allow-Headers: authorization`,
-`Access-Control-Max-Age: 86400`). Every answer is `Cache-Control: no-store`.
+direct token, with a key the process makes for that path alone, so it opens nothing on another path,
+host or socket, and an admission is no grant. A `GET` without such a grant is answered `401` with no
+body, whatever is wrong with it, and another method `405`. The path is constant and the grant names
+the thing, so a browser asks its CORS preflight once (`OPTIONS`: `204`,
+`Access-Control-Allow-Headers: authorization`, `Access-Control-Max-Age: 86400`). Every answer is
+`Cache-Control: no-store`.
 
 `GET /starts/audit` gives one second's receipts, a `VmRecord` a line as NDJSON (empty for a
 second the host no longer has; it keeps 15):

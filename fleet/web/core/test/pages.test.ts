@@ -268,6 +268,12 @@ describe("every tile says what is happening, with the last report's numbers and 
     const early = pagesView(input({ state: st, ...none }));
     expect([early.noVideo, states(early), early.centre.status]).toEqual([null, [T.WAITING], T.WAITING]);
     expect(allTiles(early).every((t) => t.clock === null)).toBe(true);
+    // A page just given its seat has no socket until it has drawn once: nothing has failed.
+    const seated = pagesView(input({ state: seat({ seat: "s", locked: false, reason: null, direct: { value: "v1.9.v-1.mac", expires_at: T0 + 600_000 } }), ...none }));
+    expect([seated.noVideo, states(seated), seated.centre.status]).toEqual([null, [T.WAITING], T.WAITING]);
+    // A host with no name to connect to cannot be reached, seat or not.
+    const nameless = { ...st, accepted: fleetWith(renders({ frame_url: null, frame_url_v4: null })), admission: { ...seat({}).admission!, seat: "s", locked: false } } as ClientState;
+    expect(states(pagesView(input({ state: nameless, ...none })))).toEqual([T.UNREACHABLE]);
     // No host, or an asleep fleet, is not about a seat.
     const gone = pagesView(input({ state: { ...seat({}), accepted: fleetWith(null) } as ClientState, ...none, lastRenders: renders() }));
     expect([gone.noVideo, states(gone)]).toEqual([null, [T.UNREACHABLE]]);
