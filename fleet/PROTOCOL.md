@@ -2022,7 +2022,7 @@ A host runs only this demo when its agent has `--starts-only`, and its hello the
 `fleet.reclaimed` or any other mode's part of the snapshot. The agent refuses to start with
 `--starts-only` and a GPU, a phone, a sandbox, a server, a potato player or `--renders`.
 `--starts-rate`, the verified starts a second the demo aims at, has no default and goes with
-`--starts-image`: each host image writes its own (200 on the GPU host, `fleet/ami/host/build.sh`).
+`--starts-image`: each host image writes its own (300 on the GPU host, `fleet/ami/host/build.sh`).
 The viewer smokes probe the first `gpu` entry, whose host is part of the image release they
 decide.
 
