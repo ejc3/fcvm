@@ -46,13 +46,21 @@ pub trait AgentIdentity: Send + Sync {
 
 /// Whether a hello fits the class of the instance its agent runs on: pages mode's host says
 /// it runs the mode and offers nothing of the wall's, and a GPU host does not say it runs the
-/// mode. `Err` names the class and what the hello said.
+/// mode. Neither says it runs only the Starts demo. `Err` names the class and what the hello
+/// said.
 pub fn hello_fits(class: HostClass, hello: &AgentMsg) -> std::result::Result<(), String> {
-    let AgentMsg::Hello { host, renders, .. } = hello else {
+    let AgentMsg::Hello {
+        host,
+        renders,
+        starts_only,
+        ..
+    } = hello
+    else {
         return Err("not a hello".into());
     };
     let wall = wall_offers(hello);
     let said = match (class, renders.is_some()) {
+        _ if *starts_only => Some("Starts only".to_string()),
         (HostClass::Renders, false) => Some("no renders".to_string()),
         (HostClass::Renders, true) if !wall.is_empty() => {
             Some(format!("renders and {}", wall.join(", ")))
@@ -97,16 +105,22 @@ fn wall_offers(hello: &AgentMsg) -> Vec<String> {
     .collect()
 }
 
-/// What a pages-mode hello offers of the wall's, which the coordinator ignores for a host
-/// that says it runs pages mode; `None` for any other hello. Said in the log when no host
-/// class is checked (no launch templates), where `hello_fits` does not refuse it.
+/// What the hello of a host that is not one of the wall's (it says pages mode, or Starts
+/// only) offers of the wall's, which the coordinator ignores; `None` for any other hello.
+/// Said in the log when no host class is checked (no launch templates), where `hello_fits`
+/// does not refuse it.
 fn ignored_wall_offers(hello: &AgentMsg) -> Option<String> {
     let AgentMsg::Hello {
-        renders: Some(_), ..
+        renders,
+        starts_only,
+        ..
     } = hello
     else {
         return None;
     };
+    if renders.is_none() && !starts_only {
+        return None;
+    }
     let wall = wall_offers(hello);
     (!wall.is_empty()).then(|| wall.join(", "))
 }
@@ -276,7 +290,7 @@ where
     {
         tracing::warn!(
             host = %host,
-            "the hello says pages mode and also offers {ignored}: the wall's are ignored, and no host class is checked here"
+            "the hello says pages mode or Starts only and also offers {ignored}: the wall's are ignored, and no host class is checked here"
         );
     }
     let (host_name, minecraft_servers) = match &hello {
@@ -466,6 +480,10 @@ mod tests {
             None
         );
         assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"starts_only": true, "gpus": t4}))),
+            Some("1 GPU".to_string())
+        );
+        assert_eq!(
             ignored_wall_offers(&hello(serde_json::json!({"gpus": t4}))),
             None
         );
@@ -514,6 +532,16 @@ mod tests {
                 HostClass::Gpu,
                 serde_json::json!({"renders": pages}),
                 "renders",
+            ),
+            (
+                HostClass::Gpu,
+                serde_json::json!({"starts_only": true}),
+                "Starts only",
+            ),
+            (
+                HostClass::Renders,
+                serde_json::json!({"renders": pages, "starts_only": true}),
+                "Starts only",
             ),
         ] {
             let e = hello_fits(class, &hello(h.clone())).expect_err(&h.to_string());

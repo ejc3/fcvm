@@ -1351,6 +1351,7 @@ fn bare_hello(host: &str) -> AgentMsg {
         minecraft: 0,
         minecraft_server: None,
         renders: None,
+        starts_only: false,
     }
 }
 
@@ -1712,6 +1713,7 @@ async fn the_agent_socket_answers_pings() {
         minecraft: 0,
         minecraft_server: None,
         renders: None,
+        starts_only: false,
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
         .await
@@ -1766,6 +1768,7 @@ impl FakeAgent {
                 minecraft: 0,
                 minecraft_server: None,
                 renders: None,
+                starts_only: false,
             },
         )
     }
@@ -1983,6 +1986,7 @@ fn minecraft_hello(host: &str, n: u32) -> AgentMsg {
         minecraft: n,
         minecraft_server: Some("Pumpkin 3ea7d281 (Java Edition 26.3)".into()),
         renders: None,
+        starts_only: false,
     }
 }
 

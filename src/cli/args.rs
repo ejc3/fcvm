@@ -1176,12 +1176,18 @@ pub struct FleetAgentArgs {
     /// Starts mode: OCI image containing `starts-guest` (`make starts-image`). When set, the
     /// agent supervises `fcvm fleet starts-demo` behind the host's IPv4 SNI front and IPv6
     /// address, pausing VM launches whenever zero viewers are connected.
-    #[arg(long)]
+    #[arg(long, requires = "starts_rate")]
     pub starts_image: Option<String>,
 
-    /// Starts mode: target verified starts/s on this shared host when a viewer is connected
-    #[arg(long, default_value_t = 200)]
-    pub starts_rate: u32,
+    /// Starts mode: target verified starts/s on this host when a viewer is connected. The host
+    /// image says what its host can do.
+    #[arg(long, requires = "starts_image")]
+    pub starts_rate: Option<u32>,
+
+    /// Starts mode: this host runs only the Starts demo and offers nothing of the wall's (no
+    /// GPU, phone, sandbox, server or potato player), which its hello says
+    #[arg(long, requires = "starts_image", conflicts_with = "renders")]
+    pub starts_only: bool,
 
     /// Starts mode: host-local HTTP health port (`starts-demo --listen`)
     #[arg(long, default_value_t = 20310)]

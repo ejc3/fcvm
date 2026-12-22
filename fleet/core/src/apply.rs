@@ -402,8 +402,9 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             }
             // A host's Starts split-flap demo names, for the addresses it reports now.
             if let Some(h) = f
-                .hosts
+                .starts_hosts
                 .values_mut()
+                .chain(f.hosts.values_mut())
                 .find(|h| crate::state::starts_id(&h.name).as_deref() == Some(slot.as_str()))
             {
                 if names.names(
@@ -560,6 +561,7 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     minecraft,
                     minecraft_server,
                     renders,
+                    starts_only,
                 } => {
                     // The connection names the host; a hello naming another is ignored.
                     if named == host {
@@ -570,9 +572,20 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                             // count the other modes' pages read), no slot, no place in the
                             // potato ring or a wake's record. A name that was a wall host
                             // leaves the wall.
+                            state.fleet.starts_hosts.remove(host);
                             leave_wall(state, host, at);
                             return None;
                         }
+                        if *starts_only {
+                            // Nor is a host that runs only the Starts demo.
+                            leave_wall(state, host, at);
+                            state
+                                .fleet
+                                .starts_hosts
+                                .insert(host.clone(), Host::new(host, arch, Vec::new(), 0, at));
+                            return None;
+                        }
+                        state.fleet.starts_hosts.remove(host);
                         let cfg = state.config.potato.clone();
                         state.fleet.potato.agent_hello(
                             host,
@@ -637,6 +650,11 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                         h.draining = true;
                         return None;
                     }
+                    // A Starts-only host too.
+                    if let Some(h) = state.fleet.starts_hosts.get_mut(host) {
+                        h.draining = true;
+                        return None;
+                    }
                     if let Some(h) = state.fleet.hosts.get_mut(host) {
                         h.draining = true;
                     }
@@ -670,7 +688,7 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     ipv4,
                     v4_port,
                 } => {
-                    if let Some(h) = state.fleet.hosts.get_mut(host) {
+                    if let Some(h) = starts_host(&mut state.fleet, host) {
                         h.starts_url = Some(stream_url.clone());
                         h.starts_ipv6 = ipv6.clone();
                         h.starts_ipv4 = ipv4.clone();
@@ -678,7 +696,7 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     }
                 }
                 AgentMsg::StartsStopped => {
-                    if let Some(h) = state.fleet.hosts.get_mut(host) {
+                    if let Some(h) = starts_host(&mut state.fleet, host) {
                         h.starts_url = None;
                         h.starts_ipv6 = None;
                         h.starts_ipv4 = None;
@@ -730,6 +748,10 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             // it is not a reclaimed one.
             if state.fleet.renders.hosts.contains_key(host) {
                 state.fleet.renders.agent_gone(host);
+                return None;
+            }
+            // Nor was a Starts-only host.
+            if state.fleet.starts_hosts.remove(host).is_some() {
                 return None;
             }
             let cfg = state.config.potato.clone();
@@ -1977,8 +1999,15 @@ fn tick(state: &mut State, at: u64) {
     }
 }
 
-/// A host that said hello as pages mode's host: whatever it held of the wall as a GPU host
-/// under the same name goes (its place among the hosts, slots, phones, sandboxes, servers and
+/// The host a Starts report is about: one that runs only the demo, or one of the wall's.
+fn starts_host<'a>(f: &'a mut Fleet, host: &str) -> Option<&'a mut Host> {
+    f.starts_hosts
+        .get_mut(host)
+        .or_else(|| f.hosts.get_mut(host))
+}
+
+/// A host that said hello as pages mode's host, or as one that runs only the Starts demo:
+/// whatever it held of the wall as a GPU host under the same name goes (its place among the hosts, slots, phones, sandboxes, servers and
 /// potato players), as when its agent is gone, but it is not counted as reclaimed.
 fn leave_wall(state: &mut State, host: &str, at: u64) {
     let cfg = state.config.potato.clone();
@@ -2055,32 +2084,8 @@ fn hello(f: &mut Fleet, host: &str, arch: &str, gpus: &[Gpu], capacity: usize, a
             ),
         );
     }
-    f.hosts.insert(
-        host.to_string(),
-        Host {
-            name: host.to_string(),
-            arch: arch.to_string(),
-            gpus,
-            capacity,
-            draining: false,
-            joined_at: at,
-            region: None,
-            aggregate_url: None,
-            aggregate_ipv6: None,
-            aggregate_ipv4: None,
-            aggregate_v4_port: None,
-            aggregate_published: None,
-            starts_url: None,
-            starts_ipv6: None,
-            starts_ipv4: None,
-            starts_v4_port: None,
-            starts_published: None,
-            phone_actions: Vec::new(),
-            windows_actions: Vec::new(),
-            windows_image: None,
-            minecraft_server: None,
-        },
-    );
+    f.hosts
+        .insert(host.to_string(), Host::new(host, arch, gpus, capacity, at));
     f.reclaimed.remove(host);
     // A claim a restart carried over goes back on its GPU's slot. The host kept the claim's VM
     // running at the claim's generation, so the slot asks for that generation and no

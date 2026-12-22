@@ -956,22 +956,36 @@ pub fn view(state: &State) -> View {
     }
 }
 
+/// The hosts that serve the Starts board, in the order a page tries them: the hosts that run
+/// only the demo, then the wall's GPU hosts. A Starts-only host with one of its two names
+/// missing goes last, so a fault in one family leaves every viewer on a GPU host.
 fn starts_view(state: &State) -> Option<StartsView> {
-    let hosts: Vec<StartsHostView> = state
-        .fleet
-        .hosts
-        .values()
-        .filter(|h| !h.draining)
-        .filter_map(|h| {
-            let (url, v4_url) = host_starts_urls(state, h);
-            (url.is_some() || v4_url.is_some()).then(|| StartsHostView {
-                host: h.name.clone(),
-                kind: StartsHostKind::Gpu,
-                url,
-                v4_url,
-            })
+    let f = &state.fleet;
+    let listed = |h: &Host, kind| {
+        let (url, v4_url) = host_starts_urls(state, h);
+        let serves = !h.draining && (url.is_some() || v4_url.is_some());
+        serves.then(|| StartsHostView {
+            host: h.name.clone(),
+            kind,
+            url,
+            v4_url,
         })
-        .collect();
+    };
+    // Without published names a host has only the URL it reported.
+    let whole = |h: &StartsHostView| {
+        !state.config.names_published || (h.url.is_some() && h.v4_url.is_some())
+    };
+    let (mut hosts, one_family): (Vec<_>, Vec<_>) = f
+        .starts_hosts
+        .values()
+        .filter_map(|h| listed(h, StartsHostKind::Starts))
+        .partition(whole);
+    hosts.extend(
+        f.hosts
+            .values()
+            .filter_map(|h| listed(h, StartsHostKind::Gpu)),
+    );
+    hosts.extend(one_family);
     let first = hosts.first()?;
     Some(StartsView {
         host: Some(first.host.clone()),

@@ -484,12 +484,13 @@ impl Actor {
             *cur = power.clone();
             changed
         });
-        // The wall's hosts and pages mode's host: each launcher keeps the notices of its own
-        // instances.
+        // The wall's hosts, the Starts-only hosts and pages mode's host: each launcher keeps
+        // the notices of its own instances.
         let f = &self.state.fleet;
         self.out.draining.publish(
             f.hosts
                 .iter()
+                .chain(&f.starts_hosts)
                 .filter(|(_, h)| h.draining)
                 .map(|(name, _)| name.clone())
                 .chain(

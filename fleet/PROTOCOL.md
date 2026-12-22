@@ -2013,7 +2013,18 @@ snapshot only names the hosts that serve it. `starts` is absent while none does.
 `hosts` is in the order a page tries them, and `host`, `url` and `v4_url` name the first. `kind`
 is `starts` for a host that runs only this demo and `gpu` for one of the wall's. `url` is the
 IPv6 name and `v4_url` the IPv4 one; an entry has at least one of them. A host that drains or
-whose demo stopped is not listed.
+whose demo stopped is not listed. The `starts` hosts with both names come first, then the `gpu`
+hosts, then a `starts` host with one name, so a fault in one family leaves every viewer on a GPU
+host.
+
+A host runs only this demo when its agent has `--starts-only`, and its hello then says
+`"starts_only": true`. It is no host of the wall: it is not in `fleet.hosts`, a wake's record,
+`fleet.reclaimed` or any other mode's part of the snapshot. The agent refuses to start with
+`--starts-only` and a GPU, a phone, a sandbox, a server, a potato player or `--renders`.
+`--starts-rate`, the verified starts a second the demo aims at, has no default and goes with
+`--starts-image`: each host image writes its own (200 on the GPU host, `fleet/ami/host/build.sh`).
+The viewer smokes probe the first `gpu` entry, whose host is part of the image release they
+decide.
 
 ## Agent
 
@@ -2048,7 +2059,7 @@ or a listing that fails, closes the connection before the hello is applied, and 
 dials again. So does a hello that does not fit the class of the instance: an agent on a
 `fcvm-fleet-renders` instance must carry `renders` and no GPU, phone, Windows sandbox,
 Minecraft server or potato player, and an agent on a `fcvm-fleet-host` instance must not carry
-`renders`; the refusal names the instance's class and what the hello said. Without host
+`renders`. Neither may say `starts_only`. The refusal names the instance's class and what the hello said. Without host
 templates nothing is checked and the hello alone says what a host runs. Both refusals are
 logged at warn with `marker=fleet-agent-refused`. Agents started with `--agent-cmd` are not
 checked.
@@ -2083,7 +2094,8 @@ and keeps a sandbox's name across a hello that keeps its index. `windows_actions
 Windows mode) names the take-over actions the host's sandboxes carry out (every action of
 "Windows mode" but `reset`, the coordinator's own). `gpus` are the NVIDIA display functions bound to `vfio-pci`, in address
 order; `capacity` is how many VMs the host runs at once (default: one per GPU). The
-coordinator makes one slot per GPU and ignores a repeated address. The first hello binds the
+coordinator makes one slot per GPU and ignores a repeated address. `starts_only` (optional) is
+true on a host that runs only the Starts demo ("Starts mode"). The first hello binds the
 connection to `host`, and a later hello on the same connection must name the same host. A
 hello naming a host another connection holds replaces that connection: a dialing agent that
 lost its network reconnects while the coordinator may still hold the old, half-open one. The

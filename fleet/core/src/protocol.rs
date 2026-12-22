@@ -382,6 +382,10 @@ pub enum AgentMsg {
         /// The pages the host renders and its CPUs a side (pages mode); none runs none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         renders: Option<crate::renders::RendersHost>,
+        /// The host runs only the Starts demo (`AgentMsg::Starts` says where): it is no host
+        /// of the wall and offers nothing of the wall's.
+        #[serde(default, skip_serializing_if = "is_false")]
+        starts_only: bool,
     },
     /// Windows mode: the host's Windows image, its age and the gold snapshot's state, sent
     /// after the hello and whenever any of it changes.
