@@ -3028,6 +3028,29 @@ mod admission_key_tests {
         broadcast.seats = admission::Seats::new(Some(500));
         assert_eq!(admission_keys(&broadcast).admit, vec![broadcast.key.hex()]);
     }
+
+    /// `run` starts the actor with the keys of the gate `/live` signs with. The actor's tick and
+    /// the EC2 driver dispatch from its start on, so keys that came later would miss the first
+    /// scenes. No runtime test reaches `run`.
+    #[test]
+    fn run_starts_the_actor_with_its_gates_keys() {
+        let src = include_str!("mod.rs");
+        let run = &src[src.find("\npub async fn run(").expect("run")..];
+        let run = &run[..run.find("\n}\n").expect("the end of run")];
+        let at = |what: &str| {
+            assert_eq!(run.matches(what).count(), 1, "{what}");
+            run.find(what).unwrap()
+        };
+        let gate = at("admission::Gate::open()");
+        let keys = at("let keys = admission_keys(&gate);");
+        let start = at("start_with_groups(");
+        assert!(gate < keys && keys < start, "the keys come first");
+        let call = &run[start..];
+        let args = &call[..call.find(';').unwrap()];
+        assert!(args.contains("keys"), "the actor gets them: {args}");
+        assert!(start < at("gate: Arc::new(gate)"), "the same gate serves");
+        assert!(!run.contains("gate.key ="), "its key is never replaced");
+    }
 }
 
 #[cfg(test)]
