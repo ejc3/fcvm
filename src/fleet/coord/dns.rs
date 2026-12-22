@@ -69,16 +69,20 @@ pub fn facts(state: &State) -> Vec<Fact> {
             published: h.aggregate_published.clone(),
         })
     });
-    let starts = f.hosts.values().filter_map(|h| {
-        Some(Fact {
-            id: fleet_core::state::starts_id(&h.name)?,
-            generation: 0,
-            ipv6: h.starts_ipv6.clone(),
-            ipv4: h.starts_ipv4.clone(),
-            v4_port: h.starts_v4_port,
-            published: h.starts_published.clone(),
-        })
-    });
+    let starts = f
+        .hosts
+        .values()
+        .chain(f.starts_hosts.values())
+        .filter_map(|h| {
+            Some(Fact {
+                id: fleet_core::state::starts_id(&h.name)?,
+                generation: 0,
+                ipv6: h.starts_ipv6.clone(),
+                ipv4: h.starts_ipv4.clone(),
+                v4_port: h.starts_v4_port,
+                published: h.starts_published.clone(),
+            })
+        });
     // Pages mode's host's frame socket, for the addresses its hello gave, while it serves.
     // One that is not serving is no fact: it is named again once it serves.
     let renders = f.renders.hosts.iter().filter_map(|(name, h)| {

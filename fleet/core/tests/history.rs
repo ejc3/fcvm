@@ -112,6 +112,7 @@ fn nothing_is_written_to_an_empty_wall_or_when_the_setting_is_off() {
             at: 1_500,
             viewer: "v1".into(),
             visible: false,
+            starts: false,
         },
     );
     let (hidden, at) = run(hidden, 2_000, 1_000_000, 1_000, |s| {

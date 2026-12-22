@@ -81,11 +81,13 @@ pub enum Event {
         host: String,
         sbdf: String,
     },
-    /// A viewer's page reported whether it is visible.
+    /// A viewer's page reported whether it is visible, and whether it shows Starts mode.
     Visibility {
         at: u64,
         viewer: String,
         visible: bool,
+        #[serde(default)]
+        starts: bool,
     },
     /// An EC2 tile's renderer health, read by the coordinator.
     Ec2Health {

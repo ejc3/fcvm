@@ -1262,6 +1262,7 @@ mod tests {
                 v4_port: Some(port),
                 ..Default::default()
             }),
+            starts_only: false,
         };
         // without an IPv4 address the hello passes as it is and nothing is routed
         assert_eq!(front.publish(hello(None)), hello(None));

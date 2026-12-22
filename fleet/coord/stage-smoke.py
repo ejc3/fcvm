@@ -702,6 +702,12 @@ def tiles_of(state, mode):
         return [(a.get("half"), a) for a in state.get("aggregates") or []]
     if mode == "starts":
         view = state.get("starts")
+        # The GPU host's board, wherever the coordinator lists it: a host of Starts' own
+        # (`kind` "starts") is no host of the image release a smoke decides
+        # (fleet/ami/release_gate.py). A coordinator from before the list, which a prod rollback
+        # can put back, names only GPU hosts.
+        if isinstance(view, dict) and "hosts" in view:
+            view = next((h for h in view["hosts"] or [] if isinstance(h, dict) and h.get("kind") == "gpu"), None)
         if not isinstance(view, dict) or not (view.get("url") or view.get("v4_url")):
             return None
         return [("fcvm", {
@@ -1386,7 +1392,8 @@ def quota_codes():
 
 # The coordinator component that scales the hosts serving a mode, and the hosts' name
 # (src/fleet/coord/hosts.rs HostClass::component and noun): Pages runs on the renders host, every
-# other mode on the GPU hosts (#2819).
+# other mode on the GPU hosts (#2819). Starts too: the smoke probes a GPU host's board, so the
+# Starts host's component (`scale-starts`) is no cause here.
 SCALING = {"pages": ("scale-renders", "renders host")}
 GPU_SCALING = ("scale", "GPU host")
 

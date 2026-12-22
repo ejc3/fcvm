@@ -262,6 +262,7 @@ fn a_claim_at_the_trip_point_is_refused_not_committed_and_undone() {
                 minecraft: 0,
                 minecraft_server: None,
                 renders: None,
+                starts_only: false,
             },
         },
     );
