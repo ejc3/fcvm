@@ -1554,6 +1554,11 @@ pub fn power_managed(args: &FleetCoordArgs) -> bool {
         || args.sleep_when_idle
 }
 
+/// Whether this coordinator has a Starts host class: it was given a `--starts-template`.
+pub fn starts_class(args: &FleetCoordArgs) -> bool {
+    !args.starts_templates.is_empty()
+}
+
 /// The most on-demand hosts pages mode's group runs: its one host, when spot is refused.
 pub const RENDERS_ON_DEMAND_MAX: u32 = 1;
 
@@ -1773,6 +1778,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
         camera_seed: args.camera_seed,
         max_borrowed: args.max_borrowed,
         power_managed: power_managed(&args),
+        starts_class: starts_class(&args),
         idle_scale_down_secs: args.idle_scale_down,
         sleep_without_new_viewer_secs: args.sleep_without_new_viewer,
         min_wake_remaining_secs: args.min_wake_remaining,
@@ -2574,6 +2580,20 @@ mod power_tests {
     /// host, never on demand, asked for again a minute after a refusal, and given up on when
     /// silent as a GPU host is. Without them there is no such group, and its types have no
     /// rate, so nothing a fleet without it is charged changes.
+    /// The coordinator's own flags decide whether it has a Starts class (`fleet.starts_class`).
+    #[test]
+    fn the_starts_class_is_the_starts_template_flag() {
+        assert!(!super::starts_class(&coord(&[])));
+        assert!(!super::starts_class(&coord(&[
+            "--host-template",
+            "us-east-1:fcvm-fleet-host-x86_64",
+        ])));
+        assert!(super::starts_class(&coord(&[
+            "--starts-template",
+            "us-east-1:fcvm-fleet-starts-arm64",
+        ])));
+    }
+
     #[test]
     fn the_starts_templates_make_a_spot_only_host_group() {
         use super::hosts::HostClass;

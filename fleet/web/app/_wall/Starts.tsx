@@ -20,6 +20,7 @@ import {
   startsWaitText,
   verifyView,
   type ClientState,
+  type InspectedVmReceipt,
   type StartsHudSnapshot,
   type StartsSubMode,
 } from "../../core/index.ts";
@@ -97,6 +98,13 @@ function PauseIcon({ paused }: { paused: boolean }) {
       <rect x="14" y="4" width="4" height="16" rx="1" />
     </svg>
   );
+}
+
+/** The receipt as the page copies it: the host's record, without the page's note of where it came from. */
+function copyable(receipt: InspectedVmReceipt | null): Omit<InspectedVmReceipt, "auditOrigin"> | null {
+  if (receipt === null) return null;
+  const { auditOrigin: _origin, ...rest } = receipt;
+  return rest;
 }
 
 const noopSubscribe = () => () => {};
@@ -489,7 +497,7 @@ export function Starts({
     if (!hud.selectedReceipt) return;
     const payload = JSON.stringify(
       {
-        receipt: hud.selectedReceipt,
+        receipt: copyable(hud.selectedReceipt),
         lineage: hud.selectedLineage,
       },
       null,
@@ -513,6 +521,10 @@ export function Starts({
   const auditSec = hud.selectedReceipt
     ? Math.floor(hud.selectedReceipt.tPongUs / 1_000_000)
     : hud.lastSummarySec;
+  // The record is on the host that produced it. Once that host is gone from the list there is no
+  // endpoint to link to, so the link is left out.
+  const auditOrigin = hud.selectedReceipt ? hud.selectedReceipt.auditOrigin : hud.lastSummaryOrigin;
+  const auditLinkable = auditSec !== null && client.hasAuditOrigin(auditOrigin);
 
   // Unified waterfall scale across visible rows so bar widths compare honestly.
   const waterfallRows = hud.waterfall.slice(-10).reverse();
@@ -1001,10 +1013,10 @@ export function Starts({
                   <button type="button" className="starts-btn" onClick={() => void onCopyReceipt()}>
                     {copyState === "copied" ? "Copied JSON" : copyState === "failed" ? "Copy failed" : "Copy JSON"}
                   </button>
-                  {auditSec !== null ? (
+                  {auditLinkable ? (
                     <a
                       className="starts-btn"
-                      href={startsAuditUrl(client.auditBaseCoordUrl, auditSec)}
+                      href={startsAuditUrl(auditOrigin, auditSec)}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -1058,10 +1070,10 @@ export function Starts({
                         ? `gaps: ${hud.gapCount}, mismatch: ${hud.digestsMismatched}`
                         : "Awaiting 1 Hz audit digest"}
                   </span>
-                  {auditSec !== null && client.auditBaseCoordUrl !== "" ? (
+                  {auditLinkable ? (
                     <a
                       className="starts-link"
-                      href={startsAuditUrl(client.auditBaseCoordUrl, auditSec)}
+                      href={startsAuditUrl(auditOrigin, auditSec)}
                       target="_blank"
                       rel="noreferrer"
                     >

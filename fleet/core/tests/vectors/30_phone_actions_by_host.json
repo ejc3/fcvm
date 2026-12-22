@@ -422,6 +422,7 @@
       },
       "standby": [],
       "standby_ready": 0,
+      "starts_class": false,
       "warming": [
         "slot-2"
       ]

@@ -573,6 +573,7 @@ export class MockCoordinator {
         standby: [],
         // The mock does not run the hour without a new viewer by itself (tests put it to sleep).
         power: { ...this.power, last_arrival_at: this.lastArrivalAt, sleep_without_arrival_at: this.noArrivalDeadline() },
+        starts_class: false,
       },
       borrow: {
         cap: this.opts.borrowCap,

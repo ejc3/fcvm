@@ -260,3 +260,21 @@ fn a_restart_keeps_the_demand_for_the_pages_that_reconnect() {
         }
     )));
 }
+
+/// `fleet.starts_class` says whether this coordinator is configured with a Starts host class
+/// (`--starts-template`). It is always present, so a smoke can tell false from a coordinator
+/// that predates the field.
+#[test]
+fn the_view_says_whether_the_coordinator_has_a_starts_class() {
+    for configured in [false, true] {
+        let s = State::new(
+            Config {
+                starts_class: configured,
+                ..config()
+            },
+            T,
+        );
+        let v = serde_json::to_value(view(&s)).unwrap();
+        assert_eq!(v["fleet"]["starts_class"], json!(configured));
+    }
+}

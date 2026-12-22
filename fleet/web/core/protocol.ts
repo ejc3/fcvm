@@ -873,7 +873,7 @@ export interface FleetState {
   tiles: Tile[];
   /** Width over height of the whole image. */
   image_aspect: number;
-  fleet: { hosts: Host[]; gpus: number; n: number; max_tiles: number | null; power: Power };
+  fleet: { hosts: Host[]; gpus: number; n: number; max_tiles: number | null; power: Power; starts_class: boolean };
   borrow: Borrow | null;
   counters: Counters | null;
   failures: FleetFailure[];
@@ -1885,6 +1885,8 @@ function parseState(o: Obj): FleetState {
       n: num(fleet, "n", "fleet"),
       max_tiles: numOrNull(fleet, "max_tiles", "fleet"),
       power: parsePower(fleet["power"]),
+      // Whether the coordinator has a Starts host class; a coordinator that predates the field has none to report.
+      starts_class: fleet["starts_class"] === true,
     },
     borrow: isObj(o["borrow"])
       ? {

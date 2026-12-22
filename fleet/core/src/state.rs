@@ -81,6 +81,10 @@ pub struct Config {
     /// fleet sleeps after `idle_scale_down_secs` with no active viewer and wakes on one.
     #[serde(default)]
     pub power_managed: bool,
+    /// The coordinator was started with a Starts host class (`--starts-template`). Set from the
+    /// running flags at every start and resume, never from stored state (`State::resumed`).
+    #[serde(default)]
+    pub starts_class: bool,
     #[serde(default = "ten_minutes")]
     pub idle_scale_down_secs: u64,
     /// With power management, the fleet also sleeps when no viewer has arrived for this
@@ -281,6 +285,7 @@ impl Default for Config {
             claim_cooldown_secs: 120,
             max_borrowed: None,
             power_managed: false,
+            starts_class: false,
             idle_scale_down_secs: 600,
             sleep_without_new_viewer_secs: 3600,
             min_wake_remaining_secs: 600,

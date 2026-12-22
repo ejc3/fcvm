@@ -894,3 +894,29 @@ fn two_claims_with_one_token_resume_one_per_address() {
         Some("one GPU per client at a time")
     );
 }
+
+/// The Starts host class is a fact about the running coordinator's flags: a state stored by a
+/// coordinator with one answer, resumed by a coordinator started with the other, reports the
+/// running one.
+#[test]
+fn the_starts_class_follows_the_flags_across_a_restart() {
+    for (stored_with, running_with) in [(true, false), (false, true)] {
+        let s = State::new(
+            Config {
+                starts_class: stored_with,
+                ..config()
+            },
+            1000,
+        );
+        let stored: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let resumed = stored.resumed(
+            Config {
+                starts_class: running_with,
+                ..config()
+            },
+            2000,
+        );
+        let v = serde_json::to_value(fleet_core::view(&resumed)).unwrap();
+        assert_eq!(v["fleet"]["starts_class"], json!(running_with));
+    }
+}

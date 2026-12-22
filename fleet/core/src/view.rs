@@ -142,6 +142,9 @@ pub struct FleetView {
     pub spend: Option<SpendView>,
     /// Every host whose agent registered since `since` (crate::state::Registrations).
     pub agents: AgentsView,
+    /// Whether this coordinator has a Starts host class (`--starts-template`): `false` means no
+    /// Starts host can launch. Always present.
+    pub starts_class: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -880,6 +883,7 @@ pub fn view(state: &State) -> View {
                 .map(|n| crate::state::slot_name(*n))
                 .collect(),
             power: power_view(&f.power, &state.config),
+            starts_class: state.config.starts_class,
             spend: spend_view(&f.spend, &state.config),
             agents: AgentsView {
                 since: f.registrations.since,

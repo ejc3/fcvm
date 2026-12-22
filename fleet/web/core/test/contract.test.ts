@@ -112,6 +112,13 @@ describe(`the coordinator's snapshot states (#1146 at ${fixture.source.commit})`
     expect([arrivals.last_arrival_at, arrivals.sleep_without_arrival_at]).toEqual([2_200_000, 3_200_000]);
   });
 
+  it("keeps whether the coordinator has a Starts host class, as a boolean on every view", () => {
+    for (const [name, view] of views) {
+      expect(typeof (view["fleet"] as Record<string, unknown>)["starts_class"], name).toBe("boolean");
+    }
+    expect(parse(fixture.views["20_power"]!).fleet.starts_class).toBe(false);
+  });
+
   it("reads the coordinator's budget sleep, and shows its card", () => {
     const st = parse(fixture.views["39_spend_ceiling"]!);
     expect(st.fleet.power.state).toBe("asleep");

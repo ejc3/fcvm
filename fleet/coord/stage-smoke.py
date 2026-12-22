@@ -1129,6 +1129,99 @@ def prove_starts(connection, deadline, probe, least=1):
     raise TimeoutError("the starts stream sent no verified VM receipt in time")
 
 
+# The rate the Starts host exists for (fleet/starts: 1,000 verified starts a second), measured over
+# the stream's own seconds: the first STARTS_WARM_SECONDS summaries are warm-up, the next
+# STARTS_WINDOW_SECONDS are counted.
+STARTS_WARM_SECONDS = 30
+STARTS_WINDOW_SECONDS = 30
+STARTS_LEAST_PER_SECOND = 1000
+# The most a rate probe waits for its stream beyond the seconds it measures: a hang guard.
+STARTS_RATE_HANG_SECONDS = STARTS_WARM_SECONDS + STARTS_WINDOW_SECONDS + 120
+
+
+def prove_starts_rate(connection, deadline, probe, warm=STARTS_WARM_SECONDS, seconds=STARTS_WINDOW_SECONDS,
+                      least=STARTS_LEAST_PER_SECOND):
+    """A Starts socket's rate: its keyframe and a sync round trip, then `seconds` consecutive second
+    summaries after `warm` of them. The receipts are counted from the tick records themselves, each in
+    the second its pong came back (as the server buckets them), and the summaries must say what was
+    counted. The mean must reach `least` a second and every start in the window must be verified.
+    Time is the stream's seconds, so a slow runner reads the same stream the same way."""
+    probe.step = "starts keyframe"
+    saw_keyframe = saw_sync = False
+    counted, unverified, ready = {}, {}, {}
+    summaries = []
+    while time.monotonic() < deadline:
+        opcode, payload = connection.message(deadline)
+        if opcode == 1:
+            try:
+                message = json.loads(payload)
+            except ValueError:
+                raise InvalidViewerPayload("a starts text message is not JSON")
+            if isinstance(message, dict) and message.get("type") == "sync_reply" and message.get("id") == 1:
+                saw_sync = True
+            continue
+        if opcode != 2:
+            continue
+        if len(payload) < 24 or payload[:4] != b"FSTR" or payload[4] != 1:
+            raise InvalidViewerPayload("the starts stream sent an invalid FSTR frame")
+        frame_type = payload[5]
+        if frame_type == 1:  # FRAME_KEYFRAME
+            if len(payload) < 32:
+                raise InvalidViewerPayload("the starts stream sent a truncated keyframe")
+            cols, rows, lcount, _scene = struct.unpack_from("<HHHH", payload, 24)
+            if cols == 0 or rows == 0 or len(payload) != 32 + cols * rows * 4 + lcount * 32:
+                raise InvalidViewerPayload("the starts stream keyframe does not match its board size")
+            if not saw_keyframe:
+                saw_keyframe = True
+                connection.send({"type": "sync", "id": 1, "t_client_ms": 0})
+                probe.step = "starts rate"
+        elif frame_type == 0:  # FRAME_TICK
+            if len(payload) < 26:
+                raise InvalidViewerPayload("the starts stream sent a truncated tick")
+            count = struct.unpack_from("<H", payload, 24)[0]
+            if len(payload) != 26 + count * 44:
+                raise InvalidViewerPayload("the starts stream tick record length is invalid")
+            base_us = struct.unpack_from("<Q", payload, 16)[0]
+            for i in range(count):
+                at = 26 + i * 44
+                flags = payload[at + 7]
+                start_du, ready_us, ping_us, pong_us = struct.unpack_from("<iIII", payload, at + 16)
+                second = max(0, base_us + start_du + ready_us + ping_us + pong_us) // 1_000_000
+                if (flags & 1) and not (flags & 16):
+                    counted[second] = counted.get(second, 0) + 1
+                    ready.setdefault(second, []).append(ready_us)
+                else:
+                    unverified[second] = unverified.get(second, 0) + 1
+        elif frame_type == 2:  # FRAME_SECOND_SUMMARY
+            if len(payload) != 72:
+                raise InvalidViewerPayload("the starts stream sent an invalid second summary")
+            second, verified, failed = struct.unpack_from("<QII", payload, 24)
+            summaries.append((second, verified, failed))
+            if len(summaries) < warm + seconds:
+                continue
+            if not (saw_keyframe and saw_sync):
+                raise TimeoutError("the starts stream did not answer sync in time")
+            window = summaries[warm:]
+            per_second = [counted.get(sec, 0) for sec, _, _ in window]
+            mean = sum(per_second) / seconds
+            probe.seen = {"meanPerS": round(mean, 1), "lowestPerS": min(per_second), "secondsMeasured": seconds}
+            if any(sec != window[0][0] + i for i, (sec, _, _) in enumerate(window)):
+                raise AssertionError("the starts stream skipped a second in the measured window")
+            if any(failed or unverified.get(sec) for sec, _, failed in window):
+                raise AssertionError("a start in the measured window was not verified")
+            if any(verified != counted.get(sec, 0) for sec, verified, _ in window):
+                raise AssertionError("the starts stream's second summaries disagree with its receipts")
+            if mean < least:
+                raise AssertionError("the starts host's verified receipts averaged under the required rate")
+            values = sorted(v for sec, _, _ in window for v in ready.get(sec, []))
+            return {"meanPerS": round(mean, 1), "lowestPerS": min(per_second), "secondsMeasured": seconds,
+                    "readyP50Ms": round(percentile(values, 0.5) / 1000, 1),
+                    "readyP90Ms": round(percentile(values, 0.9) / 1000, 1), "summariesAgree": True}
+    if not saw_keyframe:
+        raise TimeoutError("the starts stream sent no keyframe in time")
+    raise TimeoutError("the starts stream ended before its measured window did")
+
+
 # The two halves Pages mode draws, each a tile per page (SIDES in fleet/web/core/pages-frames.ts).
 PAGES_SIDES = ("fcvm", "kitesurf")
 # A render made more than this before the frame socket's hello is one the host kept, not news
@@ -1317,9 +1410,9 @@ def prove_pages(connection, deadline, probe, fetch, listed):
     raise TimeoutError("a page's tile sent no picture in time")
 
 
-def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None):
+def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None, rate=False):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
-    viewer has borrowed."""
+    viewer has borrowed; `rate` makes a Starts probe measure the host's rate."""
     probe = Probe(mode, tile.get("id"), family, tile_attribution(tile))
     try:
         probe.step = "published URL"
@@ -1341,6 +1434,8 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
             if mode == "pages":
                 probe.detail = prove_pages(connection, time.monotonic() + PAGES_PROBE_SECONDS, probe,
                                            shot_fetcher(open_tls, host, port), tile.get("pages"))
+            elif mode == "starts" and rate:
+                probe.detail = prove_starts_rate(connection, time.monotonic() + STARTS_RATE_HANG_SECONDS, probe)
             elif mode == "starts":
                 probe.detail = prove_starts(connection, deadline, probe)
             elif mode == "minecraft":
@@ -1394,7 +1489,7 @@ def quota_codes():
 # (src/fleet/coord/hosts.rs HostClass::component and noun): Pages runs on the renders host, every
 # other mode on the GPU hosts (#2819). Starts too: the smoke probes a GPU host's board, so the
 # Starts host's component (`scale-starts`) is no cause here.
-SCALING = {"pages": ("scale-renders", "renders host")}
+SCALING = {"pages": ("scale-renders", "renders host"), "starts-host": ("scale-starts", "Starts host")}
 GPU_SCALING = ("scale", "GPU host")
 
 
@@ -1984,19 +2079,22 @@ def plain(host, port):
 
 def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, agents=False,
          settle_seconds=SETTLE_SECONDS, target="stage", unverified=False, broadcast=False, hold_seconds=0,
-         soak=None):
+         soak=None, starts_host=False):
     """The smoke. With no `modes` it is the deploy probe alone (Access, the relaunch and fresh
     names); `modes` adds the viewer path over `family` for every tile of each mode. `soak` (a
-    Soak) measures every Minecraft server while the seat is held."""
+    Soak) measures every Minecraft server while the seat is held. `starts_host` is the viewer of
+    Starts mode alone: it says so (`starts: true`), which makes the coordinator launch the Starts
+    host, and checks that host's stream and rate over `family`; it withdraws on every exit."""
     if unverified:
         step(f"viewer: this runner as a {family} viewer")
         prove_viewer(family, single)
         unverified_probe(family)
         return 0
-    if modes and host_local() is None:
+    viewing = bool(modes) or starts_host
+    if viewing and host_local() is None:
         step(f"viewer: this runner as a {family} viewer")
         prove_viewer(family, single)
-    elif modes:
+    elif viewing:
         # The viewer is the host itself: whether it has a route out in either family says
         # nothing about the tiles it serves.
         print(json.dumps({"viewer": "host-local", "family": family}), flush=True)
@@ -2038,24 +2136,30 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         if stage is None:
             parsed = urllib.parse.urlsplit(live_url)
             return Socket("wss" + live_url[2:], headers, opener=lambda h, p: plain(parsed.hostname, parsed.port or 80))
-        if modes:
+        if viewing:
             return Socket(live_url, headers, opener=lambda h, p: public(h, p, family))
         return Socket(live_url, headers)
     step("/live connect")
     connection = live()
     failures = 0
+    showing_starts = False
     def join(ticket):
         """A connection's first message, a page's seat ticket; a soak then asks for the
-        Minecraft status rows, as the page does in that mode."""
+        Minecraft status rows, as the page does in that mode; Starts' viewer says it shows Starts."""
+        nonlocal showing_starts
         connection.send({"type": "seat", "ticket": ticket})
         if soak is not None:
             connection.send({"type": "visibility", "visible": True, "minecraft": True})
+        if starts_host:
+            showing_starts = True
+            connection.send({"type": "visibility", "visible": True, "starts": True})
     try:
         join(None)
         # Each viewer path may wait out a quota hold (QUOTA_HOLD_SECONDS) besides its settle wait.
         path = 900 + QUOTA_HOLD_SECONDS
         deadline = time.monotonic() + 720 + (path if modes else 0) + (hold_seconds + path if hold_seconds else 0) \
-            + (settle_seconds + 900 if soak is not None else 0)
+            + (settle_seconds + 900 if soak is not None else 0) \
+            + (settle_seconds + STARTS_RATE_HANG_SECONDS + 300 if starts_host else 0)
         interval, next_relaunch = relaunch_interval_seconds(), 0.0
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
@@ -2200,6 +2304,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 print(json.dumps({"held": hold_seconds, "reconnects": reconnects}), flush=True)
                 failures += viewer_path(family, modes, takeover, resolvers, until, commit,
                                         lambda: (state, admission, viewer), settle_seconds, watchers)
+        if starts_host:
+            failures += starts_host_path(family, resolvers, until, lambda: (state, admission, viewer), settle_seconds)
         if broadcast:
             step("broadcast: a fresh playback token")
             before, errors_before = admission, len(errors)
@@ -2257,6 +2363,13 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                               "resolveMsMax": round(slowest * 1000), "resolveSendsMax": sends, "ipv4RendererFrames": True,
                               "directAdmission": direct() is not None}), flush=True)
     finally:
+        # The seat is given back whatever happened: a viewer left showing Starts keeps the Starts
+        # host up for its linger, and a failed run's viewer is the one that must not.
+        if showing_starts:
+            try:
+                connection.send({"type": "visibility", "visible": True, "starts": False})
+            except Exception:
+                pass
         connection.close()
     return failures
 
@@ -2453,6 +2566,67 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     return failed
 
 
+def starts_host_entry(state):
+    """The Starts host of its own (`kind` "starts") in the coordinator's ordered list that
+    publishes both names, as the page prefers it; None when there is none."""
+    view = state.get("starts")
+    for h in (view.get("hosts") if isinstance(view, dict) else None) or []:
+        if isinstance(h, dict) and h.get("kind") == "starts" and h.get("host") and h.get("url") and h.get("v4_url"):
+            return h
+    return None
+
+
+# How long the first snapshot, with the fleet's part, is waited for.
+STARTS_CLASS_SECONDS = 30
+
+
+# How long /live is read between looks at a running probe, so the viewer's connection is served.
+STARTS_KEEP_SECONDS = 5
+
+
+def starts_host_path(family, resolvers, until, now, settle_seconds=SETTLE_SECONDS):
+    """The Starts host as a viewer that shows Starts mode gets it: wait up to `settle_seconds` for a
+    host of its own that publishes both names, then prove its stream and rate over `family` while
+    /live is still read. Prints the probe and a summary line; returns how many failed (0 or 1)."""
+    step("/live: the coordinator's Starts class")
+    # Staging may have no Starts class yet (fleet.starts_class, from --starts-template). Only a
+    # definite false skips: a missing, null or other value, or an unreadable state, goes on to fail.
+    state = until(lambda s: isinstance(s, dict) and s.get("fleet") is not None, by=time.monotonic() + STARTS_CLASS_SECONDS)
+    fleet = state.get("fleet") if isinstance(state, dict) else None
+    if isinstance(fleet, dict) and fleet.get("starts_class") is False:
+        print(json.dumps({"family": family, "skipped": True,
+                          "reason": "the coordinator has no Starts host class (fleet.starts_class is false)"}), flush=True)
+        return 0
+    step("/live: wait for the Starts host to publish both names")
+    until(lambda s: starts_host_entry(s) is not None, by=time.monotonic() + settle_seconds)
+    state, admission, viewer = now()
+    entry = starts_host_entry(state)
+    if entry is None:
+        probe = Probe("starts", "starts-host", family)
+        probe.step, probe.error = "coordinator state", ("AssertionError", "the coordinator lists no Starts host with both names")
+        probe.cause = fleet_cause(state, mode="starts-host")
+    else:
+        tile = {"id": "starts-host", "half": "fcvm", "phase": "running", "host": entry["host"],
+                "frame_url": entry["url"], "frame_url_v4": entry["v4_url"]}
+        step("viewer path")
+        token = (admission.get("direct") or {}).get("value")
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(probe_tile("starts", "fcvm", tile, family, token, viewer, resolvers, rate=True)),
+            name="starts-rate")
+        worker.start()
+        while worker.is_alive():
+            # The seat stays held: /live is read, and its replies handled, while the stream is measured.
+            until(lambda s: not worker.is_alive(), by=time.monotonic() + STARTS_KEEP_SECONDS)
+        worker.join()
+        probe = result[0]
+    print(json.dumps(probe.line()), flush=True)
+    failed = int(not probe.ok)
+    print(json.dumps({"family": family, "modes": ["starts-host"], "probes": 1, "failed": failed,
+                      "attribution": [probe.attributed()]}), flush=True)
+    return failed
+
+
 # How long the smoke reads /live after a failed probe for what the coordinator did with the
 # tile: the coordinator checks a running EC2 tile every 15 s and replaces one whose renderer left
 # 3 checks in a row unanswered (LIVENESS_EVERY, RENDERER_SILENT_LIMIT in src/fleet/coord/ec2.rs),
@@ -2580,6 +2754,8 @@ def arguments(argv):
     parser.add_argument("--unverified", action="store_true",
                         help="prod only: a visitor without Turnstile on the public /live, and nothing else")
     parser.add_argument("--broadcast", action="store_true", help="play the broadcast over the family")
+    parser.add_argument("--starts-host", action="store_true",
+                        help="staging's own Starts host: a viewer that shows Starts mode, the host's names and its rate")
     parser.add_argument("--settle-seconds", type=int, default=SETTLE_SECONDS,
                         help=f"how long to wait for every mode's tiles to run (1 to {SETTLE_SECONDS})")
     parser.add_argument("--hold-seconds", type=int, default=0,
@@ -2602,17 +2778,21 @@ def arguments(argv):
         parser.error("--hold-seconds needs --modes: it holds a viewer and checks it again")
     if args.soak_servers < 0 or args.soak_servers and (not args.hold_seconds or "minecraft" not in modes or "wall" not in modes):
         parser.error("--soak-servers needs --hold-seconds and --modes with wall and minecraft")
+    if args.starts_host and (modes or args.relaunch or args.takeover or args.agents or args.unverified
+                             or args.broadcast or args.hold_seconds or args.target != "stage"):
+        parser.error("--starts-host is staging's Starts host check, alone")
     if args.agents and (modes or args.relaunch or args.takeover):
         parser.error("--agents reads the coordinator's agents and nothing else")
     if args.unverified and (args.target != "prod" or modes or args.relaunch or args.takeover
                             or args.agents or args.broadcast):
         parser.error("--unverified is prod's unverified-visitor probe, alone")
-    if not modes and not args.relaunch and not args.agents and not args.unverified and not args.broadcast:
-        parser.error("nothing to check: give --modes, --relaunch, --agents, --broadcast or --unverified")
+    if not modes and not args.relaunch and not args.agents and not args.unverified and not args.broadcast \
+            and not args.starts_host:
+        parser.error("nothing to check: give --modes, --relaunch, --agents, --broadcast, --starts-host or --unverified")
     return dict(family=args.family, single=args.single_family, modes=modes,
                 relaunch=args.relaunch, takeover=args.takeover, agents=args.agents,
                 settle_seconds=args.settle_seconds, target=args.target, unverified=args.unverified,
-                broadcast=args.broadcast, hold_seconds=args.hold_seconds,
+                broadcast=args.broadcast, hold_seconds=args.hold_seconds, starts_host=args.starts_host,
                 soak=Soak(args.soak_servers, args.soak_min_tps, args.soak_max_busy, args.soak_max_memory_percent,
                           args.soak_min_fps) if args.soak_servers else None)
 
