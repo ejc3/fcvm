@@ -3622,6 +3622,39 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertLess(bake.index('python3 "$HERE/host-check.py" host'), bake.index("\n  root_has_room"))
         self.assertIn('STORE_S3_PREFIX=%s', bake)
 
+    def test_the_packed_store_holds_every_file_of_kitesurfs_sealed_tree(self):
+        # The validator checks the restored tree against the seal the build wrote. An exclude's "*"
+        # crosses "/", so "./*.lock" dropped Kitesurf's five tracked lock files and every renders
+        # image from 2026-12-19 on failed that check.
+        spec = importlib.util.spec_from_file_location("store_pack", HERE / "host/store-pack.py")
+        packer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packer)
+        source = (HERE / "renders/build.sh").read_text().replace("\\\n", " ")
+        call = re.search(r'^  python3 "\$HERE/\S*store-pack\.py" .*$', source, re.M)[0]
+        excludes = [word.partition("=")[2] for word in shlex.split(call) if word.startswith("--exclude=")]
+        tree = {"./kitesurf/src/" + name for name in (
+            "Cargo.lock", "MODULE.bazel.lock", "scripts/lint/rust-check/Cargo.lock", "package.json",
+            "cache/x", "state/x", "renders/x", "node_modules/p/yarn.lock", "vm-disks/x")}
+        with tempfile.TemporaryDirectory() as root:
+            for name in tree | {"./kitesurf/cache/x"}:
+                path = Path(root, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x")
+            _, groups = packer.walk(root, excludes)
+        self.assertEqual({name for _, names in groups for name in names}, tree)
+
+    def test_a_refused_seal_says_why(self):
+        module, _ = pipeline.renders_conf(HERE.parents[1])
+        said = "BLOCKED: tracked files in /mnt/fcvm-btrfs/kitesurf/src differ from " + "f" * 40 + "\n"
+        problem = module.seal_problem(subprocess.CompletedProcess([], 1, "", said))
+        self.assertIn("tracked files in /mnt/fcvm-btrfs/kitesurf/src differ", problem)
+        # The record keeps it (pipeline_guest.plain): a problem with other text is dropped whole.
+        self.assertEqual(guest.plain([problem]), [problem])
+        odd = module.seal_problem(subprocess.CompletedProcess([], 1, "", "Traceback <x>\n" + "é//" * 200))
+        self.assertEqual(guest.plain([odd]), [odd])
+        self.assertIsNone(module.seal_problem(subprocess.CompletedProcess([], 0, "{}", "")))
+        self.assertIn("no node", module.seal_problem(None))
+
     def test_the_recipe_reuses_the_gpu_hosts_store_unit_and_scripts(self):
         _, phases = renders_phases()
         for name in ("store.sh", "s3-cat.py", "store-pack.py", "fcvm-fleet-store.service"):
