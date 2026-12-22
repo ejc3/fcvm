@@ -1054,17 +1054,26 @@ class FakeRendersHost:
     to the JPEG, or the ordered list of JPEGs, the tile's renders name; a tile without one sends no
     render. An image whose sha256 is in `not_found` answers 404. After a render whose image is in
     `hold`, nothing more is sent until that image has been requested. `hello_at=False` leaves `at`
-    out of the hello."""
+    out of the hello. A socket needs ADMISSION as its first message, and an image the unused grant of
+    an open socket; `holes` names the checks this host does not make. Once a socket was refused the
+    open ones are sent renders all the time, for the grants the probe then asks with."""
 
-    def __init__(self, test, family, pages, images, render_at=None, not_found=(), hold=(), hello_at=True):
+    ADMISSION = "v1.9.v-1.mac"
+
+    def __init__(self, test, family, pages, images, render_at=None, not_found=(), hold=(), hello_at=True, holes=(),
+                 grants=True):
         import ssl as _ssl
-        self.pages, self.first, self.gets = pages, [], []
+        # The images asked for, and those asked for once the probe checks refusals.
+        self.pages, self.first, self.gets, self.later = pages, [], [], []
         self.images = {k: v if isinstance(v, list) else [v] for k, v in images.items()}
         self.render_at, self.hello_at = render_at, hello_at
         sha = lambda body: hashlib.sha256(body).hexdigest()
         self.not_found, self.hold = {sha(b) for b in not_found}, {sha(b) for b in hold}
         self.by_sha = {sha(body): body for bodies in self.images.values() for body in bodies}
         self.requested, self.changed = set(), threading.Condition()
+        # Of each grant given and unused: its socket, side, page and sha256, and when it ends.
+        self.holes, self.grants, self.given, self.open = holes, grants, {}, None
+        self.checking = threading.Event()
         af, host = (socket.AF_INET, "127.0.0.1") if family == "v4" else (socket.AF_INET6, "::1")
         self.listener = socket.socket(af, socket.SOCK_STREAM)
         self.listener.bind((host, 0))
@@ -1096,27 +1105,59 @@ class FakeRendersHost:
             head += s.recv(1)
         if b"upgrade: websocket" not in head.lower():
             path = head.split(b" ")[1].decode()
-            self.gets.append(path)
-            m = re.fullmatch(r"/shot/([a-z]+)/([^/]+)/([0-9a-f]{64})\.jpg", path)
-            body = self.by_sha.get(m[3]) if m and m[3] not in self.not_found else None
-            status = b"200 OK" if body is not None else b"404 Not Found"
-            body = body if body is not None else b""
+            auth = re.search(rb"\r\nauthorization: Bearer ([^\r]+)\r\n", head, re.I)
+            grant = auth[1].decode() if auth else None
+            given = self.given.get(grant) if path == "/shot" else None
+            if given and "used" not in self.holes:
+                del self.given[grant]
+            if given and not (given[0] is self.open or "ended" in self.holes) or given and (
+                    time.time() > given[4] and "expired" not in self.holes):
+                given = None
+            sha = given[3] if given else None
+            if given:
+                (self.later if self.checking.is_set() else self.gets).append(f"/shot/{given[1]}/{given[2]}/{sha}.jpg")
+            elif grant is None and "none" in self.holes or grant == self.ADMISSION and "admission" in self.holes:
+                sha = next(iter(self.by_sha))
+            body = self.by_sha[sha] if sha and sha not in self.not_found else b""
+            status = b"200 OK" if body else b"404 Not Found" if sha else b"401 Unauthorized"
             s.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
                       + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
-            if m:
+            if sha:
                 with self.changed:
-                    self.requested.add(m[3])
+                    self.requested.add(sha)
                     self.changed.notify_all()
             return
         key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
         accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
         s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
-        self.first.append(read_client_message(s))
+        s.settimeout(0.3)
+        try:
+            first = read_client_message(s)
+        except (TimeoutError, IndexError):
+            first = None
+        s.settimeout(None)
+        if first != {"admit": self.ADMISSION} and "socket" not in self.holes:
+            self.checking.set()
+            s.sendall(b"\x88\x02" + struct.pack(">H", 1008))
+            return
+        self.first.append(first)
+        # One socket a viewer: this one ends the other.
+        me, older, self.open = s, self.open, s
+        if older is not None:
+            with contextlib.suppress(OSError):
+                older.sendall(b"\x88\x02" + struct.pack(">H", 1008))
+                older.shutdown(socket.SHUT_RDWR)
+        def granted(side, page, sha):
+            if not self.grants:
+                return {}
+            grant = "v1.%d.image.%d.%s" % (time.time() + smoke.GRANT_SECONDS, len(self.given), os.urandom(32).hex())
+            self.given[grant] = (me, side, page, sha, time.time() + smoke.GRANT_SECONDS)
+            return {"grant": grant}
         now = int(time.time() * 1000)
         hello = {"type": "hello", "v": 1, "at": now, "sides": ["fcvm", "kitesurf"],
                  "pages": [{"id": p, "url": f"https://{p}/"} for p in self.pages],
-                 "shot": "/shot/{side}/{page}/{sha256}.jpg"}
+                 "shot": "/shot"}
         if not self.hello_at:
             del hello["at"]
         send_server(s, hello)
@@ -1129,14 +1170,21 @@ class FakeRendersHost:
                 sha = hashlib.sha256(body).hexdigest()
                 send_server(batch, {"type": "render", "side": side, "page": page, "seq": seq * 100 + n,
                                     "at": self.render_at if self.render_at is not None else int(time.time() * 1000),
-                                    "ms": 288.8, "ok": True, "sha256": sha, "bytes": len(body), "level": 1, "skipped": 0})
+                                    "ms": 288.8, "ok": True, "sha256": sha, "bytes": len(body), "level": 1, "skipped": 0,
+                                    **granted(side, page, sha)})
                 if sha in self.hold:
                     s.sendall(b"".join(batch.data))
                     batch.data.clear()
                     with self.changed:
                         self.changed.wait_for(lambda: sha in self.requested, timeout=10)
         s.sendall(b"".join(batch.data))
-        time.sleep(5)
+        self.checking.wait(5)
+        while self.checking.is_set() and self.open is me:
+            (side, page), bodies = next(iter(self.images.items()))
+            sha = hashlib.sha256(bodies[-1]).hexdigest()
+            send_server(s, {"type": "render", "side": side, "page": page, "ok": True, "sha256": sha,
+                            "at": int(time.time() * 1000), **granted(side, page, sha)})
+            time.sleep(0.02)
 
 
 class PagesProbeTests(unittest.TestCase):
@@ -1178,7 +1226,8 @@ class PagesProbeTests(unittest.TestCase):
         with patch.object(smoke, "lookup", lambda host, fam, r: [addr]), \
                 patch.dict(os.environ, {"SMOKE_CA_FILE": CERTS["ca"]}), \
                 patch.object(smoke, "declared_ports", lambda m, f, h="fcvm": {server.port}), \
-                patch.object(smoke, "PAGES_PROBE_SECONDS", 4):
+                patch.object(smoke, "PAGES_PROBE_SECONDS", 4), patch.object(smoke, "GRANT_SECONDS", 1), \
+                patch.object(smoke, "GRANT_PAST_SECONDS", 0.2), patch.object(smoke, "ADMISSION_CHECK_SECONDS", 3):
             return smoke.probe_tile("pages", half, tile, family, "v1.9.v-1.mac", "v-1", ["192.0.2.53"])
 
     def test_pages_is_a_mode_the_smoke_can_be_asked_for(self):
@@ -1194,11 +1243,24 @@ class PagesProbeTests(unittest.TestCase):
                 self.assertEqual((p.detail["pages"], p.detail["tiles"]), (2, 4))
                 self.assertEqual((p.detail["width"], p.detail["height"]), (640, 360))
                 self.assertGreaterEqual(p.detail["lumaSpreadMin"], smoke.FLAT_SPREAD)
-                # What the page sends first, and no direct token: the frame socket takes none.
-                self.assertEqual(server.first, [{"type": "want", "per_tile_ms": 500}])
+                self.assertEqual((p.detail["admissionChecks"], p.detail["expiryChecked"]), ("passed", True))
+                # The admission first, on the probe's socket and on the one that took its place.
+                self.assertEqual(server.first, [{"admit": server.ADMISSION}] * 2)
                 self.assertEqual(sorted(server.gets), sorted(
                     f"/shot/{side}/{page}/{hashlib.sha256(self.picture).hexdigest()}.jpg"
                     for side in ("fcvm", "kitesurf") for page in self.PAGES))
+
+    def test_a_host_that_gives_anything_without_an_admission_or_a_grant_fails(self):
+        for hole, words in (("socket", "without a valid admission was served"), ("none", "without its grant"),
+                            ("admission", "without its grant"), ("used", "without its grant"),
+                            ("ended", "without its grant"), ("expired", "without its grant")):
+            with self.subTest(hole=hole):
+                p = self.probe(FakeRendersHost(self, "v4", self.PAGES, self.every_tile(), holes=(hole,)))
+                self.assertFalse(p.ok, p.line())
+                self.assertIn(words, p.error[1] or "", p.line())
+        # A host that gives no grants fails: the checks cannot run on it.
+        p = self.probe(FakeRendersHost(self, "v4", self.PAGES, self.every_tile(), grants=False))
+        self.assertEqual((p.ok, p.error[1]), (False, "a render carries no grant for its image"))
 
     def test_no_renders_host_fails_the_mode(self):
         for state in ({}, {"renders": {"host": "i-0example0renders", "pages": []}}):
@@ -1285,9 +1347,9 @@ class PagesProbeTests(unittest.TestCase):
     def assert_a_later_failure_names_no_tile(self, answer):
         now = time.time() * 1000
         messages = [{"type": "hello", "at": now, "pages": [{"id": p} for p in self.PAGES],
-                     "shot": "/shot/{side}/{page}/{sha256}.jpg"},
+                     "shot": "/shot"},
                     {"type": "render", "ok": True, "side": "kitesurf", "page": self.PAGES[1],
-                     "at": now, "sha256": hashlib.sha256(answer[1]).hexdigest()}]
+                     "at": now, "sha256": hashlib.sha256(answer[1]).hexdigest(), "grant": "g"}]
 
         class Connection:
             def send(self, message):
@@ -1299,7 +1361,7 @@ class PagesProbeTests(unittest.TestCase):
                 m = messages.pop(0)
                 return 1, m if isinstance(m, bytes) else json.dumps(m).encode()
 
-        def fetch(path):
+        def fetch(path, headers):
             messages.append(b"not json")
             return answer
 
@@ -2376,6 +2438,7 @@ class AttributionTests(unittest.TestCase):
                     (2, keyframe),
                     (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
                     (2, tick),
+                    (1, json.dumps({"type": "sync_reply", "id": 2, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
                 ]
             def send(self, msg):
                 admit_sent.append(msg)
@@ -2390,6 +2453,92 @@ class AttributionTests(unittest.TestCase):
             admit_sent and admit_sent[0] == {"admit": "direct-tok-1"},
             f"expected first starts message to be admit token, got {admit_sent!r}",
         )
+
+    def audit_host(self, *holes, grants=True):
+        """A Starts host's sockets and receipts in memory, as src/fleet/starts.rs answers them, with
+        `holes` in its checks: (connect, fetch, admission)."""
+        admission = "v1.%d.v-1.%s" % (time.time() + 600, "m" * 43)
+        rec = struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, 1, 1, 1, 0, 100, 50, 20, 10, 1, 1)
+        tick = b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, 7_000_000, 1) + rec
+        given, clock = {}, [0.0]
+
+        class Conn:
+            def __init__(self, admitted=False):
+                self.admitted, self.out, self.open, self.n = admitted, [], True, 0
+
+            def send(self, m, opcode=1):
+                if opcode == 8:
+                    self.open = "closed socket" in holes
+                elif not self.admitted:
+                    self.admitted = "admission" in holes or m == {"admit": admission}
+                    if not self.admitted:
+                        self.out.append(None)
+                elif m["type"] == "sync":
+                    self.out.append((1, json.dumps({"type": "sync_reply", "id": m["id"], **({"audit": True} if grants else {})}).encode()))
+                elif m["type"] == "audit":
+                    self.n += 1
+                    grant = "v1.%d.starts-audit.%d.%d.%s" % (time.time() + 60, id(self), self.n, ("%x" % id(self))[-8:] + "s" * 35)
+                    given[grant] = [self, m["sec"], clock[0] + 60]
+                    self.out.append((1, json.dumps({"type": "audit", "sec": m["sec"], "grant": grant}).encode()))
+
+            def message(self, deadline):
+                if self.out and self.out[0] is None or not self.admitted:
+                    if "admission" in holes:
+                        return 2, tick
+                    closed = smoke.WebSocketClosed("WebSocket closed")
+                    closed.code = 1000 if "close code" in holes else 1008
+                    raise closed
+                if self.out:
+                    return self.out.pop(0)
+                clock[0] += 5
+                return 2, tick
+
+            def gone(self, _deadline):
+                return True
+
+            def close(self):
+                self.open = False
+
+        def fetch(path, headers):
+            self.assertEqual(path, "/starts/audit")
+            bearer = headers.get("Authorization", "").removeprefix("Bearer ")
+            ok = 200, b'{"tile":0,"mac_tag":1}\n'
+            found = given.get(bearer)
+            if found and found[0].open and (clock[0] < found[2] or "expired" in holes):
+                if "used" not in holes:
+                    del given[bearer]
+                return ok
+            if found and not found[0].open and "closed socket" in holes:
+                return ok
+            open_to = ("nothing" in holes and not bearer or "own admission" in holes and bearer == admission
+                       or "forged" in holes and bearer.startswith("v1.") and bearer != admission)
+            return ok if open_to else (503, b"") if "status" in holes else (401, b"")
+
+        return Conn, fetch, admission, clock
+
+    def prove(self, *holes, grants=True, always=True, expiry=True, admit=True):
+        connect, fetch, admission, clock = self.audit_host(*holes, grants=grants)
+        probe = smoke.Probe("starts", "starts", "v4")
+        with patch.object(smoke.time, "monotonic", lambda: clock[0]):
+            return smoke.prove_audit(connect(admitted=True), probe, connect, fetch, admission if admit else None,
+                                     always=always, expiry=expiry)
+
+    def test_a_starts_hosts_receipts_are_refused_without_a_grant_of_an_open_socket(self):
+        self.assertEqual(self.prove(), {"admissionChecks": "passed", "receipts": 1, "expiryChecked": True})
+        for hole, words in (("admission", "was served"), ("close code", "not refused with 1008"),
+                            ("nothing", "without its grant"), ("forged", "without its grant"), ("own admission", "without its grant"),
+                            ("used", "without its grant"), ("closed socket", "without its grant"),
+                            ("expired", "without its grant"), ("status", "without its grant")):
+            with self.subTest(hole=hole), self.assertRaisesRegex(AssertionError, words):
+                self.prove(hole)
+        # A check that cannot run fails: no admission to forge from.
+        with self.assertRaisesRegex(AssertionError, "no admission to check"):
+            self.prove(admit=False)
+
+    def test_a_host_from_before_grants_is_said_so_and_fails_where_it_must_have_them(self):
+        self.assertEqual(self.prove(grants=False, always=False), {"admissionChecks": "not run: the host gives no grants"})
+        with self.assertRaisesRegex(AssertionError, "gives no grants"):
+            self.prove(grants=False)
 
     def test_the_summary_line_holds_digests_and_no_line_holds_an_id(self):
         clock, current = [0.0], [{"potato": {"capacity": 96, "host": "i-0example0host00b",

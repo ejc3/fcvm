@@ -75,7 +75,9 @@ a host that is otherwise idle, as the teardown check.
 import argparse
 import base64
 import hashlib
+import hmac
 import http.client
+import itertools
 import resource
 import json
 import os
@@ -103,6 +105,33 @@ def order(run, overlay=None):
     if overlay:
         body["overlay"] = overlay
     return json.dumps({"type": "renders", "order": body})
+
+
+class Admission:
+    """The coordinator's part in admission (fleet/PROTOCOL.md, "admission"): a key made for this
+    check, which the scene gives the agent, and the first messages it signs for viewers."""
+
+    def __init__(self, key=None):
+        self.key = key or os.urandom(32)
+        self.viewers = itertools.count()
+
+    @classmethod
+    def from_file(cls, path):
+        with open(path) as handle:
+            return cls(bytes.fromhex(json.load(handle)[0]))
+
+    def scene(self):
+        """The coordinator's `scene` message with the key, as one line of the agent protocol."""
+        return json.dumps({"type": "scene", "epoch_unix_ms": int(time.time() * 1000), "image_aspect": 1.0,
+                           "camera": [], "time_of_day": 0.5, "words": [], "lights": [],
+                           "admit_keys": [self.key.hex()]})
+
+    def first(self, viewer=None):
+        """The first message of `viewer`'s socket; of a viewer of its own if none is named (a
+        viewer has one socket: its next one closes the last)."""
+        signed = f"v1.{int(time.time()) + 600}.{viewer or f'check-{next(self.viewers)}'}"
+        mac = hmac.new(self.key, signed.encode(), hashlib.sha256).digest()
+        return {"admit": f"{signed}.{base64.urlsafe_b64encode(mac).decode().rstrip('=')}"}
 
 
 def is_report(msg):
@@ -219,6 +248,14 @@ class Refused(Exception):
         self.status, self.body = status, body
 
 
+class Closed(ConnectionError):
+    """A close from the frame socket, with its code (None when it gave none)."""
+
+    def __init__(self, code):
+        super().__init__(f"the frame socket sent a close ({code})")
+        self.code = code
+
+
 class Front:
     """The IPv4 front at `addr`, and the frame socket's launch name and certificate behind it:
     connections over TLS with that name. With no `ca`, plain connections to `addr` (the tests'
@@ -228,13 +265,8 @@ class Front:
         self.addr, self.name = addr, name
         self.context = ssl.create_default_context(cafile=ca) if ca else None
 
-    def connect(self, source=None, timeout=10.0):
-        host, port = split_addr(self.addr)
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if source:
-            s.bind((source, 0))
-        s.settimeout(timeout)
-        s.connect((host, port))
+    def connect(self, source=None, timeout=10.0, receive=None):
+        s = connect(self.addr, source, timeout, receive)
         return self.context.wrap_socket(s, server_hostname=self.name) if self.context else s
 
     @property
@@ -244,18 +276,17 @@ class Front:
 
 class Ws:
     """A WebSocket client of the frame socket, enough for the check: text frames in, masked
-    text frames out, no extensions. Through `front` (a Front) when given."""
+    text frames out, no extensions. Through `front` (a Front) when given. `first` is what it sends
+    first (Admission.first); `receive` its receive buffer, when set."""
 
-    def __init__(self, addr, path="/frames", timeout=10.0, source=None, front=None):
+    def __init__(self, addr, first=None, timeout=10.0, source=None, front=None, receive=None):
         if front is not None:
-            self.sock = front.connect(source, timeout)
+            self.sock = front.connect(source, timeout, receive)
             addr = front.host
         else:
-            host, port = split_addr(addr)
-            self.sock = socket.create_connection((host, port), timeout,
-                                                 source_address=(source, 0) if source else None)
+            self.sock = connect(addr, source, timeout, receive)
         key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
+        self.sock.sendall((f"GET /frames HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                            "Sec-WebSocket-Version: 13\r\n\r\n").encode())
         self.buf, self.fragments = b"", b""
@@ -280,6 +311,8 @@ class Ws:
                 self.buf += chunk
             self.sock.close()
             raise Refused(status, self.buf[:length].decode(errors="replace"))
+        if first is not None:
+            self.send(first)
 
     def _need(self, n):
         """Read until the buffer holds `n` bytes. Takes nothing from it."""
@@ -312,7 +345,7 @@ class Ws:
             while True:
                 fin, op, payload = self._frame()
                 if op == 8:
-                    raise ConnectionError("the frame socket sent a close")
+                    raise Closed(struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else None)
                 if op == 9:
                     self._send(0xA, payload)
                     continue
@@ -347,6 +380,23 @@ class Ws:
         self.sock.close()
 
 
+def connect(addr, source=None, timeout=10.0, receive=None):
+    """A TCP connection to `addr`, from the address `source` and with a receive buffer of `receive`
+    bytes when given."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if receive:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive)
+        if source:
+            s.bind((source, 0))
+        s.settimeout(timeout)
+        s.connect(split_addr(addr))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
 def split_addr(addr):
     host, _, port = addr.rpartition(":")
     return host.strip("[]"), int(port)
@@ -373,12 +423,17 @@ def jpeg_size(data):
     return None
 
 
-def fetch(addr, path, timeout=10.0):
-    """GET `path` from the frame socket's host: status, content type, body."""
+def bearer(grant):
+    """The headers that present `grant`; none for None."""
+    return {"Authorization": f"Bearer {grant}"} if grant else {}
+
+
+def fetch(addr, path, grant=None, timeout=10.0):
+    """GET `path` from the frame socket's host with `grant`: status, content type, body."""
     host, port = split_addr(addr)
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers=bearer(grant))
         resp = conn.getresponse()
         return resp.status, resp.getheader("Content-Type", ""), resp.read()
     finally:
@@ -396,14 +451,87 @@ def frame_hello_problems(hello, pages):
         problems.append(f"{len(hello.get('pages') or [])} pages in the hello, not {pages}")
     if hello.get("sides") != ["fcvm", "kitesurf"]:
         problems.append(f"sides {hello.get('sides')!r}")
-    if "{sha256}" not in str(hello.get("shot")):
-        problems.append(f"no image path template: {hello.get('shot')!r}")
+    if not str(hello.get("shot")).startswith("/"):
+        problems.append(f"no image path: {hello.get('shot')!r}")
     return problems
 
 
-def shot_path(hello, render):
-    return (hello["shot"].replace("{side}", render["side"]).replace("{page}", render["page"])
-            .replace("{sha256}", render["sha256"]))
+def next_grant(ws, seconds=10.0):
+    """The grant of the next image `ws` is sent a render of within `seconds`, or None."""
+    until = time.monotonic() + seconds
+    while (left := until - time.monotonic()) > 0:
+        msg = ws.recv(left)
+        if msg and msg.get("type") == "render" and msg.get("ok") and msg.get("grant"):
+            return msg["grant"]
+    return None
+
+
+def admission_problems(addr, admission, shot, wait=10.0):
+    """What the frame socket and its images give without a viewer's own admission and grant: each
+    entry names one thing given that must not be. fleet/coord/stage-smoke.py checks the same on a
+    host from outside; this is the image's own check."""
+    problems = []
+    good = admission.first()["admit"]
+    signed, mac = good.rsplit(".", 1)
+    version, expiry, viewer = signed.split(".", 2)
+    sockets = (("no message", None), ("a message without an admission", {"type": "want", "per_tile_ms": 500}),
+               ("another key's admission", Admission().first()),
+               ("an admission for another viewer", {"admit": f"{version}.{expiry}.someone-else.{mac}"}),
+               ("an expired admission", {"admit": f"{version}.{int(time.time()) - 60}.{viewer}.{mac}"}))
+    for what, first in sockets:
+        ws = Ws(addr, first)
+        try:
+            msg = ws.recv(wait)
+            problems.append(f"a socket with {what} was " + ("served" if msg else "left open"))
+        except Closed as closed:
+            if closed.code != 1008:
+                problems.append(f"a socket with {what} was closed with {closed.code}, not 1008")
+        except ConnectionError as error:
+            problems.append(f"a socket with {what}: {error}, not a close with 1008")
+        finally:
+            ws.close()
+
+    def image(grant):
+        return fetch(addr, shot, grant)[0]
+
+    def opened(ws):
+        """A grant of `ws`'s that opened its image (a 404 is one whose tile moved on)."""
+        for _ in range(8):
+            grant = next_grant(ws)
+            if grant is None or image(grant) == 200:
+                return grant
+        return None
+
+    first, other = Ws(addr, admission.first("same")), Ws(addr, admission.first())
+    try:
+        used = opened(first)
+        theirs = next_grant(other)
+        if used is None or theirs is None:
+            return problems + ["no grant opened an image: the refusals cannot be checked"]
+        mixed = next_grant(first).rsplit(".", 1)[0] + "." + theirs.rsplit(".", 1)[1]
+        for what, grant in (("no grant", None), ("an admission", good), ("a used grant", used),
+                            ("a forged grant", used.rsplit(".", 1)[0] + "." + "A" * 43),
+                            ("one socket's grant with another's mac", mixed)):
+            if (status := image(grant)) != 401:
+                problems.append(f"an image with {what} answered {status}, not 401")
+        left = next_grant(first)
+        newer = Ws(addr, admission.first("same"))
+        try:
+            until = time.monotonic() + wait
+            while time.monotonic() < until:
+                first.recv(1.0)
+            problems.append("a viewer's older socket was left open beside its newer one")
+        except Closed as closed:
+            if closed.code != 1008:
+                problems.append(f"a viewer's older socket was closed with {closed.code}, not 1008")
+        finally:
+            newer.close()
+        if (status := image(left)) != 401:
+            problems.append(f"an image with a closed socket's grant answered {status}, not 401")
+    finally:
+        first.close()
+        other.close()
+    return problems
 
 
 def render_rate(ws, seconds):
@@ -424,10 +552,10 @@ def render_rate(ws, seconds):
 WANT_PER_TILE_MS = 60_000
 
 
-def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
+def frames_case(addr, admission, pages, sides, viewport, timeout, window_s=5.0):
     """The frame socket on the host, as a viewer sees it (the `frames` case)."""
     problems = []
-    ws = Ws(addr)
+    ws = Ws(addr, admission.first())
     try:
         hello = ws.recv(30)
         problems += frame_hello_problems(hello, pages)
@@ -447,11 +575,11 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
             tile = (msg["side"], msg["page"])
             if tile not in tiles or tile in shown:
                 continue
-            status, ctype, body = fetch(addr, shot_path(hello, msg))
+            status, ctype, body = fetch(addr, hello["shot"], msg.get("grant"))
             tried[tile] = tried.get(tile, 0) + 1
             if status == 200 and ctype == "image/jpeg":
                 if hashlib.sha256(body).hexdigest() != msg["sha256"]:
-                    problems.append(f"{tile}: the image's sha256 is not the one its path names")
+                    problems.append(f"{tile}: the image's sha256 is not its render's")
                 shown[tile] = jpeg_size(body)
             elif status != 404:
                 # a 404 is a busy tile that moved on four images since; its next render is tried
@@ -469,10 +597,11 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
         after = render_rate(ws, window_s)
         if not (before > 0 and after < before / 2):
             problems.append(f"want did not lower the rate: {before:.1f}/s, then {after:.1f}/s")
+        problems += admission_problems(addr, admission, hello["shot"])
         extra, refusal = [], None
         try:
             while len(extra) < 64:
-                extra.append(Ws(addr))
+                extra.append(Ws(addr, admission.first()))
         except Refused as error:
             refusal = error
         finally:
@@ -632,12 +761,12 @@ def read_response(s):
 
 
 class Latest:
-    """A viewer's renders, read on a thread of its own: how many arrived and the path of the
-    latest image, which the flood's connections ask for (a tile keeps only its last few)."""
+    """A viewer's renders, read on a thread of its own: how many arrived, and the grant of the
+    latest image not yet asked for."""
 
-    def __init__(self, viewer, hello, path):
-        self.viewer, self.hello = viewer, hello
-        self.path, self.renders = path, 0
+    def __init__(self, viewer, grant):
+        self.viewer, self.renders = viewer, 0
+        self.grant, self.given = grant, threading.Condition()
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -651,22 +780,33 @@ class Latest:
             if msg and msg.get("type") == "render":
                 self.renders += 1
                 if msg.get("ok"):
-                    self.path = shot_path(self.hello, msg)
+                    with self.given:
+                        self.grant = msg.get("grant")
+                        self.given.notify_all()
 
     def __call__(self):
-        return self.path
+        """That grant, waited for up to 5 s; it opens its image once, so it is given once."""
+        with self.given:
+            self.given.wait_for(lambda: self.grant, 5)
+            grant, self.grant = self.grant, None
+        return grant
 
     def close(self):
         self.stopped.set()
         self.thread.join(5)
 
 
-def get_image(s, host, latest, tries=3):
+def image_request(host, shot, grant):
+    lines = "".join(f"{k}: {v}\r\n" for k, v in bearer(grant).items())
+    return f"GET {shot} HTTP/1.1\r\nHost: {host}\r\n{lines}\r\n".encode()
+
+
+def get_image(s, host, shot, latest, tries=3):
     """GET the latest image on `s`, asking for the latest again after a 404 (the tile moved on
     between the two reads); its status."""
     status = 0
     for _ in range(tries):
-        s.sendall(f"GET {latest()} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+        s.sendall(image_request(host, shot, latest()))
         status, _ = read_response(s)
         if status != 404:
             break
@@ -688,42 +828,100 @@ def per_source(sources, body):
     return [s for held, _ in results for s in held], sum(refused for _, refused in results)
 
 
-def flood(addr, sources, per_source_n, latest, pipelined=200):
+# The frame socket's sockets one source may hold, and those all may (frames.rs MAX_PER_SOURCE and
+# MAX_CONNECTIONS): the floods take what the check's own viewer leaves of the second.
+SOCKETS_PER_SOURCE = 8
+SOCKETS = 256
+# A connection's send and receive buffers as the kernel doubles them (wire.rs SEND_BUFFER): answers
+# of more than this, unread, hold it until the write deadline.
+STALLS = 2 * 128 * 1024 + 128 * 1024
+
+
+class Granted:
+    """A source's admitted sockets, read only for the grants its image requests need: each opens one
+    image once, so requests that stall a connection need as many as they ask for images."""
+
+    def __init__(self, sockets):
+        self.sockets, self.pool = sockets, []
+
+    def take(self):
+        """The newest grant held and its image's bytes; reads the sockets, 5 s at most, when none
+        is held."""
+        until = time.monotonic() + 5
+        while not self.pool:
+            if not self.sockets or time.monotonic() > until:
+                raise ConnectionError("no grant")
+            for ws in self.sockets:
+                try:
+                    # Everything that has arrived, and a moment's wait when nothing has.
+                    while msg := ws.recv(0.01):
+                        if msg.get("type") == "render" and msg.get("ok") and msg.get("grant"):
+                            self.pool.append((msg["grant"], msg.get("bytes") or 0))
+                except (OSError, ValueError):
+                    self.sockets = [w for w in self.sockets if w is not ws]
+                    break
+        return self.pool.pop()
+
+    def __call__(self):
+        return self.take()[0]
+
+    def stall(self, s, host, shot):
+        """Pipeline requests for images of more bytes than a connection's buffers hold on `s`."""
+        asked, requests = 0, b""
+        while asked <= STALLS:
+            grant, size = self.take()
+            asked += max(size, 4096)
+            requests += image_request(host, shot, grant)
+        s.sendall(requests)
+
+
+def open_sockets(addr, admission, source, n, front=None):
+    """Up to `n` admitted sockets from `source`, each a viewer's of its own with a 4 KiB receive
+    buffer; and how many were refused."""
+    held, refused = [], 0
+    for _ in range(n):
+        try:
+            held.append(Ws(addr, admission.first(), timeout=5, source=source, front=front, receive=4096))
+        except (OSError, ValueError, IndexError, Refused):
+            refused += 1
+    return held, refused
+
+
+def flood(addr, admission, shot, sources, per_source_n):
     """Open `per_source_n` connections from each of `sources` (loopback addresses, one thread
-    each) to the frame socket and keep them, a quarter of each kind: WebSockets that never read,
-    image requests whose response is never read, connections that send nothing, and connections
-    that read one image as fast as it comes (so their send buffer has grown, were it not fixed)
-    and then pipeline `pipelined` image requests and read none of the answers. Each source's
-    first WebSocket declares a 1 MiB frame and sends none of it. The images asked for are the
-    latest `latest()` names. Returns the sockets, and how many were refused or closed at once."""
+    each) to the frame socket and keep them: first as many admitted WebSockets as a source may
+    hold, read for their grants and then left unread, and of the rest a third of each kind: image
+    requests whose response is never read, connections that send nothing, and connections that
+    read one image as fast as it comes (so their send buffer has grown, were it not fixed) and
+    then pipeline requests for more images than their buffers hold and read none of the answers.
+    Each source's first connection after those is a WebSocket that declares a 1 MiB frame and
+    sends none of it. Returns the sockets, and how many were refused or closed at once."""
     host, port = split_addr(addr)
     upgrade = (f"GET /frames HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode()
     oversized = bytes([0x81, 0x80 | 127]) + (1 << 20).to_bytes(8, "big") + b"\x01\x02\x03\x04"
+    # One fewer than its share: the oversized one asks for a place too.
+    sockets_n = min(SOCKETS_PER_SOURCE, (SOCKETS - 1) // len(sources), per_source_n // 3) - 1
 
     def one_source(source):
-        held, refused = [], 0
-        for i in range(per_source_n):
+        sockets, refused = open_sockets(addr, admission, source, sockets_n)
+        granted, held = Granted(sockets), [ws.sock for ws in sockets]
+        for i in range(per_source_n - sockets_n):
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                s.bind((source, 0))
-                s.settimeout(5)
-                s.connect((host, port))
-                kind = i % 4
-                if kind == 0:
+                s = connect(addr, source, 5, 4096)
+                kind = i % 3
+                if i == 0:
                     s.sendall(upgrade)
-                    if i == 0:
-                        time.sleep(0.05)
-                        s.sendall(oversized)
+                    time.sleep(0.05)
+                    s.sendall(oversized)
                 elif kind == 1:
-                    s.sendall(f"GET {latest()} HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode())
-                elif kind == 3:
+                    s.sendall(image_request(addr, shot, granted()))
+                elif kind == 2:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
-                    if get_image(s, addr, latest) != 200:
+                    if get_image(s, addr, shot, granted) != 200:
                         raise ConnectionError("no image")
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                    s.sendall(f"GET {latest()} HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode() * pipelined)
+                    granted.stall(s, addr, shot)
                 held.append(s)
             except (OSError, ValueError, IndexError):
                 refused += 1
@@ -732,28 +930,34 @@ def flood(addr, sources, per_source_n, latest, pipelined=200):
     return per_source(sources, one_source)
 
 
-def front_flood(front, sources, per_source_n, latest, pipelined=200):
-    """From each of `sources` (one thread each), `per_source_n` connections through `front`,
-    each reading the latest image as fast as it comes and then pipelining `pipelined` requests
-    for it whose answers it never reads (its receive buffer then cut to 4 KiB). Returns the
-    sockets and how many were refused."""
+def front_flood(front, admission, shot, sources, per_source_n):
+    """From each of `sources` (one thread each), `per_source_n` connections through `front`: as
+    many admitted WebSockets as a source may hold, for the grants of the rest, and connections
+    each reading an image as fast as it comes and then pipelining requests for more images than
+    its buffers hold, whose answers it never reads (its receive buffer then cut to 4 KiB). Returns
+    those that never read, the admitted sockets, and how many were refused."""
+    sockets_n = min(SOCKETS_PER_SOURCE, (SOCKETS - 1) // len(sources), per_source_n // 3)
+    every = []
 
     def one_source(source):
-        held, refused = [], 0
-        for _ in range(per_source_n):
+        sockets, refused = open_sockets(None, admission, source, sockets_n, front)
+        every.extend(sockets)
+        granted, held = Granted(sockets), []
+        for _ in range(per_source_n - sockets_n):
             try:
                 s = front.connect(source, timeout=5)
-                if get_image(s, front.host, latest) != 200:
+                if get_image(s, front.host, shot, granted) != 200:
                     s.close()
                     raise ConnectionError("no image")
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                s.sendall(f"GET {latest()} HTTP/1.1\r\nHost: {front.host}\r\n\r\n".encode() * pipelined)
+                granted.stall(s, front.host, shot)
                 held.append(s)
             except (OSError, ValueError, IndexError):
                 refused += 1
         return held, refused
 
-    return per_source(sources, one_source)
+    held, refused = per_source(sources, one_source)
+    return held, every, refused
 
 
 class Most:
@@ -814,17 +1018,7 @@ def flood_problems(held, refused, floor, before, most, built_s, deadline_s=WRITE
     return problems
 
 
-def first_image(viewer, hello, seconds=60):
-    """The path of the first image `viewer` is sent a render of within `seconds`, or None."""
-    until = time.monotonic() + seconds
-    while time.monotonic() < until:
-        msg = viewer.recv(5)
-        if msg and msg.get("type") == "render" and msg.get("ok"):
-            return shot_path(hello, msg)
-    return None
-
-
-def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source_n=72, settle_s=6.0,
+def frames_bound_case(addr, admission, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source_n=72, settle_s=6.0,
                       rate_ratio=BOUND_RATE_RATIO, floor=DIRECT_FLOOR):
     """Every cap of the frame socket at once, held past every deadline (the frames-bound case)."""
     problems = []
@@ -837,23 +1031,24 @@ def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per
     rate_before, _ = report_rate(os.path.join(out_dir, "report.json"))
     if limit is None:
         problems.append("the frames cgroup has no memory.max")
-    viewer = Ws(addr, source="127.0.0.250")
+    viewer = Ws(addr, admission.first(), source="127.0.0.250")
     hello = viewer.recv(30)
-    image = first_image(viewer, hello)
-    if image is None:
+    grant = next_grant(viewer, 60)
+    if grant is None:
         viewer.close()
         return {"ok": False, "problems": problems + ["no render with an image before the flood"]}
-    latest = Latest(viewer, hello, image)
+    shot = hello["shot"]
+    latest = Latest(viewer, grant)
     host, port = split_addr(addr)
     keep = http.client.HTTPConnection(host, port, timeout=10, source_address=("127.0.0.251", 0))
-    keep.request("GET", latest())
+    keep.request("GET", shot, headers=bearer(latest()))
     keep.getresponse().read()
     # the socket's side of every connection to it, open
     count = lambda: tcp_count(local=(host, port), states=LIVE_TCP_STATES)
     before = count()
     most = Most(count)
     flood_started = time.monotonic()
-    held, refused = flood(addr, [f"127.0.1.{n}" for n in range(1, sources + 1)], per_source_n, latest)
+    held, refused = flood(addr, admission, shot, [f"127.0.1.{n}" for n in range(1, sources + 1)], per_source_n)
     built_s = round(time.monotonic() - flood_started, 1)
     fetched, failed_fetches, peak_sampled = 0, 0, 0
     renders_at_start = latest.renders
@@ -865,7 +1060,7 @@ def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per
         if time.monotonic() >= next_fetch:
             next_fetch = time.monotonic() + 3
             try:
-                keep.request("GET", latest())
+                keep.request("GET", shot, headers=bearer(latest()))
                 resp = keep.getresponse()
                 body = resp.read()
                 fetched += int(resp.status == 200 and jpeg_size(body) is not None)
@@ -937,7 +1132,7 @@ def front_sockets(front, place, table="/proc/net/tcp"):
     return tcp_count(local=split_addr(front), remote=split_addr(place), table=table)
 
 
-def frames_bound_front_case(front, place, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source_n=72,
+def frames_bound_front_case(front, place, admission, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source_n=72,
                             settle_s=6.0, drain_s=35.0, rate_ratio=BOUND_RATE_RATIO, floor=FRONT_FLOOR):
     """The frames-bound case through the IPv4 front (frames-bound-front)."""
     problems = []
@@ -952,22 +1147,25 @@ def frames_bound_front_case(front, place, frames_cgroup, out_dir, hold_s=25.0, s
     rate_before, _ = report_rate(os.path.join(out_dir, "report.json"))
     if agent_limit is None:
         problems.append("the agent's own cgroup has no memory.max")
-    viewer = Ws(None, source="127.0.0.250", front=front)
+    viewer = Ws(None, admission.first(), source="127.0.0.250", front=front)
     hello = viewer.recv(30)
-    image = first_image(viewer, hello)
-    if image is None:
+    grant = next_grant(viewer, 60)
+    if grant is None:
         viewer.close()
         return {"ok": False, "problems": problems + ["no render with an image before the flood"]}
-    latest = Latest(viewer, hello, image)
+    shot = hello["shot"]
+    latest = Latest(viewer, grant)
     keep = front.connect("127.0.0.251")
-    get_image(keep, front.host, latest)
+    get_image(keep, front.host, shot, latest)
     before = front_sockets(front.addr, place)
     # the front's side of every viewer's connection, open
     viewers = lambda: tcp_count(local=split_addr(front.addr))
     viewers_before = viewers()
     most = Most(viewers)
     flood_started = time.monotonic()
-    held, refused = front_flood(front, [f"127.0.2.{n}" for n in range(1, sources + 1)], per_source_n, latest)
+    stalled, sockets, refused = front_flood(front, admission, shot, [f"127.0.2.{n}" for n in range(1, sources + 1)],
+                                            per_source_n)
+    held = stalled + [ws.sock for ws in sockets]
     built_s = round(time.monotonic() - flood_started, 1)
     fetched, failed_fetches = 0, 0
     renders_at_start = latest.renders
@@ -978,7 +1176,7 @@ def frames_bound_front_case(front, place, frames_cgroup, out_dir, hold_s=25.0, s
         if time.monotonic() >= next_fetch:
             next_fetch = time.monotonic() + 3
             try:
-                status = get_image(keep, front.host, latest, tries=1)
+                status = get_image(keep, front.host, shot, latest, tries=1)
                 fetched += int(status == 200)
                 failed_fetches += int(status not in (200, 404))
             except (OSError, ValueError, IndexError):
@@ -987,7 +1185,10 @@ def frames_bound_front_case(front, place, frames_cgroup, out_dir, hold_s=25.0, s
                 keep = front.connect("127.0.0.251")
     renders = latest.renders - renders_at_start
     most_open = most.close()
-    # the relays the flood stalled end at the write deadline; the flood's sockets stay open
+    # The relays the flood stalled end at the write deadline, though their sockets stay open here;
+    # its admitted sockets stall nothing, and end with these.
+    for ws in sockets:
+        ws.close()
     until = time.monotonic() + drain_s
     while (after := front_sockets(front.addr, place)) > before and time.monotonic() < until:
         time.sleep(1)
@@ -1079,8 +1280,10 @@ def view(argv):
     p.add_argument("addr", metavar="ADDR:PORT")
     p.add_argument("--seconds", type=float, required=True)
     p.add_argument("--want", type=int, default=0, help="per_tile_ms to ask for (default: the host's)")
+    p.add_argument("--admit-file", required=True, metavar="FILE",
+                   help="the module's --frames-admit-file (renders_bench.sh: $OUT.admit.json)")
     opts = p.parse_args(argv)
-    ws = Ws(opts.addr)
+    ws = Ws(opts.addr, Admission.from_file(opts.admit_file).first())
     hello = ws.recv(30) or {}
     if opts.want:
         ws.send({"type": "want", "per_tile_ms": opts.want})
@@ -1098,7 +1301,7 @@ def view(argv):
                 counts["skipped"] += msg.get("skipped", 0)
                 tile = (msg["side"], msg["page"])
                 if msg.get("ok") and shown.get(tile) != msg.get("sha256"):
-                    status, _, body = fetch(opts.addr, shot_path(hello, msg))
+                    status, _, body = fetch(opts.addr, hello["shot"], msg.get("grant"))
                     good = status == 200 and hashlib.sha256(body).hexdigest() == msg["sha256"]
                     counts["images" if good else "image_failures"] += 1
                     if good:
@@ -1206,6 +1409,7 @@ class Check:
         self.sides = ["fcvm"] + (["kitesurf"] if opts.engines else [])
         self.log = open(opts.log, "a") if opts.log else subprocess.DEVNULL
         self.stop_problems = []
+        self.admission = Admission()
 
     def fresh(self):
         for path in (self.opts.status, self.opts.teardown):
@@ -1222,6 +1426,8 @@ class Check:
             # No hello: the agent is still up, and every later case would fail on its name.
             self.stop_agent(agent)
             raise
+        # The coordinator's scene follows a hello, and brings the admission keys.
+        agent.send(self.admission.scene())
         return agent, hello
 
     def stage(self, stage):
@@ -1324,19 +1530,20 @@ class Check:
 
             if self.opts.frames:
                 rows.append(self.run_case("frames", lambda: frames_case(
-                    self.opts.frames, self.opts.pages, self.sides, self.opts.viewport, self.opts.timeout_s,
+                    self.opts.frames, self.admission, self.opts.pages, self.sides, self.opts.viewport, self.opts.timeout_s,
                     self.opts.frames_window_s)))
                 rows.append(self.run_case("frames-serving", lambda: frames_serving_case(
                     agent, f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames")))
                 if self.opts.frames_bound:
                     frames_cgroup = f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames"
                     rows.append(self.run_case("frames-bound", lambda: frames_bound_case(
-                        self.opts.frames, frames_cgroup, os.path.dirname(self.opts.teardown),
+                        self.opts.frames, self.admission, frames_cgroup, os.path.dirname(self.opts.teardown),
                         rate_ratio=self.opts.bound_rate_ratio)))
                     if self.opts.front:
                         front = Front(self.opts.front, self.opts.front_name, self.opts.front_ca)
                         rows.append(self.run_case("frames-bound-front", lambda: frames_bound_front_case(
-                            front, self.opts.front_place, frames_cgroup, os.path.dirname(self.opts.teardown),
+                            front, self.opts.front_place, self.admission, frames_cgroup,
+                            os.path.dirname(self.opts.teardown),
                             rate_ratio=self.opts.bound_rate_ratio)))
 
             def stop():

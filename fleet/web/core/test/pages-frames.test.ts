@@ -23,7 +23,7 @@ import {
 } from "../pages-frames.ts";
 import { MAX_CURVE_POINTS, MAX_PAGES, MAX_SETUP_ENTRIES, parseRendersReport, ProtocolError } from "../protocol.ts";
 
-const HELLO = { type: "hello", v: 1, pages: [{ id: "example.com", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot/{side}/{page}/{sha256}.jpg" };
+const HELLO = { type: "hello", v: 1, pages: [{ id: "example.com", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot" };
 const SHA = "a".repeat(64);
 const SHA2 = "b".repeat(64);
 const render = (over: Record<string, unknown> = {}) => ({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 10_000, ms: 288.8, ok: true, sha256: SHA, bytes: 17377, level: 15, skipped: 0, ...over });
@@ -33,7 +33,9 @@ describe("the frame socket's messages (contract v1)", () => {
   it("reads hello, render and stats", () => {
     expect(parse(HELLO)).toEqual({ type: "hello", v: 1, pages: HELLO.pages, sides: ["fcvm", "kitesurf"], shot: HELLO.shot, at: null });
     expect(parse({ ...HELLO, at: 9_000 })).toMatchObject({ type: "hello", at: 9_000 });
-    expect(parse(render())).toEqual({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 10_000, ms: 288.8, ok: true, sha256: SHA, bytes: 17377, level: 15, skipped: 0, error: null });
+    expect(parse(render())).toEqual({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 10_000, ms: 288.8, ok: true, sha256: SHA, grant: null, bytes: 17377, level: 15, skipped: 0, error: null });
+    expect(parse(render({ grant: "v1.9.image.1.2.mac" }))).toMatchObject({ grant: "v1.9.image.1.2.mac" });
+    expect(parse(render({ grant: 7 }))).toMatchObject({ grant: null });
     const failed = parse(render({ ok: false, sha256: undefined, bytes: undefined, error: "timeout" }));
     expect(failed).toMatchObject({ ok: false, sha256: null, bytes: null, error: "timeout" });
     const st = parse({ type: "stats", at: 11_000, report: { at: 11_000, tiles: [], overlay_seq: 3 } });
@@ -52,9 +54,9 @@ describe("the frame socket's messages (contract v1)", () => {
 
   it("asks for a time per tile, and makes an image's address from the socket's", () => {
     expect(JSON.parse(wantMessage(2000))).toEqual({ type: "want", per_tile_ms: 2000 });
-    expect(shotUrl("wss://renders-h1.example.test/frames", HELLO.shot, "kitesurf", "example.com", SHA)).toBe(`https://renders-h1.example.test/shot/kitesurf/example.com/${SHA}.jpg`);
-    expect(shotUrl("ws://localhost:1234/frames?x=1", HELLO.shot, "fcvm", "a b", SHA)).toBe(`http://localhost:1234/shot/fcvm/a%20b/${SHA}.jpg`);
-    expect(shotUrl("ftp://x/frames", HELLO.shot, "fcvm", "p", SHA)).toBeNull();
+    expect(shotUrl("wss://renders-h1.example.test/frames", HELLO.shot)).toBe("https://renders-h1.example.test/shot");
+    expect(shotUrl("ws://localhost:1234/frames?x=1", HELLO.shot)).toBe("http://localhost:1234/shot");
+    expect(shotUrl("ftp://x/frames", HELLO.shot)).toBeNull();
   });
 });
 
@@ -104,9 +106,12 @@ describe("the tile model", () => {
 });
 
 describe("an image is fetched when its hash changes, and no more often than the cap", () => {
-  const img = { want: SHA, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0, pending: null };
+  const img = { want: SHA, grant: "g", shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0, pending: null };
   it("fetches a new hash at once the first time", () => {
     expect(imageDue(img, 1000, 1000)).toEqual({ sha: SHA, at: 1000 });
+  });
+  it("fetches nothing without a grant: the tile's next render brings one", () => {
+    expect(imageDue({ ...img, grant: null }, 1000, 1000)).toEqual({ sha: null, at: null });
   });
   it("fetches nothing for the hash it shows", () => {
     expect(imageDue({ ...img, shown: SHA, fetchedAt: 0 }, 5000, 1000)).toEqual({ sha: null, at: null });

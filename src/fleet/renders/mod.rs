@@ -1688,10 +1688,11 @@ pub fn agent_args(argv: &[String]) -> Result<FleetRendersBenchArgs> {
         (args.seconds != 0, "--seconds"),
         (args.overlay_text.is_some(), "--overlay-text"),
         (args.overlay_transform.is_some(), "--overlay-transform"),
+        (args.frames_admit_file.is_some(), "--frames-admit-file"),
     ] {
         anyhow::ensure!(
             !given,
-            "--renders-arg {name} is the benchmark's: under the agent the coordinator's orders say when to render and what overlay to serve"
+            "--renders-arg {name} is the benchmark's: under the agent the coordinator says when to render, what overlay to serve and whom to admit"
         );
     }
     cpu_sets(&args)?;
@@ -1939,6 +1940,9 @@ pub async fn session(
     // before anything is made (under the agent, as the report's `withheld`).
     if let Some(file) = args.frames_tls_file.as_deref() {
         frames::load_certificate(file)?;
+    }
+    if serves_frames(args) {
+        frame_keys(args)?;
     }
     let [cpus_fcvm, cpus_engines, cpus_harness] = cpu_sets(args)?;
     let fixed = match args.levels.as_deref() {
@@ -2635,6 +2639,7 @@ async fn start(
                 args.frames_proxied_listen.is_empty() || args.frames_front_token.is_some(),
                 "--frames-proxied-listen is the IPv4 front's listener, which only the agent runs (fcvm fleet agent --renders)"
             );
+            let keys = frame_keys(args)?;
             Some(feed::Spec {
                 exe: exe.to_path_buf(),
                 args: frames_args(args, store.dir()),
@@ -2642,6 +2647,7 @@ async fn start(
                 log: logs.join("frames.log"),
                 pages: pages.clone(),
                 front_token: args.frames_front_token,
+                keys,
             })
         }
         _ => None,
@@ -2720,6 +2726,23 @@ pub fn serves_frames(args: &FleetRendersBenchArgs) -> bool {
     !args.frames_listen.is_empty()
         || !args.frames_tls_listen.is_empty()
         || !args.frames_proxied_listen.is_empty()
+}
+
+/// The admission keys of the frame socket: the coordinator's, which the agent gives as they
+/// change, or for a module run on its own those in `--frames-admit-file`.
+fn frame_keys(args: &FleetRendersBenchArgs) -> Result<watch::Receiver<frames::FrameKeys>> {
+    if let Some(keys) = &args.frames_keys {
+        return Ok(keys.clone());
+    }
+    let file = args.frames_admit_file.as_deref().context(
+        "the frame socket admits nobody without --frames-admit-file, a JSON list of admission keys",
+    )?;
+    let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+    // Not serde's own words, which can quote the file.
+    let keys: frames::FrameKeys = serde_json::from_str(&text)
+        .ok()
+        .with_context(|| format!("{} is not a JSON list of keys", file.display()))?;
+    Ok(watch::channel(keys).1)
 }
 
 /// `fcvm fleet renders-frames`' options for the module run with `args`.

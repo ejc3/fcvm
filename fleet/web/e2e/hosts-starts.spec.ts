@@ -463,14 +463,19 @@ test("a receipt kept across a host change links to the host that produced it, an
   await openStarts(page);
   await waitServing(page, a.entry.url!);
   await waitForBoard(page, 100);
-  const audit = page.getByRole("link", { name: "Audit NDJSON" });
+  const audit = page.getByRole("button", { name: "Audit NDJSON" });
   const pinFrom = (origin: string) =>
     page.evaluate((o) => {
       const c = window.__starts!.client;
       const row = [...c.state.waterfall].reverse().find((r) => r.auditOrigin === o);
       c.selectReceipt(row!);
     }, origin);
-  const portOf = async () => new URL((await audit.first().getAttribute("href"))!).port;
+  // The host the audit is fetched from, by a click.
+  const portOf = async () => {
+    const [request, download] = await Promise.all([page.waitForRequest((r) => r.url().endsWith("/starts/audit") && r.method() === "GET"), page.waitForEvent("download"), audit.first().click()]);
+    expect(await download.failure()).toBeNull();
+    return new URL(request.url()).port;
+  };
 
   // A receipt of the first host, pinned.
   await expect.poll(() => page.evaluate((o) => window.__starts!.client.state.waterfall.some((r) => r.auditOrigin === o), a.entry.url)).toBe(true);
@@ -492,5 +497,6 @@ test("a receipt kept across a host change links to the host that produced it, an
   // A receipt of the second host links to the second.
   await expect.poll(() => page.evaluate((o) => window.__starts!.client.state.waterfall.some((r) => r.auditOrigin === o), b.entry.url), { timeout: 30_000 }).toBe(true);
   await pinFrom(b.entry.url!);
-  await expect.poll(portOf).toBe(String(b.host.port));
+  await expect(audit.first()).toBeVisible();
+  expect(await portOf()).toBe(String(b.host.port));
 });
