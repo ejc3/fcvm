@@ -1,4 +1,4 @@
-use crate::storage::handover::STAGED_PREFIX;
+use crate::storage::handover::{write_new_file, STAGED_PREFIX};
 use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use std::path::{Path, PathBuf};
@@ -109,7 +109,8 @@ fn is_old(entry: &std::fs::DirEntry) -> bool {
 /// directory it is in, when this process is root and the owner is not. That is the state
 /// directory's owner, whom every directory below it was made for. It is theirs before it has
 /// its name, and nothing they put at the private name or at `dir` is given away
-/// (`storage::handover::make_dir_for_with`): a directory already at `dir` stands as it is.
+/// (`storage::handover::make_dir_for_with`): what is already at `dir` stands as it is, for the
+/// caller to look at.
 ///
 /// False when it is not this function's to make, or could not be made that way (a fuse-pipe
 /// mapped store refuses chown, an NFS client RENAME_NOREPLACE), which is logged. The caller
@@ -235,13 +236,56 @@ fn exchange_or_rename(
     }
 }
 
-/// Make the directory `dir` mode 0755 whatever the umask. Root and the store's owner both
-/// work in every directory of a state directory, and under a umask of 077 a directory
-/// made with the default mode shut the other one out.
-fn make_dir_0755(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+/// Make the claim directory `claim` with its token in it, for the owner of the bucket it is
+/// in when this process is root and the owner is not: they must be able to remove the token
+/// once this process is gone, as root can remove the owner's. The token is in the claim
+/// before the claim changes hands (`storage::handover::make_dir_with_file`).
+///
+/// Something can be at the claim's name already. An earlier attempt of this process is: no
+/// other process has this PID, start time and vm_id. That, and a link, is removed and the
+/// claim made once more. Nothing that is there is written to, and what cannot be removed
+/// fails the claim.
+fn make_claim_dir(claim: &Path, token: &NameToken, contents: &[u8]) -> std::io::Result<()> {
+    use crate::storage::handover::{make_dir_with_file, OwnedDir};
+    use std::os::fd::AsFd;
+    let bucket = claim.parent().and_then(OwnedDir::open);
+    let (dir, name, heir) = match (&bucket, claim.file_name()) {
+        (Some(bucket), Some(name)) => (bucket.dir.as_fd(), Path::new(name), Some(bucket.heir)),
+        _ => (nix::fcntl::AT_FDCWD, claim, None),
+    };
+    let make = || {
+        make_dir_with_file(
+            &dir,
+            name,
+            heir,
+            Path::new(&token.file_name()),
+            contents,
+            || {
+                #[cfg(all(test, feature = "privileged-tests"))]
+                made_dir_hook::run(claim);
+            },
+        )
+    };
+    match make() {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            remove_claim_dir(claim);
+            make()
+        }
+        made => made,
+    }
+}
+
+/// Write `contents` to a new file at `path`, mode 0644 whatever the umask, in place of what a
+/// killed writer left there. Whatever is at the name is unlinked, never written to.
+fn write_fresh(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let write = || write_new_file(&nix::fcntl::AT_FDCWD, path, contents).map(drop);
+    match write() {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            remove_if_exists(path)?;
+            write()
+        }
+        written => written,
+    }
 }
 
 /// `rename(from, to)` that fails with EEXIST instead of replacing what is at `to`.
@@ -335,15 +379,27 @@ impl Drop for ClaimUndo {
     }
 }
 
-/// Remove a claim directory and the token in it. Best effort: what a failure leaves names
-/// its owner, and the sweep removes it once that process is gone.
+/// Remove a claim directory and the token in it, which has the claim's own name less
+/// [`CLAIM_PREFIX`]. A link at the claim's name is unlinked and not followed. Best effort:
+/// what a failure leaves names its owner, and the sweep removes it once that process is gone.
 fn remove_claim_dir(claim: &Path) {
-    if let Ok(entries) = std::fs::read_dir(claim) {
-        for entry in entries.flatten() {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    use nix::fcntl::OFlag;
+    let token = claim
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(CLAIM_PREFIX));
+    let dir = nix::fcntl::open(
+        claim,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    );
+    if let (Some(token), Ok(dir)) = (token, dir) {
+        let _ = nix::unistd::unlinkat(&dir, token, nix::unistd::UnlinkatFlags::NoRemoveDir);
     }
-    let _ = std::fs::remove_dir(claim);
+    if std::fs::remove_dir(claim).is_err() {
+        // Not a directory, or one that is not empty, which this leaves.
+        let _ = std::fs::remove_file(claim);
+    }
 }
 
 /// The loopback addresses this process's VMs lease, by vm_id, each an abstract Unix socket
@@ -721,17 +777,13 @@ fn flock_holder_in(locks: &str, inode: u64) -> Option<u32> {
 /// state path that is synced: it is written once per store, and an empty marker after a
 /// host crash would have every command refuse the store until someone removed it.
 fn write_layout_marker(state_dir: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let temp = state_dir.join(format!(
         "{INDEX_STAGING_PREFIX}{LAYOUT_FILE}.{}",
         uuid::Uuid::new_v4()
     ));
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(format!("{LAYOUT}\n").as_bytes())?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        file.sync_all()?;
+        let marker = format!("{LAYOUT}\n");
+        write_new_file(&nix::fcntl::AT_FDCWD, &temp, marker.as_bytes())?.sync_all()?;
         std::fs::rename(&temp, state_dir.join(LAYOUT_FILE))?;
         std::fs::File::open(state_dir)?.sync_all()
     })();
@@ -1145,10 +1197,17 @@ impl StateManager {
         // owner and mode; any other directory a caller names is made here.
         self.bind_runtime_dir(crate::runtime_dir::Access::Write)?;
         if std::fs::symlink_metadata(self.dir()).is_err() {
+            use nix::fcntl::OFlag;
             crate::paths::ensure_dir(self.dir()).context("creating state directory")?;
-            use std::os::unix::fs::PermissionsExt;
             // Whatever the umask: root and the store's owner both list this directory.
-            let _ = std::fs::set_permissions(self.dir(), std::fs::Permissions::from_mode(0o755));
+            if let Ok(dir) = nix::fcntl::open(
+                self.dir(),
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            ) {
+                let mode = nix::sys::stat::Mode::from_bits_truncate(0o755);
+                let _ = nix::sys::stat::fchmod(&dir, mode);
+            }
         }
         self.check_layout_for_write().await
     }
@@ -1590,17 +1649,8 @@ impl StateManager {
 
             let state_json = serde_json::to_string_pretty(&state)?;
 
-            // Write to temp file first
-            std::fs::write(&temp_file, &state_json).context("writing temp state file")?;
-
-            // Set file permissions to 0644 (world-readable) so non-root can list VMs
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let permissions = std::fs::Permissions::from_mode(0o644);
-                std::fs::set_permissions(&temp_file, permissions)
-                    .context("setting file permissions on state file")?;
-            }
+            // Written to a temporary file first, world-readable, so non-root can list VMs.
+            write_fresh(&temp_file, state_json.as_bytes()).context("writing temp state file")?;
 
             // Published whole (`publish_state`).
             self.publish(&temp_file, &state_file)
@@ -1754,33 +1804,14 @@ impl StateManager {
         slot: &Path,
         before_rename: impl FnOnce(),
     ) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        // The state directory's owner must be able to remove the token once this process is
-        // gone, as root can remove the owner's.
-        if !make_dir_for_owner(claim) {
-            match make_dir_0755(claim) {
-                Ok(()) => {}
-                // This process's own, from an earlier attempt: no other process has this
-                // PID, start time and vm_id.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("making the claim directory {}", claim.display()))
-                }
-            }
-        }
-        let token_path = claim.join(token.file_name());
         let content = serde_json::json!({
             "name": name,
             "vm_id": token.vm_id,
             "pid": token.pid,
             "pid_start_time": token.start,
         });
-        std::fs::write(&token_path, serde_json::to_vec(&content)?)
-            .and_then(|()| {
-                std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))
-            })
-            .with_context(|| format!("writing the name token {}", token_path.display()))?;
+        make_claim_dir(claim, token, &serde_json::to_vec(&content)?)
+            .with_context(|| format!("making the claim directory {}", claim.display()))?;
         before_rename();
 
         for _ in 0..CLAIM_ATTEMPTS {
@@ -1929,14 +1960,13 @@ impl StateManager {
         let entry = self.pid_entry(pid, vm_id);
         self.bucket_dir(PIDS_DIR, &bucket_of(&pid.to_string()))?;
         if std::fs::symlink_metadata(&entry).is_err() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&entry)
-                .and_then(|file| file.set_permissions(std::fs::Permissions::from_mode(0o644)))
-                .with_context(|| format!("entering {} in the PID index", entry.display()))?;
+            match write_new_file(&nix::fcntl::AT_FDCWD, &entry, b"") {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error)
+                        .with_context(|| format!("entering {} in the PID index", entry.display()))
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -1960,35 +1990,71 @@ impl StateManager {
     /// every launch writes into these directories, so they must stay writable by the
     /// owner whoever made them. One made by root is handed to the owner of the state
     /// directory before it appears at its path: it is made under a name of its own, given
-    /// away, and renamed into place without replacing one another process made first. No
-    /// other file here is handed away, and nothing is made world-writable.
+    /// away, and renamed into place without replacing one another process made first, which
+    /// is then looked at. A name claim and its token are handed too (`make_claim_dir`); no
+    /// other file here is, and no directory is made world-writable.
     fn shared_dir(&self, parent: &Path, name: &str) -> Result<PathBuf> {
         let dir = parent.join(name);
-        match std::fs::symlink_metadata(&dir) {
-            Ok(metadata) if metadata.is_dir() => return Ok(dir),
-            Ok(_) => bail!("{} is not a directory", dir.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspecting {}", dir.display()))
-            }
+        if self.shared_dir_is_there(&dir)? {
+            return Ok(dir);
         }
         if make_dir_for_owner(&dir) {
+            // Made, or another process was first and what it put there stands.
+            anyhow::ensure!(
+                self.shared_dir_is_there(&dir)?,
+                "{} was removed while it was being made",
+                dir.display()
+            );
             return Ok(dir);
         }
         let staging = parent.join(format!(
             "{INDEX_STAGING_PREFIX}{name}.{}",
             uuid::Uuid::new_v4()
         ));
-        make_dir_0755(&staging)
+        // 0755 whatever the umask: under 077 the other of the two users was shut out.
+        crate::paths::mkdir_exact_at(&nix::fcntl::AT_FDCWD, staging.as_os_str(), 0o755, || {})
             .with_context(|| format!("making the directory {}", dir.display()))?;
         let published = rename_noreplace(&staging, &dir);
         // Gone after a rename; left when another process published the directory first.
         let _ = std::fs::remove_dir(&staging);
         match published {
             Ok(()) => Ok(dir),
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(dir),
+            Err(error)
+                if error.raw_os_error() == Some(libc::EEXIST)
+                    && self.shared_dir_is_there(&dir)? =>
+            {
+                Ok(dir)
+            }
             Err(error) => Err(error).with_context(|| format!("publishing {}", dir.display())),
         }
+    }
+
+    /// Whether there is a directory at `dir`, for root and the state directory's owner to share.
+    /// An error when something else is there: a link, which is not followed, or, to root, a
+    /// directory that is neither root's nor that owner's. This is a look at the name: the
+    /// callers use the directory by its path afterwards.
+    fn shared_dir_is_there(&self, dir: &Path) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let found = match std::fs::symlink_metadata(dir) {
+            Ok(found) => found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", dir.display()))
+            }
+        };
+        anyhow::ensure!(found.is_dir(), "{} is not a directory", dir.display());
+        if nix::unistd::geteuid().is_root() && found.uid() != 0 {
+            let owner = std::fs::metadata(self.dir())
+                .with_context(|| format!("inspecting {}", self.dir().display()))?
+                .uid();
+            anyhow::ensure!(
+                found.uid() == owner,
+                "{} is uid {}'s, not the state directory's owner's (uid {owner}) or root's",
+                dir.display(),
+                found.uid()
+            );
+        }
+        Ok(true)
     }
 
     /// Sweep the state directory (`cleanup_stale_state`) at most once an interval per
@@ -2440,13 +2506,6 @@ impl StateManager {
             if name.starts_with(INDEX_STAGING_PREFIX) {
                 continue;
             }
-            // A claim root is making for the owner, or one a killed root left, empty.
-            if name.starts_with(STAGED_PREFIX) {
-                if is_old(&entry) {
-                    let _ = std::fs::remove_dir(&path);
-                }
-                continue;
-            }
             let Ok(tokens) = std::fs::read_dir(&path) else {
                 continue;
             };
@@ -2814,19 +2873,10 @@ impl StateManager {
                 before.keep(&mut state);
                 state.last_updated = jiff::Timestamp::now();
 
-                // Write to temp file
+                // Written to a temporary file first, world-readable so non-root can list VMs.
                 let state_json = serde_json::to_string_pretty(&state)?;
-                std::fs::write(&temp_file, &state_json)
+                write_fresh(&temp_file, state_json.as_bytes())
                     .context("writing temp state file for update")?;
-
-                // Set permissions (world-readable so non-root can list VMs)
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let permissions = std::fs::Permissions::from_mode(0o644);
-                    std::fs::set_permissions(&temp_file, permissions)
-                        .context("setting file permissions on state file")?;
-                }
 
                 // Published whole (`publish_state`).
                 publish_state(&temp_file, &state_file, on_tmpfs)
@@ -5424,6 +5474,70 @@ mod tests {
         );
     }
 
+    /// A link at a state's temporary name is replaced, not written through, by a save and by an
+    /// update. RED BEFORE THE FIX: the file it led to was overwritten and made readable by
+    /// everyone.
+    #[tokio::test]
+    async fn a_link_at_a_states_temporary_name_is_not_written_through() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let state = named_state("vm-link", "link");
+        manager.save_state(&state).await.unwrap();
+        let mut wrong = Vec::new();
+        for write in ["save", "update"] {
+            let kept = elsewhere.path().join(write);
+            std::fs::write(&kept, "kept").unwrap();
+            std::fs::set_permissions(&kept, PermissionsExt::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_file(manager.temp_file("vm-link"));
+            std::os::unix::fs::symlink(&kept, manager.temp_file("vm-link")).unwrap();
+            if write == "save" {
+                manager.save_state(&state).await.unwrap();
+            } else {
+                manager.update_state("vm-link", |_| {}).await.unwrap();
+            }
+            let mode = std::fs::metadata(&kept).unwrap().permissions().mode() & 0o7777;
+            let published = std::fs::symlink_metadata(manager.state_file("vm-link")).unwrap();
+            let found = (
+                std::fs::read_to_string(&kept).unwrap() == "kept",
+                mode,
+                published.is_file(),
+            );
+            if found != (true, 0o600, true) {
+                wrong.push(format!(
+                    "{write}: kept, its mode, state is a file: {found:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The sweep of a dead process's claim removes the claim and its token. A link at a claim's
+    /// name goes too, and nothing where it leads. RED BEFORE THE FIX: every file in the
+    /// directory behind the link was removed, and the link stayed.
+    #[test]
+    fn the_sweep_of_a_claim_follows_no_link() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let bucket = manager.bucket_dir(NAMES_DIR, "ab").unwrap();
+        // No process has this PID.
+        let (real, link) = (
+            bucket.join(".claim.4000000000.1.vm-a"),
+            bucket.join(".claim.4000000000.1.vm-b"),
+        );
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("4000000000.1.vm-a"), "").unwrap();
+        std::fs::write(elsewhere.path().join("kept"), "").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        manager.sweep_name_index();
+        let left = (
+            real.exists(),
+            link.is_symlink(),
+            elsewhere.path().join("kept").exists(),
+        );
+        assert_eq!(left, (false, false, true), "the claim, the link, the file");
+    }
+
     /// An unparsable state is reported once per process, not by every listing.
     #[test]
     fn an_unparsable_state_is_warned_about_once() {
@@ -5441,8 +5555,8 @@ mod tests {
         assert_eq!(second, "", "the second listing warned again");
     }
 
-    /// The health monitor's write of the state, which a disk can keep waiting, leaves the
-    /// runtime's thread to the other tasks. `snapshot run` has one, and its VM's network is one
+    /// The health monitor's update of the state, which a disk or the state's lock can keep
+    /// waiting, leaves the runtime's thread to the other tasks. `snapshot run` has one, and its VM's network is one
     /// of those tasks.
     #[tokio::test]
     async fn a_state_write_that_waits_for_the_disk_stops_no_other_task() {
@@ -5452,20 +5566,30 @@ mod tests {
         manager.rename_replaces.set(false).unwrap();
         let state = named_state("vm-waits", "waits");
         manager.save_state(&state).await.unwrap();
-        let (go_on, written) = crate::utils::file_that_waits(&manager.temp_file("vm-waits"));
+        // The update waits until this lock is let go.
+        let held =
+            lock_state_file(&manager.lock_file("vm-waits"), FlockArg::LockExclusive).unwrap();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let told = wait
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok();
+            drop(held);
+            told
+        });
         let (previous, ()) = tokio::join!(
             manager.update_health_status("vm-waits", crate::state::HealthStatus::Healthy, None),
             async {
                 let _ = go_on.send(());
             }
         );
-        let (others_ran, written) = written.join().unwrap();
+        let others_ran = holder.join().unwrap();
         assert!(
             others_ran,
             "the write of the state held the runtime's thread"
         );
         assert_eq!(previous.unwrap(), Some(state.health_status));
-        let written: VmState = serde_json::from_slice(&written).unwrap();
+        let written = manager.load_state("vm-waits").await.unwrap();
         assert_eq!(written.health_status, crate::state::HealthStatus::Healthy);
     }
 
@@ -5832,30 +5956,42 @@ mod tests {
 #[cfg(all(test, feature = "privileged-tests"))]
 mod planted_link_tests {
     use super::*;
-    use std::os::unix::fs::{chown, symlink, MetadataExt};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
+
+    const OWNER: u32 = 54321;
+
+    /// A state directory of [`OWNER`]'s in a directory of root's, and its manager.
+    fn owners_state() -> (tempfile::TempDir, PathBuf, StateManager) {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        chown(&state, Some(OWNER), Some(OWNER)).unwrap();
+        let manager = StateManager::new(state.clone());
+        (root, state, manager)
+    }
+
+    fn token() -> NameToken {
+        NameToken {
+            pid: 1,
+            start: 1,
+            vm_id: "vm-1".to_string(),
+        }
+    }
 
     /// The state directory's owner can put a link to a directory of root's where root is about
     /// to make a bucket or a name claim. What root makes through it stays root's. RED BEFORE
     /// THE FIX: both were given to the state directory's owner, where the link leads.
     #[test]
     fn a_link_in_the_state_directory_gives_nothing_of_roots_away() {
-        const OWNER: u32 = 54321;
-        let root = tempfile::tempdir().unwrap();
-        let (state, victim) = (root.path().join("state"), root.path().join("victim"));
-        std::fs::create_dir(&state).unwrap();
+        let (root, state, manager) = owners_state();
+        let victim = root.path().join("victim");
         std::fs::create_dir(&victim).unwrap();
-        chown(&state, Some(OWNER), Some(OWNER)).unwrap();
-        let manager = StateManager::new(state.clone());
         let uid = |path: &Path| std::fs::symlink_metadata(path).unwrap().uid();
-        let token = NameToken {
-            pid: 1,
-            start: 1,
-            vm_id: "vm-1".to_string(),
-        };
         let claim_in = |bucket: &Path| {
             let (claim, slot) = (bucket.join(".claim.1.1.vm-1"), bucket.join("slot"));
             manager
-                .rename_claim_onto_slot("name", &token, &claim, &slot, || {})
+                .rename_claim_onto_slot("name", &token(), &claim, &slot, || {})
                 .unwrap();
             uid(&slot)
         };
@@ -5874,69 +6010,159 @@ mod planted_link_tests {
     }
 
     /// The state directory's owner can remove the empty directory root has just made for them
-    /// and put a directory of root's in its place, or have one at a claim's name before root
-    /// makes the claim. It stays root's. RED BEFORE THE FIX: both were given to them.
+    /// and put a directory of root's in its place. It stays root's. RED BEFORE THE FIX: it was
+    /// given to them.
     #[test]
     fn a_directory_put_where_root_made_one_stays_roots() {
-        const OWNER: u32 = 54321;
-        let root = tempfile::tempdir().unwrap();
-        let state = root.path().join("state");
-        std::fs::create_dir(&state).unwrap();
-        chown(&state, Some(OWNER), Some(OWNER)).unwrap();
-        let manager = StateManager::new(state.clone());
-        // A directory of root's, and a descriptor that finds it wherever it is moved.
-        let victim = |name: &str| {
-            let path = root.path().join(name);
-            std::fs::create_dir(&path).unwrap();
-            std::fs::write(path.join("kept"), "").unwrap();
-            (std::fs::File::open(&path).unwrap(), path)
-        };
-
-        let (staged_victim, from) = victim("one");
+        let (root, state, manager) = owners_state();
+        let from = root.path().join("one");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("kept"), "").unwrap();
+        // A descriptor finds it wherever it is moved.
+        let victim = std::fs::File::open(&from).unwrap();
         made_dir_hook::set(move |staged| {
             std::fs::remove_dir(staged).unwrap();
             std::fs::rename(&from, staged).unwrap();
         });
         manager.shared_dir(&state, NAMES_DIR).unwrap();
         assert!(!root.path().join("one").exists(), "the step did not run");
-
-        let (claim_victim, from) = victim("two");
-        let (claim, slot) = (state.join(".claim.1.1.vm-1"), state.join("slot"));
-        std::fs::rename(&from, &claim).unwrap();
-        let token = NameToken {
-            pid: 1,
-            start: 1,
-            vm_id: "vm-1".to_string(),
-        };
-        manager
-            .rename_claim_onto_slot("name", &token, &claim, &slot, || {})
-            .unwrap();
-
-        let uid = |file: &std::fs::File| file.metadata().unwrap().uid();
-        let given = (uid(&staged_victim), uid(&claim_victim));
-        assert_eq!(given, (0, 0), "uids of what was put there");
+        assert_eq!(victim.metadata().unwrap().uid(), 0);
     }
 
-    /// The sweep leaves a directory that is being made in a name bucket, and removes one a
-    /// killed root left there. RED WITHOUT THE CHECK: it removed the first as an empty name
-    /// slot, and the claim it is for would then fail.
+    /// Something can be at a claim's name before root makes the claim. Root writes nothing
+    /// through it and gives none of it away: a claim takes the place of a link, or of an
+    /// earlier claim, and fails on a directory it cannot remove. RED BEFORE THE FIX: the token
+    /// was written in the directory of root's behind the link, and in place of the file of
+    /// root's a link at the token's name led to, which was then readable by everyone.
     #[test]
-    fn the_sweep_removes_a_staged_claim_only_once_it_is_old() {
-        let root = tempfile::tempdir().unwrap();
-        let manager = StateManager::new(root.path().to_path_buf());
-        let bucket = manager.bucket_dir(NAMES_DIR, "ab").unwrap();
-        let (new, old) = (
-            bucket.join(".fcvm-staged.new"),
-            bucket.join(".fcvm-staged.old"),
-        );
-        std::fs::create_dir(&new).unwrap();
-        std::fs::create_dir(&old).unwrap();
-        let before = std::time::SystemTime::now() - SWEEP_EVERY * 2;
-        std::fs::File::open(&old)
-            .unwrap()
-            .set_modified(before)
+    fn nothing_at_a_claims_name_is_written_through() {
+        let mut wrong = Vec::new();
+        for plant in [
+            "a link",
+            "a directory of root's",
+            "a link at the token's name",
+        ] {
+            let (root, state, manager) = owners_state();
+            let victim = root.path().join("victim");
+            let kept = victim.join("kept");
+            std::fs::create_dir(&victim).unwrap();
+            std::fs::write(&kept, "root's").unwrap();
+            std::fs::set_permissions(&kept, PermissionsExt::from_mode(0o600)).unwrap();
+            let held = std::fs::File::open(&victim).unwrap();
+            let claim = state.join(".claim.1.1.vm-1");
+            match plant {
+                "a link" => symlink(&victim, &claim).unwrap(),
+                "a directory of root's" => std::fs::rename(&victim, &claim).unwrap(),
+                _ => {
+                    std::fs::create_dir(&claim).unwrap();
+                    chown(&claim, Some(OWNER), Some(OWNER)).unwrap();
+                    symlink(&kept, claim.join("1.1.vm-1")).unwrap();
+                }
+            }
+            let slot = state.join("slot");
+            let claimed = manager
+                .rename_claim_onto_slot("name", &token(), &claim, &slot, || {})
+                .is_ok();
+            // Wherever it is now.
+            let victim = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+            let kept = victim.join("kept");
+            let meta = std::fs::metadata(&kept).unwrap();
+            let found = (
+                claimed,
+                std::fs::read_dir(&victim).unwrap().count(),
+                std::fs::read_to_string(&kept).unwrap(),
+                (meta.uid(), meta.mode() & 0o7777),
+                held.metadata().unwrap().uid(),
+            );
+            let expected = (
+                plant != "a directory of root's",
+                1,
+                "root's".to_string(),
+                (0, 0o600),
+                0,
+            );
+            if found != expected {
+                wrong.push(format!("{plant}: {found:?}, expected {expected:?}"));
+            }
+            if claimed {
+                let made = std::fs::symlink_metadata(slot.join("1.1.vm-1"));
+                if !made.is_ok_and(|made| made.is_file()) {
+                    wrong.push(format!("{plant}: the token is not a file"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A claim root makes is the state directory's owner's with its token in it, both with
+    /// their modes, and one that is no longer the directory root made gets no token. RED
+    /// BEFORE THE FIX: the token stayed root's, and a swapped claim was not an error.
+    #[test]
+    fn a_claim_root_makes_changes_hands_with_its_token() {
+        let (root, state, manager) = owners_state();
+        let (claim, slot) = (state.join(".claim.1.1.vm-1"), state.join("slot"));
+        let mut seen = Vec::new();
+        manager
+            .rename_claim_onto_slot("name", &token(), &claim, &slot, || {
+                for path in [claim.clone(), claim.join("1.1.vm-1")] {
+                    let meta = std::fs::symlink_metadata(path).unwrap();
+                    seen.push((meta.uid(), meta.gid(), meta.mode() & 0o7777));
+                }
+            })
             .unwrap();
-        manager.sweep_name_index();
-        assert_eq!((new.exists(), old.exists()), (true, false));
+        assert_eq!(seen, [(OWNER, OWNER, 0o755), (OWNER, OWNER, 0o644)]);
+        std::fs::remove_dir_all(&slot).unwrap();
+
+        for plant in ["link", "directory"] {
+            let victim = root.path().join(plant);
+            std::fs::create_dir(&victim).unwrap();
+            std::fs::write(victim.join("kept"), "").unwrap();
+            let held = std::fs::File::open(&victim).unwrap();
+            made_dir_hook::set(move |made| {
+                std::fs::remove_dir(made).unwrap();
+                match plant {
+                    "link" => symlink(&victim, made).unwrap(),
+                    _ => std::fs::rename(&victim, made).unwrap(),
+                }
+            });
+            manager
+                .rename_claim_onto_slot("name", &token(), &claim, &slot, || {})
+                .expect_err(plant);
+            assert_eq!(held.metadata().unwrap().uid(), 0, "{plant}");
+            let inside = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+            assert_eq!(std::fs::read_dir(inside).unwrap().count(), 1, "{plant}");
+            if claim.is_symlink() {
+                std::fs::remove_file(&claim).unwrap();
+            }
+        }
+    }
+
+    /// A directory of the state directory that another process made first is used only when it
+    /// is a directory, of the state directory's owner or root. RED BEFORE THE FIX: whatever was
+    /// at the name was returned.
+    #[test]
+    fn a_directory_made_first_is_looked_at() {
+        let mut taken = Vec::new();
+        for first in ["the owner's", "root's", "another user's", "a link"] {
+            let (root, state, manager) = owners_state();
+            let (elsewhere, names) = (root.path().join("elsewhere"), state.join(NAMES_DIR));
+            std::fs::create_dir(&elsewhere).unwrap();
+            made_dir_hook::set(move |_| {
+                if first == "a link" {
+                    return symlink(&elsewhere, &names).unwrap();
+                }
+                std::fs::create_dir(&names).unwrap();
+                let uid = match first {
+                    "the owner's" => OWNER,
+                    "root's" => 0,
+                    _ => OWNER + 1,
+                };
+                chown(&names, Some(uid), Some(uid)).unwrap();
+            });
+            if manager.shared_dir(&state, NAMES_DIR).is_ok() {
+                taken.push(first);
+            }
+        }
+        assert_eq!(taken, ["the owner's", "root's"]);
     }
 }

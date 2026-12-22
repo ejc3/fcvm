@@ -163,24 +163,29 @@ fn make_with(parent: &impl AsFd, name: &str, uid: u32, gid: u32, mode: u32) -> R
     nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::from_bits_truncate(0o700))
         .with_context(|| format!("creating {staged}"))?;
     let made = (|| -> Result<bool> {
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            nix::unistd::fchownat(
-                parent,
-                staged.as_str(),
+        // Changed through a descriptor of the directory just made: the parent's owner can put
+        // something else at its name.
+        let dir = nix::fcntl::openat(
+            parent,
+            staged.as_str(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening {staged}"))?;
+        let root = nix::unistd::geteuid().is_root();
+        if root {
+            crate::storage::handover::ensure_new_dir(&dir, uid)?;
+        }
+        nix::sys::stat::fchmod(&dir, Mode::from_bits_truncate(mode))
+            .context("giving the bucket its parent's permission bits")?;
+        if root {
+            nix::unistd::fchown(
+                &dir,
                 Some(nix::unistd::Uid::from_raw(uid)),
                 Some(nix::unistd::Gid::from_raw(gid)),
-                AtFlags::AT_SYMLINK_NOFOLLOW,
             )
             .context("giving the bucket to its parent's owner")?;
         }
-        nix::sys::stat::fchmodat(
-            parent,
-            staged.as_str(),
-            Mode::from_bits_truncate(mode),
-            nix::sys::stat::FchmodatFlags::FollowSymlink,
-        )
-        .context("giving the bucket its parent's permission bits")?;
         match nix::fcntl::renameat2(
             parent,
             staged.as_str(),

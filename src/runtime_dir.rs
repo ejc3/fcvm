@@ -78,7 +78,7 @@
 use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// The tmpfs where root makes each user's base, `fcvm-<uid>`.
@@ -656,12 +656,8 @@ fn make_dir(dir: &Path, mode: u32, owner: (u32, u32), host: &Host) -> Result<()>
     if host.euid == 0 && owner.0 != 0 {
         return make_owned_dir(dir, mode, owner);
     }
-    match std::fs::DirBuilder::new().mode(mode).create(dir) {
-        Ok(()) => {
-            // The umask cleared some of the bits.
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("setting the mode of {}", dir.display()))
-        }
+    match crate::paths::mkdir_exact_at(&nix::fcntl::AT_FDCWD, dir.as_os_str(), mode, || {}) {
+        Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error).with_context(|| format!("making {}", dir.display())),
     }
@@ -781,18 +777,14 @@ pub fn make_own_vm_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("reading {}", vm_dir.display()))?
         .uid();
     check_dir(&vm_dir.join(bucket), &[holder, 0])?;
-    std::fs::DirBuilder::new()
-        .mode(0o755)
-        .create(dir)
+    crate::paths::mkdir_exact_at(&nix::fcntl::AT_FDCWD, dir.as_os_str(), 0o755, || {})
+        .map(drop)
         .with_context(|| {
             format!(
                 "creating the VM's runtime directory {} (one that exists is another VM's)",
                 dir.display()
             )
-        })?;
-    // The umask may have cleared bits, never added them; set the mode it asked for.
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("setting the mode of {}", dir.display()))
+        })
 }
 
 /// Make this boot's runtime directory, its place and for a place under a base the base,
@@ -1004,14 +996,11 @@ pub fn remove_earlier_boots_as_root(data_dir: &Path, runtime: Option<&Path>, hos
 /// boot at most, and one cut short by a host crash would have every command refuse the
 /// store until someone removed it.
 fn publish(path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write;
     let dir = path.parent().context("a marker has a directory")?;
     let temp = dir.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(content)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        file.sync_all()?;
+        crate::storage::handover::write_new_file(&nix::fcntl::AT_FDCWD, &temp, content)?
+            .sync_all()?;
         std::fs::rename(&temp, path)?;
         std::fs::File::open(dir)?.sync_all()
     })();
@@ -1036,12 +1025,7 @@ fn remove_old_entries(store: &Path) -> Result<()> {
     let mut _names = None;
     if !scan.layout_1.is_empty() {
         let path = store.join("names.lock");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o666)
-            .open(&path)
+        let file = crate::utils::open_lock_file_for_all_users(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         _names = Some(Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(
             |(_, error)| {
@@ -1192,18 +1176,16 @@ pub fn bind(
     let owner = store_owner(data_dir)?;
     make_dir(&store, 0o755, owner, host)?;
     let lock_path = store.join(BINDING_LOCK);
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o666)
-        .open(&lock_path)
-        .or_else(|_| std::fs::File::open(&lock_path))
+    // Root and the store's owner can each open one the other made. One an older fcvm made
+    // under a umask that kept the other from writing it is opened for reading.
+    let lock_file = crate::utils::open_lock_file_for_all_users(&lock_path)
+        .or_else(|_| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&lock_path)
+        })
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    // Whatever the umask, so root and the store's owner can each open one the other made.
-    // It fails for the one who does not own the file, which changes nothing.
-    let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o666));
     let _lock = Flock::lock(lock_file, FlockArg::LockExclusive)
         .map_err(|(_, error)| error)
         .with_context(|| format!("locking {}", lock_path.display()))?;
@@ -1423,6 +1405,7 @@ fn orphaned(dir: &Path, this_boot: &std::ffi::OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn host(boot: &str) -> Host {
         Host {
@@ -1591,6 +1574,26 @@ mod tests {
             vm,
             "found"
         );
+    }
+
+    /// A link at the binding lock's name is refused. RED BEFORE THE FIX: the lock was opened
+    /// through it, and the file it led to made writable by everyone.
+    #[test]
+    fn a_link_at_the_binding_locks_name_is_not_followed() {
+        let fixture = Fixture::new();
+        let kept = fixture.data.join("kept");
+        std::fs::create_dir(fixture.store()).unwrap();
+        std::fs::write(&kept, "").unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&kept, fixture.store().join(BINDING_LOCK)).unwrap();
+        let bound = bind(
+            &fixture.data,
+            &fixture.runtime(),
+            Access::Write,
+            &host("boot-1"),
+        );
+        let mode = std::fs::metadata(&kept).unwrap().mode() & 0o7777;
+        assert_eq!((mode, bound.is_err()), (0o600, true));
     }
 
     /// A VM's own runtime directory is 0755 whatever the umask. RED BEFORE THE FIX
