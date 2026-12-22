@@ -2562,6 +2562,14 @@ mod tests {
         assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "given away");
         let error = format!("{:#}", refused.unwrap_err());
         assert!(error.contains("without symbolic links"), "{error}");
+        // Only a link is answered with that advice.
+        let missing = root.path().join("missing");
+        let error = format!("{:#}", make(&missing.join("boot-1")).unwrap_err());
+        assert!(
+            error.contains(&format!("opening {}", missing.display())),
+            "{error}"
+        );
+        assert!(!error.contains("symbolic links"), "{error}");
 
         // The parent swapped once it is open: the directory is made in the one opened.
         let (store, aside) = (theirs.join("store"), theirs.join("aside"));

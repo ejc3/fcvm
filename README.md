@@ -567,7 +567,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FCVM_DATA_DIR` | `/mnt/fcvm-btrfs` | Base directory for all data |
-| `FCVM_RUNTIME_DIR` | `/run/fcvm-<uid>` if it exists or as root, else under the data directory | Where each data directory keeps its VM states and namespace pool |
+| `FCVM_RUNTIME_DIR` | `/run/fcvm-<uid>` if it exists or as root, else under the data directory | Where each data directory keeps its VM states and namespace pool. When root starts VMs in another user's data directory, a base that user does not own must be named by a path without symbolic links |
 | `FCVM_NO_SNAPSHOT` | unset | `1` to disable snapshot creation (same as `--no-snapshot`) |
 | `FCVM_NO_WRITEBACK_CACHE` | unset | `1` to mount read-write `--map` volumes without the FUSE writeback cache |
 | `FCVM_SNAPSHOT_CONCURRENCY` | `10` | Max concurrent snapshot creations |

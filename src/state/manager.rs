@@ -1,3 +1,4 @@
+use crate::storage::handover::STAGED_PREFIX;
 use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use std::path::{Path, PathBuf};
@@ -93,26 +94,67 @@ const SWEEP_EVERY: std::time::Duration = crate::sweep::STATE.every;
 /// (`StateManager::index_dir`).
 const INDEX_STAGING_PREFIX: &str = ".index-staging.";
 
-/// Hand the directory `dir`, just made in the state directory or a bucket of it, to the owner
-/// of the directory it is in, when this process is root and the owner is not. That is the
-/// state directory's owner, whom every directory below it was handed to. The directory is
-/// opened without following a link and handed only if it is in the one that names the owner
-/// (`storage::handover::hand_new_file`), so a link planted on the way to it gives nothing
-/// away. A refusal (a fuse-pipe mapped store refuses chown) is logged: the owner's next write
-/// then fails with a clear EACCES.
-fn hand_index_dir(dir: &Path) {
-    use nix::fcntl::OFlag;
-    match nix::fcntl::open(
-        dir,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    ) {
-        Ok(fd) => crate::storage::handover::hand_new_file(&fd, dir),
-        Err(error) => tracing::warn!(
-            dir = %dir.display(),
-            %error,
-            "cannot hand an index directory to the state directory's owner"
-        ),
+/// Whether `entry` was last changed longer ago than a sweep's interval, so that nobody is still
+/// making it.
+fn is_old(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > SWEEP_EVERY)
+}
+
+/// Make the directory `dir`, in the state directory or below it, mode 0755 for the owner of the
+/// directory it is in, when this process is root and the owner is not. That is the state
+/// directory's owner, whom every directory below it was made for. It is theirs before it has
+/// its name, and nothing they put at the private name or at `dir` is given away
+/// (`storage::handover::make_dir_for_with`): a directory already at `dir` stands as it is.
+///
+/// False when it is not this function's to make, or could not be made that way (a fuse-pipe
+/// mapped store refuses chown, an NFS client RENAME_NOREPLACE), which is logged. The caller
+/// then makes a plain one: root's, where the owner's next write fails with a clear EACCES.
+fn make_dir_for_owner(dir: &Path) -> bool {
+    use crate::storage::handover::{make_dir_for_with, OwnedDir};
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return false;
+    };
+    let Some(owned) = OwnedDir::open(parent) else {
+        return false;
+    };
+    let made = |_staged: &str| {
+        #[cfg(all(test, feature = "privileged-tests"))]
+        made_dir_hook::run(&parent.join(_staged));
+    };
+    match make_dir_for_with(&owned.dir, name, dir, owned.heir, Some(0o755), made, || {}) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %format!("{error:#}"),
+                "cannot make an index directory for the state directory's owner, so it is root's"
+            );
+            false
+        }
+    }
+}
+
+/// Tests run a step right after root has made a directory for the state directory's owner
+/// under its private name, where that user can put another directory there.
+#[cfg(all(test, feature = "privileged-tests"))]
+mod made_dir_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+    type Step = Box<dyn FnOnce(&Path)>;
+    thread_local!(static STEP: RefCell<Option<Step>> = const { RefCell::new(None) });
+    /// Run `step` once, with the private path of the next directory this thread makes.
+    pub(super) fn set(step: impl FnOnce(&Path) + 'static) {
+        STEP.with(|s| *s.borrow_mut() = Some(Box::new(step)));
+    }
+    pub(super) fn run(staged: &Path) {
+        if let Some(step) = STEP.with(|s| s.borrow_mut().take()) {
+            step(staged);
+        }
     }
 }
 
@@ -1713,20 +1755,19 @@ impl StateManager {
         before_rename: impl FnOnce(),
     ) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        match make_dir_0755(claim) {
-            Ok(()) => {}
-            // This process's own, from an earlier attempt: no other process has this
-            // PID, start time and vm_id.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("making the claim directory {}", claim.display()))
+        // The state directory's owner must be able to remove the token once this process is
+        // gone, as root can remove the owner's.
+        if !make_dir_for_owner(claim) {
+            match make_dir_0755(claim) {
+                Ok(()) => {}
+                // This process's own, from an earlier attempt: no other process has this
+                // PID, start time and vm_id.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("making the claim directory {}", claim.display()))
+                }
             }
-        }
-        if nix::unistd::geteuid().is_root() {
-            // The state directory's owner must be able to remove the token once this
-            // process is gone, as root can remove the owner's.
-            hand_index_dir(claim);
         }
         let token_path = claim.join(token.file_name());
         let content = serde_json::json!({
@@ -1931,15 +1972,15 @@ impl StateManager {
                 return Err(error).with_context(|| format!("inspecting {}", dir.display()))
             }
         }
+        if make_dir_for_owner(&dir) {
+            return Ok(dir);
+        }
         let staging = parent.join(format!(
             "{INDEX_STAGING_PREFIX}{name}.{}",
             uuid::Uuid::new_v4()
         ));
         make_dir_0755(&staging)
             .with_context(|| format!("making the directory {}", dir.display()))?;
-        if nix::unistd::geteuid().is_root() {
-            hand_index_dir(&staging);
-        }
         let published = rename_noreplace(&staging, &dir);
         // Gone after a rename; left when another process published the directory first.
         let _ = std::fs::remove_dir(&staging);
@@ -2262,17 +2303,10 @@ impl StateManager {
                 continue;
             };
             for entry in entries.flatten() {
-                let is_staging = entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(INDEX_STAGING_PREFIX));
-                let old = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age > SWEEP_EVERY);
-                if is_staging && old {
+                let is_staging = entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(INDEX_STAGING_PREFIX) || name.starts_with(STAGED_PREFIX)
+                });
+                if is_staging && is_old(&entry) {
                     // A directory being made, or the layout marker's temporary file.
                     if std::fs::remove_dir(entry.path()).is_err() {
                         let _ = std::fs::remove_file(entry.path());
@@ -2404,6 +2438,13 @@ impl StateManager {
                 continue;
             }
             if name.starts_with(INDEX_STAGING_PREFIX) {
+                continue;
+            }
+            // A claim root is making for the owner, or one a killed root left, empty.
+            if name.starts_with(STAGED_PREFIX) {
+                if is_old(&entry) {
+                    let _ = std::fs::remove_dir(&path);
+                }
                 continue;
             }
             let Ok(tokens) = std::fs::read_dir(&path) else {
@@ -5830,5 +5871,72 @@ mod planted_link_tests {
         manager.shared_dir(&link, "ab").unwrap();
         let made = (uid(&victim.join("ab")), claim_in(&link));
         assert_eq!(made, (0, 0), "uids of the bucket and of the claim");
+    }
+
+    /// The state directory's owner can remove the empty directory root has just made for them
+    /// and put a directory of root's in its place, or have one at a claim's name before root
+    /// makes the claim. It stays root's. RED BEFORE THE FIX: both were given to them.
+    #[test]
+    fn a_directory_put_where_root_made_one_stays_roots() {
+        const OWNER: u32 = 54321;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        chown(&state, Some(OWNER), Some(OWNER)).unwrap();
+        let manager = StateManager::new(state.clone());
+        // A directory of root's, and a descriptor that finds it wherever it is moved.
+        let victim = |name: &str| {
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("kept"), "").unwrap();
+            (std::fs::File::open(&path).unwrap(), path)
+        };
+
+        let (staged_victim, from) = victim("one");
+        made_dir_hook::set(move |staged| {
+            std::fs::remove_dir(staged).unwrap();
+            std::fs::rename(&from, staged).unwrap();
+        });
+        manager.shared_dir(&state, NAMES_DIR).unwrap();
+        assert!(!root.path().join("one").exists(), "the step did not run");
+
+        let (claim_victim, from) = victim("two");
+        let (claim, slot) = (state.join(".claim.1.1.vm-1"), state.join("slot"));
+        std::fs::rename(&from, &claim).unwrap();
+        let token = NameToken {
+            pid: 1,
+            start: 1,
+            vm_id: "vm-1".to_string(),
+        };
+        manager
+            .rename_claim_onto_slot("name", &token, &claim, &slot, || {})
+            .unwrap();
+
+        let uid = |file: &std::fs::File| file.metadata().unwrap().uid();
+        let given = (uid(&staged_victim), uid(&claim_victim));
+        assert_eq!(given, (0, 0), "uids of what was put there");
+    }
+
+    /// The sweep leaves a directory that is being made in a name bucket, and removes one a
+    /// killed root left there. RED WITHOUT THE CHECK: it removed the first as an empty name
+    /// slot, and the claim it is for would then fail.
+    #[test]
+    fn the_sweep_removes_a_staged_claim_only_once_it_is_old() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = StateManager::new(root.path().to_path_buf());
+        let bucket = manager.bucket_dir(NAMES_DIR, "ab").unwrap();
+        let (new, old) = (
+            bucket.join(".fcvm-staged.new"),
+            bucket.join(".fcvm-staged.old"),
+        );
+        std::fs::create_dir(&new).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let before = std::time::SystemTime::now() - SWEEP_EVERY * 2;
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        manager.sweep_name_index();
+        assert_eq!((new.exists(), old.exists()), (true, false));
     }
 }

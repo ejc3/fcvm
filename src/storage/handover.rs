@@ -34,6 +34,9 @@ use anyhow::{Context, Result};
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::Mode;
 
+/// The prefix of a directory [`make_dir_for`] is making, before it is renamed to its name.
+pub const STAGED_PREFIX: &str = ".fcvm-staged.";
+
 /// The user that root hands what it makes in one directory to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heir {
@@ -78,10 +81,10 @@ impl OwnedDir {
         })
     }
 
-    /// Give the open entry `entry` to the owner, if it is what this directory holds at `name`
-    /// and is as root made it: a directory, or a regular file with no other name, which
-    /// would be given away too.
-    fn hand_entry(&self, name: &OsStr, entry: &impl AsFd) -> Result<()> {
+    /// Give the open file `file` to the owner, if it is what this directory holds at `name` and
+    /// a regular file with no other name, which would be given away too. A directory is
+    /// never handed after it is made: [`make_dir_for`] makes it for its owner.
+    fn hand_entry(&self, name: &OsStr, file: &impl AsFd) -> Result<()> {
         let held = nix::fcntl::openat(
             &self.dir,
             name,
@@ -89,17 +92,17 @@ impl OwnedDir {
             Mode::empty(),
         )
         .context("looking for it in the directory its path names now")?;
-        let (held, stat) = (nix::sys::stat::fstat(&held)?, nix::sys::stat::fstat(entry)?);
+        let (held, stat) = (nix::sys::stat::fstat(&held)?, nix::sys::stat::fstat(file)?);
         anyhow::ensure!(
             (held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino),
             "it is not in the directory its path names now"
         );
-        match stat.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => {}
-            libc::S_IFREG => anyhow::ensure!(stat.st_nlink == 1, "it has another name"),
-            _ => anyhow::bail!("it is neither a regular file nor a directory"),
-        }
-        Ok(self.heir.hand_file(entry)?)
+        anyhow::ensure!(
+            stat.st_mode & libc::S_IFMT == libc::S_IFREG,
+            "it is not a regular file"
+        );
+        anyhow::ensure!(stat.st_nlink == 1, "it has another name");
+        Ok(self.heir.hand_file(file)?)
     }
 }
 
@@ -145,13 +148,12 @@ impl Heir {
     }
 }
 
-/// Hand the open file or directory `entry`, just made at `path`, to the owner of the directory
-/// it is in when this process is root and the owner is not ([`OwnedDir`]), before the caller
+/// Hand the open file `file`, just made at `path`, to the owner of the directory it is in when this process is root and the owner is not ([`OwnedDir`]), before the caller
 /// renames it into place. One that is not in the directory `path` leads to now, and a file
 /// with another name, stay root's. That, and a refused chown (a fuse-pipe mapped store), is
 /// logged.
-pub fn hand_new_file(entry: &impl AsFd, path: &Path) {
-    if let Err(error) = try_hand_new_file(entry, path) {
+pub fn hand_new_file(file: &impl AsFd, path: &Path) {
+    if let Err(error) = try_hand_new_file(file, path) {
         tracing::warn!(
             path = %path.display(),
             error = %format!("{error:#}"),
@@ -161,12 +163,12 @@ pub fn hand_new_file(entry: &impl AsFd, path: &Path) {
 }
 
 /// [`hand_new_file`], returning what it would log.
-pub fn try_hand_new_file(entry: &impl AsFd, path: &Path) -> Result<()> {
+pub fn try_hand_new_file(file: &impl AsFd, path: &Path) -> Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(());
     };
     match OwnedDir::open(dir) {
-        Some(owned) => owned.hand_entry(name, entry),
+        Some(owned) => owned.hand_entry(name, file),
         None => Ok(()),
     }
 }
@@ -200,13 +202,17 @@ pub fn open_to_make_for(dir: &Path, heir: Heir) -> Result<OwnedFd> {
     let how = nix::fcntl::OpenHow::new()
         .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
         .resolve(nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS);
-    nix::fcntl::openat2(nix::fcntl::AT_FDCWD, dir, how).with_context(|| {
-        format!(
-            "opening {} to make a directory for uid {} in it: it is not theirs, so it must be \
-             named by a path without symbolic links",
-            dir.display(),
-            heir.uid
-        )
+    nix::fcntl::openat2(nix::fcntl::AT_FDCWD, dir, how).map_err(|errno| {
+        let opening = format!("opening {}", dir.display());
+        anyhow::Error::new(errno).context(if errno == nix::errno::Errno::ELOOP {
+            format!(
+                "{opening} to make a directory for uid {} in it: it is not theirs, so it must \
+                 be named by a path without symbolic links",
+                heir.uid
+            )
+        } else {
+            opening
+        })
     })
 }
 
@@ -222,7 +228,7 @@ pub fn make_dir_for_with(
     made: impl FnOnce(&str),
     publishing: impl FnOnce(),
 ) -> Result<()> {
-    let staged = format!(".fcvm-staged.{}", uuid::Uuid::new_v4().simple());
+    let staged = format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4().simple());
     let context = || format!("making {} for uid {}", path.display(), heir.uid);
     let mode = 0o777 & !crate::utils::process_umask()?;
     nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::S_IRWXU).with_context(context)?;
