@@ -432,3 +432,17 @@ test("a host reached through a dropped socket that sends no keyframe is given up
   expect(w.blank).toBe(0);
   expect(w.fell).toBe(0);
 });
+
+test("a new host that opens and sends no keyframe is given up, and the old one keeps serving", async ({ page }) => {
+  const a = await newHost(200, "starts-a", "starts");
+  await setHosts([a.entry]);
+  await openStarts(page);
+  await waitServing(page, a.entry.url!);
+  await waitForBoard(page, 100);
+  const silent = await newHost(200, "starts-silent", "starts", { silent: true });
+  await setHosts([silent.entry, a.entry]);
+  await expect.poll(async () => (await client(page)).failures, { timeout: 60_000 }).toBeGreaterThan(0);
+  const held = await client(page);
+  expect(held.url).toBe(a.entry.url);
+  expect(held.connected).toBe(true);
+});
