@@ -2818,3 +2818,44 @@ async fn a_starts_only_agent_refuses_the_walls_and_a_rate_must_be_given() {
     assert_eq!(agent.starts_rate, Some(300));
     assert!(!agent.starts_only);
 }
+
+/// The words the renders image's build writes for its Starts role (starts.env, from
+/// fleet/ami/renders/renders.conf) are ones this agent takes, and make a Starts-only host of it.
+#[test]
+fn the_renders_images_starts_words_make_a_starts_only_agent() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        agent: fcvm::cli::FleetAgentArgs,
+    }
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/fleet/ami/renders");
+    let script = "import importlib.util, pathlib, sys\n\
+        spec = importlib.util.spec_from_file_location('c', sys.argv[1] + '/host-check.py')\n\
+        c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)\n\
+        print(c.starts_env(c.read_conf(pathlib.Path(sys.argv[1], 'renders.conf').read_text())))";
+    let out = std::process::Command::new("python3")
+        .args(["-B", "-c", script, recipe])
+        .output()
+        .expect("python3 runs the image's own check");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = String::from_utf8(out.stdout).unwrap();
+    let words = env
+        .split_once("STARTS_AGENT_ARGS=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("starts.env holds the agent's words")
+        .0;
+    // The unit's words with a validation boot's connection, the only other argument there.
+    let argv = ["fleet-agent", "--stdio"]
+        .into_iter()
+        .chain(words.split_whitespace());
+    let agent = <Cli as clap::Parser>::try_parse_from(argv)
+        .unwrap_or_else(|e| panic!("{words}: {e}"))
+        .agent;
+    assert!(agent.starts_only && agent.starts_image.is_some() && agent.starts_rate.is_some());
+    assert!(agent.ipv6_prefix_from_imds && agent.public_ipv4_from_imds);
+    assert!(!agent.renders && agent.gpus.is_none() && agent.aggregate_port.is_none());
+}

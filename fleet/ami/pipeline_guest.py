@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import signal
@@ -26,8 +27,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -58,7 +61,7 @@ PHASE_STEPS = {
     ("tile", "bake"): {"clean"},
     ("renders", "prep"): {"packages", "settings", "units", "checkout", "compile", "host-kernel", "carry"},
     ("renders", "build"): {"store", "checkout", "compile", "setup-default", "bench-image", "kitesurf",
-                           "agent-env", "agent-check"},
+                           "starts-image", "agent-env", "agent-check"},
     ("renders", "bake"): {"units", "prune", "pack", "clean"},
 }
 STEP_LINE = re.compile(r"STEP ([a-z][a-z0-9-]{0,31}) start=(\d{1,12}) seconds=(\d{1,9})( failed)?")
@@ -67,7 +70,7 @@ STEP_TOTAL = re.compile(r"PHASE ([a-z]{1,16}) start=(\d{1,12}) seconds=(\d{1,9})
 # byte (build-ami.sh's guard proof). The renders host shares the GPU host's store unit.
 GUARDED_UNITS = {"fcvm-fleet-agent.service": "host", "fcvm-fleet-store.service": "host",
                  "fcvm-fleet-renderer.service": "tile", "fcvm-fleet-nginx.service": "tile",
-                 "fcvm-fleet-renders-agent.service": "renders"}
+                 "fcvm-fleet-renders-agent.service": "renders", "fcvm-fleet-starts-agent.service": "renders"}
 RENDERS_RECORD = Path("/etc/fcvm-fleet/renders-build.json")
 RENDERS_CONF = Path("/etc/fcvm-fleet/renders.conf")
 
@@ -300,7 +303,7 @@ def tile_ready():
 
 def clean_identity():
     # These are pipeline-owned paths on fresh factory instances, never user homes.
-    for name in ("/etc/fcvm-fleet/agent.env", "/var/lib/fleet-ami/env",
+    for name in ("/etc/fcvm-fleet/agent.env", "/etc/fcvm-fleet/starts-agent.env", "/var/lib/fleet-ami/env",
                  "/etc/systemd/system/fcvm-fleet-tls.service.d/20-pipeline-tls.conf"):
         Path(name).unlink(missing_ok=True)
     for root in (Path("/etc/fcvm-fleet/tls"), Path("/etc/fcvm-fleet/scene"), TLS):
@@ -313,7 +316,7 @@ def clean_identity():
 
 
 def sanitized():
-    forbidden = ["/etc/fcvm-fleet/agent.env", "/var/lib/fleet-ami/env",
+    forbidden = ["/etc/fcvm-fleet/agent.env", "/etc/fcvm-fleet/starts-agent.env", "/var/lib/fleet-ami/env",
         "/root/.aws/credentials", "/root/.git-credentials", "/home/ubuntu/.aws/credentials",
         "/home/ubuntu/.git-credentials", "/root/.codex/auth.json", "/home/ubuntu/.codex/auth.json"]
     need(not any(Path(name).exists() for name in forbidden), "factory image contains enrollment or personal credentials")
@@ -748,6 +751,18 @@ RENDERS_FAILURES_MAX = 40
 RENDERS_UNIT = Path("/etc/systemd/system/fcvm-fleet-renders-agent.service")
 # The transient unit the cold boot starts the image's agent unit's words in.
 RENDERS_UNIT_CHECK = "fcvm-fleet-renders-unit-check"
+# The Starts role's unit, the file its user data writes, and the transient unit the cold boot
+# starts its words in.
+STARTS_UNIT = Path("/etc/systemd/system/fcvm-fleet-starts-agent.service")
+STARTS_AGENT_ENV = "/etc/fcvm-fleet/starts-agent.env"
+STARTS_UNIT_CHECK = "fcvm-fleet-starts-unit-check"
+# Guards against a hang, none a measure of the demo: its first report follows a base VM's boot and
+# snapshot in each of its stores.
+STARTS_REPORT_SECONDS = 900
+STARTS_BOARD_SECONDS = 300
+STARTS_STOP_SECONDS = 180
+# The receipts the proof waits for: one for each admission slot of the demo's four stores.
+STARTS_RECEIPTS = 128
 # renders_agent_check.py's running case (Check.running_cases), in its order: without the frame
 # socket (the unit proof, which runs the check itself), and with it (make
 # test-fleet-renders-agent, whose renders_bench.sh serves it on a loopback port by default).
@@ -862,10 +877,11 @@ def renders_agent_proof():
         return check_verdict(done.returncode, check + ".agent-check.json", expected)
 
 
-def unit_command(unit_text, agent_env, name):
+def unit_command(unit_text, agent_env, name, installed_env="/etc/fcvm-fleet/agent.env"):
     """The installed agent unit as a transient unit `name` on the caller's pipes: every setting of
-    its [Service] section as a property, its agent.env replaced by `agent_env`, and its ExecStart's
-    words, which systemd-run expands from the environment files as the unit's ExecStart is."""
+    its [Service] section as a property, `installed_env` (the user data's file) replaced by
+    `agent_env`, and its ExecStart's words, which systemd-run expands from the environment files as
+    the unit's ExecStart is."""
     service = unit_text.split("[Service]\n", 1)[1].split("\n[", 1)[0]
     props, command = [], None
     for line in service.splitlines():
@@ -875,7 +891,7 @@ def unit_command(unit_text, agent_env, name):
         if key == "ExecStart":
             command = value.split()
             continue
-        if key == "EnvironmentFile" and value == "/etc/fcvm-fleet/agent.env":
+        if key == "EnvironmentFile" and value == installed_env:
             value = agent_env
         props += ["-p", key + "=" + value]
     need(command, "the agent unit has no ExecStart")
@@ -968,16 +984,141 @@ def renders_unit_proof():
     return passed and verify.returncode == 0, failures
 
 
+def starts_hello_problems(hello):
+    """Why this hello is not one of a host that runs only the Starts demo."""
+    if hello.get("type") != "hello":
+        return ["the Starts agent's first message is no hello"]
+    problems = []
+    if hello.get("starts_only") is not True:
+        problems.append("the hello does not say the host runs only the Starts demo")
+    offered = [key for key in ("gpus", "capacity", "phones", "windows", "minecraft", "potato_players", "renders")
+               if hello.get(key)]
+    if offered:
+        problems.append("the Starts-only hello offers " + ", ".join(offered))
+    return problems
+
+
+def stage_smoke():
+    spec = importlib.util.spec_from_file_location("stage_smoke", AMI.parent / "coord/stage-smoke.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def starts_receipts(url):
+    """The failures of a viewer of the board at `url`, the agent's own listener on this host: the
+    viewer smoke's check of a Starts stream (stage-smoke.py prove_starts), for STARTS_RECEIPTS
+    verified receipts. The demo launches VMs only while a viewer is connected."""
+    smoke = stage_smoke()
+    address = urllib.parse.urlsplit(url)
+    probe = smoke.Probe("starts", "starts", "v4")
+    try:
+        # The smoke's client takes wss URLs; this listener is plain, so its opener adds no TLS.
+        connection = smoke.Socket(f"wss://127.0.0.1:{address.port}{address.path}",
+                                  opener=lambda host, port: socket.create_connection((host, port), timeout=20))
+        with connection.s:
+            smoke.prove_starts(connection, time.monotonic() + STARTS_BOARD_SECONDS, probe, least=STARTS_RECEIPTS)
+    except Exception as error:
+        return [f"the Starts board failed at its {probe.step}: {smoke.describe(error) or 'an unexpected error'}"]
+    return []
+
+
+def starts_talk(receive, send, receipts=starts_receipts):
+    """The coordinator's side of the Starts agent's connection. `receive(seconds)` gives its next
+    message, or None when the connection ended or nothing came. The agent reports the board once
+    the demo serves it with the coordinator's admission keys, which come with the scene."""
+    hello = receive(STARTS_REPORT_SECONDS)
+    if hello is None:
+        return ["the Starts agent sent no hello"]
+    problems = starts_hello_problems(hello)
+    if problems:
+        return problems
+    send({"type": "scene", "epoch_unix_ms": 0, "image_aspect": 1.0, "camera": [], "time_of_day": 0.0, "words": [],
+          "lights": [], "admit_keys": [secrets.token_hex(32)]})
+    while (message := receive(STARTS_REPORT_SECONDS)) is not None:
+        if message.get("type") == "starts_stopped":
+            return ["the Starts demo stopped before it was seen serving"]
+        if message.get("type") == "starts":
+            url = message.get("stream_url")
+            if not isinstance(url, str) or not re.fullmatch(r"ws://[^/]+:\d+/starts/v1", url):
+                return ["the Starts report names no address"]
+            return receipts(url)
+    return ["the Starts agent sent no report that the demo is served"]
+
+
+def starts_unit_proof():
+    """(passed, failures): the image's own Starts unit, as a Starts host starts it.
+    systemd-analyze verify accepts the installed unit, and its own words ([Service] settings,
+    ExecStart, the image's starts.env, and a validation starts-agent.env whose only argument is
+    --stdio) say the hello of a host that runs only the demo, report the board served, and give
+    verified receipts of VMs started here, from base snapshots made here; then the agent ends with
+    its connection and leaves no VM."""
+    verify = subprocess.run(["systemd-analyze", "verify", str(STARTS_UNIT)], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=120)
+    failures = [] if verify.returncode == 0 else ["systemd-analyze verify refused the Starts unit"]
+    with tempfile.TemporaryDirectory(dir="/mnt/fcvm-btrfs") as tmp:
+        env = Path(tmp, "starts-agent.env")
+        env.write_text('FLEET_AGENT_ARGS="--stdio"\n')
+        command = unit_command(STARTS_UNIT.read_text(), str(env), STARTS_UNIT_CHECK, STARTS_AGENT_ENV)
+        # The agent's log names the host's addresses: it stays on the validator, in its journal's place.
+        with open(Path(tmp, "agent.log"), "wb") as log:
+            agent = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+            messages = queue.Queue()
+
+            def read():
+                with agent.stdout:
+                    for line in agent.stdout:
+                        with contextlib.suppress(ValueError):
+                            message = json.loads(line)
+                            if isinstance(message, dict):
+                                messages.put(message)
+                messages.put(None)
+
+            threading.Thread(target=read, daemon=True).start()
+
+            def receive(seconds):
+                with contextlib.suppress(queue.Empty):
+                    return messages.get(timeout=seconds)
+
+            def send(message):
+                with contextlib.suppress(BrokenPipeError):
+                    agent.stdin.write(json.dumps(message).encode() + b"\n")
+                    agent.stdin.flush()
+
+            try:
+                failures += starts_talk(receive, send)
+                with contextlib.suppress(BrokenPipeError):
+                    agent.stdin.close()
+                try:
+                    code = agent.wait(timeout=STARTS_STOP_SECONDS)
+                    if code != 0:
+                        failures.append(f"the Starts agent exited {code} when its connection ended")
+                except subprocess.TimeoutExpired:
+                    failures.append("the Starts agent did not end with its connection")
+            finally:
+                if agent.poll() is None:
+                    subprocess.run(["systemctl", "stop", STARTS_UNIT_CHECK], stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=STARTS_STOP_SECONDS)
+                    agent.kill()
+                    agent.wait()
+        # The clones are in cgroups of their own, outside the unit's: each ends with its parent.
+        left = subprocess.run(["pgrep", "-x", "firecracker"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60).stdout.split()
+        if left:
+            failures.append(f"the Starts agent left {len(left)} VMs running")
+    return not failures, failures
+
+
 # Proofs a renders validator runs only when asked (the cold boot). The frame server's viewer
 # acceptance is added here, and in pipeline.py RENDERS_COLD_PROOFS, once it exists.
-RENDERS_PROOFS = ("renders-agent", "renders-unit")
+RENDERS_PROOFS = ("renders-agent", "renders-unit", "starts-unit")
 
 
 def verify_renders(*proofs):
     """A renders image's validation boot: the security proofs every image carries, its units up in
     order, the fleet's launch path, the flavor's own check (host-check.py: the -fcvm kernel the
     build installed with the reference's boot line, the pool, /dev/kvm, the units, the pieces),
-    and, when asked, the agent check and the agent unit's own words. Each verdict is its proof's
+    and, when asked, the agent check and each role's agent unit's own words. Each verdict is its proof's
     own; the record holds one entry for each failure and their count."""
     need(set(proofs) <= set(RENDERS_PROOFS), "unknown validator proof")
     sanitized()
@@ -987,7 +1128,8 @@ def verify_renders(*proofs):
     result = {**boot(), "guard": True, "sanitized": True, "launch_path": True}
     for name, key, proof, label in (("renders-host", "renders_host", renders_host_proof, "problem"),
                                     ("renders-agent", "renders_agent", renders_agent_proof, "failure"),
-                                    ("renders-unit", "renders_unit", renders_unit_proof, "failure")):
+                                    ("renders-unit", "renders_unit", renders_unit_proof, "failure"),
+                                    ("starts-unit", "starts_unit", starts_unit_proof, "failure")):
         if name != "renders-host" and name not in proofs:
             result[key] = False
             continue

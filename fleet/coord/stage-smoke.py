@@ -1075,9 +1075,9 @@ def drive_round_trip(connection, deadline, probe):
     raise TimeoutError("the server never acknowledged the driver")
 
 
-def prove_starts(connection, deadline, probe):
+def prove_starts(connection, deadline, probe, least=1):
     """A Starts split-flap socket (/starts/v1): its FSTR v1 keyframe, a sync round trip, and at
-    least one verified microVM receipt in a tick frame."""
+    `least` that many verified microVM receipts in its tick frames."""
     probe.step = "starts keyframe"
     saw_keyframe = False
     saw_sync = False
@@ -1091,7 +1091,7 @@ def prove_starts(connection, deadline, probe):
                 raise InvalidViewerPayload("a starts text message is not JSON")
             if isinstance(message, dict) and message.get("type") == "sync_reply" and message.get("id") == 1:
                 saw_sync = True
-                if saw_keyframe and verified > 0:
+                if saw_keyframe and verified >= least:
                     return {"verifiedRecords": verified}
             continue
         if opcode != 2:
@@ -1120,7 +1120,7 @@ def prove_starts(connection, deadline, probe):
                 flags = payload[26 + i * 44 + 7]
                 if (flags & 1) and not (flags & 16):
                     verified += 1
-            if saw_keyframe and saw_sync and verified > 0:
+            if saw_keyframe and saw_sync and verified >= least:
                 return {"verifiedRecords": verified}
     if not saw_keyframe:
         raise TimeoutError("the starts stream sent no keyframe in time")

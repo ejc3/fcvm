@@ -1,0 +1,39 @@
+# The Starts role of the renders image: a host that runs only the Starts demo
+# (`fcvm fleet agent --starts-only`, fleet/PROTOCOL.md, "Starts mode"). Enabled, and started only
+# where the host's user data wrote /etc/fcvm-fleet/starts-agent.env (FLEET_AGENT_ARGS: the
+# coordinator, the access token). Pages mode's units run where it wrote agent.env instead, so
+# neither role's agent runs on the other's host; with both files the host is pages mode's.
+# /etc/fcvm-fleet/starts.env, written at build by host-check.py from renders.conf, holds the
+# role's arguments (STARTS_AGENT_ARGS: the guest image, the rate, the addresses).
+#
+# It runs as root: the demo spreads its clones over cgroups of its own, the agent adds
+# <prefix>::2000 to the host, and the guest image is in root's podman store. The demo makes its
+# base snapshots when it starts, on this host's CPU; the image carries none.
+[Unit]
+Description=fcvm fleet agent: a host that runs only the Starts demo
+Requires=cve-2026-98432-mitigation.service fcvm-fleet-store.service
+After=cve-2026-98432-mitigation.service fcvm-fleet-store.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/fcvm-fleet/starts-agent.env
+ConditionPathExists=!/etc/fcvm-fleet/agent.env
+
+[Service]
+EnvironmentFile=/etc/fcvm-fleet/starts-agent.env
+EnvironmentFile=/etc/fcvm-fleet/starts.env
+# The user data gives only what names the stack: anything else is the image's, and refused here
+# with a message that says so, before the agent parses its arguments.
+ExecStartPre=/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py starts-user-data $FLEET_AGENT_ARGS
+ExecStart=/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $STARTS_AGENT_ARGS
+Delegate=yes
+DelegateSubgroup=agent
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+TasksMax=infinity
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+
+[Install]
+# Wanted by the store, not multi-user.target, so multi-user.target and cloud-final do not wait
+# for the store's restore (host/fcvm-fleet-agent.service).
+WantedBy=fcvm-fleet-store.service

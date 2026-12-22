@@ -223,7 +223,7 @@ image)
   unit_hashes=""
   for unit_file in "$HERE/host/fcvm-fleet-agent.service" "$HERE/host/fcvm-fleet-store.service" \
                    "$HERE/tile/fcvm-fleet-renderer.service" "$HERE/tile/fcvm-fleet-nginx.service" \
-                   "$HERE/renders/fcvm-fleet-renders-agent.service"; do
+                   "$HERE/renders/fcvm-fleet-renders-agent.service" "$HERE/renders/fcvm-fleet-starts-agent.service"; do
     unit_sha=$(sha256sum "$unit_file"); unit_sha=${unit_sha%% *}
     [[ "$unit_sha" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid unit digest" >&2; exit 1; }
     unit_hashes+=" ${unit_file##*/}=$unit_sha"
@@ -270,7 +270,7 @@ service = 'cve-2026-98432-mitigation.service'
 sources = dict(value.split('=', 1) for value in sys.argv[2:])
 need(set(sources) == {'fcvm-fleet-agent.service', 'fcvm-fleet-store.service',
                       'fcvm-fleet-renderer.service', 'fcvm-fleet-nginx.service',
-                      'fcvm-fleet-renders-agent.service'}
+                      'fcvm-fleet-renders-agent.service', 'fcvm-fleet-starts-agent.service'}
      and all(re.fullmatch('[0-9a-f]{64}', value) for value in sources.values()), 'recipe unit digests are missing')
 need(guard.is_file() and not guard.is_symlink(), 'installed guard is missing or unsafe')
 implementation = guard.read_bytes()
@@ -308,10 +308,11 @@ command = r'\{ path=' + re.escape(str(guard)) + r' ; argv\[\]=' + re.escape(str(
 need(re.fullmatch(command + r' --load ; ignore_errors=no ; [^{}]* \}', settings.get('ExecStart', '')),
      'guard boot command differs')
 # The image is exactly one family: the GPU host, the EC2 tile, or the renders host (which shares
-# the GPU host's store unit). Any other set of loaded units is incomplete or ambiguous.
+# the GPU host's store unit and carries an agent for each of its two roles). Any other set of
+# loaded units is incomplete or ambiguous.
 families = (('fcvm-fleet-agent.service', 'fcvm-fleet-store.service'),
             ('fcvm-fleet-renderer.service', 'fcvm-fleet-nginx.service'),
-            ('fcvm-fleet-renders-agent.service', 'fcvm-fleet-store.service'))
+            ('fcvm-fleet-renders-agent.service', 'fcvm-fleet-starts-agent.service', 'fcvm-fleet-store.service'))
 names = sorted({unit for family in families for unit in family})
 loaded = {unit for unit in names
           if output(['systemctl', 'show', unit, '--property=LoadState', '--value']).strip() == 'loaded'}
