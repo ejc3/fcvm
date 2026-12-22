@@ -212,7 +212,11 @@ fn take_in_flight(path: &Path) -> Option<std::os::fd::OwnedFd> {
             return None;
         }
     }
-    crate::storage::handover::hand_new_file(&file, path);
+    // Asked at every teardown, so a store that always refuses the chown is not warned about.
+    if let Err(error) = crate::storage::handover::try_hand_new_file(&file, path) {
+        tracing::debug!(path = %path.display(), error = %format!("{error:#}"),
+            "cannot hand the btrfs commit request's lock to the store's owner");
+    }
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Some(file.into());

@@ -1949,6 +1949,29 @@ mod store_owner_tests {
         assert!(given.is_empty(), "given away: {given:#?}");
     }
 
+    /// A file root made in the owner's store that has another name by the time it is handed
+    /// stays root's: handing it would give away the other name's file too. RED BEFORE THE
+    /// FIX: it was given to the owner under both names.
+    #[test]
+    fn a_new_file_with_another_name_stays_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        chown(&store, Some(OWNER), Some(OWNER)).unwrap();
+        let make = |name: &str| {
+            let path = store.join(name);
+            (std::fs::File::create_new(&path).unwrap(), path)
+        };
+        let (file, path) = make("linked.tmp");
+        std::fs::hard_link(&path, root.path().join("other")).unwrap();
+        crate::storage::handover::hand_new_file(&file, &path);
+        assert_eq!(uid(&path), 0);
+        // Control: without the other name it is handed.
+        let (file, path) = make("alone.tmp");
+        crate::storage::handover::hand_new_file(&file, &path);
+        assert_eq!(uid(&path), OWNER);
+    }
+
     /// Root gives away only what it makes for everyone: a `--memory-dir` in the store, a
     /// directory further down and a store that is root's stay root's, and a dangling link is
     /// refused.

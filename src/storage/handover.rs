@@ -78,16 +78,28 @@ impl OwnedDir {
         })
     }
 
-    /// Whether the entry `name` of this directory is the open file `file`.
-    fn holds(&self, name: &OsStr, file: &impl AsFd) -> nix::Result<bool> {
-        let entry = nix::fcntl::openat(
+    /// Give the open entry `entry` to the owner, if it is what this directory holds at `name`
+    /// and is as root made it: a directory, or a regular file with no other name, which
+    /// would be given away too.
+    fn hand_entry(&self, name: &OsStr, entry: &impl AsFd) -> Result<()> {
+        let held = nix::fcntl::openat(
             &self.dir,
             name,
             OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
-        )?;
-        let (entry, file) = (nix::sys::stat::fstat(&entry)?, nix::sys::stat::fstat(file)?);
-        Ok((entry.st_dev, entry.st_ino) == (file.st_dev, file.st_ino))
+        )
+        .context("looking for it in the directory its path names now")?;
+        let (held, stat) = (nix::sys::stat::fstat(&held)?, nix::sys::stat::fstat(entry)?);
+        anyhow::ensure!(
+            (held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino),
+            "it is not in the directory its path names now"
+        );
+        match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {}
+            libc::S_IFREG => anyhow::ensure!(stat.st_nlink == 1, "it has another name"),
+            _ => anyhow::bail!("it is neither a regular file nor a directory"),
+        }
+        Ok(self.heir.hand_file(entry)?)
     }
 }
 
@@ -131,39 +143,31 @@ impl Heir {
         )
         .map_err(std::io::Error::from)
     }
+}
 
-    /// [`Heir::hand_file`], logging a refusal: a fuse-pipe mapped store refuses chown, and
-    /// what is made there stays root's, as it did before.
-    pub fn hand_file_or_warn(&self, file: &impl AsFd, path: &Path) {
-        if let Err(error) = self.hand_file(file) {
-            tracing::warn!(
-                path = %path.display(),
-                uid = self.uid,
-                %error,
-                "cannot hand a file root made to the owner of its directory"
-            );
-        }
+/// Hand the open file or directory `entry`, just made at `path`, to the owner of the directory
+/// it is in when this process is root and the owner is not ([`OwnedDir`]), before the caller
+/// renames it into place. One that is not in the directory `path` leads to now, and a file
+/// with another name, stay root's. That, and a refused chown (a fuse-pipe mapped store), is
+/// logged.
+pub fn hand_new_file(entry: &impl AsFd, path: &Path) {
+    if let Err(error) = try_hand_new_file(entry, path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %format!("{error:#}"),
+            "cannot hand what root made to the owner of its directory, so it stays root's"
+        );
     }
 }
 
-/// Hand the open file `file`, just made at the private name `path`, to the owner of the
-/// directory it is in when this process is root and the owner is not ([`OwnedDir`]), before
-/// the caller renames it into place. A file that is not in the directory `path` leads to now
-/// stays root's: the path led somewhere else when it was made.
-pub fn hand_new_file(file: &impl AsFd, path: &Path) {
+/// [`hand_new_file`], returning what it would log.
+pub fn try_hand_new_file(entry: &impl AsFd, path: &Path) -> Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
+        return Ok(());
     };
-    let Some(owned) = OwnedDir::open(dir) else {
-        return;
-    };
-    match owned.holds(name, file) {
-        Ok(true) => owned.heir.hand_file_or_warn(file, path),
-        held => tracing::warn!(
-            path = %path.display(),
-            ?held,
-            "a file root made is not in the directory its path names now, so it stays root's"
-        ),
+    match OwnedDir::open(dir) {
+        Some(owned) => owned.hand_entry(name, entry),
+        None => Ok(()),
     }
 }
 
