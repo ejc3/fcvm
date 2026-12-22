@@ -212,13 +212,7 @@ fn take_in_flight(path: &Path) -> Option<std::os::fd::OwnedFd> {
             return None;
         }
     }
-    if nix::unistd::geteuid().is_root() {
-        if let Some(owner) = path.parent().and_then(|dir| std::fs::metadata(dir).ok()) {
-            if owner.uid() != 0 {
-                let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
-            }
-        }
-    }
+    crate::storage::handover::hand_new_file(&file, path);
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Some(file.into());

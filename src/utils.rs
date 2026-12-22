@@ -175,17 +175,17 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             opened => return opened,
         }
-        let heir = path
+        let owned = path
             .parent()
-            .and_then(crate::storage::handover::heir_of_entries_in);
-        let Some(heir) = heir else {
+            .and_then(crate::storage::handover::OwnedDir::open);
+        if owned.is_none() {
             return std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(path);
         };
-        match create_lock_file_staged(path, libc::O_NOFOLLOW, 0o644, Some(heir)) {
+        match create_lock_file_staged(path, libc::O_NOFOLLOW, 0o644, true) {
             Ok(file) => return Ok(file),
             // Made by another process between the two opens: open what it made.
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -196,6 +196,18 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
         "{} was removed under each of {LOCK_OPEN_ATTEMPTS} opens",
         path.display()
     )))
+}
+
+/// The process's umask, from the `Umask:` line of /proc/self/status. umask(2) reads it only
+/// by replacing it, which would change the mode of files other threads create meanwhile.
+pub(crate) fn process_umask() -> anyhow::Result<u32> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("reading /proc/self/status")?;
+    let field = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .context("/proc/self/status has no Umask line")?;
+    u32::from_str_radix(field.trim(), 8).with_context(|| format!("parsing the umask {field:?}"))
 }
 
 /// Tests run a step between the opener's open and its check of what it opened, where another
@@ -295,8 +307,8 @@ fn check_opened_lock_file(
 /// before the opener gives up.
 const LOCK_OPEN_ATTEMPTS: usize = 64;
 
-/// Makes the lock `path`, which does not exist, with mode `mode` (and, given `heir`, that
-/// user as its owner) from the moment it has its name. A file created at `path` has the creator's umask mode until an fchmod, and a
+/// Makes the lock `path`, which does not exist, with mode `mode` (and, with `hand_over`,
+/// the owner of its directory as its owner) from the moment it has its name. A file created at `path` has the creator's umask mode until an fchmod, and a
 /// second user opening it in between gets EACCES. So the file is made under a private name
 /// in the same directory, given its mode, and renamed to `path` with
 /// `renameat2(RENAME_NOREPLACE)` (EEXIST when another process was first; nothing is
@@ -309,7 +321,7 @@ fn create_lock_file_staged(
     path: &std::path::Path,
     flags: i32,
     mode: u32,
-    heir: Option<crate::storage::handover::Heir>,
+    hand_over: bool,
 ) -> std::io::Result<std::fs::File> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -338,8 +350,8 @@ fn create_lock_file_staged(
         .open(&temp)?;
     // The private name leaves in the same step the lock's name appears, so no opener sees
     // the file with two links (`check_opened_lock_file` refuses one).
-    if let Some(heir) = heir {
-        heir.hand_file_or_warn(&file, path);
+    if hand_over {
+        crate::storage::handover::hand_new_file(&file, &temp);
     }
     let placed = file
         .set_permissions(std::fs::Permissions::from_mode(mode))
@@ -371,8 +383,8 @@ fn create_lock_file_staged(
                 .mode(mode)
                 .custom_flags(flags)
                 .open(path)?;
-            if let Some(heir) = heir {
-                heir.hand_file_or_warn(&file, path);
+            if hand_over {
+                crate::storage::handover::hand_new_file(&file, path);
             }
             Ok(file)
         }
@@ -434,7 +446,7 @@ pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<s
         {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                match create_lock_file_staged(path, flags, 0o666, None) {
+                match create_lock_file_staged(path, flags, 0o666, false) {
                     Ok(file) => file,
                     // Made by another process between the two opens: open what it made.
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,

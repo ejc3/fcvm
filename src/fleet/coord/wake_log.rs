@@ -181,7 +181,8 @@ pub fn notes(before: &Marks, after: &State, at: u64) -> Vec<Note> {
         });
     }
     if p.wakes.len() > before.wakes || (before.state == "waking" && p.state == "awake") {
-        if let Some(w) = p.wakes.back() {
+        // A wake with no wall to render leaves no record: the last one is another wake's.
+        if let Some(w) = p.wakes.back().filter(|w| w.awake_at == at) {
             out.push(Note::Awake {
                 since_wake_ms: w.ms,
                 gpus: w.gpus,
