@@ -54,7 +54,7 @@ fn a_starts_only_host_is_in_no_wake_record_and_no_other_modes_counts() {
                    "capacity": if starts_only { 0 } else { 1 }, "starts_only": starts_only}),
         )
     };
-    let wall = vec![
+    let wall = [
         Event::Tick { at: T + 1_000 },
         Event::Tick { at: T + 62_000 },
         joined(T + 70_000, "v1"),
