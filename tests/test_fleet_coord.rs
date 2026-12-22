@@ -6644,52 +6644,6 @@ async fn a_poster_plan_names_only_placed_aggregators() {
     );
 }
 
-/// With published names, a host's aggregator is no poster source until its name is there: the
-/// URL its agent reports is on that host's loopback.
-#[tokio::test]
-async fn a_poster_plan_names_no_agents_own_url_once_names_are_published() {
-    let config = Config {
-        names_published: true,
-        ..Config::default()
-    };
-    let (handle, _actor) = start(State::new(config, now_ms()), None, None, None, None, None);
-    let mut a = FakeAgent::connect(&handle, "gpu-a", 1);
-    a.assign().await;
-    a.report("slot-1", "running", 1);
-    a.to_coord
-        .send(AgentMsg::Aggregate {
-            frame_url: "ws://127.0.0.1:20200/frames".into(),
-            ipv6: None,
-            ipv4: None,
-            v4_port: None,
-        })
-        .unwrap();
-    // Applied once a scrub sent after it on the same connection is counted.
-    a.to_coord
-        .send(AgentMsg::Scrub {
-            slot: "slot-1".into(),
-            sbdf: "0000:01:00.0".into(),
-            ok: true,
-            error: None,
-        })
-        .unwrap();
-    let mut snaps = handle.snapshot.clone();
-    let plan = tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let v: Value = serde_json::from_str(&snaps.borrow_and_update().text).unwrap();
-            if v["state"]["counters"]["scrubs"] == 1 {
-                if let Some(plan) = handle.poster_plan().await {
-                    return plan;
-                }
-            }
-            let _ = tokio::time::timeout(Duration::from_millis(50), snaps.changed()).await;
-        }
-    })
-    .await
-    .expect("a plan with gpu-a's messages applied");
-    assert_eq!(plan.sources, Vec::<String>::new());
-}
-
 /// An agent that dials in over `/agent` speaks the same messages, one per text frame: its
 /// hello brings the scene and the assignment, and closing the socket takes the host out.
 #[tokio::test]
@@ -9418,6 +9372,33 @@ async fn a_host_aggregator_is_named_in_the_subzone_and_answers() {
     );
     assert_eq!(ask_dns(server, &v6, 28, false).await, (3, true, vec![]));
     assert_eq!(ask_dns(server, &v4, 1, false).await, (3, true, vec![]));
+}
+
+/// With published names, a host's aggregator is no poster source until its name is there (the
+/// URL its agent reports is on that host's loopback): the poster reads the host's tile.
+#[tokio::test]
+async fn a_poster_plan_names_no_agents_own_url_once_names_are_published() {
+    let (handle, _server, _zone, agent) = subzone_fixture().await;
+    // The tile's report follows the aggregator's on one connection, so a plan that names a
+    // source was made with both applied.
+    report_aggregate(&agent, None, None);
+    report_slot(&agent, 1, Some("2001:db8::2"), Some("192.0.2.10"));
+    let plan = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match handle.poster_plan().await {
+                Some(plan) if !plan.sources.is_empty() => return plan,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("a plan with a source");
+    assert_eq!(plan.sources.len(), 1, "{:?}", plan.sources);
+    assert!(
+        plan.sources[0].contains(".tiles.fcvm.example"),
+        "{:?}",
+        plan.sources
+    );
 }
 
 /// The EC2 half's aggregator serving browsers with TLS is named `agg-ec2-<token>` in the
