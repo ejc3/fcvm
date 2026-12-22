@@ -105,7 +105,8 @@ jobs:
     if: ${{ !cancelled() && needs.placement.outputs.unverified == 'true' }}
     runs-on: ubuntu-24.04
     environment: fleet-stage-deploy
-    timeout-minutes: 20
+    # Longer than the waits for a held lock and one whole gate call (release_gate.py BUSY_ATTEMPTS).
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
