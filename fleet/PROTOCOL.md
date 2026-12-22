@@ -787,7 +787,7 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
 ```
 
 - `--broadcast-listen` runs the broadcast (docs/fleet/ARCHITECTURE.md, "Broadcast mode"): an
-  aggregator child (this address is its layout and stats listener) whose layout is the
+  aggregator child (this loopback address is its layout and stats listener) whose layout is the
   whole image, every placed tile read directly at its published IPv6 name. It runs while a
   tile is placed and is stopped while none is (asleep), and pushes to the ingest URL of
   `--broadcast-secret` (a Secrets Manager secret, read in `--secrets-region`) or
@@ -1000,7 +1000,9 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   on 443) like a host aggregator. A non-root process binds 443 only where the task lowers
   `net.ipv4.ip_unprivileged_port_start` (it covers IPv6 too). With published names the
   EC2 aggregate's `frame_url`/`frame_url_v4` are those names, else null;
-  `--ec2-aggregate-url` is used only without the subzone.
+  `--ec2-aggregate-url` is used only without the subzone, for a browser on the same machine or
+  a proxy in front of the aggregator: `--ec2-aggregate-listen`, like `--broadcast-listen`, must be
+  a loopback address, and the coordinator refuses to start with another.
 
 ### Certificate
 

@@ -244,10 +244,7 @@ async fn supervise_starts(
         .no_proxy()
         .build()
         .expect("an HTTP client");
-    let base = format!(
-        "http://{}",
-        crate::fleet::aggregate::child::connect_addr(&listen)
-    );
+    let base = format!("http://{listen}");
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut backoff = Duration::from_secs(1);
     let mut reported_ready = false;

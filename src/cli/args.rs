@@ -460,13 +460,14 @@ pub struct FleetCoordArgs {
     #[arg(long = "allowed-origin")]
     pub allowed_origins: Vec<String>,
 
-    /// Run the EC2 half's aggregator on this address (its layout, stats and a stream for
-    /// the coordinator); browsers reach it at --ec2-aggregate-url, or with
-    /// --ec2-aggregate-tls at its published names
+    /// Run the EC2 half's aggregator, its plain listener (its layout, stats and a stream for
+    /// the coordinator) on this loopback address. Browsers reach it with --ec2-aggregate-tls at
+    /// its published names, or at --ec2-aggregate-url
     #[arg(long)]
     pub ec2_aggregate_listen: Option<String>,
 
-    /// The EC2 half's aggregator frame WebSocket as browsers reach it
+    /// The EC2 half's aggregator frame WebSocket as browsers reach it without published names:
+    /// its loopback address for one on this machine (a local run), or a proxy in front of it
     #[arg(long, requires = "ec2_aggregate_listen")]
     pub ec2_aggregate_url: Option<String>,
 
@@ -486,7 +487,7 @@ pub struct FleetCoordArgs {
     pub aggregate_args: Vec<String>,
 
     /// Run the broadcast (one composite of the whole wall pushed to a live ingest, Amazon
-    /// IVS): its aggregator's layout and stats listener. Needs --broadcast-secret or
+    /// IVS): its aggregator's layout and stats listener, a loopback address. Needs --broadcast-secret or
     /// --broadcast-file. The aggregator runs while the image has a tile.
     #[arg(long)]
     pub broadcast_listen: Option<String>,
