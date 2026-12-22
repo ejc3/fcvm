@@ -412,11 +412,12 @@ class FramesCase(unittest.TestCase):
 
     def test_a_check_that_was_given_no_grant_to_check_with_fails(self):
         # the first socket needs three: the used one, the mixed one and the one it holds as it closes
-        for renders in (0, 1, 2):
+        none = "no grant arrived, or none opened an image: the refusals cannot be checked"
+        last = "no grant arrived to hold past its socket's end: that refusal cannot be checked"
+        for renders, problem in ((0, none), (1, none), (2, last)):
             with self.subTest(renders=renders):
                 frames = self.stand_in(renders=renders)
-                found = " ".join(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0))
-                self.assertIn("no grant", found)
+                self.assertEqual(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0), [problem])
         frames = self.stand_in(renders=3)
         self.assertEqual(check.admission_problems(frames.addr, frames.admission, "/shot", wait=1.0), [])
 

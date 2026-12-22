@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use sha2::{Digest, Sha256};
 
 use super::coord::admission::{direct_token_valid, direct_token_viewer, AdmitKey};
 use super::now_ms;
@@ -24,7 +25,7 @@ use super::now_ms;
 /// How long a grant lasts unused.
 pub const GRANT_SECS: u64 = 60;
 
-/// A viewer the coordinator admitted: the name in its token and the key that made the token. A
+/// A viewer the coordinator admitted: the name in its token and a digest of the key that made it. A
 /// coordinator that starts again has a new key and names its viewers from the first again, so
 /// neither alone says who it is.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -64,7 +65,7 @@ impl Gate {
             .iter()
             .find(|k| direct_token_valid(std::slice::from_ref(k), &token, now))?;
         Some(Admitted {
-            key: key.0,
+            key: Sha256::digest(key.0).into(),
             viewer: direct_token_viewer(&token)?.to_string(),
         })
     }
@@ -277,6 +278,8 @@ mod tests {
         assert_eq!(admit(&by(&old, soon)).as_deref(), Some("v-1"));
         assert_eq!(admit(&by(&old, now_ms() / 1000 - 1)), None, "expired");
         assert_eq!(admit("{}"), None);
+        let held = gate.admit(&by(&old, soon)).unwrap();
+        assert_ne!(held.key, old.0, "what a socket is known by holds no key");
         gate.set(&[new.hex()]);
         assert_eq!(admit(&by(&old, soon)), None, "rotated out");
         assert_eq!(admit(&by(&new, soon)).as_deref(), Some("v-1"));
