@@ -2774,10 +2774,37 @@ fn watch_store_pools(pools: Vec<(PathBuf, Child)>) -> tokio::task::JoinSet<()> {
     set
 }
 
+/// Fail unless `store_dir`'s snapshot `tag` was made with the network mode and memory size this
+/// demo's base VM has: a bridged clone takes no pooled namespace, and one of too little memory
+/// has no write set (`BASE_MEMORY_MIB`). The snapshot is refused and not remade, because another
+/// demo may be cloning from it.
+async fn check_base_snapshot(store_dir: &Path, tag: &str) -> Result<()> {
+    let made = crate::storage::SnapshotManager::new(store_dir.join("snapshots"))
+        .load_snapshot(tag)
+        .await
+        .with_context(|| format!("reading the base snapshot in {}", store_dir.display()))?
+        .metadata;
+    let network = crate::firecracker::FcNetworkMode::Rootless;
+    if made.network_mode != network || made.memory_mib != BASE_MEMORY_MIB {
+        let name = |mode| format!("{mode:?}").to_lowercase();
+        bail!(
+            "snapshot {tag} in {store} was made with {} networking and {} MiB, and this demo needs \
+             {} and {BASE_MEMORY_MIB} MiB: name another tag with --snapshot, or once nothing \
+             clones from this one, delete it with `FCVM_DATA_DIR={store} fcvm snapshots delete {tag}`",
+            name(made.network_mode),
+            made.memory_mib,
+            name(network),
+            store = store_dir.display(),
+        );
+    }
+    Ok(())
+}
+
 /// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
 /// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
 /// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
-/// `<store_dir>/snapshots/<tag>/config.json` is already present.
+/// `<store_dir>/snapshots/<tag>/config.json` is already present, and refuses one made with
+/// another network mode or memory size (`check_base_snapshot`).
 async fn ensure_base_snapshot(
     fcvm_bin: &Path,
     store_dir: &Path,
@@ -2788,6 +2815,7 @@ async fn ensure_base_snapshot(
 ) -> Result<()> {
     let manifest = store_dir.join("snapshots").join(tag).join("config.json");
     if manifest.is_file() {
+        check_base_snapshot(store_dir, tag).await?;
         info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
         return Ok(());
     }
@@ -3440,6 +3468,69 @@ mod tests {
         tokio::time::timeout(HANG_GUARD, pool.exited())
             .await
             .expect("the pool outlived its watcher set");
+    }
+
+    /// A `starts-base` snapshot made another way is refused, and left as it is: another demo may
+    /// be cloning from it.
+    #[tokio::test]
+    async fn a_base_snapshot_of_another_network_or_memory_size_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("snapshots/starts-base");
+        std::fs::create_dir_all(&made).unwrap();
+        // It runs nothing: a reuse needs no fcvm, and a refusal must not remake the snapshot.
+        let reuse = |network: &'static str, memory_mib: u32| {
+            let config = serde_json::json!({
+                "name": "starts-base",
+                "vm_id": "x",
+                "generation_id": "5d2cb020-b470-498d-a252-f6b6ca75b712",
+                "network_boundary_version": crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "memory_path": "/m",
+                "vmstate_path": "/v",
+                "disk_path": "/d",
+                "created_at": "2024-01-15T10:30:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "localhost/fcvm-starts:test",
+                    "vcpu": 1,
+                    "memory_mib": memory_mib,
+                    "network_mode": network,
+                    "network_config": { "tap_device": "t", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+                }
+            })
+            .to_string();
+            let manifest = made.join("config.json");
+            std::fs::write(&manifest, &config).unwrap();
+            let store = dir.path();
+            async move {
+                let reused = ensure_base_snapshot(
+                    Path::new("/nonexistent/fcvm"),
+                    store,
+                    "localhost/fcvm-starts:test",
+                    "starts-base",
+                    "testrun1",
+                    &DEFAULT_GUEST_KEY,
+                )
+                .await;
+                assert_eq!(std::fs::read_to_string(&manifest).unwrap(), config);
+                reused.map_err(|e| format!("{e:#}"))
+            }
+        };
+        reuse("rootless", BASE_MEMORY_MIB).await.unwrap();
+        for (network, memory_mib) in [("bridged", BASE_MEMORY_MIB), ("rootless", 128)] {
+            let refused = reuse(network, memory_mib)
+                .await
+                .expect_err("a snapshot made another way was reused");
+            for said in [
+                network,
+                &memory_mib.to_string(),
+                "snapshots delete starts-base",
+            ] {
+                assert!(refused.contains(said), "{said:?} is not in: {refused}");
+            }
+        }
     }
 
     #[test]
