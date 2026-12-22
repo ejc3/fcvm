@@ -2461,7 +2461,8 @@ mod power_tests {
         assert!(!super::no_wall(&coord(&["--sleep-when-idle"])));
     }
 
-    /// An empty `FLEET_FIXED_HOSTS`, or an empty name in it, admits no host and is no wall.
+    /// An empty `--fixed-host`, which is what an empty `FLEET_FIXED_HOSTS` parses to, or an
+    /// empty name in it, admits no host and is no wall.
     #[test]
     fn an_empty_fixed_host_names_no_host() {
         let starts = [
@@ -2469,10 +2470,11 @@ mod power_tests {
             "us-east-1:t",
             "--starts-subnet",
             "us-east-1:s",
+            "--fixed-host",
+            "",
         ];
-        std::env::set_var("FLEET_FIXED_HOSTS", "");
         let args = coord(&starts);
-        std::env::remove_var("FLEET_FIXED_HOSTS");
+        assert_eq!(args.fixed_hosts, [""]);
         assert_eq!(
             super::fixed_hosts(&args.fixed_hosts),
             Vec::<String>::new(),
