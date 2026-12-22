@@ -338,8 +338,8 @@ neither role's agent runs on the other's host:
 - The demo makes its base snapshots when it starts, on the host's own CPU. The image carries none:
   its builder is a Graviton4, a Starts host may be a Graviton5, and nothing checks that a snapshot
   restores on another CPU model.
-- The 2 MiB pool stays reserved and the NIC stays pinned to CPUs 80 to 95, as for pages mode; the
-  demo uses neither.
+- The 2 MiB pool stays reserved, which the demo does not use, and the NIC stays pinned to CPUs 80 to
+  95, as for pages mode.
 
 ## Building by hand
 
