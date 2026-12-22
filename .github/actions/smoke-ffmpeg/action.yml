@@ -1,0 +1,39 @@
+name: ffmpeg for the fleet smoke
+description: Put the pinned static ffmpeg the viewer smoke decodes with on PATH, from a cache
+
+# ffmpeg is a GitHub release file. The smoke downloaded it in every run, and a viewer whose
+# download GitHub answered with 502 failed before it had checked a tile (run 50508982648,
+# 2026-12-19). It now comes through scripts/cached-download.sh from a cache keyed on the scripts
+# that pin and store it: a warm cache makes no request to the release. The checksum is checked in
+# every run, wherever the file came from.
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      # Not hashFiles: a caller may have checked the repository out under a directory of its own.
+      run: |
+        root=$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)
+        pins=$(cat "$root/fleet/coord/install-ffmpeg.sh" "$root/scripts/cached-download.sh" | sha256sum | cut -d' ' -f1)
+        { echo "root=$root"; echo "key=smoke-ffmpeg-$RUNNER_ARCH-$pins"; } >> "$GITHUB_OUTPUT"
+    # A cache service that fails must not fail the smoke: the install downloads on a miss.
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/downloads
+        key: ${{ steps.key.outputs.key }}
+    - shell: bash
+      env:
+        CACHED_DOWNLOAD_DIR: ${{ runner.temp }}/downloads
+        ROOT: ${{ steps.key.outputs.root }}
+      run: |
+        set -euo pipefail
+        "$ROOT/fleet/coord/install-ffmpeg.sh" "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+    # Saved here, not at the job's end: a smoke that finds a broken tile keeps the copy too.
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/downloads
+        key: ${{ steps.key.outputs.key }}

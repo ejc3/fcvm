@@ -58,7 +58,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install ffmpeg (the smoke decodes each tile's first picture)
-        run: fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+        uses: ./.github/actions/smoke-ffmpeg
       - name: An unverified visitor over IPv4 gets no seat and does not wake prod
         env:
           PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
@@ -126,7 +126,7 @@ jobs:
           path: fcvm
           persist-credentials: false
       - name: Install ffmpeg (the smoke decodes each tile's first picture)
-        run: ./fcvm/fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+        uses: ./fcvm/.github/actions/smoke-ffmpeg
       - name: An unverified visitor over IPv6 gets no seat
         env:
           PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}

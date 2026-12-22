@@ -99,7 +99,7 @@ jobs:
           persist-credentials: false
       # A static ffmpeg pinned by SHA-256, not apt (fleet/coord/install-ffmpeg.sh says why).
       - name: Install ffmpeg (the smoke decodes each tile's first picture)
-        run: fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+        uses: ./.github/actions/smoke-ffmpeg
       # It relaunches one tile in each wall half (fresh launch names) and borrows and drives one
       # Minecraft server; a capacity drought fails it, never counts as a pass.
       - name: Every mode over IPv4, relaunch and fresh names, take-over
@@ -165,7 +165,7 @@ jobs:
           path: fcvm
           persist-credentials: false
       - name: Install ffmpeg (the smoke decodes each tile's first picture)
-        run: ./fcvm/fleet/coord/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+        uses: ./fcvm/.github/actions/smoke-ffmpeg
       - name: Every mode over IPv6, take-over
         env:
           STAGING_API_URL: ${{ vars.STAGING_API_URL }}

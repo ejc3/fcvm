@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of fleet/ami/release_gate.py and the workflow that runs it (fleet-release-gate.yml and
 the fleet-release-check.yml it calls)."""
+import gzip
 import hashlib
 import subprocess
 import importlib.util
@@ -967,13 +968,51 @@ class GateTests(unittest.TestCase):
     def test_the_smoke_installs_a_pinned_ffmpeg_not_from_apt(self):
         # Staging, 2026-11-18: apt on the hosted runner fetched ffmpeg at 75.7 kB/s for 13m50s
         # in the gate's first smoke of generation 19, between a ready release and its verdict.
-        viewer = (ROOT / ".github/workflows/fleet-viewer-smoke.yml").read_text()
-        for job, script in (("ipv4", "fleet/coord/install-ffmpeg.sh"), ("ipv6", "./fcvm/fleet/coord/install-ffmpeg.sh")):
-            body = viewer.split(f"\n  {job}:\n", 1)[1].split("\n  ipv6:\n" if job == "ipv4" else "\n  report:\n", 1)[0]
-            self.assertNotIn("apt-get", body)
-            install = f'run: {script} "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"'
-            self.assertIn(install, body)
-            self.assertLess(body.index(install), body.index("stage-smoke.py --family"))
+        for name in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            jobs = OneTurnTests.jobs(name)
+            for job, action in (("ipv4", "./.github/actions/smoke-ffmpeg"), ("ipv6", "./fcvm/.github/actions/smoke-ffmpeg")):
+                with self.subTest(workflow=name, job=job):
+                    self.assertNotIn("apt-get", jobs[job])
+                    self.assertIn(f"        uses: {action}\n", jobs[job])
+                    self.assertLess(jobs[job].index(f"uses: {action}\n"), jobs[job].index("stage-smoke.py --"))
+        action = (ROOT / ".github/actions/smoke-ffmpeg/action.yml").read_text()
+        restore, install, save = (action.index(s) for s in (
+            "uses: actions/cache/restore@", "\"$ROOT/fleet/coord/install-ffmpeg.sh\"", "uses: actions/cache/save@"))
+        self.assertLess(restore, install)
+        self.assertLess(install, save)
+        # Where the install looks is what the cache steps carry from run to run.
+        self.assertIn("        CACHED_DOWNLOAD_DIR: ${{ runner.temp }}/downloads\n", action)
+        self.assertEqual(action.count("        path: ${{ runner.temp }}/downloads\n"), 2)
+        self.assertEqual(action.count("      continue-on-error: true\n"), 2)
+
+    def test_install_ffmpeg_asks_github_for_nothing_it_already_has(self):
+        # Run 50508982648, 2026-12-19: GitHub answered the ffmpeg release with 502 for 9 seconds,
+        # and the IPv6 viewer failed without having checked a tile (#2606).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            bin_, cache = tmp / "bin", tmp / "downloads"
+            bin_.mkdir()
+            cache.mkdir()
+            (bin_ / "curl").write_text("#!/bin/sh\necho 'curl: (22) The requested URL returned error: 502' >&2\nexit 22\n")
+            (bin_ / "uname").write_text("#!/bin/sh\necho aarch64\n")
+            script = (ROOT / "fleet/coord/install-ffmpeg.sh").read_text()
+            pinned = re.search(r"aarch64\) asset=(\S+) sha=([0-9a-f]{64})", script)
+            body = gzip.compress(b"#!/bin/sh\necho ' V....D h264                 H.264'\n")
+            # The same script with the checksum of this small file in the pinned one's place.
+            fleet, scripts = tmp / "fleet/coord", tmp / "scripts"
+            fleet.mkdir(parents=True)
+            scripts.mkdir()
+            sha = hashlib.sha256(body).hexdigest()
+            (fleet / "install-ffmpeg.sh").write_text(script.replace(pinned.group(2), sha))
+            (cache / f"{sha}-{pinned.group(1)}").write_bytes(body)
+            (scripts / "cached-download.sh").write_bytes((ROOT / "scripts/cached-download.sh").read_bytes())
+            for path in (bin_ / "curl", bin_ / "uname", scripts / "cached-download.sh"):
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", CACHED_DOWNLOAD_DIR=str(cache))
+            result = subprocess.run(["bash", str(fleet / "install-ffmpeg.sh"), str(tmp / "out")], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (0, f"{tmp / 'out'}\n"), result.stderr)
+            self.assertTrue(os.access(tmp / "out/ffmpeg", os.X_OK))
 
     def test_install_ffmpeg_refuses_a_download_that_does_not_match_its_checksum(self):
         script = ROOT / "fleet/coord/install-ffmpeg.sh"
@@ -993,9 +1032,10 @@ class GateTests(unittest.TestCase):
                 with self.subTest(arch=arch):
                     out = tmp / arch
                     env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", FAKE_ARCH=arch)
+                    env.pop("CACHED_DOWNLOAD_DIR", None)
                     result = subprocess.run(["bash", str(script), str(out)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1, result)
-                    self.assertIn("pinned", result.stderr)
+                    self.assertIn("no pinned ffmpeg" if arch == "riscv64" else "does not have sha256", result.stderr)
                     self.assertFalse((out / "ffmpeg").exists())
                     self.assertEqual(result.stdout, "")
 

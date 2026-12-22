@@ -4,6 +4,7 @@
 #
 # Not apt: on the GitHub-hosted runner the Azure Ubuntu mirror served ffmpeg's 62.8 MB at
 # 75.7 kB/s for 13m50s in the release gate's first smoke of 2026-11-18, on the path to a rollback.
+# The viewer smokes call it through .github/actions/smoke-ffmpeg, which keeps the download.
 #
 #     fleet/coord/install-ffmpeg.sh DIR
 set -euo pipefail
@@ -17,16 +18,13 @@ case "$(uname -m)" in
 esac
 
 mkdir -p "$dir"
-part="$dir/$asset.part"
-rm -f "$part" "$dir/ffmpeg"
-curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 -o "$part" "$release/$asset"
-if ! printf '%s  %s\n' "$sha" "$part" | sha256sum -c --status; then
-  rm -f "$part"
-  echo "install-ffmpeg.sh: $asset does not match its pinned SHA-256" >&2
-  exit 1
-fi
-gzip -dc "$part" > "$dir/ffmpeg.tmp"
-rm -f "$part"
+rm -f "$dir/ffmpeg"
+# A copy that is already in the download directory is used without a request to GitHub, whose 502s
+# failed a viewer before its first probe (run 50508982648). It exits 1 on a wrong checksum.
+export CACHED_DOWNLOAD_DIR="${CACHED_DOWNLOAD_DIR:-$dir/downloads}"
+"$(dirname "${BASH_SOURCE[0]}")/../../scripts/cached-download.sh" "$release/$asset" "$sha" "$dir/$asset"
+gzip -dc "$dir/$asset" > "$dir/ffmpeg.tmp"
+rm -f "$dir/$asset"
 chmod 755 "$dir/ffmpeg.tmp"
 mv "$dir/ffmpeg.tmp" "$dir/ffmpeg"
 # The smoke decodes H.264 only.
