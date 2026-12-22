@@ -70,7 +70,8 @@ fn take_futex_hash_slots(pid: u32) -> Result<i64> {
     let iov = std::ptr::addr_of_mut!(iov) as usize;
     let general = libc::NT_PRSTATUS as usize;
 
-    ptrace(libc::PTRACE_SEIZE as _, 0, libc::PTRACE_O_EXITKILL as usize)?;
+    let options = libc::PTRACE_O_EXITKILL | libc::PTRACE_O_TRACESYSGOOD;
+    ptrace(libc::PTRACE_SEIZE as _, 0, options as usize)?;
     let result = (|| {
         ptrace(libc::PTRACE_INTERRUPT as _, 0, 0)?;
         stopped(wait()?)?;
@@ -92,10 +93,26 @@ fn take_futex_hash_slots(pid: u32) -> Result<i64> {
             regs.regs[..5].copy_from_slice(&arguments);
         }
         ptrace(libc::PTRACE_SETREGSET as _, general, iov)?;
-        // To the entry of the call, then to its return.
-        for _ in 0..2 {
-            ptrace(libc::PTRACE_SYSCALL as _, 0, 0)?;
-            stopped(wait()?)?;
+        // To the entry of the call, then to its return. PTRACE_O_TRACESYSGOOD marks those two
+        // stops; any other is a signal's, which is delivered. One is sent here (Firecracker
+        // ignores SIGCHLD), so that every run meets a stop that is not the call's.
+        // SAFETY: the call takes integers only.
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGCHLD) };
+        ensure!(sent == 0, "tgkill: {}", Error::last_os_error());
+        let (mut syscall_stops, mut signal) = (0, 0);
+        while syscall_stops < 2 {
+            ptrace(libc::PTRACE_SYSCALL as _, 0, signal)?;
+            let status = wait()?;
+            stopped(status)?;
+            signal = match libc::WSTOPSIG(status) {
+                stop if stop == libc::SIGTRAP | 0x80 => {
+                    syscall_stops += 1;
+                    0
+                }
+                // PTRACE_SEIZE's own event stops carry an event and no signal to deliver.
+                _ if status >> 16 != 0 => 0,
+                other => other as usize,
+            };
         }
         ptrace(libc::PTRACE_GETREGSET as _, general, iov)?;
         #[cfg(target_arch = "x86_64")]
