@@ -3737,6 +3737,54 @@ esac
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The lock wait is 600 s by default and 120 s on a GitHub-hosted runner, where no boot-time apt
+/// holds a lock and a try stopped before any fetch is stuck, not waiting. The fake apt-get
+/// prints the lock timeout it was given, which the script sets to the time left of the wait.
+#[test]
+fn ci_apt_get_waits_less_for_a_lock_on_a_hosted_runner() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-get-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        "#!/bin/bash\necho \"$*\" > \"$(dirname \"$0\")/args\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let timeout_given = |env: Option<&str>, wait: Option<&str>| -> u64 {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&script)
+            .arg("update")
+            .env("APT_GET", &fake)
+            .env("SUDO", "")
+            .env("RUNNER_TEMP", &dir)
+            .env_remove("APT_LOCK_WAIT")
+            .env_remove("RUNNER_ENVIRONMENT");
+        if let Some(e) = env {
+            cmd.env("RUNNER_ENVIRONMENT", e);
+        }
+        if let Some(w) = wait {
+            cmd.env("APT_LOCK_WAIT", w);
+        }
+        assert!(cmd.status().unwrap().success());
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        args.split("DPkg::Lock::Timeout=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no lock timeout in {args:?}"))
+    };
+    // The first call gets the whole wait, less the seconds the script itself has used.
+    assert!((599..=600).contains(&timeout_given(None, None)));
+    assert!((599..=600).contains(&timeout_given(Some("self-hosted"), None)));
+    assert!((119..=120).contains(&timeout_given(Some("github-hosted"), None)));
+    assert!((299..=300).contains(&timeout_given(Some("github-hosted"), Some("300"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `scripts/ci-apt-get.sh` moves the job to the primary Ubuntu archive when a fetch is too slow,
 /// not only when it is refused, and never kills an install after its unpack began.
 ///
@@ -4004,42 +4052,16 @@ esac
 fn workflow_jobs_reach_apt_only_through_the_script() {
     // (workflow, job, why the job keeps raw apt-get)
     const EXCEPTIONS: &[(&str, &str, &str)] = &[
-        // These four check out a pull request's or a failed run's head with the app token, so a
-        // script from that tree would run with sudo next to the token: the classifier checkout
-        // is the only trusted code there.
-        (
-            "claude.yml",
-            "review",
-            "its checkout is the pull request's head",
-        ),
+        // Gated on `eligible`, a small install, left as it is. The classifier job's checkout
+        // is not one of these.
+        ("claude.yml", "review", "gated on eligible, small install"),
         (
             "claude.yml",
             "manual-review",
-            "its checkout is the pull request's head",
+            "gated on eligible, small install",
         ),
-        (
-            "claude.yml",
-            "respond",
-            "its checkout is the pull request's head",
-        ),
-        (
-            "claude.yml",
-            "ci-fix",
-            "its checkout is the failed run's head",
-        ),
-        // Its checkouts are sparse (fleet/coord, fleet/lambda), with no scripts directory.
-        (
-            "fleet-prod-promote.yml",
-            "release",
-            "a sparse checkout with no scripts directory",
-        ),
-        // Its checkout is not sparse, but the lane image workflow's trigger paths are derived
-        // by fleet/lambda/test_release.py from what the lane reads, and the script is not one.
-        (
-            "fleet-lambda-image.yml",
-            "build",
-            "its trigger paths are derived from the lane's inputs",
-        ),
+        ("claude.yml", "respond", "gated on eligible, small install"),
+        ("claude.yml", "ci-fix", "gated on eligible, small install"),
     ];
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
     let mut checked = 0usize;

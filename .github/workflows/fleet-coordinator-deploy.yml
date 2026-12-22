@@ -11,8 +11,6 @@ on:
       - 'fleet/published-ports.json'
       # The build job compiles and runs this test (make test-fleet-coordinator).
       - 'tests/test_fleet_coord.rs'
-      # The build job installs its packages through this script.
-      - 'scripts/ci-apt-get.sh'
       - '.github/workflows/fleet-viewer-smoke.yml'
       - '.github/actions/smoke-ffmpeg/**'
       - 'Cargo.toml'

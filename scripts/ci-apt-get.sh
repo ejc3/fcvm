@@ -16,7 +16,8 @@
 #   update                               rc=100 in 0.8 s
 #   update  -o DPkg::Lock::Timeout=30    rc=100 in 0.8 s
 # So the timeout is passed for the frontend lock, and a failure that reports a held lock is
-# retried until APT_LOCK_WAIT seconds have passed. Each attempt is one whole apt-get run, so
+# retried until APT_LOCK_WAIT seconds have passed (600 by default, 120 when RUNNER_ENVIRONMENT is
+# github-hosted: a hosted image has no boot-time apt, so a try that waits that long is stuck). Each attempt is one whole apt-get run, so
 # there is no window between checking a lock and taking it.
 #
 # The regional mirror (<region>.ec2.archive.ubuntu.com, or .ec2.ports. on arm64, or
@@ -79,7 +80,10 @@
 # tests/test_ci_workflow_coverage.rs.
 set -uo pipefail
 
-wait_s=${APT_LOCK_WAIT:-600}
+# A GitHub-hosted runner has no boot-time apt that holds a lock, so a try stopped before it
+# fetched anything there is not a lock wait worth 10 minutes of a 20 minute job.
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then default_wait=120; else default_wait=600; fi
+wait_s=${APT_LOCK_WAIT:-$default_wait}
 retry_s=${APT_LOCK_RETRY_S:-5}
 fetch_tries=${APT_FETCH_TRIES:-3}
 fetch_retry_s=${APT_FETCH_RETRY_S:-20}

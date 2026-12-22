@@ -110,7 +110,7 @@ jobs:
         with:
           shared-key: fleet-lambda-x86_64
       - name: Build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev libclang-dev clang podman
+        run: ./scripts/ci-apt-get.sh update && ./scripts/ci-apt-get.sh install -y libfuse3-dev libclang-dev clang podman
       - name: Selection tests
         run: python3 -B fleet/lambda/test_release.py
       - name: Build the fcvm binary
