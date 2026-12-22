@@ -117,6 +117,7 @@ impl World {
             None,
             groups,
             None,
+            Default::default(),
             Box::new(clock),
         );
         Coordinator { handle, actor }

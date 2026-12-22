@@ -1,6 +1,6 @@
 // A mock renders host for Pages mode (`?mode=pages`): two sides rendering the recorded campaign's
 // pages on timers, a scripted search for each side's limit, the frame socket of the contract
-// written for the frame server's PR (hello, render, stats; want), the `/shot/` images, the
+// written for the frame server's PR (hello, render, stats; want), the images at `/shot`, the
 // coordinator's part of the overlay (the three intents, their limits, the expiry) and faults on
 // demand. Nothing here is measured: render times are drawn round the recorded campaign's per-page
 // medians (fleet/web/core/renders-reference.gen.ts), and every image is drawn here and encoded by

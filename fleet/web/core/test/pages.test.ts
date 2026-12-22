@@ -19,6 +19,7 @@ import {
 } from "../pages.ts";
 import * as T from "../pages-text.ts";
 import { RENDERS_REFERENCE } from "../renders-reference.gen.ts";
+import { NO_VIDEO_TILE } from "../novideo.ts";
 import { noneListedText } from "../view.ts";
 import { parseServerMsg, type FleetState, type Renders, type RendersReport, type RendersSide } from "../protocol.ts";
 import { initialState, reduce, type ClientState } from "../store.ts";
@@ -110,9 +111,9 @@ function framesWith(...msgs: object[]): FramesState {
   for (const m of msgs) f = framesReduce(f, parseFrameMsg(JSON.stringify(m))!, T0);
   return f;
 }
-const hello = { type: "hello", v: 1, pages: PAGES, sides: ["fcvm", "kitesurf"], shot: "/shot/{side}/{page}/{sha256}.jpg" };
+const hello = { type: "hello", v: 1, pages: PAGES, sides: ["fcvm", "kitesurf"], shot: "/shot" };
 const renderMsg = (over: Record<string, unknown> = {}) => ({ type: "render", side: "fcvm", page: "example.com", seq: 7, at: T0 + HOST_AHEAD, ms: 288.8, ok: true, sha256: SHA, bytes: 17377, level: 15, skipped: 0, ...over });
-const loaded = (sha: string, src = `https://renders-h1.example.test/shot/x/${sha}.jpg`): TileImage => ({ ...NO_IMAGE, want: sha, shown: sha, fetchedAt: T0 - 100, loaded: sha, loadedSrc: src });
+const loaded = (sha: string, src = `blob:https://fleet.example.test/${sha}`): TileImage => ({ ...NO_IMAGE, want: sha, shown: sha, fetchedAt: T0 - 100, loaded: sha, loadedSrc: src });
 
 function input(over: Partial<PagesInput> = {}): PagesInput {
   return {
@@ -163,7 +164,7 @@ describe("the tiles", () => {
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg());
     const v = pagesView(input({ frames: f, images: { [tileKey("fcvm", "example.com")]: loaded(SHA) } }));
     const t = tile(v, "fcvm", "example.com");
-    expect(t).toMatchObject({ img: `https://renders-h1.example.test/shot/x/${SHA}.jpg`, ms: "289 ms", count: "VM 40", meter: "1.7/s", status: null });
+    expect(t).toMatchObject({ img: `blob:https://fleet.example.test/${SHA}`, ms: "289 ms", count: "VM 40", meter: "1.7/s", status: null });
     expect(tile(v, "kitesurf", "example.com")).toMatchObject({ count: "render 30", meter: "every 2.5 s" });
   });
 
@@ -244,6 +245,40 @@ describe("every tile says what is happening, with the last report's numbers and 
     expect(never.empty).toBe(T.NOT_IN_TEXT.noHost);
   });
 
+  it("a page without a seat: the coordinator's reason and what happens next, and no tile says it is trying", () => {
+    const st = stateWith(fleetWith(renders()));
+    const seat = (more: object) =>
+      ({
+        ...st,
+        admission: { seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: null, seat_free: false, movable: false, capacity: 500, verify: false, ...more },
+      }) as ClientState;
+    const none = { link: linkInit(), frames: framesInit() };
+    const full = pagesView(input({ state: seat({}), ...none }));
+    expect(full.noVideo).toEqual({ text: "All 500 places for live video are taken. It starts here by itself as soon as there is room.", button: null });
+    expect(states(full)).toEqual([NO_VIDEO_TILE]);
+    expect(full.centre.status).toBe(NO_VIDEO_TILE);
+    // Moved to another tab: the images it had stay, dimmed, and one press brings it back.
+    const moved = pagesView(input({ state: seat({ movable: true, reason: "You moved the live video to another tab." }), ...none, images: { [tileKey("fcvm", "example.com")]: loaded(SHA) } }));
+    expect(moved.noVideo).toEqual({ text: "You moved the live video to another tab.", button: "Watch here instead" });
+    expect(tile(moved, "fcvm", "example.com")).toMatchObject({ status: NO_VIDEO_TILE, dim: true });
+    // The check's own card says what to do.
+    const check = pagesView(input({ state: seat({ verify: true }), ...none }));
+    expect([check.noVideo, states(check)]).toEqual([null, [NO_VIDEO_TILE]]);
+    // Before the coordinator's admission arrives there is nothing to have failed.
+    const early = pagesView(input({ state: st, ...none }));
+    expect([early.noVideo, states(early), early.centre.status]).toEqual([null, [T.WAITING], T.WAITING]);
+    expect(allTiles(early).every((t) => t.clock === null)).toBe(true);
+    // A page just given its seat has no socket until it has drawn once: nothing has failed.
+    const seated = pagesView(input({ state: seat({ seat: "s", locked: false, reason: null, direct: { value: "v1.9.v-1.mac", expires_at: T0 + 600_000 } }), ...none }));
+    expect([seated.noVideo, states(seated), seated.centre.status]).toEqual([null, [T.WAITING], T.WAITING]);
+    // A host with no name to connect to cannot be reached, seat or not.
+    const nameless = { ...st, accepted: fleetWith(renders({ frame_url: null, frame_url_v4: null })), admission: { ...seat({}).admission!, seat: "s", locked: false } } as ClientState;
+    expect(states(pagesView(input({ state: nameless, ...none })))).toEqual([T.UNREACHABLE]);
+    // No host, or an asleep fleet, is not about a seat.
+    const gone = pagesView(input({ state: { ...seat({}), accepted: fleetWith(null) } as ClientState, ...none, lastRenders: renders() }));
+    expect([gone.noVideo, states(gone)]).toEqual([null, [T.UNREACHABLE]]);
+  });
+
   it("the fleet asleep: the sleep card, and the tiles last seen cannot be reached", () => {
     const asleep = fleetWith(null, { fleet: { ...fleet().fleet, power: { ...fleet().fleet.power, state: "asleep", asleep_since: T0 - 60_000 } } });
     const v = pagesView(input({ state: stateWith(asleep), link: linkInit(), frames: framesInit(), lastRenders: renders() }));
@@ -273,16 +308,16 @@ describe("every tile says what is happening, with the last report's numbers and 
     const key = tileKey("fcvm", "example.com");
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg({ sha256: SHA2 }));
     const t = tile(pagesView(input({ frames: f, images: { [key]: { ...loaded(SHA), want: SHA2, shown: SHA2 } } })), "fcvm", "example.com");
-    expect(t).toMatchObject({ status: null, img: `https://renders-h1.example.test/shot/x/${SHA}.jpg`, dim: false });
+    expect(t).toMatchObject({ status: null, img: `blob:https://fleet.example.test/${SHA}`, dim: false });
   });
 
   it("a failed fetch keeps the image the tile has; three in a row say so over it", () => {
     const key = tileKey("fcvm", "example.com");
     const f = framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: report() }, renderMsg({ sha256: SHA2 }));
     const at = (failures: number) => tile(pagesView(input({ frames: f, images: { [key]: { ...loaded(SHA), want: SHA2, shown: SHA2, failed: SHA2, failures } } })), "fcvm", "example.com");
-    expect(at(1)).toMatchObject({ status: null, img: `https://renders-h1.example.test/shot/x/${SHA}.jpg` });
+    expect(at(1)).toMatchObject({ status: null, img: `blob:https://fleet.example.test/${SHA}` });
     expect(at(2).status).toBeNull();
-    expect(at(3)).toMatchObject({ status: T.UNREACHABLE, img: `https://renders-h1.example.test/shot/x/${SHA}.jpg`, dim: true });
+    expect(at(3)).toMatchObject({ status: T.UNREACHABLE, img: `blob:https://fleet.example.test/${SHA}`, dim: true });
   });
 
   it("a render whose image is still on its way: waiting, with the render's time already shown", () => {

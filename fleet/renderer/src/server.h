@@ -30,10 +30,9 @@ class FrameSource {
   virtual std::string health_json() = 0;
   // Whether a GET /frames with this direct token may stream.
   virtual bool admits(const std::string& token) = 0;
-  // Whether a stream must show a direct token before it is served (a scene brought keys).
+  // Whether a scene brought admission keys: a stream must then show a direct token, and a fleet
+  // server serves none without them.
   virtual bool requires_admit() = 0;
-  // Whether any scene has been posted (a fleet renderer streams nothing before one).
-  virtual bool has_scene() = 0;
   // GET /mirror, the phone streamer's GPU mirror (fleet/PROTOCOL.md, "Phone streamer"): a
   // source that serves it says whether a first message's token opens it, and runs an opened
   // stream on the connection until it ends. The renderer serves none.

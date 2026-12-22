@@ -162,7 +162,6 @@ impl Tile {
             "chunks": self.chunks.load(Ordering::Relaxed),
             "map": grid.as_ref().map(|g| serde_json::json!({"known": g.known, "cells": g.cells.len()})),
             "viewers": self.viewers.load(Ordering::Relaxed),
-            "driver": scene.driver,
             "times_unix_ms": self.times.lock().clone(),
             "error": self.error.lock().clone(),
             "top_blocks": self.top_blocks.lock().clone(),
